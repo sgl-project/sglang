@@ -136,7 +136,7 @@ are HTTP-only controls, so a gRPC run reports and skips them.
 Flags for these are absent rather than accepted and ignored, because a
 silently dropped flag would report a benchmark nobody ran.
 
-- **Backends**: `trt`, `gserver`, `truss`, and the embedding backends.
+- **Backends**: `trt`, `truss`, and the embedding backends.
 - **Datasets**: `image`, `mmmu`, `mooncake`, `agentic-trace`,
   `generated-shared-prefix`, `custom`, `openai`, `longbench-v2`,
   `speed-bench`, and trace-timestamp replay.
