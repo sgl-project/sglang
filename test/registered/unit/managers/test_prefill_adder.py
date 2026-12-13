@@ -392,6 +392,43 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
         self.assertEqual(joiner in adder.can_run_list, fits)
 
+    def test_committed_chunk_probe_prices_a_joiners_state_slot(self):
+        """On a hybrid model admission charges each joiner its own state slot;
+        the probe must too, or it caps the chunk for a joiner admission refuses."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        # A state slot costs 64 tokens; 1308 is short of the joiner's slot alone.
+        for available, fits in ((1308, False), (1364, False), (1372, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(1200))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                budget.has_state_slots = True
+                budget.state_slot_cost = 64
+                budget._state = MagicMock()
+                budget._state.slots.schedulable_available_size.return_value = 8
+                # The chunk holds its slot; the waiting request needs one.
+                budget._state.pending_request_slots.side_effect = lambda pool, req: int(
+                    req is short
+                )
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                adder.chunked_req_limit = 512
+                self.assertIs(adder.add_chunked_req(long_req), long_req)
+                short.full_untruncated_fill_ids = list(range(100))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted

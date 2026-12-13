@@ -272,7 +272,10 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -5530,6 +5533,7 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
+        passed_over = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5563,6 +5567,14 @@ class Scheduler(
                     req, adder.rem_chunk_tokens, self.page_size
                 )
             ):
+                passed_over += 1
+                # Under a page left, no request fits; and the cap reserved room
+                # only within the sharer's scan window, so the walk ends there.
+                if (
+                    adder.rem_chunk_tokens < self.page_size
+                    or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX
+                ):
+                    break
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue

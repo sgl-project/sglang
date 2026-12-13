@@ -13,7 +13,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -222,14 +225,13 @@ class TestHeldRowAdmission(CustomTestCase):
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
 
-    def test_chunk_share_passes_over_a_request_too_long_to_join(self):
-        """Under chunk sharing, a request too long for what the continuing chunk
-        leaves keeps its queue place and no longer blocks a shorter one behind it."""
+    def _shared_pass(self, waiting, *, adder_class=_SharingAdder, page_size=1):
+        """Run one pass beside a continuing chunk under chunk sharing; return the
+        chunk, the batch built, and a spy on the join check."""
         running = [_Req(holds_row=True), _Req(holds_row=True)]
         chunk = _Req(holds_row=True)
-        cold = _Req(holds_row=False, input_len=200000)
-        turn = _Req(holds_row=False, input_len=500)
-        s = self._scheduler(running, chunk, [cold, turn], _SharingAdder)
+        s = self._scheduler(running, chunk, waiting, adder_class)
+        s.page_size = page_size
         s.schedule_planner = SchedulePlanner(
             "fcfs",
             RadixCache.create_simulated(),
@@ -250,14 +252,62 @@ class TestHeldRowAdmission(CustomTestCase):
             get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
             patch.object(ScheduleBatch, "init_new", side_effect=capture),
             patch("sglang.srt.managers.scheduler.set_time_batch"),
+            patch.object(
+                s.schedule_planner,
+                "fits_shared_chunk",
+                wraps=s.schedule_planner.fits_shared_chunk,
+            ) as fits,
         ):
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(
                     prefill_delayer_single_pass=None,
                     running_batch=ScheduleBatch(reqs=running),
                 )
-        self.assertEqual(built.exception.args[0], [chunk, turn])
+        return s, chunk, built.exception.args[0], fits
+
+    def test_chunk_share_passes_over_a_request_too_long_to_join(self):
+        """Under chunk sharing, a request too long for what the continuing chunk
+        leaves keeps its queue place and no longer blocks a shorter one behind it."""
+        cold = _Req(holds_row=False, input_len=200000)
+        turn = _Req(holds_row=False, input_len=500)
+        s, chunk, built, _ = self._shared_pass([cold, turn])
+        self.assertEqual(built, [chunk, turn])
         self.assertEqual(list(s.waiting_queue), [cold])
+
+    def test_chunk_share_pass_over_is_bounded(self):
+        """The pass-over ends where no later request can join: under a page left
+        in the pass, or past the requests the chunk cap reserved room for, so a
+        capped pass does not walk a long waiting queue."""
+
+        class _UnderAPageAdder(_SharingAdder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 32
+
+        def cold():
+            return _Req(holds_row=False, input_len=200000)
+
+        turn = _Req(holds_row=False, input_len=500)
+        window = WAITING_QUEUE_PREFIX_MATCH_MAX
+        for name, waiting, kwargs, checks in [
+            (
+                "past the scan window",
+                [*(cold() for _ in range(window)), turn],
+                {},
+                window,
+            ),
+            (
+                "under a page left",
+                [cold(), cold(), turn],
+                dict(adder_class=_UnderAPageAdder, page_size=64),
+                1,
+            ),
+        ]:
+            with self.subTest(name):
+                s, chunk, built, fits = self._shared_pass(waiting, **kwargs)
+                self.assertEqual(built, [chunk])
+                self.assertEqual(fits.call_count, checks)
+                self.assertEqual(list(s.waiting_queue), waiting)
 
     def test_chunk_cap_counts_only_requests_that_can_join(self):
         """The continuing chunk is capped for at most as many waiting requests

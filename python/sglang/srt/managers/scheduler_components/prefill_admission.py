@@ -1399,8 +1399,9 @@ class PrefillAdder:
     ) -> bool:
         """Whether `joiners` would still pass the memory check once
         `chunked_req`'s whole rest and decode are committed, as a capped
-        continuing chunk commits them. Each is priced as `_prefill_charge`
-        prices it, but in one check, so it estimates admission's one-by-one checks."""
+        continuing chunk commits them. Each is priced as `_prefill_charge` and
+        `_check_prefill_budget` price it, state slots and request rows included,
+        but in one check, so it estimates admission's one-by-one checks."""
         rest = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunk_total, state_slots = self._prefill_charge(chunked_req)
         # The commit pages the rest.
@@ -1408,6 +1409,7 @@ class PrefillAdder:
         total = chunk_total - rest + extend
         new_tokens = self._swa_new_tokens(chunked_req)
         input_tokens = len(chunked_req.full_untruncated_fill_ids)
+        request_rows = self._request_rows_for_req(chunked_req)
         for req in joiners:
             # A waiting request's fill ids are built only when admission reaches it.
             prompt = len(req.origin_input_ids) + len(req.output_ids)
@@ -1422,6 +1424,8 @@ class PrefillAdder:
             extend += uncached
             new_tokens += req_new_tokens
             input_tokens += prompt
+            state_slots += self._state_slots_for_req(req, include_host_hit=True)
+            request_rows += self._request_rows_for_req(req)
         # A refusal records its verdict on the budget; a probe must not.
         unschedulable = self.memory_budget.unschedulable
         # At the pass's chunk limit, as the commit prices the rest's window rows;
@@ -1433,6 +1437,7 @@ class PrefillAdder:
             input_tokens=input_tokens,
             chunk_limit=self.rem_chunk_tokens,
             state_slots=state_slots,
+            request_rows=request_rows,
             allow_smaller_chunk=False,
         )
         self.memory_budget.unschedulable = unschedulable
