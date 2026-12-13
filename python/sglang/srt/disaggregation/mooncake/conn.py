@@ -1093,7 +1093,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for i in range(num_layers):
                 if src[i] != dst[i]:
                     return (
-                        f"KV {kind} item length mismatch for layer "
+                        f"KV {kind} item length mismatch for decode entry "
                         f"{start_layer + i}: prefill={src[i]} decode={dst[i]}"
                     )
         return None
@@ -1451,7 +1451,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ]
         src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
-            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
+            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
         )
         # item_lens stores all K layers followed by all V layers.
         if layers_current_pp_stage > len(dst_k):
