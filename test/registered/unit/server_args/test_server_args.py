@@ -3851,7 +3851,7 @@ class TestAdaptiveSpecArgs(CustomTestCase):
         )
         dummy_draft_cfg = SimpleNamespace(architectures=["LlamaForCausalLM"])
         with patch(
-            "sglang.srt.utils.hf_transformers.get_config",
+            "sglang.srt.hf_transformers.get_config",
             return_value=dummy_draft_cfg,
         ):
             handle_speculative_decoding(args)
