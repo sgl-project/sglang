@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     enter_scope,
@@ -24,6 +24,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -109,6 +110,26 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.gc_controller.on_cache_reset.assert_called_once()
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
+
+    def test_pp_drain_keeps_a_prefill_between_result_and_decode_busy(self):
+        """A control can drain the send slots before a prefill joins decode."""
+        scheduler = self._new_scheduler()
+        del scheduler._pp_microbatches_drained
+        req = _make_req(is_retracted=False, holds_kv=True)
+        req.owner_list = None
+        move([req], scheduler.prefill_launched_reqs)
+        scheduler.mbs = [None, None]
+        scheduler.running_mbs = [scheduler.running_batch, scheduler.running_batch]
+        scheduler.last_mbs = [MagicMock(reqs=[req]), None]
+        with get_parallel().override(pp_size=2):
+            self.assertFalse(scheduler.is_fully_idle())
+            self.assertFalse(scheduler.flush_cache(empty_cache=False))
+            scheduler.tree_cache.reset.assert_not_called()
+            # Retraction relinquishes the row and requeues the request.
+            req.kv.holds_kv = False
+            scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+            move([req], scheduler.waiting_queue)
+            self.assertTrue(scheduler.flush_cache(empty_cache=False))
 
     def test_paused_flush_refuses_waiting_req_holding_kv(self):
         """A PD-decode request whose KV has arrived waits holding its request

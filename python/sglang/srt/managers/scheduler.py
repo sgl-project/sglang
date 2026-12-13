@@ -7066,6 +7066,10 @@ class Scheduler(
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
             return True
+        # During a control drain another slot's result may still own live rows
+        # in last_mbs, even after the send slots have been cleared.
+        if self.prefill_launched_reqs or self.running_reqs:
+            return False
         return all(x.is_empty() for x in self.running_mbs) and all(
             mb is None or mb.is_empty() for mb in self.mbs
         )
