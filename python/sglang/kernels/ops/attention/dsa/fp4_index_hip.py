@@ -390,28 +390,6 @@ def front_covered(
     )
 
 
-def _check_front_tensors(key, norm, loc, k_payload, k_scale, query, gate) -> None:
-    if k_payload.shape[0] != k_scale.shape[0]:
-        raise ValueError(
-            f"k_payload pages ({k_payload.shape[0]}) and k_scale pages "
-            f"({k_scale.shape[0]}) must match"
-        )
-    device = query.device
-    assert query.is_cuda and all(
-        t.device == device for t in (key, *norm, loc, k_payload, k_scale, gate)
-    )
-    assert key.dtype == query.dtype == gate.dtype == torch.bfloat16
-    assert key.ndim == 2 and key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
-    assert loc.ndim == 1
-    assert loc.dtype in (torch.int32, torch.int64)
-    assert k_payload.dtype == k_scale.dtype == torch.uint8
-    assert k_payload.is_contiguous() and k_scale.is_contiguous()
-    assert k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
-    assert k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
-    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
-    assert gate.shape == query.shape[:2] and gate.stride(-1) == 1
-
-
 def front_operands_covered(
     *,
     key: torch.Tensor,
@@ -535,11 +513,22 @@ def indexer_fp4_front_prenorm(
     DCP ownership independently of the index keys, byte for byte as
     set_mla_kv_buffer_fp8_ds_mla_triton; ``mla_rows.stored`` is then set.
     """
+    if k_payload.shape[0] != k_scale.shape[0]:
+        raise ValueError(
+            f"k_payload pages ({k_payload.shape[0]}) and k_scale pages "
+            f"({k_scale.shape[0]}) must match"
+        )
+    assert front_operands_covered(
+        key=key,
+        norm_weight=norm_weight,
+        norm_bias=norm_bias,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        loc=loc,
+        query=query,
+        gate=gate,
+    ), "operands not covered by indexer_fp4_front_prenorm"
     tokens, heads, _ = query.shape
-    assert front_covered(heads, norm_weight, norm_bias), heads
-    _check_front_tensors(
-        key, (norm_weight, norm_bias), loc, k_payload, k_scale, query, gate
-    )
     if k_dcp_world_size < 1 or not (0 <= k_dcp_rank < k_dcp_world_size):
         raise ValueError(
             f"invalid k_dcp rank/world: rank={k_dcp_rank}, world={k_dcp_world_size}"

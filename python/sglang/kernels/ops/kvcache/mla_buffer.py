@@ -529,6 +529,18 @@ def set_mla_kv_buffer_fp8_ds_mla_covered(
     )
 
 
+# Rows up to which the one-launch writer beats quantize + scatter on MI355X when
+# every row is stored: with cold buffers it ties at 4096 rows and loses from 8192.
+FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS = 2048
+
+
+def set_mla_kv_buffer_fp8_ds_mla_faster(rows: int, dcp_world_size: int) -> bool:
+    """Whether set_mla_kv_buffer_fp8_ds_mla_triton beats quantize + scatter: at
+    every size on a DCP rank, which quantizes only the rows it owns, and up to
+    FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS rows otherwise."""
+    return dcp_world_size > 1 or rows <= FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS
+
+
 def set_mla_kv_buffer_fp8_ds_mla_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,

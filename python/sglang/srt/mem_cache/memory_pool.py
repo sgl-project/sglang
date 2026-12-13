@@ -51,6 +51,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
     set_mla_kv_buffer_fp8_ds_mla_covered,
+    set_mla_kv_buffer_fp8_ds_mla_faster,
     set_mla_kv_buffer_fp8_ds_mla_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -5630,6 +5631,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 and cache_k_rope is not None
                 and set_mla_kv_buffer_fp8_ds_mla_covered(
                     dst_buffer, cache_k_nope, cache_k_rope
+                )
+                and set_mla_kv_buffer_fp8_ds_mla_faster(
+                    loc.numel(), self.fp8_ds_mla_write_dcp()[0]
                 )
             ):
                 world, rank = self.fp8_ds_mla_write_dcp()

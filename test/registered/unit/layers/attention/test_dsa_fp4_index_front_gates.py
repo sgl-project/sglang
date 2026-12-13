@@ -313,7 +313,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
         )
         with (
-            patch.object(fp4_index_hip, "_check_front_tensors", lambda *a, **k: None),
+            patch.object(fp4_index_hip, "front_operands_covered", lambda **k: True),
             patch.object(
                 fp4_index_hip, "_fp4_k_norm_store_and_q_head_gate_kernel", MagicMock()
             ),
@@ -335,17 +335,17 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         self.assertFalse(short_mla.stored)
         # Mismatched payload/scale page counts must fail before launch.
         with self.assertRaisesRegex(ValueError, "pages"):
-            fp4_index_hip._check_front_tensors(
-                torch.zeros(1, 128, dtype=torch.bfloat16),
-                (
-                    torch.ones(128, dtype=torch.float32),
-                    torch.zeros(128, dtype=torch.float32),
-                ),
-                torch.tensor([0], dtype=torch.int64),
-                torch.zeros(2, 4096, dtype=torch.uint8),
-                torch.zeros(1, 256, dtype=torch.uint8),
-                torch.zeros(1, 64, 128, dtype=torch.bfloat16),
-                torch.zeros(1, 64, dtype=torch.bfloat16),
+            fp4_index_hip.indexer_fp4_front_prenorm(
+                key=torch.zeros(1, 128, dtype=torch.bfloat16),
+                norm_weight=torch.ones(128, dtype=torch.float32),
+                norm_bias=torch.zeros(128, dtype=torch.float32),
+                norm_eps=1e-6,
+                k_payload=torch.zeros(2, 4096, dtype=torch.uint8),
+                k_scale=torch.zeros(1, 256, dtype=torch.uint8),
+                loc=torch.tensor([0], dtype=torch.int64),
+                query=torch.zeros(1, 64, 128, dtype=torch.bfloat16),
+                gate=torch.zeros(1, 64, dtype=torch.bfloat16),
+                softmax_scale=0.1,
             )
 
 

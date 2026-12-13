@@ -262,7 +262,7 @@ def _quantize_k_cache_fast_separate(
 @triton.jit
 def fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0: tl.constexpr):
     """(clamped y / scale, scale) of one fp32 128-wide NoPE tile of an fp8_ds_mla row."""
-    # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
+    # no eps floor on the scale: the reference implementation has none
     y_s = tl.max(tl.abs(y)) / FP8_MAX
     if SCALE_UE8M0:
         # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
