@@ -36,43 +36,52 @@ def _v0_kernel(
     QK_NOPE: tl.constexpr,
     QK_ROPE: tl.constexpr,
     V_HEAD: tl.constexpr,
+    BLOCK_NOPE: tl.constexpr,
+    BLOCK_ROPE: tl.constexpr,
+    BLOCK_V: tl.constexpr,
     FP8_DTYPE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
     BLOCK_S: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    pid_s = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    t_idx = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    pid_s = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    t_idx = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
     t_mask = t_idx < s_total
-    nope_idx = tl.arange(0, QK_NOPE)
-    rope_idx = tl.arange(0, QK_ROPE)
-    v_idx = tl.arange(0, V_HEAD)
+    nope_idx = tl.arange(0, BLOCK_NOPE)
+    rope_idx = tl.arange(0, BLOCK_ROPE)
+    v_idx = tl.arange(0, BLOCK_V)
+    nope_mask = t_mask[:, None] & (nope_idx[None, :] < QK_NOPE)
+    rope_mask = t_mask[:, None] & (rope_idx[None, :] < QK_ROPE)
+    v_mask = t_mask[:, None] & (v_idx[None, :] < V_HEAD)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     nope_off = (
         t_idx[:, None] * k_nope_stride_t + pid_h * k_nope_stride_h + nope_idx[None, :]
     )
-    k_nope = tl.load(k_nope_ptr + nope_off, mask=t_mask[:, None])
+    k_nope = tl.load(k_nope_ptr + nope_off, mask=nope_mask, other=0.0)
     pe_off = t_idx[:, None] * k_pe_stride_t + rope_idx[None, :]
-    k_pe = tl.load(k_pe_ptr + pe_off, mask=t_mask[:, None])
+    k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask, other=0.0)
     v_off = t_idx[:, None] * v_stride_t + pid_h * v_stride_h + v_idx[None, :]
-    v = tl.load(v_ptr + v_off, mask=t_mask[:, None])
-    k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
-    k_out_base = t_idx[:, None] * k_out_stride_t + pid_h * k_out_stride_h
-    tl.store(
-        k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=t_mask[:, None]
+    v = tl.load(v_ptr + v_off, mask=v_mask, other=0.0)
+    k_nope_fp8 = tl.clamp(k_nope.to(tl.float32) * k_scale_inv, -FP8_MAX, FP8_MAX).to(
+        FP8_DTYPE
     )
+    k_pe_fp8 = tl.clamp(k_pe.to(tl.float32) * k_scale_inv, -FP8_MAX, FP8_MAX).to(
+        FP8_DTYPE
+    )
+    v_fp8 = tl.clamp(v.to(tl.float32) * v_scale_inv, -FP8_MAX, FP8_MAX).to(FP8_DTYPE)
+    k_out_base = t_idx[:, None] * k_out_stride_t + pid_h * k_out_stride_h
+    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
         k_out_ptr + k_out_base + QK_NOPE + rope_idx[None, :],
         k_pe_fp8,
-        mask=t_mask[:, None],
+        mask=rope_mask,
     )
     v_out_off = (
         t_idx[:, None] * v_out_stride_t + pid_h * v_out_stride_h + v_idx[None, :]
     )
-    tl.store(v_out_ptr + v_out_off, v_fp8, mask=t_mask[:, None])
+    tl.store(v_out_ptr + v_out_off, v_fp8, mask=v_mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -100,47 +109,58 @@ def _v1_flat_kernel(
     QK_NOPE: tl.constexpr,
     QK_ROPE: tl.constexpr,
     V_HEAD: tl.constexpr,
+    BLOCK_NOPE: tl.constexpr,
+    BLOCK_ROPE: tl.constexpr,
+    BLOCK_V: tl.constexpr,
     FP8_DTYPE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    pid = tl.program_id(0)
-    pair_idx = pid * BLOCK + tl.arange(0, BLOCK)
-    total = s_total * num_heads
+    pid = tl.program_id(0).to(tl.int64)
+    pair_idx = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    total = s_total.to(tl.int64) * num_heads.to(tl.int64)
     mask = pair_idx < total
     t_idx = pair_idx // num_heads
     h_idx = pair_idx % num_heads
-    nope_idx = tl.arange(0, QK_NOPE)
-    rope_idx = tl.arange(0, QK_ROPE)
-    v_idx_ = tl.arange(0, V_HEAD)
+    nope_idx = tl.arange(0, BLOCK_NOPE)
+    rope_idx = tl.arange(0, BLOCK_ROPE)
+    v_idx_ = tl.arange(0, BLOCK_V)
+    nope_mask = mask[:, None] & (nope_idx[None, :] < QK_NOPE)
+    rope_mask = mask[:, None] & (rope_idx[None, :] < QK_ROPE)
+    v_mask = mask[:, None] & (v_idx_[None, :] < V_HEAD)
     nope_off = (
         t_idx[:, None] * k_nope_stride_t
         + h_idx[:, None] * k_nope_stride_h
         + nope_idx[None, :]
     )
-    k_nope = tl.load(k_nope_ptr + nope_off, mask=mask[:, None])
+    k_nope = tl.load(k_nope_ptr + nope_off, mask=nope_mask, other=0.0)
     pe_off = t_idx[:, None] * k_pe_stride_t + rope_idx[None, :]
-    k_pe = tl.load(k_pe_ptr + pe_off, mask=mask[:, None])
+    k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask, other=0.0)
     v_off = t_idx[:, None] * v_stride_t + h_idx[:, None] * v_stride_h + v_idx_[None, :]
-    v = tl.load(v_ptr + v_off, mask=mask[:, None])
-    k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
+    v = tl.load(v_ptr + v_off, mask=v_mask, other=0.0)
+    k_nope_fp8 = tl.clamp(k_nope.to(tl.float32) * k_scale_inv, -FP8_MAX, FP8_MAX).to(
+        FP8_DTYPE
+    )
+    k_pe_fp8 = tl.clamp(k_pe.to(tl.float32) * k_scale_inv, -FP8_MAX, FP8_MAX).to(
+        FP8_DTYPE
+    )
+    v_fp8 = tl.clamp(v.to(tl.float32) * v_scale_inv, -FP8_MAX, FP8_MAX).to(FP8_DTYPE)
     k_out_base = t_idx[:, None] * k_out_stride_t + h_idx[:, None] * k_out_stride_h
-    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=mask[:, None])
+    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
         k_out_ptr + k_out_base + QK_NOPE + rope_idx[None, :],
         k_pe_fp8,
-        mask=mask[:, None],
+        mask=rope_mask,
     )
     v_out_off = (
         t_idx[:, None] * v_out_stride_t
         + h_idx[:, None] * v_out_stride_h
         + v_idx_[None, :]
     )
-    tl.store(v_out_ptr + v_out_off, v_fp8, mask=mask[:, None])
+    tl.store(v_out_ptr + v_out_off, v_fp8, mask=v_mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -218,13 +238,37 @@ def mla_kv_pack_quantize_fp8(
         k_out = torch.empty(
             (s, num_heads, qk_nope + qk_rope), dtype=fp8_dtype, device=k_nope.device
         )
+    else:
+        assert k_out.shape == (s, num_heads, qk_nope + qk_rope), (
+            f"k_out shape {tuple(k_out.shape)} mismatches expected {(s, num_heads, qk_nope + qk_rope)}"
+        )
+        assert k_out.dtype == fp8_dtype, (
+            f"k_out dtype {k_out.dtype} mismatches fp8_dtype {fp8_dtype}"
+        )
+        assert k_out.stride(-1) == 1, "k_out must have stride-1 inner dim"
+
     if v_out is None:
         v_out = torch.empty((s, num_heads, v_head), dtype=fp8_dtype, device=v.device)
+    else:
+        assert v_out.shape == (s, num_heads, v_head), (
+            f"v_out shape {tuple(v_out.shape)} mismatches expected {(s, num_heads, v_head)}"
+        )
+        assert v_out.dtype == fp8_dtype, (
+            f"v_out dtype {v_out.dtype} mismatches fp8_dtype {fp8_dtype}"
+        )
+        assert v_out.stride(-1) == 1, "v_out must have stride-1 inner dim"
+
+    if s == 0 or num_heads == 0:
+        return k_out, v_out
 
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
 
     fp8_tl_dtype = _FP8_DTYPE_MAP[fp8_dtype]
+    fp8_max = float(torch.finfo(fp8_dtype).max)
+    block_nope = triton.next_power_of_2(qk_nope)
+    block_rope = triton.next_power_of_2(qk_rope)
+    block_v = triton.next_power_of_2(v_head)
     kernel_choice, cfg = _pick_kernel(s, num_heads)
     extra = {"launch_pdl": True} if enable_pdl else {}
 
@@ -252,7 +296,11 @@ def mla_kv_pack_quantize_fp8(
             QK_NOPE=qk_nope,
             QK_ROPE=qk_rope,
             V_HEAD=v_head,
+            BLOCK_NOPE=block_nope,
+            BLOCK_ROPE=block_rope,
+            BLOCK_V=block_v,
             FP8_DTYPE=fp8_tl_dtype,
+            FP8_MAX=fp8_max,
             BLOCK_S=block_s,
             ENABLE_PDL=enable_pdl,
             num_warps=cfg["num_warps"],
@@ -285,7 +333,11 @@ def mla_kv_pack_quantize_fp8(
             QK_NOPE=qk_nope,
             QK_ROPE=qk_rope,
             V_HEAD=v_head,
+            BLOCK_NOPE=block_nope,
+            BLOCK_ROPE=block_rope,
+            BLOCK_V=block_v,
             FP8_DTYPE=fp8_tl_dtype,
+            FP8_MAX=fp8_max,
             BLOCK=block,
             ENABLE_PDL=enable_pdl,
             num_warps=cfg["num_warps"],
