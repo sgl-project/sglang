@@ -2488,3 +2488,28 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
         processor.prebuild_logits_gatherer(shard_width=shard_width, dtype=dtype)
         for processor in processors
     )
+
+
+def prewarm_lm_head(model: nn.Module, *, dtype: torch.dtype) -> int:
+    """Run the lm_head GEMM once on a zero row outside any graph; returns how many ran.
+    Its first eager call otherwise pays cuBLAS's first-use setup."""
+    processors = [
+        module for module in model.modules() if isinstance(module, LogitsProcessor)
+    ]
+    heads = [module for module in model.modules() if isinstance(module, ParallelLMHead)]
+    if not heads:
+        # Tied word embeddings project through the input embedding.
+        heads = [
+            module
+            for module in model.modules()
+            if isinstance(module, VocabParallelEmbedding)
+        ]
+    if not processors or not heads:
+        return 0
+    hidden = torch.zeros(
+        (1, heads[0].embedding_dim),
+        dtype=dtype,
+        device=next(heads[0].parameters()).device,
+    )
+    processors[0]._compute_lm_head(hidden, heads[0])
+    return 1

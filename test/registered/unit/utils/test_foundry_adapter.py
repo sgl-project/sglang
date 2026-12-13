@@ -174,6 +174,23 @@ def _drive(adapter, body=lambda: None):
     return replayed, captured
 
 
+def _lm_head_model(*, gatherer_pending):
+    # One LogitsProcessor and one unpadded 8 x 4 lm_head of a single rank.
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+    with published_topology():
+        head = ParallelLMHead(8, 4, padding_size=1, enable_tp=False)
+        processor = LogitsProcessor(SimpleNamespace(vocab_size=8))
+    processor._logits_gatherer = mock.Mock(
+        prebuild_pending=gatherer_pending, prebuild=mock.Mock(return_value=True)
+    )
+    model = nn.Module()
+    model.lm_head = head
+    model.logits_processor = processor
+    return model
+
+
 class TestFoundryAdapter(CustomTestCase):
     def test_noop_without_the_flag(self):
         with mock.patch.object(foundry_adapter, "_active", foundry_adapter._NOOP):
@@ -350,6 +367,47 @@ class TestFoundryAdapter(CustomTestCase):
                     shape_key="key", forward_fn=None, pool="pool", stream="stream"
                 )
             self.assertTrue(adapter.enabled)
+
+    def test_first_request_state_is_built_only_with_the_flag(self):
+        """LOAD runs no forward before the first request: the draft's lazy logits
+        all-gather and the lm_head GEMM are built after the graphs; without the flag, nothing."""
+        from sglang.srt.layers import logits_processor
+        from sglang.srt.model_executor.model_runner_components.capture_state import (
+            prepare_first_request_state,
+        )
+
+        for mode in (None, "load"):
+            with self.subTest(mode=mode):
+                target = _lm_head_model(gatherer_pending=False)
+                draft = _lm_head_model(gatherer_pending=True)
+                with (
+                    _installed(_fake_api()),
+                    mock.patch.object(
+                        logits_processor, "lm_head_vp_group", return_value=None
+                    ),
+                    mock.patch.object(
+                        logits_processor.LogitsProcessor, "_compute_lm_head"
+                    ) as lm_head_gemm,
+                ):
+                    activate_foundry(_sa(mode))
+                    prepare_first_request_state(
+                        model=target,
+                        dtype=torch.bfloat16,
+                        draft_runners=(
+                            SimpleNamespace(model=draft, dtype=torch.bfloat16),
+                        ),
+                        draft_parallel_layout=None,
+                    )
+                draft_prebuild = draft.logits_processor._logits_gatherer.prebuild
+                target.logits_processor._logits_gatherer.prebuild.assert_not_called()
+                if mode is None:
+                    draft_prebuild.assert_not_called()
+                    lm_head_gemm.assert_not_called()
+                else:
+                    draft_prebuild.assert_called_once_with(
+                        hidden_size=8, dtype=torch.bfloat16
+                    )
+                    self.assertEqual(lm_head_gemm.call_count, 2)
 
     def test_muse_spark_sp_workspace_is_torch_size_for_the_largest_shape(self):
         """SAVE captures the largest prefill shape without an eager pass, so the
