@@ -1616,7 +1616,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         self.assertTrue(layout.whole_pages)
         self.assertTrue(plan_bands(plan)[0].copies_whole_units)
         self.assertFalse(host_projects(layout))
-        self.assertTrue(plan.requires_layout_identity())
+        self.assertTrue(plan.uses_new_features())
 
         bundle, _, _ = build_fused_case("plain_mxfp8")
         plan = bundle.storage.plan

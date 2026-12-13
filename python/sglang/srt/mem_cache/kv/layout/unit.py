@@ -18,7 +18,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import PartDecl, RowFamily, sub_pool_name
+from sglang.srt.mem_cache.kv.decl import KV_PART, PartDecl, RowFamily, sub_pool_name
 from sglang.srt.mem_cache.layout.token_major import (
     ROW_ALIGN_BYTES,
     align_entry_bytes,
@@ -514,8 +514,9 @@ def _admitted(parts: Sequence[PartDecl], *, strategy: str) -> Tuple[PartDecl, ..
     """``parts`` in the order ``strategy`` places them, the target's before
     the drafts', each in declaration order, once it admits each of them:
     only the replicated strategy places a part repeated over DCP replicas,
-    a layer-major page holds no draft's part, and a target's K, V and latent
-    rows are whole 16 B units."""
+    a layer-major page holds no draft's part, and the K, V and latent rows of
+    the target's KV part are whole 16 B units. A part kept beside them keeps
+    its families' own alignment, whatever they are named."""
     for part in parts:
         if part.token_replicas != 1 and strategy != REPLICATED:
             raise ValueError(
@@ -527,7 +528,7 @@ def _admitted(parts: Sequence[PartDecl], *, strategy: str) -> Tuple[PartDecl, ..
                 f"a layer-major page holds no draft's rows; {part.owner} "
                 f"declares part {part.name!r}"
             )
-        if part.owner == "target":
+        if part.owner == "target" and part.name == KV_PART:
             _check_row_alignment(
                 sub_pool_name(part.lifetime),
                 **{

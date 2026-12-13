@@ -38,14 +38,23 @@ from sglang.srt.mem_cache.kv.alloc.signals import (
     ReceiveHold,
 )
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
     STATE_PART,
     Region,
+    RowGeometry,
     StateLifetime,
     WindowLifetime,
 )
+from sglang.srt.mem_cache.kv.layout.base import band_units
 from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
 from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-from sglang.srt.mem_cache.kv.layout.unit import KV_FAMILIES, LAYER_MAJOR, UnitLayout
+from sglang.srt.mem_cache.kv.layout.unit import (
+    KV_FAMILIES,
+    LAYER_MAJOR,
+    SLOTS,
+    UnitLayout,
+    rows_view,
+)
 from sglang.srt.mem_cache.kv.memory.host import page_envelope_pair
 from sglang.srt.mem_cache.kv.plan import (
     KVStoragePlan,
@@ -127,13 +136,18 @@ def _consumer(receive: bool) -> Consumer:
 
 def host_projects(layout: UnitLayout) -> bool:
     """Whether host copies of a sub-pool's units may take its view's
-    per-layer projection: every row the units hold is one it copies, the
-    target's K, V or latent rows of a token entry or a state slot's rows. Any
-    other row (a fused draft's, a scale) or a page laid out layer by layer
+    per-layer projection: every row the units hold is one it copies. A
+    state slot's projection copies the target's state rows; a token entry's,
+    the K, V or latent rows of the target's KV part, which it finds by that
+    part's name. Any other row (a fused draft's, a scale, a part of another
+    name whatever its families are called) or a page laid out layer by layer
     needs whole page envelopes."""
+    if layout.strategy == SLOTS:
+        return all(
+            rows.owner == "target" and rows.part == STATE_PART for rows in layout.types
+        )
     return layout.strategy != LAYER_MAJOR and all(
-        rows.owner == "target"
-        and (rows.part == STATE_PART or rows.family in KV_FAMILIES)
+        rows.owner == "target" and rows.part == KV_PART and rows.family in KV_FAMILIES
         for rows in layout.types
     )
 
@@ -854,6 +868,36 @@ class KVStorage:
         """Whether a PD peer that states no layout identity, one that predates
         it, cannot pair (`KVStoragePlan.requires_peer_layout_identity`)."""
         return self._plan.requires_peer_layout_identity()
+
+    def uses_new_features(self) -> bool:
+        """Whether a PD peer or a host store that states no layout identity,
+        one that predates it, cannot share these pages
+        (`KVStoragePlan.uses_new_features`)."""
+        return self._plan.uses_new_features()
+
+    def part_rows(
+        self, sub_pool: str, name: str, owner: str = "target"
+    ) -> torch.Tensor:
+        """``owner``'s rows of part ``name`` in ``sub_pool``, a part of one row
+        family that no view reads (a label, `RowGeometry`): ``(units, rows a
+        unit, *row)`` over every unit of the sub-pool's band, as its unit
+        layout places them (`rows_view`), in any page layout."""
+        part = self._plan.sub_pool(sub_pool).part(name, owner=owner)
+        if not isinstance(part.geometry, RowGeometry):
+            raise ValueError(
+                f"{owner} part {name!r} of sub-pool {sub_pool!r} holds "
+                f"{type(part.geometry).__name__} rows, which its view reads; "
+                "part_rows reads a part of byte rows no view reads"
+            )
+        layout = self._plan.unit_layout(sub_pool)
+        arena = self._allocator.arena
+        return rows_view(
+            raw=arena.raw,
+            layout=layout,
+            rows=layout.rows(part=name, family=part.geometry.family.name, owner=owner),
+            layer=None,
+            pages=band_units(arena, name=sub_pool),
+        )
 
     def envelope_sub_pools(self) -> Tuple[str, ...]:
         """The sub-pools whose host copies must take whole page envelopes,

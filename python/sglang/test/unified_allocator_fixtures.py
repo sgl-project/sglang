@@ -1238,7 +1238,7 @@ def _unit_layout_facts(plan) -> dict:
             for s in plan.owner_first()
         },
         "layout_identity": plan.layout_identity(),
-        "requires_layout_identity": plan.requires_layout_identity(),
+        "requires_layout_identity": plan.uses_new_features(),
     }
 
 
@@ -1294,12 +1294,14 @@ def build_declared_bundle(
     context_len: int = 256,
     speculative_num_draft_tokens: Optional[int] = None,
     layer_major: AbstractSet[str] = frozenset(),
+    parts: Sequence[PartDecl] = (),
     layout_only: bool = False,
 ):
     """Build the unified pool stack for arbitrary declarations, sized by token
     and slot counts, through the plan, sizing and builder production uses;
-    the sub-pools ``layer_major`` names are laid out layer by layer. A build
-    checks its writers as serving does (`check_writers`) unless the caller's
+    the sub-pools ``layer_major`` names are laid out layer by layer, and
+    ``parts`` are kept beside the layers' and the draft's. A build checks its
+    writers as serving does (`check_writers`) unless the caller's
     declarations are an arithmetic shape no writer fills and it says so
     (``layout_only``)."""
     layer_ids = sorted({d.layer_id for d in decls})
@@ -1333,6 +1335,7 @@ def build_declared_bundle(
             ctx=ctx,
             fused_draft=fused_draft,
             layer_major=layer_major,
+            parts=parts,
         )
     )
 

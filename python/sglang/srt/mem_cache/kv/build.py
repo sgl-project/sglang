@@ -419,6 +419,7 @@ def build_unified_pools(
     ctx: UnifiedBuildContext,
     fused_draft: Optional[FusedDraftPlacement] = None,
     layer_major: AbstractSet[str] = frozenset(),
+    parts: Sequence[PartDecl] = (),
 ) -> KVStorage:
     """Declarations -> plan -> sizing -> the unified KV storage."""
     plan = plan_kv_storage(
@@ -427,6 +428,7 @@ def build_unified_pools(
         fused_draft=fused_draft,
         speculative_num_draft_tokens=ctx.speculative_num_draft_tokens,
         layer_major=layer_major,
+        parts=parts,
     )
     sizing = msgspec.structs.replace(
         sizing,

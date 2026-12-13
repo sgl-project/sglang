@@ -14,6 +14,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
 from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import (
+    INDEX_K_PART,
     KV_PART,
     MLAGeometry,
     PartDecl,
@@ -40,6 +41,21 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
     from sglang.srt.mem_cache.kv.memory.arena import KVArena
+
+
+def rank_replicated(layout: UnitLayout) -> bool:
+    """Whether every rank stores the same bytes in ``layout``'s units, so one
+    rank may store their pages for all: each row is a latent (the KV part's
+    ``kv`` rows, the target's or a draft's) or the target's indexer keys and
+    their scales (``index_k``), which every rank computes from replicated
+    weights. Any other row, a fused MHA draft's per-rank K and V heads or a
+    part kept beside them, may differ per rank. A part beyond the target's
+    layers takes neither name (`plan_kv_storage`)."""
+    return all(
+        (rows.part == KV_PART and rows.family == "kv")
+        or (rows.owner == "target" and rows.part == INDEX_K_PART)
+        for rows in layout.types
+    )
 
 
 class MLAView(MLAKVView):
@@ -90,12 +106,7 @@ class MLAView(MLAKVView):
         reason = latent_rows_refusal(geometry, layer_major=False)
         if reason is not None:
             raise ValueError(reason)
-        # A latent (the target's or a draft's) is the same on every rank; any
-        # other row, a fused MHA draft's K and V heads or a part beside the
-        # latents, may differ per rank.
-        self.storage_rank_replicated = all(
-            t.part == KV_PART and t.family == "kv" for t in layout.types
-        )
+        self.storage_rank_replicated = rank_replicated(layout)
         self._arena = arena
         self._sub_pool_name = sub_pool
         page_size = layout.page_size
@@ -363,7 +374,7 @@ class LayerMajorMLAView(MLAView):
         if reason is not None:
             raise ValueError(reason)
         row_format = geometry.row_format
-        self.storage_rank_replicated = True
+        self.storage_rank_replicated = rank_replicated(layout)
         self._arena = arena
         self._sub_pool_name = sub_pool
         page_size = layout.page_size

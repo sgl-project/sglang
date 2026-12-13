@@ -838,6 +838,9 @@ class StaticKVStorage:
     def requires_layout_identity(self) -> bool:
         return False
 
+    def uses_new_features(self) -> bool:
+        return False
+
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
 

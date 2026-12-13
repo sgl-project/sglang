@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     MLAGeometry,
     PartDecl,
+    RowGeometry,
     StateGeometry,
     StateLifetime,
     WindowLifetime,
@@ -387,6 +388,24 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
             )
             for runner in range(len(self.runners))
             if (lanes := self.lanes_for(runner, host))
+        )
+
+    def token_parts(self, *, name: str, geometry: RowGeometry) -> Tuple[PartDecl, ...]:
+        """Part ``name``, one ``geometry`` row per token, for each runner in
+        each token sub-pool it writes lanes in, and nowhere else: a row
+        beside each token the runner keeps there (a draft's label), repeated
+        over the replicas its rows there repeat over. The target's come from
+        its layers (`token_parts`)."""
+        return tuple(
+            msgspec.structs.replace(
+                runner_part,
+                name=name,
+                geometry=geometry,
+                layer_ids=(),
+            )
+            for host in self.hosts()
+            if not isinstance(self.parts[host].geometry, StateGeometry)
+            for runner_part in self.runner_parts(host)
         )
 
     @classmethod

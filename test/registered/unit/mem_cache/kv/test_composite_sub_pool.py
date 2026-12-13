@@ -123,7 +123,9 @@ def _blob_rows(arena, layout, *, pages):
 
 class TestComposition(CustomTestCase):
     def test_a_part_name_names_one_part_in_the_plan(self):
-        """Two sub-pools keeping a part of one name are refused at planning."""
+        """Two sub-pools keeping a part with layers of one name are refused
+        at planning: the router finds such a part by its name. A part of one
+        row per token may (`test_one_more_part`)."""
         decls = [
             KVLayerDecl(
                 layer_id=layer_id,
