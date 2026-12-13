@@ -43,7 +43,8 @@ class TestMooncakePrefillRetractPause(PDDisaggregationServerBase):
             num_attention_heads=1,
             num_key_value_heads=1,
             max_position_embeddings=4096,
-            tie_word_embeddings=True,
+            # Tied random embeddings can make both checkpoints echo the prompt.
+            tie_word_embeddings=False,
         )
         for seed, checkpoint in enumerate((cls.model, cls.new_model)):
             with torch.random.fork_rng(devices=[]):
