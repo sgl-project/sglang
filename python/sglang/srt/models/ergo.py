@@ -32,6 +32,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
+from sglang.srt.layers.communication import ergo_seq_parallel as _sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ergo_mega_moe import (
@@ -123,19 +124,39 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        # Sequence-parallel extends (ergo_seq_parallel.py), decided once per server.
+        self.seq_parallel = _sp.seq_parallel_requested()
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
-        x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
-        res = x.float()
+        n = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
+        sp = self._seq_shard(forward_batch, n)
+        res = self._embed(input_ids, input_embeds, sp)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         aux = []
         for lid, layer in enumerate(self.layers):
-            res, hidden = layer(res, hidden, next_norms[lid], positions, forward_batch)
+            res, hidden = layer(
+                res, hidden, next_norms[lid], positions, forward_batch, sp
+            )
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
+        if sp is not None:
+            # Every token's outputs: the LM head and the draft read all of them.
+            return sp.gather_outputs(hidden, aux)
         return hidden, aux or None
+
+    def _seq_shard(self, forward_batch, num_tokens: int) -> _sp.SeqShard | None:
+        """This pass's rows under a sequence-parallel extend, else None."""
+        if not self.seq_parallel:
+            return None
+        return _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
+
+    def _embed(self, input_ids, input_embeds, sp) -> torch.Tensor:
+        """The fp32 residual stream's first rows: this rank's rows under `sp`,
+        else every token."""
+        x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
+        return x.float() if sp is None else sp.shard(x.float())
 
 
 class ErgoForCausalLM(nn.Module):
@@ -248,11 +269,13 @@ class ErgoBlock(nn.Module):
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
 
-    def forward(self, res, x, next_norm, pos, fb):
+    def forward(self, res, x, next_norm, pos, fb, sp=None):
+        # With `sp` (a sequence-parallel extend), res, x and both outputs hold
+        # this rank's rows only.
         an, ar = self.post_attention_norm, self.post_attention_residual
-        res, ffn_in = _blend(self.attention(x, pos, fb), res, an, ar, self.ffn_norm)
+        res, ffn_in = _blend(self.attention(x, pos, fb, sp), res, an, ar, self.ffn_norm)
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
-        return _blend(self.feed_forward(ffn_in, fb), res, fn, fr, next_norm)
+        return _blend(self.feed_forward(ffn_in, fb, sp), res, fn, fr, next_norm)
 
 
 # SGLANG_ERGO_FUSE_QK_NORM: the q and k head norms read the strided QKV output in
@@ -305,16 +328,16 @@ class ErgoAttention(nn.Module):
         a_kw["prefix"] = add_prefix("attn", prefix)
         self.attn = RadixAttention(q.num_heads, hd, hd**-0.5 * g_scale, **a_kw)
 
-    def forward(self, hidden_states, positions, forward_batch) -> torch.Tensor:
+    def forward(self, hidden_states, positions, forward_batch, sp=None):
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
-        if _QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV:
+        if sp is None and _QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV:
             q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
                 return self.wo(out)[0]
-        qkv, _ = self.wqkv(hidden_states)
+        qkv = self._project_qkv(hidden_states, sp)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
             _PREFILL_QK_ROPE_KV
@@ -328,12 +351,12 @@ class ErgoAttention(nn.Module):
             q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out)[0]
+                return self._project_out(out, sp)
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out)[0]
+                return self._project_out(out, sp)
         if _FUSE_QK_NORM:
             qn, kn = self.q_norm, self.k_norm
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -351,7 +374,22 @@ class ErgoAttention(nn.Module):
             q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
-        return self.wo(self.attn(q, k, v, forward_batch))[0]
+        return self._project_out(self.attn(q, k, v, forward_batch), sp)
+
+    def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
+        """wqkv of every token of the pass. Under a sequence-parallel extend
+        `hidden_states` is this rank's rows: the heads in between see every
+        token, so the rows are gathered first."""
+        if sp is not None:
+            hidden_states = sp.gather(hidden_states)[: sp.num_tokens]
+        return self.wqkv(hidden_states)[0]
+
+    def _project_out(self, attn_out, sp) -> torch.Tensor:
+        """wo summed over TP; under a sequence-parallel extend, this rank's
+        rows of that sum (reduce-scattered instead of all-reduced)."""
+        if sp is not None:
+            return sp.row_parallel(self.wo, attn_out)
+        return self.wo(attn_out)[0]
 
     def _fused_kv_write_target(self, forward_batch, extend: bool = False):
         """The backend's fused K/V store target for this layer, or None when it has
@@ -587,11 +625,16 @@ class ErgoDenseFeedForward(nn.Module):
         dn = {"prefix": add_prefix("down", prefix), "use_dp_attention_reduce": True}
         self.down, self._gated = _lin.RowParallelLinear(d, h, **dn, **kw), gated
 
-    def forward(self, hidden_states, forward_batch) -> torch.Tensor:
+    def forward(self, hidden_states, forward_batch, sp=None) -> torch.Tensor:
+        # Sequence-parallel extend: every token in, this rank's rows out.
+        if sp is not None:
+            hidden_states = sp.gather(hidden_states)
         if self._gated:
             up, gate = self.up_gate(hidden_states)[0].chunk(2, dim=-1)
-            return self.down(up * F.silu(gate))[0]
-        return self.down(relu2(self.up(hidden_states)[0], fast_math=False))[0]
+            act = up * F.silu(gate)
+        else:
+            act = relu2(self.up(hidden_states)[0], fast_math=False)
+        return self.down(act)[0] if sp is None else sp.row_parallel(self.down, act)
 
 
 class ErgoMoEFeedForward(nn.Module):
@@ -674,7 +717,9 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
-    def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, fb, sp=None) -> torch.Tensor:
+        if sp is not None:
+            return self._seq_parallel_forward(x, sp)
         if self.use_mega_moe:
             return self._mega_moe_forward(x, fb)
         if self.allreduce_ep:
@@ -795,6 +840,43 @@ class ErgoMoEFeedForward(nn.Module):
         """The MegaMoE symmetric buffer; `allocate_mega_moe_buffers` creates it
         before the KV cache is sized."""
         return get_ergo_mega_moe_buffer(self)
+
+    def _seq_parallel_forward(self, x: torch.Tensor, sp) -> torch.Tensor:
+        """`forward` of this rank's rows of a sequence-parallel extend pass."""
+        sh, routed = self.seq_parallel_parts(x, sp)
+        sh_sc = self.shared_expert_output_norm.scale
+        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
+        return (routed.float() + sh_n.float()).to(x.dtype)
+
+    def seq_parallel_parts(self, x: torch.Tensor, sp):
+        """The shared expert's output before its norm and the routed experts'
+        sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
+        # The TP-sharded shared expert and all-reduce EP's experts see every token.
+        all_rows = (
+            sp.gather(x) if self.shard_shared_expert or self.allreduce_ep else None
+        )
+        if self.shard_shared_expert:
+            # Sharded along the intermediate dim: its partial sums are
+            # reduce-scattered onto the rows.
+            sh, _ = self.shared_up_proj(all_rows)
+            sh = sp.row_parallel(self.shared_down_proj, relu2(sh, fast_math=False))
+        else:
+            sh, _ = self.shared_up_proj(x)
+            sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+        return sh, self._seq_parallel_routed(x, all_rows, sp)
+
+    def _seq_parallel_routed(self, x, all_rows, sp) -> torch.Tensor:
+        """The routed experts' sum on this rank's rows, [rows, h] (padding rows
+        zero). `x`: this rank's rows; `all_rows`: every rank's (all-reduce EP)."""
+        if self.allreduce_ep:
+            # Every rank runs its own experts on every token; the partial sums
+            # are reduce-scattered onto the rows instead of all-reduced.
+            return sp.reduce_scatter(
+                self._run_routed_experts(all_rows[: sp.num_tokens])
+            )
+        # An all-to-all backend routes this rank's rows, the slice the replicated
+        # path routes, and keeps the result: nothing to gather.
+        return sp.pad_rows(self._run_routed_experts(x[: sp.num_real_rows]))
 
     def _run_routed_experts(self, x: torch.Tensor, out=None, side=None) -> torch.Tensor:
         # out: [num_tokens, hidden] storage for the result, when given. side: the

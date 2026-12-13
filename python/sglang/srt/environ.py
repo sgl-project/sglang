@@ -3118,6 +3118,26 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Ergo sequence-parallel extend (layers/communication/ergo_seq_parallel.py)
+    # ===================================================================
+    # Sequence-parallel extend under attention TP: the fp32 residual stream and
+    # its norms stay on each rank's ceil(T / tp) token rows, the attention and
+    # shared-expert row-parallel outputs are reduce-scattered onto them instead
+    # of all-reduced, the column-parallel inputs are all-gathered from them, and
+    # each rank routes its own rows (no routed all-gather; under all-reduce EP
+    # the routed partial sums are reduce-scattered). Not bit-exact with the
+    # all-reduce path. EXTEND passes of at least ..._MIN_TOKENS tokens only;
+    # decode, target verify, mixed batches, DP attention and CUDA graphs are
+    # unchanged.
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL = EnvBool(False)
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # The sequence-parallel extend above (same MIN_TOKENS) under
+    # --moe-a2a-backend megamoe: each rank's MegaMoE launch takes and returns its
+    # own rows, with no broadcast of the routed output to every rank. Without it,
+    # megamoe extends stay replicated whatever SGLANG_ERGO_PREFILL_SEQ_PARALLEL is.
+    SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL = EnvBool(False)
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
