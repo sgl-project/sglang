@@ -59,9 +59,6 @@ class RequestRetirer:
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
-        # Called before PD retraction backs up KV/state to host (e.g. materialize
-        # fused-accept SSM checkpoints into `temporal`).
-        self.before_retract_backup: Optional[Callable[[Req], None]] = None
 
     def abort(
         self,
@@ -142,8 +139,6 @@ class RequestRetirer:
         if get_disagg().disaggregation_mode != "decode":
             resumable = req.resumable_by_reprefill
         elif offload_kv:
-            if self.before_retract_backup is not None:
-                self.before_retract_backup(req)
             resumable = backup_kv_cache(
                 req,
                 self.tree_cache,

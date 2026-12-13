@@ -416,9 +416,9 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 self._verify(cute, layers, batch, rounds[1])
             self.assertEqual(run_eager.call_count, 0)
 
-    def test_triton_fused_accept_matches_scatter_and_pd_stage_flush(self):
+    def test_triton_fused_accept_matches_scatter_and_cuda_graph_replay(self):
         """Multi-round Triton fused-accept (flat zero-copy view + CUDA graph
-        replay + PD stage/flush) matches ordinary scatter commit bit-exactly."""
+        replay + PD stage) matches ordinary scatter commit bit-exactly."""
         steps = 4
         layers, initial, _, _, rounds = self._make_case(
             batch_size=4, heads=2, v_heads=4, lower_bound=-5.0
@@ -452,7 +452,8 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
             backend._hip_chain_verify_fn = None
             backend.forward_metadata.request_rows = rows_r0.clone()
             backend.forward_metadata.mamba_cache_indices = slots_r0.clone()
-            backend.forward_metadata.fused_accept_triton_indices = None
+            backend.forward_metadata.fused_accept_state_indices = None
+            backend.forward_metadata.verify_state_indices = None
             backend.verify_intermediate_state_indices = torch.arange(
                 4, device="cuda", dtype=torch.int32
             )
@@ -510,7 +511,8 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         for b in (fa, ref):
             b.forward_metadata.request_rows.copy_(rows_r1)
             b.forward_metadata.mamba_cache_indices.copy_(slots_r1)
-            b.forward_metadata.fused_accept_triton_indices = None
+            b.forward_metadata.fused_accept_state_indices = None
+            b.forward_metadata.verify_state_indices = None
         out_ref_r1 = self._verify(ref, layers, batch, rounds[1])
         fa_state.intermediate_ssm.copy_(saved_ssm)
         fa_state.conv[0].copy_(saved_conv)
@@ -519,14 +521,6 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         for actual, expected in zip(out_fa_graph, out_ref_r1):
             self.assertTrue(
                 torch.equal(actual[:, : 3 * steps], expected[:, : 3 * steps])
-            )
-
-        # Flush accepted round-0 state back into `temporal` (PD retraction path).
-        fa_state.intermediate_ssm.copy_(saved_ssm)
-        fa.flush_fused_accept_requests(torch.tensor([2, 3], device="cuda"))
-        for slot in (5, 2):
-            self.assertTrue(
-                torch.equal(fa_state.temporal[:, slot], ref_state.temporal[:, slot])
             )
 
 

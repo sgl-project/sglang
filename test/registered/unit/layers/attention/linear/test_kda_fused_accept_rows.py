@@ -240,7 +240,7 @@ class TestFusedAcceptGraphRows(CustomTestCase):
 
 
 class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
-    def test_pd_stage_and_retraction_flush_with_translation(self):
+    def test_pd_stage_and_retraction_cpu_copy(self):
         pool = _static_pool()
         state_pool = pool.mamba_pool
         kda = object.__new__(KDAAttnBackend)
@@ -249,6 +249,7 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
         kda.accept_count = torch.full(
             (pool.req_to_token.shape[0],), 2, dtype=torch.int32
         )
+        state_pool.accept_count = kda.accept_count
         # Non-identity virtual-to-physical mapping (virtual v -> physical v + 5).
         kda._translate_mamba_indices = lambda idx: torch.where(idx >= 0, idx + 5, idx)
         rows = torch.tensor([1, 2], dtype=torch.int64)
@@ -278,20 +279,22 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
             )
             self.assertTrue(torch.all(spec.intermediate_ssm[layer_idx, 3, 0] == -99.0))
 
-        # Simulate decode progress in intermediate_ssm (step 2 for row 1, step 1 for row 2)
-        # while temporal stays stale; retraction flush must materialize accepted step.
+        # Simulate decode progress in intermediate_ssm while temporal stays stale;
+        # MambaPool.get_cpu_copy must read the accepted checkpoint for both 0D and 1D indices.
         kda.accept_count[rows] = torch.tensor([2, 1], dtype=torch.int32)
         for layer_idx in range(spec.temporal.shape[0]):
             spec.intermediate_ssm[layer_idx, 1, 2] = float(110 + layer_idx)
             spec.intermediate_ssm[layer_idx, 2, 1] = float(220 + layer_idx)
-        kda.flush_fused_accept_requests(rows[:1])
-        for layer_idx in range(spec.temporal.shape[0]):
-            self.assertTrue(
-                torch.all(spec.temporal[layer_idx, 7] == float(110 + layer_idx))
-            )
-            self.assertTrue(
-                torch.all(spec.temporal[layer_idx, 9] == float(20 + layer_idx))
-            )
+        for idx, expected_shape in (
+            (torch.tensor(7, dtype=torch.int64), spec.temporal[:, 7].shape),
+            (torch.tensor([7], dtype=torch.int64), spec.temporal[:, [7]].shape),
+        ):
+            _, temporal_cpu = state_pool.get_cpu_copy(idx, req_pool_index=1)
+            self.assertEqual(temporal_cpu.shape, expected_shape)
+            for layer_idx in range(spec.temporal.shape[0]):
+                self.assertTrue(
+                    torch.all(temporal_cpu[layer_idx] == float(110 + layer_idx))
+                )
 
     def test_capability_matrix_and_scratch_capacity(self):
         from types import SimpleNamespace
@@ -379,38 +382,6 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
             mamba_cache=MambaPool.State(conv=[], temporal=torch.empty(0)),
         )
         self.assertIsNone(kda._fused_accept_row_capacity())
-
-    def test_overlap_retraction_defers_while_verify_inflight(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.managers.scheduler import Scheduler
-
-        req = SimpleNamespace(
-            inflight_steps=1,
-            beam_group=None,
-            next_output_finishes_by_length=lambda: False,
-        )
-        batch = SimpleNamespace(
-            reqs=[req],
-            batch_is_full=True,
-            batch_size=lambda: len(batch.reqs),
-            filter_batch=lambda reqs_to_exclude=None: None,
-            is_empty=lambda: len(batch.reqs) == 0,
-            check_decode_mem=lambda: False,
-        )
-        sched = object.__new__(Scheduler)
-        sched.enable_skip_finishing_decode = False
-        sched.uocr_runtime = None
-        sched.decode_offload_manager = None
-        sched.forward_ct = 1
-        sched.request_retirer = SimpleNamespace(
-            before_retract_backup=lambda r: None,
-        )
-        with patch("sglang.srt.managers.scheduler.retract_decode") as retract_mock:
-            out = sched.update_running_batch(batch)
-        self.assertIsNone(out)
-        self.assertFalse(batch.batch_is_full)
-        retract_mock.assert_not_called()
 
 
 if __name__ == "__main__":

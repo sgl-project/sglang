@@ -651,6 +651,8 @@ class MambaPool:
     replayssm_is_mamba2 = False
     # Verify scratch rows are batch positions (stable request rows under PP spec).
     verify_scratch_by_request_unit = False
+    # KDA fused-accept per-request accepted-draft count (set by KDAAttnBackend).
+    accept_count: Optional[torch.Tensor] = None
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -1514,15 +1516,32 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
-    def get_cpu_copy(self, indices):
+    def get_cpu_copy(self, indices, req_pool_index: Optional[int] = None):
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
             for conv in self.mamba_cache.conv
         ]
-        temporal_cpu = self.mamba_cache.temporal[:, indices].to(
-            "cpu", non_blocking=True
-        )
+        row_idx = int(req_pool_index) if req_pool_index is not None else -1
+        if (
+            self.accept_count is not None
+            and isinstance(self.mamba_cache, MambaPool.SpeculativeState)
+            and self.mamba_cache.intermediate_ssm is not None
+            and indices.numel() == 1
+            and 0 < row_idx < self.accept_count.shape[0]
+        ):
+            ssm = self.mamba_cache.intermediate_ssm
+            step = max(0, min(int(self.accept_count[row_idx].item()), ssm.shape[2] - 1))
+            row_sel = row_idx if indices.ndim == 0 else slice(row_idx, row_idx + 1)
+            temporal_cpu = ssm[:, row_sel, step].to(
+                dtype=self.mamba_cache.temporal.dtype,
+                device="cpu",
+                non_blocking=True,
+            )
+        else:
+            temporal_cpu = self.mamba_cache.temporal[:, indices].to(
+                "cpu", non_blocking=True
+            )
         siblings_cpu = [s.get_cpu_slots(indices) for s in self._slot_siblings]
         current_platform.synchronize()
         if self._slot_siblings:
@@ -5037,11 +5056,16 @@ class HybridLinearKVPool(KVCache):
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)
         # mamba_pool stores PHYSICAL ids; translate the (unified-pool virtual) ids first.
-        mamba_cpu = (
-            self.mamba_pool.get_cpu_copy(self._mamba_translate(mamba_indices))
-            if mamba_indices is not None
-            else None
-        )
+        if mamba_indices is not None:
+            phys_mamba = self._mamba_translate(mamba_indices)
+            if getattr(self.mamba_pool, "accept_count", None) is not None:
+                mamba_cpu = self.mamba_pool.get_cpu_copy(
+                    phys_mamba, req_pool_index=req_pool_index
+                )
+            else:
+                mamba_cpu = self.mamba_pool.get_cpu_copy(phys_mamba)
+        else:
+            mamba_cpu = None
         return kv_cpu, mamba_cpu
 
     def load_cpu_copy(
