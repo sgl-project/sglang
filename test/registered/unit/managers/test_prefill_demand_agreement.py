@@ -32,13 +32,13 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     StateGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -113,7 +113,7 @@ def _draft_window(window):
                 lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+        lifetimes={"draft_swa": WindowLifetime(window=window)},
     )
 
 
@@ -352,8 +352,8 @@ class TestAdmission(_AdderCase):
         self.assertTrue(self._finish(allocator, req, prefix[-8:], chunk=32))
 
     def test_ignore_eos_admission_selects_the_chunk_as_every_admission(self):
-        """BUG REGRESSION. An ignore-EOS request selects, runs and commits its
-        chunk as any admission does, instead of waiting forever when idle."""
+        """An ignore-EOS request on a window pool selects, runs and commits
+        its chunk as any admission does."""
         commitments = {}
         for ignore_eos in (False, True):
             with self.subTest(ignore_eos=ignore_eos):
