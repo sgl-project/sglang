@@ -20,6 +20,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -232,6 +233,63 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
         self.assertEqual(
             backend.target_verify_metadata[2].max_seq_len_k, backend.max_kv_len
         )
+
+    def test_ragged_verify_padding_respects_captured_query_width(self):
+        """Tier padding must not extend live queries or expose extra KV slots."""
+        backend = self._make_backend(
+            algorithm=SpeculativeAlgorithm.DSPARK,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+            fa_impl_ver=3,
+        )
+        backend.topk = 1
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+        prefix = torch.tensor([10, 20, 30, 40])
+        captured_count = None
+        for live, expected in (
+            ([2, 2, 3, 8], [2, 2, 3, 8]),  # Last live row is full.
+            ([2, 2, 2, 6], [2, 2, 2, 6]),  # Leave the tail uncovered.
+            ([2, 2, 8, 3], [2, 2, 8, 3]),  # Even one extra KV may be stale.
+            ([3, 3, 2, 8], [3, 3, 2, 8]),  # Full bucket.
+            ([2, 2, 3], [2, 2, 3, 8]),  # Cap the dummy row.
+            ([2, 3], [2, 3, 6, 5]),  # Split padding across dummy rows.
+        ):
+            with (
+                self.subTest(live=live),
+                patch.object(backend, "_set_decode_page_metadata") as set_pages,
+            ):
+                # Another graph tier may bind fresh metadata for the same bs.
+                backend._bind_metadata_buffers(
+                    bs=4,
+                    num_tokens=16,
+                    encoder_lens=None,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=object(),
+                    device=prefix.device,
+                )
+                metadata = backend.target_verify_metadata[4]
+                layout = RaggedVerifyLayout.from_verify_lens(
+                    verify_lens_cpu=live, device=prefix.device, grid=[16]
+                )
+                backend._apply_cuda_graph_metadata(
+                    plan=None,
+                    bs=4,
+                    req_pool_indices=torch.arange(4),
+                    seq_lens=prefix,
+                    encoder_lens=None,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=None,
+                    seq_lens_cpu=None,
+                    ragged_verify_layout=layout,
+                )
+                offsets = torch.tensor([0, *expected]).cumsum(0)
+                self.assertEqual(metadata.cu_seqlens_q.tolist(), offsets.tolist())
+                lengths, delta = set_pages.call_args.args[-2:]
+                self.assertEqual((lengths + delta - prefix).tolist(), expected)
+                if captured_count is None:
+                    captured_count = metadata.ragged_verify_num_tokens
+                self.assertIs(metadata.ragged_verify_num_tokens, captured_count)
+                self.assertEqual(captured_count.tolist(), [sum(live)])
 
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
