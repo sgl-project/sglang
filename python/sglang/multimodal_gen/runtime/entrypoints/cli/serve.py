@@ -7,7 +7,10 @@ import os
 from collections.abc import Sequence
 from typing import cast
 
-from sglang.multimodal_gen.apps.webui import run_sgl_diffusion_webui
+from sglang.multimodal_gen.apps.webui import (
+    require_gradio_json_redirect,
+    run_sgl_diffusion_webui,
+)
 from sglang.multimodal_gen.runtime.entrypoints.cli.cli_types import CLISubcommand
 from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
@@ -17,6 +20,7 @@ from sglang.multimodal_gen.runtime.launch_server import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
+from sglang.multimodal_gen.runtime.utils.process import defer_full_gc_for_imports
 
 
 def add_multimodal_gen_serve_args(
@@ -39,11 +43,16 @@ def add_multimodal_gen_serve_args(
 def execute_serve_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None):
     """The entry point for the serve command."""
     # serving default: server-based warmup
-    server_args = ServerArgs.from_cli_args(
-        args,
-        unknown_args,
-        default_args={"warmup_mode": "server"},
-    )
+    with defer_full_gc_for_imports():
+        server_args = ServerArgs.from_cli_args(
+            args,
+            unknown_args,
+            default_args={"warmup_mode": "server"},
+        )
+
+    if server_args.webui:
+        # Before anything launches, so an unsafe install never starts serving.
+        require_gradio_json_redirect()
 
     dispatch_launch(server_args)
 
