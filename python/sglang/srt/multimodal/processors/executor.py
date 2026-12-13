@@ -29,6 +29,14 @@ async def run_media_batch(
         for future in submitted:
             future.cancel()
 
+    def register_submitted(future):
+        submitted.append(future)
+        # An admission worker can submit after cancellation has already walked
+        # the list. Registration runs on the event loop, so the future is either
+        # present for that walk or observes the stop here.
+        if stop.is_set():
+            future.cancel()
+
     def run_if_pending(args):
         nonlocal first_failure
         if stop.is_set():
@@ -45,7 +53,9 @@ async def run_media_batch(
             raise
 
     def run_admitted(executor, args):
-        return executor.submit(run_if_pending, args).result()
+        future = executor.submit(run_if_pending, args)
+        loop.call_soon_threadsafe(register_submitted, future)
+        return future.result()
 
     async def run_one(args):
         if stop.is_set():
@@ -62,7 +72,7 @@ async def run_media_batch(
             future = executor.submit(run_if_pending, args)
         else:
             future = admission_executor.submit(run_admitted, executor, args)
-        submitted.append(future)
+        register_submitted(future)
         return await asyncio.wrap_future(future)
 
     batch = asyncio.gather(
