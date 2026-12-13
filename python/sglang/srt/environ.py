@@ -1546,7 +1546,7 @@ class Envs:
     # Peer transport table of the SM120 MegaMOE kernel (FlashInfer cake config);
     # the default needs a GIN-capable NIC only between GPUs without a peer path.
     SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE = EnvStr("lsa_where_reachable")
-    # SM90 NVFP4 MegaMoE (flashinfer.megamoe) under --moe-a2a-backend megamoe.
+    # SM90 NVFP4 MegaMoE (flashinfer.megamoe) under --moe-a2a-backend flashinfer_megamoe.
     # Builds every fused / split JIT module reachable for the token cap at startup.
     SGLANG_FLASHINFER_MEGAMOE_SM90_PREWARM = EnvBool(True)
     # "auto" (fused for M <= 256 tokens per rank, split above), "fused", or "split".

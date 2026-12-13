@@ -584,7 +584,7 @@ sglang serve \
 
 **SM90 (Hopper) NVFP4 MegaMoE via FlashInfer (Experimental)**
 
-With the NVFP4 hybrid checkpoints (see **NVFP4 Hybrid Checkpoints** above), `--moe-a2a-backend megamoe`
+With the NVFP4 hybrid checkpoints (see **NVFP4 Hybrid Checkpoints** above), `--moe-a2a-backend flashinfer_megamoe`
 on SM90 runs the FlashInfer SM90 NVFP4 MegaMoE kernel (`flashinfer.megamoe`, W4A8: NVFP4
 weights, FP8 activations); the expert tensors are repacked for the kernel at load time.
 It needs FlashInfer 0.7.3 or newer (the kernel is JIT-compiled).
@@ -592,12 +592,11 @@ It needs FlashInfer 0.7.3 or newer (the kernel is JIT-compiled).
 Verified end to end with `nvidia/DeepSeek-V4-Flash-NVFP4` on 8x H200; EPLB is not supported on this path.
 
 ```bash Command
-SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096 \
+SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK=4096 \
 sglang serve \
   --model-path nvidia/DeepSeek-V4-Flash-NVFP4 \
   --tp 8 --attn-dp-size 8 \
-  --moe-a2a-backend megamoe \
-  --disable-shared-experts-fusion \
+  --moe-a2a-backend flashinfer_megamoe \
   --chunked-prefill-size 8192
 ```
 

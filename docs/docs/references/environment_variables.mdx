@@ -385,7 +385,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_FLASHINFER_MEGAMOE_SM90_PREWARM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>SM90 FlashInfer NVFP4 MegaMoE (<code>--moe-a2a-backend megamoe</code> with NVFP4 checkpoints): JIT-compile every fused / split kernel variant reachable under the per-rank token cap at startup, sharded across ranks. Set to <code>false</code> to compile on first use.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>SM90 FlashInfer NVFP4 MegaMoE (<code>--moe-a2a-backend flashinfer_megamoe</code> with ModelOpt NVFP4 checkpoints): JIT-compile every fused / split kernel variant reachable under the per-rank token cap at startup, sharded across ranks. Set to <code>false</code> to compile on first use.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>"true"</code></td>
     </tr>
     <tr>

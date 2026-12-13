@@ -403,10 +403,52 @@ def _nvfp4_megamoe_activation_kwargs(config: MoeRunnerConfig) -> dict[str, Any]:
     raise ValueError("FlashInfer NVFP4 MegaMOE only supports gated SiLU or SiTU.")
 
 
+@dataclass
+class _Sm90Nvfp4MegaLayer:
+    experts: Any
+    buf: Any
+    cap: int
+
+
+def _uses_sm90_nvfp4() -> bool:
+    import sglang.srt.runtime_context as runtime_context
+
+    get_platform = getattr(runtime_context, "get_platform", None)
+    return get_platform is not None and get_platform().is_sm90
+
+
+def _ensure_sm90_nvfp4_layer(layer: FusedMoE) -> _Sm90Nvfp4MegaLayer:
+    mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
+    if mega is not None:
+        return mega
+
+    from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+        get_sm90_fi_nvfp4_symm_buffer,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    cap = _resolve_max_tokens_per_rank()
+    buf = get_sm90_fi_nvfp4_symm_buffer(
+        get_parallel().moe_ep_group.device_group,
+        num_experts=layer.num_experts,
+        cap=cap,
+        top_k=layer.top_k,
+        hidden=layer.hidden_size,
+        intermediate=layer.intermediate_size_per_partition,
+        activation_clamp=layer.moe_runner_config.swiglu_limit,
+    )
+    mega = _Sm90Nvfp4MegaLayer(experts=layer, buf=buf, cap=cap)
+    layer._flashinfer_megamoe_layer = mega
+    return mega
+
+
 def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
     if mega is not None:
         return mega
+
+    if _uses_sm90_nvfp4():
+        return _ensure_sm90_nvfp4_layer(layer)
 
     activation_kwargs = _nvfp4_megamoe_activation_kwargs(layer.moe_runner_config)
     if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
@@ -605,9 +647,33 @@ def make_nvfp4_megamoe_weight_loader(
     return load_weights
 
 
+def _prepare_sm90_nvfp4_weights(layer: FusedMoE) -> None:
+    if (
+        not layer.moe_runner_config.is_gated
+        or layer.moe_runner_config.activation != "silu"
+    ):
+        raise ValueError("FlashInfer SM90 NVFP4 MegaMOE only supports gated SiLU.")
+    if layer.moe_runner_config.apply_router_weight_on_input:
+        raise ValueError(
+            "FlashInfer SM90 NVFP4 MegaMOE does not support routing weights on input."
+        )
+    from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+        build_sm90_fi_nvfp4_mega_moe_experts_weights,
+    )
+
+    _init_flashinfer_megamoe_layer_state(layer)
+    build_sm90_fi_nvfp4_mega_moe_experts_weights(layer)
+    # Allocate the shared symmetric buffer and prewarm JIT modules during load,
+    # before KV cache sizing accounts for remaining HBM.
+    _ensure_sm90_nvfp4_layer(layer)
+
+
 def prepare_nvfp4_moe_weights_for_flashinfer_megamoe(
     layer: FusedMoE,
 ) -> None:
+    if _uses_sm90_nvfp4():
+        _prepare_sm90_nvfp4_weights(layer)
+        return
     use_w4a16 = envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
     # Both NVFP4 modes reload into the same prepared allocations. Preserve the
     # live layer, tuned profiles and pooled workspace owner for CUDA graphs.
@@ -768,8 +834,6 @@ def run_flashinfer_megamoe(
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
     """Run the fused mega kernel and return per-rank outputs (no combine)."""
-    from flashinfer.moe_ep import MoEEpTensors
-
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
     assert isinstance(quant_info, FlashInferMegaMoeQuantInfo), (
@@ -781,6 +845,40 @@ def run_flashinfer_megamoe(
     topk_weights = topk_output.topk_weights
     topk_ids = topk_output.topk_ids
     mega = quant_info.mega
+
+    if isinstance(mega, _Sm90Nvfp4MegaLayer):
+        from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+            run_sm90_fi_nvfp4_mega_routed,
+        )
+
+        num_tokens = x.shape[0]
+        top_k = mega.experts.top_k
+        if num_tokens > 0:
+            ids, wts = topk_ids, topk_weights
+        else:
+            ids = x.new_empty((0, top_k), dtype=torch.int32)
+            wts = x.new_empty((0, top_k), dtype=torch.float32)
+        rsf = (
+            runner_config.routed_scaling_factor
+            if quant_info.apply_routed_scaling_factor
+            and runner_config.routed_scaling_factor is not None
+            else 1.0
+        )
+        y = run_sm90_fi_nvfp4_mega_routed(
+            experts=mega.experts,
+            hidden_states=x,
+            topk_ids=ids,
+            topk_weights=wts,
+            num_tokens=num_tokens,
+            buf=mega.buf,
+            cap=mega.cap,
+            hidden_size=mega.experts.hidden_size,
+            top_k=top_k,
+            routed_scaling_factor=rsf,
+        )
+        return StandardCombineInput(hidden_states=y)
+
+    from flashinfer.moe_ep import MoEEpTensors
 
     t = MoEEpTensors(
         hidden_states=x.to(torch.bfloat16),

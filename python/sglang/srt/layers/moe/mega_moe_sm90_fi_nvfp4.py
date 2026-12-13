@@ -32,10 +32,6 @@ _DISPATCH_GROUP_SIZE = 128
 _MAX_LOCAL_SCALE = 448.0 / 6.0
 
 
-def is_sm90_fi_nvfp4_mega_moe_available(experts) -> bool:
-    return experts._mega_moe_sm90_fi_nvfp4
-
-
 # ---------------------------------------------------------------------------
 # Weights: ModelOpt NVFP4 checkpoint -> flashinfer.megamoe input
 # ---------------------------------------------------------------------------
@@ -95,13 +91,13 @@ def convert_nvfp4_experts_for_fi(w13, s13, g13, w2, s2, g2):
 
 
 def build_sm90_fi_nvfp4_mega_moe_experts_weights(experts) -> None:
-    if experts._mega_moe_weights_built:
+    if getattr(experts, "_mega_moe_sm90_fi_nvfp4", False):
         return
     if get_exec().moe.enable_eplb:
         # The packed weights live outside the expert parameters EPLB rebalances.
         raise ValueError(
-            "SM90 NVFP4 MegaMoE (--moe-a2a-backend megamoe) does not support EPLB; "
-            "disable --enable-eplb."
+            "SM90 NVFP4 MegaMoE (--moe-a2a-backend flashinfer_megamoe) does not "
+            "support EPLB; disable --enable-eplb."
         )
     l1_w, l2_w, l1_g, l2_g = convert_nvfp4_experts_for_fi(
         experts.w13_weight.data,
@@ -197,6 +193,7 @@ def run_sm90_fi_nvfp4_mega_routed(
     num_tokens: int,
     *,
     buf,
+    cap: int,
     hidden_size: int,
     top_k: int,
     routed_scaling_factor: float,
@@ -207,6 +204,11 @@ def run_sm90_fi_nvfp4_mega_routed(
     m = _rank_invariant_tokens(num_tokens)
     if m == 0:
         return hidden_states.new_empty((0, hidden_size))
+    assert m <= cap, (
+        f"FlashInfer SM90 MegaMoE: tokens per rank ({m}) exceeds cap ({cap}); "
+        "raise SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK or lower "
+        "--max-prefill-tokens / --chunked-prefill-size accordingly"
+    )
 
     x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
     ids = topk_ids.to(torch.int32)

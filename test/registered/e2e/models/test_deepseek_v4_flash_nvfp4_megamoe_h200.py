@@ -1,7 +1,7 @@
 """H200 CI: DeepSeek-V4-Flash NVFP4 through the SM90 FlashInfer NVFP4 MegaMoE.
 
 Launches the DeepSeek-V4 cookbook SM90 NVFP4 MegaMoE command (TP=8, DP-attention 8,
-EP=8, --moe-a2a-backend megamoe) and runs decode probes plus a GSM8K gate.
+EP=8, --moe-a2a-backend flashinfer_megamoe) and runs decode probes plus a GSM8K gate.
 
 Registry: weekly, 8x H200
 """
@@ -49,12 +49,11 @@ class TestDSV4FlashNVFP4MegaMoEH200(
                 "--attn-dp-size",
                 "8",
                 "--moe-a2a-backend",
-                "megamoe",
-                "--disable-shared-experts-fusion",
+                "flashinfer_megamoe",
                 "--chunked-prefill-size",
                 "8192",
             ],
-            env={"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "4096"},
+            env={"SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK": "4096"},
         )
 
     @classmethod
