@@ -2828,6 +2828,15 @@ class Envs:
     # before the PDL wait instead of loading the WMMA fragments from global memory
     # (same fragments, same logits).
     SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W = EnvBool(False)
+    # Ergo MoE layers on the all-reduce EP path (no persistent experts), decode / target
+    # verify with the sharded shared expert: the router logits on a side stream forked
+    # at the MoE input, concurrent with the shared expert, joined before top-k. Same
+    # kernel and inputs (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP = EnvBool(False)
+    # With SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP: also run the top-k (sigmoid + bias, the
+    # one-warp route kernel) on that side stream right after the logits, so the main
+    # stream joins at the routed experts with the routes ready (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK = EnvBool(False)
     # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
     # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
     # only the token's local routes, and with the shared expert's partial sums reduced

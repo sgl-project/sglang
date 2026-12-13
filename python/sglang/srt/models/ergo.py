@@ -58,6 +58,12 @@ if envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get() and not _ROUTER_GEMV:
     )
 _ROUTER_GEMV_SLICES_PER_CTA = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA.get()
 _ROUTER_GEMV_STAGE_W = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W.get()
+# SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP (+ _TOPK): all-reduce EP router beside the shared expert.
+_ROUTER_SIDE_STREAM_EP = envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP.get()
+_ROUTER_SIDE_STREAM_EP_TOPK = (
+    _ROUTER_SIDE_STREAM_EP and envs.SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK.get()
+)
+_ROUTER_STREAMS: dict = {}
 # SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: the indexed route finalize reads the dispatcher's
 # expert ids as they are and may write into the all-reduce EP buffer.
 _FUSED_MOE_FINALIZE = envs.SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE.get()
@@ -347,8 +353,13 @@ class ErgoMoEFeedForward(nn.Module):
         pack = self.shard_shared_expert and (
             mode.is_decode_or_idle() or mode.is_target_verify()
         )
+        n = x.shape[0]
+        side = None
+        if pack and n and _ROUTER_SIDE_STREAM_EP and x.is_cuda:
+            tk = self.topk_router if _ROUTER_SIDE_STREAM_EP_TOPK else None
+            side = _SideRouterLogits(x, self.gate_kernel, topk=tk)
         sh, _ = self.shared_up_proj(x)
-        sh, n = relu2(sh, fast_math=False), x.shape[0]
+        sh = relu2(sh, fast_math=False)
         grp = get_parallel().attn_tp_group
         qm = self.shared_down_proj.quant_method
         if pack and n and _FUSED_MOE_FINALIZE and hasattr(qm, "apply_into"):
@@ -358,10 +369,10 @@ class ErgoMoEFeedForward(nn.Module):
             with use_symmetric_memory(grp):
                 buf = x.new_empty((2 * n, x.shape[-1]))
             self.shared_down_proj(sh, skip_all_reduce=True, output_tensor=buf[:n])
-            self._run_routed_experts(x, out=buf[n:])
+            self._run_routed_experts(x, out=buf[n:], side=side)
         else:
             sh, _ = self.shared_down_proj(sh, skip_all_reduce=pack)
-            routed = self._run_routed_experts(x)
+            routed = self._run_routed_experts(x, side=side)
             if pack:
                 with use_symmetric_memory(grp):
                     buf = sh.new_empty((2 * n, sh.shape[-1]))
@@ -378,9 +389,15 @@ class ErgoMoEFeedForward(nn.Module):
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
 
-    def _run_routed_experts(self, x: torch.Tensor, out=None) -> torch.Tensor:
-        # out: [num_tokens, hidden] storage for the result, when given.
-        topk_out = self.topk_router(x, self.compute_router_logits(x))
+    def _run_routed_experts(self, x: torch.Tensor, out=None, side=None) -> torch.Tensor:
+        # out: [num_tokens, hidden] storage for the result, when given. side: the
+        # side-stream router (_SideRouterLogits), joined here.
+        if side is not None:
+            logits, topk_out = side.join()
+        else:
+            logits, topk_out = self.compute_router_logits(x), None
+        if topk_out is None:
+            topk_out = self.topk_router(x, logits)
         disp = self.experts.dispatcher
         d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
         routes = self.experts.run_moe_core(dispatch_output=d_out)
@@ -488,6 +505,49 @@ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
         return res, nn_(res).to(br.dtype)
     bc, rc = blend.branch_coefficient, blend.residual_coefficient
     return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
+
+
+class _SideRouterLogits:
+    """Router logits launched on a side stream forked from the current one; `get`
+    joins the side stream into the current one and returns them. The input the side
+    stream reads (the caller's tensor, or the current stream's contiguous copy of it)
+    is held until `get` and recorded on the side stream, so its memory is not reused
+    before the side stream's read; the logits (and top-k outputs), allocated on the
+    side stream, are recorded on the current one, which reads and frees them after
+    the join. Router launches of successive layers never overlap: each fork follows
+    the previous layer's join."""
+
+    def __init__(self, x: torch.Tensor, gate_kernel: torch.Tensor, topk=None):
+        main = torch.cuda.current_stream(x.device)
+        side = _ROUTER_STREAMS.get(x.device)
+        if side is None:
+            side = _ROUTER_STREAMS[x.device] = torch.cuda.Stream(device=x.device)
+        # A non-contiguous input is copied here on the current stream; only the side
+        # stream reads the copy, so keep it until the join and record it there.
+        x = x.contiguous()
+        side.wait_stream(main)
+        topk_output = None
+        with torch.cuda.stream(side):
+            logits = _router_logits(x, gate_kernel)
+            if topk is not None:
+                # SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK: the routes too.
+                topk_output = topk(x, logits)
+        x.record_stream(side)
+        logits.record_stream(main)
+        for t in topk_output or ():
+            if isinstance(t, torch.Tensor):
+                t.record_stream(main)
+        self._input, self._logits, self._topk_output = x, logits, topk_output
+        self._main, self._side = main, side
+
+    def get(self) -> torch.Tensor:
+        self._main.wait_stream(self._side)
+        self._input = None
+        return self._logits
+
+    def join(self):
+        """Join; the logits and the side stream's top-k output (None without one)."""
+        return self.get(), self._topk_output
 
 
 def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
