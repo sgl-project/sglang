@@ -551,6 +551,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             # A quantized O cannot take the DP padding rows appended below.
             out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
             sm90_prefill_plan=sm90_plan,
+            sm90_prefill_admitted=sm90_plan is not None,
             sm90_prefill_scratch=(
                 self._sm90_prefill_workspace.scratch if sm90_plan is not None else None
             ),
