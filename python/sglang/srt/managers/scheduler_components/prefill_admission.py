@@ -431,15 +431,16 @@ class PrefillAdder:
     ) -> Optional[Dict[str, int]]:
         """Of ``prefix_len``, the window rows a request holds already, by
         window; None for all of them. A turn on a streaming session's record
-        that shares no history leaves the session's tree lock where it is, so
-        only the record's own rows past each window's cursor count."""
+        whose checkpoints stay in the session leaves the session's tree lock
+        where it is, so only the record's own rows past each window's cursor
+        count."""
         session = getattr(self.tree_cache, "session", None)
         windows = getattr(self.memory_budget, "windows", ())
         if (
             not windows
             or session is None
-            or req.shares_history
             or session.borrowed_slot(req) is None
+            or session.checkpoints_into_tree(req)
         ):
             return None
         kv = req.kv
