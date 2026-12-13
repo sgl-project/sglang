@@ -10,7 +10,7 @@ from sglang.kernels.ops.kvcache.hisparse import (
     copy_cache_planned_mla,
     load_cache_to_device_buffer_spec_mla,
 )
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.utils import is_npu, is_xpu, round_up
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -97,7 +97,7 @@ def _make_state(
     device_buffer[hot_locs] = host_cache[:hot_buffer_size].to(DEVICE)
 
     scratch_state = torch.full(
-        (num_reqs + 1, max(4 * num_reqs, 5 * metadata_occurrences)),
+        (num_reqs + 1, max(4 * num_reqs, round_up(5 * metadata_occurrences, 2))),
         -1,
         dtype=torch.int32,
         device=DEVICE,
@@ -476,15 +476,20 @@ class TestHiSparseSpec(CustomTestCase):
         torch.testing.assert_close(out[0, :, -1].to(torch.long), extra_locs)
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
 
-    def test_full_union_overflow_preserves_all_8192_outputs(self) -> None:
+    def test_full_union_overflow_preserves_all_outputs(self) -> None:
+        # KPool tails also exercise collisions in a full non-power-of-two table.
+        for num_steps, top_k in ((4, 2048), (3, 2051)):
+            with self.subTest(num_steps=num_steps, top_k=top_k):
+                self._check_full_union_overflow(num_steps, top_k)
+
+    def _check_full_union_overflow(self, num_steps: int, top_k: int) -> None:
         hot_size, page_size = 4096, 64
-        num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         state = _make_state(
             num_reqs=1,
             hot_buffer_size=hot_size,
             page_size=page_size,
-            scratch_size=total_occurrences - hot_size,
+            scratch_size=round_up(total_occurrences - hot_size, page_size),
             seq_len=16384,
             item_words=72,
             metadata_occurrences=total_occurrences,
