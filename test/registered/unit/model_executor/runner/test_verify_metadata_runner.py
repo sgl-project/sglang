@@ -1,0 +1,265 @@
+"""VerifyMetadataRunner: the target verify inputs and their metadata glue graph
+prepared on a side stream beside the draft graph (waiting only for the head), the
+can_run gate, and the replay taking only the very inputs it prepared."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_CANDIDATE_FILTERED,
+    DSV41_CANDIDATE_UNFILTERED,
+    Dsv41CandidateGraphVariants,
+)
+from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+    CudaGraphBufferRegistry,
+    GraphSlot,
+)
+from sglang.srt.model_executor.runner.verify_metadata_runner import (
+    PREPARED_SLOTS,
+    VerifyInputs,
+    VerifyMetadataRunner,
+    _Prepared,
+)
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
+
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
+
+HEAD = object()  # the head's event the side stream waits for
+WIDTH = 3  # verify tokens per request
+
+
+def _registry(device) -> CudaGraphBufferRegistry:
+    registry = CudaGraphBufferRegistry(
+        device=torch.device(device), max_bs=4, max_num_tokens=4 * WIDTH
+    )
+    for name in sorted(PREPARED_SLOTS):
+        tokens = name in ("positions", "out_cache_loc")
+        registry.register_slot(
+            GraphSlot(
+                name,
+                (lambda bs, mt: (mt,)) if tokens else (lambda bs, mt: (bs,)),
+                torch.int64,
+                axis="tokens" if tokens else "bs",
+            )
+        )
+    return registry
+
+
+def _inputs(step: int, bs: int = 2, max_seq_len=10, device="cpu") -> VerifyInputs:
+    n = bs * WIDTH
+    return VerifyInputs(
+        positions=torch.arange(n, device=device) + step,
+        out_cache_loc=torch.arange(n, device=device) + 100 + step,
+        req_pool_indices=torch.arange(bs, device=device),
+        seq_lens=torch.arange(bs, device=device) + 10 + step,
+        max_seq_len=max_seq_len,
+    )
+
+
+def _dsv4_variants():
+    return Dsv41CandidateGraphVariants(
+        graph_limits=((DSV41_CANDIDATE_UNFILTERED, 16),),
+        capture_labels=(DSV41_CANDIDATE_UNFILTERED, DSV41_CANDIDATE_FILTERED),
+        verify_extra_tokens=WIDTH,
+    )
+
+
+def _verify(registry=None, variants=None, checkpoint_ids=None):
+    def glue_key(bs, actual_mode, variant):
+        return (bs, actual_mode) + runner.glue_key_suffix(variant)
+
+    verify = SimpleNamespace(
+        capture_bs=[1, 2, 4],
+        captured_req_width=WIDTH,
+        attention_graph_variants=_dsv4_variants() if variants is None else variants,
+        buffer_registry=registry,
+        _glue_key=glue_key,
+        _attention_varies_at=lambda bs: True,
+        _verify_checkpoint_ids=checkpoint_ids,
+    )
+    runner = VerifyMetadataRunner.__new__(VerifyMetadataRunner)
+    runner.__dict__.update(
+        _verify=verify,
+        _glue=SimpleNamespace(is_captured=lambda key: key[0] != 4),
+        _prepared=None,
+        _refusal_logged=False,
+        runs=0,
+        taken=0,
+        rejected=0,
+    )
+    return runner
+
+
+def _forward_batch(inputs: VerifyInputs, track=None):
+    return SimpleNamespace(
+        positions=inputs.positions,
+        out_cache_loc=inputs.out_cache_loc,
+        req_pool_indices=inputs.req_pool_indices,
+        seq_lens=inputs.seq_lens,
+        mamba_track_indices=track,
+    )
+
+
+def _clear():
+    return patch.object(
+        VerifyMetadataRunner, "discard", lambda self: setattr(self, "_prepared", None)
+    )
+
+
+def test_can_run_only_for_captured_unpadded_early_variant_keys():
+    runner = _verify()
+    assert not runner.can_run(_inputs(0, bs=3))  # no captured verify graph at bs 3
+    assert not runner.can_run(_inputs(0, bs=4))  # glue graph not captured yet
+    assert runner.can_run(_inputs(0, max_seq_len=14))  # 14 + 3 > 16: filtered
+    assert runner.can_run(_inputs(0, max_seq_len=None))  # the filtered fallback
+    assert runner.can_run(_inputs(0, max_seq_len=13))
+    bad = _inputs(0)
+    assert not runner.can_run(
+        VerifyInputs(
+            positions=bad.positions[:-1],
+            out_cache_loc=bad.out_cache_loc,
+            req_pool_indices=bad.req_pool_indices,
+            seq_lens=bad.seq_lens,
+        )
+    )
+    # Both early variants install the same metadata, so they share one glue graph.
+    assert runner._key(_inputs(0, max_seq_len=14)) == runner._key(_inputs(0))
+
+
+def test_the_replay_takes_only_the_prepared_inputs_and_key():
+    runner = _verify()
+    inputs = _inputs(0)
+    key = runner._key(inputs)
+    take = dict(raw_bs=2, bs=2, is_ragged=False)
+    with _clear():
+        for fb, kwargs, expected in (
+            (_forward_batch(inputs), dict(key=key, **take), True),
+            (_forward_batch(_inputs(0)), dict(key=key, **take), False),  # equal values
+            (_forward_batch(inputs), dict(key=(4,) + key[1:], **take), False),
+            (
+                _forward_batch(inputs),
+                dict(key=key, raw_bs=1, bs=2, is_ragged=False),
+                False,
+            ),
+        ):
+            runner._prepared = _Prepared(key=key, inputs=inputs)
+            assert runner.prepared_for(fb, **kwargs) is expected
+            assert runner._prepared is None
+        # Nothing prepared: the replay prepares its own.
+        assert not runner.prepared_for(_forward_batch(inputs), key=key, **take)
+
+
+def test_other_variants_prepare_the_label_the_replay_resolves():
+    """Variants other than DSV4's prepare the label the replay resolves from the host
+    length; one the host length does not decide is not prepared."""
+    variants = SimpleNamespace(
+        capture_labels=("dense", "sparse"),
+        select_for_max_seq_len=lambda n: (
+            None if n is None else ("dense" if n < 100 else "sparse")
+        ),
+    )
+    runner = _verify(variants=variants)
+    assert runner.can_run(_inputs(0, max_seq_len=10))
+    assert runner._key(_inputs(0, max_seq_len=10))[-1] == "dense"
+    assert runner._key(_inputs(0, max_seq_len=200))[-1] == "sparse"
+    assert not runner.can_run(_inputs(0, max_seq_len=None))
+    # No variants at this bs: the one glue graph.
+    runner._verify._attention_varies_at = lambda bs: False
+    assert runner.can_run(_inputs(0, max_seq_len=None))
+    assert runner._key(_inputs(0))[-1] is None
+
+
+def test_a_state_tracking_verify_needs_its_track_ids_prepared():
+    runner = _verify(checkpoint_ids=torch.zeros(4, dtype=torch.int64))
+    assert not runner.can_run(_inputs(0))
+    track = torch.tensor([5, 6])
+    base = _inputs(0)
+    inputs = VerifyInputs(
+        positions=base.positions,
+        out_cache_loc=base.out_cache_loc,
+        req_pool_indices=base.req_pool_indices,
+        seq_lens=base.seq_lens,
+        max_seq_len=base.max_seq_len,
+        mamba_track_build=lambda: track,
+    )
+    assert runner.can_run(inputs)
+    key = runner._key(inputs)
+    take = dict(key=key, raw_bs=2, bs=2, is_ragged=False)
+    with _clear():
+        runner._prepared = _Prepared(key=key, inputs=inputs, track=track)
+        assert runner.prepared_for(_forward_batch(inputs, track=track), **take)
+        runner._prepared = _Prepared(key=key, inputs=inputs, track=track)
+        assert not runner.prepared_for(
+            _forward_batch(inputs, track=track.clone()), **take
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_side_stream_work_is_visible_after_the_replay_takes_it():
+    """Real streams: what the side stream wrote is what the main stream reads once the
+    replay took it, step after step, while the main stream is busy past the head."""
+    device = torch.device("cuda")
+    registry = _registry(device)
+    out = torch.zeros(2, dtype=torch.int64, device=device)
+    seq_lens_buf = registry.get_slot("seq_lens").buffer
+    runner = _verify(registry)
+    runner._glue = SimpleNamespace(
+        is_captured=lambda key: True,
+        replay=lambda key: torch.mul(seq_lens_buf[:2], 2, out=out),
+    )
+    runner._stream = torch.cuda.Stream(device=device)
+    runner._done = torch.cuda.Event()
+    busy = torch.randn(2048, 2048, device=device)
+    head = torch.cuda.Event()
+    for step in range(4):
+        inputs = _inputs(step, device=device)
+        head.record()
+        for _ in range(4):
+            busy = busy @ busy.T / 2048  # the "draft", after the head
+        assert runner.can_run(inputs)
+        runner.run(inputs, after=head)
+        assert runner.prepared_for(
+            _forward_batch(inputs),
+            key=runner._key(inputs),
+            raw_bs=2,
+            bs=2,
+            is_ragged=False,
+        )
+        assert (out + 0).tolist() == [2 * (10 + step), 2 * (11 + step)]
+        positions = registry.get_slot("positions").buffer[: 2 * WIDTH]
+        assert positions.tolist() == list(range(step, step + 2 * WIDTH))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_discard_orders_a_verify_that_does_not_replay_after_the_record():
+    device = torch.device("cuda")
+    registry = _registry(device)
+    seq_lens_buf = registry.get_slot("seq_lens").buffer
+    runner = _verify(registry)
+    runner._glue = SimpleNamespace(
+        is_captured=lambda key: True, replay=lambda key: None
+    )
+    runner._stream = torch.cuda.Stream(device=device)
+    runner._done = torch.cuda.Event()
+    head = torch.cuda.Event()
+    head.record()
+    inputs = _inputs(3, device=device)
+    runner.run(inputs, after=head)
+    runner.discard()
+    assert runner._prepared is None
+    # The current stream is ordered after the side stream's copy.
+    assert (seq_lens_buf[:2] + 0).tolist() == inputs.seq_lens.tolist()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -1561,21 +1561,24 @@ class DeepseekV4AttnBackend(
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
         return pin_tensor.to(self.device, non_blocking=True)
 
-    def glue_target_verify_metadata(self) -> str:
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
         # The static target verify prep reads the runner's slots and own buffers only;
-        # host lengths, online c128 MTP, trtllm, a request window and CP are unaudited.
-        for bad, why in (
-            (self.is_draft_runner, "a draft runner"),
-            (self.needs_cpu_seq_lens, "host sequence lengths"),
-            (self.trtllm_attn, "trtllm-gen attention"),
-            (self.online_c128_mtp.enabled(), "online c128 MTP"),
-            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
-            (self.token_to_kv_pool.request_window is not None, "a request window"),
-            (get_parallel().attn_cp_size != 1, "context parallelism"),
-        ):
-            if bad:
-                return why
-        return ""
+        # the cases below are unaudited.
+        if self.is_draft_runner:
+            return False, "a draft runner"
+        if self.needs_cpu_seq_lens:
+            return False, "host sequence lengths"
+        if self.trtllm_attn:
+            return False, "trtllm-gen attention"
+        if self.online_c128_mtp.enabled():
+            return False, "online c128 MTP"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return False, "ragged verify"
+        if self.token_to_kv_pool.request_window is not None:
+            return False, "a request window"
+        if get_parallel().attn_cp_size != 1:
+            return False, "context parallelism"
+        return True, ""
 
     def glue_draft_metadata(self) -> str:
         # The draft block prep is host-free (host inputs follow from bs, CPU lengths
@@ -2779,9 +2782,9 @@ class DeepseekV4AttnBackend(
                 if self.trtllm_attn:
                     metadata.core_attn_metadata.init_trtllm_sparse_buffers()
 
-    def enable_early_verify_metadata(self) -> None:
-        """Called by the target verify runner whose own predicate stages the metadata
-        early, so capture and replay agree on which metadata object the graph reads."""
+    def use_verify_metadata_prepared_ahead(self) -> None:
+        # Before capture, so capture and replay agree on which metadata object the
+        # graph reads.
         self.builds_verify_metadata_early = True
         logger.info("Target verify metadata built outside the verify graph.")
 

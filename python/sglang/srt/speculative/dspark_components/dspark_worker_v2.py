@@ -21,6 +21,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.verify_metadata_runner import VerifyInputs
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1125,20 +1126,22 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Right after the draft graph's launch; the sources are the tensors the verify
         batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
         target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-        if target_runner is None:
+        if target_runner is None or target_runner.verify_metadata_runner is None:
             return
-        target_runner.stage_verify_metadata_early(
-            seq_lens=batch.seq_lens,
-            req_pool_indices=batch.req_pool_indices,
-            out_cache_loc=verify_window.verify_cache_loc,
+        inputs = VerifyInputs(
             positions=verify_window.positions_2d.reshape(-1),
+            out_cache_loc=verify_window.verify_cache_loc,
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=batch.seq_lens,
             max_seq_len=(
                 int(seq_lens_cpu.max())
                 if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
                 else None
             ),
-            after=self._verify_inputs_ready,
         )
+        metadata_runner = target_runner.verify_metadata_runner
+        if metadata_runner.can_run(inputs):
+            metadata_runner.run(inputs, after=self._verify_inputs_ready)
 
     def _forward_decode(
         self,

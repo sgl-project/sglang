@@ -409,29 +409,33 @@ class TestSubclassSeams(CustomTestCase):
         r.__dict__.update(attrs)
         return r
 
-    def test_private_and_staged_slots_follow_the_early_verify_metadata(self):
-        from sglang.srt.model_executor.runner.early_verify_metadata import STAGED_SLOTS
+    def test_private_and_prepared_slots_follow_the_verify_metadata_runner(self):
+        from sglang.srt.model_executor.runner.verify_metadata_runner import (
+            PREPARED_SLOTS,
+        )
 
         fb = SimpleNamespace()
-        taken = []
+        asked = []
 
-        def take(forward_batch, **kwargs):
-            taken.append((forward_batch, kwargs))
-            return wants
+        def prepared_for(forward_batch, **kwargs):
+            asked.append((forward_batch, kwargs))
+            return True
 
-        for wants in (False, True):
+        for ahead in (False, True):
             r = self._runner(
-                _wants_early_verify_metadata=lambda: wants,
-                _take_early_verify_metadata=take,
+                _prepares_verify_metadata_ahead=lambda: ahead,
+                verify_metadata_runner=(
+                    SimpleNamespace(prepared_for=prepared_for) if ahead else None
+                ),
             )
-            slots = STAGED_SLOTS if wants else frozenset()
+            slots = PREPARED_SLOTS if ahead else frozenset()
             self.assertEqual(r._private_input_slots(), slots)
             staged = r._take_staged_inputs(
                 fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
             )
             self.assertEqual(staged, slots)
         self.assertEqual(
-            taken[0], (fb, dict(raw_bs=2, bs=4, is_ragged=False, key=("k",)))
+            asked, [(fb, dict(key=("k",), raw_bs=2, bs=4, is_ragged=False))]
         )
 
     def test_capture_metadata_and_tail_hooks(self):
@@ -449,6 +453,36 @@ class TestSubclassSeams(CustomTestCase):
         r._init_capture_attn_metadata(backend, "fb")
         r._run_capture_tail_hooks("out", "fb", 6)
         self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
+
+
+class TestTargetVerifyGlueGating(CustomTestCase):
+    """DSpark target verify glues behind its switch, DFlash by default; either way
+    only when the backend declares its prep capturable."""
+
+    def _runner(self, *, dflash, dspark=False, draft=False, capturable=(True, "")):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.__dict__.update(
+            model_runner=SimpleNamespace(
+                is_draft_worker=draft,
+                spec_algorithm=SimpleNamespace(
+                    is_dflash=lambda: dflash, is_dspark=lambda: dspark
+                ),
+            ),
+            capture_forward_mode=mod.ForwardMode.TARGET_VERIFY,
+            attn_backend=SimpleNamespace(
+                can_run_metadata_preparation_under_graph=lambda: capturable
+            ),
+        )
+        return r
+
+    def test_dflash_glues_without_a_switch_when_the_backend_declares_it(self):
+        self.assertTrue(self._runner(dflash=True)._glues_target_verify_metadata())
+        for r in (
+            self._runner(dflash=True, draft=True),
+            self._runner(dflash=True, capturable=(False, "tree verify")),
+            self._runner(dflash=False),
+        ):
+            self.assertFalse(r._glues_target_verify_metadata())
 
 
 class TestInstalledRunnerClass(CustomTestCase):
