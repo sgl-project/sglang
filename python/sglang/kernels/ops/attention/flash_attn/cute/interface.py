@@ -21,6 +21,7 @@ from quack.compile_utils import make_fake_tensor as fake_tensor
 # Compiled kernels go to SGLang's persistent JIT cache
 # (SGLANG_CUTE_AOT_CACHE_DIR), not to upstream's cache_utils.
 from sglang.kernels.jit.cute_aot_cache import get_jit_cache as _sglang_get_jit_cache
+from sglang.kernels.jit.utils import is_arch_support_pdl
 
 
 def get_jit_cache(name: str):
@@ -4207,7 +4208,7 @@ def flash_attn_varlen_func(
 def _compile_fwd_combine(
     _arch, dtype, dtype_partial, head_dim, num_head, tile_m, k_block_size, log_max_splits,
     has_cu_seqlens, has_seqused, has_lse, has_virtual_batch_idx,
-    has_num_splits_dynamic, has_semaphore_to_reset,
+    has_num_splits_dynamic, has_semaphore_to_reset, use_pdl=False,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
     sym = cute.sym_int
@@ -4221,6 +4222,7 @@ def _compile_fwd_combine(
         tile_m=tile_m,
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
+        use_pdl=use_pdl,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
@@ -4362,8 +4364,10 @@ def _flash_attn_fwd_combine(
         semaphore_to_reset is not None,
     )
     if _needs_compile(_flash_attn_fwd_combine.compile_cache, compile_key):
+        # PDL only where the device implements it. The device is fixed
+        # for the life of the process and its JIT cache, so PDL is not part of the compile key.
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
-            *compile_key
+            *compile_key, use_pdl=is_arch_support_pdl()
         )
     if not fake_mode:
         _flash_attn_fwd_combine.compile_cache[compile_key](

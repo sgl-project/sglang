@@ -38,6 +38,7 @@ class FlashAttentionForwardCombine:
         log_max_splits: int = 4,
         num_threads: int = 256,
         stages: int = 4,
+        use_pdl: bool = False,
     ):
         """
         Forward combine kernel for split attention computation.
@@ -52,9 +53,12 @@ class FlashAttentionForwardCombine:
         :param num_threads: number of threads
         :param varlen: whether using variable length sequences
         :param stages: number of pipeline stages
+        :param use_pdl: launch with programmatic dependent launch and wait on the producer grid.
+            Off where the device does not implement PDL.
         """
         self.dtype = dtype
         self.dtype_partial = dtype_partial
+        self.use_pdl = use_pdl
         self.head_dim = head_dim
         self.num_head = num_head
         self.tile_m = tile_m
@@ -355,6 +359,7 @@ class FlashAttentionForwardCombine:
             block=[self.num_threads, 1, 1],
             smem=smem_size,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -413,7 +418,8 @@ class FlashAttentionForwardCombine:
                 and bidy == cute.arch.grid_dim()[1] - 1
                 and bidz == cute.arch.grid_dim()[2] - 1
             ):
-                cute.arch.griddepcontrol_wait()
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
                 semaphore_to_reset[0] = 0
 
         if work_tile.is_valid_tile:
@@ -443,7 +449,8 @@ class FlashAttentionForwardCombine:
                 const_expr(not varlen) or m_block * self.tile_m < max_idx
             ):
                 # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
-                cute.arch.griddepcontrol_wait()
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
 
                 # ===============================
                 # Step 1: Load LSE_partial from gmem to shared memory
