@@ -590,7 +590,10 @@ def prepare_dcp_extend_metadata_npu(
     """
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
-    if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
+    if not getattr(m, "use_dsa", False) or kv_cache_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
