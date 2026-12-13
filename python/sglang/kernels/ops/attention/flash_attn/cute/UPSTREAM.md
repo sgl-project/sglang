@@ -123,7 +123,8 @@ Only where `rel_bias` becomes a `score_mod` (rule 1's exception, rule 3), pre-sh
 `rel_bias` with `score_mod` / `aux_tensors` raises `NotImplementedError`, `rel_bias` with a
 non-zero `softcap` raises `ValueError`, and `rel_bias_prep_cache` is unused; the sheared copy runs
 `rel_bias` with `softcap` as main does. `rel_bias` with `qv` (MLA) raises `ValueError` on every
-route.
+route. On the SM100 family, `rel_bias` decode leaves `pack_gqa` to FA4 (see below) on major 10
+only; SM110 decode keeps the callers' `pack_gqa`.
 
 On that route an open split count (`num_splits < 1`, no `qv`) becomes one split in
 batch-invariant mode, as it does here. On the SM100 family prefill / extend and decode of the
@@ -146,6 +147,9 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
   outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
 - Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
+- Relative-bias decode on SM100 / SM103 (major 10), outside batch-invariant mode, leaves
+  `pack_gqa` to FA4 for an explicit `pack_gqa=False`: the SwapAB kernel where it accepts the
+  call, otherwise the standard kernel, which FA4 may run with packed GQA.
 - The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
   copy's classes (the synced base classes no longer take its constructor arguments). This
   directory's interface does not call the bridge, so on SM12x every call of the wrapper
