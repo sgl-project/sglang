@@ -2803,6 +2803,13 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================
+    # Ergo MoE: routing and routed-expert kernels
+    # ===================================================================
+    # The sigmoid router masks the padded rows (ids -1, weights 0) itself when the
+    # one-warp / Triton router serves it, instead of a separate mask launch after it.
+    SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
+
+    # ===================================================================
     # MiniMax M3
     # ===================================================================
     SGLANG_OPT_USE_BF16_ROUTER_GEMM = EnvBool(True)
