@@ -4066,14 +4066,14 @@ class Scheduler(
             draft_config = (
                 self.tp_worker.model_runner.spec_aux_config.draft_model_config
             )
-            if (
-                draft_config is not None
-                and "Qwen3_5ForCausalLMMTP" in draft_config.hf_config.architectures
+            if draft_config is not None and any(
+                arch in ("Qwen3_5ForCausalLMMTP", "Qwen4ExpForCausalLMMTP")
+                for arch in draft_config.hf_config.architectures
             ):
                 self._reject_bad_request(
                     req,
                     "Positional embedding overrides are not supported with the "
-                    "Qwen3.5 MTP draft. Disable speculative decoding to use them.",
+                    "Qwen MTP draft. Disable speculative decoding to use them.",
                 )
                 return
 

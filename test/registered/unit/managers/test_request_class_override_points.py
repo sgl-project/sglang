@@ -112,31 +112,37 @@ def _recv(rid, session_params=None):
 
 class TestRequestClassOverridePoints(CustomTestCase):
     def test_qwen_mtp_rejects_positional_embeddings_before_prefill(self):
-        queued, rejected = [], []
-        scheduler = _scheduler({}, queued)
-        scheduler.spec_algorithm = SpeculativeAlgorithm.EAGLE
-        scheduler.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                spec_aux_config=SimpleNamespace(
-                    draft_model_config=SimpleNamespace(
-                        hf_config=SimpleNamespace(
-                            architectures=["Qwen3_5ForCausalLMMTP"]
+        for arch in ("Qwen3_5ForCausalLMMTP", "Qwen4ExpForCausalLMMTP"):
+            with self.subTest(arch=arch):
+                queued, rejected = [], []
+                scheduler = _scheduler({}, queued)
+                scheduler.spec_algorithm = SpeculativeAlgorithm.EAGLE
+                scheduler.tp_worker = SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        spec_aux_config=SimpleNamespace(
+                            draft_model_config=SimpleNamespace(
+                                hf_config=SimpleNamespace(architectures=[arch])
+                            )
                         )
                     )
                 )
-            )
-        )
-        scheduler.request_retirer = SimpleNamespace(retire_unadmitted=rejected.append)
-        recv = _recv("qwen-mtp-overrides")
-        recv.positional_embed_overrides = PositionalEmbeds(torch.ones(1, 4), [0])
+                scheduler.request_retirer = SimpleNamespace(
+                    retire_unadmitted=rejected.append
+                )
+                recv = _recv("qwen-mtp-overrides")
+                recv.positional_embed_overrides = PositionalEmbeds(
+                    torch.ones(1, 4), [0]
+                )
 
-        with published_topology():
-            scheduler.handle_generate_request(recv)
+                with published_topology(), get_parallel().override(tp_rank=0):
+                    scheduler.handle_generate_request(recv)
 
-        self.assertEqual(queued, [])
-        (req,) = rejected
-        self.assertEqual(req.finished_reason.status_code, HTTPStatus.BAD_REQUEST)
-        self.assertIn("Qwen3.5 MTP draft", req.finished_reason.message)
+                self.assertEqual(queued, [])
+                (req,) = rejected
+                self.assertEqual(
+                    req.finished_reason.status_code, HTTPStatus.BAD_REQUEST
+                )
+                self.assertIn("Qwen MTP draft", req.finished_reason.message)
 
     def test_scheduler_builds_every_generation_request_through_the_factory(self):
         """Plain, session, and unknown-session paths all yield the subclass."""
