@@ -286,6 +286,19 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
         )
 
+    def requires_peer_layout_identity(self) -> bool:
+        """Whether a PD peer that predates layout identities could misread these
+        units, so only one that states this plan's identity may pair: a host
+        store could (`requires_layout_identity`), or a state slot keeps its
+        recurrent rows on the speculative address granule. Servers before that
+        granule pack those slots, so a whole-slot transfer between the two
+        misplaces every slot after the first. A host store takes the rows
+        through the per-layer projection, whatever the slot's pitch."""
+        return self.requires_layout_identity() or any(
+            isinstance(s.spec, MambaSubPoolSpec) and s.spec.address_granule > 1
+            for s in self.cached_sub_pools()
+        )
+
     def _cached_layouts(self) -> Tuple[Tuple[str, UnitLayout], ...]:
         """The cached sub-pools' unit layouts, owner first: request sub-pools
         never leave this process."""

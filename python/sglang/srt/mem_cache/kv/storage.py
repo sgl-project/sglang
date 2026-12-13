@@ -830,8 +830,8 @@ class KVStorage:
 
     def requires_layout_identity(self) -> bool:
         """Whether a PD peer that states no layout identity, one that predates
-        it, cannot pair (`KVStoragePlan.requires_layout_identity`)."""
-        return self._plan.requires_layout_identity()
+        it, cannot pair (`KVStoragePlan.requires_peer_layout_identity`)."""
+        return self._plan.requires_peer_layout_identity()
 
     def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
         """The sub-pools whose entries also hold a fused draft's parts, draft-only

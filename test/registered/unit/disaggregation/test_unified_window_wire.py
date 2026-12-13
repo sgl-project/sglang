@@ -23,6 +23,8 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.utils import (
     IncompatiblePrefillError,
     align_window_tails,
@@ -43,15 +45,18 @@ from sglang.srt.mem_cache.kv.decl import (
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
+    StateLifetime,
     WindowLayers,
     kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -62,9 +67,21 @@ _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bf
 _WINDOWS = (16, 8, 4)
 
 
-def _build(decls, *, fused_draft=None, state_layers=(), full_tokens=128):
+def _build(
+    decls,
+    *,
+    fused_draft=None,
+    state_layers=(),
+    full_tokens=128,
+    speculative_num_draft_tokens=None,
+):
     setup_allocator_context()
-    plan = plan_kv_storage(decls, page_size=4, fused_draft=fused_draft)
+    plan = plan_kv_storage(
+        decls,
+        page_size=4,
+        fused_draft=fused_draft,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
+    )
     sized = size_plan(
         plan,
         KVSizingInputs(
@@ -88,6 +105,7 @@ def _build(decls, *, fused_draft=None, state_layers=(), full_tokens=128):
         state_cache_params=SimpleNamespace(layers=state_layers)
         if state_layers
         else None,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
     )
     return build_kv_storage(plan, sized, ctx)
 
@@ -130,6 +148,27 @@ def _layer_major_storage():
         ),
     )
     return _build(decls, state_layers=(1,))
+
+
+def _speculative_state_storage(draft_tokens):
+    """A trunk of full, window and recurrent-state layers, as a DFLASH target
+    whose draft rides in its window plans it: with ``draft_tokens``, its state
+    slots keep verify scratch and the speculative address granule; with none,
+    packed slots, as servers before that granule lay them out whether or not
+    they decode speculatively."""
+    decls = kv_layer_decls(
+        full_layer_ids=(0,),
+        full_geometry=_MHA,
+        windows=[WindowLayers(layer_ids=(1,), geometry=_MHA, window=16)],
+        state_layer_ids=(2,),
+        state_geometry=StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+        ),
+    )
+    return _build(decls, state_layers=(2,), speculative_num_draft_tokens=draft_tokens)
 
 
 def _kv_args(storage):
@@ -781,6 +820,156 @@ class TestLayoutIdentity(CustomTestCase):
                     self.assertTrue(manager.try_ensure_parallel_info("prefill:1"))
                 _heartbeat(manager, "prefill:1", heartbeat)
                 self.assertEqual("prefill:1" in manager.prefill_info_table, kept)
+
+
+def _state_slot_bytes(kv_args) -> list:
+    """The bytes a PD peer steps its recurrent state slots by."""
+    return kv_args.state_item_lens[kv_args.state_types.index(StateType.MAMBA)]
+
+
+def _mooncake_prefill(kv_args):
+    """A Mooncake prefill manager holding ``kv_args``, at attention TP 1, as
+    far as registering a decode needs one."""
+    manager = object.__new__(MooncakeKVManager)
+    # No metadata buffers or KV entries: these managers transfer nothing, and
+    # a unified pool's KV envelope is checked on its own path.
+    kv_args.aux_data_ptrs = []
+    kv_args.kv_item_lens = []
+    manager.kv_args = kv_args
+    manager.is_mla_backend = False
+    manager.is_hybrid_mla_backend = False
+    manager.pp_size = 1
+    manager.attn_tp_size = manager.state_tp_size = 1
+    manager.session_lock = threading.Lock()
+    manager.failed_sessions = set()
+    manager.session_failures = defaultdict(int)
+    manager.failed_session_probes = {}
+    manager.state_layout_rejections = {}
+    manager.state_strides_validated = set()
+    manager.decode_kv_args_table = {}
+    manager.transport = MooncakeTransport(engine=Mock())
+    manager._peers = {}
+    return manager
+
+
+def _decode_registration(kv_args):
+    """What a decode holding ``kv_args`` registers with a prefill at attention
+    TP 1."""
+    return SimpleNamespace(
+        mooncake_session_id="decode",
+        dst_attn_tp_size=1,
+        dst_kv_ptrs=[],
+        dst_kv_item_lens=[],
+        dst_aux_ptrs=[],
+        staging_base_ptr=0,
+        dst_state_data_ptrs=kv_args.state_data_ptrs,
+        dst_state_item_lens=kv_args.state_item_lens,
+        dst_state_layer_ids=kv_args.state_layer_ids,
+        requires_dcp_relayout=False,
+        dst_draft_rows_dcp_collapsed=False,
+    )
+
+
+class TestSpeculativeStateSlots(CustomTestCase):
+    """Upstream #57182 lays a speculative state's slots out on the address
+    granule, which servers before it pack. Its PD state stride changes while
+    the L3 host bytes do not, so a peer from before it must not pair with a
+    server after it, in either rollout direction."""
+
+    def setUp(self):
+        self.new_storage = _speculative_state_storage(draft_tokens=4)
+        self.new = _kv_args(self.new_storage)
+        # Servers before the granule pack the slots whether they speculate or
+        # not; this build lays them out as such a server does.
+        self.old_storage = _speculative_state_storage(draft_tokens=None)
+        self.old = _kv_args(self.old_storage)
+
+    def test_the_pd_state_stride_changes_and_the_l3_bytes_do_not(self):
+        """The wire entries and their order are alike, so the bootstrap's
+        state wire tells the two apart no more than an absent identity does.
+        Each 176 B state slot (a 48 B conv window, 128 B of temporal state)
+        steps 8,192 B instead of 192 B, its temporal rows on the 4,096 B
+        granule; the L3 namespace stays the host pools' own and the state's
+        host copy the per-layer projection, whose rows do not depend on the
+        slot pitch."""
+        self.assertEqual(state_wire(self.new), state_wire(self.old))
+        self.assertEqual(_state_slot_bytes(self.new), [8192])
+        self.assertEqual(_state_slot_bytes(self.old), [192])
+        self.assertNotEqual(self.new.layout_identity, self.old.layout_identity)
+        for storage in (self.new_storage, self.old_storage):
+            self.assertIsNone(storage.storage_format_tag())
+            state = storage.plan.of_lifetime(StateLifetime).name
+            self.assertNotIsInstance(storage.host_layout(state), PageEnvelopeHostLayout)
+
+    def test_a_decode_turns_away_a_prefill_from_before_the_granule(self):
+        """A new decode with granule slots needs its prefill to state a layout
+        identity; a prefill from before the granule states none and is refused
+        at bootstrap, per peer and with the reason, before any transfer. A
+        decode packing its slots, and a token-major decode, still pair with
+        it."""
+        self.assertTrue(self.new.requires_layout_identity)
+        old_prefill = _prefill_server(state_wire(self.old), tp_size=1)
+        with (
+            _answering({"prefill:1": _legacy(old_prefill)}),
+            self.assertRaisesRegex(
+                IncompatiblePrefillError, "states no layout identity"
+            ) as refusal,
+        ):
+            _decode_manager(self.new).try_ensure_parallel_info("prefill:1")
+        self.assertIs(type(refusal.exception), IncompatiblePrefillError)
+        for decode in (self.old, _registered(_WINDOWS)[1]):
+            with self.subTest(decode=decode.state_types):
+                self.assertFalse(decode.requires_layout_identity)
+                manager = _decode_manager(decode)
+                answer = _legacy(_prefill_server(state_wire(decode), tp_size=1))
+                with _answering({"prefill:1": answer}):
+                    self.assertTrue(manager.try_ensure_parallel_info("prefill:1"))
+
+    def test_a_prefill_turns_away_a_decode_from_before_the_granule(self):
+        """The other direction: a decode from before the granule checks no
+        identity, so a new prefill refuses it when it registers, before any
+        transfer, for its packed state slots; the requests routed there then
+        fail with the reason. A decode laying its slots out alike, and a
+        token-major pair, register."""
+        with get_context().override_server_args(
+            enable_unified_memory=True,
+            disaggregation_transfer_backend="mooncake",
+            speculative_algorithm="DFLASH",
+        ):
+            manager = _mooncake_prefill(self.new)
+            reason = manager._publish_peer_registration(
+                "decode", _decode_registration(self.old)
+            )
+            self.assertIn("state slot mismatch", reason)
+            self.assertIn("[8192]", reason)
+            self.assertIn("[192]", reason)
+            self.assertEqual(manager.state_layout_rejections, {"decode": reason})
+
+            alike = _mooncake_prefill(self.new)
+            self.assertIsNone(
+                alike._publish_peer_registration(
+                    "decode", _decode_registration(self.new)
+                )
+            )
+            token_major = _registered(_WINDOWS)[1]
+            pair = _mooncake_prefill(token_major)
+            self.assertIsNone(
+                pair._publish_peer_registration(
+                    "decode", _decode_registration(token_major)
+                )
+            )
+
+    def test_static_and_separate_mamba_layouts_keep_their_own_checks(self):
+        """Off unified memory, or across attention TP sizes, a Mamba entry is
+        resliced or checked by its send path, as before."""
+        for unified, tp in ((False, 1), (True, 2)):
+            with self.subTest(unified=unified, decode_tp=tp):
+                with get_context().override_server_args(enable_unified_memory=unified):
+                    manager = _mooncake_prefill(self.new)
+                    info = _decode_registration(self.old)
+                    info.dst_attn_tp_size = tp
+                    _, reason = manager._validate_peer_state_layout(info)
+                    self.assertIsNone(reason)
 
 
 class TestIncompatiblePrefill(CustomTestCase):
