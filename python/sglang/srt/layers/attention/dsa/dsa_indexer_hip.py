@@ -734,8 +734,8 @@ def fp4_decode_scored_topk(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Top-k slots for one request's decode row or 8 verify rows, from the gfx950
-    FP4 scorer's histogram; None where FlyDSL logits and fp4_decode_topk run."""
+    """Top-k slots for one request's decode row, from the gfx950 FP4 scorer's
+    histogram; None where FlyDSL logits and fp4_decode_topk run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
 
     lanes = indexer._fp4_topk
@@ -747,7 +747,8 @@ def fp4_decode_scored_topk(
     rows, seqs = query.shape[0], request_tables.shape[0]
     # The scorer gives every request the same share of its blocks, so a batch of
     # uneven contexts loses to FlyDSL's logits (MI355X); one request cannot be uneven.
-    if seqs != 1 or rows not in (1, hip_logits.MAX_ROWS_PER_SEQ):
+    # One request's 8 verify rows are no faster than FlyDSL's logits plus k_hist.
+    if seqs != 1 or rows != 1:
         return None
     if not hip_logits.takes(query, weights):
         return None

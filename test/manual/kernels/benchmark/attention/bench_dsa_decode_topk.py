@@ -2,14 +2,15 @@
 
 Run it with PYTHONPATH pointing at the tree under test, with --baseline on a tree
 that predates the FP4 selector; it times what the DCP1 dispatch of that tree runs.
-  fp4_topk: FlyDSL's FP4 logits then sgl_kernel's fast_topk_transform_fused (baseline),
-            or what fp4_topk_paged dispatches: the one-launch scorer + selector for
-            one request of 1 or 8 rows, FlyDSL's logits + topk_from_logits otherwise.
+  fp4_topk: FlyDSL's FP4 logits then sgl_kernel's fast_topk_transform_fused (baseline);
+            otherwise both FP4 paths on every case either can take: the scorer +
+            selector (fp4_paged_mqa_topk) and FlyDSL's logits + topk_from_logits,
+            with "dispatched" naming the one fp4_topk_paged picks.
   fp8_topk: the FP8 indexer's logits + histogram launch and topk_transform, which the
             FP4 selector must leave alone.
-One JSON line per case. hot = one buffer set; cold = a distinct set per call (queries,
-index K, tables, scratch) and a 512 MiB flush before each replay. Only the slot table,
-of which a call gathers 2048 entries a row, is shared.
+One JSON line per case and variant. hot = one buffer set; cold = a distinct set per
+call (queries, index K, block and slot tables, scratch) and a 512 MiB flush before
+each replay.
 
     PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_decode_topk.py
 """
@@ -87,14 +88,14 @@ def bench_fp8():
     stride = topk_mod.hist_stride()
     for rows, ctx in ((8, 2048), (8, 8192), (48, 8192), (8, 32768)):
         pages = ctx // PAGE
-        table = torch.arange(rows * pages, dtype=torch.int32, device="cuda").view(
-            rows, pages
-        )
         lens = torch.full((rows,), ctx, dtype=torch.int32, device="cuda")
         cap = max(TOPK, ctx)
 
         def build():
             return {
+                "table": torch.randperm(rows * pages, device="cuda")
+                .to(torch.int32)
+                .view(rows, pages),
                 "q": torch.randn(rows, HEADS, 128, device="cuda").to(fp8_dtype),
                 "kv": fp8_index_pages(rows * pages),
                 "gate": torch.rand(rows, HEADS, device="cuda"),
@@ -112,7 +113,7 @@ def bench_fp8():
                 c["kv"],
                 c["gate"],
                 lens,
-                table,
+                c["table"],
                 c["logits"],
                 c["ghist"],
                 loader.LOGITS_BLOCKS_PER_ROW,
@@ -120,7 +121,7 @@ def bench_fp8():
             topk_mod.topk_transform(
                 c["logits"],
                 lens,
-                table,
+                c["table"],
                 c["out"],
                 c["ghist"],
                 c["cursor"],
@@ -185,7 +186,7 @@ def bench_fp4(baseline: bool):
         cap = max(width, TOPK)
         g = torch.Generator(device="cuda").manual_seed(rows + width)
         # fp4_decode_scored_topk's shape gate
-        scored = seqs == 1 and rows_per_seq in (1, 8)
+        scored = seqs == 1 and rows_per_seq == 1
 
         def rand_bytes(*shape, low=0, high=256):
             return torch.randint(
@@ -201,24 +202,18 @@ def bench_fp4(baseline: bool):
             device="cuda",
         )
         unit_starts = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
-        slots = torch.randperm(seqs * width, device="cuda", generator=g)
-        slots = slots.to(torch.int32).view(seqs, width)
-        per_row_slots = slots.repeat_interleave(rows_per_seq, dim=0).contiguous()
-        if baseline:
-            stride = 0
-        elif scored:
-            stride = fp4_logits.hist_stride()
-        else:
-            stride = topk.hist_stride()
         case = {
             "rows_per_seq": rows_per_seq,
             "seq_lens": seq_lens,
             "graph_ctx": graph_ctx,
         }
 
-        def build():
+        def build(stride=0):
             perm = torch.randperm(total, device="cuda", generator=g)[: seqs * cols]
+            slots = torch.randperm(seqs * width, device="cuda", generator=g)
+            slots = slots.to(torch.int32).view(seqs, width)
             return {
+                "slots": slots.repeat_interleave(rows_per_seq, dim=0).contiguous(),
                 "query": fp4_index_hip.Fp4IndexQuery(
                     payload=rand_bytes(rows, HEADS, 64),
                     scale=rand_bytes(rows, 1, 4, 16, 4, low=118, high=131),
@@ -251,7 +246,7 @@ def bench_fp4(baseline: bool):
             fast_topk_transform_fused(
                 score=flydsl(c),
                 lengths=lens,
-                page_table_size_1=per_row_slots,
+                page_table_size_1=c["slots"],
                 cu_seqlens_q=unit_starts,
                 topk=TOPK,
                 row_starts=None,
@@ -267,7 +262,7 @@ def bench_fp4(baseline: bool):
                 starts,
                 lens,
                 width,
-                per_row_slots,
+                c["slots"],
                 c["ghist"],
                 c["cursor"],
                 c["idx"],
@@ -278,7 +273,7 @@ def bench_fp4(baseline: bool):
             topk.topk_from_logits(
                 flydsl(c),
                 lens,
-                per_row_slots,
+                c["slots"],
                 c["ghist"],
                 c["cursor"],
                 c["idx"],
@@ -289,10 +284,22 @@ def bench_fp4(baseline: bool):
 
         if baseline:
             emit("fp4_topk", case, "flydsl+fast_topk", build, fast_topk)
-        elif scored:
-            emit("fp4_topk", case, "scorer+selector", build, scorer_selector)
-        else:
-            emit("fp4_topk", case, "flydsl+selector", build, logits_selector)
+            continue
+        if rows_per_seq in (1, 4, 8):
+            emit(
+                "fp4_topk",
+                {**case, "dispatched": scored},
+                "scorer+selector",
+                lambda: build(fp4_logits.hist_stride()),
+                scorer_selector,
+            )
+        emit(
+            "fp4_topk",
+            {**case, "dispatched": not scored},
+            "flydsl+selector",
+            lambda: build(topk.hist_stride()),
+            logits_selector,
+        )
 
 
 def main():

@@ -510,6 +510,123 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             self.assertTrue((ghist == 0).all() and (cursor == 0).all())
             assert_topk_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
+    def test_fp4_topk_paged_dispatch_end_to_end(self):
+        """fp4_topk_paged with real workspaces, FlyDSL logits and DCP1 metadata:
+        each batch takes its path, selects the oracle's set and pads with -1."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer, dsa_indexer_hip
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+        from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.runtime_context import get_parallel
+
+        dev = torch.device("cuda")
+        for rows_per_seq, seq_lens, mode, scored in (
+            (1, [70_000], ForwardMode.DECODE, True),
+            (8, [90_000], ForwardMode.TARGET_VERIFY, False),
+            (8, [80_000, 66_000, 3_000, 75_000], ForwardMode.TARGET_VERIFY, False),
+        ):
+            c = _case(rows_per_seq, seq_lens, len(seq_lens) + rows_per_seq)
+            seqs, width = len(seq_lens), c["width"]
+            rows = seqs * rows_per_seq
+            lanes = dsa_indexer_hip.Fp4TopkLanes(
+                device=dev.index or 0, max_cols=width + 4 * PAGE, scored=True
+            )
+            workspace = dsa_indexer_hip._new_fp4_topk_workspace(
+                lanes.device, lanes.max_cols, True
+            )
+            lanes.reserved.append(workspace)
+
+            # two padding rows past the batch's last real row
+            def pad_rows(t):
+                return torch.cat([t, t.new_zeros((2, *t.shape[1:]))])
+
+            query = fp4_index_hip.Fp4IndexQuery(
+                payload=pad_rows(c["query"].payload), scale=pad_rows(c["query"].scale)
+            )
+            weights = pad_rows(c["weights"]).unsqueeze(-1)
+            block_tables = c["tables"].repeat_interleave(rows_per_seq, dim=0)
+            page_table_1 = slot_table(rows, width, rows)
+            per_request = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
+            attn = DSAMetadata(
+                page_size=PAGE,
+                cache_seqlens_int32=per_request,
+                max_seq_len_q=rows_per_seq,
+                max_seq_len_k=width,
+                cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device=dev),
+                cu_seqlens_k=torch.zeros(1, dtype=torch.int32, device=dev),
+                page_table_1=page_table_1,
+                real_page_table=block_tables,
+                dsa_cache_seqlens_int32=c["lengths"].clamp(max=TOPK),
+                dsa_cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device=dev),
+                dsa_cu_seqlens_k=torch.zeros(rows + 1, dtype=torch.int32, device=dev),
+                dsa_extend_seq_lens_list=[rows_per_seq] * seqs,
+                dsa_seqlens_expanded=c["lengths"],
+                topk_indices_offset=None,
+            )
+            meta = DSAIndexerMetadata(
+                attn_metadata=attn,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.SGL_KERNEL,
+            )
+            pool = SimpleNamespace(
+                index_page_size=PAGE,
+                get_index_k_fp4_buffers=lambda lid: (c["payload"], c["scale"]),
+            )
+            no_mask = SimpleNamespace(num_init_tokens=0, num_local_tokens=0)
+            indexer = SimpleNamespace(
+                index_topk=TOPK,
+                _fp4_topk=lanes,
+                num_init_tokens=0,
+                num_local_tokens=0,
+                _mask_init_and_local_tokens=lambda logits, lengths: (
+                    dsa_indexer.Indexer._mask_init_and_local_tokens(
+                        no_mask, logits, lengths
+                    )
+                ),
+            )
+            with (
+                forward_context(
+                    ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+                ),
+                get_parallel().override(attn_dcp_size=1),
+                envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+                mock.patch.object(
+                    self.fp4_logits,
+                    "fp4_paged_mqa_topk",
+                    wraps=self.fp4_logits.fp4_paged_mqa_topk,
+                ) as scorer,
+                mock.patch.object(
+                    self.topk, "topk_from_logits", wraps=self.topk.topk_from_logits
+                ) as selector,
+            ):
+                out = dsa_indexer_hip.fp4_topk_paged(
+                    indexer, SimpleNamespace(forward_mode=mode), 0, query, weights, meta
+                )
+            self.assertEqual(
+                (scorer.call_count, selector.call_count), (scored, not scored)
+            )
+            torch.cuda.synchronize()
+            for t in (workspace.ghist, workspace.scored_ghist, workspace.cursor):
+                self.assertEqual(int(t.count_nonzero()), 0)
+            self.assertEqual(tuple(out.shape), (rows + 2, TOPK))
+            self.assertTrue(bool((out[rows:] == -1).all()))
+            assert_topk_set(_flydsl_logits(c), c["lengths"], page_table_1, out[:rows])
+
 
 if __name__ == "__main__":
     unittest.main()

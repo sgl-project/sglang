@@ -216,9 +216,9 @@ class TestFp4DecodeTopkGate(CustomTestCase):
 
     def test_fp4_decode_scored_topk_takes_only_one_request(self):
         """The gfx950 FP4 scorer stands in for FlyDSL's logits and the gfx950
-        top-k for one request's decode row or 8 verify rows of 32 heads on fp32
-        weights, where nothing rewrites the logits after scoring (its histogram
-        counts them as scored)."""
+        top-k for one request's decode row of 32 heads on fp32 weights, where
+        nothing rewrites the logits after scoring (its histogram counts them as
+        scored)."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.srt.environ import envs
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
@@ -262,7 +262,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             idx,
             mode,
             seqs,
-            rows_per_seq=8,
+            rows_per_seq=1,
             md=None,
             dtype=torch.float32,
             heads=32,
@@ -293,7 +293,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             calls.append(args)
             return "slots"
 
-        verify = ForwardMode.TARGET_VERIFY
+        decode, verify = ForwardMode.DECODE, ForwardMode.TARGET_VERIFY
         bare = dsa_indexer_hip.Fp4TopkWorkspace(
             ghist=workspace.ghist,
             cursor=workspace.cursor,
@@ -308,10 +308,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 side_effect=fake_topk,
             ),
         ):
-            self.assertEqual(
-                run(indexer(), ForwardMode.DECODE, 1, rows_per_seq=1), "slots"
-            )
-            self.assertEqual(run(indexer(), verify, 1), "slots")
+            self.assertEqual(run(indexer(), decode, 1), "slots")
             # FlyDSL's scorer inputs, then the top-k's page_table_1 and scratch
             args = calls[-1]
             self.assertIs(args[2], buffers[0])
@@ -321,36 +318,37 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             self.assertIs(args[9], workspace.scored_ghist)
             self.assertIs(args[10], workspace.cursor)
             declined = [
-                dict(idx=indexer(_fp4_topk=None), mode=verify, seqs=1),
-                dict(idx=indexer(_fp4_topk=_lanes(bare)), mode=verify, seqs=1),
+                dict(idx=indexer(_fp4_topk=None), mode=decode, seqs=1),
+                dict(idx=indexer(_fp4_topk=_lanes(bare)), mode=decode, seqs=1),
                 # capturing on a stream with no workspace yet
                 dict(
                     idx=indexer(_fp4_topk=_lanes(None, scored=True)),
-                    mode=verify,
+                    mode=decode,
                     seqs=1,
                 ),
-                dict(idx=indexer(num_init_tokens=1), mode=verify, seqs=1),
-                dict(idx=indexer(num_local_tokens=1), mode=verify, seqs=1),
+                dict(idx=indexer(num_init_tokens=1), mode=decode, seqs=1),
+                dict(idx=indexer(num_local_tokens=1), mode=decode, seqs=1),
                 # more than one request: uneven contexts lose to FlyDSL's logits
-                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=2, rows_per_seq=1),
-                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=4, rows_per_seq=1),
-                dict(idx=indexer(), mode=verify, seqs=2),
-                dict(idx=indexer(), mode=verify, seqs=4),
+                dict(idx=indexer(), mode=decode, seqs=2),
+                dict(idx=indexer(), mode=decode, seqs=4),
+                dict(idx=indexer(), mode=verify, seqs=2, rows_per_seq=8),
+                # one request's verify rows are no faster than FlyDSL's logits + k_hist
+                dict(idx=indexer(), mode=verify, seqs=1, rows_per_seq=8),
                 dict(idx=indexer(), mode=verify, seqs=1, rows_per_seq=4),
-                dict(idx=indexer(), mode=verify, seqs=1, dtype=torch.bfloat16),
+                dict(idx=indexer(), mode=decode, seqs=1, dtype=torch.bfloat16),
                 # head counts the 32-head scorer rejects go to FlyDSL
-                dict(idx=indexer(), mode=verify, seqs=1, heads=16),
-                dict(idx=indexer(), mode=verify, seqs=1, heads=48),
-                dict(idx=indexer(), mode=verify, seqs=1, heads=64),
-                dict(idx=indexer(), mode=verify, seqs=1, weight_heads=64),
+                dict(idx=indexer(), mode=decode, seqs=1, heads=16),
+                dict(idx=indexer(), mode=decode, seqs=1, heads=48),
+                dict(idx=indexer(), mode=decode, seqs=1, heads=64),
+                dict(idx=indexer(), mode=decode, seqs=1, weight_heads=64),
                 dict(idx=indexer(), mode=ForwardMode.DRAFT_EXTEND_V2, seqs=1),
                 dict(
-                    idx=indexer(), mode=verify, seqs=1, md=meta(force_unfused_topk=True)
+                    idx=indexer(), mode=decode, seqs=1, md=meta(force_unfused_topk=True)
                 ),
             ]
             for case in declined:
                 self.assertIsNone(run(**case), case)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
 
     def test_gfx950_topk_entry_points_refuse_other_devices(self):
         """The kernel registry lists them as HIP, all it can say, so each entry

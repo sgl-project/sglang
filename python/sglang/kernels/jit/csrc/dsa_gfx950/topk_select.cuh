@@ -925,8 +925,8 @@ __device__ __forceinline__ void flush_hist(const uint32_t* __restrict__ s_hist, 
   }
 }
 
-// topk_from_logits's row histogram, one launch ahead of the k_scatter that
-// reads and resets it.  Rows k_scatter emits whole (row_len <= TOPK) never
+// topk_from_logits's row histogram, one launch ahead of k_scatter, which reads
+// it; k_refine resets it.  Rows k_scatter emits whole (row_len <= TOPK) never
 // reach that reset, so they are not binned.
 __global__ __launch_bounds__(BS) void k_hist(
     const float* __restrict__ logits,
@@ -1478,9 +1478,7 @@ struct ScatterLaunch {
     }
     const uint32_t PM = (page_size > 1) ? static_cast<uint32_t>(page_size - 1) : 0u;
 
-    // The histogram width is a compile-time property of the kernel.  Getting
-    // it wrong on the host silently walks off the end of ghist and corrupts
-    // the buffers next to it, which is exactly what happened once already.
+    // The histogram width is compiled in, so a narrower ghist would be overrun.
     // A row may hold several histograms (writers spread their atomics over
     // them); the kernel sums them.
     CHECK_HOST(
@@ -1490,8 +1488,7 @@ struct ScatterLaunch {
     const int64_t hcopies = ghist.size(1) / static_cast<int64_t>(impl::GH_STRIDE);
     // TOPK is compiled in and every row write is `out + row * TOPK`, so a
     // narrower or shorter `out` overruns each row in turn.  The rest of these
-    // bound the tensors the kernel indexes by blockIdx.y or by `cap`; each one
-    // holds today only because fused_decode.py happens to allocate it that way.
+    // bound the tensors the kernel indexes by blockIdx.y or by `cap`.
     CHECK_HOST(
         out.dim() == 2 && out.size(0) >= R && out.size(1) == static_cast<int64_t>(impl::TOPK) && out.is_contiguous())
         << "out must be a contiguous [>=rows, " << impl::TOPK << "], got a " << out.dim() << "-D tensor";
@@ -1611,7 +1608,7 @@ inline void launch_select(
 }
 
 struct TopKTransformKernel {
-  /// The top-k of paged_mqa_logits.cuh's logits, from the histogram it built.
+  /// The top-k of FP4 logits, from the histogram fp4_mqa_logits.cuh built.
   static void
   run(const tvm::ffi::TensorView logits,
       const tvm::ffi::TensorView row_ends,
