@@ -6,12 +6,14 @@ import unittest
 import msgspec
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.capacities import (
     CanaryLaunchCapacities,
     fixed_canary_bytes,
     pool_proportional_bytes,
 )
+from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
 from sglang.srt.kv_canary.single_forward_manager.data import (
     ForwardWorkspace,
@@ -26,10 +28,24 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.kv_canary.fixtures import make_base_config
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def make_base_config() -> CanaryConfig:
+    """The kv-canary fixtures' base configuration, built here: the fixtures
+    module picks an accelerator when it is imported, and this file runs on CPU
+    runners, which have none."""
+    return CanaryConfig(
+        mode=CanaryMode.RAISE,
+        ring_capacity=1024,
+        sweep_interval=0,
+        real_kv_hash_mode=RealKvHashMode.NONE,
+        enable_write_input_assert=False,
+        enable_verify_token_assert=True,
+        stats_print_every_n_steps=100,
+    )
 
 
 class TestComputeLaunchCapacities(CustomTestCase):
