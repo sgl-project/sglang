@@ -164,6 +164,45 @@ def _fused_scatter_from_staging_kernel(
     tl.store(dst_row + e_idx, vals, mask=mask)
 
 
+def gather_head_slices_by_ptr(
+    entry_ptrs: torch.Tensor,
+    page_indices: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    num_tokens: int,
+    stride_pool_token: int,
+    head_offset: int,
+    per_entry_elems: int,
+    elems_per_token: int,
+    page_size: int,
+    aligned_16: bool = False,
+    elems_per_16b: Optional[int] = None,
+) -> None:
+    """Gather one head slice of ``num_tokens`` tokens from every entry into ``out``.
+
+    ``entry_ptrs`` is a device table of entry base addresses. Token ``t`` of
+    entry ``e`` lands at ``out[e * per_entry_elems + t * elems_per_token:]``. All
+    sizes count elements of ``out.dtype``; the caller picks a dtype whose width
+    divides the slice offsets, so the copy is bit-exact.
+    """
+    block_size = 1024
+    grid = (entry_ptrs.numel(), triton.cdiv(per_entry_elems, block_size))
+    _fused_gather_to_staging_kernel[grid](
+        entry_ptrs,
+        page_indices,
+        out,
+        num_tokens,
+        stride_pool_token,
+        head_offset,
+        per_entry_elems,
+        elems_per_token,
+        page_size,
+        block_size,
+        16 // out.element_size() if elems_per_16b is None else elems_per_16b,
+        aligned_16,
+    )
+
+
 def kv_buffers_preserve_16_byte_alignment(
     buffers: list[torch.Tensor],
     *,
@@ -778,23 +817,19 @@ def _gather_all_layers_triton(
     gather_stream = staging_buffer.get_gather_stream()
     gather_stream.wait_stream(staging_buffer.producer_stream())
 
-    BLOCK_SIZE = 1024
-    grid = (2 * num_layers, triton.cdiv(per_layer_elems, BLOCK_SIZE))
-
     with device_stream_context(gather_stream):
-        _fused_gather_to_staging_kernel[grid](
+        gather_head_slices_by_ptr(
             layer_ptrs,
             page_idx_tensor,
             staging_typed,
-            num_tokens,
-            stride_pool_token,
-            head_offset,
-            per_layer_elems,
-            elems_per_token,
-            page_size,
-            BLOCK_SIZE,
-            16 // dtype_size,
-            aligned_16,
+            num_tokens=num_tokens,
+            stride_pool_token=stride_pool_token,
+            head_offset=head_offset,
+            per_entry_elems=per_layer_elems,
+            elems_per_token=elems_per_token,
+            page_size=page_size,
+            aligned_16=aligned_16,
+            elems_per_16b=16 // dtype_size,
         )
 
     gather_stream.synchronize()

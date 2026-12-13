@@ -100,6 +100,11 @@ class MooncakeTransport(Transport):
         if unused_regions:
             self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
 
+    def release(self, key: BufferKey) -> None:
+        """Stop tracking `key` but keep its region registered for good: a
+        timed-out batch may still read it, so close() must not deregister it."""
+        self._registrations.pop(key, None)
+
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
     ) -> MooncakeRemoteBuffers:
