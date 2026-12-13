@@ -1014,6 +1014,13 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        if self.post_capture_kv_active and not token_to_kv_pool.post_capture_active:
+            # The fraction was chosen for post-capture sizing; a pool that
+            # allocates its whole size now would exhaust the device before capture.
+            raise ValueError(
+                "Post-capture KV sizing is planned, but the "
+                f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
+            )
 
         budget = self.sparse_kv_budget_plan
         if budget is not None and not self.is_draft_worker:
@@ -1444,28 +1451,21 @@ class KVCacheConfigurator:
             swa_v_head_dim=mc.swa_v_head_dim,
         )
 
-    def _unified_host_names(self) -> tuple:
-        """The sub-pools this runner's unified plan holds, by name, owner first."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
+    def _placement_context(self):
+        """What the fused-draft placement reads of this runner's unified plan:
+        the lifetimes its layers declare, which name the plan's sub-pools."""
+        from sglang.srt.mem_cache.kv.decl import target_lifetimes
+        from sglang.srt.mem_cache.layout.fused_draft import PlacementContext
 
-        return sub_pool_names(self._kv_layer_decls())
+        return PlacementContext(
+            target_lifetimes=target_lifetimes(self._kv_layer_decls()),
+            dcp_size=get_parallel().attn_dcp_size,
+        )
 
     def _unified_target_windows(self) -> tuple:
         """The windows this runner's layers declare, as the plan names its
         window sub-pools by them."""
-        from sglang.srt.mem_cache.kv.decl import WindowLifetime
-
-        return tuple(
-            sorted(
-                {
-                    part.lifetime.window
-                    for decl in self._kv_layer_decls()
-                    for part in decl.parts
-                    if isinstance(part.lifetime, WindowLifetime)
-                },
-                key=lambda window: WindowLifetime(window=window).retention(),
-            )
-        )
+        return self._placement_context().target_windows
 
     @staticmethod
     def _draft_sliding_layer_window(draft_model_config):
@@ -1606,7 +1606,6 @@ class KVCacheConfigurator:
         from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
-            PlacementContext,
             draft_kv_profile,
             place_fused_draft,
             window_sharing_refusal,
@@ -1708,11 +1707,7 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
-        ctx = PlacementContext(
-            host_names=self._unified_host_names(),
-            target_windows=self._unified_target_windows(),
-            dcp_size=get_parallel().attn_dcp_size,
-        )
+        ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,
@@ -3247,7 +3242,15 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        if qsa_profile is None:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+        sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
+        if sdsa_head_dim is not None:
+            from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+            pool_class = SdsaTokenToKVPool
+            extra_args["sdsa_index_head_dim"] = sdsa_head_dim
+        elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         else:
@@ -3656,19 +3659,22 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
-            slack_gb = max(
+            raised_slack_gb = max(
                 slack_gb,
                 pre_capture_activation_reserve_mb(
                     get_device_memory_capacity(self.device)
                 )
                 / 1024,
             )
+            mamba_slack_raise_gb = raised_slack_gb - slack_gb
+            slack_gb = raised_slack_gb
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
@@ -3676,6 +3682,8 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            # The KV pool is backed after capture; keep the slack in its bound.
+            rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= draft_kv_ring_gb
 
@@ -3772,6 +3780,20 @@ class KVCacheConfigurator:
 
         return token_capacity
 
+    def _post_capture_decode_graph_max_bs(self) -> Optional[int]:
+        """Largest captured decode batch when post-capture sizing relies on it.
+
+        Post-capture sizing keeps no eager activation headroom, so an unset
+        running limit must not exceed the captured decode batch sizes."""
+        if not self.post_capture_kv_active:
+            return None
+        if get_disagg().disaggregation_mode == "prefill":
+            return None
+        decode_config = get_exec().graph.cuda_graph_config.decode
+        if decode_config.backend == Backend.DISABLED or not decode_config.max_bs:
+            return None
+        return int(decode_config.max_bs)
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
@@ -3788,6 +3810,15 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
+            decode_graph_max_bs = self._post_capture_decode_graph_max_bs()
+            if decode_graph_max_bs is not None and decode_graph_max_bs < max_num_reqs:
+                logger.info(
+                    "Post-capture KV sizing: capping max_running_requests %d -> %d "
+                    "(decode CUDA graph max_bs)",
+                    max_num_reqs,
+                    decode_graph_max_bs,
+                )
+                max_num_reqs = decode_graph_max_bs
 
         capped_by_mamba = False
         if self.mambaish_config is not None:

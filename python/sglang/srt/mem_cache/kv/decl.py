@@ -167,9 +167,13 @@ class StateGeometry(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class RequestGeometry(msgspec.Struct, frozen=True, kw_only=True):
-    """One request row's entry: the parts, each over its layers."""
+    """One request row's entry: the parts, each over its layers, with the
+    alignments their consumers need (see ``TensorEntryLayout``)."""
 
     parts: Tuple["TensorPartDecl", ...]
+    row_alignments: Tuple[Tuple[str, int], ...] = ()
+    offset_alignments: Tuple[Tuple[str, int], ...] = ()
+    pitch_multiple: int = 1
 
 
 PartGeometry = Union[
@@ -207,6 +211,47 @@ def window_sub_pool_name(window: Optional[int]) -> str:
     """The sub-pool name of a window, from its own length alone: a window the
     model does not state the length of is ``window``."""
     return "window" if window is None else f"window_{window}"
+
+
+# A sub-pool is named by the lifetime its parts share; a window by its length
+# (`window_sub_pool_name`).
+_SUB_POOL_NAMES = {
+    FullLifetime: "full",
+    StateLifetime: "mamba",
+    RequestLifetime: "request",
+}
+
+
+def sub_pool_name(lifetime: KVLifetime) -> str:
+    """The name of the sub-pool whose entries hold parts of ``lifetime``."""
+    if isinstance(lifetime, WindowLifetime):
+        return window_sub_pool_name(lifetime.window)
+    return _SUB_POOL_NAMES[type(lifetime)]
+
+
+def target_lifetimes(decls: Iterable[KVLayerDecl]) -> Tuple[KVLifetime, ...]:
+    """The distinct lifetimes these layers' parts declare, in declaration order.
+    The request lifetime the plan derives from state parts is not among them."""
+    lifetimes = {}
+    for decl in decls:
+        for part in decl.parts:
+            lifetimes.setdefault(part.lifetime, None)
+    return tuple(lifetimes)
+
+
+def shared_lifetime(
+    lifetimes: Iterable[KVLifetime], lifetime: KVLifetime
+) -> Optional[KVLifetime]:
+    """The target lifetime whose retention matches the draft ``lifetime``, for
+    fused-draft sharing; the draft takes that lifetime's sub-pool and its
+    policy (a state draft inherits the target's checkpoint interval). None
+    when none matches."""
+    if isinstance(lifetime, WindowLifetime) and (
+        lifetime.window is None or lifetime.window <= 0
+    ):
+        raise ValueError("draft window layers require a positive window length")
+    retention = lifetime.retention()
+    return next((lt for lt in lifetimes if lt.retention() == retention), None)
 
 
 def primary_window(windows: Iterable[Optional[int]]) -> Optional[int]:
@@ -318,12 +363,6 @@ class TensorPartDecl(msgspec.Struct, frozen=True, kw_only=True):
     def tensor_shape(self, rows: int) -> Tuple[int, ...]:
         prefix = (len(self.layer_ids),) if self.layer_ids else ()
         return (*prefix, rows, *self.shape)
-
-
-class ScratchDecl(msgspec.Struct, frozen=True, kw_only=True):
-    """Captured workspace with one row per active request, outside the chain."""
-
-    part: TensorPartDecl
 
 
 def with_state_replay(
