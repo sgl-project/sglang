@@ -650,6 +650,47 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
+    def test_native_session_keeps_history_on_one_worker(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        for previous in (None, None, "turn-0"):
+            req = _req()
+            req.session_params = io_struct.SessionParams(id="chat", rid=previous)
+            ctl.round_robin_scheduler(req)
+        self.assertEqual(sorted(w.send_pyobj.call_count for w in ctl.workers), [0, 3])
+        self.assertEqual(ctl.round_robin_counter, 0)
+
+    def test_native_session_respects_draining_and_explicit_rank(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        req = _req()
+        req.session_params = io_struct.SessionParams(id="chat")
+        ctl.round_robin_scheduler(req)
+        owner = next(i for i, w in enumerate(ctl.workers) if w.send_pyobj.called)
+        ctl._draining_slots.add(owner)
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.round_robin_scheduler(req)
+        req.routed_dp_rank = 1 - owner
+        ctl.round_robin_scheduler(req)
+        ctl.workers[1 - owner].send_pyobj.assert_called_once()
+
+    def test_native_session_does_not_override_bootstrap_room(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.load_balance_method = LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+        for room in (0, 1):
+            req = _req(bootstrap_room=room)
+            req.session_params = io_struct.SessionParams(id="chat")
+            ctl.follow_bootstrap_room_scheduler(req)
+            ctl.workers[room].send_pyobj.assert_called_once()
+
+    def test_stateless_session_id_still_uses_round_robin(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        for _ in range(2):
+            req = _req()
+            req.session_id = "chat"
+            req.session_params = None
+            ctl.round_robin_scheduler(req)
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_called_once()
+
     def test_cycles_through_active_workers_in_order(self):
         ctl = _make_controller(num_dp_ranks=4)
         for _ in range(8):
