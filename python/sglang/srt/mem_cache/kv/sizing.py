@@ -320,19 +320,16 @@ def size_plan(
     # not cap running requests; an explicit state slot count still does.
     # Request units (verify scratch) are priced per running request, so they
     # may not shrink FULL, the longest prompt served, below the context length
-    # or below what the same plan without them serves at its estimated
-    # concurrency, whichever is less: that plan's request table already trades
-    # rows for tokens. A frozen resize keeps the request rows the boot sized
-    # under that floor. Capture freezes addresses/extents, not the number of
-    # active requests.
+    # when one request is served a whole context, nor below half of what one
+    # request is served otherwise. The floor is read from this solve's own
+    # inputs at one request, which every limit admits. Capture freezes
+    # addresses/extents, not the number of active requests.
     longest = None
-    if inp.context_len is not None and plan.requests() and frozen is None:
-        without = size_plan(
-            msgspec.structs.replace(plan, sub_pools=plan.cached_sub_pools()),
-            msgspec.structs.replace(inp, max_running_requests=None),
-            frozen=frozen,
-        )
-        longest = min(inp.context_len, without.full_tokens)
+    if inp.context_len is not None and plan.requests():
+        one = _targets_for_running(
+            plan, inp, budget, 1, strategy, states, windows, explicit_chain, frozen
+        )[3]
+        longest = inp.context_len if one >= inp.context_len else one // 2
     low, high = 0, running
     floor = sum(cost for _, cost in terms)
     while low < high:

@@ -189,15 +189,34 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 self.assertEqual(sized.full_tokens, cap)
                 self.assertEqual(sized.max_running_requests, 2048)
 
-    def test_verify_scratch_keeps_what_the_plan_without_it_serves(self):
-        """With FULL below the context, verify scratch may take FULL only down
-        to what the same plan without scratch serves: concurrency neither
-        collapses to one request nor shrinks FULL below that."""
-        without = size_plan(_plan_128k(state=True), _inputs_128k(8 << 30))
+    def test_verify_scratch_keeps_half_of_one_requests_full(self):
+        """With FULL below the context, verify scratch may take FULL down to
+        half of what one request is served: concurrency does not collapse to
+        one request, and FULL keeps that half."""
+        plan = _plan_128k(state=True, draft_tokens=4)
         inp = _inputs_128k(8 << 30, max_running_requests=48)
-        sized = size_plan(_plan_128k(state=True, draft_tokens=4), inp)
-        self.assertGreater(sized.max_running_requests, 1)
-        self.assertGreaterEqual(sized.full_tokens, without.full_tokens)
+        one = size_plan(plan, msgspec.structs.replace(inp, max_running_requests=1))
+        self.assertLess(one.full_tokens, 131072)
+        sized = size_plan(plan, inp)
+        self.assertEqual(sized.max_running_requests, 48)
+        self.assertGreaterEqual(sized.full_tokens, one.full_tokens // 2)
+
+    def test_explicit_state_slots_with_verify_scratch_keep_their_concurrency(self):
+        """REGRESSION: the prompt floor came from a plan without scratch
+        whose concurrency the explicit state slots capped, so its FULL was out
+        of reach at any concurrency and only one request survived."""
+        plan = _plan_128k(state=True, draft_tokens=4)
+        for slots, running in ((24, 8), (96, 32)):
+            with self.subTest(slots=slots):
+                sized = size_plan(
+                    plan,
+                    _inputs_128k(
+                        8 << 30, req_to_token_row_width=131080, state_slots=slots
+                    ),
+                )
+                self.assertLess(sized.full_tokens, 131072)
+                self.assertEqual(sized.max_running_requests, running)
+                self.assertEqual(sized.units("mamba"), slots)
 
     def test_token_limit_solve_keeps_full_at_the_limit(self):
         """REGRESSION: the state target stepped down a slot as the request

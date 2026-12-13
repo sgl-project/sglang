@@ -280,9 +280,11 @@ def admission_worker(rank, path):
         dist.destroy_process_group()
 
 
-def estimated_concurrency_worker(rank, path, out):
-    """One stage of two that differ in FULL bytes per token: radix off, the
-    running limit unset, so state targets follow the memory share."""
+def estimated_concurrency_worker(rank, path, out, scratch):
+    """One stage of two that differ in FULL bytes per token, the running limit
+    unset. Without ``scratch``: radix off, so state targets follow the memory
+    share. With it: unequal layer counts, verify scratch for four draft
+    tokens, radix on, and a context longer than either stage's FULL."""
     import json
 
     from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -299,8 +301,24 @@ def estimated_concurrency_worker(rank, path, out):
     )
 
     cfg = object.__new__(KVCacheConfigurator)
-    cfg._unified_plan = plan_kv_storage(
-        kv_layer_decls(
+    if scratch:
+        full_count, state_count = ((7, 21), (5, 15))[rank]
+        decls = kv_layer_decls(
+            full_layer_ids=tuple(range(full_count)),
+            full_geometry=MHAGeometry(
+                head_num=2, head_dim=256, v_head_dim=256, kv_cache_dtype=torch.bfloat16
+            ),
+            state_layer_ids=tuple(range(full_count, full_count + state_count)),
+            state_geometry=StateGeometry(
+                conv_state_shapes=((8192, 3),),
+                conv_dtype=torch.bfloat16,
+                temporal_state_shape=(32, 128, 128),
+                temporal_dtype=torch.float32,
+            ),
+        )
+        context_len, budget = 262144, ((2 << 30), (15 << 27))[rank]
+    else:
+        decls = kv_layer_decls(
             full_layer_ids=(0,),
             full_geometry=MHAGeometry(
                 head_num=(8, 16)[rank],
@@ -315,14 +333,16 @@ def estimated_concurrency_worker(rank, path, out):
                 temporal_state_shape=(96, 512, 512),
                 temporal_dtype=torch.float32,
             ),
-        ),
-        page_size=1,
+        )
+        context_len, budget = 131072, 8 << 30
+    cfg._unified_plan = plan_kv_storage(
+        decls, page_size=1, speculative_num_draft_tokens=4 if scratch else None
     )
     cfg._unified_sized = None
     cfg.mambaish_config = NS()
     cfg.is_hybrid_swa = False
     cfg.attn_dp_size = 1
-    cfg.model_config = NS(context_len=131072, sliding_window_size=None)
+    cfg.model_config = NS(context_len=context_len, sliding_window_size=None)
     dist.init_process_group(
         "gloo",
         init_method="file://" + path,
@@ -342,10 +362,10 @@ def estimated_concurrency_worker(rank, path, out):
                 mamba_full_memory_ratio=0.9,
                 launches_before_result=False,
             ),
-            get_memory().override(disable_radix_cache=True),
+            get_memory().override(disable_radix_cache=not scratch),
             get_exec().mamba.override(enable_mamba_extra_buffer=False),
         ):
-            config = cfg._unified_config_from_budget(8 << 30)
+            config = cfg._unified_config_from_budget(budget)
             sized = cfg._unified_sized
             record = dict(
                 tokens=config.max_total_num_tokens,
@@ -361,6 +381,24 @@ def estimated_concurrency_worker(rank, path, out):
                     json.dump(results, f)
     finally:
         dist.destroy_process_group()
+
+
+def _reconcile(scratch):
+    import json
+    import os
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out.json")
+        mp.spawn(
+            estimated_concurrency_worker,
+            args=(os.path.join(tmp, "rendezvous"), out, scratch),
+            nprocs=2,
+        )
+        with open(out) as f:
+            return json.load(f)
 
 
 class TestPipelineAdmission(CustomTestCase):
@@ -414,21 +452,7 @@ class TestPipelineAdmission(CustomTestCase):
         stage reserved state for every agreed request instead of its memory
         share: one stage fell to 83 requests on 2751 FULL tokens while the
         other kept 2048 on 59383."""
-        import json
-        import os
-        import tempfile
-
-        import torch.multiprocessing as mp
-
-        with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "out.json")
-            mp.spawn(
-                estimated_concurrency_worker,
-                args=(os.path.join(tmp, "rendezvous"), out),
-                nprocs=2,
-            )
-            with open(out) as f:
-                results = json.load(f)
+        results = _reconcile(scratch=False)
         self.assertEqual(results[0]["tokens"], results[1]["tokens"], results)
         self.assertEqual(results[0]["requests"], results[1]["requests"], results)
         self.assertEqual(results[0]["requests"], 2048, results)
@@ -436,6 +460,16 @@ class TestPipelineAdmission(CustomTestCase):
             self.assertLessEqual(
                 record["state_bytes"], record["total_bytes"] * 0.9 / 1.9, results
             )
+
+    def test_stage_reconciliation_with_verify_scratch_agrees(self):
+        """REGRESSION: the verify-scratch prompt floor came from a plan
+        without scratch sized under the agreed concurrency bound, whose
+        smaller request table raised the floor on the re-solve: one stage
+        then rejected the agreed concurrency (3 requests against 4)."""
+        results = _reconcile(scratch=True)
+        self.assertEqual(results[0]["tokens"], results[1]["tokens"], results)
+        self.assertEqual(results[0]["requests"], results[1]["requests"], results)
+        self.assertGreater(results[0]["requests"], 1, results)
 
 
 if __name__ == "__main__":
