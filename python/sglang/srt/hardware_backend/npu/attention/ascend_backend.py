@@ -36,6 +36,9 @@ from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
 )
+from sglang.srt.hardware_backend.npu.attention.lse_geometry import (
+    lse_attention_geometry,
+)
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
@@ -2723,28 +2726,26 @@ class AscendAttnBackend(AttentionBackend):
         for req, seq_len, query_len in zip(req_indices, seq_lens, query_lens):
             if query_len == 0:
                 continue
-            prefix = seq_len - query_len
-            if prefix < 0:
-                raise ValueError("Query length exceeds KV sequence length.")
-            window = layer.sliding_window_size
-            start = max(0, prefix - window) if window is not None and window >= 0 else 0
-            indices = self.req_to_token_pool.req_to_token[req, start:seq_len].long()
+            _prefix, kv_start, sparse_mode, pre_tokens = lse_attention_geometry(
+                seq_len=seq_len, query_len=query_len, window=layer.sliding_window_size
+            )
+            indices = self.req_to_token_pool.req_to_token[req, kv_start:seq_len].long()
             if self._is_swa_layer(layer):
                 indices = self.full_to_swa_index_mapping[indices].long()
             keys = key_cache[indices].unsqueeze(0).contiguous()
             values = value_cache[indices].unsqueeze(0).contiguous()
-            positions = torch.arange(prefix, seq_len, device=q.device)[:, None]
-            kv_positions = torch.arange(start, seq_len, device=q.device)[None, :]
-            mask = kv_positions > positions
-            if window is not None and window >= 0:
-                mask = mask | (kv_positions < positions - window)
             result, row_lse = torch_npu.npu_fused_infer_attention_score(
                 query[offset:offset + query_len].unsqueeze(0).contiguous(),
                 keys, values,
                 num_heads=layer.tp_q_head_num,
                 num_key_value_heads=layer.tp_k_head_num,
                 input_layout="BSND", scale=layer.scaling,
-                atten_mask=mask.contiguous(), sparse_mode=0,
+                atten_mask=self.fia_mask,
+                sparse_mode=sparse_mode,
+                pre_tokens=(
+                    FULL_ATTENTION_WINDOW if pre_tokens is None else pre_tokens
+                ),
+                next_tokens=0,
                 softmax_lse_flag=True,
             )
             expected = (1, layer.tp_q_head_num, query_len, 1)
@@ -5153,6 +5154,7 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        **kwargs,
     ):
         # A mixed batch is a varlen extend batch (decode rows are 1-token
         # extends), so reuse the extend path
@@ -5167,6 +5169,7 @@ class AscendAttnBackend(AttentionBackend):
             k_rope=k_rope,
             topk_indices=topk_indices,
             sinks=sinks,
+            **kwargs,
         )
 
 
