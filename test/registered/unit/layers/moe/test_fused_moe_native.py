@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 from types import SimpleNamespace
 
 import torch
@@ -17,44 +18,66 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestFusedMoeNative(CustomTestCase):
+    def _forward(self, layer, dispatch, fused):
+        if fused:
+            return fused_moe_forward_native(layer, dispatch).hidden_states
+        return moe_forward_native(
+            layer, dispatch.hidden_states, dispatch.topk_output, layer.moe_runner_config
+        )
+
+    def _activate(self, value, activation, fused):
+        if activation == "gelu":
+            # Preserve each entry point's existing GELU approximation.
+            return torch.nn.functional.gelu(
+                value, approximate="none" if fused else "tanh"
+            )
+        return torch.nn.functional.silu(value)
+
     def test_nonlocal_experts_do_not_contribute(self):
         """An EP rank must sum only its local routes, without renormalizing them."""
-        torch.manual_seed(56747)
-        layer = SimpleNamespace(
-            w13_weight=torch.randn(3, 8, 4),
-            w2_weight=torch.randn(3, 4, 4),
-            moe_runner_config=MoeRunnerConfig(),
-        )
-        hidden_states = torch.randn(3, 4)
-        topk_ids = torch.tensor([[-1, 1], [0, -1], [-1, -1]])
-        topk_weights = torch.tensor([[0.75, 0.25], [0.4, 0.6], [0.9, 0.1]])
-        dispatch = StandardDispatchOutput(
-            hidden_states=hidden_states,
-            hidden_states_scale=None,
-            topk_output=StandardTopKOutput(topk_weights, topk_ids, None),
-        )
-        expected = torch.zeros_like(hidden_states)
-        for token, expert, weight in [(0, 1, 0.25), (1, 0, 0.4)]:
-            gate, up = torch.nn.functional.linear(
-                hidden_states[token], layer.w13_weight[expert]
-            ).chunk(2)
-            expected[token] = weight * torch.nn.functional.linear(
-                torch.nn.functional.silu(gate) * up, layer.w2_weight[expert]
-            )
+        for activation, fused in product(("silu", "gelu"), (True, False)):
+            with self.subTest(activation=activation, fused=fused):
+                torch.manual_seed(56747)
+                layer = SimpleNamespace(
+                    num_experts=3,
+                    w13_weight=torch.randn(3, 8, 4),
+                    w2_weight=torch.randn(3, 4, 4),
+                    moe_runner_config=MoeRunnerConfig(activation=activation),
+                )
+                hidden_states = torch.randn(3, 4)
+                topk_ids = torch.tensor([[-1, 1], [0, -1], [-1, -1]])
+                topk_weights = torch.tensor([[0.75, 0.25], [0.4, 0.6], [0.9, 0.1]])
+                dispatch = StandardDispatchOutput(
+                    hidden_states=hidden_states,
+                    hidden_states_scale=None,
+                    topk_output=StandardTopKOutput(topk_weights, topk_ids, None),
+                )
+                expected = torch.zeros_like(hidden_states)
+                for token, expert, weight in [(0, 1, 0.25), (1, 0, 0.4)]:
+                    gate, up = torch.nn.functional.linear(
+                        hidden_states[token], layer.w13_weight[expert]
+                    ).chunk(2)
+                    expected[token] = weight * torch.nn.functional.linear(
+                        self._activate(gate, activation, fused) * up,
+                        layer.w2_weight[expert],
+                    )
 
-        output = fused_moe_forward_native(layer, dispatch).hidden_states
+                output = self._forward(layer, dispatch, fused)
 
-        torch.testing.assert_close(output, expected)
-        self.assertEqual(torch.count_nonzero(output[2]).item(), 0)
+                torch.testing.assert_close(output, expected)
+                self.assertEqual(torch.count_nonzero(output[2]).item(), 0)
 
     def test_dropped_expert_nonfinite_values_do_not_leak(self):
         """Dropped routes must stay zero even if their gather slot is nonfinite."""
-        for nonfinite in (float("nan"), float("inf")):
-            with self.subTest(nonfinite=nonfinite):
+        for nonfinite, activation, fused in product(
+            (float("nan"), float("inf")), ("silu", "gelu"), (True, False)
+        ):
+            with self.subTest(nonfinite=nonfinite, activation=activation, fused=fused):
                 layer = SimpleNamespace(
+                    num_experts=3,
                     w13_weight=torch.ones(3, 4, 2),
                     w2_weight=torch.ones(3, 2, 2),
-                    moe_runner_config=MoeRunnerConfig(),
+                    moe_runner_config=MoeRunnerConfig(activation=activation),
                 )
                 layer.w13_weight[[0, 2]] = nonfinite
                 hidden_states = torch.ones(2, 2)
@@ -69,11 +92,32 @@ class TestFusedMoeNative(CustomTestCase):
                     ),
                 )
                 expected = torch.zeros_like(hidden_states)
-                expected[0] = torch.nn.functional.silu(torch.tensor(2.0))
+                expected[0] = self._activate(torch.tensor(2.0), activation, fused)
 
-                output = fused_moe_forward_native(layer, dispatch).hidden_states
+                output = self._forward(layer, dispatch, fused)
 
                 torch.testing.assert_close(output, expected)
+
+    def test_native_all_routes_dropped(self):
+        """A rank with no local routes returns a correctly shaped zero tensor."""
+        layer = SimpleNamespace(
+            num_experts=3,
+            w13_weight=torch.full((3, 4, 2), float("nan")),
+            w2_weight=torch.full((3, 2, 2), float("nan")),
+            moe_runner_config=MoeRunnerConfig(),
+        )
+        hidden_states = torch.full((2, 2), float("nan"))
+        topk_ids = torch.full((2, 2), -1, dtype=torch.int32)
+        topk_weights = torch.full((2, 2), float("nan"))
+
+        output = moe_forward_native(
+            layer,
+            hidden_states,
+            StandardTopKOutput(topk_weights, topk_ids, None),
+            layer.moe_runner_config,
+        )
+
+        torch.testing.assert_close(output, torch.zeros_like(hidden_states))
 
     def test_noncontiguous_topk_ids(self):
         torch.manual_seed(0)

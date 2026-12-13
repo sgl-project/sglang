@@ -79,10 +79,14 @@ def moe_forward_native(
     # Ref code from https://huggingface.co/deepseek-ai/DeepSeek-V2/blob/e0828e3cc0a03408724b80c3cc92c8e072db8d01/modeling_deepseek.py#L589
     len_experts = layer.num_experts
 
-    cnts = topk_ids.new_zeros((topk_ids.shape[0], len_experts))
-    cnts.scatter_(1, topk_ids.to(torch.int64), 1)
-    tokens_per_expert = cnts.sum(dim=0)
-    idxs = topk_ids.reshape(-1).argsort()
+    # The dispatcher uses -1 for nonlocal experts and padded routes.
+    # Sort and execute only local routes, keeping their original flat indices.
+    flat_topk_ids = topk_ids.reshape(-1)
+    local_route_idxs = torch.where(flat_topk_ids >= 0)[0]
+    idxs = local_route_idxs[flat_topk_ids[local_route_idxs].argsort()]
+    tokens_per_expert = torch.bincount(
+        flat_topk_ids[idxs].to(torch.int64), minlength=len_experts
+    )
 
     sorted_tokens = x[idxs // topk_ids.shape[1]]
     tokens_per_expert = tokens_per_expert.cpu().numpy()
@@ -156,10 +160,11 @@ def moe_forward_native(
         outputs.append(expert_out)
         start_idx = end_idx
 
-    outs = torch.cat(outputs, dim=0) if len(outputs) else sorted_tokens.new_empty(0)
-    new_x = torch.empty_like(outs)
-
-    new_x[idxs] = outs
+    new_x = x.new_zeros((topk_ids.numel(), x.shape[-1]))
+    if outputs:
+        new_x[idxs] = torch.cat(outputs, dim=0)
+    # A dropped route must remain zero even if its routing weight is NaN/Inf.
+    topk_weights = topk_weights.masked_fill(topk_ids < 0, 0)
     final_out = (
         new_x.view(*topk_ids.shape, -1)
         .type(topk_weights.dtype)
