@@ -1851,6 +1851,31 @@ class TritonAttnBackend(AttentionBackend):
             return None
         return _hip.fused_kv_write_buffers(self, layer, forward_batch)
 
+    def _store_mla_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        # Under DCP, MLATokenToKVPool.set_kv_buffer has no DCP-aware write path;
+        # route through store_mla (set_mla_kv_buffer), whose kernel resolves the
+        # DCP owner rule on the widened loc space.
+        if self.dcp_size > 1:
+            self.kv_layers.layer(layer.layer_id).store_mla(
+                layer,
+                loc_info,
+                k[..., : layer.v_head_dim],
+                k[..., layer.v_head_dim :],
+            )
+        else:
+            self.kv_layers.layer(layer.layer_id).store(
+                layer,
+                loc_info,
+                k,
+                v,
+            )
+
     def _set_kv_buffer(
         self,
         forward_batch: ForwardBatch,
@@ -2003,23 +2028,18 @@ class TritonAttnBackend(AttentionBackend):
                     forward_batch,
                     window_locs=self._window_write_locs(),
                 )
-                if layer.k_scale is None:
-                    self._set_kv_buffer(forward_batch, layer, loc_info, k, v)
-                elif self.use_mla:
+                if self.use_mla:
                     # For MLA, scale K manually before storing since MLATokenToKVPool
                     # doesn't accept scale parameters. Clone to protect k from mutation
                     # since it's used later in the attention kernel.
                     k_scaled = (
                         k
-                        if layer.k_scale_float == 1.0
+                        if layer.k_scale is None or layer.k_scale_float == 1.0
                         else k.clone().div_(layer.k_scale)
                     )
-                    self.kv_layers.layer(layer.layer_id).store(
-                        layer,
-                        loc_info,
-                        k_scaled,
-                        v,
-                    )
+                    self._store_mla_kv_buffer(layer, loc_info, k_scaled, v)
+                elif layer.k_scale is None:
+                    self._set_kv_buffer(forward_batch, layer, loc_info, k, v)
                 else:
                     keep = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, k)
                     self._set_kv_buffer(
@@ -2773,7 +2793,7 @@ class TritonAttnBackend(AttentionBackend):
                     # MLATokenToKVPool doesn't accept scale parameters; k is unused
                     # after this point in decode, so scale in place.
                     k.div_(layer.k_scale)
-                self.kv_layers.layer(layer.layer_id).store(
+                self._store_mla_kv_buffer(
                     layer,
                     KVWriteLoc.for_batch(
                         forward_batch,
