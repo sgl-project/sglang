@@ -1592,6 +1592,11 @@ class Envs:
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS = EnvInt(0)
     # Measured with 4 KV heads per rank on one GPU type; re-tune elsewhere.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS = EnvInt(12)
+    # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
+    # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
+    # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
+    # otherwise --kv-cache-dtype for both sub-pools.
+    SGLANG_OPT_SWA_KV_CACHE_DTYPE = EnvStr("")
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page

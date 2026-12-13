@@ -1,0 +1,83 @@
+"""SGLANG_OPT_SWA_KV_CACHE_DTYPE: the sliding-window sub-pool's KV dtype."""
+
+import unittest
+from types import SimpleNamespace
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    bf16_swa_kv_default,
+    kv_cache_dtype_str,
+    pool_layer_kv_dtype,
+    resolve_swa_kv_cache_dtype,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+FP8, BF16 = torch.float8_e4m3fn, torch.bfloat16
+TRTLLM = ("trtllm_mha", "trtllm_mha")
+
+
+def _resolve(setting: str, kv=FP8, label="fp8_e4m3", **kw):
+    with envs.SGLANG_OPT_SWA_KV_CACHE_DTYPE.override(setting):
+        kw.setdefault("attention_backends", TRTLLM)
+        return resolve_swa_kv_cache_dtype(kv, kv_cache_dtype_str=label, **kw)
+
+
+class TestSwaKvCacheDtype(CustomTestCase):
+    def test_default_is_bf16_for_ergo_next_to_fp8(self):
+        self.assertEqual(_resolve("", bf16_default=True), (BF16, None))
+        self.assertEqual(_resolve("auto", bf16_default=True), (BF16, None))
+        # Other models keep the global dtype silently.
+        self.assertEqual(_resolve(""), (None, None))
+
+    def test_default_falls_back_with_a_reason(self):
+        dtype, why = _resolve("", bf16_default=True, attention_backends=("fa3",) * 2)
+        self.assertIsNone(dtype)
+        self.assertIn("fa3", why)
+        dtype, why = _resolve("", bf16_default=True, unified_memory=True)
+        self.assertIsNone(dtype)
+        self.assertIn("unified", why)
+        dtype, why = _resolve("", torch.float8_e5m2, "fp8_e5m2", bf16_default=True)
+        self.assertIsNone(dtype)
+        self.assertIn("fp8_e5m2", why)
+
+    def test_explicit_bf16(self):
+        for setting in ("bf16", "bfloat16", " BF16 "):
+            self.assertEqual(_resolve(setting), (BF16, None))
+        # A BF16 global pool or a model without a window sub-pool: nothing to do.
+        self.assertEqual(_resolve("bf16", BF16, "bf16"), (None, None))
+        self.assertEqual(_resolve("bf16", is_hybrid_swa=False), (None, None))
+        with self.assertRaisesRegex(ValueError, "trtllm_mha"):
+            _resolve("bf16", attention_backends=("trtllm_mha", "fa3"))
+        with self.assertRaisesRegex(ValueError, "unified"):
+            _resolve("bf16", unified_memory=True)
+        with self.assertRaisesRegex(ValueError, "fp8_e4m3"):
+            _resolve("bf16", mha_window_pool=False)
+
+    def test_rejects_unknown_values(self):
+        for setting in ("fp8_e4m3", "fp16"):
+            with self.assertRaisesRegex(ValueError, "expected one of"):
+                _resolve(setting)
+
+    def test_helpers(self):
+        self.assertEqual(kv_cache_dtype_str(FP8), "fp8_e4m3")
+        self.assertEqual(kv_cache_dtype_str(torch.float16), "float16")
+        ergo = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        )
+        self.assertTrue(bf16_swa_kv_default(ergo))
+        self.assertFalse(bf16_swa_kv_default(SimpleNamespace(hf_config=None)))
+        mixed = SimpleNamespace(
+            dtype=FP8, layer_kv_dtype=lambda lid: BF16 if lid % 2 else FP8
+        )
+        self.assertEqual(pool_layer_kv_dtype(mixed, 1), BF16)
+        self.assertEqual(pool_layer_kv_dtype(mixed, 2), FP8)
+        self.assertEqual(pool_layer_kv_dtype(SimpleNamespace(dtype=FP8), 1), FP8)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -248,6 +248,7 @@ from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
+    attention_backends,
     get_context,
     get_device,
     get_exec,
@@ -1859,6 +1860,32 @@ class ModelRunner:
                 model_config=getattr(self, "model_config", None),
             )
         )
+        # The sliding-window sub-pool's dtype on a target runner
+        # (SGLANG_OPT_SWA_KV_CACHE_DTYPE; BF16 by default for Ergo next to an
+        # fp8_e4m3 global KV on trtllm_mha). The pool resolves the same inputs and
+        # its SWAKVPool.swa_dtype is authoritative. Draft runners keep
+        # --speculative-draft-kv-cache-dtype for every layer.
+        self.swa_kv_cache_dtype = self.kv_cache_dtype
+        self.swa_kv_cache_dtype_str = self.kv_cache_dtype_str
+        if not getattr(self, "is_draft_worker", False):
+            model_config = getattr(self, "model_config", None)
+            swa_dtype, _ = kv_cache_dtype.resolve_swa_kv_cache_dtype(
+                self.kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
+                is_hybrid_swa=getattr(self, "is_hybrid_swa", False),
+                mha_window_pool=not (
+                    getattr(self, "use_mla_backend", False)
+                    or getattr(self, "is_hybrid_swa_compress", False)
+                ),
+                unified_memory=get_memory().enable_unified_memory,
+                attention_backends=attention_backends(),
+                bf16_default=kv_cache_dtype.bf16_swa_kv_default(model_config),
+            )
+            if swa_dtype is not None:
+                self.swa_kv_cache_dtype = swa_dtype
+                self.swa_kv_cache_dtype_str = kv_cache_dtype.kv_cache_dtype_str(
+                    swa_dtype
+                )
 
     @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
