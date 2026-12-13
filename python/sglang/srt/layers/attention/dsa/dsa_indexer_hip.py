@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import msgspec
 import torch
@@ -513,8 +513,8 @@ class Fp4TopkLanes(msgspec.Struct):
     scored: bool
     # allocated before the pools were sized, for the first streams to launch:
     # the eager one and the graphs' capture stream
-    reserved: List[Fp4TopkWorkspace] = msgspec.field(default_factory=list)
-    by_stream: Dict[int, Fp4TopkWorkspace] = msgspec.field(default_factory=dict)
+    reserved: list[Fp4TopkWorkspace] = msgspec.field(default_factory=list)
+    by_stream: dict[int, Fp4TopkWorkspace] = msgspec.field(default_factory=dict)
     extra_allocated: int = 0
 
     def workspace(self) -> Optional[Fp4TopkWorkspace]:
