@@ -266,6 +266,42 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertEqual(view.stride(1), bpt)
             self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
 
+    def test_pp_draft_entries_follow_the_empty_target_request_state_slot(self):
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.mem_cache.static_kv_storage import _static_state_entries
+
+        ratios, sources = [0, 2, 1, 0], [1, 2]
+        target = self.make_pool(
+            ratios, sources, KVLayout.V41, start_layer=2, end_layer=4
+        )
+        decode = self.make_pool(ratios, sources, KVLayout.V41)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        draft.swa_valid_from = torch.zeros(16, dtype=torch.int64)
+
+        def entries(pool):
+            return _static_state_entries(
+                pool,
+                draft_token_to_kv_pool=draft,
+                total_kv_layers=len(ratios),
+                state_pool=None,
+            )
+
+        prefill_entries, decode_entries = entries(target), entries(decode)
+        expected = [
+            StateType.SWA,
+            StateType.DSV4_REQUEST_STATE,
+            StateType.SWA,
+            StateType.REQUEST_ROW,
+        ]
+        for layout in (prefill_entries, decode_entries):
+            self.assertEqual(
+                [entry.state_type for entry in layout.wire_entries], expected
+            )
+            self.assertEqual(len(layout.regions["state2"].ptrs), 2)
+        self.assertFalse(prefill_entries.regions["state1"].ptrs)
+        self.assertEqual(decode_entries.regions["state1"].layer_ids, (1,))
+        self.assertIsNone(target.request_state_transfer_indices(0, 5))
+
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
             [128, 4, 0, 4, 128],

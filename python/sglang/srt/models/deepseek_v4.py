@@ -3806,6 +3806,22 @@ def _finalize_dspark_aux(
     return _scatter_tail_rows(tail=tail, rows=packed, num_tokens=num_tokens, zero=True)
 
 
+_PP_DSPARK_AUX_KEY = "dspark_aux_hidden_states"
+
+
+def _collect_dspark_pp_aux(
+    local: Optional[torch.Tensor], incoming: Optional[PPProxyTensors]
+) -> Optional[torch.Tensor]:
+    previous = (
+        incoming.tensors.get(_PP_DSPARK_AUX_KEY) if incoming is not None else None
+    )
+    if previous is None:
+        return local
+    if local is None:
+        return previous
+    return torch.cat((previous, local), dim=-1)
+
+
 class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
     """CUDA execution with declared residual reads and writes."""
 
@@ -5103,6 +5119,15 @@ class DeepseekV4Model(nn.Module):
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
 
+        pp_aux = None
+        if capture_dspark and self.pp_group.world_size > 1:
+            local_aux = (
+                dspark_aux_hidden_states.finalize()
+                if len(dspark_aux_hidden_states)
+                else None
+            )
+            pp_aux = _collect_dspark_pp_aux(local_aux, pp_proxy_tensors)
+
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
             tensors = {"hidden_states": hidden_states.flatten(1)}
@@ -5111,6 +5136,8 @@ class DeepseekV4Model(nn.Module):
                     tensors["prev_pre"] = last_pre
                 if forward_batch.forward_mode.is_extend():
                     self._export_pp_state(tensors, forward_batch, pp_proxy_tensors)
+            if pp_aux is not None:
+                tensors[_PP_DSPARK_AUX_KEY] = pp_aux
             return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)
@@ -5149,6 +5176,10 @@ class DeepseekV4Model(nn.Module):
                 zero=cuda_cp_tail,
             )
         if capture_dspark:
+            if self.pp_group.world_size > 1:
+                if pp_aux is None:
+                    raise RuntimeError("DSpark PP did not capture any target layers")
+                return (hidden_states, pre_hc_head), pp_aux
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail
             )
@@ -5404,14 +5435,25 @@ class DeepseekV4ForCausalLM(
         return self.model.get_input_embeddings()
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
-        if not self.pp_group.is_last_rank:
+        if not self.pp_group.is_last_rank and self.config.model_type != "deepseek_v41":
             return
         if layer_ids is None:
             raise ValueError(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
             )
-        self.capture_aux_hidden_states = True
-        self.model.dspark_layers_to_capture = list(layer_ids)
+        if self.pp_group.world_size > 1 and self.config.model_type == "deepseek_v41":
+            if not layer_ids or layer_ids != sorted(set(layer_ids)):
+                raise ValueError("DSpark PP capture layers must be unique and sorted")
+            if layer_ids[0] < 0 or layer_ids[-1] >= self.config.num_hidden_layers:
+                raise ValueError("DSpark PP capture layers must select target layers")
+            self.model.dspark_layers_to_capture = [
+                layer_id
+                for layer_id in layer_ids
+                if self.model.start_layer <= layer_id < self.model.end_layer
+            ]
+        else:
+            self.model.dspark_layers_to_capture = list(layer_ids)
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):

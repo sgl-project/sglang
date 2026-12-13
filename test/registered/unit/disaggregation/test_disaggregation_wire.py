@@ -3745,11 +3745,14 @@ class TestDSV4RequestStateTransfer(unittest.TestCase):
             kv.request_state_transfer_indices(7, 256), np.empty((0,), dtype=np.int32)
         )
 
-    def test_requires_request_scoped_pools_with_one_ring_layout(self):
-        with self.assertRaises(AssertionError):
+    def test_empty_pipeline_stage_has_no_transfer_indices(self):
+        self.assertIsNone(
             self._kv(
                 _make_state_pool(ratio=4, request_scoped=False)
             ).request_state_transfer_indices(0, 5)
+        )
+
+    def test_requires_one_request_scoped_ring_layout(self):
         with self.assertRaises(AssertionError):
             self._kv(
                 _make_state_pool(ratio=128, request_scoped=True, ring_size=128),

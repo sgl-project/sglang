@@ -1998,8 +1998,8 @@ class CommonKVManager(BaseKVManager):
                 raise RuntimeError(
                     "DeepSeek-V4.1 DSpark PD layout mismatch "
                     f"({', '.join(mismatched_fields)}): both servers must "
-                    "enable DSpark with the same block size and target/draft KV "
-                    "layout. Upgrade both servers together."
+                    "use the same transfer protocol, draft block size, and "
+                    "compression ratios. Upgrade both servers together."
                 )
 
             decode_tp_size_aligns_prefill_world_size = (
@@ -2008,9 +2008,27 @@ class CommonKVManager(BaseKVManager):
                 and self.attn_cp_size == 1
                 and info.attn_tp_size * info.attn_cp_size == self.attn_tp_size
             )
+            # The Mooncake PP path pairs target entries by layer ID, and both
+            # the V4.1 target and its draft use replicated MLA cache rows.
+            mooncake_pp_replicated_kv = (
+                info.pp_size > 1
+                and self.pp_size == 1
+                and self.transfer_backend == "mooncake"
+                and self.is_mla_backend
+                and info.attn_cp_size == self.attn_cp_size == 1
+            )
+            if mooncake_pp_replicated_kv and max(
+                info.attn_tp_size, self.attn_tp_size
+            ) % min(info.attn_tp_size, self.attn_tp_size):
+                raise RuntimeError(
+                    "DeepSeek-V4.1 DSpark Mooncake PP requires one attention TP "
+                    "size to divide the other: "
+                    f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
+                )
             if (
                 info.attn_tp_size != self.attn_tp_size
                 and not decode_tp_size_aligns_prefill_world_size
+                and not mooncake_pp_replicated_kv
             ):
                 raise RuntimeError(
                     "DeepSeek-V4.1 DSpark PD requires the same TP size on both "

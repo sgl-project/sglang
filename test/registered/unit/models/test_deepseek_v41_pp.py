@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention.dsv4.v41_indexer import sparse_table
 from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import BlockIds
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -14,6 +15,72 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41PP(unittest.TestCase):
+    def test_dspark_pp_validation_keeps_mooncake_and_replay_limits(self):
+        config = dict(
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            language_model_only=True,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+            dcp_size=1,
+            attn_dp_size=1,
+            ep_join_mode=None,
+            enable_kv_cache_sharding=False,
+            speculative_algorithm="DSPARK",
+            enable_encoder_swa_bounded_replay=False,
+            enable_decoder_swa_bounded_replay=False,
+            disable_radix_cache=True,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=deepseek_v4_hook.Backend.DISABLED)
+            ),
+        )
+        with patch.object(
+            deepseek_v4_hook, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+        ):
+            deepseek_v4_hook._validate_deepseek_v41_pp_prefill(
+                SimpleNamespace(**config)
+            )
+            for key, value, error in (
+                ("disaggregation_transfer_backend", "nixl", "other than Mooncake"),
+                ("speculative_algorithm", "EAGLE", "other than DSpark"),
+                ("enable_decoder_swa_bounded_replay", True, "bounded SWA replay"),
+            ):
+                with self.subTest(key), self.assertRaisesRegex(ValueError, error):
+                    deepseek_v4_hook._validate_deepseek_v41_pp_prefill(
+                        SimpleNamespace(**{**config, key: value})
+                    )
+
+    def test_dspark_capture_relays_through_a_stage_without_taps(self):
+        stages = [
+            SimpleNamespace(
+                config=SimpleNamespace(model_type="deepseek_v41", num_hidden_layers=40),
+                pp_group=SimpleNamespace(world_size=3, is_last_rank=rank == 2),
+                model=SimpleNamespace(start_layer=start, end_layer=end),
+            )
+            for rank, (start, end) in enumerate(((0, 15), (15, 30), (30, 40)))
+        ]
+        for stage in stages:
+            deepseek_v4.DeepseekV4ForCausalLM.set_dspark_layers_to_capture(
+                stage, [3, 9, 36]
+            )
+        self.assertEqual(
+            [stage.model.dspark_layers_to_capture for stage in stages],
+            [[3, 9], [], [36]],
+        )
+        self.assertEqual(
+            [stage.capture_aux_hidden_states for stage in stages], [False, False, True]
+        )
+
+        key = deepseek_v4._PP_DSPARK_AUX_KEY
+        early = torch.tensor([[3, 9], [30, 90]])
+        late = torch.tensor([[36], [360]])
+        relayed = deepseek_v4._collect_dspark_pp_aux(None, PPProxyTensors({key: early}))
+        self.assertIs(relayed, early)
+        result = deepseek_v4._collect_dspark_pp_aux(
+            late, PPProxyTensors({key: relayed})
+        )
+        torch.testing.assert_close(result, torch.tensor([[3, 9, 36], [30, 90, 360]]))
+
     def test_source_pages_only_include_the_current_chunk(self):
         batch = SimpleNamespace(
             req_pool_indices=torch.tensor([2, 0, 1]),

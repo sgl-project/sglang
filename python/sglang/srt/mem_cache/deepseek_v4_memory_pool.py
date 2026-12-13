@@ -2181,7 +2181,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         pools = [
             p for p in self.compress_state_pools if p is not None and p.request_scoped
         ]
-        assert pools, "no request-scoped state pool"
+        if not pools:
+            return None  # This PP stage registered the slot without buffers.
         # One index list addresses every request-state buffer (one per layer), so
         # the request-scoped pools must share a ring layout.
         layout = (pools[0].ratio, pools[0].online, pools[0].ring_size)

@@ -342,7 +342,11 @@ def _validate_deepseek_v41_pp_prefill(cfg) -> None:
         ),
         ("DP attention", attn_dp_enabled_of(cfg)),
         ("KV cache sharding", cfg.enable_kv_cache_sharding),
-        ("speculative decoding", cfg.speculative_algorithm is not None),
+        (
+            "speculative decoding other than DSpark",
+            cfg.speculative_algorithm is not None
+            and str(cfg.speculative_algorithm).upper() != "DSPARK",
+        ),
         (
             "bounded SWA replay",
             cfg.enable_encoder_swa_bounded_replay
