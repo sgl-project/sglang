@@ -264,7 +264,10 @@ def make_backend(device="cpu", block_size=4):
         ids=lambda slots: physical[slots.long()],
     )
     backend.state_pool = SimpleNamespace(
-        size=4, enable_linear_replayssm=False, replayssm_request_ring=False
+        size=4,
+        enable_linear_replayssm=False,
+        replayssm_request_ring=False,
+        mamba_cache=None,
     )
     backend._ring_ids = SimpleNamespace(ids=lambda reqs: reqs)
     backend.replayssm_write_pos_list = None
@@ -421,6 +424,92 @@ def test_clover_worker_memory_pool_and_draft_graph_spec_info():
     spec_info = runner.get_spec_info(32, ragged_verify_layout=True)
     assert isinstance(spec_info, CloverPreviewInput)
     assert spec_info.num_tokens_per_req == 16
+
+
+def test_clover_gdn_verify_forwards_request_unit_scratch_and_arena(monkeypatch):
+    from sglang.srt.layers.attention.linear import clover_backend
+    from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+    width, bs = 16, 2
+    raw = torch.zeros(bs * width, 12, dtype=torch.bfloat16)
+    mixed_qkv = SimpleNamespace(
+        is_cuda=True, dtype=torch.bfloat16, shape=raw.shape, view=raw.view
+    )
+    slots = torch.tensor([3, 5], dtype=torch.int32)
+    scratch_rows = torch.tensor([7, 4], dtype=torch.int32)
+    arena_sentinel = object()
+    target_verify = Mock(return_value="verified")
+    conv_calls = {}
+
+    def fake_conv(x, conv, weight, bias, activation, **kwargs):
+        conv_calls.update(kwargs)
+        return x
+
+    backend = object.__new__(CloverGDNAttnBackend)
+    backend.kernel_dispatcher = SimpleNamespace(
+        verify_kernel=object.__new__(TritonGDNKernel),
+        target_verify=target_verify,
+    )
+    backend.mis_metadata = None
+    backend.req_to_token_pool = SimpleNamespace(size=16)
+    backend.verify_intermediate_state_indices = torch.tensor([0, 1], dtype=torch.int32)
+    backend.state_pool = SimpleNamespace(verify_scratch_by_request_unit=True)
+    backend.forward_metadata = SimpleNamespace(
+        mamba_cache_indices=slots,
+        query_start_loc=torch.tensor([0, width, bs * width], dtype=torch.int32),
+        retrieve_parent_token=None,
+        verify_scratch_rows=scratch_rows,
+    )
+    backend.state_layer_cache = lambda layer_id: SimpleNamespace(
+        conv=[torch.zeros(8, 12, 3, dtype=torch.bfloat16)],
+        intermediate_conv_window=[torch.zeros(8, width, 12, 3, dtype=torch.bfloat16)],
+        temporal=torch.zeros(8, 1, 4, 4),
+        intermediate_ssm=torch.zeros(8, width, 1, 4, 4),
+    )
+    backend._arena_verify_indices = Mock(return_value=arena_sentinel)
+    layer = SimpleNamespace(
+        layer_id=0,
+        conv_weights=torch.zeros(12, 4, dtype=torch.bfloat16),
+        bias=None,
+        activation="silu",
+        q_dim=4,
+        k_dim=4,
+        v_dim=4,
+        num_q_heads=1,
+        head_q_dim=4,
+        num_k_heads=1,
+        head_k_dim=4,
+        num_v_heads=1,
+        head_v_dim=4,
+        A_log=torch.zeros(1),
+        dt_bias=torch.zeros(1),
+    )
+    forward_batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=SimpleNamespace(
+            spec_input_type=SpecInputType.CLOVER_VERIFY, draft_token_num=width
+        ),
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        clover_backend, "supports_clover_parallel_causal_conv", lambda *a, **k: True
+    )
+    monkeypatch.setattr(clover_backend, "clover_parallel_causal_conv", fake_conv)
+    out = backend.forward_extend(layer, forward_batch, mixed_qkv, None, None)
+    assert out == "verified"
+    assert conv_calls["intermediate_state_indices"].tolist() == [7, 4]
+    kwargs = target_verify.call_args.kwargs
+    assert kwargs["intermediate_state_indices"].tolist() == [7, 4]
+    assert kwargs["arena_scratch_rows"] is True
+    assert kwargs["arena_indices"] is arena_sentinel
+    assert backend._arena_verify_indices.call_count == 1
+    layer_id, got_slots, got_rows, got_width = (
+        backend._arena_verify_indices.call_args.args
+    )
+    assert layer_id == 0
+    assert got_slots.tolist() == [3, 5]
+    assert got_rows.tolist() == [7, 4]
+    assert got_width == width
 
 
 if __name__ == "__main__":

@@ -112,15 +112,13 @@ class CloverGDNAttnBackend(GDNAttnBackend):
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
             )
         slots = self.forward_metadata.mamba_cache_indices[:batch_size]
-        snapshot_slots = self.verify_intermediate_state_indices
-        if pp_spec_stable_rows_enabled():
-            snapshot_slots = select_verify_intermediate_state_indices(
-                snapshot_slots,
-                forward_batch.req_pool_indices,
-                slots >= 0,
-                self.req_to_token_pool.size,
-            )
-        snapshot_slots = snapshot_slots[:batch_size]
+        snapshot_slots = select_verify_intermediate_state_indices(
+            self.verify_intermediate_state_indices,
+            forward_batch.req_pool_indices,
+            lambda: slots >= 0,
+            self.req_to_token_pool.size,
+            self.forward_metadata.verify_scratch_rows,
+        )[:batch_size]
         packed = clover_parallel_causal_conv(
             packed.transpose(1, 2),
             conv,
@@ -171,4 +169,8 @@ class CloverGDNAttnBackend(GDNAttnBackend):
             cache_steps=width,
             retrieve_parent_token=None,
             stable_rows=pp_spec_stable_rows_enabled(),
+            arena_scratch_rows=self.state_pool.verify_scratch_by_request_unit,
+            arena_indices=self._arena_verify_indices(
+                layer.layer_id, slots, snapshot_slots, width
+            ),
         )

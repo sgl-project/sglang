@@ -3,19 +3,24 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.clover_config import validate_clover_request
+from sglang.srt.speculative.clover_info import CloverDraftInput
 from sglang.srt.speculative.clover_penalty import (
     CloverPenaltyState,
 )
 from sglang.srt.speculative.clover_penalty import (
     apply_clover_penalties as _apply_clover_penalties,
 )
+from sglang.srt.speculative.clover_worker import CloverWorker
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,7 +28,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None, *, reset=True):
-    pool = pool or PenaltyStatusPool(vocab_size=vocab_size, device=device)
+    pool = pool or PenaltyStatePool(vocab_size=vocab_size, device=device)
     pool.alloc(reqs)
     if reset:
         pool.reset_history(reqs)
@@ -32,7 +37,7 @@ def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None, *, reset=Tr
         dtype=np.int64,
     )
     indices = torch.from_numpy(indices_host).to(device)
-    return pool, StepPenalties.build(pool, indices, indices_host)
+    return pool, PenaltyRows.build(pool, indices, indices_host)
 
 
 def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs):
@@ -153,7 +158,7 @@ class TestCloverPenalties(CustomTestCase):
                         "dllm_think_end_token_id": 6,
                     },
                 )
-                pool = PenaltyStatusPool(vocab_size=8, device="cpu")
+                pool = PenaltyStatePool(vocab_size=8, device="cpu")
                 visible = torch.tensor([[1, 2]])
                 state = CloverPenaltyState()
 
@@ -269,6 +274,85 @@ class TestCloverPenalties(CustomTestCase):
                         request(custom_params={"dllm_think_end_bias": 0, key: value})
                     )
                 )
+
+    def test_worker_decode_reads_sampling_batch_info_penalties(self):
+        req = request(
+            [1],
+            presence_penalty=0.5,
+            custom_params={"dllm_length_penalty": 0, "dllm_think_end_bias": 0},
+        )
+        pool, rows = make_step_penalties([req], device="cpu", vocab_size=8)
+        sampling_info = SamplingBatchInfo(vocab_size=8, device="cpu", penalties=rows)
+        worker = object.__new__(CloverWorker)
+        worker.block_size = 2
+        worker.device = "cpu"
+        worker.mask_id = 0
+        worker.accept_rule = "exact"
+        worker.accept_ratio = 1.0
+        worker.accept_delta = 0.6
+        worker.verify_graph_replay_ct = 0
+        worker.offsets = torch.arange(2, dtype=torch.int64)
+        worker._penalty_state = CloverPenaltyState()
+        worker._sync = lambda tensor: tensor
+        worker.req_to_token_pool = SimpleNamespace(req_to_token=torch.zeros(2, 8))
+        worker.model_runner = SimpleNamespace(
+            runner_ids=SimpleNamespace(
+                plan=lambda **_: SimpleNamespace(bind=lambda *_: None)
+            ),
+            sampler=lambda *args, **kwargs: torch.tensor([5], dtype=torch.int64),
+        )
+        verify_logits = torch.zeros(2, 8)
+        verify_logits[0, 3] = 5.0
+        verify_logits[1, 5] = 5.0
+        worker._target_worker = SimpleNamespace(
+            forward_batch_generation=lambda *args, **kwargs: SimpleNamespace(
+                can_run_cuda_graph=False,
+                logits_output=SimpleNamespace(next_token_logits=verify_logits),
+            )
+        )
+        seen_penalties = []
+
+        def fake_draft(fb, reqs, *, penalty_state, penalties):
+            seen_penalties.append(penalties)
+            return torch.tensor([[2, 3]], dtype=torch.int64)
+
+        worker._draft = fake_draft
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            is_extend_in_batch=False,
+            batch_size=lambda: 1,
+            spec_info=CloverDraftInput.from_tokens(
+                torch.tensor([2], dtype=torch.int64),
+                torch.tensor([1], dtype=torch.int64),
+            ),
+            sampling_info=sampling_info,
+            seq_lens=torch.tensor([1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([1], dtype=torch.int64),
+            seq_lens_sum=1,
+            req_pool_indices=torch.tensor([0], dtype=torch.int64),
+            spec_algorithm=None,
+            reqs=[req],
+        )
+        with (
+            patch(
+                "sglang.srt.speculative.clover_worker.assign_extend_cache_locs_func",
+                return_value=torch.tensor([1, 2], dtype=torch.int64),
+            ),
+            patch(
+                "sglang.srt.speculative.clover_worker.CloverVerifyInput.prepare_for_verify",
+                return_value=(SimpleNamespace(), False),
+            ),
+            patch(
+                "sglang.srt.speculative.clover_worker.commit_mamba_states_after_verify"
+            ),
+        ):
+            result = worker.forward_batch_generation(batch)
+        self.assertIsNotNone(seen_penalties[0][0])
+        self.assertEqual(result.accept_lens.tolist(), [2])
+        _, next_rows = make_step_penalties([req], pool=pool, reset=False)
+        additive, _ = next_rows.logit_penalties()
+        self.assertEqual(additive[0, 3].item(), -0.5)
+        self.assertEqual(additive[0, 5].item(), -0.5)
 
 
 if __name__ == "__main__":

@@ -113,6 +113,80 @@ class TestSharedExpertLoader(CustomTestCase):
             CloverMoeModelLM.load_weights(model, weights + shared[:1] + shared[2:])
 
 
+def test_clover_moe_block_and_shared_expert_fusion_hooks(monkeypatch):
+    import inspect
+
+    from sglang.srt.models import clover_moe, qwen2_moe, qwen3_5
+    from sglang.srt.runtime_context import get_parallel
+
+    assert clover_moe.CloverMoeModelLM.shared_experts_appended_by_layer is True
+
+    coreset_on = CloverMoeConfig(moe_block_coreset_enabled=True)
+    coreset_off = CloverMoeConfig(moe_block_coreset_enabled=False)
+    with (
+        get_context().override_server_args(),
+        get_parallel().override(
+            tp_size=1,
+            attn_tp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            moe_tp_size=1,
+        ),
+    ):
+        monkeypatch.setattr(clover_moe, "use_aiter", lambda: True)
+        monkeypatch.setattr(qwen2_moe, "_use_aiter", True)
+        reason = clover_moe.CloverMoeModelLM.shared_experts_fusion_disable_reason(
+            coreset_on, None
+        )
+        assert reason is not None and "CloverRouterGate" in reason
+        assert clover_moe.CloverMoeModelLM.num_fusable_shared_experts(coreset_on) == 0
+        assert (
+            clover_moe.CloverMoeModelLM.shared_experts_fusion_disable_reason(
+                coreset_off, None
+            )
+            is None
+        )
+        assert clover_moe.CloverMoeModelLM.num_fusable_shared_experts(coreset_off) == 1
+
+        monkeypatch.setattr(clover_moe, "use_aiter", lambda: False)
+        monkeypatch.setattr(qwen2_moe, "_use_aiter", False)
+        assert (
+            clover_moe.CloverMoeModelLM.shared_experts_fusion_disable_reason(
+                coreset_on, None
+            )
+            is None
+        )
+        assert clover_moe.CloverMoeModelLM.num_fusable_shared_experts(coreset_on) == 0
+
+    sig = inspect.signature(qwen2_moe.Qwen2MoeSparseMoeBlock.__init__)
+
+    def checked_super_init(self, *args, **kwargs):
+        sig.bind(self, *args, **kwargs)
+        torch.nn.Module.__init__(self)
+
+    monkeypatch.setattr(
+        qwen2_moe.Qwen2MoeSparseMoeBlock, "__init__", checked_super_init
+    )
+    block = clover_moe.CloverSparseMoeBlock(
+        layer_id=0, config=coreset_on, prefix="model.layers.0.mlp"
+    )
+    assert isinstance(block.gate, clover_moe.CloverRouterGate)
+
+    monkeypatch.setattr(
+        qwen3_5.Qwen3_5ForCausalLM,
+        "__init__",
+        lambda self, config, quant_config=None, prefix="": torch.nn.Module.__init__(
+            self
+        ),
+    )
+    monkeypatch.setattr(qwen3_5, "get_num_fused_shared_experts", lambda: 1)
+    model = clover_moe.CloverMoeModel(coreset_off)
+    assert model.num_fused_shared_experts == 1
+    assert model.enable_shared_expert_fusion is True
+
+
 if __name__ == "__main__":
     import sys
 

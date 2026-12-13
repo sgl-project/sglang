@@ -264,7 +264,7 @@ class CloverWorker(BaseSpecWorker):
                 next_draft_input=CloverDraftInput.from_tokens(empty, empty),
                 speculative_num_draft_tokens=width,
             )
-        step_penalties = batch.sampling_info.step_penalties
+        step_penalties = batch.sampling_info.penalties
         penalties = (
             step_penalties.logit_penalties() if step_penalties is not None else None
         )

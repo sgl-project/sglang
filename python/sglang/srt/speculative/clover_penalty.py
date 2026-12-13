@@ -5,7 +5,7 @@ import torch
 
 
 class CloverPenaltyState:
-    """CPU history metadata for think-end tracking alongside PenaltyStatusPool."""
+    """CPU history metadata for think-end tracking alongside PenaltyStatePool."""
 
     def __init__(self):
         self._histories = {}

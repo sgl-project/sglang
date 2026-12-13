@@ -48,7 +48,11 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
-from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
+from sglang.srt.models.qwen2_moe import (
+    Qwen2MoeSparseMoeBlock,
+    num_fusable_qwen_shared_experts,
+    qwen_shared_experts_fusion_disable_reason,
+)
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
     Qwen3_5MoeForCausalLM,
@@ -56,14 +60,10 @@ from sglang.srt.models.qwen3_5 import (
     _fp8_tuple_input,
 )
 from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
-from sglang.srt.utils import (
-    get_bool_env_var,
-    is_cuda,
-    is_hip,
-)
+from sglang.srt.utils import is_cuda
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
@@ -134,11 +134,6 @@ class CloverSparseMoeBlock(Qwen2MoeSparseMoeBlock):
             config=config,
             quant_config=quant_config,
             prefix=prefix,
-            # The AITER fused router computes top-k without self.gate and would
-            # skip the coreset.
-            support_shared_expert_fusion=(
-                not is_shared_experts_fusion_disabled() and not (_use_aiter and coreset)
-            ),
             **kwargs,
         )
         self.clover_coreset = coreset
@@ -546,12 +541,6 @@ class CloverAttentionDecoderLayer(nn.Module):
 
 
 class CloverMoeModel(Qwen3_5MoeForCausalLM):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # Keep loader metadata consistent with the constructed MoE layers.
-        self.num_fused_shared_experts = self._get_num_fused_shared_experts()
-        self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
-
     decoder_layer_types = {
         "linear_attention": CloverLinearDecoderLayer,
         "attention": CloverAttentionDecoderLayer,
@@ -560,6 +549,24 @@ class CloverMoeModel(Qwen3_5MoeForCausalLM):
 
 class CloverMoeModelLM(nn.Module):
     fall_back_to_pt_during_load = False
+    shared_experts_appended_by_layer = True
+
+    @staticmethod
+    def shared_experts_fusion_disable_reason(
+        hf_config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig],
+    ) -> Optional[str]:
+        if use_aiter() and hf_config.moe_block_coreset_enabled:
+            return "Clover MoE: AITER fused router skips CloverRouterGate coreset."
+        return qwen_shared_experts_fusion_disable_reason(
+            hf_config, quant_config, fuses_on_cuda=False
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config: PretrainedConfig) -> int:
+        if use_aiter() and hf_config.moe_block_coreset_enabled:
+            return 0
+        return num_fusable_qwen_shared_experts(hf_config, fuses_on_cuda=False)
 
     def __init__(
         self,
