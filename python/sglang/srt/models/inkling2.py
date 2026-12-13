@@ -972,6 +972,28 @@ class Inkling2ForConditionalGeneration(nn.Module):
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
 
+    def extra_decode_cuda_graph_bs(
+        self, capture_bs: list[int], req_width: int
+    ) -> list[int]:
+        """Keep one routed graph below MegaMoE's min_batch_size when the smallest
+        configured bucket would otherwise pad a sub-threshold live batch into a
+        MegaMoE graph."""
+        if not capture_bs:
+            return []
+        min_captured = min(capture_bs)
+        extra: set[int] = set()
+        for module in self.modules():
+            if not isinstance(module, Inkling2Experts) or module.mega is None:
+                continue
+            min_bs = module.mega.min_batch_size
+            if (
+                min_bs > 1
+                and min_captured >= min_bs
+                and min_captured * req_width >= module.mega.min_tokens
+            ):
+                extra.add(min_bs - 1)
+        return sorted(extra)
+
     def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
         if ".attn.kvqr." not in param_name or not param_name.endswith(
             (".weight", ".bias")

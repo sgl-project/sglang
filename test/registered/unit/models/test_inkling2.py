@@ -476,6 +476,28 @@ def test_inkling2_moe_threads_forward_batch_and_local_input_rows(monkeypatch):
     assert experts._mega_covers(16, 512, decode=True)
 
 
+def test_extra_decode_cuda_graph_bs_preserves_routed_bucket_below_min_batch_size():
+    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
+
+    model = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.experts = _make_mega_dispatch_experts(min_tokens=16, min_batch_size=2)
+
+    # Smallest configured bucket (bs=2, 2*8=16 >= min_tokens) would capture MegaMoE:
+    # keep bs=1 so a single live request replays a routed CUDA graph.
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=8) == [1]
+    # Already has a bucket below min_batch_size: no extra bucket needed.
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=8) == []
+    # Smallest bucket is below min_tokens (2*4=8 < 16), so bs=2 is already routed.
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=4) == []
+    # Higher min_batch_size adds min_batch_size - 1 to cover all sub-threshold batches.
+    model.experts.mega.min_batch_size = 3
+    assert model.extra_decode_cuda_graph_bs([4, 8], req_width=8) == [2]
+    # Gate disabled (min_batch_size=1): no extra bucket.
+    model.experts.mega.min_batch_size = 1
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=8) == []
+
+
 @pytest.fixture
 def logits_runtime(monkeypatch):
     monkeypatch.setattr(logits_module, "lm_head_vp_group", lambda: None)
