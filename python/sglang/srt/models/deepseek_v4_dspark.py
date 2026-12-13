@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
@@ -11,13 +12,18 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.attention.dsv4.wo_a import MAX_M as _FUSED_WO_A_MAX_TOKENS
+from sglang.kernels.ops.attention.dsv4.wo_a import (
+    can_use_fused_wo_a,
+    fused_rope_wo_a_bf16,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -32,6 +38,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
 )
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -54,6 +61,7 @@ from sglang.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _fused_wo_a_arch_supported,
     hc_head_torch,
     make_hc_head_params,
 )
@@ -74,13 +82,17 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_npu
 
 logger = logging.getLogger(__name__)
 
 _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
+_is_gfx1250_supported = is_gfx1250_supported()
+
+if _is_npu:
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 
 def apply_rotary_emb(
@@ -138,6 +150,7 @@ class DSparkAttention(MqaAttentionBase):
         )
 
         self.alt_streams = alt_streams
+        self._is_npu_arch22 = is_npu_arch22()
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -190,11 +203,16 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        q = self.q_norm(q)
-        q, _ = self.wq_b(q)
+        _, q_for_wqb = self._normalize_q_lora(q)
+        q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if not self.q_head_norm:
+        # The no-head-norm path indexes complex RoPE frequencies, unsupported on arch22.
+        if not self.q_head_norm and not self._is_npu_arch22:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                return q_out
+            if _is_cuda and q_out is not None:
+                # RoPE written straight into q_out (eps None: no norm), no copy.
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
             if not _is_npu:
@@ -217,11 +235,10 @@ class DSparkAttention(MqaAttentionBase):
                 q_out = torch.empty_like(q)
             fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
             return q_out
-        import torch_npu
-
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
-        q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
+        if self.q_head_norm:
+            q = npu_norm_ops.rms_norm(q, self._q_post_norm_weight, self.eps)[0]
         cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
             positions,
             q.dtype,
@@ -279,17 +296,17 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS:
+        elif self.n_local_heads < _PAD_NUM_HEADS and not self._is_npu_arch22:
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
         if enable_multi_stream:
-            current_stream = torch.cuda.current_stream()
+            current_stream = torch.get_device_module().current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
-            with torch.cuda.stream(stream_kv):
+            with torch.get_device_module().stream(stream_kv):
                 kv = self.kv_proj_only(hidden_states)
                 self._store_block_kv(
                     kv=kv,
@@ -313,7 +330,9 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
-        attn_sink = self._local_attn_sink()
+        attn_sink = self._local_attn_sink(
+            self.n_local_heads if self._is_npu_arch22 else None
+        )
 
         o = attn_backend.forward(
             q=q,
@@ -328,6 +347,13 @@ class DSparkAttention(MqaAttentionBase):
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
+
+        if (
+            _is_cuda
+            and self._use_fused_wo_a
+            and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+        ):
+            return self._fused_rope_wo_a_wo_b(o, positions, defer_all_reduce)
 
         if not _is_npu:
             fused_rope_inplace(
@@ -376,8 +402,43 @@ class DSparkAttention(MqaAttentionBase):
             else out
         )
 
+    @functools.cached_property
+    def _use_fused_wo_a(self) -> bool:
+        """The target's inverse-RoPE + WO-A launch (MQALayer.use_fused_wo_a) fits
+        this draft stage; read after the weights load."""
+        return (
+            self.is_dsv41
+            and _fused_wo_a_arch_supported()
+            and self.wo_a.weight.dtype == torch.bfloat16
+            and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
+            and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
+        )
+
+    def _fused_rope_wo_a_wo_b(
+        self, o: torch.Tensor, positions: torch.Tensor, defer_all_reduce: bool
+    ):
+        """o [T, heads, head_dim] before its inverse RoPE -> the wo_b output; the
+        WO-A epilogue quantizes for wo_b when wo_b takes FlashInfer MXFP8."""
+        fuse_mxfp8_quant = self.use_flashinfer_mxfp8_wo_b
+        out = fused_rope_wo_a_bf16(
+            o.view(o.shape[0], self.n_local_groups, -1),
+            self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
+            torch.view_as_real(self.freqs_cis).flatten(1),
+            positions,
+            out_mxfp8=fuse_mxfp8_quant,
+        )
+        value = Mxfp8SwizzledInput(*out) if fuse_mxfp8_quant else out[0]
+        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+        return (
+            mhc.AttnOutput(out) if defer_all_reduce and self.attn_tp_size > 1 else out
+        )
+
     @staticmethod
     def accepts_mxfp8_swizzled_input():
+        return False
+
+    @staticmethod
+    def accepts_deepgemm_mxfp8_input():
         return False
 
 
@@ -584,7 +645,9 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            # The target's fused all-reduce + mHC post at each stage boundary; the
+            # draft's numerics only move acceptance, greedy verify decides outputs.
+            boundary_mhc_fusions=True,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -707,6 +770,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
+        self._is_npu_arch22 = is_npu_arch22()
         self.num_fused_shared_experts = get_num_fused_shared_experts()
 
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
@@ -738,12 +802,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.start_layer = 0
         self.end_layer = self.num_stages
         use_multi_stream = (
-            envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            (
+                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+                or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+            )
             and envs.SGLANG_DSPARK_ENABLE_MULTI_STREAM.get()
-            and torch.cuda.is_available()
+            and (_is_npu or torch.cuda.is_available())
         )
         self.alt_streams: Optional[List[torch.cuda.Stream]] = (
-            [torch.cuda.Stream()] if use_multi_stream else None
+            [torch.get_device_module().Stream()] if use_multi_stream else None
         )
         self.moe_routed_quant_stream = (
             torch.cuda.Stream()
@@ -948,10 +1015,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             if self.hc_pre_from_prev_sublayer:
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import mhc_combine
+            if self._is_npu_arch22:
+                x = mhc.combine_premix(x, pre)
+            else:
+                from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
-            # The kernel widens each element to fp32 as it loads it.
-            x = mhc_combine(x.flatten(1), pre, self.hc_mult, x.dtype)
+                # The kernel widens each element to fp32 as it loads it.
+                x = mhc_combine(x.flatten(1), pre, self.hc_mult, x.dtype)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def collapse_hc_head(self, x: torch.Tensor) -> torch.Tensor:
@@ -959,6 +1029,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             assert x.dim() == 2, "V4.1 draft hidden states leave forward() collapsed"
             return x
         last = self.stages[-1]
+        if _is_gfx1250_supported and x.is_cuda and x.numel() > 0:
+            from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
+
+            return fused_hc_head(
+                x.contiguous(),
+                last.hc_head_fn,
+                last.hc_head_scale,
+                last.hc_head_base,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+            )
         return hc_head_torch(
             x,
             last.hc_head_fn,

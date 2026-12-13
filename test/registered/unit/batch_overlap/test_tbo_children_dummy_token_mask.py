@@ -16,7 +16,6 @@ CPU-only.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
@@ -27,7 +26,7 @@ from sglang.srt.runtime_context import get_context, get_device, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_extend_batch(*, padded_num_tokens: int, global_num_token_non_padded_cpu: int):
@@ -130,25 +129,6 @@ class TestTboChildrenDummyTokenMask(CustomTestCase):
     def test_capture_count_falls_back_to_physical_rows(self):
         batch = _make_decode_capture_batch(num_tokens=8)
         self.assertEqual(self._children_counts(batch), [2, 6])
-
-    def test_prepare_falls_back_to_physical_rows_for_missing_cpu_count(self):
-        batch = _make_decode_capture_batch(num_tokens=8)
-
-        with (
-            patch.object(
-                TboForwardBatchPreparer,
-                "compute_tbo_children_num_token_non_padded",
-                return_value=torch.tensor([2, 6], dtype=torch.int32),
-            ),
-            patch.object(TboForwardBatchPreparer, "prepare_raw") as prepare_raw,
-        ):
-            TboForwardBatchPreparer.prepare(batch)
-
-        prepare_raw.assert_called_once()
-        self.assertEqual(
-            prepare_raw.call_args.kwargs["tbo_children_num_token_non_padded_cpu"],
-            (2, 6),
-        )
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 title: Qwen3-Coder
 metatags:
     description: "Deploy Qwen3-Coder(480B, 30B) MoE coding model with SGLang on AMD MI300X (MI325X, MI355X)"
+modalities: [text]
 ---
 
 import { Qwen3CoderDeployment } from '/src/snippets/autoregressive/qwen3-coder-deployment.jsx';
