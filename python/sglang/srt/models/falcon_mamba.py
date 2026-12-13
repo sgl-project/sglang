@@ -45,6 +45,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 
 logger = logging.getLogger(__name__)
 
@@ -243,10 +244,13 @@ class FalconMambaForCausalLM(nn.Module):
         unloaded_params = set(params_dict.keys()) - loaded_params
         # A tied lm_head is legitimately absent from the checkpoint.
         unloaded_params = {p for p in unloaded_params if not p.startswith("lm_head")}
-        if unloaded_params:
-            logger.warning(
-                f"The following parameters were not loaded: {unloaded_params}"
-            )
+        handle_unloaded_weights(
+            unloaded_params,
+            model=self,
+            params_dict=params_dict,
+            message_prefix="The following parameters were not loaded",
+            log=logger,
+        )
         return loaded_params
 
 

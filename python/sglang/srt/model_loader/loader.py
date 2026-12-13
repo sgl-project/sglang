@@ -107,6 +107,10 @@ from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
+from sglang.srt.model_loader.weight_validation import (
+    run_model_load_weights,
+    weight_load_validation_scope,
+)
 from sglang.srt.utils.device import is_cuda_alike
 
 # Constants for memory management
@@ -1037,11 +1041,14 @@ class DefaultModelLoader(BaseModelLoader):
                 )
 
         with set_default_torch_dtype(model_config.dtype):
-            self.load_weights_and_postprocess(
-                model,
-                weights_iterator(),
-                target_device,
-            )
+            with weight_load_validation_scope(
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False))
+            ):
+                self.load_weights_and_postprocess(
+                    model,
+                    weights_iterator(),
+                    target_device,
+                )
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
@@ -1151,9 +1158,12 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
+            with weight_load_validation_scope(
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False))
+            ):
+                self.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
 
         return model.eval()
 
@@ -1193,7 +1203,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        model.load_weights(weights)
+        run_model_load_weights(model, weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -1388,11 +1398,11 @@ class QuantizedRLModelLoader(DefaultModelLoader):
                     model, original_load_weights, weights
                 )
             else:
-                original_load_weights(weights)
+                return original_load_weights(weights)
 
         model.load_weights = load_weights_proxy
 
-        model.load_weights(weights)
+        run_model_load_weights(model, weights)
         original_weights = dict(model.named_parameters())
 
         # Record pre-quantization state (shape/stride) for torch.as_strided reset
@@ -2354,11 +2364,14 @@ class PreshardedModelLoader(DefaultModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            self.load_weights_and_postprocess(
-                model,
-                self._get_all_weights(model_config, model),
-                target_device,
-            )
+            with weight_load_validation_scope(
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False))
+            ):
+                self.load_weights_and_postprocess(
+                    model,
+                    self._get_all_weights(model_config, model),
+                    target_device,
+                )
 
             state_dict = dict(model.state_dict())
             extras = self._collect_extra_tensors(model)
@@ -3156,7 +3169,11 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             model_config.model_path, model_config.revision, pre_quant, load_8bit
         )
 
-        model.load_weights(qweight_iterator)
+        run_model_load_weights(
+            model,
+            qweight_iterator,
+            is_draft_model=bool(getattr(model_config, "is_draft_model", False)),
+        )
 
         current_platform.empty_cache()
 
@@ -3379,7 +3396,11 @@ class GGUFModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            model.load_weights(weights)
+            run_model_load_weights(
+                model,
+                weights,
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False)),
+            )
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3725,7 +3746,11 @@ class RemoteModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            model.load_weights(self._get_weights_iterator_fs(client))
+            run_model_load_weights(
+                model,
+                self._get_weights_iterator_fs(client),
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False)),
+            )
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3795,7 +3820,11 @@ def load_model_with_cpu_quantization(
         )
 
         if not isinstance(self, DummyModelLoader):
-            model.load_weights(self._get_all_weights(model_config, model))
+            run_model_load_weights(
+                model,
+                self._get_all_weights(model_config, model),
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False)),
+            )
 
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
@@ -3865,9 +3894,12 @@ class IncModelLoader(DefaultModelLoader):
                     quant_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, iter(quant_model.state_dict().items()), target_device
-            )
+            with weight_load_validation_scope(
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False))
+            ):
+                self.load_weights_and_postprocess(
+                    model, iter(quant_model.state_dict().items()), target_device
+                )
         return model.eval()
 
     def _parse_quantization(self, quantization: str):
@@ -4455,9 +4487,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                     quant_config,
                 )
 
-            DefaultModelLoader.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
+            with weight_load_validation_scope(
+                is_draft_model=bool(getattr(model_config, "is_draft_model", False))
+            ):
+                DefaultModelLoader.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
 
         return model.eval()
 

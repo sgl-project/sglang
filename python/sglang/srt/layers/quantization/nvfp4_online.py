@@ -455,6 +455,37 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _uses_serialized_fp8_source(self) -> bool:
         return self.quant_config.is_checkpoint_fp8_serialized
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = super().derived_loaded_param_names(layer, loaded_param_names)
+        if self._uses_serialized_fp8_source():
+            for prefix in ("w13", "w2"):
+                has_fp8_scale = (
+                    f"{prefix}_weight_scale_inv" in loaded_param_names
+                    or f"{prefix}_weight_scale" in loaded_param_names
+                )
+                if f"{prefix}_weight" in loaded_param_names and has_fp8_scale:
+                    derived.update(
+                        {
+                            f"{prefix}_weight_scale",
+                            f"{prefix}_weight_scale_2",
+                            f"{prefix}_weight_scale_inv",
+                            f"{prefix}_input_scale",
+                        }
+                    )
+        else:
+            for prefix in ("w13", "w2"):
+                if f"{prefix}_weight" in loaded_param_names:
+                    derived.update(
+                        {
+                            f"{prefix}_weight_scale",
+                            f"{prefix}_weight_scale_2",
+                            f"{prefix}_input_scale",
+                        }
+                    )
+        return derived
+
     @staticmethod
     def _quantize_weight_nvfp4(
         weight: torch.Tensor,

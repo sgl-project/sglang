@@ -189,7 +189,7 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
                 loaded,
                 expert_params_mapping,
             )
-        warn_unloaded_params(params_dict, loaded)
+        warn_unloaded_params(params_dict, loaded, model=self)
 
 
 EntryClass = [NemotronShortcutForCausalLMMTP]

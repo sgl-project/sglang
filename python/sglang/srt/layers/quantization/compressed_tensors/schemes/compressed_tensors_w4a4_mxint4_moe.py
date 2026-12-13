@@ -166,6 +166,11 @@ class CompressedTensorsMxInt4MoE(CompressedTensorsMoEScheme):
         layer.a13_scale = None
         layer.a2_scale = None
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"w13_weight_shape", "w2_weight_shape"}
+
     # Adapted from https://github.com/flashinfer-ai/flashinfer/blob/main/tests/moe/test_trtllm_gen_fused_moe.py
     def prepare_static_weights_for_kernel(
         self,

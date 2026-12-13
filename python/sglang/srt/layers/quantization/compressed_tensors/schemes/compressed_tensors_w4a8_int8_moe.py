@@ -263,6 +263,14 @@ class NPUCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         layer.register_parameter("w2_scale_bias", w2_scale_bias)
         set_weight_attrs(w2_scale_bias, extra_weight_attrs)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = {"w13_weight_offset", "w2_weight_offset"}
+        if self.activation_use_clip:
+            derived.add("w2_alpha")
+        return derived
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.w13_kernel.process_weights_after_loading(layer, "w13")
         self.w2_kernel.process_weights_after_loading(layer, "w2")

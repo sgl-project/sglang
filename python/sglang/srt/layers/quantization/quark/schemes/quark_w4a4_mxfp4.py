@@ -658,6 +658,28 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         layer.weight_scale._param_name = "weight_scale"
         layer.weight_scale_2._param_name = "weight_scale_2"
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if self.dequantization_config is None:
+            if (
+                not self.is_checkpoint_mxfp4_serialized
+                and "weight" in loaded_param_names
+            ):
+                return {"weight_scale"}
+            return set()
+        if isinstance(self.dequantization_config, Fp8Config):
+            if (
+                "weight" in loaded_param_names
+                and "weight_scale" in layer._parameters
+                and "weight_scale_inv" not in layer._parameters
+            ):
+                return {"weight_scale"}
+            return set()
+        if isinstance(self.dequantization_config, Nvfp4SourceConfig):
+            return {"input_scale"}
+        return set()
+
     def get_online_nvfp4_to_mxfp4_weight_loader(
         self,
         layer,

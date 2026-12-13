@@ -49,6 +49,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.models.gemma4_causal import Gemma4TextModel, pp_filter_load_weight
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
@@ -428,26 +429,36 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
                 loaded_params.add(name)
 
         unloaded_params = params_dict.keys() - loaded_params
+        param_names = set(dict(self.named_parameters()).keys())
+        unloaded_param_names = [p for p in unloaded_params if p in param_names]
         if unloaded_params:
-            param_names = set(dict(self.named_parameters()).keys())
-            buckets = {
-                logging.WARNING: (
-                    "Some weights are not initialized from checkpoints",
-                    lambda p: p in param_names,
+            for level, (msg, pred) in (
+                (
+                    logging.INFO,
+                    (
+                        "Persistent buffers not in checkpoint (using default init)",
+                        lambda p: (
+                            p not in param_names and p not in non_persistent_buffers
+                        ),
+                    ),
                 ),
-                logging.INFO: (
-                    "Persistent buffers not in checkpoint (using default init)",
-                    lambda p: p not in param_names and p not in non_persistent_buffers,
+                (
+                    logging.DEBUG,
+                    (
+                        "Non-persistent buffers not in checkpoint (expected)",
+                        lambda p: p in non_persistent_buffers,
+                    ),
                 ),
-                logging.DEBUG: (
-                    "Non-persistent buffers not in checkpoint (expected)",
-                    lambda p: p in non_persistent_buffers,
-                ),
-            }
-            for level, (msg, pred) in buckets.items():
+            ):
                 names = sorted(p for p in unloaded_params if pred(p))
                 if names:
                     logger.log(level, "%s: %s", msg, names)
+        handle_unloaded_weights(
+            unloaded_param_names,
+            model=self,
+            params_dict=params_dict,
+            log=logger,
+        )
         return loaded_params
 
 

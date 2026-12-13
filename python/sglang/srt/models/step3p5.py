@@ -49,6 +49,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import handle_unloaded_weights
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import is_cuda
 
@@ -896,7 +897,12 @@ class Step3p5ForCausalLM(nn.Module):
             for p in set(params_dict.keys()) - loaded_params
             if "blockscale_swizzled" not in p
         }
-        assert len(print_params) == 0, f"Some parameters are not loaded: {print_params}"
+        handle_unloaded_weights(
+            print_params,
+            model=self,
+            params_dict=params_dict,
+            message_prefix="Some parameters are not loaded",
+        )
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

@@ -694,6 +694,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_weight_scale, extra_weight_attrs)
         w13_weight_scale.quant_method = "group"
 
+        layer._has_checkpoint_bias = with_bias
         create_bias = (
             with_bias or not _is_hip
         ) and not self.use_deepgemm_mxfp4_w4a16_mma
@@ -748,6 +749,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if not getattr(layer, "_has_checkpoint_bias", True):
+            return {"w13_weight_bias", "w2_weight_bias"}
+        return set()
 
     def _stages_deepgemm_scales(self) -> bool:
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
@@ -2075,6 +2083,7 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
         h = args[1] if len(args) > 1 else extra["hidden_size"]
         inter = args[2] if len(args) > 2 else extra["intermediate_size_per_partition"]
         layer._online_mxfp4_dims = (getattr(layer, "hidden_size_unpadded", h), inter)
+        layer._online_mxfp4_derived_scales = set()
         super().create_weights(layer, *args, **extra)
         if (base := extra.get("weight_loader")) is not None:
             for pn in ("w13_weight", "w2_weight"):
@@ -2132,6 +2141,7 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
             raise ValueError(f"Online MXFP4 {pn}: {tuple(weight.shape)} != {exp}")
         nr, k = weight.shape
         ep, es = quantize_to_mxfp4(weight.to(pk.device))
+        layer._online_mxfp4_derived_scales.add(f"{pn}_scale")
         for dst, src, cols, fill in (
             (pk, ep, k // 2, 0),
             (sc, es, k // 32, _UE8M0_ONE),
@@ -2167,6 +2177,17 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
                 rc, gate_up_interleaved=False
             )
         super().process_weights_after_loading(layer)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = super().derived_loaded_param_names(layer, loaded_param_names)
+        derived_scales = getattr(layer, "_online_mxfp4_derived_scales", set())
+        for pn in ("w13_weight", "w2_weight"):
+            scale_name = f"{pn}_scale"
+            if scale_name in derived_scales and pn in loaded_param_names:
+                derived.add(scale_name)
+        return derived
 
 
 class Mxfp4DynamicQuantMoEMethod(FusedMoEMethodBase):
@@ -2217,6 +2238,15 @@ class Mxfp4DynamicQuantMoEMethod(FusedMoEMethodBase):
 
         layer.w13_input_scale = None
         layer.w2_input_scale = None
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {
+            f"{prefix}_weight_scale"
+            for prefix in ("w13", "w2")
+            if f"{prefix}_weight" in loaded_param_names
+        }
 
     def mxfp4_quantize(self, w):
         w_shape = w.shape

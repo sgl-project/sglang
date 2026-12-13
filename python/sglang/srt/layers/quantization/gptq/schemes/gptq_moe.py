@@ -323,6 +323,26 @@ class GPTQMarlinMoEScheme(GPTQMoESchemeBase):
         layer.register_parameter("w2_g_idx_sort_indices", w2_g_idx_sort_indices)
         set_weight_attrs(w2_g_idx_sort_indices, extra_weight_attrs)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived = {"w13_qzeros", "w2_qzeros"}
+        if self.quant_config.desc_act:
+            if "w13_g_idx" in loaded_param_names:
+                derived.add("w13_g_idx_sort_indices")
+            if "w2_g_idx" in loaded_param_names:
+                derived.add("w2_g_idx_sort_indices")
+        else:
+            derived.update(
+                {
+                    "w13_g_idx",
+                    "w2_g_idx",
+                    "w13_g_idx_sort_indices",
+                    "w2_g_idx_sort_indices",
+                }
+            )
+        return derived
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):

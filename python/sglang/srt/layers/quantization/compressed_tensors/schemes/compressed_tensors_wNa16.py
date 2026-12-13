@@ -255,6 +255,11 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
                                             weight_loader=weight_loader)
             layer.register_parameter("weight_g_idx", weight_g_idx)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"weight_shape"}
+
     def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
         """The dense ``[out, in]`` weight of ``layer``, in the scale dtype.
 

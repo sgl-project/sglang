@@ -36,6 +36,12 @@ class BaseLinearScheme(ABC):
         """
         raise NotImplementedError
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        """Return parameter names on ``layer`` that do not require checkpoint entries."""
+        return set()
+
     @abstractmethod
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
@@ -80,3 +86,9 @@ class BaseMoEScheme(ABC):
         needs to occur.
         """
         raise NotImplementedError
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        """Return parameter names on ``layer`` that do not require checkpoint entries."""
+        return set()

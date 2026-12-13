@@ -347,6 +347,15 @@ class QuarkInt4Fp8MoEMethod(FusedMoEMethodBase):
         total = self.online_quant_progress_bar.total + num_experts * 3
         tqdm_reset_no_print(self.online_quant_progress_bar, total=total)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        derived: set[str] = set()
+        for prefix in ("w13", "w2"):
+            if f"{prefix}_weight" in loaded_param_names:
+                derived.update({f"{prefix}_fp8_scale", f"{prefix}_int4_scale"})
+        return derived
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_hip and not ON_GFX950:
             # CDNA3 does not support OCP FP8E4M3FN, but uses FP8E4M3FNUZ.

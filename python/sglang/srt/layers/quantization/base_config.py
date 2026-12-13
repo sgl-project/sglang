@@ -53,6 +53,17 @@ class QuantizeMethodBase(ABC):
         """
         return
 
+    def derived_loaded_param_names(
+        self, layer: nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        """Return parameter names on ``layer`` that do not require checkpoint entries.
+
+        Covers parameters populated as side effects of loading source weights
+        (e.g. online quantization), synthesized in ``process_weights_after_loading``,
+        or registered only as optional/compatibility placeholders.
+        """
+        return set()
+
 
 class LinearMethodBase(QuantizeMethodBase):
     """Base class for different (maybe quantized) linear methods."""

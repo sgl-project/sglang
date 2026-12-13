@@ -146,6 +146,11 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
         layer.register_parameter("qzeros", qzeros)
         layer.register_parameter("scales", scales)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"g_idx"}
+
 
 class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
     """MoE scheme for GPTQ on Intel CPU with AMX."""
@@ -264,6 +269,11 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
         )
         layer.register_parameter("w2_g_idx", w2_g_idx)
         set_weight_attrs(w2_g_idx, extra_weight_attrs)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"w13_g_idx", "w2_g_idx"}
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

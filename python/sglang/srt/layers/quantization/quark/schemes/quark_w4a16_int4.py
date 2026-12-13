@@ -136,6 +136,11 @@ class QuarkW4A16Int4(QuarkLinearScheme):
         layer.register_parameter("weight_zero_point", weight_zero_point)
         layer.register_parameter("weight_scale", weight_scale)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"weight_zero_point"}
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.kernels.ops.quantization.w4a16_skinny_triton import (
             pad_rows,

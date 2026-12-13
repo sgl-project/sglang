@@ -64,6 +64,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_validation import mark_model_weights_checked
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -875,6 +876,7 @@ class Step5ForCausalLM(nn.Module):
                     missing.append(f"{name} {sorted(map(str, absent))}")
             if missing:
                 raise ValueError(f"Step5 weights not loaded: {sorted(missing)[:16]}")
+        mark_model_weights_checked(self)
         self.post_load_weights()
         return set(loaded_shards)
 

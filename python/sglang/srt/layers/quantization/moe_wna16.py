@@ -391,6 +391,16 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 layer.register_parameter(key, param)
                 set_weight_attrs(param, extra_weight_attrs)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        if self.quant_config.linear_quant_method != "gptq":
+            return set()
+        derived = {"w13_g_idx", "w2_g_idx"}
+        if not self.quant_config.has_zp:
+            derived.update({"w13_qzeros", "w2_qzeros"})
+        return derived
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):

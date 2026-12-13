@@ -63,6 +63,7 @@ def npu_wrapper_rmsnorm_init(func):
         self.ignore_anti = True
         # The Ascend w8a8_int8 quantization requires adding a bias in rmsnorm
         self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
+        self.bias._skip_weight_check = True
 
     return init
 
@@ -1038,6 +1039,11 @@ class ModelSlimKVCacheMethod(QuantizeMethodBase):
     def process_weights_after_loading(self, layer):
         layer.scheme.process_weights_after_loading(layer)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
+
     def restore_weights_before_loading(self, layer):
         for parameter in layer.parameters(recurse=False):
             parameter.modelslim_loaded = False
@@ -1052,6 +1058,11 @@ class ModelSlimLinearMethod(_NPULinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.scheme.derived_loaded_param_names(layer, loaded_param_names)
 
     def create_weights(
         self,
@@ -1112,6 +1123,13 @@ class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.w13_scheme.process_weights_after_loading(layer)
         layer.w2_scheme.process_weights_after_loading(layer)
+
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return layer.w13_scheme.derived_loaded_param_names(
+            layer, loaded_param_names
+        ) | layer.w2_scheme.derived_loaded_param_names(layer, loaded_param_names)
 
     def create_weights(
         self,

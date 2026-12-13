@@ -151,6 +151,11 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
             )
             layer.register_parameter("input_scale", input_scale)
 
+    def derived_loaded_param_names(
+        self, layer: torch.nn.Module, loaded_param_names: set[str]
+    ) -> set[str]:
+        return {"input_scale"} if self.is_static_input_scheme else set()
+
     def apply_weights(
         self,
         layer: torch.nn.Module,

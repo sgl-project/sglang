@@ -624,6 +624,7 @@ class GraniteMoeHybridForCausalLM(
             weights,
             expert_params_mapping=expert_params_mapping,
             params_dict=params_dict,
+            loaded_params=loaded_params,
         )
 
         for n, p in weights:
