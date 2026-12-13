@@ -338,7 +338,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             self.assertEqual(
                 LinearAttnLaunch.from_published().gdn_prefill_graph_capture,
                 GdnPrefillGraphCapture(
-                    buckets=(16, 32, 64, 8192), max_context_size=None
+                    buckets=(16, 32, 64, 8192), max_context_size=None, max_seqs=128
                 ),
             )
             self.assertIsNone(self.apply_sm90_policy(runner))
@@ -408,12 +408,13 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 )
                 self.assertEqual(self.apply_sm90_policy(runner), expected)
 
-    def test_sm90_capture_needs_one_request_per_bucket(self):
+    def test_sm90_capture_needs_few_enough_requests_per_bucket(self):
         """The runner captures a bucket as ceil(bucket / context) synthetic
-        requests, while the GDN tables of a bucket hold min(bucket,
-        request-pool size) rows. The pool size is not a launch fact, so Triton
-        is chosen only where every bucket is one request in every pool: at
-        most as many tokens as the runner puts in a request."""
+        requests, and drops a bucket the request pool has fewer rows than
+        that. The GDN tables of a bucket hold at most
+        SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS rows. The pool size is not a launch
+        fact, so Triton is chosen only where every bucket needs no more
+        requests than that cap."""
         launch = LinearAttnLaunch(
             backend="triton",
             decode_backend=None,
@@ -426,9 +427,11 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             full_prefill_cuda_graph=False,
         )
 
-        def capture(buckets, max_context_size=None):
+        def capture(buckets, max_context_size=None, max_seqs=128):
             return GdnPrefillGraphCapture(
-                buckets=tuple(buckets), max_context_size=max_context_size
+                buckets=tuple(buckets),
+                max_context_size=max_context_size,
+                max_seqs=max_seqs,
             )
 
         def resolve(capture_plan, *, context_len=262144, mamba_chunk_size=64):
@@ -464,22 +467,29 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 None,
             ),
             (
-                "bucket_beyond_the_context",
+                # 8192 / 2048 = 4 requests, below the default cap of 128
+                "bucket_beyond_the_context_within_the_cap",
                 capture((16, 32, 64, 8192)),
                 {"context_len": 2048},
-                "flashinfer",
+                None,
             ),
             (
-                "bucket_beyond_the_capture_context",
+                "bucket_beyond_the_capture_context_within_the_cap",
                 capture((16, 32, 64, 8192), max_context_size=64),
                 {},
-                "flashinfer",
+                None,
             ),
             (
-                "buckets_within_the_capture_context",
-                capture((16, 32, 64), max_context_size=64),
-                {},
+                "requests_at_the_cap",
+                capture((16, 32, 64, 8192), max_seqs=4),
+                {"context_len": 2048},
                 None,
+            ),
+            (
+                "requests_beyond_the_cap",
+                capture((16, 32, 64, 8192), max_seqs=3),
+                {"context_len": 2048},
+                "flashinfer",
             ),
             (
                 "other_chunk_size",
@@ -493,6 +503,27 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             for name, capture_plan, model_args, expected in cases:
                 with self.subTest(name=name):
                     self.assertEqual(resolve(capture_plan, **model_args), expected)
+
+    def test_sm90_reads_the_sequence_cap_from_the_launch(self):
+        """A short context keeps Triton under the default cap and keeps
+        FlashInfer under a cap below the requests its largest bucket needs."""
+        with (
+            envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
+            envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.override(2),
+        ):
+            runner = self.graph_capture_runner(context_len=2048)
+            self.assertEqual(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture.max_seqs,
+                2,
+            )
+            self.assertEqual(self.apply_sm90_policy(runner), "flashinfer")
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner(context_len=2048)
+            self.assertEqual(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture.max_seqs,
+                128,
+            )
+            self.assertIsNone(self.apply_sm90_policy(runner))
 
     def test_sm100_keeps_flashinfer_when_the_capture_is_eligible(self):
         """The capture was benchmarked on SM90 only."""

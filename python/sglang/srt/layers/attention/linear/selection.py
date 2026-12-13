@@ -30,6 +30,8 @@ class GdnPrefillGraphCapture(msgspec.Struct, frozen=True, kw_only=True):
     # The most tokens the runner puts in one captured request; None means the
     # model's whole context.
     max_context_size: Optional[int]
+    # Sequences a captured bucket accepts: SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.
+    max_seqs: int
 
 
 class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
@@ -385,6 +387,7 @@ def _gdn_prefill_graph_capture(
     return GdnPrefillGraphCapture(
         buckets=tuple(get_prefill_num_tokens_to_capture(prefill.bs)),
         max_context_size=prefill.max_context_size,
+        max_seqs=max(1, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()),
     )
 
 
@@ -409,13 +412,14 @@ def _captures_gdn_extend(
     context_len = model.context_len
     if not context_len:
         return False
-    # The runner captures a bucket as ceil(bucket / context) synthetic requests
-    # while the GDN tables of a bucket hold min(bucket, request-pool size, env
-    # cap) rows. A bucket is one request in every pool when it has at most as
-    # many tokens as the runner puts in one request; a larger bucket's capture
-    # depends on the request-pool size, which no launch fact gives.
+    # The runner captures a bucket as ceil(bucket / context) synthetic requests,
+    # and keeps a bucket only when the request pool has that many rows. The GDN
+    # tables of a bucket hold min(bucket, request-pool size, max_seqs) rows. A
+    # bucket that needs no more than max_seqs requests is therefore safe in
+    # every pool: a pool without the rows drops it before capture, and a pool
+    # with them has what its capture needs.
     context = min(capture.max_context_size or context_len, context_len)
-    if any(bucket > context for bucket in capture.buckets):
+    if any(-(-bucket // context) > capture.max_seqs for bucket in capture.buckets):
         return False
     from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
         buckets_keep_chunk_o_block_size,
