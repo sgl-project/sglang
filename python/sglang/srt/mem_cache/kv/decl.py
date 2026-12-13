@@ -216,18 +216,18 @@ class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
 def latent_rows_refusal(geometry: MLAGeometry, *, layer_major: bool) -> Optional[str]:
     """Why no view reads ``geometry``'s latent rows from a layer-major page
     (``layer_major``) or from token entries, or None: the one check of the
-    planner and the views. A layer-major page's view (`LayerMajorMLAView`)
-    reads rows stored in the `fp8_ds_mla` format, with or without a RoPE part
-    (FlashMLA reads a zero width as `V32_NO_ROPE`). The views of token
-    entries (`MLAView`, `DraftMLAView`) read plain rows and write and read
-    their RoPE part apart, so it must hold values."""
+    planner and the views. Plain rows are read from either (`MLAView`; a
+    draft's, `DraftMLAView`, from token entries), whose RoPE part is written
+    and read apart, so it must hold values. Rows stored in a row format are
+    read only from a layer-major page (`LayerMajorMLAView`), in the
+    `fp8_ds_mla` format, with or without a RoPE part (FlashMLA reads a zero
+    width as `V32_NO_ROPE`)."""
     row_format = geometry.row_format
-    if layer_major:
-        if row_format is None or row_format.name != FP8_DS_MLA:
-            got = "plain rows" if row_format is None else repr(row_format.name)
+    if layer_major and row_format is not None:
+        if row_format.name != FP8_DS_MLA:
             return (
-                "layer-major latent rows are stored only in the "
-                f"{FP8_DS_MLA!r} row format; got {got}"
+                "layer-major latent rows are plain or stored in the "
+                f"{FP8_DS_MLA!r} row format; got {row_format.name!r}"
             )
         return None
     if row_format is not None:

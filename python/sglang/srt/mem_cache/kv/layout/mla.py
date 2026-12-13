@@ -24,9 +24,10 @@ from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     band_units,
     check_physical_id_bound,
+    check_rows_form,
     layer_rows,
 )
-from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, rows_view
+from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, UnitLayout, rows_view
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
@@ -59,12 +60,15 @@ def rank_replicated(layout: UnitLayout) -> bool:
 
 
 class MLAView(MLAKVView):
-    """One MLA sub-pool's per-layer latent rows over its band of a `KVArena`:
-    ``(rows, 1, kv_lora_rank + qk_rope_head_dim)`` tensors whose slot stride is
-    the whole entry, indexed by the physical token id, read from the sub-pool's
-    unit layout. V is a prefix slice of the same row. The arena owns, moves
-    and zeroes the bytes; writes take physical ids in this sub-pool's id
-    space, already resolved under DCP by the write translation.
+    """One MLA sub-pool's per-layer latent rows over its band of a `KVArena`,
+    read from the sub-pool's unit layout: ``(rows, 1, kv_lora_rank +
+    qk_rope_head_dim)`` tensors whose slot stride is the whole entry, indexed by
+    the physical token id; or, where each layer's rows are a region of a page
+    laid out layer by layer, ``(pages, page_size, 1, ...)`` tensors read by
+    page (`paged_kv_only`). V is a prefix slice of the same row, as wide as the
+    layout's value width. The arena owns, moves and zeroes the bytes; writes
+    take physical ids in this sub-pool's id space, already resolved under DCP
+    by the write translation.
 
     Its per-layer methods take the view's layer index (the router's
     ``KVLayer.view_layer_id``).
@@ -103,10 +107,17 @@ class MLAView(MLAKVView):
         geometry: MLAGeometry,
         model_layer_ids: Tuple[int, ...],
     ):
-        reason = latent_rows_refusal(geometry, layer_major=False)
+        self.paged_kv_only = layout.strategy == LAYER_MAJOR
+        reason = latent_rows_refusal(geometry, layer_major=self.paged_kv_only)
         if reason is not None:
             raise ValueError(reason)
         self.storage_rank_replicated = rank_replicated(layout)
+        # A band only a fused draft writes holds no target latents to read.
+        self.value_width = (
+            layout.rows(part=KV_PART, family="kv").value_width
+            if model_layer_ids
+            else None
+        )
         self._arena = arena
         self._sub_pool_name = sub_pool
         page_size = layout.page_size
@@ -178,14 +189,25 @@ class MLAView(MLAKVView):
     # -- reads --
 
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._latents(layer_id, paged=False)
+
+    def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._latents(layer_id, paged=False)[..., : self.value_width]
+
+    def get_paged_key_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._latents(layer_id, paged=True)
+
+    def get_paged_value_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._latents(layer_id, paged=True)[..., : self.value_width]
+
+    def _latents(self, layer_id: int, *, paged: bool) -> torch.Tensor:
+        """One layer's latent rows once a layer-wise load-back has brought
+        them in: one run of rows, or (``paged``) by page, as the view keeps
+        them."""
+        check_rows_form(self, paged=paged)
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id)
         return self._typed(self.kv_buffer[layer_id])
-
-    def get_value_buffer(self, layer_id: int) -> torch.Tensor:
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id)
-        return self._typed(self.kv_buffer[layer_id][..., : self.kv_lora_rank])
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -208,7 +230,8 @@ class MLAView(MLAKVView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        kv_buffer = self.get_key_buffer(layer_id)
+        # The gather addresses rows in either form.
+        kv_buffer = self._latents(layer_id, paged=self.paged_kv_only)
         dst_dtype = dst_dtype or self.dtype
         cache_k_nope = torch.empty(
             (loc.shape[0], 1, self.kv_lora_rank),
@@ -486,6 +509,9 @@ class DraftMLAView(MLAView):
         self._arena = arena
         self._sub_pool_name = sub_pool
         self.layer_lanes = dict(layer_lanes)
+        self.value_width = layout.rows(
+            part=KV_PART, family="kv", owner=part.owner
+        ).value_width
         self.kv_buffer = layer_rows(
             arena,
             sub_pool=sub_pool,

@@ -15,12 +15,13 @@ from sglang.srt.mem_cache.kv.decl import (
     INDEX_K_SCALE,
     FullLayerParts,
     IndexKeyGeometry,
+    MHAGeometry,
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView
+from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView, MLAView
 from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -84,21 +85,17 @@ class TestPageArithmetic(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "layer_major"):
             plan_kv_storage(decls, page_size=_PAGE)
 
-    def test_layer_major_view_needs_the_packed_format(self):
-        """Only packed FP8 rows with block scales have a layer-major reader."""
-        plain = MLAGeometry(
-            kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+    def test_a_layer_major_page_keeps_plain_rows_for_the_paged_view(self):
+        """Packed FP8 rows with block scales have a layer-major reader of their
+        own (`LayerMajorMLAView`); plain rows on a layer-major page are read by
+        page through `MLAView`. The builder picks the view by the rows'
+        format."""
+        _, storage = _build(
+            kv_layer_decls(full_layer_ids=(0,), full_geometry=_PLAIN), page_size=16
         )
-        plan = plan_kv_storage(_decls(), page_size=_PAGE, layer_major={"full"})
-        refused = "stored only in the 'fp8_ds_mla' row format"
-        with self.assertRaisesRegex(ValueError, refused):
-            LayerMajorMLAView(
-                arena=None,
-                sub_pool="full",
-                layout=plan.unit_layout("full"),
-                geometry=plain,
-                model_layer_ids=(0, 2, 4),
-            )
+        view = storage.view("full")
+        self.assertIs(type(view), MLAView)
+        self.assertTrue(view.paged_kv_only)
 
 
 def _latent_decls(
@@ -234,8 +231,8 @@ class TestTheLatentRowsAPlanAdmits(CustomTestCase):
         reason = str(viewed.exception)
         self.assertEqual(
             reason,
-            "layer-major latent rows are stored only in the 'fp8_ds_mla' row "
-            "format; got 'fp8_unknown'",
+            "layer-major latent rows are plain or stored in the 'fp8_ds_mla' "
+            "row format; got 'fp8_unknown'",
         )
         with patch.object(build, "KVArena") as arena:
             with self.assertRaises(ValueError) as planned:
@@ -334,6 +331,9 @@ class TestTheLatentRowsAPlanAdmits(CustomTestCase):
 
 
 _PLAIN = MLAGeometry(kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16)
+_MHA_ROWS = MHAGeometry(
+    head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+)
 _SPARSE_CONFIG = SimpleNamespace(
     architectures=["DeepseekV32ForCausalLM"], index_topk=2048
 )
@@ -341,22 +341,24 @@ _DENSE_CONFIG = SimpleNamespace(architectures=["DeepseekV2ForCausalLM"])
 
 
 class TestTheConfiguratorsPlan(CustomTestCase):
-    def _plan(self, decls, *, hf_config, mode="auto"):
-        """The configurator's plan of ``decls`` for an MLA model of
-        ``hf_config`` under --unified-memory-page-layout ``mode``."""
+    def _plan(self, decls, *, hf_config, mode="auto", dcp_size=1, window=False):
+        """The configurator's plan of ``decls`` for a model of ``hf_config``
+        under --unified-memory-page-layout ``mode``: an MLA model, or an MHA
+        model with sliding-window layers (``window``)."""
         from unittest.mock import patch
 
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-        from sglang.srt.runtime_context import get_context
+        from sglang.srt.runtime_context import get_context, get_parallel
 
         cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
         cfg.page_size = _PAGE
-        cfg.use_mla_backend = True
+        cfg.use_mla_backend = not window
         cfg.model_config = SimpleNamespace(
-            hf_config=hf_config, has_asymmetric_kv=False, is_hybrid_swa=False
+            hf_config=hf_config, has_asymmetric_kv=False, is_hybrid_swa=window
         )
         with (
             get_context().override_server_args(unified_memory_page_layout=mode),
+            get_parallel().override(attn_dcp_size=dcp_size),
             patch.object(KVCacheConfigurator, "_kv_layer_decls", return_value=decls),
         ):
             return cfg._plan_unified(None)
@@ -388,13 +390,44 @@ class TestTheConfiguratorsPlan(CustomTestCase):
 
     def test_a_named_layout_reaches_the_planner(self):
         """--unified-memory-page-layout names the layout of every token
-        sub-pool; the planner refuses a dense model's latent rows on
-        layer-major pages while no view reads them there."""
+        sub-pool, a dense model's latent rows included; decode context
+        parallelism, which no layer-major page serves yet, is refused."""
         plain = _decls(rows=_PLAIN, index=())
-        plan = self._plan(plain, hf_config=_DENSE_CONFIG, mode="token-major")
-        self.assertEqual(plan.unit_layout("full").strategy, TOKEN_MAJOR)
-        with self.assertRaisesRegex(ValueError, "layer-major page yet"):
-            self._plan(plain, hf_config=_DENSE_CONFIG, mode="layer-major")
+        for mode, strategy in (
+            ("token-major", TOKEN_MAJOR),
+            ("layer-major", LAYER_MAJOR),
+        ):
+            with self.subTest(mode=mode):
+                plan = self._plan(plain, hf_config=_DENSE_CONFIG, mode=mode)
+                self.assertEqual(plan.unit_layout("full").strategy, strategy)
+        self._plan(plain, hf_config=_DENSE_CONFIG, mode="token-major", dcp_size=2)
+        with self.assertRaisesRegex(ValueError, "decode context parallelism"):
+            self._plan(plain, hf_config=_DENSE_CONFIG, mode="layer-major", dcp_size=2)
+
+    def test_a_window_model_lays_both_sub_pools_out_alike(self):
+        """A sliding-window model's full and window sub-pools take the named
+        layout together: under layer-major both are laid out layer by layer,
+        so a window sub-pool never keeps token entries beside layer-major
+        full pages."""
+        decls = kv_layer_decls(
+            full_layer_ids=(0, 2),
+            full_geometry=_MHA_ROWS,
+            window_layer_ids=(1, 3),
+            window_geometry=_MHA_ROWS,
+            window=8,
+        )
+        for mode, strategy in (
+            ("token-major", TOKEN_MAJOR),
+            ("layer-major", LAYER_MAJOR),
+        ):
+            with self.subTest(mode=mode):
+                plan = self._plan(
+                    decls, hf_config=_DENSE_CONFIG, mode=mode, window=True
+                )
+                self.assertEqual(
+                    {s.name: plan.unit_layout(s.name).strategy for s in plan.sub_pools},
+                    {"full": strategy, "window_8": strategy},
+                )
 
 
 class TestViewsOverTheArena(CustomTestCase):

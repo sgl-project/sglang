@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.kv.decl import (
     StateLifetime,
     WindowLifetime,
     kv_layer_decls,
+    sub_pool_name,
     window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, layer_rows
@@ -733,6 +734,8 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
     lazy: bool = True
     # Paged extend and decode launch device kernels; their callers need "cuda".
     device: str = "cpu"
+    # Lay every token sub-pool out layer by layer.
+    layer_major: bool = False
 
 
 def _state_cache_params(geometry: UnifiedGeometry) -> SimpleNamespace:
@@ -950,6 +953,13 @@ def build_unified_bundle(geometry: UnifiedGeometry):
             sizing=sizing,
             ctx=ctx,
             fused_draft=g.fused_draft,
+            layer_major=frozenset(
+                sub_pool_name(part.lifetime)
+                for decl in decls
+                for part in decl.parts
+                if g.layer_major
+                and isinstance(part.lifetime, (FullLifetime, WindowLifetime))
+            ),
         )
     )
 

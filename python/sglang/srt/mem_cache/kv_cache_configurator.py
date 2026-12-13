@@ -1379,11 +1379,16 @@ class KVCacheConfigurator:
         from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 
+        decls = self._kv_layer_decls()
         layout = unified_page_layout(
             get_memory().unified_memory_page_layout,
             unified_kv_kinds(self.model_config, uses_mla=self.use_mla_backend),
         )
-        decls = self._kv_layer_decls()
+        if layout == LAYER_MAJOR and get_parallel().attn_dcp_size > 1:
+            raise ValueError(
+                "--enable-unified-memory does not lay pages out layer by layer "
+                "with decode context parallelism (--dcp-size above 1) yet."
+            )
         return plan_kv_storage(
             decls,
             page_size=self.page_size,

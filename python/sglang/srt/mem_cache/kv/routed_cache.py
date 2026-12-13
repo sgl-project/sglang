@@ -157,7 +157,11 @@ class RoutedKVCache(KVCache):
 
     def get_v_head_dim(self):
         view = self._owner_view
-        return view.get_value_buffer(view.start_layer).shape[-1]
+        # A layer-major view gives its rows by page only.
+        values = (
+            view.get_paged_value_buffer if view.paged_kv_only else view.get_value_buffer
+        )
+        return values(view.start_layer).shape[-1]
 
     # -- per-layer reads and writes, through the layer's route --
 

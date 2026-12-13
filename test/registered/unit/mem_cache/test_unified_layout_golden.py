@@ -150,6 +150,19 @@ _CONFIGS = {
         full_tokens=64 * 16,
         swa_tokens=64 * 16,
     ),
+    # The same rows on layer-major pages: no entry pad, so the full page is
+    # 3 x 16 x 48 B rather than 16 x 160 B.
+    "swa_p16_asym_layer_major": UnifiedGeometry(
+        chain="swa",
+        full_layer_ids=(0, 1, 2),
+        swa_layer_ids=(3, 4),
+        page_size=16,
+        v_head_dim=16,
+        swa_head_num=2,
+        full_tokens=64 * 16,
+        swa_tokens=64 * 16,
+        layer_major=True,
+    ),
     "swa_p16_fp8": _swa(
         page_size=16,
         head_num=2,
@@ -191,6 +204,9 @@ _CONFIGS = {
     "mla_p64": _mamba(page_size=64, mla=True, full_tokens=64 * 64),
     "mla_p16_draft_full": _mamba(
         page_size=16, mla=True, fused_draft=_draft("full"), full_tokens=64 * 16
+    ),
+    "mla_p16_layer_major": _mamba(
+        page_size=16, mla=True, layer_major=True, full_tokens=64 * 16
     ),
     # Full, window and state share one sink, sized to their largest unit.
     "tri_p1": _tri(page_size=1),
@@ -1039,7 +1055,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                             self.assertEqual(rows.layer_ids, routed, where)
                         if routed is not None and rows.value_width is not None:
                             for layer in rows.layer_ids:
-                                value = router.layer(layer).value()
+                                value = router.layer(layer).value_rows()
                                 self.assertEqual(
                                     value.shape[-1], rows.value_width, where
                                 )
@@ -2048,6 +2064,52 @@ class TestPackingRuleLiterals(CustomTestCase):
             (_at(layer.key(), raw), _at(layer.value(), raw), layer.view.token_replicas),
             ((128, 192), (160, 192), 2),
         )
+
+    def test_layer_major_k_v_and_latent_pages_pack_by_layer(self):
+        """`swa_p16_asym_layer_major` and `mla_p16_layer_major`, 16 tokens a
+        page. Each layer keeps a region of its page's K rows, then one of its
+        V rows, each region starting where the one before it ends. Full: K
+        rows of 16 B and V rows of 32 B, 768 B a layer, so K at 0, 768 and
+        1,536, V 256 B after each; the page ends at 2,304 B, a multiple of the
+        16 B grid. Window: K and V rows of 2 x 8 values (32 B), 1,024 B a
+        layer, K at 0 and 1,024, V at 512 and 1,536, a 2,048 B page. MLA: one
+        region of 48 B latent rows a layer, at 0 and 768, a 1,536 B page;
+        its value is the row's first 16 values, a whole latent row apart. V
+        before K, layers interleaved by token, or a padded page turns this
+        red."""
+        # Per layer: the page bytes, then for K and for V the region's first
+        # byte, a row's (heads, values) and the bytes from one row to the next.
+        rows = {
+            "swa_p16_asym_layer_major": {
+                0: (2304, (0, (1, 8), 16), (256, (1, 16), 32)),
+                1: (2304, (768, (1, 8), 16), (1024, (1, 16), 32)),
+                2: (2304, (1536, (1, 8), 16), (1792, (1, 16), 32)),
+                3: (2048, (0, (2, 8), 32), (512, (2, 8), 32)),
+                4: (2048, (1024, (2, 8), 32), (1536, (2, 8), 32)),
+            },
+            "mla_p16_layer_major": {
+                0: (1536, (0, (1, 24), 48), (0, (1, 16), 48)),
+                1: (1536, (768, (1, 24), 48), (768, (1, 16), 48)),
+            },
+        }
+        for name, layers in rows.items():
+            bundle = build_unified_bundle(_CONFIGS[name])
+            raw = bundle.arena.raw
+            router = bundle.token_to_kv_pool.layer_router
+            for layer_id, (page, *k_and_v) in layers.items():
+                for got, (start, row, row_bytes) in zip(
+                    router.layer(layer_id).kv_rows(), k_and_v
+                ):
+                    self.assertEqual(
+                        (
+                            got.data_ptr() - raw.data_ptr(),
+                            tuple(got.shape[1:]),
+                            got.stride(0) * got.element_size(),
+                            got.stride(1) * got.element_size(),
+                        ),
+                        (start, (16, *row), page, row_bytes),
+                        f"{name} layer {layer_id}",
+                    )
 
     def test_a_layer_major_page_packs_its_regions_in_order(self):
         """`plain_dsa`, 16 tokens a page. Per layer (1, 3) a region of 16 FP8

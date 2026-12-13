@@ -9,7 +9,12 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.decl import KV_PART
-from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, flat_rows
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    UnitLayout,
+    flat_rows,
+    rows_view,
+)
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
@@ -38,15 +43,17 @@ def layer_rows(
 ) -> List[torch.Tensor]:
     """Per layer of ``layer_ids`` (model layers, or a draft runner's lanes),
     ``owner``'s rows of KV family ``family`` in band ``sub_pool`` of
-    ``arena``, as one run indexed by physical id (`flat_rows`) of their
-    storage dtype (bytes for FP8)."""
+    ``arena``, of their storage dtype (bytes for FP8): one run indexed by
+    physical id (`flat_rows`), or ``(pages, page_size, *row)`` (`rows_view`)
+    where each layer's rows are a region of a page laid out layer by layer."""
     if not layer_ids:
         return []
     rows = layout.rows(part=KV_PART, family=family, owner=owner)
     pages = band_units(arena, name=sub_pool)
     check_physical_id_bound(sub_pool=sub_pool, n_rows=pages * rows.rows_per_page)
+    read = rows_view if layout.strategy == LAYER_MAJOR else flat_rows
     return [
-        flat_rows(
+        read(
             raw=arena.raw,
             layout=layout,
             rows=rows,
@@ -56,6 +63,25 @@ def layer_rows(
         )
         for layer in layer_ids
     ]
+
+
+def token_rows(buffer: torch.Tensor) -> int:
+    """The token rows of one layer's rows as `layer_rows` gives them: one
+    run of rows, or ``(pages, page_size, *row)``."""
+    return buffer.shape[0] * buffer.shape[1] if buffer.dim() == 4 else buffer.shape[0]
+
+
+def check_rows_form(view, *, paged: bool) -> None:
+    """Refuses a read of a layer's rows in a form ``view`` does not give them
+    in: by page from one run of rows, or as one run from rows that are a
+    region of each page (`KVLayoutView.paged_kv_only`)."""
+    if paged == view.paged_kv_only:
+        return
+    kept = "a region of each page" if view.paged_kv_only else "one run of rows"
+    raise NotImplementedError(
+        f"sub-pool {view._sub_pool_name!r} keeps each layer's rows as {kept}; "
+        "read them through KVLayer.kv_rows"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

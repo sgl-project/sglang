@@ -672,8 +672,8 @@ def _target_parts(
 def _paged_only(geometry: PartGeometry) -> bool:
     """Whether a view reads the part's rows only from a layer-major page: index
     keys (`IndexKeyView`) and latent rows stored in a row format
-    (`LayerMajorMLAView`). Its K/V and plain latent rows a view reads only from
-    token entries, as one run of rows (`MHAView`, `MLAView`)."""
+    (`LayerMajorMLAView`). Its K/V and plain latent rows a view reads from
+    either layout (`MHAView`, `MLAView`)."""
     return isinstance(geometry, IndexKeyGeometry) or (
         isinstance(geometry, MLAGeometry) and geometry.row_format is not None
     )
@@ -690,6 +690,11 @@ def token_layout(
         raise ValueError(
             f"sub-pool {name!r} keeps {parts[0].name!r} rows without the KV its "
             "layers keep them beside"
+        )
+    if layer_major and page_size == 1:
+        raise ValueError(
+            f"sub-pool {name!r}: a layer-major page of one token; its readers "
+            "address a page's rows by page only above one token"
         )
     for part in parts:
         geometry = part.geometry
@@ -715,7 +720,16 @@ def token_layout(
             )
         ):
             raise ValueError("Unified MXFP8 requires E4M3 K/V with head_dim=128.")
-        if isinstance(geometry, RowGeometry) or _paged_only(geometry) == layer_major:
+        if layer_major and isinstance(geometry, MHAGeometry) and geometry.is_mxfp8:
+            raise ValueError(
+                f"sub-pool {name!r}: layers {list(part.layer_ids)} keep MXFP8 K/V "
+                "rows, whose scale rows no view reads from a layer-major page"
+            )
+        if (
+            layer_major
+            or isinstance(geometry, RowGeometry)
+            or not _paged_only(geometry)
+        ):
             # Latent rows' view makes this check too; making it here refuses
             # them before any arena is built.
             reason = (
@@ -729,12 +743,6 @@ def token_layout(
                     f"layers {list(part.layer_ids)}: {reason}"
                 )
             continue
-        if layer_major:
-            raise ValueError(
-                f"sub-pool {name!r}: layers {list(part.layer_ids)} keep "
-                f"{type(geometry).__name__} rows, which no view reads from a "
-                "layer-major page yet"
-            )
         raise ValueError(
             f"sub-pool {name!r}: layers {list(part.layer_ids)} keep "
             f"{type(geometry).__name__} rows only a layer-major page's view "

@@ -1057,6 +1057,32 @@ def _validate_unified_sparse_attention(cfg) -> None:
         )
 
 
+def _validate_layer_major_pages(cfg) -> None:
+    """Refuses what no reader or writer of K/V and latent rows on layer-major
+    pages serves yet."""
+    refused = [
+        reason
+        for reason, on in (
+            ("pages of one token (pass --page-size above 1)", cfg.page_size == 1),
+            (
+                "--kv-cache-dtype mxfp8, whose scale rows are not placed by layer",
+                cfg.kv_cache_dtype == "mxfp8",
+            ),
+            (
+                "speculative decoding, whose draft rows sit in token entries",
+                cfg.speculative_algorithm is not None,
+            ),
+            ("--dcp-size above 1", cfg.dcp_size > 1),
+        )
+        if on
+    ]
+    if refused:
+        raise ValueError(
+            "--unified-memory-page-layout layer-major does not support "
+            f"{'; '.join(refused)} yet."
+        )
+
+
 def handle_page_major_kv_layout(server_args: Any):
     # --enable-unified-memory implies --enable-page-major-kv-layout, so the
     # unified pool goes through this one gate (declared before the guard).
@@ -1097,6 +1123,9 @@ def handle_page_major_kv_layout(server_args: Any):
     if DSA_ROWS in kinds:
         _validate_unified_sparse_attention(cfg)
     layout = unified_page_layout(cfg.unified_memory_page_layout, kinds)
+    # DSA's pages are checked with its sparse attention.
+    if layout == LAYER_MAJOR and DSA_ROWS not in kinds:
+        _validate_layer_major_pages(cfg)
     # Every resolved backend reads through the `RunnerIds`, so what admits one
     # is whether its kernels address each sub-pool's rows by their strides.
     backends = set(attention_backends_of(resolved_view(server_args)))

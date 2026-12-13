@@ -16,9 +16,11 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry, PartDecl
 from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
+    check_rows_form,
     layer_rows,
+    token_rows,
 )
-from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
+from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, UnitLayout
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
@@ -43,11 +45,13 @@ if TYPE_CHECKING:
 
 
 class MHAView(MHAKVView):
-    """One MHA sub-pool's per-layer K and V over its band of a `KVArena`:
-    ``(rows, head_num, head_dim)`` tensors whose slot stride is the whole entry,
-    indexed by the physical token id, read from the sub-pool's unit layout.
-    The arena owns, moves and zeroes the bytes; writes take physical ids in
-    this sub-pool's id space.
+    """One MHA sub-pool's per-layer K and V over its band of a `KVArena`, read
+    from the sub-pool's unit layout: ``(rows, head_num, head_dim)`` tensors
+    whose slot stride is the whole entry, indexed by the physical token id; or,
+    where each layer's rows are a region of a page laid out layer by layer,
+    ``(pages, page_size, head_num, head_dim)`` tensors read by page
+    (`paged_kv_only`). The arena owns, moves and zeroes the bytes; writes take
+    physical ids in this sub-pool's id space.
 
     Its per-layer methods take the view's layer index (the router's
     ``KVLayer.view_layer_id``) offset by ``start_layer``.
@@ -86,6 +90,7 @@ class MHAView(MHAKVView):
         end_layer: Optional[int] = None,
         enable_alt_stream: bool = True,
     ):
+        self.paged_kv_only = layout.strategy == LAYER_MAJOR
         k_buffer, v_buffer, *scales = (
             layer_rows(
                 arena,
@@ -141,7 +146,7 @@ class MHAView(MHAKVView):
         self.k_buffer, self.v_buffer = k_buffer, v_buffer
         # The pages the view spans, and one page envelope's bytes (all layers).
         self.num_pages = (
-            k_buffer[0].shape[0] if k_buffer else arena.extent_entries(sub_pool)
+            token_rows(k_buffer[0]) if k_buffer else arena.extent_entries(sub_pool)
         ) // page_size
         self.page_bytes = page_size * entry_bytes
         # Rows 0..page_size-1 are the padding sink; physical ids run to the rows.
@@ -235,14 +240,25 @@ class MHAView(MHAKVView):
     # -- reads --
 
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
-        if self.layer_transfer_counter is not None:
-            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self._typed(self.k_buffer[layer_id - self.start_layer])
+        return self._layer_rows(self.k_buffer, layer_id, paged=False)
 
     def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._layer_rows(self.v_buffer, layer_id, paged=False)
+
+    def get_paged_key_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._layer_rows(self.k_buffer, layer_id, paged=True)
+
+    def get_paged_value_buffer(self, layer_id: int) -> torch.Tensor:
+        return self._layer_rows(self.v_buffer, layer_id, paged=True)
+
+    def _layer_rows(self, buffers, layer_id: int, *, paged: bool) -> torch.Tensor:
+        """One layer's rows of ``buffers`` once a layer-wise load-back has
+        brought them in: one run of rows, or (``paged``) by page, as the view
+        keeps them."""
+        check_rows_form(self, paged=paged)
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
-        return self._typed(self.v_buffer[layer_id - self.start_layer])
+        return self._typed(buffers[layer_id - self.start_layer])
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -440,7 +456,9 @@ class MHAView(MHAKVView):
             v=tuple(self.v_buffer),
             k_data_ptrs=self.k_data_ptrs,
             v_data_ptrs=self.v_data_ptrs,
-            layout=KVBufferLayout.NHD,
+            layout=(
+                KVBufferLayout.PAGED_NHD if self.paged_kv_only else KVBufferLayout.NHD
+            ),
         )
         return (
             DevicePoolInfo(

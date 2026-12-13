@@ -315,13 +315,12 @@ _EXTRA_PARTS = {
 
 def _accepted(kv: str, extras, *, layer_major: bool) -> bool:
     """The compositions a view reads every part of: K/V and plain latent rows
-    from token entries only; stored latent rows and index keys from
-    layer-major pages only; byte rows in either; state in a token unit
-    never."""
+    from either layout; stored latent rows and index keys from layer-major
+    pages only; byte rows in either; state in a token unit never."""
     if "state" in extras:
         return False
     if layer_major:
-        return kv == "stored_latents"
+        return True
     return kv != "stored_latents" and "index_keys" not in extras
 
 

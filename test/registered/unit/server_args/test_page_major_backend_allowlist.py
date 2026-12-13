@@ -284,6 +284,33 @@ class TestPageLayoutSelection(unittest.TestCase):
             )
         )
 
+    def test_layer_major_pages_refuse_what_no_reader_serves(self):
+        """One-token pages, MXFP8 scale rows, a draft's rows and decode
+        context parallelism have no layer-major reader or placement; each is
+        refused by name, ahead of the backends, for K/V and latent rows."""
+        for case, reason in (
+            (dict(page_size=1), "pages of one token"),
+            (dict(kv_cache_dtype="mxfp8"), "mxfp8"),
+            (dict(speculative_algorithm="EAGLE"), "speculative decoding"),
+            (dict(dcp_size=2), "--dcp-size"),
+        ):
+            for kind in ("mha", "mha_window", "mla"):
+                args = dict(page_size=16, unified_memory_page_layout="layer-major")
+                with (
+                    self.subTest(reason=reason, kind=kind),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    _accepts("triton", kind=kind, **{**args, **case})
+        # Without them, the backends decide.
+        self.assertFalse(
+            _accepts(
+                "fa3",
+                kind="mha",
+                page_size=16,
+                unified_memory_page_layout="layer-major",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

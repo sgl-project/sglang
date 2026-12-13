@@ -24,6 +24,11 @@ from sglang.srt.speculative.frozen_kv_mtp_utils import target_kv_pool_view
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.pool_layouts import PlacedMHATokenToKVPool
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import (
+    UnifiedGeometry,
+    build_unified_bundle,
+    setup_allocator_context,
+)
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
@@ -139,6 +144,81 @@ class TestKVLayerAccess(CustomTestCase):
             )
         with self.assertRaises(RuntimeError):
             pool.layer_router.read(0).key()
+
+    def test_a_unified_layer_major_pool_is_read_and_written_by_page(self):
+        """Unified pages laid out layer by layer: every layer, full and
+        window, MHA and MLA, reaches readers by page through `kv_rows` and a
+        flat getter raises; a write through its router (the owner's ids for a
+        full layer, the window's own for a window layer) lands on the rows
+        `kv_rows` reads; and the router reports rows a slot-addressed writer
+        cannot take, so the fused RoPE store declines."""
+        setup_allocator_context()
+        page = 4
+        loc = torch.tensor([5, 9, 14], device=_DEV)
+        window_loc = torch.tensor([6, 7, 13], device=_DEV)
+        swa = build_unified_bundle(
+            UnifiedGeometry(
+                chain="swa",
+                full_layer_ids=(0, 1),
+                swa_layer_ids=(2, 3),
+                head_num=2,
+                swa_head_num=2,
+                page_size=page,
+                layer_major=True,
+                device=_DEV,
+            )
+        )
+        router = swa.token_to_kv_pool.layer_router
+        self.assertTrue(router.paged_kv_only)
+        self.assertFalse(router.flat_token_rows)
+        window = router.sub_pool(_SWA).name
+        for layer_id in (0, 1, 2, 3):
+            with self.subTest(layer_id=layer_id):
+                kv = router.layer(layer_id)
+                with self.assertRaises(NotImplementedError):
+                    kv.key()
+                k = torch.randn(3, 2, 8, device=_DEV, dtype=torch.float16)
+                v = torch.randn(3, 2, 8, device=_DEV, dtype=torch.float16)
+                kv.store(
+                    SimpleNamespace(layer_id=layer_id),
+                    KVWriteLoc(loc, physical=True, window_locs={window: window_loc}),
+                    k,
+                    v,
+                )
+                ids = loc if kv.owner else window_loc
+                k_rows, v_rows = router.read(layer_id).kv_rows()
+                self.assertEqual(k_rows.shape[1:], (page, 2, 8))
+                self.assertTrue(torch.equal(k_rows[ids // page, ids % page], k))
+                self.assertTrue(torch.equal(v_rows[ids // page, ids % page], v))
+        mla = build_unified_bundle(
+            UnifiedGeometry(
+                chain="mamba",
+                full_layer_ids=(0, 1),
+                state_layer_ids=(2, 3),
+                mla=True,
+                page_size=page,
+                layer_major=True,
+                device=_DEV,
+            )
+        )
+        router = mla.token_to_kv_pool.layer_router
+        self.assertTrue(router.paged_kv_only)
+        for layer_id in (0, 1):
+            with self.subTest(mla_layer_id=layer_id):
+                kv = router.layer(layer_id)
+                with self.assertRaises(NotImplementedError):
+                    kv.value()
+                nope = torch.randn(3, 1, 16, device=_DEV, dtype=torch.float16)
+                rope = torch.randn(3, 1, 8, device=_DEV, dtype=torch.float16)
+                layer = SimpleNamespace(layer_id=layer_id)
+                kv.store_mla(layer, KVWriteLoc(loc, physical=True), nope, rope)
+                latents, values = router.read(layer_id).kv_rows()
+                self.assertEqual(values.data_ptr(), latents.data_ptr())
+                self.assertEqual(values.stride()[:2], latents.stride()[:2])
+                self.assertTrue(torch.equal(values[loc // page, loc % page], nope))
+                got_nope, got_rope = kv.read_mla(layer, loc)
+                self.assertTrue(torch.equal(got_nope, nope))
+                self.assertTrue(torch.equal(got_rope, rope))
 
     def test_a_head_major_pool_is_read_by_token_rows(self):
         pool = MHATokenToKVPool(
