@@ -609,5 +609,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "disable_model_stop_tokens",
 )
 # fmt: on
