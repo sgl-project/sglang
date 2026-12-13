@@ -1971,6 +1971,8 @@ class HybridCacheController(BaseHiCacheController):
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        skip_sidecar_after_stop: bool = False,
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
         extra_info = HiCacheStorageExtraInfo(
@@ -1983,6 +1985,7 @@ class HybridCacheController(BaseHiCacheController):
             batch_host_indices,
             extra_info,
             kv_derived_transfers,
+            skip_sidecar_after_stop=skip_sidecar_after_stop,
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
