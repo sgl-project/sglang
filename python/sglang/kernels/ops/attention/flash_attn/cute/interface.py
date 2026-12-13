@@ -31,6 +31,7 @@ def get_jit_cache(name: str):
 
 _get_jit_cache = get_jit_cache
 from sglang.kernels.ops.attention.flash_attn.cute.testing import is_fake_mode
+from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import is_batch_invariant
 from sglang.kernels.ops.attention.flash_attn.cute.config import (
     BwdConfig,
     BwdHeuristicInputs,
@@ -221,9 +222,14 @@ def _get_fwd_inputs(
         requested_tile_m=None if tile_mn is None else tile_mn[0],
         requested_tile_n=None if tile_mn is None else tile_mn[1],
         requested_num_splits=None if num_splits < 1 else num_splits,
-        disable_2cta=utils._get_disable_2cta_default(is_fwd=True),
+        # Batch-invariant mode keeps one kernel for every query count: hd256 decode otherwise
+        # moves from 2CTA to 1CTA past one wave of SMs, with different exp2 emulation.
+        disable_2cta=is_batch_invariant() or utils._get_disable_2cta_default(is_fwd=True),
         disable_s_ping_pong=utils._get_disable_s_ping_pong_default(),
-        requested_use_swapab=utils._get_sm100_backend_override() if read_sm100_backend else None,
+        # The SwapAB decode kernel rounds differently from the standard kernel.
+        requested_use_swapab=False if is_batch_invariant() else (
+            utils._get_sm100_backend_override() if read_sm100_backend else None
+        ),
     )
 
 
@@ -271,9 +277,14 @@ def _get_fwd_config(
     if mla is not None:
         # Read per call so tests can set it; any value other than "1" means never.
         override = os.environ.get("FLASH_ATTENTION_MLA_1CTA")
+        fwd_inputs = inputs
         inputs = MlaFwdHeuristicInputs(
-            inputs, **mla, mla_1cta_override=None if override is None else override == "1"
+            fwd_inputs, **mla, mla_1cta_override=None if override is None else override == "1"
         )
+        # Batch-invariant mode keeps MLA on the 2CTA kernel (1CTA rounds differently); fp8,
+        # descales and an explicit split exist only on 1CTA and are left alone.
+        if override is None and is_batch_invariant() and not inputs.needs_1cta:
+            inputs = MlaFwdHeuristicInputs(fwd_inputs, **mla, mla_1cta_override=False)
         select, validate, config_type = select_mla_fwd_config, validate_mla_fwd_config, MlaFwdConfig
     else:
         select, validate, config_type = select_fwd_config, validate_fwd_config, FwdConfig
@@ -1361,6 +1372,10 @@ def _flash_attn_fwd(
         tensormap_workspace is not None,
     )
 
+    batch_invariant = is_batch_invariant()
+    if batch_invariant:
+        compile_key += ("batch_invariant",)
+
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
@@ -1576,6 +1591,8 @@ def _flash_attn_fwd(
                 if use_swapab:
                     from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_decode_sm100 import FlashAttentionForwardSm100SwapAB
                     fwd_cls = FlashAttentionForwardSm100SwapAB
+                elif batch_invariant:
+                    mxfp8_kwargs = dict(mxfp8_kwargs, batch_invariant=True)
                 fa_fwd = fwd_cls(
                     head_dim,
                     head_dim_v,

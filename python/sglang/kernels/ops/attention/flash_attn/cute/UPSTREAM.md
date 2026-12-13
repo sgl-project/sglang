@@ -50,6 +50,25 @@ old `interface.py`. Nothing imports them after the copy.
 | `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
 | `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
 | `flash_fwd_mla_sm100.py`, `interface.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent; the interface passes `mValue` to the 2CTA MLA kernel at compile and at call | `flash_attn_gqa_512` (hd512 GQA with K != V); upstream has hd512 only with K = V. A kernel loaded from the persistent cache needs every argument |
+| `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | Batch-invariant mode: `BlockInfo.batch_invariant` (in the compile key) for the generic SM100 forward; the selector is asked for the standard kernel (no SwapAB), for no 2CTA in the generic forward, and for the 2CTA MLA kernel | Deterministic inference, see below |
+
+### Batch-invariant mode
+
+Deterministic inference (`set_batch_invariant`) needs the bits of a query row to depend on
+that row and its keys only. On this base three selector choices break that, and the mode
+turns each of them off:
+
+- SwapAB decode kernel for single-row decode (rounds differently from the standard kernel);
+- 2CTA to 1CTA switch of the head_dim 256 forward past one wave of SMs;
+- 2CTA to 1CTA switch of the MLA kernels past one wave of SMs.
+
+Not covered by the mode: an explicit config; an explicit split count above one (the count is
+then fixed, yet with `num_splits=4` a batch-64 row differs from the same row alone by 1.2e-4 on
+SM100); direct MLA 1CTA calls (`FLASH_ATTENTION_MLA_1CTA`, FP8 inputs, descales or an explicit
+split pick a count that follows the batch); scheduler metadata built by the caller
+(`get_scheduler_metadata`, `num_splits_dynamic_ptr`); and automatic split counts (the count
+follows the batch; SGLang uses one split in deterministic mode). Test:
+`test_flash_attention_4_batch_invariance.py`.
 
 ## Changes outside the copied files
 

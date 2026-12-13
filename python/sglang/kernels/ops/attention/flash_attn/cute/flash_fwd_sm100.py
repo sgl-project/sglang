@@ -236,8 +236,10 @@ class FlashAttentionForwardSm100:
         qk_blockscaled: bool = False,
         pv_blockscaled: bool = False,
         pv_normalizer: str = "rounded_p",
+        batch_invariant: bool = False,
     ):
         """config is a validated SM100/SM110 FwdConfig; the kernel copies its fields."""
+        self.batch_invariant = batch_invariant
         self.pv_blockscaled = pv_blockscaled
         assert pv_normalizer == "rounded_p" or pv_blockscaled
         self.pv_fp32_normalizer = pv_normalizer == "fp32"
@@ -1597,6 +1599,7 @@ class FlashAttentionForwardSm100:
             num_splits=num_splits,
             pack_split_idx=num_splits_dynamic_ptr is not None,
             num_n_blocks_per_split=self.num_n_blocks_per_split,
+            batch_invariant=self.batch_invariant,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,

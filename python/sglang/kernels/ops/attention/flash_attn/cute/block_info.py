@@ -23,6 +23,8 @@ class BlockInfo:
     # If True, the scheduler packs num_splits into the top 16 bits of split_idx
     pack_split_idx: cutlass.Constexpr[bool] = False
     num_n_blocks_per_split: Optional[cutlass.Constexpr[Int32]] = None
+    # See batch_invariance.py.
+    batch_invariant: cutlass.Constexpr[bool] = False
 
     @cute.jit
     def get_n_block_min_max(
@@ -137,6 +139,10 @@ class BlockInfo:
         n_block_min: Int32,
     ) -> Int32:
         """If we have separate iterations with causal or local masking at the start, where do we stop"""
+        # The two boundary paths round differently, so a row's bits would depend on how many
+        # queries share the pass. Masking every block is identity below the diagonal.
+        if const_expr(self.batch_invariant):
+            return n_block_min
         m_idx_min = m_block * self.tile_m
         if const_expr(self.qhead_per_kvhead_packgqa > 1):
             m_idx_min = m_idx_min // self.qhead_per_kvhead_packgqa
