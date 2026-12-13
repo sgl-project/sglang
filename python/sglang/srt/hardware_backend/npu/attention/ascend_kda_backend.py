@@ -37,7 +37,7 @@ class _AscendKDAExtendKernel:
     def __init__(self, use_flash_kda: bool = False):
         self.flash_kda = None
         if use_flash_kda:
-            from attention.flash_kda.torch_extension import (
+            from cann_ops_transformer.ops import (
                 flash_kda,
                 flash_kda_metadata,
             )
