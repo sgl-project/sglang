@@ -23,6 +23,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# backend-specific: the ROCm fp8_ds_mla writer and its sharded num_warps=1 path only run on AMD
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"

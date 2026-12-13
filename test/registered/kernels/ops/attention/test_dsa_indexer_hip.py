@@ -802,6 +802,8 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             self.assertTrue(torch.equal(q_out.payload, q_ref.payload))
             self.assertTrue(torch.equal(q_out.scale, q_ref.scale))
             self.assertTrue(torch.equal(w_out, w_ref))
+            scale_tiles = q_out.scale.reshape(tokens, 4, 16, 4)
+            self.assertEqual(int(scale_tiles[..., heads // 16 :].count_nonzero()), 0)
             # Non-bf16 gate must be declined by operand coverage check.
             self.assertFalse(
                 fp4_index_hip.front_operands_covered(
