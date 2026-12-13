@@ -1309,8 +1309,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 vision_quant_config.apply_weight_name_mapper(
                     Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
                 )
+            # MoE and Qwen3.5 keep only the text config in self.config.
+            self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
-                config.vision_config,
+                self.vision_config,
                 # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
                 # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
@@ -1427,7 +1429,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if self.visual is None or not self.pp_group.is_first_rank:
             return []
         return qwen_vl_warmup_items(
-            vision_config=self.config.vision_config,
+            vision_config=self.vision_config,
             num_images=num_images,
             device=self.visual.device,
         )

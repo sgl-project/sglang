@@ -34,6 +34,21 @@ def _items(vision_config, num_images: int):
 
 
 class TestQwenVLWarmupItems(CustomTestCase):
+    def test_qwen3_warmup_with_text_only_model_config(self):
+        from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+
+        model = SimpleNamespace(
+            config=SimpleNamespace(),
+            vision_config=QWEN3_VL,
+            visual=SimpleNamespace(device=torch.device("cpu")),
+            pp_group=SimpleNamespace(is_first_rank=True),
+        )
+        items = Qwen3VLForConditionalGeneration.vision_warmup_items(model, num_images=2)
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertEqual(item.feature.shape, (256, 1536))
+            self.assertEqual(item.image_grid_thw.tolist(), [[1, 16, 16]])
+
     def test_items_match_the_processor_output(self):
         # Qwen3-VL at 32x32 is the image the HTTP startup warmup sends.
         for name, config, side, kwargs in (
