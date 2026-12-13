@@ -65,6 +65,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
     round_up,
+    use_gfx115_kernels,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -323,7 +324,9 @@ class Mxfp4Config(QuantizationConfig):
         is_checkpoint_mxfp4_serialized = "mxfp4" in quant_method
 
         if _is_hip:
-            if is_gfx95_supported():
+            if is_gfx95_supported() or (
+                use_gfx115_kernels() and is_checkpoint_mxfp4_serialized
+            ):
                 return cls(
                     is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized
                 )
@@ -427,6 +430,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    use_gfx115_w4a16 = False
 
     def __init__(
         self,
@@ -467,6 +471,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         ) = self._sail_w4a16_modes()
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
+        )
+        self.use_gfx115_w4a16 = (
+            use_gfx115_kernels()
+            and not self.use_aiter_moe
+            and not self.use_marlin
+            and not self.use_flashinfer
+            and not self.use_deep_gemm
+            and not self.use_mega_moe
         )
         self._use_sm90_humming = False
         self._use_swiglu_step = False
@@ -642,11 +654,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif _is_xpu:
-            # The XPU grouped GEMM recovers K/N from the packed weight shapes and
-            # the group size from the scale shape, so it takes the checkpoint
-            # dims. Keep this ahead of the bf16-dequant branch so the XPU layout
-            # is not padded to its alignment.
+        elif _is_xpu or self.use_gfx115_w4a16:
+            # The XPU and gfx115x W4A16 grouped kernels recover K/N from the
+            # packed weight shapes and the group size from the scale shape, so
+            # they consume the checkpoint dims directly. Keep this ahead of the
+            # bf16-dequant branch so the layout is not padded to its alignment.
             #
             # Align to mxfp4_block anyway: gpt_oss.py shards the intermediate by
             # whole mxfp4 blocks (ceil(blocks / tp) * 32), so a rank's slice can
@@ -1304,6 +1316,23 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     # then copy_ into this fp32 storage and stay current.
                     bias.data = bias.data.to(torch.float32)
             return
+        elif self.use_gfx115_w4a16:
+            from sglang.kernels.ops.moe.mxfp4_w4a16_gfx1151 import covered_layer
+
+            if not get_moe_a2a_backend().is_none():
+                raise NotImplementedError(
+                    "gfx115x MXFP4 W4A16 MoE only supports standard dispatch; "
+                    "disable --moe-a2a-backend for this path."
+                )
+            cfg = self.moe_runner_config
+            interleaved = bool(cfg.gemm1_alpha is not None and cfg.gate_up_interleaved)
+            if not covered_layer(layer, cfg, gate_up_interleaved=interleaved):
+                raise NotImplementedError(
+                    f"gfx115x MXFP4 W4A16 MoE does not cover layer shape "
+                    f"{tuple(layer.w13_weight.shape)} / activation={cfg.activation!r}."
+                )
+            layer._mxfp4_backend = "gfx115_triton_w4a16"
+            return
         elif self.is_sail_deepgemm_moe_runner_backend_enabled():
             from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
                 preprocess_sail_mxfp4_scales,
@@ -1681,6 +1710,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if self.use_gfx115_w4a16:
+            # Direct Triton W4A16 kernel consuming standard TopK with local IDs.
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
         if self.use_mega_moe and moe_runner_backend.is_flashinfer_mxfp4():
             # MegaMoE uses this method for weight preparation only and calls
@@ -1973,6 +2006,40 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,
                 swiglu_limit=moe_runner_config.swiglu_limit,
+            )
+            return StandardCombineInput(hidden_states=output)
+
+        if self.use_gfx115_w4a16:
+            from sglang.kernels.ops.moe.mxfp4_w4a16_gfx1151 import (
+                mxfp4_w4a16_moe_gfx1151,
+            )
+
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            topk_weights, topk_ids, _ = topk_output
+            cfg = self.moe_runner_config
+            interleaved = bool(cfg.gemm1_alpha is not None and cfg.gate_up_interleaved)
+            output = mxfp4_w4a16_moe_gfx1151(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                topk_weights,
+                topk_ids,
+                w13_bias=getattr(layer, "w13_weight_bias", None)
+                if self.with_bias
+                else None,
+                w2_bias=getattr(layer, "w2_weight_bias", None)
+                if self.with_bias
+                else None,
+                activation=cfg.activation,
+                gate_up_interleaved=interleaved,
+                gemm1_alpha=cfg.gemm1_alpha,
+                gemm1_beta=cfg.gemm1_beta,
+                gemm1_clamp_limit=cfg.gemm1_clamp_limit,
+                swiglu_limit=cfg.swiglu_limit,
+                apply_router_weight_on_input=cfg.apply_router_weight_on_input,
+                routed_scaling_factor=cfg.routed_scaling_factor,
             )
             return StandardCombineInput(hidden_states=output)
 
