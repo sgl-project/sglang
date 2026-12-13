@@ -5,8 +5,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use tch::Tensor;
-
 use crate::cache_action::{FreeComponentHostSlot, MambaEvictExcessPathStates};
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family, MAMBA};
@@ -19,6 +17,7 @@ use crate::unified_tree_core::{
     IncLockRefResult, InsertCommitParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
     MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
+use crate::value::RadixValue;
 
 /// Mamba component driver; owns the Mamba device/host value slots.
 pub struct MambaComponent {
@@ -41,7 +40,7 @@ impl MambaComponent {
 
 impl MambaComponent {
     /// Build the driver from the tree's init params.
-    pub fn new(params: &CacheInitParams) -> Self {
+    pub fn new<V: RadixValue>(params: &CacheInitParams<V>) -> Self {
         let mamba_cache_chunk_size = params
             .mamba_cache_chunk_size
             .expect("the Mamba component requires mamba_cache_chunk_size");
@@ -57,9 +56,9 @@ impl MambaComponent {
 
     /// Stamp a state at the watermark: cached, resumed, or released by its
     /// last request.
-    fn cost_mark_used_<K: ChildKeyType>(
+    fn cost_mark_used_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
     ) {
         if self.state_cost.is_some() {
@@ -72,9 +71,9 @@ impl MambaComponent {
     /// own, which may predate a shallower state, and those of the nearest
     /// states below it. Their seeds fall to their stamps, a lower bound, so the
     /// walk recomputes them before trusting the order.
-    fn cost_forget_gains_<K: ChildKeyType>(
+    fn cost_forget_gains_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
     ) {
         if self.state_cost.is_none() {
@@ -98,9 +97,9 @@ impl MambaComponent {
     }
 
     /// A state's priority from its last known gain.
-    fn cost_priority_<K: ChildKeyType>(
+    fn cost_priority_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
     ) -> f64 {
         let node = tree_core.arena.node(node_id);
@@ -114,9 +113,9 @@ impl MambaComponent {
 
     /// Recompute the prefill to rebuild a state from the nearest shallower
     /// device state, or from token 0 without one, and return its priority.
-    fn cost_refresh_priority_<K: ChildKeyType>(
+    fn cost_refresh_priority_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         (d, e): (f64, f64),
     ) -> f64 {
@@ -139,7 +138,10 @@ impl MambaComponent {
 
     /// Seed the walk with the last known gains; a popped entry is rechecked,
     /// since evicting a shallower state during the walk raises its gain.
-    fn cost_begin_walk_<K: ChildKeyType>(&self, tree_core: &mut UnifiedTreeCore<K>) {
+    fn cost_begin_walk_<K: ChildKeyType, V: RadixValue>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K, V>,
+    ) {
         tree_core.mamba_cost_heap.clear();
         let mut cursor = tree_core
             .device_lru_list(MAMBA)
@@ -155,9 +157,9 @@ impl MambaComponent {
         }
     }
 
-    fn cost_is_candidate_<K: ChildKeyType>(
+    fn cost_is_candidate_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
     ) -> bool {
         tree_core.device_lru_list(MAMBA).in_list(Some(node_id))
@@ -165,9 +167,9 @@ impl MambaComponent {
             && tree_core.arena.node(node_id).device_lock_ref(MAMBA) == 0
     }
 
-    fn cost_pop_<K: ChildKeyType>(
+    fn cost_pop_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         cost: (f64, f64),
     ) -> Option<NodeIdx_> {
         while let Some(Reverse((CostPriority(priority), x))) = tree_core.mamba_cost_heap.pop() {
@@ -188,13 +190,13 @@ impl MambaComponent {
     }
 
     /// One eviction step in priority order, with the LRU walk's contract.
-    fn cost_next_node_<K: ChildKeyType>(
+    fn cost_next_node_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         cost: (f64, f64),
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         if tracker[&MAMBA] >= tree_core.component_state(MAMBA).evict_device_request_cnt {
@@ -225,13 +227,13 @@ impl MambaComponent {
     }
 
     /// Tombstone one internal state, or queue its host backup first.
-    fn evict_internal_state_<K: ChildKeyType>(
+    fn evict_internal_state_<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         x: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) {
         let node = tree_core.arena.node(x);
@@ -282,7 +284,7 @@ fn least_common_multiple(lhs: usize, rhs: usize) -> usize {
 
 impl MambaComponent {
     // Tier-selected mamba slot read for the lock paths; `host` picks the host slot.
-    fn has_value<K: ChildKeyType>(node: &Node<K>, host: bool) -> bool {
+    fn has_value<K: ChildKeyType, V: RadixValue>(node: &Node<K, V>, host: bool) -> bool {
         if host {
             node.has_host_value(MAMBA)
         } else {
@@ -303,11 +305,11 @@ impl MambaComponent {
     }
 
     /// Store a hicache host index and leave the node without a GPU mamba slot.
-    fn commit_host_only_checkpoint<K: ChildKeyType>(
+    fn commit_host_only_checkpoint<K: ChildKeyType, V: RadixValue>(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-        host_value: &Tensor,
+        host_value: &V,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
@@ -330,7 +332,7 @@ impl MambaComponent {
     }
 }
 
-impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
+impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for MambaComponent {
     fn host_only_checkpoint_counts_as_device(&self) -> bool {
         self.mamba_host_only_checkpoint
     }
@@ -343,7 +345,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         Family::State
     }
 
-    fn needs_incremental_backup(&self, tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_) -> bool {
+    fn needs_incremental_backup(
+        &self,
+        tree_core: &UnifiedTreeCore<K, V>,
+        node_id: NodeIdx_,
+    ) -> bool {
         let node = tree_core.arena.node(node_id);
         node.has_device_value(MAMBA) && !node.has_host_value(MAMBA)
     }
@@ -353,7 +359,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// so WALKDOWN and INSERT_END are no-ops.
     fn refresh_lru(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         phase: LRURefreshPhase,
         node_id: NodeIdx_,
     ) {
@@ -372,29 +378,31 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// A per-match predicate accepting nodes that hold mamba data.
     fn create_match_validator(
         &self,
-        _tree_core: &UnifiedTreeCore<K>,
+        _tree_core: &UnifiedTreeCore<K, V>,
         match_device_only: bool,
-    ) -> Box<dyn FnMut(&UnifiedTreeCore<K>, NodeIdx_) -> bool> {
+    ) -> Box<dyn FnMut(&UnifiedTreeCore<K, V>, NodeIdx_) -> bool> {
         // HiCache: evicted + backuped (host_value present) is also a valid match.
         // Host-only mode never puts the checkpoint on a GPU slot, so that host
         // value must also keep the Full KV device prefix reachable.
         let host_counts_as_device = self.mamba_host_only_checkpoint;
-        Box::new(move |tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_| {
-            let node = tree_core.arena.node(node_id);
-            node.has_device_value(MAMBA)
-                || ((host_counts_as_device || !match_device_only) && node.has_host_value(MAMBA))
-        })
+        Box::new(
+            move |tree_core: &UnifiedTreeCore<K, V>, node_id: NodeIdx_| {
+                let node = tree_core.arena.node(node_id);
+                node.has_device_value(MAMBA)
+                    || ((host_counts_as_device || !match_device_only) && node.has_host_value(MAMBA))
+            },
+        )
     }
 
     /// The mamba branching seqlen and the host-only hit bump.
     fn finalize_match_result_in_tree_core(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         mut result: MatchResult,
         _last_device_node_idx: NodeIdx_,
         best_match_node_idx: NodeIdx_,
         _params: &MatchPrefixParams<'_, K>,
-        _value_chunks: &[Tensor],
+        _value_chunks: &[V],
         _best_value_len: usize,
     ) -> MatchResult {
         let mamba_boundary_len = result.device_prefix_len + result.host_hit_length;
@@ -419,10 +427,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Attach the donated mamba slot to the insert target leaf.
     fn commit_insert_component_data(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertCommitParams<'_>,
+        params: &InsertCommitParams<'_, V>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
@@ -480,10 +488,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// a capped state loses its host copy unless that copy is locked or in flight.
     fn evict_excess_path_states(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         tail_node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) {
         let Some(cap) = self.mamba_max_states_per_path else {
@@ -565,10 +573,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Free the node's mamba slot on the targeted layer(s).
     fn evict_component(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) -> (usize, usize) {
@@ -617,7 +625,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     }
 
     /// Begin the device-eviction walk from this component's LRU cursor.
-    fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K>, request_cnt: usize) {
+    fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K, V>, request_cnt: usize) {
         tree_core.set_evict_device_start(MAMBA, request_cnt);
         if self.state_cost.is_some() {
             self.cost_begin_walk_(tree_core);
@@ -636,10 +644,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// pending frees and recheck allocator capacity before the next mutation.
     fn evict_device_next_node(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         let ct = MAMBA;
@@ -710,14 +718,14 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     }
 
     /// Clear the device-eviction walk cursor state.
-    fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
+    fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K, V>) {
         tree_core.set_evict_device_end(MAMBA);
     }
 
     /// Single-node mamba lock; host locks also detach from the host LRU.
     fn acquire_component_lock(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         result: IncLockRefResult,
         lock_host: bool,
@@ -752,7 +760,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Single-node mamba unlock; host unlocks reinsert into the host LRU.
     fn release_component_lock(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         _params: &DecLockRefParams,
         lock_host: bool,
@@ -801,16 +809,16 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Build the mamba transfer descriptors for the given phase.
     fn build_hicache_transfers(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         phase: CacheTransferPhase,
-        mamba_pool_idx: Option<Tensor>,
-        host_indices: Option<Tensor>,
+        mamba_pool_idx: Option<V>,
+        host_indices: Option<V>,
         _token_ids: Option<&[i64]>,
         _prefetch_tokens: usize,
         staging_tokens: usize,
         _last_hash: Option<&str>,
-    ) -> Result<Option<Vec<PoolTransfer>>, TreeCoreRuntimeError> {
+    ) -> Result<Option<Vec<PoolTransfer<V>>>, TreeCoreRuntimeError> {
         Ok(match phase {
             CacheTransferPhase::BackupHost => {
                 let node = tree_core.arena.node(node_id);
@@ -852,7 +860,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     transfers.push(PoolTransfer {
                         name: PoolName::Mamba,
                         host_indices: Some(host_value.shallow_clone()),
-                        device_indices: Some(mamba_pool_idx.unsqueeze(0)),
+                        device_indices: Some(mamba_pool_idx),
                         ..Default::default()
                     });
                 }
@@ -896,9 +904,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
 
     fn build_external_linker_offload_transfer(
         &self,
-        tree_core: &UnifiedTreeCore<K>,
+        tree_core: &UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-    ) -> Option<PoolTransfer> {
+    ) -> Option<PoolTransfer<V>> {
         let node = tree_core.arena.node(node_id);
         let hash_value = node.hash_value.as_ref().filter(|h| !h.is_empty())?;
         let device_indices = node.try_device_value(MAMBA)?;
@@ -915,10 +923,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Post-transfer mamba bookkeeping for the given phase.
     fn commit_hicache_transfer(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
         phase: CacheTransferPhase,
-        transfers: Vec<PoolTransfer>,
+        transfers: Vec<PoolTransfer<V>>,
         cache_actions: &mut CacheActions,
         insert_result: Option<&mut InsertResult>,
         pool_storage_result: Option<&PoolTransferResult>,
@@ -930,7 +938,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 {
                     let node = tree_core.arena.node_mut(node_id);
                     if !node.has_host_value(MAMBA) {
-                        node.set_host_value(MAMBA, host_indices.copy());
+                        node.set_host_value(MAMBA, host_indices.copy_for_adoption());
                     }
                 }
             }
@@ -946,7 +954,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 if let Some(device_indices) = &transfer.device_indices {
                     // The materialization primitive owns the ledger/LRU moves,
                     // including crediting protected when restored under lock.
-                    tree_core.set_component_device_value_(node_id, MAMBA, device_indices.copy());
+                    tree_core.set_component_device_value_(
+                        node_id,
+                        MAMBA,
+                        device_indices.copy_for_adoption(),
+                    );
                     self.cost_mark_used_(tree_core, node_id);
                     self.cost_forget_gains_(tree_core, node_id);
                 }
@@ -1000,7 +1012,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 let host_indices = host_indices.expect("an attach target implies host indices");
                 tree_core
                     .arena
-                    .set_host_value(target, MAMBA, host_indices.copy());
+                    .set_host_value(target, MAMBA, host_indices.copy_for_adoption());
                 if !tree_core.arena.has_device_value(target, MAMBA) {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {
@@ -1018,11 +1030,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// leaves evict atomically.
     fn drive_host_eviction(
         &self,
-        tree_core: &mut UnifiedTreeCore<K>,
+        tree_core: &mut UnifiedTreeCore<K, V>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut HashMap<ComponentType, Vec<V>>,
+        host_frees: &mut HashMap<ComponentType, Vec<V>>,
         cache_actions: &mut CacheActions,
     ) {
         let ct = MAMBA;
@@ -1077,6 +1089,6 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "torch"))]
 #[path = "../tests/components/mamba.rs"]
 mod tests;
