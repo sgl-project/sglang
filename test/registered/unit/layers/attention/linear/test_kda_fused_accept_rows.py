@@ -296,7 +296,7 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
                     torch.all(temporal_cpu[layer_idx] == float(110 + layer_idx))
                 )
 
-    def test_capability_matrix_and_scratch_capacity(self):
+    def test_capability_matrix(self):
         from types import SimpleNamespace
 
         from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
@@ -307,7 +307,6 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
             spec = SimpleNamespace(
                 speculative_algorithm=overrides.get("spec_alg", "NEXTN"),
                 speculative_eagle_topk=overrides.get("topk", 1),
-                speculative_adaptive=overrides.get("adaptive", False),
             )
             mem = SimpleNamespace(disable_radix_cache=overrides.get("no_radix", True))
             exc = SimpleNamespace(
@@ -318,7 +317,6 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
                     enable_nvidia_megakernel=overrides.get("megakernel", False)
                 ),
             )
-            sched = SimpleNamespace(enable_mixed_chunk=overrides.get("mixed", False))
             disagg = SimpleNamespace(
                 disaggregation_mode=overrides.get("mode", "decode"),
                 disaggregation_decode_enable_offload_kvcache=overrides.get(
@@ -330,7 +328,6 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
                 patch(f"{kda_mod}.get_spec", return_value=spec),
                 patch(f"{kda_mod}.get_memory", return_value=mem),
                 patch(f"{kda_mod}.get_exec", return_value=exc),
-                patch(f"{kda_mod}.get_schedule", return_value=sched),
                 patch(f"{kda_mod}.get_disagg", return_value=disagg),
             ):
                 return KDAAttnBackend._can_fuse_accept_state(backend)
@@ -345,43 +342,14 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
             (triton, {"mode": "decode", "offload": True}, False),
             (triton, {"mode": "decode", "role_switch": True}, False),
             (triton, {"topk": 2}, False),
-            (triton, {"adaptive": True}, False),
-            (fi, {"adaptive": True}, False),
             (triton, {"no_radix": False}, False),
             (triton, {"replayssm": True}, False),
             (triton, {"megakernel": True}, False),
-            (triton, {"mixed": True}, False),
             (triton, {"spec_alg": None}, False),
         ]
         for backend, overrides, expected in cases:
             with self.subTest(backend=backend, overrides=overrides):
                 self.assertEqual(check(backend, **overrides), expected)
-
-        # Scratch capacity & non-speculative pool fallback.
-        from sglang.srt.mem_cache.memory_pool import MambaPool
-
-        pool = _static_pool()
-        kda = object.__new__(KDAAttnBackend)
-        kda.state_pool = pool.mamba_pool
-        kda.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.empty((_REQUESTS + 1, 1))
-        )
-        self.assertEqual(kda._fused_accept_row_capacity(), _REQUESTS + 1)
-
-        kda.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.empty((_REQUESTS + 5, 1))
-        )
-        with patch(
-            f"{kda_mod}.get_disagg",
-            return_value=SimpleNamespace(disaggregation_mode="decode"),
-        ):
-            self.assertIsNone(kda._fused_accept_row_capacity())
-
-        kda.state_pool = SimpleNamespace(
-            verify_scratch_by_request_unit=False,
-            mamba_cache=MambaPool.State(conv=[], temporal=torch.empty(0)),
-        )
-        self.assertIsNone(kda._fused_accept_row_capacity())
 
 
 if __name__ == "__main__":

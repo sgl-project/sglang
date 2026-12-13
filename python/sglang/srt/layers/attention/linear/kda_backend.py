@@ -65,7 +65,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_platform,
-    get_schedule,
     get_spec,
     mamba_cache_chunk_size,
 )
@@ -672,22 +671,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # in request entries, by request-table row otherwise. Extend / PD
         # admission stages fresh requests with 0 (read step 0). Its presence is
         # the signal that switches the post-verify commit to conv-only.
-        if (
-            type(self) is KDAAttnBackend
-            and self._can_fuse_accept_state(verify_backend)
-            and not self.is_draft_worker
-            and not (
-                verify_backend.is_triton()
-                and (
-                    self._hip_chain_verify_fn is not None
-                    or self._fused_chain_verify_fn is not None
-                )
+        if self._can_fuse_accept_state(verify_backend) and not (
+            verify_backend.is_triton()
+            and (
+                self._hip_chain_verify_fn is not None
+                or self._fused_chain_verify_fn is not None
             )
         ):
-            if (
-                self.state_pool is not None
-                and self.state_pool.verify_scratch_by_request_unit
-            ):
+            if self.state_pool.verify_scratch_by_request_unit:
                 if (
                     verify_backend.is_flashinfer()
                     and get_disagg().disaggregation_mode == "null"
@@ -695,84 +686,53 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.accept_count = self.state_pool.accept_count
                     assert self.accept_count is not None
             else:
-                req_row_cap = self._fused_accept_row_capacity()
-                if req_row_cap is not None:
+                ssm = getattr(self.state_pool.mamba_cache, "intermediate_ssm", None)
+                if ssm is not None and ssm.shape[1] > self.req_to_token_pool.size:
                     self.accept_count = torch.zeros(
-                        req_row_cap,
+                        self.req_to_token_pool.size + 1,
                         dtype=torch.int32,
                         device=model_runner.device,
                     )
                     self.state_pool.accept_count = self.accept_count
 
-    def _fused_accept_row_capacity(self) -> Optional[int]:
-        """Return the request-table row capacity when the allocated speculative
-        SSM scratch can back fused-accept request-row addressing and zero-copy
-        flat views, or None to fall back to the ordinary commit scatter."""
-        if (
-            self.state_pool is None
-            or self.state_pool.verify_scratch_by_request_unit
-            or not isinstance(self.state_pool.mamba_cache, MambaPool.SpeculativeState)
-        ):
-            return None
-        spec = self.state_pool.get_speculative_mamba2_params_all_layers()
-        ssm = spec.intermediate_ssm
-        if (
-            ssm is None
-            or ssm.ndim != 6
-            or ssm.shape[0] == 0
-            or ssm.shape[2] == 0
-            or ssm.dtype != spec.temporal.dtype
-            or not ssm[0].is_contiguous()
-        ):
-            return None
-        req_row_cap = self.req_to_token_pool.req_to_token.shape[0]
-        if ssm.shape[1] < req_row_cap:
-            if get_disagg().disaggregation_mode == "decode":
-                rank0_log(
-                    "KDA fused-accept disabled on PD decode: verify scratch rows "
-                    f"({ssm.shape[1]}) < request table rows ({req_row_cap})."
-                )
-            return None
-        return req_row_cap
-
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
         """Whether the verify kernel can seed itself from the accepted checkpoint.
 
-        Between initial prefill / PD decode admission and request retirement,
-        every target op that consumes committed SSM state must either read the
-        accepted scratch checkpoint or materialize it first. `temporal` goes
-        stale between verifies, so every condition below rules out readers or
-        state-ownership paths incompatible with that contract. Falling short
-        falls back to the ordinary commit scatter rather than raising.
+        The seed comes from recurrent_kda's ``num_accepted_tokens`` or Triton's
+        flat zero-copy view of `intermediate_ssm`, so the SSM state never has to
+        round-trip through the committed pool (`temporal`). Hence the keying on
+        the verify backend -- the one that selects the target_verify kernel --
+        and not on decode, which is set separately.
+
+        `temporal` then goes stale between verifies, which is what the remaining
+        conditions rule out: each is a reader of the committed state that the
+        skipped scatter would starve. Falling short of the contract falls back to
+        the commit scatter rather than raising -- this is a capability, not a
+        mode. Every condition reads its namespace bag rather than the record:
+        these are fields resolution decides, so the record would answer with
+        what the operator typed instead of what was decided.
         """
         if not (verify_backend.is_flashinfer() or verify_backend.is_triton()):
             return False  # only flashinfer/triton verify support fused-accept
-        spec = get_spec()
-        if spec.speculative_algorithm is None:
+        if get_spec().speculative_algorithm is None:
             return False  # no verify round, and no intermediate scratch
-        if spec.speculative_eagle_topk not in (None, 1):
+        if get_spec().speculative_eagle_topk not in (None, 1):
             return False  # chain layout only
-        if spec.speculative_adaptive:
-            return False  # adaptive tiers swap backends & checkpoint widths
         if not get_memory().disable_radix_cache:
             return False  # mamba radix tracking snapshots `temporal`
         if get_exec().mamba.enable_linear_replayssm_spec:
             return False  # the ring already owns the verify-round commitment
         if get_exec().kernel.enable_nvidia_megakernel:
             return False  # megakernel hybrid verify rejects fused-accept
-        if get_schedule().enable_mixed_chunk:
-            return False  # mixed chunk extend reads `temporal` for running reqs
         disagg = get_disagg()
-        if disagg.enable_pd_role_switch:
-            return False  # decode-to-prefill role switch may transfer `temporal`
         if disagg.disaggregation_mode not in ("null", "decode"):
             return False  # prefill must populate `temporal` for PD hand-off
-        if (
-            disagg.disaggregation_mode == "decode"
-            and disagg.disaggregation_decode_enable_offload_kvcache
+        if disagg.disaggregation_mode == "decode" and (
+            disagg.disaggregation_decode_enable_offload_kvcache
+            or disagg.enable_pd_role_switch
         ):
-            return False  # decode KV offload reads `temporal`
+            return False  # decode KV offload / role switch read `temporal`
         return True
 
     def _fused_accept_indices(
