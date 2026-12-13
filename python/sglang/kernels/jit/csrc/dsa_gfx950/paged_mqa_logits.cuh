@@ -91,6 +91,7 @@ __global__ __launch_bounds__(WARPS * 64) void logits_hist_m(
     float* __restrict__ out,
     unsigned int* __restrict__ ghist,
     int max_pages,
+    int out_cols,
     int out_stride) {
   constexpr int NBIN = 1 << HB;
   constexpr int LOWB = 16 - HB;
@@ -117,7 +118,7 @@ __global__ __launch_bounds__(WARPS * 64) void logits_hist_m(
   // while the row is only as long as seqlens says -- so a table wider than
   // `out` is legal, and without the second term an oversized seqlen writes
   // past the end of the row.
-  const int pages_out = out_stride / PAGE_TOK;
+  const int pages_out = out_cols / PAGE_TOK;
   const int npages_cap = max_pages < pages_out ? max_pages : pages_out;
   const int npages = npages_raw < npages_cap ? npages_raw : npages_cap;
   const int g = lane >> 4, c = lane & 15;
@@ -305,6 +306,7 @@ struct PagedMqaLogitsKernel {
         static_cast<fp32_t*>(out.data_ptr()),
         reinterpret_cast<unsigned int*>(ghist.data_ptr()),
         static_cast<int>(pages_.unwrap()),
+        static_cast<int>(cols_.unwrap()),
         static_cast<int>(out.stride(0)));
   }
 };
