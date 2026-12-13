@@ -502,7 +502,7 @@ __device__ __forceinline__ void refine_core(
     if (s == 0) {
       const uint32_t target = (prefix << width) | thr;
       for (uint32_t i = tx; i < n; i += BS) {
-        if (*reinterpret_cast<volatile uint32_t*>(s_emit) >= TOPK) {
+        if (__hip_atomic_load(s_emit, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP) >= TOPK) {
           break;
         }
         const uint32_t key = IN_LDS ? s_key[i] : order_key32(ld_val(&cv[i]));
@@ -552,7 +552,7 @@ __global__ __launch_bounds__(BS) void k_map_short(
   }
 }
 
-// Single-block exact FP32 radix top-k for short/medium rows (row_cap <= 16384).
+// Single-block exact FP32 radix top-k for short/medium rows (row_cap <= 8192).
 // Zero global histogram/candidate traffic and one kernel launch.
 template <uint32_t THREADS, uint32_t K_PER>
 __global__ __launch_bounds__(THREADS) void k_topk_single_block(
@@ -620,6 +620,7 @@ __global__ __launch_bounds__(THREADS) void k_topk_single_block(
     lo = min(lo, s_w0[w]);
     hi = max(hi, s_w1[w]);
   }
+  __syncthreads();
 
   const uint32_t kmin = lo;
   const uint32_t range = hi - lo;
@@ -1380,7 +1381,7 @@ __global__ __launch_bounds__(BS) void k_refine(
   agent_release_fence();
   __syncthreads();
   if (tx == 0) {
-    const uint32_t old = __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint32_t old = __hip_atomic_fetch_add((uint32_t*)&rc[RC_ARR], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     s_last = (old + 1u == G) ? 1u : 0u;
   }
   __syncthreads();
