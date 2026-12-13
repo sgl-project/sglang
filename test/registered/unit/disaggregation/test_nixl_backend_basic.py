@@ -298,9 +298,8 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=cp_sharing,
                     ):
-                        mgr._captured_registered_attn_tp_cp = (
-                            mgr._registered_attn_tp_cp()
-                        )
+                        mgr._capture_registered_topology(*mgr._registered_attn_tp_cp())
+                    self.assertIs(mgr._captured_skip_cp_replicated_state, False)
                     # Simulate concurrent draft_tp_context clearing CP-TP sharing.
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=False,

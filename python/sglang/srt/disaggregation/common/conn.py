@@ -308,11 +308,13 @@ class CommonKVManager(BaseKVManager):
     # This rank's registered attention TP (size, rank), or None if it never is.
     aux_writer_tp: Optional[Tuple[int, int]] = (1, 0)
     # Registered ((attn_tp_size, attn_tp_rank), (attn_cp_size, attn_cp_rank))
-    # captured at initialization/registration so concurrent draft_tp_context
-    # scopes on the main thread cannot mutate transfer workers' CP-TP view.
+    # and precomputed CP-replicated state skip flag captured at initialization /
+    # registration so concurrent draft_tp_context scopes on the main thread
+    # cannot mutate transfer workers' CP-TP view or re-unpack topology per chunk.
     _captured_registered_attn_tp_cp: Optional[
         Tuple[Tuple[int, int], Tuple[int, int]]
     ] = None
+    _captured_skip_cp_replicated_state: Optional[bool] = None
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -413,13 +415,14 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
-        self._captured_registered_attn_tp_cp = (
-            ((self.attn_cp_size, self.attn_cp_rank), (1, 0))
-            if cp_tp_group_sharing
-            else (
-                (self.attn_tp_size, self.attn_tp_rank),
-                (self.attn_cp_size, self.attn_cp_rank),
-            )
+        self._capture_registered_topology(
+            (
+                (self.attn_cp_size, self.attn_cp_rank)
+                if cp_tp_group_sharing
+                else (self.attn_tp_size, self.attn_tp_rank)
+            ),
+            (1, 0) if cp_tp_group_sharing else (self.attn_cp_size, self.attn_cp_rank),
+            parallel=parallel,
         )
         self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
             envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
@@ -566,6 +569,24 @@ class CommonKVManager(BaseKVManager):
     ) -> Optional[List]:
         return state_indices
 
+    def _capture_registered_topology(
+        self,
+        attn_tp: Tuple[int, int],
+        attn_cp: Tuple[int, int],
+        *,
+        parallel=None,
+    ) -> None:
+        self._captured_registered_attn_tp_cp = (attn_tp, attn_cp)
+        registered_cp_size, registered_cp_rank = attn_cp
+        if parallel is None:
+            parallel = get_parallel()
+        self._captured_skip_cp_replicated_state = (
+            registered_cp_size > 1
+            and registered_cp_rank != 0
+            and not parallel.enable_dsa_cache_layer_split
+            and getattr(self, "kv_shard_size", 1) <= 1
+        )
+
     def _should_skip_cp_replicated_state_transfer(self) -> bool:
         """Whether this prefill rank should omit CP-replicated state.
 
@@ -575,8 +596,11 @@ class CommonKVManager(BaseKVManager):
         exception because each CP rank owns different state layers. Page-sharded
         DSA indexer state likewise needs every owner to send its own pages.
         """
-        captured = getattr(self, "_captured_registered_attn_tp_cp", None)
-        if isinstance(captured, tuple):
+        cached = self._captured_skip_cp_replicated_state
+        if type(cached) is bool:
+            return cached
+        captured = self._captured_registered_attn_tp_cp
+        if type(captured) is tuple:
             _, (registered_cp_size, registered_cp_rank) = captured
             return (
                 registered_cp_size > 1
@@ -599,8 +623,8 @@ class CommonKVManager(BaseKVManager):
         Uses the topology captured at initialization/registration so concurrent
         ``draft_tp_context`` scopes cannot flip CP-TP sharing on worker threads.
         """
-        captured = getattr(self, "_captured_registered_attn_tp_cp", None)
-        if isinstance(captured, tuple):
+        captured = self._captured_registered_attn_tp_cp
+        if type(captured) is tuple:
             return captured
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
@@ -612,8 +636,8 @@ class CommonKVManager(BaseKVManager):
     def _replicated_state_src_tp(self) -> Tuple[int, int]:
         """Registered attention TP ``(size, rank)`` for replicated-state writer
         election and layout checks, preferring captured registration topology."""
-        captured = getattr(self, "_captured_registered_attn_tp_cp", None)
-        if isinstance(captured, tuple):
+        captured = self._captured_registered_attn_tp_cp
+        if type(captured) is tuple:
             return captured[0]
         if getattr(self, "attn_cp_size", 1) > 1:
             (src_tp_size, src_tp_rank), _ = self._registered_attn_tp_cp()
@@ -2097,6 +2121,8 @@ class CommonKVManager(BaseKVManager):
                     f"state types {[st.value for st in block_scale_states]}."
                 )
 
+        # A mismatched prefill fails only the requests routed to it: in a
+        # router pool, raising here would take down this whole decode.
         if (
             info.attn_tp_size != self.attn_tp_size
             and StateType.DRAFT_RING
@@ -2104,10 +2130,12 @@ class CommonKVManager(BaseKVManager):
             and getattr(self.kv_args, "draft_kv_ring_paged", False)
             and not getattr(self.kv_args, "draft_kv_ring_replicated", False)
         ):
-            raise RuntimeError(
-                "A DFLASH MHA draft KV ring needs the same attention TP size: "
-                f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}"
+            logger.error(
+                f"A DFLASH MHA draft KV ring needs the same attention TP size: "
+                f"prefill server {bootstrap_addr} has attn_tp_size="
+                f"{info.attn_tp_size}, decode has attn_tp_size={self.attn_tp_size}."
             )
+            return False
 
         if self.dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
@@ -2273,10 +2301,8 @@ class CommonKVManager(BaseKVManager):
         bootstrap_na = NetworkAddress(host, self.bootstrap_port)
         url = f"{bootstrap_na.to_url()}/route"
         attn_tp, attn_cp = self._registered_attn_tp_cp()
-        if not isinstance(
-            getattr(self, "_captured_registered_attn_tp_cp", None), tuple
-        ):
-            self._captured_registered_attn_tp_cp = (attn_tp, attn_cp)
+        if type(getattr(self, "_captured_registered_attn_tp_cp", None)) is not tuple:
+            self._capture_registered_topology(attn_tp, attn_cp)
         payload = {
             "attn_tp_size": attn_tp[0],
             "attn_tp_rank": attn_tp[1],

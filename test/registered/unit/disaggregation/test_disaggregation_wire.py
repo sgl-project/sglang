@@ -608,6 +608,78 @@ class TestDisaggregationWire(unittest.TestCase):
                     self.assertTrue(fully_checked)
                     self.assertIsNone(reason)
 
+    def test_decode_head_sharded_draft_ring_rejects_mismatched_tp_without_raising(self):
+        """A TP1 prefill must fail only its own bootstrap address on a TP2
+        head-sharded decode, instead of raising and crashing healthy TP2 prefills."""
+        from sglang.srt.disaggregation.common.conn import PrefillServerInfo
+
+        def _make_decode(*, replicated: bool) -> CommonKVManager:
+            manager = CommonKVManager.__new__(CommonKVManager)
+            manager.prefill_info_table = {}
+            manager.kv_args = SimpleNamespace(
+                page_size=64,
+                engine_rank=0,
+                state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+                draft_kv_ring_paged=True,
+                draft_kv_ring_replicated=replicated,
+            )
+            manager.kv_cache_dtype_str = "bf16"
+            manager.kv_layout = None
+            manager.dsv41_spec_layout = None
+            manager.spec_kv_layout = None
+            manager.attn_tp_size = 2
+            manager.attn_cp_size = 1
+            manager.pp_size = 1
+            manager.dcp_size = 1
+            manager.attn_cp_rank = 0
+            manager.pp_rank = 0
+            manager.is_mla_backend = False
+            manager.is_hybrid_mla_backend = False
+            return manager
+
+        def _prefill_response(attn_tp_size: int) -> Mock:
+            info = PrefillServerInfo(
+                attn_tp_size=attn_tp_size,
+                attn_cp_size=1,
+                dp_size=1,
+                pp_size=1,
+                page_size=64,
+                kv_cache_dtype="bf16",
+                follow_bootstrap_room=True,
+            )
+            resp = Mock(status_code=200)
+            resp.json.return_value = dataclasses.asdict(info)
+            return resp
+
+        # Head-sharded TP2 decode rejects TP1 prefill by returning False, while
+        # continuing to accept a healthy TP2 prefill on another bootstrap addr.
+        head_sharded_decode = _make_decode(replicated=False)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            side_effect=lambda url, timeout=5: _prefill_response(
+                1 if "tp1-prefill" in url else 2
+            ),
+        ):
+            self.assertFalse(
+                head_sharded_decode.try_ensure_parallel_info("tp1-prefill:8998")
+            )
+            self.assertNotIn("tp1-prefill:8998", head_sharded_decode.prefill_info_table)
+            self.assertTrue(
+                head_sharded_decode.try_ensure_parallel_info("tp2-prefill:8998")
+            )
+            self.assertIn("tp2-prefill:8998", head_sharded_decode.prefill_info_table)
+
+        # Replicated MQA TP2 decode accepts a TP1 prefill.
+        replicated_decode = _make_decode(replicated=True)
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            return_value=_prefill_response(1),
+        ):
+            self.assertTrue(
+                replicated_decode.try_ensure_parallel_info("tp1-prefill:8998")
+            )
+            self.assertIn("tp1-prefill:8998", replicated_decode.prefill_info_table)
+
     def test_mooncake_rejects_a_decode_kv_page_stride_at_registration(self):
         """A decode KV pool with another page stride is rejected at registration.
 
@@ -1982,9 +2054,10 @@ class TestQwen4StateWire(unittest.TestCase):
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=cp_sharing,
                     ):
-                        manager._captured_registered_attn_tp_cp = (
-                            manager._registered_attn_tp_cp()
+                        manager._capture_registered_topology(
+                            *manager._registered_attn_tp_cp()
                         )
+                    self.assertIs(manager._captured_skip_cp_replicated_state, False)
                     # Simulate a concurrent draft_tp_context clearing the flag.
                     with get_context().override_server_args(
                         enable_cp_tp_group_sharing=False,
@@ -2004,6 +2077,26 @@ class TestQwen4StateWire(unittest.TestCase):
                         [kw["state_type"] for kw in manager.sent], expected
                     )
                     self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
+
+        # Plain CP4 (no CP-TP sharing) precomputes skip=True for CP rank > 0
+        # and skip=False for CP rank 0 when topology is captured.
+        for cp_rank, expected_skip in ((0, False), (2, True)):
+            with self.subTest(plain_cp_rank=cp_rank):
+                manager = self._qsa_compressed_manager(src_item_len=256)
+                manager.attn_tp_size = 1
+                manager.attn_tp_rank = 0
+                manager.attn_cp_size = 4
+                manager.attn_cp_rank = cp_rank
+                with get_context().override_server_args(
+                    enable_cp_tp_group_sharing=False,
+                ):
+                    manager._capture_registered_topology(
+                        *manager._registered_attn_tp_cp()
+                    )
+                self.assertIs(manager._captured_skip_cp_replicated_state, expected_skip)
+                self.assertIs(
+                    manager._should_skip_cp_replicated_state_transfer(), expected_skip
+                )
 
     def test_replicated_state_tp_policy(self):
         for src_tp, dst_tp, rank, expected in (
