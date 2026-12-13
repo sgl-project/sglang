@@ -95,6 +95,13 @@ MIMO_V2_FLASH_W8A8_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-transfer-backend",
     "ascend",
     "--disable-radix-cache",
+    # MiMo-V2-Flash is a deep-thinking model: the chat template keeps thinking
+    # off unless enable_thinking=true, so evalscope (which sends no
+    # chat_template_kwargs) would receive answers that cannot be parsed.
+    "--reasoning-parser",
+    "mimo",
+    "--default-chat-template-kwargs",
+    '{"enable_thinking": true}',
 ]
 
 MIMO_V2_FLASH_W8A8_PD_SEP_DECODE_ARGS = [
@@ -138,6 +145,11 @@ MIMO_V2_FLASH_W8A8_PD_SEP_DECODE_ARGS = [
     4,
     "--enable-multi-layer-eagle",
     "--disable-radix-cache",
+    # Keep both PD workers in the same deep-thinking mode (see prefill args).
+    "--reasoning-parser",
+    "mimo",
+    "--default-chat-template-kwargs",
+    '{"enable_thinking": true}',
 ]
 
 MIMO_V2_FLASH_W8A8_PD_SEP_MODEL_CONFIG = {
