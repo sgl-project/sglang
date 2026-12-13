@@ -384,6 +384,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/FLUX/FLUX-3-Action",
     },
     {
+      name: "LingBot-VA",
+      modelIds: ["robbyant/lingbot-va-posttrain-libero-long", "robbyant/lingbot-va-posttrain-robotwin"],
+      cookbook: "/cookbook/diffusion/LingBot-VA/LingBot-VA",
+    },
+    {
       name: "Praxis-1",
       modelIds: [
         "runwayml/praxis-1-droid-lerobot",
