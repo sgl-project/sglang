@@ -32,6 +32,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     PrefillStats,
     SchedulerMetricsReporter,
@@ -1077,6 +1078,7 @@ class TestForwardPassMetrics(unittest.TestCase):
         ] + [None]
 
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.inflight_steps = InflightSteps()
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler._sched_idled = False
@@ -1295,6 +1297,7 @@ class TestForwardPassMetrics(unittest.TestCase):
                     scheduler.pause_state.pause()
                     scheduler.pause_state.resume()
                 scheduler.init_pp_loop_state = Mock()
+                scheduler.launch_event = None
                 scheduler.pp_loop_size = 1
                 scheduler.running_mbs = [running]
                 scheduler.last_mbs = [None]
@@ -1619,6 +1622,24 @@ class TestDPBalanceMetrics(CustomTestCase):
             )
         reporter.current_scheduler_metrics_enabled = True
         return reporter, registry, {k: str(v) for k, v in labels.items()}
+
+    def test_realtime_spec_verify_counts_request_rows_between_logs(self):
+        reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
+        reporter.decode_log_interval = 10
+        name = "sglang:realtime_spec_verify_calls_total"
+
+        for step, (algorithm, rows, expected) in enumerate(
+            (
+                (SpeculativeAlgorithm.NONE, 4, None),
+                (SpeculativeAlgorithm.EAGLE, 3, 3),
+                (SpeculativeAlgorithm.EAGLE, 2, 5),
+            ),
+            start=1,
+        ):
+            reporter.forward_ct_decode = step
+            batch = ScheduleBatch(reqs=[object()] * rows, spec_algorithm=algorithm)
+            reporter.report_decode_stats(can_run_cuda_graph=False, running_batch=batch)
+            self.assertEqual(registry.get_sample_value(name, labels), expected)
 
     def test_step_stats_exported_once_per_step(self):
         reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)

@@ -542,10 +542,14 @@ def checkpoint_component_sizes(
         elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
             return None
         else:
+            # only the deployed partition's index: a wider pattern also matches
+            # partitions never downloaded (MiniMax-H3 Ref2VA beside FL2VA), and
+            # a cached snapshot missing any matched file raises
+            index = f"{subfolder}/model_index.json" if subfolder else "model_index.json"
             root = snapshot_download(
                 repo_id=model_path,
                 revision=revision,
-                allow_patterns=["*model_index.json"],
+                allow_patterns=[index],
                 local_files_only=True,
             )
         if subfolder:
@@ -569,6 +573,10 @@ def checkpoint_component_sizes(
             if not any(file.endswith(".safetensors") for file in files):
                 if any(file.endswith(_UNSIZED_WEIGHT_SUFFIXES) for file in files):
                     return None
+                # a shard index without its shards is a partial download, not a
+                # weightless tokenizer or scheduler
+                if any(file.endswith(".safetensors.index.json") for file in files):
+                    return None
                 continue
             counts = _local_dit_parameter_counts(folder)
             if not counts or not counts.keys() <= _FLOAT_DTYPES:
@@ -577,7 +585,8 @@ def checkpoint_component_sizes(
                 sum(counts.values()),
                 sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
             )
-        return sizes
+        # no sized component means the weights are elsewhere, not that there are none
+        return sizes or None
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
         return None

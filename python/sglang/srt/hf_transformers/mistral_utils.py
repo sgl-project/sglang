@@ -921,15 +921,24 @@ def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
         )
 
 
-def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
-    """The effort mistral-common renders when a request leaves it unset."""
+def _mistral_common_effort_setting(tokenizer):
     instruct = getattr(
         getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None
     )
     builder = getattr(
         getattr(instruct, "tokenizer", None), "model_settings_builder", None
     )
-    default = getattr(getattr(builder, "reasoning_effort", None), "default", None)
+    return getattr(builder, "reasoning_effort", None)
+
+
+def mistral_common_supports_thinking(tokenizer) -> bool:
+    values = getattr(_mistral_common_effort_setting(tokenizer), "values", None) or ()
+    return "none" in values and "high" in values
+
+
+def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
+    """The effort mistral-common renders when a request leaves it unset."""
+    default = getattr(_mistral_common_effort_setting(tokenizer), "default", None)
     default = getattr(default, "value", default)
     return default if isinstance(default, str) else None
 

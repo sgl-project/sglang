@@ -11,6 +11,7 @@ from sglang.srt.observability.metrics_collector import (
     bucket_prefill_tokens,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.test.test_utils import CustomTestCase
 
 
 class _FakeMetricChild:
@@ -93,7 +94,7 @@ def _published_server_args():
     return override.install()
 
 
-class TestSchedulerMetricsCollector(unittest.TestCase):
+class TestSchedulerMetricsCollector(CustomTestCase):
     def test_prefill_token_buckets(self):
         cases = [
             (-1, "0"),
