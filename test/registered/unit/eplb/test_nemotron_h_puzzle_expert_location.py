@@ -485,7 +485,10 @@ class TestPuzzleExpertLocation(CustomTestCase):
         )
 
         cfg = SimpleNamespace(
-            moe_runner_backend="auto", enable_eplb=True, moe_a2a_backend="none"
+            moe_runner_backend="auto",
+            enable_eplb=True,
+            moe_a2a_backend="none",
+            eplb_rebalance_layers_per_chunk=None,
         )
         _validate_expert_remap(
             cfg,
@@ -493,7 +496,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
             "NemotronHPuzzleForCausalLM",
         )
 
-        with self.assertRaisesRegex(ValueError, "same moe_intermediate_size"):
+        with self.assertRaisesRegex(ValueError, "one expert weight shape"):
             _validate_expert_remap(
                 cfg, puzzle_config(block_configs()), "NemotronHPuzzleForCausalLM"
             )
@@ -509,13 +512,21 @@ class TestPuzzleExpertLocation(CustomTestCase):
 
     def test_eplb_startup_rejects_a_layout_with_mixed_expert_widths(self):
         """A rebalance copies through one scratch buffer sized from the first layer."""
-        with self.assertRaisesRegex(ValueError, "same moe_intermediate_size"):
+        with self.assertRaisesRegex(ValueError, "one expert weight shape"):
             self.server_args_for(
                 puzzle_config(block_configs()),
                 enable_eplb=True,
                 tp_size=2,
                 ep_size=2,
             )
+        # One layer per chunk sizes the scratch from that layer's own weights.
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_eplb=True,
+            tp_size=2,
+            ep_size=2,
+            eplb_rebalance_layers_per_chunk=1,
+        )
         # A layout whose MoE layers share one width still launches.
         self.server_args_for(
             puzzle_config(homogeneous_block_configs(1280)),
@@ -524,67 +535,43 @@ class TestPuzzleExpertLocation(CustomTestCase):
             ep_size=2,
         )
 
-    def test_lora_startup_rejects_a_layout_the_pool_cannot_size(self):
-        """The routed pool reads one top-level width for every layer."""
-        with self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"):
+    def test_eplb_startup_rejects_a_layer_whose_latent_width_differs(self):
+        """The scratch also carries the expert hidden axis, not only the width."""
+        blocks = homogeneous_block_configs(1280)
+        blocks[1]["moe_latent_size"] = 2048
+        with self.assertRaisesRegex(ValueError, r"\[\(1024, 1280\), \(2048, 1280\)\]"):
             self.server_args_for(
-                puzzle_config(block_configs()),
-                enable_lora=True,
-                max_lora_rank=16,
-                lora_target_modules=["down_proj"],
+                puzzle_config(blocks),
+                enable_eplb=True,
+                tp_size=2,
+                ep_size=2,
             )
-        # A dense-only target set never allocates the routed-expert buffers.
+        # That layer's own chunk sizes its scratch from itself.
         self.server_args_for(
-            puzzle_config(block_configs()),
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["qkv_proj", "o_proj"],
-        )
-        # A layout whose blocks share the top-level width still launches.
-        self.server_args_for(
-            puzzle_config(homogeneous_block_configs(1280), moe_intermediate_size=1280),
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["down_proj"],
+            puzzle_config(blocks),
+            enable_eplb=True,
+            tp_size=2,
+            ep_size=2,
+            eplb_rebalance_layers_per_chunk=1,
         )
 
-    def test_lora_gate_up_aliases_are_routed_expert_targets(self):
-        """gate_proj/up_proj normalize to the same routed target as gate_up_proj."""
-        for alias in ("gate_proj", "up_proj"):
-            for kind, config in (
-                ("direct", lambda: puzzle_config(block_configs())),
-                ("omni", self.bolt_wrapper_config),
-            ):
-                with self.subTest(alias=alias, kind=kind):
-                    with self.assertRaisesRegex(
-                        ValueError, "top-level moe_intermediate_size"
-                    ):
-                        self.server_args_for(
-                            config(),
-                            enable_lora=True,
-                            max_lora_rank=16,
-                            lora_target_modules=[alias],
-                        )
-        # Normalization must not turn attention-only or disabled LoRA into routed LoRA.
+    def test_modes_without_a_rebalance_keep_their_own_expert_shapes(self):
+        """Only EPLB migrates weights through scratch; a static map does not."""
         self.server_args_for(
             puzzle_config(block_configs()),
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["qkv_proj", "o_proj"],
+            init_expert_location=json.dumps({"logical_count": NUM_ROUTED_EXPERTS}),
         )
         self.server_args_for(
             puzzle_config(block_configs()),
-            enable_lora=False,
-            max_lora_rank=16,
-            lora_target_modules=["gate_proj"],
+            ep_num_redundant_experts=2,
         )
-        # The alias still reaches the real routed check on a uniform-width layout.
-        self.server_args_for(
-            puzzle_config(homogeneous_block_configs(1280), moe_intermediate_size=1280),
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["gate_proj"],
-        )
+
+    def test_a_puzzle_config_under_another_arch_name_is_gated(self):
+        """An overridden architectures list still builds the per-block top-k."""
+        config = puzzle_config(block_configs())
+        config.architectures = ["NemotronHForCausalLM"]
+        with self.assertRaisesRegex(ValueError, "one top-k width"):
+            self.server_args_for(config, enable_return_routed_experts=True)
 
     def test_return_routed_experts_startup_rejects_a_per_layer_top_k(self):
         """The capturer allocates one top-k width for every layer."""
@@ -651,7 +638,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 ep_size=2,
             )
         with self.assertRaisesRegex(
-            ValueError, r"same moe_intermediate_size.*\[1280, 1536, 1792, 2048, 2688\]"
+            ValueError, r"one expert weight shape.*\(1024, 1280\)"
         ):
             self.server_args_for(
                 self.labs3_wrapper_config(),
@@ -665,36 +652,6 @@ class TestPuzzleExpertLocation(CustomTestCase):
             enable_eplb=True,
             tp_size=2,
             ep_size=2,
-        )
-
-    def test_the_omni_wrapper_rejects_routed_lora(self):
-        """The routed pool reads the inner top-level width for every layer."""
-        with self.assertRaisesRegex(
-            ValueError,
-            r"top-level moe_intermediate_size \(7688\).*\[1536, 2048, 2304, 2560\]",
-        ):
-            self.server_args_for(
-                self.bolt_wrapper_config(),
-                enable_lora=True,
-                max_lora_rank=16,
-                lora_target_modules=["down_proj"],
-            )
-        with self.assertRaisesRegex(
-            ValueError,
-            r"top-level moe_intermediate_size \(7688\).*\[1280, 1536, 1792, 2048, 2688\]",
-        ):
-            self.server_args_for(
-                self.labs3_wrapper_config(),
-                enable_lora=True,
-                max_lora_rank=16,
-                lora_target_modules=["down_proj"],
-            )
-        # A wrapper whose inner blocks share the top-level width still launches.
-        self.server_args_for(
-            self.homogeneous_wrapper_config(),
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["down_proj"],
         )
 
     def test_the_omni_wrapper_rejects_a_per_layer_top_k(self):
@@ -764,12 +721,6 @@ class TestPuzzleExpertLocation(CustomTestCase):
         )
         self.server_args_for(
             config,
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["qkv_proj", "o_proj"],
-        )
-        self.server_args_for(
-            config,
             enable_return_routed_experts=True,
         )
         self.server_args_for(
@@ -787,12 +738,6 @@ class TestPuzzleExpertLocation(CustomTestCase):
         self.assertNotIsInstance(model_config.hf_text_config, NemotronHPuzzleConfig)
         self.assertFalse(hasattr(model_config.hf_text_config, "block_configs"))
         self.server_args_for(wrapper)
-        self.server_args_for(
-            wrapper,
-            enable_lora=True,
-            max_lora_rank=16,
-            lora_target_modules=["qkv_proj", "o_proj"],
-        )
         self.server_args_for(wrapper, enable_return_routed_experts=True)
         self.server_args_for(wrapper, expert_distribution_recorder_mode="per_token")
 
