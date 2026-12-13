@@ -30,15 +30,30 @@ Interface for the model and the MoE backends:
 * ``prefill_seq_shard(forward_batch, num_tokens, hidden_size)``: the pass's
   ``SeqShard`` or None, the same decision on every rank of the group;
 * ``SeqShard``: the row layout of one pass and its collectives (below).
+
+``SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM``: the reduce-scatters and all-gathers on
+hidden-wide BF16 rows run as NVLS multimem kernels (``MultimemPlane``) on two
+persistent symmetric buffers of the attention TP group, each ``[rows, hidden]``
+BF16 with ``rows`` the largest extend pass. A row-parallel projection writes its
+TP-partial output straight into ``partial`` and the reduce-scatter reduces this
+rank's rows from the multicast alias (``multimem.ld_reduce .acc::f32``: FP32
+accumulation, the InferenceX Ergo reduction policy); the all-gather
+multicast-stores this rank's rows into every rank's ``gathered``. Neither stages
+a copy. Both kernels barrier on the group workspace's pull semaphores at entry
+and exit and run on the compute stream, as the custom all-reduce does, so a
+buffer is rewritten only after every rank is done reading it. NCCL when the
+group has no multicast workspace or a pass does not fit the buffers.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
+from sglang.kernels.jit.utils import cache_once
+from sglang.srt.distributed import reduction_policy
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
@@ -51,11 +66,167 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_schedule
 
 logger = logging.getLogger(__name__)
 
 _logged = False
+
+# Launch widths of sp_collective's pull reduce-scatter and direct all-gather.
+# Measured on VR TP8 (2 x 4, one NVLink domain) at H 8192 and 1.5K-16K rows:
+# both are link-bound from 32 blocks up, the reduce-scatter 1-3 % faster at 192
+# (VR's pull width is one block per SM, 212).
+_RS_BLOCKS = 192
+_AG_BLOCKS = 32
+_BLOCK_SIZE = 1024
+
+
+class MultimemPlane:
+    """The two buffers of one attention TP group and their multicast addresses."""
+
+    def __init__(
+        self,
+        *,
+        world_size: int,
+        partial: torch.Tensor,
+        partial_mc: int,
+        gathered: torch.Tensor,
+        gathered_mc: int,
+        owner: object,
+    ) -> None:
+        self.world_size = world_size
+        self.partial = partial
+        self.partial_mc = partial_mc
+        self.gathered = gathered
+        self.gathered_mc = gathered_mc
+        # Keeps the symmetric allocation alive.
+        self._owner = owner
+
+    @property
+    def max_rows(self) -> int:
+        return self.partial.shape[0]
+
+    def fits(self, padded_rows: int, width: int) -> bool:
+        return padded_rows <= self.max_rows and width == self.partial.shape[1]
+
+    def partial_rows(self, padded_rows: int) -> torch.Tensor:
+        """``[padded_rows, hidden]`` storage for a TP-partial projection output
+        that :meth:`reduce_scatter` reads in place."""
+        return self.partial[:padded_rows]
+
+    def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
+        """This rank's rows of the sum over ranks of ``partial``, a leading
+        :meth:`partial_rows` slice whose rows split evenly over the ranks."""
+        from sglang.kernels.ops.communication import sp_collective
+
+        padded_rows = partial.shape[0]
+        assert partial.data_ptr() == self.partial.data_ptr()
+        reduction_policy.maybe_record("multimem_rs", partial)
+        return sp_collective.reduce_scatter_pull(
+            self.world_size,
+            partial,
+            partial.new_empty((padded_rows // self.world_size, partial.shape[1])),
+            None,
+            input_mc_ptr=self.partial_mc,
+            tuning=sp_collective.Tuning(_RS_BLOCKS, _BLOCK_SIZE),
+        )
+
+    def all_gather(self, local_rows: torch.Tensor) -> torch.Tensor:
+        """Every rank's rows in rank order, ``[world_size * rows, hidden]``; a view
+        of ``gathered`` that the next all-gather overwrites."""
+        from sglang.kernels.ops.communication import sp_collective
+
+        output = self.gathered[: local_rows.shape[0] * self.world_size]
+        sp_collective.all_gather_direct(
+            self.world_size,
+            local_rows.contiguous(),
+            output,
+            output_mc_ptr=self.gathered_mc,
+            tuning=sp_collective.Tuning(_AG_BLOCKS, _BLOCK_SIZE),
+        )
+        return output
+
+
+def _unquantized(linear) -> bool:
+    """A BF16 linear whose GEMM can write into the multimem buffer."""
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    return isinstance(linear.quant_method, UnquantizedLinearMethod)
+
+
+def _max_pass_rows(world_size: int) -> int:
+    schedule = get_schedule()
+    chunked = schedule.chunked_prefill_size or 0
+    rows = max(chunked, schedule.max_prefill_tokens or 0)
+    return -(-rows // world_size) * world_size
+
+
+@cache_once
+def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
+    """The attention TP group's plane, created on the first call (a collective:
+    every rank of the group makes it at the same point, at model init, before the
+    KV cache is sized and CUDA graphs are captured); None when
+    SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM is off or the group cannot multicast."""
+    if not envs.SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM.get():
+        return None
+    from sglang.kernels.ops.communication import sp_collective
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        SymmetricBuffer,
+        WorkspaceRequest,
+        request_group_workspace,
+    )
+
+    coordinator = get_parallel().attn_tp_group
+    world_size = coordinator.world_size
+    rows = _max_pass_rows(world_size)
+    if world_size == 1 or rows == 0:
+        return None
+    # Pull semaphores only: the pull width is one block per SM (212 on VR).
+    lease = request_group_workspace(
+        coordinator, WorkspaceRequest(owner="ergo_seq_parallel", semaphores=1)
+    )
+    if lease is None or not lease.has_multicast:
+        logger.warning(
+            "SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM: the attention TP group has no "
+            "multicast symmetric workspace; the sequence-parallel extend keeps NCCL."
+        )
+        return None
+    try:
+        sp_collective.register_comm(lease.get_communicator, world_size=world_size)
+    except AssertionError:
+        logger.warning(
+            "SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM: another TP%d communicator owns the "
+            "sp_collective kernels; the sequence-parallel extend keeps NCCL.",
+            world_size,
+        )
+        return None
+    buffer_bytes = rows * hidden_size * torch.bfloat16.itemsize
+    symmetric = SymmetricBuffer(
+        coordinator.cpu_group, coordinator.device, 2 * buffer_bytes
+    )
+    if symmetric.multicast_ptr == 0:
+        # The workspace's multicast probe passed on every rank, so this does not
+        # split the ranks.
+        raise RuntimeError("Ergo multimem buffers got no multicast mapping")
+    local = symmetric.slabs[coordinator.rank_in_group]
+    plane = MultimemPlane(
+        world_size=world_size,
+        partial=local[:buffer_bytes].view(torch.bfloat16).view(rows, hidden_size),
+        partial_mc=symmetric.multicast_ptr,
+        gathered=local[buffer_bytes:].view(torch.bfloat16).view(rows, hidden_size),
+        gathered_mc=symmetric.multicast_ptr + buffer_bytes,
+        owner=symmetric,
+    )
+    if coordinator.rank_in_group == 0:
+        logger.info(
+            "Ergo sequence-parallel multimem collectives: TP%d, 2 x %d rows x %d, "
+            "%.0f MB symmetric",
+            world_size,
+            rows,
+            hidden_size,
+            2 * buffer_bytes / (1 << 20),
+        )
+    return plane
 
 
 def seq_parallel_requested() -> bool:
@@ -89,10 +260,19 @@ class SeqShard:
 
     Every per-rank activation of the pass (residual stream, norm outputs, block
     inputs and outputs) is ``[rows, hidden]``. The methods below move between
-    that and every token (``[num_tokens or padded_tokens, ...]``).
+    that and every token (``[num_tokens or padded_tokens, ...]``). ``multimem``:
+    the group's ``MultimemPlane`` when this pass fits it (hidden-wide BF16 rows
+    then take the multimem kernels), else None (NCCL).
     """
 
-    def __init__(self, num_tokens: int, group, *, hidden_size: int) -> None:
+    def __init__(
+        self,
+        num_tokens: int,
+        group,
+        *,
+        hidden_size: int,
+        multimem: Optional[MultimemPlane] = None,
+    ) -> None:
         self.group = group
         self.num_tokens = num_tokens
         self.rows = -(-num_tokens // group.world_size)
@@ -100,6 +280,11 @@ class SeqShard:
         self.first_row = group.rank_in_group * self.rows
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
         self.hidden_size = hidden_size
+        self.multimem = (
+            multimem
+            if multimem is not None and multimem.fits(self.padded_tokens, hidden_size)
+            else None
+        )
 
     def shard(self, full: torch.Tensor) -> torch.Tensor:
         """This rank's rows of [num_tokens, ...] that every rank holds whole."""
@@ -124,15 +309,59 @@ class SeqShard:
 
     def gather(self, local: torch.Tensor) -> torch.Tensor:
         """Every rank's rows, [padded_tokens, ...]; the first `num_tokens` are the
-        pass's tokens in order, the rest zero."""
+        pass's tokens in order, the rest zero. On the multimem path the result is
+        a view that the next gather overwrites."""
+        if (
+            self.multimem is not None
+            and local.dtype == torch.bfloat16
+            and local.shape[-1] == self.hidden_size
+        ):
+            return self.multimem.all_gather(local)
         return layernorm_sp.all_gather_token_rows(local, group=self.group)
 
     def row_parallel(self, linear, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows of the TP sum of the row-parallel `linear(x)`, where
         `x` holds every token (`num_tokens` or `padded_tokens` rows, padding
-        zero)."""
-        output, _ = linear(self.pad(x), skip_all_reduce=True)
-        return self.reduce_scatter(output)
+        zero). On the multimem path the GEMM writes its partial sums straight
+        into the symmetric buffer the reduce-scatter reads."""
+        if not (
+            self.multimem is not None
+            and x.dtype == torch.bfloat16
+            and linear.output_size == self.hidden_size
+            and _unquantized(linear)
+        ):
+            output, _ = linear(self.pad(x), skip_all_reduce=True)
+            return self.reduce_scatter(output)
+        partial = self.multimem.partial_rows(self.padded_tokens)
+        linear(x, skip_all_reduce=True, output_tensor=partial[: x.shape[0]])
+        partial[x.shape[0] :].zero_()
+        return self.multimem.reduce_scatter(partial)
+
+    def reduce_scatter_computed(
+        self,
+        compute: Callable[[Optional[torch.Tensor]], torch.Tensor],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """This rank's rows of the sum over ranks of `compute(out)`, a
+        [num_tokens, hidden] TP-partial result. On the multimem path `out` is
+        the symmetric buffer's [num_tokens, hidden] slice the reduce-scatter
+        reads (``multimem.ld_reduce .acc::f32``): `compute` may write into it
+        and return it, or return another tensor, which is copied in; otherwise
+        `out` is None and the result goes to `reduce_scatter`. The all-reduce-EP
+        routed partial sums take this path, not an NCCL ring reduce-scatter
+        (BF16 accumulation per hop)."""
+        if (
+            self.multimem is not None
+            and dtype == torch.bfloat16
+            and not is_in_breakable_cuda_graph()
+        ):
+            partial = self.multimem.partial_rows(self.padded_tokens)
+            result = compute(partial[: self.num_tokens])
+            if result.data_ptr() != partial.data_ptr():
+                partial[: self.num_tokens].copy_(result)
+            partial[self.num_tokens :].zero_()
+            return self.multimem.reduce_scatter(partial)
+        return self.reduce_scatter(compute(None))
 
     def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
         """This rank's rows of the sum over ranks of [num_tokens or
@@ -180,7 +409,10 @@ def prefill_seq_shard(
     ):
         return None
     seq_shard = SeqShard(
-        num_tokens, get_parallel().attn_tp_group, hidden_size=hidden_size
+        num_tokens,
+        get_parallel().attn_tp_group,
+        hidden_size=hidden_size,
+        multimem=get_multimem_plane(hidden_size),
     )
     global _logged
     if not _logged:
@@ -193,6 +425,6 @@ def prefill_seq_shard(
                 seq_shard.rows,
                 min_tokens(),
                 get_moe_a2a_backend().is_megamoe(),
-                False,
+                seq_shard.multimem is not None,
             )
     return seq_shard

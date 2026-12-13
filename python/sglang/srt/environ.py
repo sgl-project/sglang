@@ -3136,6 +3136,11 @@ class Envs:
     # own rows, with no broadcast of the routed output to every rank. Without it,
     # megamoe extends stay replicated whatever SGLANG_ERGO_PREFILL_SEQ_PARALLEL is.
     SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL = EnvBool(False)
+    # The sequence-parallel extend's reduce-scatters and all-gathers as NVLS
+    # multimem kernels on two persistent symmetric buffers (2 x rows x hidden BF16,
+    # rows = the largest extend pass) that wo and the down projections write
+    # into; NCCL when the attention TP group has no multicast workspace.
+    SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

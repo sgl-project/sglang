@@ -126,6 +126,10 @@ class ErgoModel(nn.Module):
         self.aux_capture_layer_ids: tuple[int, ...] = ()
         # Sequence-parallel extends (ergo_seq_parallel.py), decided once per server.
         self.seq_parallel = _sp.seq_parallel_requested()
+        if self.seq_parallel:
+            # A collective: every rank makes the multimem buffers here, before
+            # the KV cache is sized and CUDA graphs are captured.
+            _sp.get_multimem_plane(c.hidden_size)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -871,8 +875,9 @@ class ErgoMoEFeedForward(nn.Module):
         if self.allreduce_ep:
             # Every rank runs its own experts on every token; the partial sums
             # are reduce-scattered onto the rows instead of all-reduced.
-            return sp.reduce_scatter(
-                self._run_routed_experts(all_rows[: sp.num_tokens])
+            rows = all_rows[: sp.num_tokens]
+            return sp.reduce_scatter_computed(
+                lambda out: self._run_routed_experts(rows), rows.dtype
             )
         # An all-to-all backend routes this rank's rows, the slice the replicated
         # path routes, and keeps the result: nothing to gather.

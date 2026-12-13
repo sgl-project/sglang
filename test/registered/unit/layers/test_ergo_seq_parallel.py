@@ -167,6 +167,116 @@ class TestSeqShardCollectives(CustomTestCase):
             self.assertIsNone(packed)
 
 
+class _ThreadPlane(sp.MultimemPlane):
+    """A MultimemPlane over CPU buffers whose two kernels are emulated across
+    the thread ranks (the data path into and out of the buffers is the real
+    one)."""
+
+    def __init__(self, group, rows: int, hidden: int) -> None:
+        super().__init__(
+            world_size=group.world_size,
+            partial=torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16),
+            partial_mc=0,
+            gathered=torch.zeros((rows, hidden), dtype=torch.bfloat16),
+            gathered_mc=0,
+            owner=None,
+        )
+        self.group = group
+        self.calls = []
+
+    def reduce_scatter(self, partial):
+        assert partial.data_ptr() == self.partial.data_ptr()
+        self.calls.append("rs")
+        everyone = self.group.world.exchange(self.group.rank_in_group, partial)
+        total = torch.stack([p.float() for p in everyone]).sum(0)
+        return total.chunk(self.world_size)[self.group.rank_in_group].bfloat16()
+
+    def all_gather(self, local_rows):
+        self.calls.append("ag")
+        out = self.gathered[: local_rows.shape[0] * self.world_size]
+        out.copy_(
+            torch.cat(self.group.world.exchange(self.group.rank_in_group, local_rows))
+        )
+        return out
+
+
+class TestMultimemPath(CustomTestCase):
+    def test_plane_is_used_only_when_the_pass_fits(self):
+        group = SimpleNamespace(world_size=4, rank_in_group=0)
+        plane = sp.MultimemPlane(
+            world_size=4,
+            partial=torch.empty(16, 8),
+            partial_mc=0,
+            gathered=torch.empty(16, 8),
+            gathered_mc=0,
+            owner=None,
+        )
+        self.assertIs(
+            sp.SeqShard(16, group, hidden_size=8, multimem=plane).multimem, plane
+        )
+        self.assertIsNone(
+            sp.SeqShard(17, group, hidden_size=8, multimem=plane).multimem
+        )
+        self.assertIsNone(
+            sp.SeqShard(16, group, hidden_size=4, multimem=plane).multimem
+        )
+
+    def test_reduce_scatter_computed_writes_the_symmetric_buffer(self):
+        torch.manual_seed(0)
+        num_tokens, world_size, hidden = 13, 4, 8
+        partials = [
+            torch.randn(num_tokens, hidden).bfloat16() for _ in range(world_size)
+        ]
+        expected = torch.stack([p.float() for p in partials]).sum(0)
+
+        def rank_fn(group):
+            plane = _ThreadPlane(group, 16, hidden)
+            shard = sp.SeqShard(num_tokens, group, hidden_size=hidden, multimem=plane)
+            rank = group.rank_in_group
+            seen = []
+
+            def into_buffer(out):
+                seen.append(
+                    out is not None and out.data_ptr() == plane.partial.data_ptr()
+                )
+                out.copy_(partials[rank])
+                return out
+
+            in_place = shard.reduce_scatter_computed(into_buffer, torch.bfloat16)
+            copied = shard.reduce_scatter_computed(
+                lambda out: partials[rank].clone(), torch.bfloat16
+            )
+            gathered = shard.gather(shard.shard(partials[0]))
+            return shard, seen, in_place, copied, gathered, plane.calls
+
+        for shard, seen, in_place, copied, gathered, calls in _run_ranks(
+            world_size, rank_fn
+        ):
+            self.assertEqual(seen, [True])
+            want = shard.shard(expected)
+            torch.testing.assert_close(in_place.float(), want, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(copied.float(), want, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(gathered, shard.pad(partials[0]))
+            self.assertEqual(calls, ["rs", "rs", "ag"])
+
+    def test_reduce_scatter_computed_falls_back_to_nccl(self):
+        partials = [torch.full((5, 2), float(r + 1)) for r in range(2)]
+
+        def rank_fn(group):
+            shard = sp.SeqShard(5, group, hidden_size=2)
+            got = []
+
+            def compute(out):
+                got.append(out)
+                return partials[group.rank_in_group]
+
+            return shard, got, shard.reduce_scatter_computed(compute, torch.float32)
+
+        for shard, got, rows in _run_ranks(2, rank_fn):
+            self.assertEqual(got, [None])
+            torch.testing.assert_close(rows, shard.shard(torch.full((5, 2), 3.0)))
+
+
 class TestPrefillSeqShardDecision(CustomTestCase):
     def _decide(self, mode, num_tokens, min_tokens=512):
         group = SimpleNamespace(world_size=4, rank_in_group=1)
@@ -175,6 +285,7 @@ class TestPrefillSeqShardDecision(CustomTestCase):
         with (
             envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.override(min_tokens),
             patch.object(sp, "get_parallel", return_value=parallel),
+            patch.object(sp, "get_multimem_plane", return_value=None),
         ):
             return sp.prefill_seq_shard(batch, num_tokens, 8)
 
