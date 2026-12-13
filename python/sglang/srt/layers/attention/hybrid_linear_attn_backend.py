@@ -2262,6 +2262,8 @@ class HybridLinearAttnBackend(AttentionBackend):
                 keys = state_slots.request_units[:request_number]
             else:
                 keys = req_pool_indices[:request_number]
+            # A row without a state slot writes the padding sink, unit or row 0.
+            keys = torch.where(state_indices_tensor >= 0, keys, 0)
             accept_count[keys.to(torch.int64)] = last_correct_step_indices.to(
                 accept_count.dtype
             )

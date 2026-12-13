@@ -108,10 +108,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
 )
-from sglang.srt.speculative.dflash_verify_epilogue import (
-    DFlashVerifyEpilogue,
-    kda_commit_backend,
-)
+from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
@@ -965,11 +962,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
         self._fused_select = self._maybe_build_fused_select()
-        self._verify_epilogue = self._maybe_build_verify_epilogue()
 
     def _maybe_build_verify_epilogue(self) -> Optional[DFlashVerifyEpilogue]:
-        """Before the target graph captures: records the greedy accept and the KDA
-        commit at the tail of the target verify graph."""
+        """Before the target graph captures: records the greedy accept and the
+        linear-attention state commit at the tail of the target verify graph."""
         target_runner = self.target_worker.model_runner
         decode_graph = get_exec().graph.cuda_graph_config.decode
         if not (
@@ -988,10 +984,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             block_size=int(self.block_size),
             device=self.device,
             logits_processor=self._target_logits_processor,
-            resolve_kda_backend=lambda: (
-                kda_commit_backend(target_runner.attn_backend)
-                if self._need_mamba_verify_commit
-                else None
+            commit_backend=(
+                target_runner.attn_backend if self._need_mamba_verify_commit else None
             ),
             model=target_runner.model,
             track_interval=mamba_track_grid(target_runner.page_size),
@@ -1273,6 +1267,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"{type(target_attn_backend).__name__} does not support; use "
                 "SGLANG_RAGGED_VERIFY_MODE=cap-accept or static."
             )
+        self._verify_epilogue = self._maybe_build_verify_epilogue()
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -4092,7 +4087,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         fold_armed = False
         if run_compact:
-            self._arm_verify_epilogue(bs=bs, armed=False, tracks=False)
+            self._arm_verify_epilogue(armed=False, tracks=False)
             target_out = self._run_compact_verify(
                 batch=batch,
                 layout=layout,
@@ -4136,7 +4131,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_forward_batch.mark_forward_metadata_ready()
             fold_armed = layout is None and self._accept_is_target_argmax(verify)
             self._arm_verify_epilogue(
-                bs=bs,
                 armed=fold_armed,
                 tracks=verify_forward_batch.mamba_track_indices is not None,
             )
@@ -4183,7 +4177,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         if self._need_mamba_verify_commit and not (
-            folded_accept and self._verify_epilogue.folds_kda_commit
+            folded_accept and self._verify_epilogue.folds_commit
         ):
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
@@ -4317,9 +4311,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             and self._can_skip_verify_logits(verify)
         )
 
-    def _arm_verify_epilogue(self, *, bs: int, armed: bool, tracks: bool) -> None:
+    def _arm_verify_epilogue(self, *, armed: bool, tracks: bool) -> None:
         if self._verify_epilogue is not None:
-            self._verify_epilogue.begin_step(bs=bs, armed=armed, tracks=tracks)
+            self._verify_epilogue.begin_step(armed=armed, tracks=tracks)
 
     def _read_folded_accept(
         self, *, bs: int, verify: VerifyStep, logits_output

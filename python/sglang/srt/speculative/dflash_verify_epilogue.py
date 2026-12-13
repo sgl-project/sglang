@@ -1,21 +1,21 @@
-"""The greedy accept and the KDA verify commit of a DFLASH decode round, recorded
-at the tail of the target verify CUDA graph.
+"""The greedy accept and the linear-attention state commit of a DFLASH decode
+round, recorded at the tail of the target verify CUDA graph.
 
 The target decode graph runner calls ``capture_hook`` after the verify forward of
-each captured batch size, so the round's argmax, chain accept and KDA / ReplaySSM
-fold replay with the verify instead of launching eagerly after it. The aux append
+each captured batch size, so the round's argmax, chain accept and state commit
+replay with the verify instead of launching eagerly after it. The aux append
 graph is untouched: it still reads ``accept_lens`` and replays on its side stream.
 
 Every replay runs the epilogue. Before the verify, ``begin_step`` arms it for a
-round whose accept is the plain target argmax; otherwise the gated commit lengths
-are zero, the fold commits nothing, and the round runs its eager accept and commit.
-Padded rows of a replayed bucket are gated off the same way.
+round whose accept is the plain target argmax; otherwise the commit sees the -1
+padding slot on every row, commits nothing, and the round runs its eager accept
+and commit. Padded rows of a replayed bucket already carry that slot.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -27,24 +27,10 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.verify_accept import BlockAccept
 
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+
 logger = logging.getLogger(__name__)
-
-
-def kda_commit_backend(backend):
-    """The target backend whose verify commit the epilogue folds, else None.
-
-    The KDA ReplaySSM fold only: a zero commit length folds nothing there, which
-    the other commits' index writes do not guarantee."""
-    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-        HybridLinearAttnBackend,
-    )
-
-    if (
-        isinstance(backend, HybridLinearAttnBackend)
-        and backend.linear_attn_backend.state_pool.replayssm_is_kda
-    ):
-        return backend
-    return None
 
 
 class DFlashVerifyEpilogue:
@@ -55,14 +41,14 @@ class DFlashVerifyEpilogue:
         block_size: int,
         device,
         logits_processor,
-        resolve_kda_backend: Callable[[], Optional[object]],
+        commit_backend: Optional[object],
         model,
         track_interval: int,
     ) -> None:
         self.max_bs = max_bs
         self.block_size = block_size
         self._logits_processor = logits_processor
-        self._resolve_kda_backend = resolve_kda_backend
+        self._commit_backend = commit_backend
         self._model = model
         self._track_interval = track_interval
 
@@ -71,18 +57,15 @@ class DFlashVerifyEpilogue:
 
         self.gate = ints(1)
         self.track_gate = ints(1, dtype=torch.int64)
-        # 1 for this round's rows, 0 for the bucket's padded rows.
-        self.row_valid = ints(max_bs)
         self.num_correct_drafts = ints(max_bs)
         self.accept_lens = ints(max_bs)
         self.bonus_tokens = ints(max_bs, dtype=torch.int64)
         self.accept_tokens = ints(max_bs, block_size, dtype=torch.int64)
         self.new_seq_lens = ints(max_bs, dtype=torch.int64)
-        self.commit_lens = ints(max_bs)
         self.last_steps = ints(max_bs, dtype=torch.int64)
         self.track_steps = ints(max_bs, dtype=torch.int64)
         self.captured_bs: set[int] = set()
-        self.folds_kda_commit = False
+        self.folds_commit = False
         self._step_state: Optional[tuple] = None
         self._logged_first_serve = False
 
@@ -103,12 +86,12 @@ class DFlashVerifyEpilogue:
             # A warm-up forward (also of a recapture while serving) folds nothing.
             self.gate.zero_()
             self._step_state = None
-        folds_kda = self._record(out, forward_batch)
+        self._record(out, forward_batch)
         if capturing:
             self.captured_bs.add(forward_batch.batch_size)
-            self.folds_kda_commit = folds_kda
+            self.folds_commit = self._commit_backend is not None
 
-    def _record(self, out: LogitsProcessorOutput, forward_batch) -> bool:
+    def _record(self, out: LogitsProcessorOutput, forward_batch) -> None:
         bs = forward_batch.batch_size
         logits = out.next_token_logits
         layout = out.next_token_logits_layout
@@ -127,58 +110,60 @@ class DFlashVerifyEpilogue:
             prefix_lens=prefix_lens,
             new_seq_lens_out=self.new_seq_lens[:bs],
         )
-        backend = self._resolve_kda_backend()
-        if backend is None:
-            return False
-        self._commit_kda(backend, forward_batch, prefix_lens)
-        return True
+        if self._commit_backend is not None:
+            self._commit(forward_batch, prefix_lens)
 
-    def _commit_kda(self, backend, forward_batch, prefix_lens) -> None:
+    def _commit(self, forward_batch, prefix_lens) -> None:
         bs = forward_batch.batch_size
         track_ids = forward_batch.mamba_track_indices
-        commit_lens = self.commit_lens[:bs]
-        torch.mul(self.accept_lens[:bs], self.row_valid[:bs], out=commit_lens)
-        commit_lens.mul_(self.gate)
         last_steps = self.last_steps[:bs]
         track_steps = self.track_steps[:bs]
         _prepare_dflash_mamba_commit(
             prefix_lens,
-            commit_lens,
+            self.accept_lens[:bs],
             last_steps,
             track_steps,
             self._track_interval,
             track_ids is not None,
         )
-        if track_ids is not None:
-            # A round without checkpoint ids tracks nothing: its steps become -1.
-            track_steps.mul_(self.track_gate).add_(self.track_gate - 1)
+        backend = self._commit_backend
         backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_steps,
             mamba_track_indices=track_ids,
             mamba_steps_to_track=track_steps if track_ids is not None else None,
             model=self._model,
             req_pool_indices=forward_batch.req_pool_indices[:bs],
-            state_slots=backend.forward_state_slots(bs, track_ids),
+            state_slots=self._gated_slots(backend.forward_state_slots(bs, track_ids)),
         )
 
-    def begin_step(self, *, bs: int, armed: bool, tracks: bool) -> None:
-        """Before the verify launch: arm the epilogue and gate off padded rows."""
-        state = (bs, armed, tracks)
+    def _gated_slots(self, slots: ForwardStateSlots) -> ForwardStateSlots:
+        """Copies of the verify's slots in which a row commits only when armed:
+        every commit kernel skips the -1 padding slot, as it does a padded row."""
+        working = torch.where(self.gate.bool(), slots.working, -1)
+        if slots.track is None:
+            return slots._replace(working=working)
+        # The checkpoint slots of a round that tracks nothing are stale.
+        tracks = (working >= 0) & self.track_gate.bool()
+        return slots._replace(
+            working=working, track=torch.where(tracks, slots.track, -1)
+        )
+
+    def begin_step(self, *, armed: bool, tracks: bool) -> None:
+        """Before the verify launch: arm the epilogue's commit and checkpoints."""
+        state = (armed, tracks)
         if self._step_state == state:
             return
         self.gate.fill_(int(armed))
         self.track_gate.fill_(int(tracks))
-        self.row_valid[:bs].fill_(1)
-        self.row_valid[bs:].zero_()
         self._step_state = state
 
     def serves(self, *, bs: int, armed: bool, ran_graph: bool) -> bool:
         served = armed and ran_graph and any(b >= bs for b in self.captured_bs)
         if served and not self._logged_first_serve:
             logger.info(
-                "DFLASH verify epilogue serves its first round: bs=%d, KDA commit %s",
+                "DFLASH verify epilogue serves its first round: bs=%d, state commit %s",
                 bs,
-                "folded" if self.folds_kda_commit else "eager",
+                "folded" if self.folds_commit else "none",
             )
             self._logged_first_serve = True
         return served
