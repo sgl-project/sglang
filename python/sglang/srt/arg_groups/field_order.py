@@ -98,6 +98,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_attn_tp_input_scattered",
     "enable_shared_experts_attn_tp",
     "shared_experts_tp_size",
+    "shared_experts_dwdp_size",
     "enable_dense_mlp_attn_tp",
     "enable_layernorm_sp",
     "disable_attn_tp_gather",

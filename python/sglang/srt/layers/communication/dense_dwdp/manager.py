@@ -34,10 +34,10 @@ NUM_SLOTS = 2
 _PURE_TP_WAIT_MIN_TOKENS = 8193
 
 _ONLINE_UPDATE_ERROR = (
-    "Online weight updates are not supported with --dense-dwdp-size: the sharded "
+    "Online weight updates are not supported with dense DWDP: the sharded "
     "dense projections live in per-rank shards that are loaded once at "
-    "startup and gathered into reused slots. Restart without --dense-dwdp-size to "
-    "allow online updates."
+    "startup and gathered into reused slots. Restart without --dense-dwdp-size or "
+    "--shared-experts-dwdp-size to allow online updates."
 )
 
 
@@ -213,7 +213,7 @@ class DwdpWeights:
                 proj.quant_method, UnquantizedLinearMethod
             ):
                 raise ValueError(
-                    f"--dense-dwdp-size shards unquantized weights only: layer "
+                    f"Dense DWDP shards unquantized weights only: layer "
                     f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
                 )
             blocks = self._proj_blocks(proj, kind)

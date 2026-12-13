@@ -101,7 +101,7 @@ def tp_replica_group_layout(
 ) -> Tuple[List[List[int]], int, int]:
     if group_size < 2 or len(ranks) % group_size != 0:
         raise ValueError(
-            f"--dense-dwdp-size {group_size} must be >= 2 and divide the TP size "
+            f"--shared-experts-dwdp-size {group_size} must be >= 2 and divide the TP size "
             f"{len(ranks)}"
         )
     members = [

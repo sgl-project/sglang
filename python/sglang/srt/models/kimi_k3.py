@@ -3778,14 +3778,17 @@ class KimiK3LinearModel(nn.Module):
         else:
             self.norm = PPMissingLayer()
         self.dense_dwdp = None
-        dwdp_size = get_parallel().dense_dwdp_size
+        parallel = get_parallel()
+        tp_only = parallel.shared_experts_dwdp_size is not None
+        dwdp_size = (
+            parallel.shared_experts_dwdp_size if tp_only else parallel.dense_dwdp_size
+        )
         if dwdp_size is not None:
             num_layers = config.num_hidden_layers
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
             moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
-            tp_only = get_parallel().attn_dp_size <= 1
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,
                 kda_layers=(
