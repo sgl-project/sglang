@@ -51,8 +51,8 @@ from typing import (
 )
 
 import aiohttp
+import meteorjson
 import numpy as np
-import orjson
 import requests
 import setproctitle
 import torch
@@ -73,7 +73,7 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
@@ -238,6 +238,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
+    ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
@@ -245,6 +246,7 @@ from sglang.srt.utils.json_response import (
 )
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -335,6 +337,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -349,7 +352,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -487,18 +490,21 @@ async def lifespan(fast_api_app: FastAPI):
             await tool_server.aclose()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
+    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity and on numbers past the float64 range: those now 400
+    instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = orjson.loads(await self.body())
+            self._json = meteorjson.loads(await self.body())
         return self._json
 
 
@@ -929,6 +935,7 @@ async def server_info(request: Request):
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
@@ -938,7 +945,8 @@ async def server_info(request: Request):
                 "version": __version__,
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
-                "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                "supports_inline_system": chat.supports_inline_system,
+                "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )
     )
@@ -2470,7 +2478,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": orjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
     return ret
 
 
@@ -3184,6 +3192,38 @@ def _run_granian_server(
         server.serve()
 
 
+# Measured on Qwen3-VL preprocessing of one 1080p to 8K image with 64-128 CPUs:
+# 48 threads are at least as fast as torch's default; 24 are up to 7% slower on 4K.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 48
+
+
+def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
+    return min(default, cpus, _MAX_TOKENIZER_INTRA_OP_THREADS)
+
+
+def _limit_tokenizer_intra_op_threads() -> None:
+    """Cap torch's intra-op thread pool in the process that runs the tokenizer.
+
+    torch defaults to one OpenMP thread per CPU, and after every parallel op
+    each of them spins before it sleeps, so on a large host the tokenizer's
+    feature copies and preprocessing burn many cores. Every thread that runs a
+    parallel op gets its own pool of this size, including processor and I/O
+    worker threads. The cap is 48 threads and the CPU quota on the process's own
+    cgroup; below both, torch's default stays. Both HTTP launchers call this
+    before starting the engine; Engine leaves the caller's setting.
+    Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
+    MKL_NUM_THREADS, when set, still decide.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    default = torch.get_num_threads()
+    threads = _tokenizer_intra_op_threads(default=default, cpus=available_cpu_count())
+    if threads == default:
+        return
+    torch.set_num_threads(threads)
+    logger.info("Tokenizer process: %d torch intra-op threads.", threads)
+
+
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     """Bind host:port before the model load, for the HTTP server to listen on.
 
@@ -3502,6 +3542,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
         (
