@@ -161,6 +161,20 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     }
   }
   const active = Math.min(cursor, suggestions.length - 1);
+  const activeOptionId = suggestions.length ? `sgc-dir-option-${active}` : null;
+  const activeItemKey = active >= 0 ? (suggestions[active].href || suggestions[active].tag.id) : null;
+  useEffect(() => {
+    if (!activeOptionId || typeof document === "undefined") return;
+    const list = document.getElementById("sgc-dir-options");
+    const opt = document.getElementById(activeOptionId);
+    if (!list || !opt) return;
+    const listRect = list.getBoundingClientRect();
+    const optRect = opt.getBoundingClientRect();
+    const top = listRect.top + list.clientTop;
+    const bottom = top + list.clientHeight;
+    if (optRect.top < top) list.scrollTop = active === 0 ? 0 : Math.max(0, list.scrollTop - (top - optRect.top));
+    else if (optRect.bottom > bottom) list.scrollTop += optRect.bottom - bottom;
+  }, [activeOptionId, activeItemKey]);
   const choose = (item) => {
     if (item.href) {
       window.location.assign(item.href);
@@ -204,7 +218,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     if (tag === "audio") {
       return (
         <div className="sgc-dir-blurb">
-          Generative audio models producing synchronized video soundtracks or end-to-end speech (excludes standalone ASR and TTS pipelines).
+          Models that output audio alongside video (generated jointly or muxed from a driving soundtrack) or end-to-end speech (excludes standalone ASR and TTS pipelines).
         </div>
       );
     }
@@ -276,7 +290,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
               <span className="sgc-dir-count">{videoAudioList.length}</span>
             </div>
             <div className="sgc-dir-blurb">
-              Joint video-and-audio models that generate sound alongside video.
+              Video models with audio output, either generated jointly with video or muxed from a supplied driving soundtrack.
             </div>
             {renderGrid(videoAudioList, false, highlightTag)}
           </section>
@@ -305,7 +319,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     reranking: "Score candidate documents against a query to reorder search results.",
     "decision-making": "Models trained to score choices, yes-or-no questions, and ordered ratings without generating text.",
     "image-generation": "Text-to-image generators, instruction-guided image editors, and layered design models.",
-    "video-generation": "Text-to-video, image-to-video, joint video-and-audio, character animation, and video super-resolution models.",
+    "video-generation": "Text-to-video, image-to-video, video-and-audio, character animation, and video super-resolution models.",
   };
 
   const renderUseCaseSection = (tag, list) => {
@@ -380,7 +394,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 <span className="sgc-dir-count">{jointAudioList.length}</span>
               </div>
               <div className="sgc-dir-blurb">
-                Generate video and synchronized sound together in one pass.
+                Generate video and synchronized audio together, or animate video from a supplied driving soundtrack.
               </div>
               {renderGrid(jointAudioList, false, null)}
             </section>
@@ -538,7 +552,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             aria-autocomplete="list"
             aria-expanded={suggestions.length > 0}
             aria-controls={suggestions.length ? "sgc-dir-options" : undefined}
-            aria-activedescendant={suggestions.length ? `sgc-dir-option-${active}` : undefined}
+            aria-activedescendant={activeOptionId || undefined}
             value={query}
             onFocus={() => setSuggestOpen(true)}
             onBlur={() => setSuggestOpen(false)}

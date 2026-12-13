@@ -372,7 +372,9 @@ const mediaTerms = new Map(["t2i", "i2i", "image-editing", "t2v", "i2v"].flatMap
   (tag) => CAPABILITIES[tag].map((term) => [term.toLowerCase().replaceAll("-", " "), tag]),
 ));
 const mediaCapabilities = (where, source, fail) => {
-  const badges = /<DiffusionModelTags\s+tags=\{(\[[^\]]*\])\}\s*\/>/.exec(stripNonRenderedMdx(source));
+  const badges = /<DiffusionModelTags\s+(?:[^>]*?\s+)?tags\s*=\s*\{\s*(\[[^\]]*\])\s*\}(?:\s+[^>]*)?\s*\/?>/.exec(
+    stripNonRenderedMdx(source),
+  );
   if (!badges) return [];
   let labels;
   try {
@@ -381,11 +383,11 @@ const mediaCapabilities = (where, source, fail) => {
     fail(where, "<DiffusionModelTags tags={[...]}> must use double-quoted JSON strings without trailing commas");
     return [];
   }
-  if (!Array.isArray(labels)) {
+  if (!Array.isArray(labels) || !labels.every((s) => typeof s === "string")) {
     fail(where, "<DiffusionModelTags tags={[...]}> must be a JSON string array");
     return [];
   }
-  return labels.filter((s) => typeof s === "string").flatMap((s) => s.split(" / "))
+  return labels.flatMap((s) => s.split(" / "))
     .map((s) => mediaTerms.get(s.toLowerCase().replaceAll("-", " "))).filter(Boolean);
 };
 

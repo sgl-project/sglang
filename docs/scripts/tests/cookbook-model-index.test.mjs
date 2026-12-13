@@ -134,13 +134,22 @@ test("unknown, missing and stray tags fail", () => {
   has(/Policy\.mdx: use_cases tag "dllm" is derived from capabilities/);
   has(/World\.mdx: missing `modalities`/);
   has(/intro\.mdx: declares `modalities` but is not a model page/);
-  const malformedBadge = fixture(
-    { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags tags={['text-to-image']} />\n` },
+  const spacedBadge = fixture(
+    { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags tags={ [\n  "text-to-image"\n] } />\n` },
     DIRECTORY,
   );
-  assert.ok(
-    malformedBadge.failures.some((f) => /Policy\.mdx: <DiffusionModelTags tags=\{\[\.\.\.\]}> must use double-quoted JSON strings/.test(f)),
-  );
+  assert.equal(spacedBadge.failures.some((f) => f.includes("Policy.mdx")), false);
+  assert.ok(spacedBadge.models.find((m) => m.title === "Policy").capabilities.includes("t2i"));
+  for (const bad of ["tags={['text-to-image']}", "tags={ ['text-to-image'] }", "tags={[123]}"]) {
+    const malformedBadge = fixture(
+      { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags ${bad} />\n` },
+      DIRECTORY,
+    );
+    assert.ok(
+      malformedBadge.failures.some((f) => /Policy\.mdx: <DiffusionModelTags tags=\{\[\.\.\.\]}> must /.test(f)),
+      bad,
+    );
+  }
 });
 
 test("capabilities preserve model roles and overlapping document tasks", () => {
