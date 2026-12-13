@@ -1888,7 +1888,9 @@ class ServerArgs(DisaggServerArgsMixin):
         """
         from sglang.multimodal_gen.registry import get_model_info
 
-        model_info = get_model_info(self.model_path, self.backend, self.model_id)
+        model_info = get_model_info(
+            self.model_path, self.backend, self.model_id, revision=self.revision
+        )
         if model_info is None:
             return False
         default_params = model_info.sampling_param_cls()
@@ -4382,8 +4384,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _validate_direct_gpu_weight_loading(self) -> None:
         if self.direct_gpu_weight_loading:
-            if not current_platform.is_cuda():
-                raise ValueError("--direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError("--direct-gpu-weight-loading requires CUDA or ROCm")
             if (
                 self.should_cpu_offload_component("transformer")
                 or self.residency_mode("transformer") == LAYERWISE_OFFLOAD
@@ -4402,8 +4404,10 @@ class ServerArgs(DisaggServerArgsMixin):
         for component_name, enabled in self.component_direct_gpu_weight_loading.items():
             if not enabled:
                 continue
-            if not current_platform.is_cuda():
-                raise ValueError("--component-direct-gpu-weight-loading requires CUDA")
+            if not (current_platform.is_cuda() or current_platform.is_rocm()):
+                raise ValueError(
+                    "--component-direct-gpu-weight-loading requires CUDA or ROCm"
+                )
             if self.should_start_component_on_cpu(component_name):
                 raise ValueError(
                     "--component-direct-gpu-weight-loading requires "

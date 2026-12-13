@@ -5,6 +5,7 @@ import torch
 from torch.testing import assert_close
 
 from sglang.srt.layers.rotary_embedding import base, factory, rope_variant
+from sglang.srt.layers.rotary_embedding.yarn import deepseek_yarn_inv_freq
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -78,6 +79,45 @@ def test_lerope_reload_refreshes_the_reserved_rows_in_place(monkeypatch):
     # Captured CUDA graphs keep reading the same tensor.
     assert rope.cos_sin_cache.data_ptr() == cache.data_ptr()
     assert torch.equal(rope.cos_sin_cache, startup(alphas[1]).cos_sin_cache)
+
+
+def test_lerope_refresh_rebuilds_grown_rows(monkeypatch):
+    """A LeRoPE refresh after the table grew past its built length (startup reserve)
+    rebuilds every row in place, the appended tail included."""
+    monkeypatch.setattr(base, "_is_cpu", True)
+    monkeypatch.setattr(base, "publish_role", lambda: None)
+    rope = rope_variant.DeepseekScalingRotaryEmbedding(
+        head_size=64,
+        rotary_dim=64,
+        max_position_embeddings=512,
+        base=10000,
+        is_neox_style=False,
+        scaling_factor=4.0,
+        dtype=torch.float32,
+        device="cpu",
+    )
+    rope._ensure_cos_sin_cache_length(len(rope.cos_sin_cache) + 256)
+    address = rope.cos_sin_cache.data_ptr()
+    alpha = torch.linspace(-0.5, 0.5, 32)
+
+    rope.set_lerope_alpha(alpha)
+
+    inv_freq = deepseek_yarn_inv_freq(
+        base=10000,
+        rotary_dim=64,
+        max_position_embeddings=512,
+        scaling_factor=4.0,
+        beta_fast=32,
+        beta_slow=1,
+        extrapolation_factor=1,
+        device="cpu",
+        lerope_alpha=alpha,
+    )
+    tail = len(rope.cos_sin_cache) - 1
+    phase = tail * inv_freq
+    expected = torch.cat((phase.cos(), phase.sin())) * rope.mscale
+    assert rope.cos_sin_cache.data_ptr() == address
+    assert_close(rope.cos_sin_cache[tail], expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
