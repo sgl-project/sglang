@@ -3903,7 +3903,8 @@ class KVCacheConfigurator:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
         # The KV canary allocates its labels and workspaces once the pool is
-        # sized; a post-capture resize charges them from what is left then.
+        # sized, so the pool is sized beside them. With the canary on, sizing
+        # stays before capture (`post_capture_kv_sizing_planned`).
         if get_observability().kv_canary != "none" and not self.post_capture_kv_active:
             from sglang.srt.kv_canary.capacities import size_pool_beside_canary
 

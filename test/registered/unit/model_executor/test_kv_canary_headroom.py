@@ -3,6 +3,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+from transformers import PretrainedConfig
+
+from sglang.srt.arg_groups.memory_hook import handle_mem_fraction_static
+from sglang.srt.arg_groups.overrides import (
+    post_capture_kv_sizing_plan,
+    post_capture_kv_sizing_planned,
+    resolution_result,
+)
+from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.kv_canary.capacities import (
     fixed_canary_bytes,
     pool_proportional_bytes,
@@ -17,6 +28,8 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -383,6 +396,115 @@ class TestCanaryFixedCostsNearTheCap(CustomTestCase):
                         fixed_bytes=self._fixed,
                     )
                 self.assertTrue(budgets)
+
+
+_GPU_MIB = 80 * 1024
+
+
+class TestCanaryKeepsPreCaptureSizing(CustomTestCase):
+    """With the canary on, the shared decision behind both the memory fraction
+    and the runtime pool keeps pre-capture sizing: the post-capture probe runs
+    real forwards through an initialized canary, and the canary's own tensors
+    are sized beside a pool sized before capture."""
+
+    def _args(self, *, kv_canary="none", **overrides):
+        """A configuration that qualifies for post-capture sizing with the
+        canary off: CUDA, no PD, captured decode and prefill graphs that cover
+        the prefill buffer, a plain MHA model."""
+        prefill = PhaseConfig(backend=Backend.BREAKABLE, max_bs=4096, bs=[4096])
+        decode = PhaseConfig(backend=Backend.FULL, max_bs=8, bs=[1, 2, 4, 8])
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            kv_canary=kv_canary,
+            chunked_prefill_size=4096,
+            cuda_graph_config=CudaGraphConfig(decode=decode, prefill=prefill),
+            **overrides,
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=PretrainedConfig(
+                architectures=["LlamaForCausalLM"],
+                hidden_size=4096,
+                intermediate_size=14336,
+            ),
+            dtype=torch.bfloat16,
+            attention_arch=AttentionArch.MHA,
+            is_multimodal=False,
+            context_len=8192,
+        )
+        return args
+
+    def _decide(self, args, *, flag=True):
+        """The post-capture plan and the memory fraction derived from it, as
+        server-argument resolution decides them on an 80 GiB CUDA device."""
+        with (
+            patch(
+                "sglang.srt.arg_groups.overrides.use_mla_backend", return_value=False
+            ),
+            patch(
+                "sglang.srt.arg_groups.overrides.max_prefill_buffer_tokens",
+                return_value=4096,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=_GPU_MIB,
+            ),
+            patch.object(
+                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL, "get", return_value=None
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(flag),
+        ):
+            planned = post_capture_kv_sizing_planned(args)
+            handle_mem_fraction_static(args)
+            recorded = post_capture_kv_sizing_plan(args)
+            with patch.object(
+                kv_pool_runtime.current_platform, "is_cuda", return_value=True
+            ):
+                active = kv_pool_runtime.is_post_capture_kv_active(
+                    server_args=args,
+                    is_draft_worker=False,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    token_to_kv_pool_allocator=None,
+                )
+        return planned, recorded, active, resolution_result(args, "mem_fraction_static")
+
+    def test_both_canary_modes_keep_pre_capture_sizing(self):
+        """`log` and `raise` take pre-capture sizing: the plan, the fraction
+        and the runtime pool all say so, and the fraction is the one the
+        flag-off path derives, with its graph and activation reserve."""
+        _, _, _, pre_capture = self._decide(self._args(), flag=False)
+        for mode in ("log", "raise"):
+            with self.subTest(kv_canary=mode):
+                planned, recorded, active, fraction = self._decide(
+                    self._args(kv_canary=mode)
+                )
+                self.assertEqual((planned, recorded, active), (False, False, False))
+                self.assertEqual(fraction, pre_capture)
+
+    def test_the_canary_off_control_keeps_post_capture_sizing(self):
+        """The same configuration with the canary off still qualifies: the
+        fraction keeps only the floor and the parallel slack."""
+        planned, recorded, active, fraction = self._decide(self._args())
+        self.assertEqual((planned, recorded, active), (True, True, True))
+        self.assertEqual(fraction, round((_GPU_MIB - (1536 + 1024 / 8)) / _GPU_MIB, 3))
+        _, _, _, pre_capture = self._decide(self._args(), flag=False)
+        self.assertGreater(fraction, pre_capture)
+
+    def test_a_configuration_already_pre_capture_is_unaffected(self):
+        """With the flag on but sizing already inactive for another reason,
+        the canary changes neither the plan nor the fraction."""
+        for reason, overrides in (
+            ("memory saver", dict(enable_memory_saver=True)),
+            ("logical-page sharding", dict(enable_kv_cache_sharding=True)),
+        ):
+            for mode in ("none", "log", "raise"):
+                with self.subTest(reason=reason, kv_canary=mode):
+                    decision = self._decide(self._args(kv_canary=mode, **overrides))
+                    self.assertEqual(decision[:3], (False, False, False))
+                    self.assertEqual(
+                        decision,
+                        self._decide(self._args(**overrides)),
+                    )
 
 
 if __name__ == "__main__":
