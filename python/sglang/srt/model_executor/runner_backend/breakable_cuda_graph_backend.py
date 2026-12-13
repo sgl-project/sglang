@@ -64,11 +64,6 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
-def _leaf_rows(rows: Any, key: Any) -> Any:
-    """One leaf's rows from ``_output_rows``: a single count covers every leaf."""
-    return rows if isinstance(rows, int) else rows[key]
-
-
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
     """Segmented capture: graphs break at attention / mamba boundaries;
     attention metadata is recomputed at replay outside captured segments.
@@ -210,16 +205,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._capture_inputs[shape_key] = capture_inputs
 
     def _output_rows(self, output: Any, cap: int) -> Any:
-        """Leading-dim rows each output leaf holds, clamped to ``cap``: an int for
-        a tensor, and the same structure of ints for a tuple, list or
-        PPProxyTensors.
-
-        A body that shards or prunes its output along dim 0 returns fewer than
-        ``cap`` rows, and the leaves of one output can differ: a sequence-parallel
-        body returns its hidden states on this rank's shard of the rows and the
-        aux hidden states it gathered on every row. Each leaf keeps its own
-        count. A runner that reports a count applies it to every leaf.
-        """
+        """Rows per output leaf, clamped to ``cap``; leaves can differ under SP."""
         runner_rows = self._cuda_graph_runner.cuda_graph_output_rows(output)
         if runner_rows is not None:
             return runner_rows
@@ -251,23 +237,21 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _slice_output(self, output: Any, num_tokens: Any) -> Any:
-        """``output`` cut to ``num_tokens``: an int for every leaf, or the
-        per-leaf structure ``_output_rows`` returns."""
         if output is None:
             return None
         if torch.is_tensor(output):
             return output[:num_tokens]
         if isinstance(output, PPProxyTensors):
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
             return PPProxyTensors(
-                {
-                    key: t[: _leaf_rows(num_tokens, key)]
-                    for key, t in output.tensors.items()
-                }
+                {key: t[: num_tokens[key]] for key, t in output.tensors.items()}
             )
         if isinstance(output, (list, tuple)):
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
             return type(output)(
-                self._slice_output(item, _leaf_rows(num_tokens, i))
-                for i, item in enumerate(output)
+                self._slice_output(item, rows) for item, rows in zip(output, num_tokens)
             )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
@@ -292,9 +276,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output proxy structure changed between capture sizes: "
                     f"{output.tensors.keys()} != {output_buffer.tensors.keys()}"
                 )
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
             for key, tensor in output.tensors.items():
                 self._copy_output_to_buffer(
-                    tensor, output_buffer.tensors[key], _leaf_rows(num_tokens, key)
+                    tensor, output_buffer.tensors[key], num_tokens[key]
                 )
             return
         if (isinstance(output, list) and isinstance(output_buffer, list)) or (
@@ -305,8 +291,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output sequence structure changed between capture sizes: "
                     f"{len(output)} != {len(output_buffer)}"
                 )
-            for i, (item, buffer) in enumerate(zip(output, output_buffer)):
-                self._copy_output_to_buffer(item, buffer, _leaf_rows(num_tokens, i))
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
+            for item, buffer, rows in zip(output, output_buffer, num_tokens):
+                self._copy_output_to_buffer(item, buffer, rows)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "
