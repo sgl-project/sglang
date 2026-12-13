@@ -98,6 +98,25 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
+def top_p_renorm_prob_cluster(
+    probs: torch.Tensor, top_p: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """FlashInfer's one-launch cluster top-p renorm of fp32 [rows, vocab] probs
+    (kernels/ops/sampling/top_p_renorm_cluster.py), or None where it does not serve the
+    call (shape, device, build); the caller then takes ``top_p_renorm_prob``. Its
+    fixed-point sums do not depend on a summation order, so it is deterministic across
+    ranks like the AIR ``is_deterministic`` path."""
+    if not probs.is_cuda:
+        return None
+    from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+        top_p_renorm_probs_cluster,
+    )
+
+    return top_p_renorm_probs_cluster(
+        probs, top_p.reshape(-1).to(torch.float32).contiguous()
+    )
+
+
 def _top_k_renorm_prob(
     probs: torch.Tensor,
     top_k: Union[torch.Tensor, int],
@@ -131,4 +150,5 @@ __all__ = [
     "renorm_deterministic",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
+    "top_p_renorm_prob_cluster",
 ]

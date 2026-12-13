@@ -664,6 +664,14 @@ class Envs:
     # when a green context cannot be created.
     SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
     SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
+    # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
+    # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan
+    # (kernels/ops/sampling/top_p_renorm_cluster.py; rows 1..320 x vocab 262144), the
+    # deterministic top-p renorm where that kernel does not serve the call. Not bitwise:
+    # the probs are within ~4e-6 relative of torch's, and the kept set can differ from
+    # AIR's only at the nucleus boundary (AIR's float32 masses vs exact fixed-point ones).
+    SGLANG_OPT_SPEC_VERIFY_FAST_PROBS = EnvBool(False)
     # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
     # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
