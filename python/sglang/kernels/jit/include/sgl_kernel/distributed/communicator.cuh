@@ -54,6 +54,13 @@ struct EpochCounter {
   SGL_DEVICE uint32_t load() const {
     return m_half[1] & 1u;
   }
+  /// The current phase before the PDL wait: a gpu-scope relaxed load of the high half,
+  /// for a grid whose predecessor triggers only after its own wait.
+  SGL_DEVICE uint32_t load_relaxed() const {
+    uint32_t hi;
+    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(hi) : "l"(&m_half[1]) : "memory");
+    return hi & 1u;
+  }
   /// One call per participant, from a single thread; no thread filtering here.
   SGL_DEVICE void commit(uint32_t idx = blockIdx.x, uint32_t num = gridDim.x) {
     ptx::red_add_relaxed_gpu(&m_word, idx == 0 ? (uint64_t{1} << 32) - (num - 1) : uint64_t{1});

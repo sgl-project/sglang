@@ -16,6 +16,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
 from sglang.srt.distributed import (
     divide,
+    get_tp_group,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -1824,6 +1825,33 @@ class RowParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
 
         return output, output_bias
+
+    def reduce_group(self, forward_batch=None) -> Optional[GroupCoordinator]:
+        """The group ``forward(..., skip_all_reduce=False)`` all-reduces the output over.
+
+        None when it runs no group all-reduce: no reduction is due, the sequence-parallel
+        reduce-scatter takes over, or the quantized all-reduce is used. Follows the
+        branch conditions in ``forward``; keep both in sync.
+        """
+        tp_size = get_group_rank_size(self.tp_group)[1]
+        if get_forward().sp_active and tp_size > 1:
+            return None
+        if (
+            not ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            or should_skip_mlp_all_reduce()
+        ):
+            return None
+        if self.use_dp_attention_reduce:
+            return get_parallel().attn_tp_group
+        if (
+            forward_batch is not None
+            and not forward_batch.forward_mode.is_decode_or_idle()
+            and get_exec().comm.enable_quant_communications
+        ):
+            return None
+        if self.parallel_group == "tp":
+            return get_parallel().tp_group
+        return get_tp_group()
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"

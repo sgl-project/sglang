@@ -832,6 +832,50 @@ class GroupCoordinator:
                 outplace_all_reduce_method="auto",
             )
 
+        method = self._eager_all_reduce_method(input_, pynccl_comm=pynccl_comm)
+        if method == "pynccl_symm":
+            self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
+            with pynccl_comm.change_state(enable=True):
+                pynccl_comm.all_reduce(input_)
+                return input_
+
+        if method == "flashinfer":
+            return flashinfer_allreduce(input_, group_name=self.unique_name)
+
+        if method != "inplace":
+            return outplace_all_reduce(
+                input_,
+                group_name=self.unique_name,
+                outplace_all_reduce_method=method,
+            )
+        else:
+            inplace_all_reduce(input_, group_name=self.unique_name)
+            return input_
+
+    def all_reduce_method(self, input_: torch.Tensor) -> str:
+        """The path ``all_reduce(input_)`` takes now, without running it.
+
+        One of "none" (single rank), "cpu", "hpu", "xpu", "compile" (resolved inside
+        the traced op), "pynccl_symm", "flashinfer", "inplace", or the out-of-place
+        method ("ca", "pcie_ipc", "qr", "pymscclpp", "torch_symm_mem", "pynccl").
+        """
+        if self.world_size == 1:
+            return "none"
+        if input_.is_cpu:
+            return "cpu"
+        if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
+            return "hpu"
+        if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
+            return "xpu"
+        if torch.compiler.is_compiling():
+            return "compile"
+        return self._eager_all_reduce_method(
+            input_, pynccl_comm=self.get_available_pynccl_comm()
+        )
+
+    def _eager_all_reduce_method(
+        self, input_: torch.Tensor, *, pynccl_comm: Optional[Any]
+    ) -> str:
         should_use_pymscclpp_allreduce = (
             self.pymscclpp_comm is not None
             and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
@@ -847,27 +891,18 @@ class GroupCoordinator:
             and not should_use_pymscclpp_allreduce
             and not should_use_custom_allreduce
         ):
-            self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
-            with pynccl_comm.change_state(enable=True):
-                pynccl_comm.all_reduce(input_)
-                return input_
+            return "pynccl_symm"
 
         if self._can_use_flashinfer_allreduce(input_):
-            return flashinfer_allreduce(input_, group_name=self.unique_name)
+            return "flashinfer"
 
         outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
             input_=input_,
             should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
         )
         if outplace_all_reduce_method is not None:
-            return outplace_all_reduce(
-                input_,
-                group_name=self.unique_name,
-                outplace_all_reduce_method=outplace_all_reduce_method,
-            )
-        else:
-            inplace_all_reduce(input_, group_name=self.unique_name)
-            return input_
+            return outplace_all_reduce_method
+        return "inplace"
 
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """

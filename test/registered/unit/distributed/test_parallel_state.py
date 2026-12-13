@@ -38,6 +38,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -121,6 +122,76 @@ def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, siz
     torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
     torch.testing.assert_close(input_, original)
     coordinator.all_reduce.assert_called_once()
+
+
+def _comm(**predicates):
+    return SimpleNamespace(
+        disabled=False, **{name: Mock(return_value=v) for name, v in predicates.items()}
+    )
+
+
+@pytest.mark.parametrize(
+    "expected,fields,flashinfer",
+    [
+        ("pynccl_symm", dict(symmetric=True), False),
+        # A one-shot custom all-reduce outranks the symmetric-memory pynccl path.
+        ("ca", dict(symmetric=True, ca_comm=_comm(should_custom_ar=True)), False),
+        ("flashinfer", dict(ca_comm=_comm(should_custom_ar=True)), True),
+        ("qr", dict(qr_comm=_comm(should_quick_allreduce=True)), False),
+        ("inplace", dict(ca_comm=_comm(should_custom_ar=False)), False),
+    ],
+)
+def test_all_reduce_method_names_the_path_all_reduce_takes(
+    expected, fields, flashinfer
+):
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    pynccl = SimpleNamespace(
+        available=True, change_state=Mock(return_value=nullcontext()), all_reduce=Mock()
+    )
+    group.__dict__.update(
+        world_size=2,
+        unique_name="tp:0",
+        hpu_communicator=None,
+        xpu_communicator=None,
+        pynccl_comm=pynccl,
+        pymscclpp_comm=None,
+        ca_comm=fields.get("ca_comm"),
+        pcie_ipc_comm=None,
+        qr_comm=fields.get("qr_comm"),
+        torch_symm_mem_comm=None,
+        is_symmetric_memory_enabled=lambda: fields.get("symmetric", False),
+        debug_check_symmetric_mempool=Mock(),
+        _can_use_flashinfer_allreduce=Mock(return_value=flashinfer),
+    )
+    # Not on CPU, so the device dispatch is taken.
+    input_ = torch.empty(8, device="meta")
+    with (
+        patch.object(parallel_state, "flashinfer_allreduce") as fi,
+        patch.object(parallel_state, "outplace_all_reduce") as outplace,
+        patch.object(parallel_state, "inplace_all_reduce") as inplace,
+    ):
+        method = group.all_reduce_method(input_)
+        group.all_reduce(input_)
+    taken = [
+        name
+        for name, mock in (
+            ("pynccl_symm", pynccl.all_reduce),
+            ("flashinfer", fi),
+            ("inplace", inplace),
+        )
+        if mock.called
+    ]
+    if outplace.called:
+        taken.append(outplace.call_args.kwargs["outplace_all_reduce_method"])
+    assert taken == [expected]
+    assert method == expected
+
+    group.world_size = 1
+    assert group.all_reduce_method(input_) == "none"
+    group.world_size = 2
+    assert group.all_reduce_method(torch.empty(8, device="cpu")) == "cpu"
+    with patch.object(torch.compiler, "is_compiling", return_value=True):
+        assert group.all_reduce_method(input_) == "compile"
 
 
 @pytest.mark.parametrize(

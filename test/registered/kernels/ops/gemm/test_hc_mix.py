@@ -131,5 +131,44 @@ def test_splitk_dense_silu_serves_a_raised_max_m():
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="the split-K epilogue GEMM is tcgen05 (sm_100 family) only",
+)
+@pytest.mark.parametrize(
+    "m,tactic_fields", [(8, (64, 8, 16, 4)), (64, (64, 8, 4, 6)), (200, (64, 32, 4, 4))]
+)
+def test_splitk_dense_tf32_ready_words_keep_the_output(m, tactic_fields):
+    """FP32 operands read as TF32; the ready-word epilogue publishes exactly the tiles
+    it stored and writes the same output bytes."""
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+        run_splitk_dense_tf32,
+    )
+
+    n, k = 256, 8192
+    torch.manual_seed(m)
+    x = torch.randn(m, k, device="cuda")
+    w = torch.randn(n, k, device="cuda") / k**0.5
+    tactic = SplitKTactic(*tactic_fields)
+    out = torch.empty(m, n, device="cuda")
+    run_splitk_dense_tf32(x, w.t(), out, pdl=True, tactic=tactic, max_m=256)
+    ref = x.to(torch.float64) @ w.t().to(torch.float64)
+    # TF32 keeps 10 mantissa bits of each product's operands.
+    torch.testing.assert_close(out.to(torch.float64), ref, atol=5e-2, rtol=1e-2)
+
+    ready = torch.zeros(144, dtype=torch.int32, device="cuda")
+    ready[0] = 5
+    published = torch.empty_like(out)
+    run_splitk_dense_tf32(
+        x, w.t(), published, pdl=True, tactic=tactic, max_m=256, ready_words=ready
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(published, out)
+    blocks = -(-m // tactic.mma_n) * (tactic.mma_n // 8)
+    assert (ready[4 : 4 + 4 * blocks] == 5).all()
+    assert (ready[4 + 4 * blocks :] == 0).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
