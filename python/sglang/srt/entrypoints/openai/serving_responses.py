@@ -497,6 +497,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         if arguments_error is not None:
             return self.create_error_response(arguments_error, param="input")
 
+        collision_error = self._replayed_call_collision(request)
+        if collision_error is not None:
+            return self.create_error_response(collision_error, param="input")
+
         tool_adapter = None
         tool_adapter_cls = self._tool_adapter_cls
         # Muse / native-namespace renderers render namespaces themselves, and
@@ -2019,6 +2023,47 @@ class OpenAIServingResponses(OpenAIServingChat):
             return encoder.namespace_call_name
         return flat_namespace_tool_name
 
+    def _replayed_call_collision(self, request: ResponsesRequest) -> Optional[str]:
+        """Why a replayed namespace-member call would stand for another tool: this
+        renderer replays it under a name built from its namespace and own name, and
+        the current request can declare that name for an unrelated tool. The
+        declaration check sees only this request's tools, so the clash is left to
+        reach the prompt and attribute the earlier call and result to that tool."""
+        if self._renders_natively(request):
+            # The native path binds stored calls in conversion order and already
+            # reports a moved or redefined name.
+            return None
+        namer = self._namespace_call_namer()
+        if namer is None:
+            return None
+        declared: dict[str, Optional[tuple]] = {}
+        for tool in request.tools:
+            if tool.type == "namespace" and tool.name:
+                for member in namespace_functions(tool):
+                    declared[namer(tool.name, member["name"])] = (
+                        tool.name,
+                        member["name"],
+                    )
+            elif tool.type in ("function", "custom") and tool.name:
+                declared.setdefault(tool.name, None)
+        for item in self._history_items(request):
+            if not isinstance(item, dict) or item.get("type") not in (
+                "function_call",
+                "custom_tool_call",
+            ):
+                continue
+            namespace, name = item.get("namespace"), item.get("name")
+            if not namespace or not isinstance(name, str):
+                continue
+            alias = namer(namespace, name)
+            if alias in declared and declared[alias] != (namespace, name):
+                return (
+                    f"The history called {namespace}.{name} as {alias!r}, which this "
+                    "request declares as a different tool; declare the namespace the "
+                    "call was made with, or rename that tool"
+                )
+        return None
+
     def _response_tools_to_chat_tools(self, request: ResponsesRequest) -> list[Tool]:
         if request._tool_state.chat_tools is not None:
             return list(request._tool_state.chat_tools)
@@ -2487,6 +2532,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return f"{first}\n\n{second}"
             return _join_parts(_as_parts(first), _as_parts(second))
 
+        def _has_media(content: Any) -> bool:
+            """Whether the content carries media of its own. Models that place media
+            at placeholders written in the text count them per turn, so one turn's
+            media would land in the other turn's placeholders once folded together."""
+            return any(
+                isinstance(part, dict) and part.get("type") not in (None, "text")
+                for part in _as_parts(content)
+            )
+
         def _append_user_message(instructions: Any, user_content: Any) -> Any:
             """Fold the user message after an instruction block, marked so the two
             still read as separate parts of one turn."""
@@ -2521,6 +2575,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 other_msgs
                 and isinstance(other_msgs[-1], dict)
                 and other_msgs[-1].get("role") == "user"
+                and not (
+                    _has_media(content) or _has_media(other_msgs[-1].get("content"))
+                )
             ):
                 prev = dict(other_msgs[-1])
                 prev["content"] = _merge_user_contents(prev.get("content"), content)
@@ -2541,6 +2598,26 @@ class OpenAIServingResponses(OpenAIServingChat):
             if not pending_instructions:
                 return
             _append_to_prev_or_new_user(_take_pending(), None)
+
+        def _keeps_thinking_boundary() -> bool:
+            """Whether this encoder frames assistant thinking by position: dsv32
+            renders a thinking block only after the last user message, so an
+            appended user turn rewrites every earlier assistant block."""
+            return getattr(self, "chat_encoding_spec", None) == "dsv32"
+
+        def _flush_trailing_instruction() -> None:
+            """Place an instruction that arrives after the last user turn. Where the
+            thinking boundary is positional, a user turn would move it and rewrite
+            the earlier assistant blocks, re-prefilling everything after them; a
+            system message renders in place and is not counted as a user turn."""
+            if not pending_instructions:
+                return
+            if not other_msgs or not _keeps_thinking_boundary():
+                _flush_pending_to_prev_or_new()
+                return
+            content = _take_pending()
+            if content:
+                other_msgs.append({"role": "system", "content": content})
 
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
@@ -2588,7 +2665,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     continue
                 _flush_pending_to_prev_or_new()
                 other_msgs.append(m)
-        _flush_pending_to_prev_or_new()
+        _flush_trailing_instruction()
         if system_chunks:
             return [
                 {"role": "system", "content": "\n\n".join(system_chunks)}

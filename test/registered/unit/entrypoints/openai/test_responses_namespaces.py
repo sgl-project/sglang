@@ -605,6 +605,61 @@ def test_deepseek_recipe_names_members_the_way_it_replays_them():
     assert name(object(), "crm", "lookup") == "crm::lookup"
 
 
+def test_replayed_member_alias_colliding_with_a_new_declaration_is_rejected():
+    """Two turns whose tool set changes: the first called `crm.lookup`; the next
+    drops the namespace and declares an unrelated top-level `crm__lookup`. Replaying
+    the call under that flat name would attribute the earlier call and its result to
+    the new tool, so the request is rejected rather than misattributed."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    history = [
+        _replayed_call(),
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+    ]
+    response = asyncio.run(
+        serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                tools=[
+                    {
+                        "type": "function",
+                        "name": "crm__lookup",
+                        "parameters": {"type": "object"},
+                    }
+                ],
+                input=history,
+            )
+        )
+    )
+    assert response.status_code == 400
+    assert "crm__lookup" in json.loads(response.body)["error"]["message"]
+
+
+def test_replayed_member_alias_guard_keeps_the_ordinary_continuation():
+    """The guard fires only on a real clash: the member still declared, or an
+    unrelated tool set, both leave the replayed call standing for what it called."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    history = [_replayed_call()]
+
+    def request_with(tools):
+        return ResponsesRequest(model="x", store=False, tools=tools, input=history)
+
+    colliding = request_with(
+        [{"type": "function", "name": "crm__lookup", "parameters": {"type": "object"}}]
+    )
+    assert serving._replayed_call_collision(colliding) is not None
+
+    declared = request_with([namespace(name="lookup", namespace="crm")])
+    assert serving._replayed_call_collision(declared) is None
+
+    unrelated = request_with(
+        [{"type": "function", "name": "clock", "parameters": {"type": "object"}}]
+    )
+    assert serving._replayed_call_collision(unrelated) is None
+
+
 def _text_streams_before_the_turn_ends(serving, request) -> bool:
     """Whether a text delta reaches the consumer while the turn is still running:
     the phase buffer holds text until it knows whether a call follows."""
@@ -686,46 +741,28 @@ def test_stream_skips_the_phase_buffer_when_no_call_can_reach_the_client():
 
 def test_namespace_only_streaming_without_tool_parser_does_not_buffer():
     """With namespace-only tools, tool_choice='auto', and no tool_call_parser,
-    streaming must yield text deltas immediately rather than buffering."""
+    streaming must yield text deltas while the turn is still running: the phase
+    buffer flushes ahead of `response.completed`, so only a generator that waits
+    after its first chunk can tell buffering from streaming."""
     serving = make_serving()
     serving.tool_call_parser = None
-    tools = [namespace(name="lookup", namespace="crm")]
-
-    async def generate(adapted, raw_request):
-        yield engine_chunk("Hello", 1, finish=False)
-        yield engine_chunk("Hello world", 2, finish=True)
-
-    def render(chat_request, is_multimodal):
-        return MessageProcessingResult(
-            prompt="p",
-            prompt_ids=[1, 2],
-            image_data=None,
-            audio_data=None,
-            video_data=None,
-            modalities=[],
-            stop=[],
-        )
-
-    serving.tokenizer_manager.generate_request = generate
-
-    async def run():
-        stream = await serving.create_responses(
-            ResponsesRequest(
-                model="x", stream=True, store=False, input="Hi", tools=tools
+    request = ResponsesRequest(
+        model="x",
+        stream=True,
+        store=False,
+        input="Hi",
+        tools=[namespace(name="lookup", namespace="crm")],
+    )
+    # What the generic renderer is offered once the namespace is flattened.
+    request._tool_state = ResponseToolState(
+        chat_tools=[
+            Tool(
+                type="function",
+                function=Function(name="crm__lookup", parameters={"type": "object"}),
             )
-        )
-        seen = []
-        async for ev in stream:
-            if not ev.strip():
-                continue
-            payload = json.loads(ev.split("data: ", 1)[1])
-            seen.append(payload)
-            if payload["type"] == "response.output_text.delta":
-                assert not any(p["type"] == "response.completed" for p in seen)
-        assert any(p["type"] == "response.output_text.delta" for p in seen)
-
-    with patch.object(serving, "_apply_conversation_template", side_effect=render):
-        asyncio.run(run())
+        ]
+    )
+    assert _text_streams_before_the_turn_ends(serving, request)
 
 
 if __name__ == "__main__":

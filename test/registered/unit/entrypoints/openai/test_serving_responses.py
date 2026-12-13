@@ -1800,6 +1800,126 @@ def test_late_system_image_keeps_chat_content_parts():
     ChatCompletionRequest(model="x", messages=merged)
 
 
+def test_late_instruction_keeps_each_turn_media_in_place():
+    """A user turn with media of its own is not folded into the user turn before it:
+    a model that places media at placeholders written in the text counts them per
+    turn, so folding would drop the later image into the earlier turn's placeholder.
+    Text-only turns still fold, which is what alternation-strict templates need."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    def image_urls(message):
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        return [
+            part["image_url"]["url"]
+            for part in content
+            if part.get("type") == "image_url"
+        ]
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Look <image>"},
+                        {"type": "input_image", "image_url": "http://x/a.png"},
+                    ],
+                },
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "http://x/b.png"},
+                        {"type": "input_text", "text": "What is this?"},
+                    ],
+                },
+            ],
+        )
+    )
+    users = [m for m in merged if m["role"] == "user"]
+    assert len(users) == 2
+    assert image_urls(users[0]) == ["http://x/a.png"]
+    assert image_urls(users[1]) == ["http://x/b.png"]
+
+    text_only = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Environment context"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {"role": "user", "content": "Question"},
+            ],
+        )
+    )
+    assert [m["role"] for m in text_only] == ["system", "user"]
+
+
+def test_late_instruction_after_tool_result_keeps_the_dsv32_prefix():
+    """dsv32 renders an assistant thinking block only after the last user message, so
+    an instruction that arrives after a tool result goes in as a system message: a
+    user turn would move that boundary, rewrite the earlier assistant block and force
+    the tool result to be re-prefilled while a background command runs."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    history = [
+        {"role": "user", "content": "Run"},
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking about results"}],
+        },
+        {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok " * 2000},
+    ]
+    update = [{"role": "developer", "content": "Prefer short answers"}]
+
+    def messages_with(extra):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                instructions="Stable instructions",
+                input=history + extra,
+            )
+        )
+
+    before, after = messages_with([]), messages_with(update)
+    assert [m["role"] for m in after] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "system",
+    ]
+
+    def render(messages):
+        return encoding_dsv32.encode_messages(
+            messages, thinking_mode="thinking", drop_thinking=False
+        )
+
+    prefix, prompt = render(before), render(after)
+    assert prompt.startswith(prefix)
+    assert "thinking about results" in prompt
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_completion_preserves_cancelled_response(response_serving, stream):
     serving = response_serving(enabled=True, harmony=not stream)
