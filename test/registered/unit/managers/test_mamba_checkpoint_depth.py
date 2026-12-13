@@ -25,12 +25,11 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     _MambaRadixCacheV2TrackEntry,
 )
-from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
@@ -260,16 +259,20 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         runtime limits (here a shortest-prefill reservation) must not cut a
         continuing request below the checkpoint grid, nor starve it there."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
-        from sglang.srt.managers.schedule_policy import SchedulePolicy
+        from sglang.srt.managers.schedule_policies.planner import (
+            SchedulePlanner,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
+        )
 
         # The chunk reservation reads the encoder replay flag.
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
-        policy = object.__new__(SchedulePolicy)
-        policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
-        policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
-        policy.shortest_prefill_aging_factor = 0.0
+        planner = object.__new__(SchedulePlanner)
+        planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
+        planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -285,7 +288,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = policy.shortest_prefill_chunk_limit(
+            limit = planner.chunked_req_limit(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
             self.assertEqual(limit, 32)
