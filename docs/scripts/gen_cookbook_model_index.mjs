@@ -69,6 +69,7 @@ const CAPABILITIES = {
   "document-parsing": ["Document Parsing", "document parser"],
 };
 const BADGE_CAPABILITIES = { dVLA: "vla", WAM: "wam" };
+const DERIVED_USE_CASES = { "vlm-mllm": ["vlm", "mllm"] };
 // <ModelDirectory> mode prop -> frontmatter field.
 const DIRECTORY_MODES = { modalities: "modalities", "use-cases": "use_cases" };
 const ROLE_SECTIONS = {
@@ -368,13 +369,18 @@ const stripNonRenderedMdx = (source) => {
 const mediaTerms = new Map(["t2i", "i2i", "image-editing", "t2v", "i2v"].flatMap(
   (tag) => CAPABILITIES[tag].map((term) => [term.toLowerCase().replaceAll("-", " "), tag]),
 ));
-const mediaCapabilities = (source) => {
+const mediaCapabilities = (where, source, fail) => {
   const badges = /<DiffusionModelTags\s+tags=\{(\[[^\]]*\])\}\s*\/>/.exec(stripNonRenderedMdx(source));
   if (!badges) return [];
   let labels;
   try {
     labels = JSON.parse(badges[1]);
   } catch {
+    fail(where, "<DiffusionModelTags tags={[...]}> must use double-quoted JSON strings without trailing commas");
+    return [];
+  }
+  if (!Array.isArray(labels)) {
+    fail(where, "<DiffusionModelTags tags={[...]}> must be a JSON string array");
     return [];
   }
   return labels.filter((s) => typeof s === "string").flatMap((s) => s.split(" / "))
@@ -401,6 +407,13 @@ export const buildIndex = (docsDir = DOCS) => {
     if (required && !value.length) fail(where, `\`${field}\` needs at least one value`);
     const known = Object.keys(vocabulary);
     for (const tag of value) {
+      if (field === "use_cases" && Object.hasOwn(DERIVED_USE_CASES, tag)) {
+        fail(
+          where,
+          `use_cases tag "${tag}" is derived from capabilities (${DERIVED_USE_CASES[tag].join(" or ")}), declare it under \`capabilities\``,
+        );
+        continue;
+      }
       if (!known.includes(tag)) fail(where, `unknown ${field} tag "${tag}"; expected one of ${known.join(", ")}`);
     }
     if (new Set(value).size !== value.length) fail(where, `\`${field}\` lists a tag twice`);
@@ -425,10 +438,14 @@ export const buildIndex = (docsDir = DOCS) => {
     const description = data.description || data.metatags?.description || "";
     const capabilities = tagList(where, data, "capabilities", false, CAPABILITIES);
     if (Object.hasOwn(BADGE_CAPABILITIES, data.tag)) capabilities.push(BADGE_CAPABILITIES[data.tag]);
-    if (source.includes("<DiffusionModelTags")) capabilities.push(...mediaCapabilities(source));
+    if (source.includes("<DiffusionModelTags")) capabilities.push(...mediaCapabilities(where, source, fail));
+    if (capabilities.includes("image-editing")) capabilities.push("i2i");
+    const orderedCapabilities = Object.keys(CAPABILITIES).filter((tag) => capabilities.includes(tag));
     const useCases = new Set(tagList(where, data, "use_cases", false));
-    // This preset is a union. An audio-language recipe need not support vision.
-    if (capabilities.includes("vlm") || capabilities.includes("mllm")) useCases.add("vlm-mllm");
+    for (const [useCase, sourceCaps] of Object.entries(DERIVED_USE_CASES)) {
+      if (sourceCaps.some((cap) => orderedCapabilities.includes(cap))) useCases.add(useCase);
+    }
+    const orderedUseCases = Object.keys(VOCABULARY.use_cases).filter((tag) => useCases.has(tag));
     if (!data.title) fail(where, "missing `title`");
     models.push({
       title: data.title || page,
@@ -436,8 +453,8 @@ export const buildIndex = (docsDir = DOCS) => {
       section,
       vendor,
       modalities: tagList(where, data, "modalities", true),
-      use_cases: [...useCases],
-      ...(capabilities.length ? { capabilities: [...new Set(capabilities)] } : {}),
+      use_cases: orderedUseCases,
+      ...(orderedCapabilities.length ? { capabilities: orderedCapabilities } : {}),
       description: typeof description === "string" ? description : "",
     });
   }

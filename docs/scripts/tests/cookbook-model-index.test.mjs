@@ -121,20 +121,32 @@ test("a fixture with valid tags builds in sidebar order", () => {
 
 test("unknown, missing and stray tags fail", () => {
   const { failures } = fixture(
-    { policy: "modalities: [actions]\n", world: "use_cases: [robotics]\n", intro: "---\ntitle: Overview\nmodalities: [text]\n---\n" },
+    {
+      policy: "modalities: [actions]\nuse_cases: [vlm-mllm]\n",
+      world: "use_cases: [robotics]\n",
+      intro: "---\ntitle: Overview\nmodalities: [text]\n---\n",
+    },
     DIRECTORY,
   );
   const has = (pattern) => assert.ok(failures.some((f) => pattern.test(f)), `${pattern} not in\n${failures.join("\n")}`);
   has(/Policy\.mdx: unknown modalities tag "actions"/);
+  has(/Policy\.mdx: use_cases tag "vlm-mllm" is derived from capabilities/);
   has(/World\.mdx: missing `modalities`/);
   has(/intro\.mdx: declares `modalities` but is not a model page/);
+  const malformedBadge = fixture(
+    { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags tags={['text-to-image']} />\n` },
+    DIRECTORY,
+  );
+  assert.ok(
+    malformedBadge.failures.some((f) => /Policy\.mdx: <DiffusionModelTags tags=\{\[\.\.\.\]}> must use double-quoted JSON strings/.test(f)),
+  );
 });
 
 test("capabilities preserve model roles and overlapping document tasks", () => {
   const { models } = buildIndex();
   const page = (name) => models.find((m) => m.title === name);
   for (const name of ["Pi0.5", "LingBot-VLA-2.0"]) assert.ok(page(name).capabilities.includes("vla"));
-  assert.deepEqual(page("LingBot World").capabilities, ["world-model"]);
+  assert.deepEqual(page("LingBot World").capabilities, ["i2v", "world-model"]);
   assert.deepEqual(page("FLUX 3 Action").capabilities, ["wam"]);
   assert.ok(page("Kandinsky6 SR").capabilities.includes("upscaling"));
   assert.ok(!page("LingBot World").capabilities.includes("upscaling"));
@@ -155,6 +167,9 @@ test("language model families, visual tasks and generation routes stay distinct"
   }
   assert.deepEqual(new Set(page("FLUX.3").capabilities), new Set(["t2i", "i2i", "image-editing"]));
   assert.deepEqual(new Set(page("Wan2.1").capabilities), new Set(["t2v", "i2v"]));
+  for (const m of models.filter((m) => (m.capabilities || []).includes("image-editing"))) {
+    assert.ok(m.capabilities.includes("i2i"), `${m.title} edits images but lacks i2i`);
+  }
   assert.ok(!page("ModernBERT-base").use_cases.includes("vlm-mllm"));
   assert.ok(!page("Pi0.5").use_cases.includes("vlm-mllm"));
 });

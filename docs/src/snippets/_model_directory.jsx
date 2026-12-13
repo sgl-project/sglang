@@ -311,6 +311,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       const otherList = list.filter(
         (m) => !(m.modalities || []).includes("action") && !(m.modalities || []).includes("video")
       );
+      const hasOverlap = actionList.some((m) => (m.modalities || []).includes("video"));
       return (
         <div key={tag} className="sgc-dir-sections">
           <div className="sgc-dir-section">
@@ -320,6 +321,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             </div>
             <div className="sgc-dir-blurb">
               Action policies for robot control alongside world models and simulators used to roll out scenes under control inputs.
+              {hasOverlap ? " Models outputting both actions and video appear in both subsections." : null}
             </div>
           </div>
           {actionList.length ? (
