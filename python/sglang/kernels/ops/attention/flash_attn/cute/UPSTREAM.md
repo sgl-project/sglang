@@ -49,3 +49,10 @@ old `interface.py`. Nothing imports them after the copy.
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`) |
 | `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
 | `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
+
+## Changes outside the copied files
+
+In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
+
+- `rel_bias` raises `NotImplementedError`.
+- MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.

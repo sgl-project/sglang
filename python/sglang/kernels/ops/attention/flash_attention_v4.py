@@ -9,8 +9,11 @@ import torch.nn.functional as F
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 try:
-    from sglang.kernels.ops.attention.flash_attn.cute import (
-        flash_attn_varlen_func as _flash_attn_varlen_func,
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        TensorwiseScales as _TensorwiseScales,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _flash_attn_fwd as _flash_attn_varlen_func,
     )
 except Exception as _e:  # pragma: no cover
     _flash_attn_varlen_func = None
@@ -117,16 +120,6 @@ def flash_attn_gqa_512(
         )
     cache[key](*args)
     return out
-
-
-@cache
-def _uses_dedicated_hd256_kernel() -> bool:
-    # Mirrors use_dedicated_hd256_kernel in flash_attn/cute/interface.py.
-    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
-        _get_device_arch,
-    )
-
-    return _get_device_arch() // 10 in (10, 11)
 
 
 def _maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -238,20 +231,22 @@ def flash_attn_varlen_func(
             "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
+    # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
+    if rel_bias is not None or rel_bias_prep_cache is not None:
+        raise NotImplementedError(
+            "FA4: relative position bias (rel_bias) is not supported by the "
+            "upstream SM90/SM100 forward kernels."
+        )
+    if sfq is not None or sfk is not None or sfv is not None:
+        raise NotImplementedError(
+            "FA4: MXFP8 block scales (sfq/sfk/sfv) are not supported; upstream "
+            "BlockScales support only dense, unpaged, unsplit "
+            "flash_attn_func."
+        )
+    if out is not None and out.stride(-1) != 1:
+        raise ValueError("out must have stride 1 in the last dimension")
+
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
-    if (
-        qv is None
-        and q.shape[-1] == 256
-        and k.shape[-1] == 256
-        and v.shape[-1] == 256
-        and _uses_dedicated_hd256_kernel()
-    ):
-        # The vendored dedicated hd256 kernel assumes dense Q/K/V strides. Other
-        # archs read the real strides, so a strided paged KV cache (e.g. a layer of
-        # the unified-memory pool) must not be copied whole on every call.
-        # TODO: Remove this workaround after the FA4 in current environment includes
-        # https://github.com/Dao-AILab/flash-attention/pull/2670 (flash-attn-4 >= 4.0.0b20).
-        q, k, v = [t.contiguous() for t in (q, k, v)]
     q, qv, mla_head_padding = _pad_mla_q_heads(q, qv, v, pack_gqa)
     if qv is not None and num_splits < 1:
         # FA4 MLA does not implement split-KV; auto mode must use one split.
@@ -268,37 +263,15 @@ def flash_attn_varlen_func(
     if window_size == (-1, -1):
         window_size = (None, None)
 
-    # sf* = MXFP8 UE8M0 block scale factors (per-32-element), for the
-    # block-scaled QK^T / V-dequant path. *_descale = the legacy per-tensor
-    # FP8 descale scalars (kv_cache_dtype fp8_e4m3/fp8_e5m2). Only one group is
-    # ever populated for a given call. Non-None kwargs only, so bf16/other calls
-    # don't hand these to the kernel.
-    sf_kwargs = {}
-    if sfq is not None:
-        sf_kwargs["sfq"] = sfq
-    if sfk is not None:
-        sf_kwargs["sfk"] = sfk
-    if sfv is not None:
-        sf_kwargs["sfv"] = sfv
-
-    descale_kwargs = {}
-    if q_descale is not None:
-        descale_kwargs["q_descale"] = q_descale
-    if k_descale is not None:
-        descale_kwargs["k_descale"] = k_descale
-    if v_descale is not None:
-        descale_kwargs["v_descale"] = v_descale
-
-    rel_bias_kwargs = {}
-    if rel_bias is not None:
-        rel_bias_kwargs["rel_bias"] = rel_bias
-        if rel_bias_presheared:
-            rel_bias_kwargs["rel_bias_presheared"] = True
-    if rel_bias_prep_cache is not None:
-        rel_bias_kwargs["rel_bias_prep_cache"] = rel_bias_prep_cache
+    # Upstream takes the per-(batch, kv_head) FP8 descales as one typed argument.
+    scales = None
+    if q_descale is not None or k_descale is not None or v_descale is not None:
+        scales = _TensorwiseScales(q=q_descale, k=k_descale, v=v_descale)
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
     out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
+    # Upstream's public flash_attn_varlen_func takes no out= and wraps the call in an
+    # autograd Function: call the forward directly until it takes out=.
     result = _flash_attn_varlen_func(
         q=q,
         k=k,
@@ -314,7 +287,8 @@ def flash_attn_varlen_func(
         softmax_scale=softmax_scale,
         causal=causal,
         softcap=softcap,
-        window_size=window_size,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
         learnable_sink=learnable_sink,
         num_splits=num_splits,
         pack_gqa=pack_gqa,
@@ -322,12 +296,11 @@ def flash_attn_varlen_func(
         score_mod=score_mod,
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
-        **sf_kwargs,
-        **descale_kwargs,
-        **rel_bias_kwargs,
+        scales=scales,
         **out_kwargs,
     )
-    result = _unpad_mla_result(result, mla_head_padding)
+    # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
+    result = _unpad_mla_result(result[:2], mla_head_padding)
 
     if return_softmax_lse:
         return result
