@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.action import api, protocol
 from sglang.multimodal_gen.runtime.models.vlas import pi05_policy
 from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import Pi05PolicyModel
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages import vla
 from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
 
@@ -142,11 +143,19 @@ def http(monkeypatch):
     async def forward(req):
         seen.append(req)
         output = {"request_id": req.request_id, "actions": np.zeros((H, 7), np.float32)}
-        return SimpleNamespace(output=[output])
+        return OutputBatch(output=[output])
 
     monkeypatch.setattr(protocol.async_scheduler_client, "forward", forward)
     with TestClient(app) as client:
         yield client, seen
+
+
+def test_segmented_server_rejects_guidance_before_dispatch():
+    args = server_args(7)
+    args.pipeline_config.enable_segmented_actions = True
+    payload = request({"actions": rows(3, 7), "inference_delay": 1})
+    with pytest.raises(ValueError, match="segmented actions"):
+        protocol.build_action_sampling_params(payload, args)
 
 
 def test_http_and_websocket_deliver_guidance(http):

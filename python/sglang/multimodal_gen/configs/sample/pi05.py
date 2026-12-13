@@ -84,6 +84,8 @@ class Pi05SamplingParams(ActionSamplingParams):
     def _validate_with_pipeline_config(self, pipeline_config):
         super()._validate_with_pipeline_config(pipeline_config)
         if self.rtc_guidance is not None:
+            if pipeline_config.enable_segmented_actions:
+                raise ValueError("rtc_guidance does not support segmented actions")
             self.rtc_guidance = _parse_rtc_guidance(
                 self.rtc_guidance,
                 pipeline_config.output_action_dim,
@@ -110,7 +112,7 @@ def _parse_rtc_guidance(value: Any, width: int, horizon: int) -> dict[str, Any]:
         raise ValueError("rtc_guidance.actions must be an array of action rows")
     try:
         actions = np.asarray(actions, dtype=np.float32)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("rtc_guidance.actions must be numeric") from exc
     if (
         actions.ndim != 2
