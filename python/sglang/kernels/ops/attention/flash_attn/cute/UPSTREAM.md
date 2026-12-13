@@ -158,3 +158,29 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
   function outside the wrapper (Inkling2 vision, the QSA fallback) take it from the wrapper's
   `interface_flash_attn_varlen_func`, the copy's on SM12x: SM12x runs the `fa4_sm120` kernels as
   on main.
+
+## Lines changed per copied file
+
+Lines starting with `>` (added) and `<` (removed) in the output of `diff`, run in this
+directory against an upstream checkout at c3d14b2d2a (`$UP`) after reversing the `sed` above:
+
+```
+sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\b/\1\2 flash_attn.cute/' "$f" \
+  | diff "$UP/flash_attn/cute/$f" - | grep -c '^>'
+```
+
+| File | Lines + / - |
+|---|---|
+| `interface.py` | 162 / 31 |
+| `flash_fwd_sm90.py` | 842 / 100 |
+| `flash_fwd.py` | 76 / 26 |
+| `config.py` | 63 / 7 |
+| `block_sparse_utils.py` | 34 / 2 |
+| `flash_fwd_mla_sm100.py` | 34 / 6 |
+| `pack_gqa.py` | 30 / 0 |
+| `utils.py` | 30 / 0 |
+| `flash_fwd_combine.py` | 9 / 2 |
+| `named_barrier.py` | 9 / 0 |
+| `block_info.py` | 6 / 0 |
+| `flash_fwd_sm100.py` | 3 / 0 |
+| `pyproject.toml` | 3 / 3 |
