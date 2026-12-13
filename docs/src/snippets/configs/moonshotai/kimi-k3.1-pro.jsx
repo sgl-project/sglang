@@ -274,7 +274,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -1490,7 +1490,7 @@ export const config = {
         "--tp-size 16",
         "--ep-size 16",
         "--pp-size 4",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--mem-fraction-static 0.72",
         "--chunked-prefill-size 8192",
