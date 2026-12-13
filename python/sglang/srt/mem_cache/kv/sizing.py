@@ -47,6 +47,10 @@ class KVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     window_ratio: float = 1.0
     window_request_cap: bool = False
     max_running_requests: Optional[int] = None
+    # A bound sizing itself imposes (pipeline stages agree on the smallest
+    # concurrency); unlike max_running_requests it keeps the state targets an
+    # estimated concurrency gets.
+    running_cap: Optional[int] = None
     max_total_tokens: Optional[int] = None
     pre_alloc_rows: int = 0
     # The request table's req_to_token row width.
@@ -84,18 +88,20 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
 
 def _request_estimate(plan, inp):
     if inp.max_running_requests is not None:
-        return inp.max_running_requests
-    if inp.full_tokens is not None:
-        tokens = inp.full_tokens
+        running = inp.max_running_requests
     else:
-        tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
-    return max(
-        1,
-        min(
-            tokens // 2,
-            max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
-        ),
-    )
+        if inp.full_tokens is not None:
+            tokens = inp.full_tokens
+        else:
+            tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
+        running = max(
+            1,
+            min(
+                tokens // 2,
+                max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
+            ),
+        )
+    return running if inp.running_cap is None else min(running, inp.running_cap)
 
 
 def _fixed_terms(plan, inp, running, strategy):

@@ -4134,7 +4134,7 @@ class KVCacheConfigurator:
             sized = size_plan(
                 self._unified_plan,
                 msgspec.structs.replace(
-                    inp, max_total_tokens=full, max_running_requests=running
+                    inp, max_total_tokens=full, running_cap=running
                 ),
                 frozen=frozen,
             )
