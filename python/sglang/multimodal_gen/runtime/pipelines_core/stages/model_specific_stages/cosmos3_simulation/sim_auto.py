@@ -533,6 +533,9 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
 
     # -- preparation -------------------------------------------------------------
 
+    def drop_breakable_cuda_graphs(self, reason: str) -> None:
+        self.transformer.release_cuda_graphs(reason)
+
     def _rollout(self, batch: Req) -> None:
         session = self._prepare(batch, get_local_torch_device())
         self.log_info(
@@ -548,7 +551,15 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
             )
         )
         for chunk in session.schedule:
-            self._run_chunk(session, chunk)
+            if chunk.step == 0 and self.server_args.enable_breakable_cuda_graph:
+                from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_graph import (
+                    first_chunk_graph,
+                )
+
+                with first_chunk_graph(self, batch, session) as graph:
+                    self._run_chunk(session, chunk, graph=graph)
+            else:
+                self._run_chunk(session, chunk)
         targets = [session.rgb_target]
         if session.lidar_target is not None:
             targets.append(session.lidar_target)
@@ -944,7 +955,7 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
                 kv_only=kv_only,
             )
 
-    def _run_chunk(self, session: _Session, chunk: Chunk) -> None:
+    def _run_chunk(self, session: _Session, chunk: Chunk, *, graph=None) -> None:
         items = self._chunk_items(session, chunk)
         rgb_target = items[1]
         lidar_target = items[3] if len(items) == 4 else None
@@ -953,6 +964,14 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         reuse = None
         if noisy_rgb or noisy_sweeps:
             reuse = self._chunk_reuse(session, chunk, items)
+            if (
+                graph is not None
+                and reuse is not None
+                and len(items) == 2
+                and rgb_target.frames == (0,)
+                and reuse.rows.numel() == rgb_target.num_tokens
+            ):
+                reuse.graph = graph
             self._denoise(
                 session,
                 chunk,
@@ -963,6 +982,8 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
             )
         if chunk.step != session.schedule[-1].step:
             self._commit(session, chunk, items, reuse=reuse)
+        if reuse is not None:
+            reuse.graph = None
         self.log_info(
             f"Chunk {chunk.step + 1}/{len(session.schedule)}: RGB latents {list(chunk.rgb_frames)}"
             f"{', LiDAR sweeps %s' % list(chunk.lidar_sweeps) if chunk.lidar_sweeps else ''}, "

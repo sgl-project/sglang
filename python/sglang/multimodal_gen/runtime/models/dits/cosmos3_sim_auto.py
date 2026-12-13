@@ -294,6 +294,7 @@ class ChunkReuse(msgspec.Struct, eq=False):
     rows: torch.Tensor
     layer_kv: list[KVPair] = []
     hidden: torch.Tensor | None = None
+    graph: Any = None
 
     @property
     def ready(self) -> bool:
@@ -357,6 +358,7 @@ def _replay_layer_attention(
     sp_check: SpCheck | None,
     rows: torch.Tensor | None = None,
     stream_kv: KVPair | None = None,
+    assembled: KVPair | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, seq_len = hidden.shape[:2]
     q, k, v = _project_qkv(
@@ -371,8 +373,11 @@ def _replay_layer_attention(
         # zeros whose output is dropped below.
         q = q.new_zeros((batch_size, k.shape[1], *q.shape[2:])).index_copy_(1, rows, q)
     # Key order is the plan's stream order: current chunk, ring, captions.
-    keys = torch.cat([k, history[0], captions[0]], dim=1)
-    values = torch.cat([v, history[1], captions[1]], dim=1)
+    if assembled is None:
+        keys = torch.cat([k, history[0], captions[0]], dim=1)
+        values = torch.cat([v, history[1], captions[1]], dim=1)
+    else:
+        keys, values = assembled
     out = replay_attention(q, keys, values, mask)
     if sp_check is not None:
         sp_check.compare(
@@ -480,6 +485,14 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
         self._rope_inputs = None
         self._generated_masks_key = None
         self._generated_masks = None
+
+        self.can_capture_first_chunk = quant_config is None and self.ulysses is None
+        self.first_chunk_runner = None
+
+    def release_cuda_graphs(self, reason: str = "weights released") -> None:
+        if self.first_chunk_runner is not None:
+            self.first_chunk_runner.reset(disabled_reason=reason)
+            self.first_chunk_runner = None
 
     def _validate_causal_arch(self, hf_config: dict[str, Any]) -> None:
         expected_flags = {
@@ -735,6 +748,10 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
         if replay is not None:
             hidden = replay.hidden.index_copy_(1, replay.rows, hidden)
         elif reuse is not None:
+            if reuse.graph is not None and not reuse.graph.stage(
+                current_kv, und_kv, mask
+            ):
+                reuse.graph = None
             reuse.layer_kv = current_kv
             reuse.hidden = hidden
         hidden = self.norm_moe_gen(hidden)
@@ -764,7 +781,17 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
         mask: ReplayMask,
         replay: ChunkReuse | None,
         kv_only: bool,
+        assembled: Sequence[KVPair] | None = None,
     ) -> tuple[torch.Tensor | None, list[KVPair]]:
+        if replay is not None and replay.graph is not None:
+            graph = replay.graph
+            if not kv_only and graph.enabled:
+                result = graph.run(hidden, cos_sin_cache, rope_positions, mask, replay)
+                if result is not None:
+                    return result, replay.layer_kv
+                graph.enabled = False
+            graph.require_owner(replay.layer_kv)
+
         shard = None if self.ulysses is None else self.ulysses.shard(hidden.shape[1])
         sp_check = None
         if shard is not None:
@@ -782,6 +809,8 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
                 "rows": None if replay is None else replay.rows,
                 "stream_kv": None if replay is None else replay.layer_kv[layer_idx],
             }
+            if assembled is not None:
+                chunk["assembled"] = assembled[layer_idx]
             if kv_only and layer_idx == last_layer:
                 current_kv.append(layer.chunk_kv(hidden, **chunk))
                 hidden = None

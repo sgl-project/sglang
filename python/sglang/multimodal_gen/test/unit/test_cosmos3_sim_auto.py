@@ -920,6 +920,128 @@ def _positional_shift(q, k, norm_q, norm_k, head_dim, cos_sin_cache, positions):
 
 
 class TestChunkReuse(unittest.TestCase):
+    def test_graph_staging_replaces_caption_tail_and_writes_through_current(self):
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_graph import (
+            _stage_kv,
+        )
+
+        def pair(n, value):
+            return tuple(torch.full((1, n, 1, 1), value + j) for j in range(2))
+
+        storage = torch.zeros(1, 2, 1, 12, 1, 1, dtype=torch.long)
+        for n, value in ((4, 15), (2, 23)):
+            current = [pair(4, value)]
+            text = [pair(n, value + 10)]
+            _stage_kv(storage, current, text, 4)
+            live = tuple(t[:, :4] for t in storage[0])
+            cosmos3_sim_auto._chunk_stream_kv(
+                *pair(2, 80),
+                rows=torch.tensor([2, 3]),
+                stream_kv=live,
+            )
+            for i, t in enumerate(storage[0]):
+                self.assertEqual(
+                    t.flatten().tolist(),
+                    [value + i] * 2
+                    + [80 + i] * 2
+                    + [0] * 4
+                    + [value + 10 + i] * n
+                    + [0] * (4 - n),
+                )
+
+    def test_graph_mask_matches_an_extra_invisible_key_tile(self):
+        import msgspec
+
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_graph import (
+            _sparse_inputs,
+        )
+
+        items = build_chunk_items(
+            _schedule()[0],
+            num_views=1,
+            rgb_grid=SensorGrid(30, 52, 2, 2),
+            rgb_seconds_per_frame=4 / 30,
+        )
+        docs = build_caption_documents(
+            lengths=(296,), sink_tokens=4, horizon_seconds=49 / 30
+        )
+        plan = build_replay_plan(
+            current=chunk_token_metadata(items, step=0, pass_kind=PASS_NOISY),
+            history=[],
+            history_tokens=4680,
+            captions=caption_metadata(docs),
+            window_seconds=0.4,
+        )
+        # An extra tile of unassigned tokens must not change the order of
+        # the key blocks visited for the original query rows.
+        longer = msgspec.structs.replace(
+            plan,
+            num_und_tokens=plan.num_und_tokens + 128,
+            key_run_ids=torch.nn.functional.pad(plan.key_run_ids, (0, 128), value=-1),
+        )
+        masks = [
+            build_replay_fa4_mask(p, device=torch.device("cpu"), block_size=(256, 128))
+            for p in (plan, longer)
+        ]
+        self.assertEqual([m.padded_kv_len for m in masks], [5760, 5888])
+        actual = _sparse_inputs(masks[0])
+        expected = masks[1].sparsity
+        torch.testing.assert_close(
+            actual,
+            (
+                expected.partial_counts,
+                expected.partial_indices,
+                expected.full_counts,
+                expected.full_indices,
+                expected.q_word_base,
+                expected.k_group_ids,
+                expected.allowed_words,
+            ),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_graph_capture_fences_rejected_dry_run_before_eager(self):
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_graph import (
+            FirstChunkGraph,
+        )
+
+        runner = mock.Mock(device=torch.device("cuda:0"))
+        graph = FirstChunkGraph(runner, warmup=True, slots={})
+        with mock.patch.object(torch.cuda, "synchronize") as synchronize:
+            runner.capture.return_value = True
+            self.assertTrue(graph._capture({}))
+            synchronize.assert_not_called()
+            runner.capture.return_value = False
+            self.assertFalse(graph._capture({}))
+            synchronize.assert_called_once_with(runner.device)
+            synchronize.side_effect = RuntimeError("failed pending write")
+            with self.assertRaisesRegex(RuntimeError, "failed pending write"):
+                graph._capture({})
+
+    def test_graph_eager_fallback_must_keep_ownership_through_clean(self):
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_graph import (
+            FirstChunkGraph,
+        )
+
+        current = [(object(), object())]
+        gen = SimpleNamespace(current=current, stream=object())
+        runner = SimpleNamespace(transformer=gen)
+        gen.model = SimpleNamespace(first_chunk_runner=runner)
+        graph = FirstChunkGraph(runner, warmup=False, slots={})
+        graph.bound = current.copy()
+        graph.enabled = False
+        with mock.patch.object(torch.cuda, "current_stream", return_value=gen.stream):
+            graph.require_owner(graph.bound)
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                graph.require_owner(graph.bound.copy())
+            with mock.patch.object(gen.model, "first_chunk_runner", None):
+                with self.assertRaisesRegex(RuntimeError, "ownership"):
+                    graph.require_owner(graph.bound)
+        with mock.patch.object(torch.cuda, "current_stream", return_value=object()):
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                graph.require_owner(graph.bound)
+
     def test_the_stage_reuses_rows_at_lossless_once_the_full_pass_is_ready(self):
         stage = object.__new__(Cosmos3SimAutoRolloutStage)
         stage.attention_backend = None
