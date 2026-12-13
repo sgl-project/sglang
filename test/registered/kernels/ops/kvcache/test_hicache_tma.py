@@ -242,3 +242,36 @@ def test_die_calibration_small_range() -> None:
         module.set_sm_dies(
             torch.cuda.current_device(), torch.empty(0, dtype=torch.uint8)
         )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_die_placement_other_device() -> None:
+    """The placement state of a device is set while another one is current: it
+    must be allocated on the device it is stored under."""
+    module = _jit_hicache_tma_module(block_quota=4)
+    current, other = torch.cuda.current_device(), 1 - torch.cuda.current_device()
+    num_sms = torch.cuda.get_device_properties(other).multi_processor_count
+    sm_die = (torch.arange(num_sms) % 2).to(torch.uint8)
+    k_host, v_host = _host_view("page_first", 1), _host_view("page_first", 2)
+    _fill(k_host, 1)
+    _fill(v_host, 2)
+    assert module.set_sm_dies(other, sm_die)
+    assert torch.cuda.current_device() == current
+    try:
+        with torch.cuda.device(other):
+            host_idx = _token_indices(2048, 128, torch.int64, seed=5)
+            dev_idx = _token_indices(2048, 128, torch.int64, seed=6)
+            k_dev = torch.zeros(
+                POOL_TOKENS, ROW_DIM, dtype=torch.bfloat16, device="cuda"
+            )
+            v_dev = torch.zeros_like(k_dev)
+            module.launch_one(k_dev, v_dev, dev_idx, k_host, v_host, host_idx)
+            torch.cuda.synchronize()
+            assert torch.equal(
+                k_dev[dev_idx.long()].cpu(), k_host[host_idx.cpu().long()]
+            )
+            assert torch.equal(
+                v_dev[dev_idx.long()].cpu(), v_host[host_idx.cpu().long()]
+            )
+    finally:
+        assert not module.set_sm_dies(other, torch.empty(0, dtype=torch.uint8))

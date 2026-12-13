@@ -35,6 +35,7 @@
 #include <sgl_kernel/ptx/barrier.cuh>
 
 #include <dlpack/dlpack.h>
+#include <tvm/ffi/extra/cuda/device_guard.h>
 
 #include <algorithm>
 #include <array>
@@ -576,6 +577,8 @@ struct HiCacheTmaKernel {
     if (id >= t.tab.size()) return false;
     Placement made;
     if (!host_die.empty()) {
+      // The buffers must live on `device_id`, whichever device is current.
+      const tvm::ffi::CUDADeviceGuard guard(device_id);
       void* sm_die = nullptr;
       void* ring = nullptr;
       host::RuntimeDeviceCheck(cudaMalloc(&sm_die, host_die.size()));
@@ -918,6 +921,8 @@ struct HiCacheTmaKernel {
     const DLDevice device = indices_device.unwrap();
     if (calibrate_only) {
       if (kBlockQuota < 2 || params.length == 0) return false;
+      // The measurement's streams, buffers and launches use the current device.
+      const tvm::ffi::CUDADeviceGuard guard(device.device_id);
       return set_placement(device.device_id, measure_dies(device.device_id, params, indices_dtype.unwrap().bits == 32));
     }
     launch(params, indices_dtype.unwrap().bits == 32, device);
