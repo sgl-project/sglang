@@ -252,6 +252,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _bf16q_fp8kv_transform: str = "k_only"
     swa_data_type: Optional[torch.dtype] = None
     _pf_sm_count: Optional[int] = None
+    _encoder_verify_kv_splits: int = 0
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -509,7 +510,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
-        if self._full_attn_kv_splits > 1:
+        # Draft (ENCODER_ONLY) verify rows: the same mechanism, separate knob.
+        self._encoder_verify_kv_splits = (
+            0
+            if self.is_xqa_impl
+            else envs.SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS.get()
+        )
+        if self._full_attn_kv_splits > 1 or self._encoder_verify_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
@@ -633,24 +640,41 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.workspace_buffer.numel() // 2 // scratch_bytes_per_cta,  # uint8
             self._multi_ctas_kv_counter_buffer.numel() // 4 // 8 * 8,
         )
-        print_info_once(
-            f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
-            f"splits per (request, KV head) at batch >= "
-            f"{self._full_attn_kv_split_min_bs}."
-        )
+        if self._full_attn_kv_splits > 1:
+            print_info_once(
+                f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
+                f"splits per (request, KV head) at batch >= "
+                f"{self._full_attn_kv_split_min_bs}."
+            )
+        if self._encoder_verify_kv_splits > 1:
+            print_info_once(
+                "TRTLLM MHA ENCODER_ONLY verify (draft) decode: "
+                f"{self._encoder_verify_kv_splits} KV splits per (row, KV head)."
+            )
 
-    def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
+    def _full_attn_kv_split_scope(
+        self,
+        *,
+        window_left: int,
+        batch_size: int,
+        kv_cache,
+        splits: Optional[int] = None,
+        min_bs: Optional[int] = None,
+    ):
         """The SM-count scope of one trtllm-gen decode call under
-        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS; a no-op on sliding-window layers."""
-        if (
-            self._full_attn_kv_splits < 2
-            or window_left >= 0
-            or batch_size < self._full_attn_kv_split_min_bs
-        ):
+        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS (or, with ``splits``/``min_bs``, another
+        knob's split count); a no-op on sliding-window layers."""
+        if splits is None:
+            splits = self._full_attn_kv_splits
+        if splits < 2 or window_left >= 0:
+            return contextlib.nullcontext()
+        if min_bs is None:
+            min_bs = self._full_attn_kv_split_min_bs
+        if batch_size < min_bs:
             return contextlib.nullcontext()
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
         sm_count = _full_attn_kv_split_sm_count(
-            splits=self._full_attn_kv_splits,
+            splits=splits,
             batch_size=batch_size,
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
@@ -2416,25 +2440,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         .expand(-1, window, -1)
                         .reshape(-1)
                     )
-                o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=encoder_q,
-                    kv_cache=kv_cache,
-                    workspace_buffer=self.workspace_buffer,
-                    block_tables=encoder_page_table,
-                    seq_lens=encoder_seq_lens,
-                    max_seq_len=self.max_kv_len,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
+                # FlashInfer sees one q_len-1 row per encoder_q entry (bs*L
+                # expanded rows, or bs folded rows) and splits each (row, KV head)
+                # into only sm_count // (rows * kv_heads) CTAs;
+                # SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS raises that (default off).
+                with self._full_attn_kv_split_scope(
                     window_left=layer.sliding_window_size,
-                    sinks=encoder_sinks,
-                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-                    out=native_out,
-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
-                    kv_cache_sf=kv_cache_block_scales,
-                    q_len_per_req=1,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                    **self._bf16q_fp8kv_kwargs(encoder_q, kv_cache),
-                )
+                    batch_size=encoder_q.shape[0],
+                    kv_cache=kv_cache,
+                    splits=self._encoder_verify_kv_splits,
+                    min_bs=1,
+                ):
+                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        query=encoder_q,
+                        kv_cache=kv_cache,
+                        workspace_buffer=self.workspace_buffer,
+                        block_tables=encoder_page_table,
+                        seq_lens=encoder_seq_lens,
+                        max_seq_len=self.max_kv_len,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=layer.sliding_window_size,
+                        sinks=encoder_sinks,
+                        skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                        out=native_out,
+                        out_dtype=(None if uses_native_fp4 else self.q_data_type),
+                        kv_cache_sf=kv_cache_block_scales,
+                        q_len_per_req=1,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                        **self._bf16q_fp8kv_kwargs(encoder_q, kv_cache),
+                    )
                 if not self.expand_encoder_only_verify:
                     o = (
                         o.reshape(bs, kv_heads, window, group, layer.head_dim)

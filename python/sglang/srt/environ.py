@@ -1665,6 +1665,12 @@ class Envs:
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS = EnvInt(0)
     # Measured with 4 KV heads per rank on one GPU type; re-tune elsewhere.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS = EnvInt(12)
+    # Same KV split for the ENCODER_ONLY target-verify call (the DSPARK/DFLASH draft's
+    # full-attention layers: bs*L expanded single-token rows on XQA / native NVFP4,
+    # else bs rows with the verify window folded into the GQA group). That call
+    # ignores SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS, and FlashInfer picks only
+    # sm_count // (rows * kv_heads) splits. 0 keeps FlashInfer's choice.
+    SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS = EnvInt(0)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

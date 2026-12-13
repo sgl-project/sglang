@@ -379,6 +379,28 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
             self.SMS,
         )
 
+    def test_encoder_verify_splits_use_their_own_count_at_any_batch(self):
+        # SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS passes its own split count
+        # and min_bs 1, with FULL_ATTN_KV_SPLITS off: bs 8 is under MIN_BS 12.
+        backend = self._backend()
+        backend._full_attn_kv_splits = 0
+        decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
+        with self._flashinfer(decode):
+            with backend._full_attn_kv_split_scope(
+                window_left=-1,
+                batch_size=8,
+                kv_cache=self._kv_cache(),
+                splits=16,
+                min_bs=1,
+            ):
+                seen = decode.get_device_sm_count(None)
+            with backend._full_attn_kv_split_scope(
+                window_left=-1, batch_size=32, kv_cache=self._kv_cache()
+            ):
+                unsplit = decode.get_device_sm_count(None)
+        self.assertEqual(seen, 16 * self.KV_HEADS * 8)
+        self.assertEqual(unsplit, self.SMS)
+
     def test_scope_restores_the_sm_count_after_an_error(self):
         decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
         with self._flashinfer(decode):
