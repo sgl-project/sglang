@@ -9,13 +9,20 @@ Dispatches to one of two interchangeable implementations via ``backend``:
 All backends share the signature ``(mat_a, mat_b, output=None) -> Tensor`` with
 ``mat_a`` row-major ``[M, K]`` (M in [1, 16], bf16) and ``mat_b`` the column-major
 weight ``[K, N]`` (``weight.T``).
+
+On SM10x, the block-FP8 projections in ``_FP8_SMALL_M_SHAPES`` are served by the JIT
+W8A16 kernel (row-major weights, BF16 activations): ``Fp8LinearMethod`` checks
+``fp8_small_m_eligible`` once after weight loading and calls ``fp8_small_m_linear``
+from ``apply``. Other layers keep their normal dispatch, and so does every layer when
+``--fp8-gemm-backend`` is set explicitly or ``SGLANG_ENABLE_FP8_SMALL_M_W8A16=0``.
 """
 
 from enum import Enum
 
 import torch
 
-from sglang.srt.utils.common import get_device_sm, is_cuda, is_sm120_supported
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_sm, is_cuda, is_sm120_supported
 
 
 class FusedAGemmBackend(str, Enum):
@@ -28,17 +35,94 @@ _AUTO_BACKEND = (
     FusedAGemmBackend.CUTEDSL if is_sm120_supported() else FusedAGemmBackend.JIT
 )
 
+# Mirrors the K asserts in each backend's _dsv3_fused_a_gemm_run.
+_K_ALIGNMENT = {
+    FusedAGemmBackend.JIT: 256,
+    FusedAGemmBackend.CUTEDSL: 256,
+}
+
 _IS_CUDA = is_cuda()
-_DEVICE_SM = get_device_sm()
+# Read only on CUDA: off it (NPU through torch.cuda) the capability query fails at import.
+_DEVICE_SM = get_device_sm() if _IS_CUDA else 0
+# The kernel's limit: two 8-token MMA tiles.
+_FP8_MAX_TOKENS = 16
+# (N, K) of the block-FP8 self_attn projections served by the W8A16 kernel (GLM-5.2 TP4 and TP8 shards, incl. indexer wq_b).
+_FP8_SMALL_M_SHAPES = frozenset(
+    {
+        (2624, 6144),  # fused qkv_a
+        (4096, 2048),  # q_b (TP4) and indexer wq_b
+        (6144, 4096),  # o_proj (TP4)
+        (2048, 2048),  # q_b (TP8)
+        (6144, 2048),  # o_proj (TP8)
+    }
+)
 
 
-def fused_a_gemm_weight_eligible(layer: torch.nn.Module) -> bool:
+def _resolve_backend(backend: FusedAGemmBackend | str) -> FusedAGemmBackend:
+    backend = FusedAGemmBackend(backend)
+    return _AUTO_BACKEND if backend == FusedAGemmBackend.AUTO else backend
+
+
+def fused_a_gemm_weight_eligible(
+    layer: torch.nn.Module,
+    *,
+    backend: FusedAGemmBackend | str = FusedAGemmBackend.AUTO,
+) -> bool:
+    # Any module may be passed (callers and tests use plain linears), and a
+    # packed-quantized one (e.g. compressed-tensors W4A16) has no dense weight.
+    weight = getattr(layer, "weight", None)
     return (
-        layer.weight.dtype == torch.bfloat16
-        and layer.weight.shape[0] % 16 == 0
-        and layer.weight.shape[1] % 256 == 0
+        weight is not None
+        and weight.dtype == torch.bfloat16
+        # The kernels compute x @ weight.T only, so a biased layer keeps its own path.
+        and layer.bias is None
+        and weight.shape[0] % 16 == 0
+        and weight.shape[1] % _K_ALIGNMENT[_resolve_backend(backend)] == 0
         and _IS_CUDA
         and _DEVICE_SM >= 90
+    )
+
+
+def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -> bool:
+    # SM10x only (SM100, SM103, SM107), where the kernel is validated; MXFP8-view layers have 32-wide K blocks.
+    if not _IS_CUDA or _DEVICE_SM // 10 != 10 or weight_block_size != [128, 128]:
+        return False
+    from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
+    from sglang.srt.runtime_context import get_exec
+
+    # An explicit --fp8-gemm-backend or the kill switch keeps the selected W8A8 backend for every M.
+    if (
+        not envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.get()
+        or not get_fp8_gemm_runner_backend().is_auto()
+    ):
+        return False
+
+    weight, scale = layer.weight, layer.weight_scale_inv
+    n, k = weight.shape
+    if (
+        (n, k) not in _FP8_SMALL_M_SHAPES
+        or get_exec().deterministic.enable_deterministic_inference
+        or weight.dtype != torch.float8_e4m3fn
+        or not weight.is_contiguous()
+    ):
+        return False
+    if scale.dtype == torch.float32:
+        return tuple(scale.shape) == ((n + 127) // 128, k // 128)
+    return scale.dtype == torch.int32 and tuple(scale.shape) == (n, (k + 511) // 512)
+
+
+def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    if (
+        x.ndim != 2
+        or not 1 <= x.shape[0] <= _FP8_MAX_TOKENS
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm_fp8
+
+    return dsv3_fused_a_gemm_fp8(
+        input=x, weight=layer.weight, weight_scale=layer.weight_scale_inv
     )
 
 
@@ -64,11 +148,7 @@ def dsv3_fused_a_gemm(
     output: torch.Tensor | None = None,
     backend: FusedAGemmBackend | str = FusedAGemmBackend.AUTO,
 ) -> torch.Tensor:
-    backend = FusedAGemmBackend(backend)
-    if backend == FusedAGemmBackend.AUTO:
-        backend = _AUTO_BACKEND
-
-    if backend == FusedAGemmBackend.JIT:
+    if _resolve_backend(backend) == FusedAGemmBackend.JIT:
         from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm as impl
     else:
         from sglang.kernels.ops.gemm.cutedsl_dsv3_fused_a_gemm import (
