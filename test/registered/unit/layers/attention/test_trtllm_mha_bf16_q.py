@@ -4,6 +4,7 @@
   _init_q_precision_policy refuses native FP4 KV on trtllm-gen under it.
 - The trtllm-gen transform-mode kwargs only for a BF16 Q over FP8 K/V.
 - Per-layer KV dtypes and BMM scales with a BF16 window sub-pool next to an FP8 pool.
+- The k_only V-swizzle fix's kernelParams.h patch text (CPU), its self-test (sm_10x).
 - GPU (skipped without CUDA): gather_dequant_fp8_pages is exact and its table
   addresses the scratch pages.
 
@@ -142,6 +143,47 @@ class TestLayerDtypes(CustomTestCase):
         mod = _mod()
         b = _policy_backend(mod, swa_data_type=FP8, _swa_kv_pool=None)
         self.assertEqual(b.layer_kv_dtype(types.SimpleNamespace(layer_id=3)), FP8)
+
+
+class TestKOnlyFixPatch(CustomTestCase):
+    def test_patch_text(self):
+        from sglang.srt.layers.attention import trtllm_gen_konly_fix as fix
+
+        text = (
+            "x\n"
+            + fix._ANCHOR_SWIZZLE
+            + "y "
+            + fix._ANCHOR_RESHAPE
+            + " z\n"
+            + fix._ANCHOR_TMA_V
+            + "\n"
+        )
+        out = fix._patched_kernel_params(text)
+        self.assertIn(
+            "bool const swizzleV{swizzleKv || kernelMeta.mEnablesBf16QFp8KvKOnlyTransform};",
+            out,
+        )
+        self.assertIn("!swizzleKv && !swizzleV &&", out)
+        self.assertIn(
+            "/*swizzled = */ swizzleV, /*unpack4b = */ storeTransformedKvInTmem);", out
+        )
+        self.assertEqual(fix._patched_kernel_params(out), out)
+        self.assertIsNone(fix._patched_kernel_params("no anchors"))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    "trtllm-gen K-only cubins: sm_10x only",
+)
+class TestKOnlyFixGpu(CustomTestCase):
+    def test_self_test_passes(self):
+        try:
+            from sglang.srt.layers.attention.trtllm_gen_konly_fix import (
+                ensure_konly_fmha,
+            )
+        except Exception as e:  # noqa: BLE001
+            raise unittest.SkipTest(repr(e))
+        self.assertIn("fmha_gen_sgl_konly1", ensure_konly_fmha(torch.device("cuda", 0)))
 
 
 @unittest.skipUnless(_FP8_GPU, "needs an FP8 (sm_89+) GPU")

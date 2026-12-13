@@ -571,6 +571,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self.data_type,
             )
         has_fp8_kv = torch.float8_e4m3fn in (self.data_type, self.swa_data_type)
+        if (
+            mode == "k_only"
+            and has_fp8_kv
+            and not self.is_xqa_impl
+            and getattr(self, "device", None) is not None
+            and torch.device(self.device).type == "cuda"
+            and torch.cuda.is_available()
+        ):
+            # FlashInfer's K-only cubins read V through an unswizzled TMA box (wrong
+            # attention output); install the host-side fix and self-test it, or refuse
+            # to start.
+            from sglang.srt.layers.attention.trtllm_gen_konly_fix import (
+                ensure_konly_fmha,
+            )
+
+            ensure_konly_fmha(torch.device(self.device))
         print_info_once(
             "TRTLLM MHA attention query: BF16 everywhere (decode, verify, extend); "
             + (
