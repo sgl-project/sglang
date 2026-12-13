@@ -260,6 +260,21 @@ def _quantize_k_cache_fast_separate(
 
 
 @triton.jit
+def fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0: tl.constexpr):
+    """(clamped y / scale, scale) of one fp32 128-wide NoPE tile of an fp8_ds_mla row."""
+    # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
+    y_s = tl.max(tl.abs(y)) / FP8_MAX
+    if SCALE_UE8M0:
+        # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
+        # powers of two stay put
+        y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
+        y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
+        y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
+    y_s_inv = 1.0 / y_s
+    return tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX), y_s
+
+
+@triton.jit
 def _quantize_k_cache_fast_kernel(
     output_nope_q_ptr,
     output_nope_s_ptr,
@@ -292,18 +307,8 @@ def _quantize_k_cache_fast_kernel(
 
         y = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
 
-        # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
-        y_s = tl.max(tl.abs(y)) / FP8_MAX
-        if SCALE_UE8M0:
-            # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
-            # powers of two stay put
-            y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
-            y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
-            y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
-        y_s_inv = 1.0 / y_s
-        y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(
-            output_nope_q_ptr.dtype.element_ty
-        )
+        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
+        y_q = y_q.to(output_nope_q_ptr.dtype.element_ty)
 
         dst_q_ptr = output_nope_q_ptr + token_id * output_nope_q_stride_0 + offs
         dst_s_ptr = (

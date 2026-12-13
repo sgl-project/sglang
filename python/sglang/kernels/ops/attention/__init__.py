@@ -887,6 +887,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.indexer_fp4_front_prenorm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.fp4_index_hip:indexer_fp4_front_prenorm",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.flashindexer_select_heads_fused",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.dsa.flashindexer_select_heads:flashindexer_select_heads_fused",
