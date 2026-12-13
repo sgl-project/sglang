@@ -18,8 +18,10 @@ import triton
 import triton.language as tl
 
 MAX_TOKENS = 64
-# Rows the merged reduce serves: the Triton split-K plan's decode / verify batches.
-REDUCE_MAX_TOKENS = 32
+# Rows the merged reduce serves: the Triton split-K plan's decode / verify batches. On
+# MI355X it beats reduce + absorb up to 20 rows and loses from 24 (30 live splits), so
+# the limit stays at the 16-row HIP split plan's boundary.
+REDUCE_MAX_TOKENS = 16
 
 
 class MlaValueProjection(msgspec.Struct, kw_only=True):
@@ -471,7 +473,7 @@ def mla_reduce_v_absorb(
         )
         return out
     # Multi-token MFMA tiling (MI355X-measured): reuses W_vc across real token
-    # rows when 1-token/CTA oversubscribes the 256 CUs (e.g. T=16, 32).
+    # rows when 1-token/CTA oversubscribes the 256 CUs (e.g. T=16).
     if T >= 12 and active_splits <= 8 and N % 32 == 0:
         if T <= 16 and K % 512 == 0:
             block_t, block_n, block_k = 4, 32, 512

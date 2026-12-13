@@ -286,7 +286,7 @@ def _gate_reference(y, gate):
 
 
 @pytest.mark.parametrize("gated", [False, True])
-@pytest.mark.parametrize("rows", [*range(1, 17), REDUCE_MAX_TOKENS])
+@pytest.mark.parametrize("rows", range(1, REDUCE_MAX_TOKENS + 1))
 def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
     """mla_reduce_v_absorb is the split reduce, a bf16 latent, the v absorb and
     the gate, in that order. Every live split of a head shares its lse and a head
@@ -837,7 +837,7 @@ def test_dcp_partial_reads_the_indexer_local_slots():
 
 
 def test_reduce_v_absorb_multitoken_gemv_and_validation():
-    """T=1 GEMV and T=16/32 multi-token MFMA match unfused reduce+absorb+gate,
+    """T=1 GEMV and T=13/16 multi-token MFMA match unfused reduce+absorb+gate,
     and invalid shapes/strides/splits raise ValueError."""
     from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
         mla_reduce_v_absorb,
@@ -855,7 +855,7 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
             (1, 16, 16),
             (1, 8, 5),
             (16, 8, 8),
-            (32, 8, 5),
+            (13, 8, 5),
         ):
             lse = torch.randn((T, kv_splits, 16), dtype=torch.float32, device="cuda")
             acc = (torch.randn((T, kv_splits, 16, K), device="cuda") * 0.2).bfloat16()
@@ -897,6 +897,13 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
     )
     w_ok = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
     out_ok = torch.zeros((4, H, N), dtype=torch.bfloat16, device="cuda")
+    over = REDUCE_MAX_TOKENS + 1
+    assert not reduce_covered(
+        torch.zeros((over, 8, 16, K), dtype=torch.bfloat16, device="cuda"),
+        H,
+        w_ok,
+        torch.zeros((over, H, N), dtype=torch.bfloat16, device="cuda"),
+    )
     with pytest.raises(ValueError):
         mla_reduce_v_absorb(lse.transpose(1, 2), acc, 8, w_ok, out_ok)
     with pytest.raises(ValueError):
