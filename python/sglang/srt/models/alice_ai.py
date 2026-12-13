@@ -20,6 +20,7 @@ from sglang.srt.configs.alice_ai import AliceAIConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attn_residual import aggregate_stream, aggregate_stream_torch
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -37,6 +38,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -47,8 +50,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.models.llama import LlamaMLP
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
-from sglang.srt.utils import add_prefix, is_cuda, make_layers
-from sglang.srt.utils.hf_transformers_utils import get_rope_config
+from sglang.srt.utils import is_cuda
 
 
 def _attention_residual(
@@ -104,8 +106,7 @@ class AliceAIFullAttention(nn.Module):
             total_num_kv_heads=config.num_key_value_heads,
             bias=False,
             quant_config=quant_config,
-            tp_rank=parallel.attn_tp_rank,
-            tp_size=parallel.attn_tp_size,
+            parallel_group="attn_tp",
             prefix=f"{prefix}.qkv_proj",
         )
         self.o_proj = RowParallelLinear(
@@ -114,8 +115,7 @@ class AliceAIFullAttention(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=True,
-            tp_rank=parallel.attn_tp_rank,
-            tp_size=parallel.attn_tp_size,
+            parallel_group="attn_tp",
             prefix=f"{prefix}.o_proj",
         )
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -251,6 +251,10 @@ class AliceAISparseMoeBlock(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
+        )
+        self.topk.bind_runner_backend(
+            self.experts.runner_backend,
+            routing_method_type=self.experts.routing_method_type,
         )
         self.shared_expert = None
         if config.shared_expert_intermediate_size > 0:

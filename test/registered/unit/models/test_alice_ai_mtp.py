@@ -12,7 +12,7 @@ from torch import nn
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.spec import KernelBackend
-from sglang.srt.arg_groups.overrides import model_config_of, resolved_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolved_view
 from sglang.srt.configs.alice_ai import AliceAIConfig
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.model_config import ModelConfig

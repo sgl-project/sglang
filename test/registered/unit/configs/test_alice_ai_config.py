@@ -5,8 +5,8 @@ import unittest
 
 from sglang.srt.configs.alice_ai import AliceAIConfig
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.hf_transformers import get_config, get_rope_config
 from sglang.srt.runtime_context import get_context
-from sglang.srt.utils.hf_transformers_utils import get_config, get_rope_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 

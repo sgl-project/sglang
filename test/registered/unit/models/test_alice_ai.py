@@ -10,13 +10,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.configs.alice_ai import AliceAIConfig
+from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
+from sglang.srt.layers.moe.topk import TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
     MoeA2ABackend,
     MoeRunnerBackend,
-    speculative_moe_a2a_backend_context,
 )
 from sglang.srt.models import alice_ai, alice_ai_mtp
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -88,7 +89,9 @@ class TestAliceAI(CustomTestCase):
                         moe_ep_rank=0,
                         moe_tp_rank=0,
                         # Construction only: no collectives or GPU allocations.
-                        tp_group=SimpleNamespace(world_size=tp_size, cpu_group=None),
+                        tp_group=SimpleNamespace(
+                            rank_in_group=0, world_size=tp_size, cpu_group=None
+                        ),
                     ),
                     get_flags().moe.override(
                         a2a_backend=MoeA2ABackend.NONE,
@@ -100,6 +103,9 @@ class TestAliceAI(CustomTestCase):
                 ):
                     model = model_class(config)
                     moe = model.model.layers[0].mlp
+                    self.assertEqual(
+                        moe.topk.topk_config.output_format, TopKOutputFormat.STANDARD
+                    )
                     self.assertEqual(moe.experts.num_local_experts, 2)
                     self.assertEqual(
                         moe.experts.w13_weight.shape,
@@ -127,12 +133,14 @@ class TestAliceAI(CustomTestCase):
                 alice_ai.AliceAISparseMoeBlock(config, 0, None, "model.layers.0.mlp")
 
         with (
-            get_context().override_server_args(tp_size=2, ep_size=2),
-            get_flags().moe.override(
-                a2a_backend=MoeA2ABackend.NONE,
-                speculative_a2a_backend=MoeA2ABackend.DEEPEP,
+            get_context().override_server_args(
+                tp_size=2,
+                ep_size=2,
+                speculative_algorithm="EAGLE",
+                speculative_moe_a2a_backend="deepep",
             ),
-            speculative_moe_a2a_backend_context(),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE),
+            get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT)),
             self.assertRaisesRegex(NotImplementedError, "MoE A2A backend 'none'"),
         ):
             alice_ai.AliceAISparseMoeBlock(config, 0, None, "model.layers.0.mlp")
