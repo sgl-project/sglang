@@ -457,15 +457,12 @@ def _front_mla_args(
             f"k_rope on {k_rope.device} must all be on the indexer device {key.device}"
         )
     assert set_mla_kv_buffer_fp8_ds_mla_covered(mla_kv_buffer, k_nope, k_rope)
-    if (
-        k_nope.ndim != 2
-        or k_rope.ndim != 2
-        or k_nope.shape[0] != k_rope.shape[0]
-        or k_nope.shape[0] < k_tokens
-    ):
+    k_nope = k_nope.reshape(-1, k_nope.shape[-1])
+    k_rope = k_rope.reshape(-1, k_rope.shape[-1])
+    if k_nope.shape[0] != k_rope.shape[0] or k_nope.shape[0] < k_tokens:
         raise ValueError(
             f"MLA k_nope {tuple(k_nope.shape)} and k_rope {tuple(k_rope.shape)} "
-            f"must be 2-D with equal row counts >= {k_tokens}"
+            f"must have equal row counts >= {k_tokens}"
         )
     nope, rope = k_nope.shape[-1], k_rope.shape[-1]
     return _FrontMlaArgs(

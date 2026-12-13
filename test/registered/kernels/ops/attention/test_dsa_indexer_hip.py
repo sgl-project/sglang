@@ -758,6 +758,122 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
         self.assertTrue(torch.equal(w_cap, w_ref))
 
+    def test_indexer_forward_hands_mla_rows_to_the_fused_front(self):
+        """Indexer.forward_cuda forwards the model's MLA rows through the NoPE
+        prologue to the fused front: both caches hold the unfused writes and the
+        rows report stored. A pool the front cannot serve leaves the KV untouched
+        and the rows unstored, so the backend still writes them."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.kernels.ops.kvcache.mla_buffer import (
+            Fp8DsMlaRows,
+            set_mla_kv_buffer_fp8_ds_mla_triton,
+        )
+        from sglang.srt.layers.attention.dsa.indexer_prologue_hip import (
+            RocmNoPEPrologue,
+        )
+
+        torch.manual_seed(5)
+        device = torch.device("cuda")
+        tokens = 16
+        for world, rank, index_page_size, fused in (
+            (1, 0, 64, True),
+            (8, 3, 64, True),
+            (1, 0, 128, False),
+        ):
+            indexer = _kimi_k31_indexer()
+            indexer.fp4_index_k = True
+            indexer.rocm_nope_prologue = RocmNoPEPrologue(fp4_index_k=True)
+            indexer.k_norm = dsa_indexer_hip.Fp32LayerNormHip(
+                128, dtype=torch.float32, eps=1e-6
+            ).to(device)
+            with torch.no_grad():
+                indexer.k_norm.weight.uniform_(0.5, 1.5)
+                indexer.k_norm.bias.normal_()
+            x = torch.randn(tokens, HIDDEN, device=device).bfloat16()
+            q_lora = torch.randn(tokens, Q_LORA, device=device).bfloat16()
+            latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
+            rows = Fp8DsMlaRows(
+                k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
+            )
+            loc = torch.randperm(4 * tokens, device=device)[:tokens]
+            loc[loc == 0] = 1
+            pages = 4 * tokens // world // 64 + 1
+            p_got = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
+            s_got = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
+            kv_got = torch.full(
+                (4 * tokens // world + 1, 1, 656),
+                0x77,
+                dtype=torch.uint8,
+                device=device,
+            )
+            p_ref, s_ref, kv_ref = p_got.clone(), s_got.clone(), kv_got.clone()
+            pool = object.__new__(DSATokenToKVPool)
+            pool.dsa_kv_cache_store_fp8 = True
+            pool.kv_scale_ue8m0 = True
+            pool.dcp_replicated = False
+            pool.index_page_size = index_page_size
+            pool.get_key_buffer = lambda layer_id: kv_got
+            pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
+            forward_batch = SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                out_cache_loc=loc,
+                seq_lens=torch.full((tokens,), 3000, dtype=torch.int32, device=device),
+                attn_cp_metadata=None,
+            )
+            backend = SimpleNamespace(
+                token_to_kv_pool=pool, get_indexer_metadata=lambda *_: object()
+            )
+            captured = {}
+
+            def capture_topk(fb, layer_id, q_fp4, weights, metadata):
+                captured.update(q=q_fp4, w=weights)
+                return torch.zeros(tokens, 1, dtype=torch.int32, device=device)
+
+            with (
+                forward_context(ForwardContext(attn_backend=backend)),
+                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
+                patch.object(dsa_indexer, "dsa_shards_index_k", return_value=world > 1),
+                patch.object(indexer, "_get_topk_paged", capture_topk),
+            ):
+                indexer.forward_cuda(
+                    x,
+                    q_lora,
+                    torch.arange(tokens, device=device),
+                    forward_batch,
+                    0,
+                    mla_rows=rows,
+                )
+            torch.cuda.synchronize()
+
+            case = f"world={world}, page={index_page_size}"
+            self.assertEqual(rows.stored, fused, case)
+            key = indexer.wk(x)[0]
+            gate = indexer.weights_proj(x)[0]
+            query = indexer.wq_b(q_lora)[0].view(-1, HEADS, HEAD_DIM)
+            owned = (loc > 0) & (loc % world == rank)
+            fp4_index_hip.store_fp4_index_k(
+                indexer.k_norm(key), p_ref, s_ref, torch.where(owned, loc // world, -1)
+            )
+            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
+                query, gate, indexer.softmax_scale
+            )
+            if fused:
+                set_mla_kv_buffer_fp8_ds_mla_triton(
+                    kv_ref,
+                    loc,
+                    rows.k_nope,
+                    rows.k_rope,
+                    scale_ue8m0=True,
+                    dcp_world_size=world,
+                    dcp_rank=rank,
+                )
+            self.assertTrue(torch.equal(kv_got, kv_ref), msg=f"KV bytes, {case}")
+            self.assertEqual(bool((kv_got != 0x77).any()), fused, case)
+            self.assertTrue(torch.equal(p_got, p_ref), msg=case)
+            self.assertTrue(torch.equal(s_got, s_ref), msg=case)
+            self.assertTrue(torch.equal(captured["q"].payload, q_ref.payload), msg=case)
+            self.assertTrue(torch.equal(captured["w"], w_ref), msg=case)
+
     def test_hip_graph_replay_stores_index_and_mla_rows_as_the_unfused_writes(self):
         """A HIP graph of the production front, MLA rows included, replayed on new
         rows, new slots and padding, leaves both caches as the unfused writes do:

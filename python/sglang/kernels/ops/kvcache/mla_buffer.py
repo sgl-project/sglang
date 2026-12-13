@@ -508,9 +508,12 @@ def set_mla_kv_buffer_fp8_ds_mla_covered(
     kv_buffer: torch.Tensor, cache_k_nope: torch.Tensor, cache_k_rope: torch.Tensor
 ) -> bool:
     """Coverage of set_mla_kv_buffer_fp8_ds_mla_triton: a contiguous byte pool of
-    fp8_ds_mla rows (unpaged), bf16 [T, 128k] NoPE and [T, 64] RoPE rows with a
-    unit inner stride."""
-    if kv_buffer.ndim < 2 or cache_k_nope.ndim < 2 or cache_k_rope.ndim < 2:
+    fp8_ds_mla rows (unpaged), bf16 [T, 128k] NoPE and [T, 64] RoPE rows, each
+    also as [T, 1, D], with a unit inner stride."""
+    for rows in (cache_k_nope, cache_k_rope):
+        if rows.ndim not in (2, 3) or (rows.ndim == 3 and rows.shape[1] != 1):
+            return False
+    if kv_buffer.ndim < 2:
         return False
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
     return (

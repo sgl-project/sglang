@@ -60,21 +60,29 @@ _paged_logits_schedule = _PerForwardMemo()
 
 
 def _localize_store_loc(
-    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
+    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int, skip_reserved: bool = False
 ) -> torch.Tensor:
     # Widened slot s lives on rank s % N at local row s // N; -1 skips the write.
-    owned = (out_loc >= 0) & (out_loc % dcp_size == dcp_rank)
+    # Reserved slot 0 is padding on every rank: localized, it would become row 0.
+    owned = (out_loc > 0 if skip_reserved else out_loc >= 0) & (
+        out_loc % dcp_size == dcp_rank
+    )
     return torch.where(owned, out_loc // dcp_size, -1)
 
 
 def dcp_local_store_loc(
-    forward_batch, layer_id: int, out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
+    forward_batch,
+    layer_id: int,
+    out_loc: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+    skip_reserved: bool = False,
 ) -> torch.Tensor:
     """This rank's index-K rows for the widened write locs, -1 where AITER's store skips."""
     return _dcp_local_store_loc.get(
-        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape),
+        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape, skip_reserved),
         layer_id=layer_id,
-        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank),
+        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank, skip_reserved),
     )
 
 
@@ -85,13 +93,10 @@ def store_fp4_index_k(
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
     out_loc = forward_batch.out_cache_loc
-    # reserved slot 0 is padding on every rank; localizing first would turn it into row 0
-    padding = out_loc <= 0
     if dcp_size > 1:
         out_loc = dcp_local_store_loc(
-            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
+            forward_batch, layer_id, out_loc, dcp_size, dcp_rank, skip_reserved=True
         )
-    out_loc = torch.where(padding, -1, out_loc)
     fp4_index_hip.store_fp4_index_k(
         key, *pool.get_index_k_fp4_buffers(layer_id), out_loc.contiguous()
     )

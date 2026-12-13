@@ -474,6 +474,26 @@ def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
     zero_kv = torch.empty((16, 1, 128), dtype=torch.uint8, device="cuda")
     assert not set_mla_kv_buffer_fp8_ds_mla_covered(zero_kv, zero_nope, k_rope)
 
+    # Only [T, D] and [T, 1, D] rows are token rows; a head axis wider than one would
+    # be flattened into extra tokens.
+    assert set_mla_kv_buffer_fp8_ds_mla_covered(
+        kv, k_nope.unsqueeze(1), k_rope.unsqueeze(1)
+    )
+    wide_nope = torch.randn((4, 2, 512), dtype=torch.bfloat16, device="cuda")
+    wide_rope = torch.randn((4, 2, 64), dtype=torch.bfloat16, device="cuda")
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(kv, wide_nope, wide_rope)
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(kv, wide_nope, k_rope)
+    with pytest.raises(ValueError, match="not covered"):
+        set_mla_kv_buffer_fp8_ds_mla_triton(
+            kv,
+            torch.arange(1, 5, dtype=torch.int64, device="cuda"),
+            wide_nope,
+            wide_rope,
+            scale_ue8m0=False,
+            dcp_world_size=1,
+            dcp_rank=0,
+        )
+
     # Negative locs are skipped safely and strided loc[::2] reads the strided entries.
     backing = torch.tensor(
         [-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda"

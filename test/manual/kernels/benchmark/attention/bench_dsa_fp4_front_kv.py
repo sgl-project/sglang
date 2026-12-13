@@ -10,7 +10,7 @@ line per case:
   and, without --baseline, as the one-launch writer the pool takes for the rows
   no front stored.
 
-    PYTHONPATH=python python test/registered/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
+    PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
 """
 
 import argparse
@@ -19,15 +19,6 @@ import statistics
 import sys
 
 import torch
-
-from sglang.test.ci.ci_register import register_amd_ci
-
-register_amd_ci(
-    est_time=180,
-    stage="base-a-jit-kernel-benchmark",
-    runner_config="amd",
-    disabled="gfx950-only microbenchmark; the AMD benchmark lane runs on MI300",
-)
 
 CALLS = 50
 REPLAYS = 7
