@@ -335,10 +335,14 @@ def test_fp32_encoder_on_an_amx_cpu_reaches_no_half_precision_kernel(monkeypatch
         model = Qwen3VLTextModel(config)
     layer, tokens = model.layers[0], 6
     attn = layer.self_attn
-    hidden = torch.randn(tokens, config.hidden_size)
+    gen = torch.Generator().manual_seed(0)
+    hidden = torch.randn(tokens, config.hidden_size, generator=gen)
     positions = torch.arange(tokens).expand(3, -1)
     try:
         with torch.no_grad():
+            # SRT allocates empty weights for checkpoint loading. This test has no checkpoint.
+            for param in model.parameters():
+                param.normal_(0, 0.05, generator=gen)
             # each srt op of a decoder layer, in FP32 on the host
             x = layer.input_layernorm(hidden)
             q, k, _ = attn.qkv_proj(x)[0].split(
