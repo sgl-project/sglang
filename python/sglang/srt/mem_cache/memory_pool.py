@@ -1522,29 +1522,15 @@ class MambaPool:
             conv[:, indices].to("cpu", non_blocking=True)
             for conv in self.mamba_cache.conv
         ]
-        if (
-            self.accept_count is not None
-            and isinstance(self.mamba_cache, MambaPool.SpeculativeState)
-            and self.mamba_cache.intermediate_ssm is not None
-            and req_pool_index is not None
-        ):
-            row_idx = int(req_pool_index)
-            assert indices.numel() == 1 and 0 < row_idx < self.accept_count.shape[0], (
-                f"fused-accept backup expects one live request row, got "
-                f"indices={tuple(indices.shape)}, req_pool_index={row_idx}"
-            )
+        if self.accept_count is not None and req_pool_index is not None:
+            row = int(req_pool_index)
             ssm = self.mamba_cache.intermediate_ssm
-            step = max(0, min(int(self.accept_count[row_idx].item()), ssm.shape[2] - 1))
-            row_sel = row_idx if indices.ndim == 0 else slice(row_idx, row_idx + 1)
-            temporal_cpu = ssm[:, row_sel, step].to(
-                dtype=self.mamba_cache.temporal.dtype,
-                device="cpu",
-                non_blocking=True,
-            )
+            assert indices.numel() == 1 and 0 < row < self.accept_count.shape[0]
+            step = max(0, min(int(self.accept_count[row].item()), ssm.shape[2] - 1))
+            temporal = ssm[:, row if indices.ndim == 0 else slice(row, row + 1), step]
         else:
-            temporal_cpu = self.mamba_cache.temporal[:, indices].to(
-                "cpu", non_blocking=True
-            )
+            temporal = self.mamba_cache.temporal[:, indices]
+        temporal_cpu = temporal.to("cpu", non_blocking=True)
         siblings_cpu = [s.get_cpu_slots(indices) for s in self._slot_siblings]
         current_platform.synchronize()
         if self._slot_siblings:
