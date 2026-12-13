@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_overrides import cohere2_moe  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import deepseek_v2  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import deepseek_v4  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import embedding_gemma2  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import ergo  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import ernie45_vl  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import ernie55  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import exaone  # noqa: F401
@@ -42,6 +43,7 @@ from sglang.srt.arg_groups.model_overrides import moss_vl  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import muse_glimmer  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron3_embedding  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron35_reranker  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import nemotron_decision  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron_h  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import nemotron_labs_diffusion  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import olmo2  # noqa: F401
@@ -49,4 +51,5 @@ from sglang.srt.arg_groups.model_overrides import qwen3_5  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import qwen3_moe  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import qwen3_vl  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import qwen4_exp  # noqa: F401
+from sglang.srt.arg_groups.model_overrides import step5  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import unlimited_ocr_v2  # noqa: F401
