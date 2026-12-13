@@ -664,6 +664,11 @@ class Envs:
     # when a green context cannot be created.
     SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
     SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
+    # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
+    # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
+    # Bit-identical output; ~-78 us a call at vocab 262144 on GB300.
+    SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
