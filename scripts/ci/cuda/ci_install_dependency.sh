@@ -661,15 +661,16 @@ install_sglang() {
         EXTRAS="dev,runai,tracing,${OPTIONAL_DEPS}"
     fi
     echo "Installing python extras: [${EXTRAS}]"
-    # editable checkout paths are identical across runner containers; keep
-    # distribution locks separate while reusing each runner's warm cache
-    local editable_cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
-    if [ -n "${RUNNER_NAME:-}" ]; then
-        editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
-    fi
+    # Identical checkout paths across runners would share one editable build lock.
+    local cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
+    local editable_cache_dir="${cache_dir}${RUNNER_NAME:+/runners/${RUNNER_NAME}}"
+
+    # uv cache prune --ci removes runners/ under the parent cache's exclusive
+    # lock. Share that lock while uv works in the independently locked subcache.
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
-    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
+    UV_CACHE_DIR="$editable_cache_dir" flock --shared "$cache_dir/.lock" \
+        $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
         --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
