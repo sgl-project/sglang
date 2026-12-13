@@ -642,6 +642,11 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    # Non-static, non-compact DSpark verify (eager accept + commit): project the verify's
+    # target hidden (fc + hidden_norm + stacked K/V projection) on a side stream right
+    # after the verify graph, overlapping the eager sampling/accept chain; the commit
+    # then only stores. Same kernels, same inputs: bit-identical results.
+    SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
