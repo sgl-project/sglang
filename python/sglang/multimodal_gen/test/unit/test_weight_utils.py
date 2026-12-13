@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 
 import torch
 from huggingface_hub.errors import LocalEntryNotFoundError
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file as safetensors_save_file
 
 from sglang.multimodal_gen.runtime.loader.utils import (
@@ -22,9 +23,16 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_component_sizes,
     dit_parameter_count,
 )
+from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers import safetensors_mmap
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    SafetensorsMmapReader,
+    on_device_or_cpu,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     _disable_runai_streamer_rank_discovery_collective,
     get_lock,
+    load_safetensors_file,
     safetensors_weights_iterator,
 )
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
@@ -375,6 +383,22 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 )
         self.assertTrue(snapshot_download.call_args.kwargs["local_files_only"])
 
+    def test_cached_partition_is_sized_without_requiring_other_partitions(self):
+        # sglang downloads only FL2VA/** for MiniMax-H3 fl2va; Ref2VA is absent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_pipeline(Path(tmpdir) / "FL2VA")
+            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot_download:
+                self.assertEqual(
+                    checkpoint_component_sizes(
+                        "org/model", subfolder="FL2VA", revision="abc"
+                    ),
+                    self.SIZES,
+                )
+        self.assertEqual(
+            snapshot_download.call_args.kwargs["allow_patterns"],
+            ["FL2VA/model_index.json"],
+        )
+
     def test_partial_download_other_formats_or_quantized_weights_are_unsized(self):
         cases = {
             # only model_index.json fetched so far, as before the worker downloads
@@ -398,6 +422,36 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 self.assertIsNone(
                     checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
                 )
+
+    def test_shard_index_without_shards_is_unsized_not_zero(self):
+        # `hf download --include "*.json"` fetches a model's index but not its
+        # shards; such a folder is not a weightless tokenizer or scheduler
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            for shard in (root / "transformer").glob("*.safetensors"):
+                shard.unlink()
+            for shard in (root / "text_encoder").glob("*.safetensors"):
+                shard.unlink()
+            (root / "text_encoder" / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"e": "model.safetensors"}}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_checkpoint_without_any_sized_component_is_unsized(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for weightless in ("tokenizer", "scheduler"):
+                (root / weightless).mkdir()
+                (root / weightless / "config.json").write_text("{}")
+            (root / "model_index.json").write_text(
+                '{"tokenizer": ["transformers", "K"], "scheduler": ["diffusers", "S"]}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
 
     def test_uncached_repo_is_unsized(self):
         with patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")):
@@ -547,6 +601,82 @@ class TestCheckpointReadFailure(unittest.TestCase):
                             )
                         )
                         torch.testing.assert_close(loaded["weight"], torch.ones(2))
+
+
+class TestLoadOntoDeviceSafetensorsRejects(unittest.TestCase):
+    """safetensors rejects unsupported out-of-tree device names,
+    so loads onto such a device must read on CPU and then move."""
+
+    # PyTorch's default name for an out-of-tree backend.
+    _UNSUPPORTED_DEVICE = "privateuseone:0"
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.path = str(Path(tmpdir.name) / "model.safetensors")
+        self.tensors = {
+            "a.weight": torch.ones(2, 3),
+            "b.weight": torch.zeros(4, dtype=torch.bfloat16),
+        }
+        safetensors_save_file(self.tensors, self.path)
+        with self.assertRaises(SafetensorError):
+            with safe_open(self.path, framework="pt", device=self._UNSUPPORTED_DEVICE):
+                pass
+
+    def _assert_loads_onto_the_device(self, load) -> None:
+        # No backend is registered for the device, so record each move instead.
+        moved_to = []
+
+        def record_move(tensor: torch.Tensor, device: str) -> torch.Tensor:
+            moved_to.append(device)
+            return tensor
+
+        with patch.object(torch.Tensor, "to", record_move):
+            loaded = load()
+        self.assertEqual(moved_to, [self._UNSUPPORTED_DEVICE] * len(self.tensors))
+        self.assertEqual(set(loaded), set(self.tensors))
+        for name, expected in self.tensors.items():
+            torch.testing.assert_close(loaded[name], expected, rtol=0, atol=0)
+
+    def test_weights_iterator_loads_onto_the_plan_device(self):
+        plan = WeightLoadPlan(
+            checkpoint_load_device=torch.device(self._UNSUPPORTED_DEVICE)
+        )
+        self._assert_loads_onto_the_device(
+            lambda: dict(
+                safetensors_weights_iterator(
+                    [self.path], use_runai_model_streamer=False, weight_load_plan=plan
+                )
+            )
+        )
+
+    def test_load_safetensors_file_loads_onto_the_device(self):
+        self._assert_loads_onto_the_device(
+            lambda: load_safetensors_file(self.path, device=self._UNSUPPORTED_DEVICE)
+        )
+
+    def test_device_safetensors_accepts_is_not_staged_through_cpu(self):
+        # Opening on "cuda:0" needs no GPU; reading would.
+        handle, move_to = on_device_or_cpu(
+            partial(safe_open, self.path, framework="pt"), device="cuda:0"
+        )
+        with handle:
+            self.assertIsNone(move_to)
+
+    def test_reader_passes_a_device_safetensors_accepts_straight_through(self):
+        # The key filter skips every tensor, so opening on cuda:0 needs no GPU.
+        with patch.object(safetensors_mmap, "safe_open", wraps=safe_open) as spy:
+            loaded = list(
+                SafetensorsMmapReader().iter_weights(
+                    [self.path],
+                    device="cuda:0",
+                    to_cpu=False,
+                    key_filter=lambda _: False,
+                    show_progress=False,
+                )
+            )
+        self.assertEqual(loaded, [])
+        spy.assert_called_once_with(self.path, framework="pt", device="cuda:0")
 
 
 class TestPostTrainingTensorChecksum(unittest.TestCase):
