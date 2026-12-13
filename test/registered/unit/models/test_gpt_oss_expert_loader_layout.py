@@ -21,6 +21,9 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a8_mxfp4_moe import (
 from sglang.srt.layers.quantization.quark.weights import (
     _load_gptoss_quark_expert_weights,
 )
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
+)
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.runtime_context import (
     SpawnRanks,
@@ -562,6 +565,20 @@ class TestGptOssCpuAmxShardFallback(CustomTestCase):
         torch.testing.assert_close(
             sum(outputs), reference, rtol=0, atol=0.02 * reference.abs().max().item()
         )
+
+    def test_tp4_fallback_refuses_the_online_update(self):
+        # A reload writes the checkpoint's packed e2m1 shards into the parameters
+        # the fallback replaces, so the updater must refuse before any write.
+        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
+        with torch.inference_mode(), self.rank_scope(4, 0):
+            module = self.loaded_layer(blocks)
+            self.assertIsNone(_unsupported_derived_weight_cache_error(module))
+            self.process(module, amx=True)
+            self.assertFalse(mxfp4_module.use_intel_amx_backend(module))
+            self.assertIn(
+                "dequantized fallback",
+                _unsupported_derived_weight_cache_error(module),
+            )
 
     def test_tp8_aligned_shard_still_reaches_the_amx_packer(self):
         # At TP8, w2 is (4, 128, 192), so its packed K is a multiple of 32.
