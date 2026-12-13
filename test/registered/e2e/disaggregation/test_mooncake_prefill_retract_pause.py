@@ -52,7 +52,8 @@ class TestMooncakePrefillRetractPause(PDDisaggregationServerBase):
         common = [
             "--disable-overlap-schedule",
             "--disable-radix-cache",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--incremental-streaming-output",
             "--enable-memory-saver",
             "--disaggregation-enable-kv-checksum",
