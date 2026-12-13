@@ -1399,6 +1399,85 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
 
 
 @triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_kernel(
+    rows_ptr,
+    route_index_ptr,
+    local_expert_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(top_k):
+        route = token * top_k + slot
+        row = tl.load(route_index_ptr + route).to(tl.int64)
+        local_expert = tl.load(local_expert_ids_ptr + route)
+        is_local = (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts)
+        mask = col_mask & is_local
+        x = tl.load(rows_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        variance = tl.sum(x * x, axis=0) / hidden_size
+        rstd = tl.rsqrt(variance + eps)
+        scale = tl.load(
+            norm_scales_ptr + local_expert * hidden_size + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        normalized = tl.where(is_local, x * rstd * scale, 0.0)
+        # Rounded to the rows' dtype, as the two-kernel path stores it before weighting.
+        normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+        accumulator += normalized * tl.load(route_weights_ptr + route).to(tl.float32)
+    tl.store(output_ptr + token * hidden_size + cols, accumulator, mask=col_mask)
+
+
+def expert_rmsnorm_weighted_sum_indexed(
+    rows: torch.Tensor,
+    route_index: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """expert_rmsnorm_weighted_sum reading each route's expert output from
+    rows[route_index] ([num_tokens, top_k], -1 for another rank's expert) instead of
+    a gathered [num_tokens, top_k, hidden] tensor: one pass over the local routes
+    only, with the same per-route reduction, rounding and slot order."""
+    num_tokens, top_k = route_index.shape
+    hidden_size = rows.shape[-1]
+    assert local_expert_ids.shape == route_index.shape == route_weights.shape
+    assert norm_scales.ndim == 2 and norm_scales.shape[1] == hidden_size
+    assert rows.is_contiguous()
+    output = torch.empty(
+        (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
+    )
+    if num_tokens == 0:
+        return output
+    block_h = triton.next_power_of_2(hidden_size)
+    _expert_rmsnorm_weighted_sum_indexed_kernel[(num_tokens,)](
+        rows,
+        route_index.contiguous(),
+        local_expert_ids.contiguous(),
+        route_weights.contiguous(),
+        norm_scales.contiguous(),
+        output,
+        eps,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        num_warps=16 if block_h >= 4096 else 8,
+    )
+    return output
+
+
+@triton.jit
 def _expert_rms_norm_masked_inplace_kernel(
     o, e, sc, w, sm, eps, cap, H: tl.constexpr, A: tl.constexpr, BH: tl.constexpr
 ):

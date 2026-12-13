@@ -261,7 +261,7 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
-        self.experts = FusedMoE(**ex, no_combine=True)
+        self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         self.shard_shared_expert = sh_tp
@@ -340,6 +340,14 @@ class ErgoMoEFeedForward(nn.Module):
         sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
         eps = self.rms_norm_eps
         is_std = isinstance(routes, StandardCombineInput)
+        if is_std and routes.route_index is not None:
+            # Expert-sorted rows + each route's row: only local routes are read.
+            tk = d_out.topk_output
+            ids, w = tk.topk_ids.to(torch.int32), tk.topk_weights.float()
+            out = _ep.expert_rmsnorm_weighted_sum_indexed(
+                hs, routes.route_index, ids, w, sc, eps
+            )
+            return StandardCombineInput(out)
         if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
             ids = d_out.topk_output.topk_ids if is_std else d_out.topk_ids
             w = d_out.topk_output.topk_weights if is_std else routes.topk_weights
