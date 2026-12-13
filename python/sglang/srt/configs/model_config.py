@@ -42,6 +42,10 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    load_nemotron_decision_config,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -54,7 +58,7 @@ from sglang.srt.hf_transformers import (
     get_hf_text_config,
 )
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
@@ -201,34 +205,81 @@ def _hf_attr(config, name):
     return getattr(config, name, None)
 
 
-def is_deepseek_dsa(config) -> bool:
+def is_pixtral_mistral_large_4(config) -> bool:
+    """A Pixtral host whose language model is Mistral Large 4."""
+    if _hf_arch(config) != "PixtralForConditionalGeneration":
+        return False
+    text_config = _hf_attr(config, "text_config")
     return (
-        _hf_arch(config)
-        in (
-            "DeepseekV3ForCausalLM",
-            "DeepseekV32ForCausalLM",
-            "DeepseekV3ForCausalLMNextN",
-            "MistralLarge3ForCausalLM",
-            "PixtralForConditionalGeneration",
-            "GlmMoeDsaForCausalLM",
-            "GlmMoeDsaForCausalLMNextN",
-            "Glm5NextForConditionalGenerationNextN",
-            "Glm5NextForConditionalGeneration",
-            "LongcatFlashForCausalLM",
-            "LongcatFlashForCausalLMNextN",
-            "Xing4_0ForCausalLM",
-            "Dots3NoteForCausalLM",
-            "Dots3NoteForCausalLMNextN",
-            "HYV4ForCausalLM",
-            "HYV4ForCausalLMNextN",
-            "HYV4FlashForConditionalGeneration",
-            "Ernie5_5_MoeForCausalLM",
-            "Ernie5_5_MoeForCausalLMNextN",
-            "GigaChat4ForCausalLM",
-            "GigaChat4ForCausalLMNextN",
+        text_config is not None and _hf_arch(text_config) == "MistralLarge4ForCausalLM"
+    )
+
+
+def get_dsa_config(config):
+    # Multimodal wrappers (Pixtral) keep the DSA fields on their text config.
+    if _hf_attr(config, "index_topk") is None:
+        text_config = _hf_attr(config, "text_config")
+        if text_config is not None and _hf_attr(text_config, "index_topk") is not None:
+            return text_config
+    return config
+
+
+# Pixtral qualifies through its text model, which carries the DSA fields.
+_DSA_ARCHITECTURES = frozenset(
+    {
+        "DeepseekV3ForCausalLM",
+        "DeepseekV32ForCausalLM",
+        "DeepseekV3ForCausalLMNextN",
+        "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
+        "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
+        "Glm5NextForConditionalGenerationNextN",
+        "Glm5NextForConditionalGeneration",
+        "LongcatFlashForCausalLM",
+        "LongcatFlashForCausalLMNextN",
+        "Dots3NoteForCausalLM",
+        "Dots3NoteForCausalLMNextN",
+        "HYV4ForCausalLM",
+        "HYV4ForCausalLMNextN",
+        "HYV4FlashForConditionalGeneration",
+        "Xing4_0ForCausalLM",
+        "Ernie5_5_MoeForCausalLM",
+        "Ernie5_5_MoeForCausalLMNextN",
+        "GigaChat4ForCausalLM",
+        "GigaChat4ForCausalLMNextN",
+    }
+)
+
+
+def is_deepseek_dsa(config) -> bool:
+    dsa_config = get_dsa_config(config)
+    return (
+        is_kimi_k31(config)
+        or _hf_attr(dsa_config, "index_topk") is not None
+        and (
+            _hf_arch(config) in _DSA_ARCHITECTURES
+            or _hf_arch(dsa_config) in _DSA_ARCHITECTURES
         )
-        and _hf_attr(config, "index_topk") is not None
-    ) or is_kimi_k31(config)
+    )
+
+
+def dsa_supports_dense_attention(config) -> bool:
+    # NoPE layers, SSMax and cross-layer KV sharing are implemented only on sparse MLA.
+    dsa_config = get_dsa_config(config)
+    return not (
+        any(_hf_attr(dsa_config, "nope_layer_flags") or ())
+        or _hf_attr(dsa_config, "ssmax_scaling")
+        or _hf_attr(dsa_config, "kv_sharing_config") is not None
+    )
+
+
+def is_llada_image_text_encoder(config) -> bool:
+    """Whether ``config`` is LLaDA-Image's conditioning text encoder."""
+    return (
+        _hf_arch(config) == "LLaDA2MoeModelLM"
+        and _hf_attr(config, "model_type") == "llada2_moe_veomni"
+    )
 
 
 def is_q8_raw_fp8_nope_layout(
@@ -337,7 +388,11 @@ def uses_kda_attention(config) -> bool:
 
 
 def is_dspark_draft(config) -> bool:
-    return _hf_arch(config) in ("DSparkDraftModel", "DSparkMiniMaxDraftModel")
+    return _hf_arch(config) in (
+        "DSparkDraftModel",
+        "DSparkMiniMaxDraftModel",
+        "LingV3ForCausalLMDSparkMLA",
+    )
 
 
 # The decision_config.json attention mode whose full-attention layers read the whole prompt.
@@ -516,7 +571,7 @@ def resolve_spec_hidden_size(
 
 def get_dsa_index_head_dim(config: PretrainedConfig) -> int:
     assert is_deepseek_dsa(config) or uses_compressed_kv_attention(config)
-    return config.index_head_dim
+    return get_dsa_config(config).index_head_dim
 
 
 def is_minimax_sparse(config: PretrainedConfig) -> bool:
@@ -619,12 +674,13 @@ def get_minimax_sparse_score_type(sparse_cfg: dict) -> str:
 
 def get_dsa_index_topk(config: PretrainedConfig) -> int:
     assert is_deepseek_dsa(config)
-    return config.index_topk
+    return get_dsa_config(config).index_topk
 
 
 def dsa_layer_skips_topk(config: PretrainedConfig, layer_id: int) -> bool:
     """Return whether a DSA layer reuses the previous layer's top-k indices."""
     assert is_deepseek_dsa(config)
+    config = get_dsa_config(config)
 
     indexer_types = getattr(config, "indexer_types", None)
     if indexer_types is not None:
@@ -659,24 +715,47 @@ def dsa_layer_skips_topk(config: PretrainedConfig, layer_id: int) -> bool:
     return max(layer_id - 1, 0) % freq != 0
 
 
+def dsa_kv_source_layers(config: PretrainedConfig) -> Optional[list[int]]:
+    kv_sharing_config = _hf_attr(get_dsa_config(config), "kv_sharing_config")
+    if kv_sharing_config is None:
+        return None
+    from sglang.srt.hf_transformers.mistral_utils import parse_kv_sharing_source_layers
+
+    return parse_kv_sharing_source_layers(kv_sharing_config["source_layers_str"])
+
+
+def dsa_layer_reads_shared_kv(config: PretrainedConfig, layer_id: int) -> bool:
+    sources = dsa_kv_source_layers(config)
+    return (
+        sources is not None
+        and 0 <= layer_id < len(sources)
+        and sources[layer_id] != layer_id
+    )
+
+
+def dsa_shared_kv_providers(config: PretrainedConfig) -> set[int]:
+    sources = dsa_kv_source_layers(config) or ()
+    return {source for layer_id, source in enumerate(sources) if source != layer_id}
+
+
 def get_dsa_index_n_heads(config: PretrainedConfig) -> int:
     assert is_deepseek_dsa(config)
-    return config.index_n_heads
+    return get_dsa_config(config).index_n_heads
 
 
 def get_dsa_index_kpool(config: PretrainedConfig) -> int:
-    return getattr(config, "index_kpool", 1)
+    return getattr(get_dsa_config(config), "index_kpool", 1)
 
 
 def get_dsa_mtp_topk_width(config: PretrainedConfig) -> int:
     """MTP seeds include index_topk pooled tokens plus up to index_kpool - 1 tail tokens."""
     index_kpool = get_dsa_index_kpool(config)
     assert index_kpool >= 1, f"index_kpool must be positive, got {index_kpool}"
-    return config.index_topk + index_kpool - 1
+    return get_dsa_config(config).index_topk + index_kpool - 1
 
 
 def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
-    return getattr(config, "index_kpool_compress", False)
+    return getattr(get_dsa_config(config), "index_kpool_compress", False)
 
 
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
@@ -693,7 +772,7 @@ def get_num_indexer_layers(config) -> int:
     capturer.
     """
     if is_deepseek_dsa(config):
-        return config.num_hidden_layers
+        return get_dsa_config(config).num_hidden_layers
     if is_deepseek_v4(config):
         compress_ratios = getattr(config, "compress_ratios", None) or []
         return sum(1 for r in compress_ratios if r == 4)
@@ -758,14 +837,28 @@ class ModelConfig:
         # get_config() is cached. ModelConfig mutates hf_config for draft-model
         # remapping and architecture-specific normalization, so each instance
         # must own an isolated copy.
+        config_reader = get_config
+        config_kwargs = dict(kwargs)
+        if is_draft_model and speculative_algorithm == "DSPARK" and not kwargs:
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                load_dspark_hf_config,
+            )
+
+            config_reader = load_dspark_hf_config
+            if get_context().is_config_namespace_published("model"):
+                model_cfg = get_model()
+                config_kwargs.update(
+                    target_model_path=model_cfg.model_path,
+                    target_revision=model_cfg.revision,
+                )
         self.hf_config = copy.deepcopy(
-            get_config(
+            config_reader(
                 self.model_path,
                 trust_remote_code=trust_remote_code,
                 revision=revision,
                 model_override_args=self.model_override_args,
                 model_config_parser=model_config_parser,
-                **kwargs,
+                **config_kwargs,
             )
         )
         if (
@@ -790,6 +883,11 @@ class ModelConfig:
                 num_passes=inkling2_loop_num_passes,
                 share_cache=inkling2_loop_share_cache,
             )
+        self.nemotron_decision_config = (
+            load_nemotron_decision_config(self.model_path, revision)
+            if is_nemotron_decision(self.hf_config)
+            else None
+        )
         self.decision_config = None
         if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.decision_config = load_decision_config(self.model_path, revision)
@@ -1239,10 +1337,38 @@ class ModelConfig:
         )
         self.is_multimodal_breakable_cuda_graph_supported = enable_multimodal and (
             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
+            or is_pixtral_mistral_large_4(self.hf_config)
         )
 
     def _config_draft_model(self):
         is_draft_model = self.is_draft_model
+
+        if is_draft_model and self.speculative_algorithm in (None, "DSPARK"):
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                resolve_namespaced_dspark_draft_config,
+            )
+
+            projected = resolve_namespaced_dspark_draft_config(self.hf_config)
+            if projected is not None:
+                self.hf_config = self.hf_text_config = projected
+                draft_quantized = bool(
+                    projected.dspark_config.get("quantization_config")
+                )
+                if self.is_draft_quantization_explicit and self.quantization is None:
+                    if draft_quantized:
+                        raise ValueError(
+                            "Explicit unquant cannot override a quantized DSpark draft."
+                        )
+                    # Discard inherited metadata only on the isolated draft copy.
+                    projected.quantization_config = None
+                elif (
+                    not self.is_draft_quantization_explicit
+                    and not draft_quantized
+                    and _hf_arch(projected) == "LingV3ForCausalLMDSparkMLA"
+                ):
+                    # Native drafts are unquantized; do not inherit target quantization.
+                    projected.quantization_config = None
+                    self.quantization = None
 
         from sglang.srt.configs.dots3 import Dots3Config
 
@@ -1299,6 +1425,26 @@ class ModelConfig:
             else:
                 self.hf_config.architectures[0] = "DeepseekV4ForCausalLMNextN"
                 self.hf_config.num_nextn_predict_layers = 1
+
+        if (
+            is_draft_model
+            and getattr(self.hf_text_config, "model_type", None) == "mistral_large_4"
+            and self.speculative_algorithm in (None, "DSPARK")
+        ):
+            from sglang.srt.hf_transformers.mistral_utils import (
+                mistral_large_4_dspark_draft_config,
+            )
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                checkpoint_bundles_dspark_draft,
+            )
+
+            if checkpoint_bundles_dspark_draft(self.hf_text_config):
+                self.hf_config = self.hf_text_config = (
+                    mistral_large_4_dspark_draft_config(self.hf_text_config)
+                )
+                # The draft ships in BF16 whatever the target's quantization.
+                if not self.is_draft_quantization_explicit:
+                    self.quantization = None
 
         if is_draft_model and self.hf_config.architectures[0] == ERNIE5_5_MOE_ARCH:
             if self.speculative_algorithm == "DSPARK":
@@ -1385,6 +1531,12 @@ class ModelConfig:
             self.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
         if (
             is_draft_model
+            and self.hf_config.architectures[0]
+            == "BailingMoeV3VLForConditionalGeneration"
+        ):
+            self.hf_config = self.hf_text_config = self.hf_config.get_nextn_config()
+        if (
+            is_draft_model
             and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
             and isinstance(self.hf_config, BailingHybridConfig)
         ):
@@ -1455,6 +1607,15 @@ class ModelConfig:
 
         if (
             is_draft_model
+            and self.hf_config.architectures[0] == "Nemotron4ForConditionalGeneration"
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
+
+        if (
+            is_draft_model
             and self.hf_config.architectures[0] == "NemotronH_Omni_Reasoning_V3"
         ):
             self.hf_config = self.hf_text_config
@@ -1520,6 +1681,12 @@ class ModelConfig:
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
+
+    @cached_property
+    def bailing_has_linear_layers(self) -> bool:
+        # Resolve after target/draft conversion; DP batches reuse this classification.
+        config = get_hf_text_config(self.hf_config)
+        return isinstance(config, BailingHybridConfig) and bool(config.linear_layer_ids)
 
     @cached_property
     def linear_attn_registry_result(self) -> Any:
@@ -1673,6 +1840,7 @@ class ModelConfig:
             or "Dots3NoteForCausalLM" in self.hf_config.architectures
             or "Dots3NoteForCausalLMNextN" in self.hf_config.architectures
             or "MistralLarge3ForCausalLM" in self.hf_config.architectures
+            or "MistralLarge4ForCausalLM" in self.hf_config.architectures
             or (
                 "PixtralForConditionalGeneration" in self.hf_config.architectures
                 and getattr(self.hf_text_config, "kv_lora_rank", None) is not None
@@ -1726,6 +1894,18 @@ class ModelConfig:
             )
             self.attention_arch = AttentionArch.MHA
             self._init_mla_scaling(self.hf_config.rope_scaling)
+        elif self.hf_config.architectures[0] == "MistralLarge4DSparkModel":
+            # The draft caches MLA as per-head K/V, with V padded to the K head dim.
+            self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
+            self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
+            self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+            self.v_head_dim = self.head_dim
+            self.swa_head_dim = self.head_dim
+            self.swa_v_head_dim = self.head_dim
+            self.hf_text_config.num_key_value_heads = (
+                self.hf_text_config.num_attention_heads
+            )
+            self.attention_arch = AttentionArch.MHA
         elif "Glm4MoeForCausalLMNextN" in self.hf_config.architectures:
             if self.head_dim is None:
                 self.head_dim = (
@@ -1791,6 +1971,7 @@ class ModelConfig:
         elif (
             "BailingMoeV3ForCausalLM" in self.hf_config.architectures
             or "BailingMoeV3VLForConditionalGeneration" in self.hf_config.architectures
+            or "LingV3ForCausalLMDSparkMLA" in self.hf_config.architectures
         ):
             self.head_dim = 128
             self.attention_arch = AttentionArch.MLA
@@ -2275,20 +2456,15 @@ class ModelConfig:
             return None
 
     def _is_already_quantized(self) -> bool:
-        """Check if the model is already quantized based on config files."""
-        # Check for quantization in hf_config (config.json)
-        if getattr(self.hf_config, "quantization_config", None) or getattr(
-            self.hf_config, "compression_config", None
-        ):
+        """Check checkpoint metadata using the same lookup as the weight loader."""
+        from sglang.srt.configs.quant_utils import has_hf_quant_config
+        from sglang.srt.model_loader.checkpoint_quantization import (
+            resolve_checkpoint_quant_spec,
+        )
+
+        if resolve_checkpoint_quant_spec(self.hf_config) is not None:
             return True
-
-        # Check for HuggingFace quantization config
-        quant_cfg = getattr(self.hf_config, "quantization_config", None)
-        if quant_cfg is None:
-            from sglang.srt.configs.quant_utils import has_hf_quant_config
-
-            return has_hf_quant_config(self.model_path)
-        return True
+        return has_hf_quant_config(self.model_path, revision=self.revision)
 
     def _apply_load_format_quantization(self, load_format: Optional[str]) -> None:
         """``flash_rl`` builds an unquantized checkpoint with native FP8."""
@@ -2863,6 +3039,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_VL_V2",
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
+    "Nemotron4ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",
@@ -2938,6 +3115,7 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 # generic multimodal rule disabled prefill CG for them despite the LM prefill
 # capturing cleanly.
 multimodal_breakable_cuda_graph_supported_model_archs = [
+    "BailingMoeV3VLForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",
     "Gemma4ForConditionalGeneration",
@@ -3155,6 +3333,7 @@ def _is_listed_hybrid_swa_model(
     hybrid_swa_archs = {
         "BeamForCausalLM",
         "Llama4ForConditionalGeneration",
+        "ErgoForCausalLM",
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
@@ -3208,6 +3387,14 @@ def get_hybrid_layer_ids(
         ]
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if (i + 1) % 4 == 0
+        ]
+    elif "ErgoForCausalLM" in model_architectures:
+        global_every = hf_text_config.global_attention_every_n_layers
+        swa_attention_layer_ids = [
+            i for i in range(num_hidden_layers) if (i + 1) % global_every != 0
+        ]
+        full_attention_layer_ids = [
+            i for i in range(num_hidden_layers) if (i + 1) % global_every == 0
         ]
     elif any(arch in SWA_SINK_ARCHS for arch in model_architectures) or any(
         arch in ("Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN")

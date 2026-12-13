@@ -42,6 +42,13 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.header import (
+    MsgType,
+    TransportId,
+    WireCodec,
+    has_wire_header,
+    peek_msg_type,
+)
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
@@ -49,16 +56,29 @@ from sglang.srt.disaggregation.common.messages import (
     AckTarget,
     Bootstrap,
     ChunkReady,
+    Inbound,
     KvStatus,
+    StagingReq,
+    StagingRsp,
+    Watermark,
+    WireChunkReady,
+    WireError,
+    WireStagingReq,
+    WireStagingRsp,
+    WireTransfer,
+    WireWatermark,
 )
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.common.wire import (
+from sglang.srt.disaggregation.common.negotiation import (
     LEGACY_VERSIONS,
+    LEGACY_WIRE,
     SupportedVersions,
+    WireVersion,
+    cap_versions,
     decode_route_versions,
     encode_route_versions,
     negotiate_versions,
 )
+from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -240,8 +260,16 @@ class SendRecord:
 
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
-    # under it; a transport adds Header Ver 1 once it gains a v1 codec.
+    # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
+    # (Msg Type, Transport Ver) -> body struct of each hv1 message it speaks.
+    wire_bodies: Dict[Tuple[MsgType, int], type] = {}
+    # Prefill only: the version each decode rank (host, port) last spoke, which
+    # replies to it use. Created on first use.
+    _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # Set by a backend's teardown to end its control-message loops; a backend
+    # without teardown never flips it.
+    _stopped: bool = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -309,6 +337,15 @@ class CommonKVManager(BaseKVManager):
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
+        self.supported_versions = cap_versions(
+            self.supported_versions,
+            envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
+        )
+        self.wire_codec = WireCodec(
+            transport=TransportId[self.transfer_backend.upper()],
+            versions=self.supported_versions,
+            bodies=self.wire_bodies,
+        )
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
@@ -504,6 +541,11 @@ class CommonKVManager(BaseKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    @property
+    def prefill_dp_rank(self) -> int:
+        # Match the rank topology stored by the bootstrap server.
+        return self.attn_dp_rank if self.system_dp_size == 1 else self.system_dp_rank
 
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
@@ -875,6 +917,139 @@ class CommonKVManager(BaseKVManager):
                 min(num_remote, num_local),
             )
 
+    def note_peer_wire_version(
+        self, host: str, port: int, version: WireVersion
+    ) -> None:
+        # Only the control thread writes, so creating the map here is safe.
+        if self._peer_wire_versions is None:
+            self._peer_wire_versions = {}
+        self._peer_wire_versions[(host, port)] = version
+
+    def peer_wire_version(self, host: str, port: int) -> WireVersion:
+        """A decode rank not heard from yet is answered in legacy frames."""
+        versions = self._peer_wire_versions
+        return (
+            LEGACY_WIRE if versions is None else versions.get((host, port), LEGACY_WIRE)
+        )
+
+    def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
+        """A shared message whose legacy frames are the same on every backend."""
+        if version.header_ver == 0:
+            return legacy.encode(body)
+        return self.wire_codec.encode(self._wire_body(body), version=version)
+
+    def _wire_body(self, body):
+        """Staging messages drop the legacy transport key for the decode rank;
+        those from a decode rank carry its REGISTER address instead."""
+        if isinstance(body, StagingReq):
+            return WireStagingReq(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                num_pages=body.num_pages,
+                pp_rank=body.pp_rank,
+            )
+        if isinstance(body, ChunkReady):
+            return WireChunkReady(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                page_start=body.page_start,
+                num_pages=body.num_pages,
+                prefill_rank=body.prefill_rank,
+            )
+        if isinstance(body, StagingRsp):
+            return WireStagingRsp(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                offset=body.offset,
+                round=body.round,
+                end=body.end,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        if isinstance(body, Watermark):
+            return WireWatermark(
+                round=body.round,
+                tail=body.tail,
+                host=self.local_ip,
+                port=self.rank_port,
+            )
+        return body
+
+    def encode_to_decode(self, body, *, host: str, port: int) -> List[bytes]:
+        return self.encode_shared(body, version=self.peer_wire_version(host, port))
+
+    def decode_versioned(self, frames: List[bytes]) -> Optional[Inbound]:
+        """An hv1 message, or None after logging why it is dropped."""
+        try:
+            return self.wire_codec.decode(frames)
+        except ValueError as e:
+            logger.error("Dropping a PD control message: %s", e)
+            return None
+
+    def _serve_control_messages(self, recv, parse, handle) -> None:
+        """Parse and handle each control message until teardown."""
+        while not self._stopped:
+            msg = recv()
+            if msg is None:
+                continue
+            try:
+                parsed = parse(msg)
+            except ValueError as e:
+                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                # msgspec before 0.23 raises for a str field that is not
+                # UTF-8. Only the parse is guarded, so a handler's own
+                # ValueError still surfaces.
+                logger.error("Dropping a PD control message: %s", e)
+                continue
+            if parsed is None:
+                continue
+            try:
+                handle(parsed)
+            except WireError as e:
+                logger.error("Dropping a PD control message: %s", e)
+
+    def drop_from_unregistered(self, body) -> None:
+        """Drops an hv1 message from a decode rank this prefill has no REGISTER
+        from; a TRANSFER also fails its room, which no transfer can serve."""
+        if not isinstance(body, WireTransfer):
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        room = body.room
+        reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
+        logger.error("Failing room %s: %s", room, reason)
+        target = (body.host, body.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_registration_message()
+
+    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
+        """A TRANSFER in ``version``; legacy-only backends ignore it."""
+        return self.build_receiver_metadata_message(**fields)
+
     def build_receiver_registration_message(self) -> List[bytes]:
         raise NotImplementedError
 
@@ -1014,6 +1189,8 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
+        if has_wire_header(msg[0]):
+            return self._handle_versioned_bootstrap_message(msg)
         if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
             return False
         try:
@@ -1024,11 +1201,34 @@ class CommonKVManager(BaseKVManager):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == BOOTSTRAP_TAG:
+            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
             self._notify_bootstrap(
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
         self._fail_bootstrap_room(room)
+        return False
+
+    def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
+        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+            return False
+        inbound = self.decode_versioned(msg)
+        if inbound is None:
+            return True
+        body = inbound.body
+        if isinstance(body, Bootstrap):
+            self.note_peer_wire_version(body.host, body.port, inbound.version)
+            self._notify_bootstrap(
+                body.room,
+                self.deferred_bootstrap.register(
+                    body.room,
+                    (body.host, body.port),
+                    fan_in=body.required_dst_info_num,
+                ),
+            )
+            return True
+        if isinstance(body, AbortNotification):
+            self._fail_bootstrap_room(body.room)
         return False
 
     def _fail_bootstrap_room(self, room: int) -> None:
@@ -1080,7 +1280,18 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        version: WireVersion = LEGACY_WIRE,
     ) -> List[bytes]:
+        if version.header_ver > 0:
+            return self.wire_codec.encode(
+                KvStatus(
+                    room=bootstrap_room,
+                    status=int(status),
+                    prefill_rank=self._prefill_unique_rank(),
+                    failure_reason=failure_reason,
+                ),
+                version=version,
+            )
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
@@ -1134,14 +1345,17 @@ class CommonKVManager(BaseKVManager):
         failure_reason: Optional[str] = None,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
-        if not targets:
-            return
-        parts = self._encode_kv_status_message(
-            bootstrap_room=bootstrap_room,
-            status=status,
-            failure_reason=failure_reason,
-        )
+        parts_by_version: Dict[WireVersion, List[bytes]] = {}
         for endpoint, dst_port in targets:
+            version = self.peer_wire_version(endpoint, dst_port)
+            parts = parts_by_version.get(version)
+            if parts is None:
+                parts = parts_by_version[version] = self._encode_kv_status_message(
+                    bootstrap_room=bootstrap_room,
+                    status=status,
+                    failure_reason=failure_reason,
+                    version=version,
+                )
             na = NetworkAddress(endpoint, dst_port)
             try:
                 self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
@@ -1171,10 +1385,13 @@ class CommonKVManager(BaseKVManager):
             writer_id=writer_id,
             prefill_rank=self._prefill_unique_rank(),
         )
-        parts = legacy.encode(chunk)
         for endpoint, port in targets:
             na = NetworkAddress(endpoint, port)
-            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            self._send_multipart_locked(
+                na.to_tcp(),
+                self.encode_to_decode(chunk, host=endpoint, port=port),
+                is_ipv6=na.is_ipv6,
+            )
 
     def on_chunk_ready(self, chunk: ChunkReady) -> None:
         if chunk.room not in self.request_status:
@@ -1384,7 +1601,7 @@ class CommonKVManager(BaseKVManager):
             )
             self._send_multipart_locked(
                 na.to_tcp(),
-                legacy.encode(ack),
+                self.encode_to_decode(ack, host=target.ip, port=target.port),
                 is_ipv6=na.is_ipv6,
             )
         except Exception as e:
@@ -1598,10 +1815,10 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
-                not kv_receiver._owns_bootstrap_room
-                or kv_receiver.conclude_state == KVPoll.Success
+            if (
+                kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
+                or not kv_receiver._owns_bootstrap_room
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
                 # Serialize errors with polling/retirement so an old callback
@@ -1814,8 +2031,9 @@ class CommonKVManager(BaseKVManager):
                 "the same speculative algorithm and draft KV layout."
             )
 
-        # Every send path rejects head-sharded MXFP8 block scales across
-        # attention TP sizes, so each request would fail at its first transfer.
+        # Every send path rejects head-sharded KV block scales (MXFP8, FP4)
+        # across attention TP sizes, so each request would fail at its first
+        # transfer.
         if (
             info.attn_tp_size != self.attn_tp_size
             and not self.is_mla_backend
@@ -1829,7 +2047,7 @@ class CommonKVManager(BaseKVManager):
             if block_scale_states:
                 raise RuntimeError(
                     "PD Disaggregation does NOT support different attention TP "
-                    "sizes with MXFP8 KV cache: prefill attn_tp_size="
+                    "sizes with a block-scaled (MXFP8/FP4) KV cache: prefill attn_tp_size="
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
@@ -2145,9 +2363,18 @@ class CommonKVManager(BaseKVManager):
             sock.send_multipart(parts)
 
     def get_mha_kv_ptrs_with_pp(
-        self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+        self,
+        src_kv_ptrs: List[int],
+        dst_kv_ptrs: List[int],
+        state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], List[int], List[int], int]:
-        start_layer = self.kv_args.prefill_start_layer
+        # Sliding-window state lists the window layers only, counted on their own.
+        swa_list = state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+        start_layer = (
+            self.kv_args.prefill_swa_start_layer
+            if swa_list
+            else self.kv_args.prefill_start_layer
+        )
         num_kv_layers = len(src_kv_ptrs) // 2
         end_layer = start_layer + num_kv_layers
         dst_num_total_layers = len(dst_kv_ptrs) // 2
@@ -2156,23 +2383,26 @@ class CommonKVManager(BaseKVManager):
         if num_kv_layers == dst_num_total_layers:
             dst_k_ptrs = dst_kv_ptrs[:dst_num_total_layers]
             dst_v_ptrs = dst_kv_ptrs[dst_num_total_layers:]
-        elif (
-            num_kv_layers < dst_num_total_layers
-            and dst_num_total_layers % num_kv_layers != 0
-        ):
-            # Case: Decode has draft model KV while Prefill is deployed without speculative decoding
-            # dst_kv_ptrs layout: [K_main..., V_main..., draft_K..., draft_V...]
-            multiplier_ratio = dst_num_total_layers // num_kv_layers
+        else:
+            # Decode pp size should be equal to prefill pp size or 1. At 1 its layout is
+            # [K_main..., V_main..., draft_K..., draft_V...]: V_main starts after the
+            # model's layers, which a PP stage cannot count from its own entries.
+            if self.pp_size == 1:
+                num_main_layers = num_kv_layers
+            else:
+                # Each list of an SWA hybrid holds one kind of layer, fewer than
+                # the model has: V_main starts after the model's layers of it.
+                num_main_layers = (
+                    self.kv_args.hidden_swa_kv_layers
+                    if swa_list
+                    else self.kv_args.hidden_full_kv_layers
+                )
+                if num_main_layers is None:
+                    num_main_layers = self.kv_args.hidden_kv_layers
+            v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            v_ptr_offset = num_kv_layers * multiplier_ratio
             dst_v_ptrs = dst_kv_ptrs[
                 v_ptr_offset + start_layer : v_ptr_offset + end_layer
-            ]
-        else:
-            # Decode pp size should be equal to prefill pp size or 1
-            dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            dst_v_ptrs = dst_kv_ptrs[
-                dst_num_total_layers + start_layer : dst_num_total_layers + end_layer
             ]
         layers_current_pp_stage = len(src_k_ptrs)
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage
@@ -2188,8 +2418,8 @@ class CommonKVManager(BaseKVManager):
         dst_attn_tp_size: int,
         dst_tp_rank: int,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
+        # The pairing below places both lists by the KV list's stage offset, which
+        # misplaces sliding-window state, and no PP prefill has run this path.
         if self.pp_size > 1:
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
@@ -2600,20 +2830,18 @@ class CommonKVSender(BaseKVSender):
 
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
         if get_parallel().num_dp_ranks > 1 and not req_has_disagg_prefill_dp_rank:
+            dp_rank = self.kv_mgr.prefill_dp_rank
             if (
                 get_parallel().load_balance_method != "follow_bootstrap_room"
                 or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
             ):
                 self._register_prefill_dp_rank()
-            elif (
-                self.kv_mgr.attn_dp_rank
-                != self.bootstrap_room % get_parallel().num_dp_ranks
-            ):
+            elif dp_rank != self.bootstrap_room % get_parallel().num_dp_ranks:
                 # follow_bootstrap_room was overridden by external routed_dp_rank
                 self.kv_mgr.record_failure(
                     self.bootstrap_room,
                     f"follow_bootstrap_room conflict: dispatched to dp_rank "
-                    f"{self.kv_mgr.attn_dp_rank} but bootstrap_room "
+                    f"{dp_rank} but bootstrap_room "
                     f"{self.bootstrap_room} implies dp_rank "
                     f"{self.bootstrap_room % get_parallel().num_dp_ranks}. "
                     f"Set SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 "
@@ -2629,7 +2857,7 @@ class CommonKVSender(BaseKVSender):
         url = f"http://{self.bootstrap_server_url}/register_dp_rank"
         payload = {
             "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
+            "dp_rank": self.kv_mgr.prefill_dp_rank,
         }
         try:
             response = requests.post(url, json=payload, timeout=5)
@@ -2758,6 +2986,7 @@ class CommonKVSender(BaseKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -2784,7 +3013,10 @@ class CommonKVSender(BaseKVSender):
             kv_indices,
             index_slice,
             is_last_chunk,
-            aux_index=self.aux_index if is_last_chunk else None,
+            # send_aux=False: another PP stage writes this room's aux. Only the
+            # Mooncake manager accepts a last chunk without one; the early-send
+            # gate requires that backend.
+            aux_index=self.aux_index if is_last_chunk and send_aux else None,
             state_indices=state_indices if is_last_chunk else None,
             num_kv_tokens=num_kv_tokens,
             wait_event=wait_event,
@@ -2990,9 +3222,10 @@ class CommonKVSender(BaseKVSender):
 
 
 class CommonKVReceiver(BaseKVReceiver):
+    # Set by init() from the /route answer.
+    prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
-    _lifecycle_lock = nullcontext()
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3009,8 +3242,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.bootstrap_room = bootstrap_room
         self.bootstrap_addr = bootstrap_addr
         self.kv_mgr = mgr
-        if mgr.defer_decode_allocation:
-            self._lifecycle_lock = threading.RLock()
+        # Serializes the rebootstrap error callback with poll() and clear().
+        self._lifecycle_lock = threading.RLock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.
@@ -3102,7 +3335,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
                     sock.send_multipart(
-                        legacy.encode(
+                        self.encode_to_prefill(
                             Bootstrap(
                                 room=self.bootstrap_room,
                                 host=self.kv_mgr.local_ip,
@@ -3322,6 +3555,17 @@ class CommonKVReceiver(BaseKVReceiver):
         if entries:
             logger.debug(f"Closed {len(entries)} receiver ZMQ PUSH socket(s)")
 
+    @property
+    def wire_version(self) -> WireVersion:
+        """The version negotiated with this receiver's prefill on /route."""
+        info = self.prefill_info
+        if info is None or info.header_ver is None:
+            return LEGACY_WIRE
+        return WireVersion(header_ver=info.header_ver, transport_ver=info.transport_ver)
+
+    def encode_to_prefill(self, body) -> List[bytes]:
+        return self.kv_mgr.encode_shared(body, version=self.wire_version)
+
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):
         ip_address = bootstrap_info["rank_ip"]
@@ -3336,7 +3580,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_receiver_registration_message()
+        message = self.kv_mgr.build_registration_frames(version=self.wire_version)
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -3396,7 +3640,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
-            message = self.kv_mgr.build_receiver_metadata_message(
+            message = self.kv_mgr.build_transfer_frames(
+                version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
                 required_dst_info_num=self.required_dst_info_num,
                 kv_indices=kv_indices,
@@ -3527,7 +3772,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
                     sock.send_multipart(
-                        legacy.encode(
+                        self.encode_to_prefill(
                             AbortNotification(
                                 room=self.bootstrap_room,
                                 decode_ip=self.kv_mgr.local_ip,
@@ -3938,7 +4183,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())
 
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
+            site = web.TCPSite(
+                self._runner,
+                host=self.host,
+                port=self.port,
+                backlog=envs.SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG.get(),
+            )
             self._loop.run_until_complete(site.start())
             logger.info(
                 f"CommonKVBootstrapServer started successfully on {self.host}:{self.port}"

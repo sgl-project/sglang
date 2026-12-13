@@ -22,6 +22,8 @@ class TestNgramMambaVerifyUpdate(CustomTestCase):
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
+        mamba_pool.verify_scratch_by_request_unit = False
         mamba_pool.replayssm_cache_base = None
         return target_worker
 
@@ -132,13 +134,15 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
         target_worker.model_runner.attn_backend.forward_state_slots.return_value = (
             ForwardStateSlots(
                 torch.tensor([5, 7], dtype=torch.int32),
-                ring=torch.tensor([2, 3], dtype=torch.int32),
+                request_units=torch.tensor([2, 3], dtype=torch.int32),
             )
         )
         mamba_pool = MagicMock()
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
+        mamba_pool.verify_scratch_by_request_unit = False
         mamba_pool.replayssm_is_kda = False
         mamba_pool.replayssm_cache_base = torch.empty(1)
         mamba_pool.get_speculative_mamba2_params_all_layers.return_value = (
@@ -158,7 +162,7 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
                 return_value={"some": "config"},
             ),
             patch(
-                "sglang.srt.speculative.spec_utils.pp_spec_stable_rows_enabled",
+                "sglang.srt.layers.attention.linear.utils.pp_spec_stable_rows_enabled",
                 return_value=True,
             ),
             patch(
@@ -240,9 +244,8 @@ class TestDelayedMambaCommitBatchPairing(CustomTestCase):
                 default, req_rows, cache_indices >= 0, pool_size=64
             )
 
-        torch.testing.assert_close(
-            result, torch.tensor([17, 64, 31], dtype=torch.int32)
-        )
+        # The padded entry goes to row 0, which no request holds.
+        torch.testing.assert_close(result, torch.tensor([17, 0, 31], dtype=torch.int32))
 
 
 class TestMtpVerifyHookSignature(CustomTestCase):

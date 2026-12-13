@@ -209,6 +209,47 @@ def window_sub_pool_name(window: Optional[int]) -> str:
     return "window" if window is None else f"window_{window}"
 
 
+# A sub-pool is named by the lifetime its parts share; a window by its length
+# (`window_sub_pool_name`).
+_SUB_POOL_NAMES = {
+    FullLifetime: "full",
+    StateLifetime: "mamba",
+    RequestLifetime: "request",
+}
+
+
+def sub_pool_name(lifetime: KVLifetime) -> str:
+    """The name of the sub-pool whose entries hold parts of ``lifetime``."""
+    if isinstance(lifetime, WindowLifetime):
+        return window_sub_pool_name(lifetime.window)
+    return _SUB_POOL_NAMES[type(lifetime)]
+
+
+def target_lifetimes(decls: Iterable[KVLayerDecl]) -> Tuple[KVLifetime, ...]:
+    """The distinct lifetimes these layers' parts declare, in declaration order.
+    The request lifetime the plan derives from state parts is not among them."""
+    lifetimes = {}
+    for decl in decls:
+        for part in decl.parts:
+            lifetimes.setdefault(part.lifetime, None)
+    return tuple(lifetimes)
+
+
+def shared_lifetime(
+    lifetimes: Iterable[KVLifetime], lifetime: KVLifetime
+) -> Optional[KVLifetime]:
+    """The target lifetime whose retention matches the draft ``lifetime``, for
+    fused-draft sharing; the draft takes that lifetime's sub-pool and its
+    policy (a state draft inherits the target's checkpoint interval). None
+    when none matches."""
+    if isinstance(lifetime, WindowLifetime) and (
+        lifetime.window is None or lifetime.window <= 0
+    ):
+        raise ValueError("draft window layers require a positive window length")
+    retention = lifetime.retention()
+    return next((lt for lt in lifetimes if lt.retention() == retention), None)
+
+
 def primary_window(windows: Iterable[Optional[int]]) -> Optional[int]:
     """Of the window lengths the target's layers declare, the one a
     single-window reader sizes and retains by: the longest (a window that
@@ -324,18 +365,6 @@ class ScratchDecl(msgspec.Struct, frozen=True, kw_only=True):
     """Captured workspace with one row per active request, outside the chain."""
 
     part: TensorPartDecl
-
-
-class DerivedPartDecl(msgspec.Struct, frozen=True, kw_only=True):
-    """Contiguous payload per physical page of a sub-pool.
-
-    Its shape describes one complete page blob; it is not interleaved with
-    token entries. Relocation and reset follow the owning physical page.
-    """
-
-    sub_pool: str
-    part: TensorPartDecl
-    wire: Optional[str] = None
 
 
 def with_state_replay(
@@ -501,7 +530,7 @@ def with_state_ple(
     )
 
 
-# The part every token KV view holds; derived parts get their own names.
+# The part every token KV view holds; other parts get their own names.
 KV_PART = "kv"
 # A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
 INDEX_K_PART = "index_k"
