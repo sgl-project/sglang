@@ -99,6 +99,7 @@ class ShmExport:
                         "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                     )
                     if uid != os.getuid():
+                        conn.sendall(b"X")
                         continue
                     token = bytearray()
                     while len(token) < len(self.token):
@@ -108,6 +109,9 @@ class ShmExport:
                         token.extend(part)
                     if secrets.compare_digest(token, self.token):
                         socket.send_fds(conn, [b"F"], [self.fd])
+                    else:
+                        # Distinguish rejection from a disconnect before FD delivery.
+                        conn.sendall(b"X")
                 except (OSError, ValueError):
                     continue
 
@@ -219,6 +223,8 @@ class ShmMapping:
             conn.connect("\0" + descriptor["endpoint"])
             conn.sendall(bytes.fromhex(descriptor["token"]))
             message, fds, _, _ = socket.recv_fds(conn, 1, 1, socket.MSG_CMSG_CLOEXEC)
+        if not message and not fds:
+            raise ConnectionError("SHM peer disconnected before FD delivery")
         if message != b"F" or len(fds) != 1:
             for fd in fds:
                 os.close(fd)

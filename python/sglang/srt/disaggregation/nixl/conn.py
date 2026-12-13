@@ -1072,13 +1072,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     mapping.reap_abandoned()
                     if mapping.pending or not mapping.exporter_closed():
                         continue
+                    # A partial close may leave the mapping usable only for cleanup.
+                    peer.error = RuntimeError("SHM exporter has closed")
+                    peer.retry_at = None
                     mapping.close()
                 except Exception:
                     logger.exception("Retaining SHM mapping for peer %s", peer_name)
                     continue
                 peer.mapping = None
-                peer.error = RuntimeError("SHM exporter has closed")
-                peer.retry_at = None
                 logger.info("Released SHM mapping for closed peer %s", peer_name)
             finally:
                 peer.lock.release()
@@ -1133,14 +1134,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         with peer.lock:
             if self._shm_shutdown.is_set():
                 raise RuntimeError("SHM manager has shut down")
-            mapping = peer.mapping
-            if mapping is not None:
-                return mapping
             error = peer.error
             if error is not None:
                 retry_at = peer.retry_at
                 if retry_at is None or time.monotonic() < retry_at:
                     raise RuntimeError(str(error)) from error
+            if peer.mapping is not None:
+                return peer.mapping
             try:
                 if not self._validate_shm_peer(decode_kv_args):
                     return None

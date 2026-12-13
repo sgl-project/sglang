@@ -352,7 +352,7 @@ class TestShm(CustomTestCase):
                     manager._ensure_shm_mapping(info)
 
     def test_live_exporter_and_failed_unregister_are_retained(self):
-        manager, _ = self.mapping_manager()
+        manager, info = self.mapping_manager()
         live = Mock(pending=set())
         live.exporter_closed.return_value = False
         dead = Mock(pending=set())
@@ -376,6 +376,14 @@ class TestShm(CustomTestCase):
         self.assertIs(manager._get_shm_peer("live").mapping, live)
         self.assertIs(manager._get_shm_peer("dead").mapping, dead)
         self.assertIsNone(manager._get_shm_peer("settled").mapping)
+        info.agent_name = "dead"
+        with self.assertRaisesRegex(RuntimeError, "exporter has closed"):
+            manager._ensure_shm_mapping(info)
+        dead.close.side_effect = None
+        broken.reap_abandoned.side_effect = None
+        broken.exporter_closed.return_value = False
+        manager._reap_shm_mappings()
+        self.assertIsNone(manager._get_shm_peer("dead").mapping)
 
     def test_reaper_cannot_race_submission(self):
         manager, _ = self.mapping_manager()
@@ -536,6 +544,9 @@ class TestShmFDExchange(CustomTestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "FD exchange failed"):
             ShmMapping(invalid, 0)
+        with patch("socket.send_fds", side_effect=OSError("send failed")):
+            with self.assertRaises(ConnectionError):
+                ShmMapping(descriptor, 0)
         with (
             patch("torch.cuda.device"),
             patch("sglang.srt.mem_cache.pool_host.common._cuda_host_register"),
