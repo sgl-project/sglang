@@ -2,13 +2,24 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Mapping, Optional, Tuple
 
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
-from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
+from sglang.srt.mem_cache.kv.decl import KV_PART
+from sglang.srt.mem_cache.kv.layout.unit import (
+    REPLICATED,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
+)
+from sglang.srt.mem_cache.layout.fused_draft import DraftRegion, MLADraftRegion
+from sglang.srt.mem_cache.layout.token_major import (
+    ROW_ALIGN_BYTES,
+    DensePart,
+    replicated_token_layout,
+)
 
 
 def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
@@ -87,6 +98,95 @@ class SubPoolSpec(ABC):
     def get_dtype(self) -> torch.dtype:
         """Storage dtype (informational). Multi-dtype subclasses return the dominant buffer's."""
         raise NotImplementedError
+
+    @abstractmethod
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        """Where a unit's bytes live (`kv/layout/unit.py`), its rows not yet
+        bound to what reads them (`KVStoragePlan.unit_layout` binds them);
+        ``page_size`` is the plan's unit of this sub-pool."""
+        raise NotImplementedError
+
+
+def dense_unit_layout(
+    *,
+    page_size: int,
+    entry_bytes: int,
+    target: Tuple[DensePart, ...],
+    dtypes: Mapping[str, torch.dtype],
+    region: Optional[DraftRegion],
+    draft_offset: int,
+    value_width: Optional[int] = None,
+) -> UnitLayout:
+    """A token-major entry's rows: the target's parts (``dtypes`` says what
+    each one holds; ``value_width`` its rows' value prefix, for an MLA
+    latent), then a fused draft's from ``draft_offset``; a draft replicated
+    over DCP ranks has rows of its own, one replica stride apart
+    (`replicated_token_layout`)."""
+    target = tuple(p for p in target if p.layer_num)
+    replicas = 1 if region is None else region.token_replicas
+    draft, draft_stride = (), entry_bytes
+    if replicas > 1:
+        full, one = replicated_token_layout(target, region)
+        target, draft, draft_stride = (
+            full.parts[: len(target)],
+            one.parts,
+            one.entry_bytes,
+        )
+    elif region is not None:
+        draft = region.parts(draft_offset)
+    types = [
+        _type_rows(
+            p,
+            family=p.name,
+            dtype=dtypes[p.name],
+            row_stride=entry_bytes,
+            rows_per_page=page_size,
+            value_width=value_width,
+        )
+        for p in target
+    ] + [
+        _type_rows(
+            p,
+            family=p.name.removeprefix("draft_"),
+            dtype=region.resolved_kv_dtype(),
+            row_stride=draft_stride,
+            rows_per_page=page_size * replicas,
+            value_width=(
+                region.kv_lora_rank if isinstance(region, MLADraftRegion) else None
+            ),
+            owner="draft",
+        )
+        for p in draft
+    ]
+    return UnitLayout(
+        strategy=REPLICATED if replicas > 1 else TOKEN_MAJOR,
+        page_size=page_size,
+        page_bytes=page_size * entry_bytes,
+        types=tuple(types),
+    )
+
+
+def _type_rows(
+    part: DensePart,
+    *,
+    family: str,
+    dtype: torch.dtype,
+    row_stride: int,
+    rows_per_page: int,
+    value_width: Optional[int],
+    owner: str = "target",
+) -> TypeRows:
+    return TypeRows(
+        part=KV_PART,
+        family=family,
+        layer_offsets=tuple(part.layer_offset_bytes(i) for i in range(part.layer_num)),
+        row_stride=row_stride,
+        rows_per_page=rows_per_page,
+        row_shape=tuple(part.row_shape),
+        value_width=value_width,
+        dtype=dtype,
+        owner=owner,
+    )
 
 
 class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):

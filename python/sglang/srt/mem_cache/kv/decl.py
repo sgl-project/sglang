@@ -89,7 +89,7 @@ class MLARowFormat(msgspec.Struct, frozen=True, kw_only=True):
     scale_ue8m0: bool = False
 
 
-class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True):
+class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     """One latent row per token per layer. ``row_format`` stores rows in another
     format than the cache dtype's (None: plain rows). ``layer_major`` lays each
     page out layer by layer -- a layer's rows of the page contiguous, a row

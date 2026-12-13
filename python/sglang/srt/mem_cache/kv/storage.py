@@ -823,6 +823,16 @@ class KVStorage:
         """The tag a persisted host copy of this storage's layout carries."""
         return self._plan.storage_format_tag()
 
+    def layout_identity(self) -> str:
+        """What a PD peer's unified pages must be laid out as
+        (`KVStoragePlan.layout_identity`)."""
+        return self._plan.layout_identity()
+
+    def requires_layout_identity(self) -> bool:
+        """Whether a PD peer that states no layout identity, one that predates
+        it, cannot pair (`KVStoragePlan.requires_peer_layout_identity`)."""
+        return self._plan.requires_peer_layout_identity()
+
     def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
         """The sub-pools whose entries also hold a fused draft's parts, draft-only
         bands included."""

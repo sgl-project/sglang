@@ -154,6 +154,9 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
                 scheduler=SimpleNamespace(
                     record_weight_version_change=lambda new_version: None,
                     wait_for_launched_forward=lambda: None,
+                    # static pools, and no HiCache storage attached
+                    token_to_kv_pool_allocator=SimpleNamespace(storage=None),
+                    enable_hicache_storage=False,
                 ),
             )
         manager._session = _WeightUpdateSession(selector=selector)

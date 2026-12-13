@@ -2,38 +2,59 @@
 
 PD prefill and decode peers address each other's page envelopes by physical
 page id, and HiCache copies whole envelopes and state entries, so the values
-pinned here include the wire format (chain order, entry bytes, part offsets,
-view strides and the slot-0 sink) and capacity results (slot bounds and empty
+pinned here include the wire format (chain order, bands, entry bytes, view
+offsets and strides, the slot-0 sink, the regions PD registers, each host
+layout and the L3 format tags) and capacity results (slot bounds and empty
 pool capacity). Total-budget sizing charges the sink once and fixed request
 storage outside the arena; capacity literals include that accounting. Nothing is recomputed from the implementation at test time:
 the literals were produced once and are compared as data.
 """
 
+import dataclasses
 import json
+import math
 import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import msgspec
+import numpy
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
+    KV_PART,
     FullLayerParts,
     IndexKeyGeometry,
     MHAGeometry,
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
+    StateReplay,
     WindowLayers,
     WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     with_state_ple,
+    with_state_replay,
 )
 from sglang.srt.mem_cache.kv.layout.base import check_physical_id_bound
+from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
+from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
+    identity,
+    rows_view,
+)
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -50,6 +71,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     describe_draft_parts,
     place_fused_draft,
 )
+from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -330,6 +352,8 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
     # its own beside the one above.
     more_windows: Tuple[WindowLayers, ...] = ()
     page_size: int = 16
+    # A speculative target's draft tokens per verify: its state's verify scratch.
+    speculative_num_draft_tokens: Optional[int] = None
 
     def windows(self) -> Tuple[int, ...]:
         """Every window length the target's layers attend through."""
@@ -373,15 +397,13 @@ _MLA_KDA = _Target(
 # One 48 B latent row per token: the host block ends off the 32 B grid.
 _MLA_ONE = _Target(full=(1,), full_geometry=_mla(), state=(0,), state_geometry=_state())
 # A GDN trunk whose state also keeps a short-conv part.
+_GDN_STATE = _state(conv=((3, 24),), temporal=(2, 8, 8))
+_GDN_SHORT_CONV = dict(short_conv_layer_ids=(0, 2), short_conv_state_shape=(2, 16))
 _GDN = _Target(
     full=(3,),
     full_geometry=_mha(2, 16),
     state=(0, 1, 2),
-    state_geometry=with_state_ple(
-        _state(conv=((3, 24),), temporal=(2, 8, 8)),
-        short_conv_layer_ids=(0, 2),
-        short_conv_state_shape=(2, 16),
-    ),
+    state_geometry=with_state_ple(_GDN_STATE, **_GDN_SHORT_CONV),
 )
 _TRI = _Target(
     full=(0,),
@@ -431,6 +453,61 @@ _SCONV = _Target(
         conv=((3, 32), (3, 32), (3, 16), (3, 16), (3, 4), (3, 4)),
         temporal=(0, 0, 0),
     ),
+)
+
+
+def _mxfp8(heads):
+    return MHAGeometry(
+        head_num=heads,
+        head_dim=128,
+        v_head_dim=128,
+        kv_cache_dtype=_FP8,
+        is_mxfp8=True,
+    )
+
+
+# MXFP8 K/V rows with their block scales, in the owner and the window sub-pool.
+_MXFP8 = _Target(
+    full=(0, 1),
+    full_geometry=_mxfp8(1),
+    window=(2, 3),
+    window_geometry=_mxfp8(2),
+    window_len=32,
+)
+
+
+def _gdn_rings(*, draft_tokens: Optional[int] = None, **replay) -> _Target:
+    """The GDN trunk with ReplaySSM rings, declared as the configurator does:
+    the rings (a decode ring in the slot, a speculative one in the request
+    sub-pool), then the short-conv part. Unified memory keeps verify scratch
+    per request and refuses per-layer-embedding side states that keep theirs
+    per batch position, so a speculative trunk declares no short-conv part."""
+    state = with_state_replay(
+        _GDN_STATE,
+        StateReplay(is_kda=False, cache_len=16, key_heads=1, **replay),
+        layer_ids=_GDN.state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+    if draft_tokens is None:
+        state = with_state_ple(state, **_GDN_SHORT_CONV)
+    return msgspec.structs.replace(
+        _GDN,
+        state_geometry=state,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+
+
+_KDA_SPEC_RING = msgspec.structs.replace(
+    _MLA_KDA,
+    state_geometry=with_state_replay(
+        _MLA_KDA.state_geometry,
+        StateReplay(
+            decode=False, speculative=True, is_kda=True, cache_len=16, key_heads=2
+        ),
+        layer_ids=_MLA_KDA.state,
+        speculative_num_draft_tokens=4,
+    ),
+    speculative_num_draft_tokens=4,
 )
 
 
@@ -500,6 +577,18 @@ _FUSED = {
     "plain_mla_kda": (_MLA_KDA, None),
     "plain_gdn": (_GDN, None),
     "plain_dsa": (_DSA, None),
+    "plain_mxfp8": (_MXFP8, None),
+    # FP8 latent rows, which the MLA view stores as bytes.
+    "plain_mla_fp8": (
+        msgspec.structs.replace(_MLA_KDA, full_geometry=_mla(_FP8, rank=24)),
+        None,
+    ),
+    "gdn_decode_ring": (_gdn_rings(decode=True, speculative=False), None),
+    "gdn_spec_ring": (
+        _gdn_rings(decode=False, speculative=True, draft_tokens=4),
+        None,
+    ),
+    "kda_spec_ring": (_KDA_SPEC_RING, None),
     # MHA drafts: an asymmetric V, then rows whose 3 x 8 x 2 = 48 B K row and
     # 3 x 4 x 2 = 24 B V row pad to the 16 B row grid.
     "mha_asym_v_in_mha": (
@@ -719,10 +808,13 @@ def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
     return decision.placement
 
 
-def build_fused_case(name: str):
-    """The built target pool of a case, its placement and its runners' bindings."""
+def build_fused_case(name: str, *, source=None):
+    """The built target pool of a case, its placement (whose draft checkpoint
+    has version ``source``) and its runners' bindings."""
     target, draft = _FUSED[name]
-    placement = None if draft is None else _place(target, draft)
+    placement = None
+    if draft is not None:
+        placement = msgspec.structs.replace(_place(target, draft), source=source)
     bundle = build_declared_bundle(
         target.decls(),
         page_size=target.page_size,
@@ -731,6 +823,7 @@ def build_fused_case(name: str):
         state_slots=4 if target.state else 0,
         state_cache_params=_state_params(target.state) if target.state else None,
         fused_draft=placement,
+        speculative_num_draft_tokens=target.speculative_num_draft_tokens,
     )
     bindings = []
     if draft is not None:
@@ -752,6 +845,87 @@ def build_fused_case(name: str):
 def fused_case_summary(name: str) -> dict:
     bundle, placement, bindings = build_fused_case(name)
     return fused_draft_layout_summary(bundle, placement, bindings)
+
+
+# The storages whose L3 namespace tag is pinned, with their draft checkpoint's
+# version: a target without a draft, one with layer-major pages (DSA), a dense,
+# an MLA and a state draft, and one draft at two commits.
+_TAGGED = (
+    ("plain_swa", None),
+    ("plain_dsa", None),
+    ("mha_asym_v_in_mha", "a" * 40),
+    ("mha_asym_v_in_mha", "b" * 40),
+    ("mla_in_mla", "a" * 40),
+    ("state_per_depth", "a" * 40),
+)
+
+
+def storage_format_tags() -> list:
+    """[case, draft version, the storage's format tag] per `_TAGGED` entry."""
+    tags = []
+    for name, source in _TAGGED:
+        bundle, _, _ = build_fused_case(name, source=source)
+        tags.append([name, source, bundle.storage.storage_format_tag()])
+    return tags
+
+
+def _live_rows(spec, arena, rows: TypeRows) -> List[torch.Tensor]:
+    """Per layer, in ``rows``' order, the tensor today's views read ``rows``
+    by; a draft runner's rows read its lanes of the draft's views."""
+    draft = rows.owner != "target"
+    if isinstance(spec, CompositeSubPoolSpec):
+        return spec.part_views(arena, rows.part)
+    if isinstance(spec, (MambaSubPoolSpec, RequestSubPoolSpec)):
+        views = spec.part_views(arena)
+        if draft:
+            conv, temporal = spec.draft_views(arena)
+            views = {f"conv.{i}": v for i, v in enumerate(conv)}
+            views["temporal"] = temporal
+        view = views[rows.family]
+        live = list(view) if view.dim() == len(rows.row_shape) + 2 else [view]
+    elif draft:
+        names = [p.name.removeprefix("draft_") for p in spec.draft_region.parts(0)]
+        live = spec.draft_views(arena)[names.index(rows.family)]
+    elif isinstance(spec, MLASubPoolSpec):
+        live = spec.views(arena)
+    else:
+        live = spec.views(arena, (rows.family,))[0]
+    return [live[lane] for lane in rows.layer_ids] if draft else live
+
+
+def _routed_layer_ids(router, sub_pool: str, rows: TypeRows):
+    """The model layers the target's router sends to ``rows``' view, in that
+    view's order; None for rows it routes none to (state, request, draft)."""
+    if rows.owner != "target":
+        return None
+    if rows.part == KV_PART:
+        indices = {
+            layer_id: router.route(layer_id).index
+            for layer_id in router.layer_ids()
+            if router.route(layer_id).sub_pool == sub_pool
+        }
+    else:
+        indices = router.part_indices(rows.part)
+    return tuple(sorted(indices, key=indices.get)) or None
+
+
+def _unit_rows(live, rows: TypeRows, *, offset: int, raw_base: int):
+    """One layer's live tensor as ``(units, rows_per_page, *row_shape)``: a
+    paged view as it is, a run of rows split into units, or this family's
+    region, from unit byte ``offset``, of a blob per page."""
+    shape = (rows.rows_per_page, *rows.row_shape)
+    if tuple(live.shape[1:]) == shape:
+        return live
+    if tuple(live.shape[1:]) == tuple(rows.row_shape):
+        return paged_view(live, rows.rows_per_page)
+    start = offset - (live.data_ptr() - raw_base)
+    end = start + math.prod(shape) * rows.dtype.itemsize
+    return live[:, start:end].view(rows.dtype).unflatten(1, shape)
+
+
+def _tensor_facts(tensor) -> tuple:
+    first = tensor.data_ptr() if tensor.numel() else None
+    return first, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype
 
 
 _GOLDEN_PATH = Path(__file__).with_name("unified_layout_golden.json")
@@ -809,6 +983,304 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             with self.subTest(case=name):
                 summary = fused_case_summary(name)
                 self.assertEqual(json.loads(json.dumps(summary)), layouts[name])
+
+    def test_storage_format_tags_match(self):
+        """The L3 namespace each storage files its pages under: the unit
+        layouts and, with a fused draft, the draft checkpoint's version, so
+        another commit files elsewhere; a target with neither a draft nor pages
+        that require a layout identity keeps its host pools' own tags."""
+        self.assertEqual(
+            json.loads(json.dumps(storage_format_tags())),
+            self.golden["storage_format_tags"],
+        )
+
+    def test_unit_layouts_address_the_live_views(self):
+        """Every row type of every case, read through `rows_view` by the layer
+        (or draft lane) it serves, is the tensor today's view gives that layer:
+        its first byte, shape, strides and dtype; the target's rows serve the
+        layers its router sends to their view, in that view's order, and a
+        latent's value prefix is the width those layers' values read. A page
+        its band copies whole is one the planner laid out layer by layer."""
+        cases = [(n, lambda g=g: build_unified_bundle(g)) for n, g in _CONFIGS.items()]
+        cases += [(n, lambda n=n: build_fused_case(n)[0]) for n in _FUSED]
+        for name, build in cases:
+            with self.subTest(case=name):
+                bundle = build()
+                arena, raw = bundle.arena, bundle.arena.raw
+                plan = bundle.storage.plan
+                router = bundle.token_to_kv_pool.layer_router
+                for sub_pool in plan.sub_pools:
+                    layout = plan.unit_layout(sub_pool.name)
+                    self.assertEqual(
+                        layout.whole_pages,
+                        arena.band(sub_pool.name).copies_whole_units,
+                        sub_pool.name,
+                    )
+                    for rows in layout.types:
+                        live = _live_rows(sub_pool.spec, arena, rows)
+                        where = (
+                            f"{sub_pool.name} {rows.owner} {rows.part}.{rows.family}"
+                        )
+                        self.assertEqual(len(live), len(rows.layer_offsets), where)
+                        routed = _routed_layer_ids(router, sub_pool.name, rows)
+                        if routed is not None:
+                            self.assertEqual(rows.layer_ids, routed, where)
+                        if routed is not None and rows.value_width is not None:
+                            for layer in rows.layer_ids:
+                                value = router.layer(layer).value()
+                                self.assertEqual(
+                                    value.shape[-1], rows.value_width, where
+                                )
+                        layers = rows.layer_ids or (None,)
+                        for layer, offset, view in zip(
+                            layers, rows.layer_offsets, live
+                        ):
+                            expected = _unit_rows(
+                                view, rows, offset=offset, raw_base=raw.data_ptr()
+                            )
+                            got = rows_view(
+                                raw=raw,
+                                layout=layout,
+                                rows=rows,
+                                layer=layer,
+                                pages=expected.shape[0],
+                                dtype=expected.dtype,
+                            )
+                            self.assertEqual(
+                                _tensor_facts(got),
+                                _tensor_facts(expected),
+                                f"{where} layer {layer}",
+                            )
+
+    def test_rows_view_follows_the_unit_formula_and_refuses_misfits(self):
+        """Contract A's layer-major page (P = 4): K rows of 16 B from byte 0, V
+        rows of 32 B from 64, label rows of 32 B from 192, 320 B a page, all of
+        layer 7. Row ``r`` of unit ``u`` starts at ``u * 320 + offset + r *
+        row_stride``. Rows of a layer they do not serve, read as a wider
+        dtype, from a misaligned offset, past their unit or past the arena are
+        refused."""
+
+        def rows(family, offset, row_bytes, dtype=torch.uint8):
+            return TypeRows(
+                part="kv",
+                family=family,
+                layer_ids=(7,),
+                layer_offsets=(offset,),
+                row_stride=row_bytes,
+                rows_per_page=4,
+                row_shape=(row_bytes // dtype.itemsize,),
+                dtype=dtype,
+            )
+
+        k, v = rows("k", 0, 16, torch.bfloat16), rows("v", 64, 32, torch.bfloat16)
+        label = rows("label", 192, 32)
+        layout = UnitLayout(
+            strategy=LAYER_MAJOR, page_size=4, page_bytes=320, types=(k, v, label)
+        )
+        raw = torch.zeros(3 * 320, dtype=torch.uint8)
+        for t in layout.types:
+            view = rows_view(raw=raw, layout=layout, rows=t, layer=7, pages=3)
+            self.assertEqual(view.shape, (3, 4, *t.row_shape), t.family)
+            starts = [
+                [view[u, r].data_ptr() - raw.data_ptr() for r in range(4)]
+                for u in range(3)
+            ]
+            expected = [
+                [u * 320 + t.layer_offsets[0] + r * t.row_stride for r in range(4)]
+                for u in range(3)
+            ]
+            self.assertEqual(starts, expected, t.family)
+        refused = {
+            "another layer": (v, 6, None, 3),
+            "wider dtype": (v, 7, torch.float32, 3),
+            "misaligned": (rows("v", 65, 32, torch.bfloat16), 7, None, 3),
+            "past the unit": (rows("label", 300, 32), 7, None, 3),
+            "past the arena": (label, 7, None, 4),
+        }
+        for why, (t, layer, dtype, pages) in refused.items():
+            with self.subTest(why), self.assertRaises(ValueError):
+                rows_view(
+                    raw=raw,
+                    layout=layout,
+                    rows=t,
+                    layer=layer,
+                    pages=pages,
+                    dtype=dtype,
+                )
+
+    def test_copies_follow_the_strategy_not_the_packing(self):
+        """Packing says only whether a family's rows flatten across units. A
+        page holding one layer of layer-major rows (64 x 656 B) packs like
+        token entries, yet its pages are copied whole and a peer must state
+        its identity; MXFP8 entries pack and are copied by token, yet their
+        host copies carry whole envelopes, scale rows included."""
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MLAGeometry(
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    kv_cache_dtype=_FP8,
+                    row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656),
+                    layer_major=True,
+                ),
+            ),
+            page_size=64,
+        )
+        layout = plan.unit_layout("full")
+        (rows,) = layout.types
+        self.assertEqual((layout.strategy, layout.page_bytes), (LAYER_MAJOR, 41984))
+        self.assertTrue(layout.packed(rows))
+        self.assertTrue(layout.whole_pages)
+        self.assertTrue(plan.sub_pool("full").spec.copies_whole_units)
+        self.assertTrue(plan.requires_layout_identity())
+
+        bundle, _, _ = build_fused_case("plain_mxfp8")
+        plan = bundle.storage.plan
+        for sub_pool in plan.sub_pools:
+            layout = plan.unit_layout(sub_pool.name)
+            self.assertEqual(layout.strategy, TOKEN_MAJOR)
+            self.assertIn("k_scale", [rows.family for rows in layout.types])
+            self.assertTrue(all(layout.packed(rows) for rows in layout.types))
+            self.assertFalse(layout.whole_pages)
+            self.assertIsInstance(
+                bundle.storage.host_layout(sub_pool.name), PageEnvelopeHostLayout
+            )
+
+    def test_identity_binds_rows_to_what_reads_them(self):
+        """Two plans that lay out the same bytes for other readers get other
+        identities: equal-width layers swapped between the full and window
+        bands, one draft's lanes read by one runner rather than two, or MLA
+        latents of one width whose value prefix ends elsewhere ((512, 64)
+        against (448, 128)). Two copies of one model, the arena's capacity and
+        a band's grow direction leave it as it was."""
+        kv = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+
+        def decls(full, window):
+            return kv_layer_decls(
+                full_layer_ids=full,
+                full_geometry=kv,
+                windows=[WindowLayers(layer_ids=window, geometry=kv, window=32)],
+            )
+
+        def unbound(plan):
+            """Each sub-pool's bytes, with nothing said of who reads them."""
+            return [
+                (s.name, s.spec.unit_layout(page_size=s.unit)) for s in plan.sub_pools
+            ]
+
+        def mla(rank, rope):
+            geometry = MLAGeometry(
+                kv_lora_rank=rank, qk_rope_head_dim=rope, kv_cache_dtype=torch.bfloat16
+            )
+            return plan_kv_storage(
+                kv_layer_decls(full_layer_ids=(0,), full_geometry=geometry),
+                page_size=16,
+            )
+
+        def row_bytes(plan):
+            """The bytes alone, without a value prefix either."""
+            return [
+                (
+                    name,
+                    [
+                        msgspec.structs.replace(t, value_width=None)
+                        for t in layout.types
+                    ],
+                )
+                for name, layout in unbound(plan)
+            ]
+
+        plan = plan_kv_storage(decls((0,), (1,)), page_size=16)
+        swapped = plan_kv_storage(decls((1,), (0,)), page_size=16)
+        self.assertEqual(unbound(swapped), unbound(plan))
+        self.assertNotEqual(swapped.layout_identity(), plan.layout_identity())
+
+        region = DenseDraftRegion(
+            lane_num=2, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        )
+        one, two = (
+            plan_kv_storage(
+                decls((0,), (1,)),
+                page_size=16,
+                fused_draft=FusedDraftPlacement.from_counts(
+                    counts={"full": counts}, regions={"full": region}
+                ),
+            )
+            for counts in ([2], [1, 1])
+        )
+        self.assertEqual(unbound(two), unbound(one))
+        self.assertNotEqual(two.layout_identity(), one.layout_identity())
+
+        latent, other_split = mla(512, 64), mla(448, 128)
+        self.assertEqual(row_bytes(other_split), row_bytes(latent))
+        self.assertNotEqual(other_split.layout_identity(), latent.layout_identity())
+        self.assertEqual(mla(512, 64).layout_identity(), latent.layout_identity())
+
+        floated = msgspec.structs.replace(
+            plan,
+            sub_pools=tuple(
+                msgspec.structs.replace(
+                    s, spec=dataclasses.replace(s.spec, grow_direction="float")
+                )
+                for s in plan.sub_pools
+            ),
+        )
+        self.assertEqual(floated.layout_identity(), plan.layout_identity())
+        for tokens in (64, 256):
+            bundle = build_declared_bundle(
+                decls((0,), (1,)),
+                page_size=16,
+                full_tokens=tokens,
+                window_tokens=tokens,
+            )
+            self.assertEqual(
+                bundle.storage.plan.layout_identity(), plan.layout_identity()
+            )
+
+    def test_identity_encodes_field_values_without_defaults(self):
+        """A plan's identity hashes its unit layouts' field names and values,
+        defaults omitted: a field added with a default leaves it as it was,
+        and a value set in that field moves it. A value JSON lacks that is no
+        dtype is refused rather than encoded by its repr."""
+
+        class LaterRows(TypeRows, frozen=True, kw_only=True, omit_defaults=True):
+            later: Optional[int] = None
+
+        class LaterLayout(UnitLayout, frozen=True, kw_only=True, omit_defaults=True):
+            later: Optional[int] = None
+
+        plan = build_unified_bundle(_CONFIGS["swa_p16_draft_full"]).storage.plan
+        layouts = [
+            (s.name, plan.unit_layout(s.name))
+            for s in reversed(plan.cached_sub_pools())
+        ]
+
+        def later(**value):
+            return [
+                (
+                    name,
+                    LaterLayout(
+                        **{
+                            **msgspec.structs.asdict(layout),
+                            "types": tuple(
+                                LaterRows(**msgspec.structs.asdict(rows))
+                                for rows in layout.types
+                            ),
+                        },
+                        **value,
+                    ),
+                )
+                for name, layout in layouts
+            ]
+
+        self.assertEqual(identity(layouts), plan.layout_identity())
+        self.assertEqual(identity(later()), plan.layout_identity())
+        self.assertNotEqual(identity(later(later=1)), plan.layout_identity())
+        with self.assertRaises(TypeError):
+            identity(later(later=numpy.int64(1)))
 
     def test_draft_bands_are_windows_only(self):
         """Full layers always ride in the target's full sub-pool and state in

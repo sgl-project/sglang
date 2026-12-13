@@ -17,7 +17,10 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
-from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
+    get_spec_kv_layout,
+)
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 PAGE = 64
@@ -44,7 +47,12 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
 def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=0)
+    manager.kv_args = SimpleNamespace(
+        page_size=PAGE,
+        engine_rank=0,
+        layout_identity=None,
+        requires_layout_identity=False,
+    )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None
     manager.dsv41_spec_layout = None
@@ -136,8 +144,9 @@ class TestSpecKVLayout(CustomTestCase):
                     return_value=prefill_info(remote),
                 ) as get:
                     if error:
+                        # A refusal: only the prefill's requests fail.
                         with self.assertRaisesRegex(
-                            RuntimeError, "Speculative KV layout mismatch"
+                            IncompatiblePrefillError, "Speculative KV layout mismatch"
                         ):
                             manager.try_ensure_parallel_info("prefill:8998")
                         self.assertEqual(manager.prefill_info_table, {})
