@@ -12,7 +12,11 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
-from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
+from sglang.srt.arg_groups.kv_cache_hook import (
+    draft_rows_refusal,
+    unified_kv_kinds,
+    unified_page_layout,
+)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
@@ -1364,12 +1368,21 @@ class KVCacheConfigurator:
 
     def _plan_unified(self, placement, *, speculative_num_draft_tokens=None):
         """The unified plan of this runner's layers with the fused draft
-        ``placement``. A sub-pool whose latent rows are stored in a row format
-        (a sparse-attention model's, beside its indexer's keys) is laid out
-        layer by layer, the only layout their readers take."""
-        from sglang.srt.mem_cache.kv.decl import MLAGeometry, sub_pool_name
+        ``placement``, its token sub-pools in the page layout
+        --unified-memory-page-layout resolves for the model's rows
+        (`unified_page_layout`)."""
+        from sglang.srt.mem_cache.kv.decl import (
+            FullLifetime,
+            WindowLifetime,
+            sub_pool_name,
+        )
+        from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 
+        layout = unified_page_layout(
+            get_memory().unified_memory_page_layout,
+            unified_kv_kinds(self.model_config, uses_mla=self.use_mla_backend),
+        )
         decls = self._kv_layer_decls()
         return plan_kv_storage(
             decls,
@@ -1380,8 +1393,8 @@ class KVCacheConfigurator:
                 sub_pool_name(part.lifetime)
                 for decl in decls
                 for part in decl.parts
-                if isinstance(part.geometry, MLAGeometry)
-                and part.geometry.row_format is not None
+                if layout == LAYER_MAJOR
+                and isinstance(part.lifetime, (FullLifetime, WindowLifetime))
             ),
         )
 

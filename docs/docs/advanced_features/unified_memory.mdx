@@ -60,7 +60,7 @@ The target model's sliding-window layers form one window sub-pool. A fused draft
 
 ### Attention, linear-attention and Mamba backends
 
-Page-major entries make each layer's rows strided, so only backends audited for strided views are accepted. The table is that page-major allow-list (`arg_groups/kv_cache_hook.py::handle_page_major_kv_layout`); a backend on it may still refuse a model when it is built:
+Page-major entries make each layer's rows strided, so only backends audited for strided views are accepted. The table is that page-major allow-list (`arg_groups/kv_cache_hook.py::PAGE_LAYOUT_READERS`, applied by `handle_page_major_kv_layout`); a backend on it may still refuse a model when it is built:
 
 | Layers | Page-major allow-list |
 |---|---|

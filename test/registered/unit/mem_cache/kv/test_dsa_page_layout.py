@@ -333,31 +333,68 @@ class TestTheLatentRowsAPlanAdmits(CustomTestCase):
             arena.assert_not_called()
 
 
+_PLAIN = MLAGeometry(kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16)
+_SPARSE_CONFIG = SimpleNamespace(
+    architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+)
+_DENSE_CONFIG = SimpleNamespace(architectures=["DeepseekV2ForCausalLM"])
+
+
 class TestTheConfiguratorsPlan(CustomTestCase):
-    def test_stored_latent_rows_take_the_layer_major_layout(self):
-        """The configurator lays a sub-pool out layer by layer when its
-        layers store their latent rows in a row format, and only then."""
+    def _plan(self, decls, *, hf_config, mode="auto"):
+        """The configurator's plan of ``decls`` for an MLA model of
+        ``hf_config`` under --unified-memory-page-layout ``mode``."""
         from unittest.mock import patch
 
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.runtime_context import get_context
 
-        plain = MLAGeometry(
-            kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
-        )
         cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
         cfg.page_size = _PAGE
-        for decls, strategy in (
-            (_decls(), LAYER_MAJOR),
-            (_decls(rows=plain, index=()), TOKEN_MAJOR),
+        cfg.use_mla_backend = True
+        cfg.model_config = SimpleNamespace(
+            hf_config=hf_config, has_asymmetric_kv=False, is_hybrid_swa=False
+        )
+        with (
+            get_context().override_server_args(unified_memory_page_layout=mode),
+            patch.object(KVCacheConfigurator, "_kv_layer_decls", return_value=decls),
         ):
-            with (
-                self.subTest(strategy=strategy),
-                patch.object(
-                    KVCacheConfigurator, "_kv_layer_decls", return_value=decls
-                ),
-            ):
-                plan = cfg._plan_unified(None)
+            return cfg._plan_unified(None)
+
+    def test_a_sparse_attention_model_stays_layer_major(self):
+        """Under auto the configurator lays a sparse-attention (DSA) model's
+        full sub-pool out layer by layer, the only layout its readers take,
+        and a dense MLA model's token by token."""
+        for decls, hf_config, strategy in (
+            (_decls(), _SPARSE_CONFIG, LAYER_MAJOR),
+            (_decls(rows=_PLAIN, index=()), _DENSE_CONFIG, TOKEN_MAJOR),
+        ):
+            with self.subTest(strategy=strategy):
+                plan = self._plan(decls, hf_config=hf_config)
                 self.assertEqual(plan.unit_layout("full").strategy, strategy)
+
+    def test_the_layout_is_the_model_s_on_every_stage(self):
+        """Two pipeline stages of one sparse-attention model, one holding
+        indexer layers and one not, lay their full sub-pool out alike: the
+        layout follows the model's rows. Resolving it from the parts a stage
+        declares (its indexer keys) would lay the second stage out otherwise."""
+        for name, decls in (
+            ("with indexer layers", _decls(full=(0, 2), index=(0,), state=(1,))),
+            ("without", _decls(full=(4, 6), index=(), state=(5,))),
+        ):
+            with self.subTest(stage=name):
+                plan = self._plan(decls, hf_config=_SPARSE_CONFIG)
+                self.assertEqual(plan.unit_layout("full").strategy, LAYER_MAJOR)
+
+    def test_a_named_layout_reaches_the_planner(self):
+        """--unified-memory-page-layout names the layout of every token
+        sub-pool; the planner refuses a dense model's latent rows on
+        layer-major pages while no view reads them there."""
+        plain = _decls(rows=_PLAIN, index=())
+        plan = self._plan(plain, hf_config=_DENSE_CONFIG, mode="token-major")
+        self.assertEqual(plan.unit_layout("full").strategy, TOKEN_MAJOR)
+        with self.assertRaisesRegex(ValueError, "layer-major page yet"):
+            self._plan(plain, hf_config=_DENSE_CONFIG, mode="layer-major")
 
 
 class TestViewsOverTheArena(CustomTestCase):

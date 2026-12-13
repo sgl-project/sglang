@@ -1026,7 +1026,11 @@ class TestMambaHostPricing(CustomTestCase):
         cfg.page_size = 1
         cfg.layer_info = SimpleNamespace(start_layer=2, end_layer=5)
         cfg.model_config = SimpleNamespace(
-            get_num_kv_heads=lambda tp, dcp: 2, head_dim=8, v_head_dim=8
+            get_num_kv_heads=lambda tp, dcp: 2,
+            head_dim=8,
+            v_head_dim=8,
+            has_asymmetric_kv=False,
+            is_hybrid_swa=False,
         )
         cfg.mambaish_config = SimpleNamespace(
             full_attention_layer_ids=[4],
@@ -1063,6 +1067,7 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
     192-wide V rows in both sub-pools while the boot solve priced 128."""
 
     def _configurator(self):
+        self.enterContext(published_topology(role="tokenizer", device="cpu"))
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
         # The window the runner resolved for its layers.
         cfg.sliding_window_size = 128
@@ -1091,6 +1096,8 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             get_swa_num_kv_heads=lambda tp: 8,
             swa_head_dim=192,
             swa_v_head_dim=128,
+            has_asymmetric_kv=True,
+            is_hybrid_swa=True,
             # The whole model's split; a runner prices its own layer_info.
             swa_attention_layer_ids=[1, 2, 4, 5],
         )
