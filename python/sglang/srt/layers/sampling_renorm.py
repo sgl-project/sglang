@@ -292,6 +292,8 @@ def _expand_per_request_param(
 ) -> Union[torch.Tensor, float]:
     if isinstance(param, torch.Tensor):
         flat = param.reshape(-1)
+        if flat.numel() == 1:
+            return flat.expand(num_rows).contiguous()
         if rows_per_request > 1:
             return torch.repeat_interleave(flat, rows_per_request, dim=0)
         return flat
@@ -405,11 +407,18 @@ def top_p_min_p_renorm_prob(
 
     result = probs
     if has_top_p:
-        top_p_expanded = (
-            torch.repeat_interleave(top_p.reshape(-1), rows_per_request, dim=0)
-            if isinstance(top_p, torch.Tensor) and rows_per_request > 1
-            else top_p
-        )
+        if isinstance(top_p, torch.Tensor):
+            flat_top_p = top_p.reshape(-1)
+            if flat_top_p.numel() == 1:
+                top_p_expanded = flat_top_p.expand(result.shape[0]).contiguous()
+            elif rows_per_request > 1:
+                top_p_expanded = torch.repeat_interleave(
+                    flat_top_p, rows_per_request, dim=0
+                )
+            else:
+                top_p_expanded = flat_top_p
+        else:
+            top_p_expanded = top_p
         result = _top_p_renorm_prob(result, top_p_expanded, deterministic=deterministic)
     if has_min_p:
         if result is probs and out is not probs:

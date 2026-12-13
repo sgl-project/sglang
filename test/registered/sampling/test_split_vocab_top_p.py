@@ -1451,5 +1451,194 @@ def test_dspark_accept_sampling_env_parity(need_top_p, need_min_p):
         reset_context()
 
 
+@pytest.mark.parametrize("vocab", [4, 4096])
+def test_regression_exclusive_prefix_fp32_rounding(vocab):
+    """Exact fp64 exclusive prefix avoids admitting token 1 when p[0]+p[1] rounds to 0.5."""
+    p0 = 0.25 + 2.0**-25
+    p1 = 0.25
+    p2 = 0.25 - 2.0**-26
+    probs = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
+    probs[0, 0] = p0
+    probs[0, 1] = p1
+    probs[0, 2] = p2
+    probs[0, 3] = p2
+    top_p = torch.tensor([probs[0, 0].item()], device="cuda", dtype=torch.float32)
+
+    got = top_p_min_p_renorm_probs(probs, top_p=top_p)
+    ref = _ref_renorm_probs(probs, top_p=top_p)
+    torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+    assert got[0, 0].item() == pytest.approx(1.0, abs=1e-6)
+    assert got[0, 1].item() == 0.0
+
+    # Fused Gumbel-max sample must also draw token 0 deterministically (only token 0 survives).
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    for _ in range(16):
+        tok = top_p_min_p_sample_from_probs(probs, top_p=top_p, generator=gen)
+        assert tok[0].item() == 0
+
+
+def test_regression_mode2_fallback_fp32_rounding():
+    """Mode-2 fallback accumulates pivot masses in fp64 so 512 tied tokens are preserved."""
+    vocab = 4096
+    x = 2.0**-10
+    u = 2.0**-34
+    probs = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
+    probs[0, :511] = x
+    probs[0, 511] = x - u
+    probs[0, 512:1024] = x - 2.0 * u
+    probs[0, 1024] = 1025.0 * u
+    top_p = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+
+    got = top_p_min_p_renorm_probs(probs, top_p=top_p)
+    ref = _ref_renorm_probs(probs, top_p=top_p)
+    torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-5)
+    assert bool((got[0, :1024] > 0.0).all().item())
+    assert bool((got[0, 1024:] == 0.0).all().item())
+
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    for _ in range(16):
+        tok = top_p_min_p_sample_from_probs(probs, top_p=top_p, generator=gen)
+        assert 0 <= tok[0].item() < 1024
+
+
+def test_regression_all_neg_inf_row_return_sampling_mask_no_multinomial_crash():
+    """All -inf row with return_sampling_mask=True and Gumbel off must not crash multinomial."""
+    from types import SimpleNamespace
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessorOutput,
+        SamplingMaskStatus,
+    )
+    from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
+    from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+    from sglang.srt.server_args import ServerArgs
+
+    publish(ServerArgs(model_path="dummy", sampling_backend="flashinfer"), role="test")
+    try:
+        sampler = Sampler.__new__(Sampler)
+        torch.nn.Module.__init__(sampler)
+        sampler.enable_deterministic = False
+        sampler.use_ascend_backend = False
+        sampler.rl_on_policy_target = None
+        sampler.use_log_softmax_logprob = False
+        sampler.sampling_mask_max_tokens = 4096
+        sampler.tp_sync_group = None
+        sampler.cp_sync_group = None
+        sampler.output_logprob_processor = OutputLogprobProcessor()
+
+        bs, vocab = 32, 4096
+        logits = _make_mixed_logits(bs, vocab, torch.float32, seed=101)
+        logits[3].fill_(float("-inf"))
+        temps = torch.ones((bs, 1), device="cuda", dtype=torch.float32)
+        top_ps = torch.ones((bs,), device="cuda", dtype=torch.float32)
+        min_ps = torch.full((bs,), 0.1, device="cuda", dtype=torch.float32)
+        top_ks = torch.full((bs,), vocab, device="cuda", dtype=torch.int32)
+        positions = torch.zeros((bs,), device="cuda", dtype=torch.int64)
+        mask_rows = torch.arange(bs, device="cuda", dtype=torch.int64)
+        info = SimpleNamespace(
+            temperatures=temps,
+            top_ps=top_ps,
+            min_ps=min_ps,
+            top_ks=top_ks,
+            sampling_seeds=None,
+            grammars=None,
+            sampling_mask_batch_indices=mask_rows,
+            sampling_support_logprobs_capture_indices=None,
+            facts=SamplingFacts(
+                all_greedy=False,
+                need_top_k=False,
+                need_top_p=False,
+                need_min_p=True,
+                max_top_k=vocab,
+            ),
+        )
+
+        with (
+            envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True),
+            envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.override(False),
+        ):
+            logits_out = LogitsProcessorOutput(next_token_logits=logits.clone())
+            tokens = sampler(
+                logits_out,
+                info,
+                return_logprob=False,
+                top_logprobs_nums=[0] * bs,
+                token_ids_logprobs=[None] * bs,
+                positions=positions,
+            )
+        assert tokens[3].item() == 0
+        assert logits_out.sampling_mask_output is not None
+        assert logits_out.sampling_mask_output.statuses[3].item() == int(
+            SamplingMaskStatus.INVALID
+        )
+        assert logits_out.sampling_mask_output.statuses[0].item() == int(
+            SamplingMaskStatus.OK
+        )
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize("vocab", [2, 4096])
+def test_regression_pos_inf_raw_prob_sanitized_no_nan(vocab):
+    """Raw +inf probability entries are sanitized to 0 instead of producing inf * 0 -> NaN."""
+    probs = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
+    probs[0, 0] = float("inf")
+    probs[0, 1] = 1.0
+
+    for top_p in (None, 0.9):
+        got = top_p_min_p_renorm_probs(probs, top_p=top_p, min_p=0.5)
+        ref = _ref_renorm_probs(probs, top_p=top_p, min_p=0.5)
+        assert not torch.isnan(got).any()
+        assert not torch.isinf(got).any()
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+        assert got[0, 0].item() == 0.0
+        assert got[0, 1].item() == pytest.approx(1.0, abs=1e-6)
+
+        gen = torch.Generator(device="cuda").manual_seed(19)
+        for _ in range(16):
+            tok = top_p_min_p_sample_from_probs(
+                probs, top_p=top_p, min_p=0.5, generator=gen
+            )
+            assert tok[0].item() == 1
+
+
+def test_regression_singleton_tensor_filter_with_rows_per_request_fallback():
+    """Singleton top_p/min_p tensors broadcast to num_rows on the eager fallback path."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers import sampling_renorm as sr
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        probs = torch.softmax(
+            _make_mixed_logits(4, 4096, torch.float32, seed=55), dim=-1
+        )
+        singleton_min_p = torch.tensor([0.1], device="cuda", dtype=torch.float32)
+        singleton_top_p = torch.tensor([0.9], device="cuda", dtype=torch.float32)
+
+        ref_min_p = _ref_renorm_probs(probs, min_p=0.1)
+        ref_both = _ref_renorm_probs(probs, top_p=0.9, min_p=0.1)
+        for enabled in (False, True):
+            with envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(enabled):
+                got_min_p = sr.top_p_min_p_renorm_prob(
+                    probs, min_p=singleton_min_p, rows_per_request=2
+                )
+                got_both = sr.top_p_min_p_renorm_prob(
+                    probs,
+                    top_p=singleton_top_p,
+                    min_p=singleton_min_p,
+                    deterministic=True,
+                    rows_per_request=2,
+                )
+            torch.testing.assert_close(got_min_p, ref_min_p, atol=1e-4, rtol=1e-3)
+            torch.testing.assert_close(got_both, ref_both, atol=1e-4, rtol=1e-3)
+    finally:
+        reset_context()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -258,9 +258,9 @@ def _probs_from_source(
         else:
             valid_x = mask & (x == x) & (x > -float("inf")) & (inv_gs > 0.0)
             p = tl.where(valid_x, tl.exp(x - safe_gm) * inv_gs, 0.0)
-        return tl.where((p == p) & (p > 0.0), p, 0.0)
+        return tl.where((p == p) & (p > 0.0) & (p < float("inf")), p, 0.0)
     raw = tl.load(SrcPtr + base + offs, mask=mask, other=0.0).to(tl.float32)
-    return tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+    return tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +320,7 @@ def _small_vocab_renorm_kernel(
         raw = tl.load(SrcPtr + row * src_row_stride + offs, mask=mask, other=0.0).to(
             tl.float32
         )
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
 
     max_p = tl.max(p, 0)
     if max_p <= 0.0:
@@ -330,7 +330,7 @@ def _small_vocab_renorm_kernel(
     top_p = (
         tl.load(TopPsPtr + req).to(tl.float32)
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
-        else top_p_scalar
+        else tl.full((), top_p_scalar, tl.float32)
     )
     min_p = (
         tl.load(MinPsPtr + req).to(tl.float32)
@@ -349,8 +349,10 @@ def _small_vocab_renorm_kernel(
             bits = tl.where(mask & (p > 0.0), p.to(tl.int32, bitcast=True), -1)
             sb = tl.sort(bits, descending=True)
             sv = tl.where(sb >= 0, sb.to(tl.float32, bitcast=True), 0.0)
-            cs = tl.cumsum(sv, 0)
-            pre_keep = (sb >= 0) & (((cs - sv) < top_p) | (offs == 0))
+            sv64 = sv.to(tl.float64)
+            cs64 = tl.cumsum(sv64, 0)
+            top_p64 = top_p.to(tl.float64)
+            pre_keep = (sb >= 0) & (((cs64 - sv64) < top_p64) | (offs == 0))
             cutoff = tl.min(tl.where(pre_keep, sv, float("inf")), 0)
     else:
         cutoff = 0.0
@@ -416,7 +418,7 @@ def _small_vocab_sample_kernel(
         raw = tl.load(SrcPtr + row * src_row_stride + offs, mask=mask, other=0.0).to(
             tl.float32
         )
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
 
     max_p = tl.max(p, 0)
     if max_p <= 0.0:
@@ -429,7 +431,7 @@ def _small_vocab_sample_kernel(
     top_p = (
         tl.load(TopPsPtr + req).to(tl.float32)
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
-        else top_p_scalar
+        else tl.full((), top_p_scalar, tl.float32)
     )
     min_p = (
         tl.load(MinPsPtr + req).to(tl.float32)
@@ -448,8 +450,10 @@ def _small_vocab_sample_kernel(
             bits = tl.where(mask & (p > 0.0), p.to(tl.int32, bitcast=True), -1)
             sb = tl.sort(bits, descending=True)
             sv = tl.where(sb >= 0, sb.to(tl.float32, bitcast=True), 0.0)
-            cs = tl.cumsum(sv, 0)
-            pre_keep = (sb >= 0) & (((cs - sv) < top_p) | (offs == 0))
+            sv64 = sv.to(tl.float64)
+            cs64 = tl.cumsum(sv64, 0)
+            top_p64 = top_p.to(tl.float64)
+            pre_keep = (sb >= 0) & (((cs64 - sv64) < top_p64) | (offs == 0))
             cutoff = tl.min(tl.where(pre_keep, sv, float("inf")), 0)
     else:
         cutoff = 0.0
@@ -638,7 +642,7 @@ def _probs_coarse_hist_split_kernel(
     while start < end:
         mask = offs < end
         raw = tl.load(SrcProbs + base + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
         max_p = tl.maximum(max_p, tl.max(p, 0))
         sum_p += tl.sum(p, 0)
         if COMPUTE_HIST:
@@ -1143,16 +1147,21 @@ def _top_p_exact_cut_kernel(
         # ThreshBitsIO is already populated by bracket1 / bracket2; sampling does
         # not need KeptSum because Gumbel-max is scale-invariant.
         return
-    above = 0.0
+    above64 = tl.full((), 0.0, tl.float64)
     for s in range(splits):
-        above += tl.load(PAbove + row * splits + s)
+        above64 += tl.load(PAbove + row * splits + s).to(tl.float64)
     if mode == 1:
         tb = tl.load(ThreshBitsIO + row)
         tl.store(ThreshOut + row, tb.to(tl.float32, bitcast=True))
-        tl.store(KeptSumOut + row, above)
+        tl.store(KeptSumOut + row, above64.to(tl.float32))
         return
     req = row // rows_per_request
-    top_p = tl.load(TopPs + req).to(tl.float32) if HAS_TOP_P_TENSOR else top_p_scalar
+    top_p = (
+        tl.load(TopPs + req).to(tl.float32)
+        if HAS_TOP_P_TENSOR
+        else tl.full((), top_p_scalar, tl.float32)
+    )
+    top_p64 = top_p.to(tl.float64)
     min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
@@ -1162,7 +1171,7 @@ def _top_p_exact_cut_kernel(
     lo2 = tl.load(LoBits + row)
 
     cnt = tl.load(RowCnt + row)
-    if cnt <= 0 or cnt > MAX_CAND or above >= top_p:
+    if cnt <= 0 or cnt > MAX_CAND or above64 >= top_p64:
         tl.store(ModeIO + row, 2)
         return
     offs = tl.arange(0, MAX_CAND)
@@ -1170,12 +1179,13 @@ def _top_p_exact_cut_kernel(
     cb = tl.load(CandBuf + row * MAX_CAND + offs, mask=c_mask, other=-1)
     sb = tl.sort(cb, descending=True)
     sv = tl.where(c_mask & (sb >= 0), sb.to(tl.float32, bitcast=True), 0.0)
-    cs = tl.cumsum(sv, 0)
-    tot_in = tl.sum(sv, 0)
-    if (lo2 > 0) and (above + tot_in < top_p):
+    sv64 = sv.to(tl.float64)
+    cs64 = tl.cumsum(sv64, 0)
+    tot_in64 = tl.sum(sv64, 0)
+    if (lo2 > 0) and (above64 + tot_in64 < top_p64):
         tl.store(ModeIO + row, 2)
         return
-    pre_keep = c_mask & (sb > 0) & ((above + cs - sv) < top_p)
+    pre_keep = c_mask & (sb > 0) & ((above64 + cs64 - sv64) < top_p64)
     has_pre = tl.max(pre_keep.to(tl.int32), 0) > 0
     if not has_pre:
         tl.store(ModeIO + row, 2)
@@ -1185,9 +1195,9 @@ def _top_p_exact_cut_kernel(
     if FOR_SAMPLE:
         tl.store(ThreshBitsIO + row, thresh.to(tl.int32, bitcast=True))
     else:
-        kept = above + tl.sum(tl.where(c_mask & (sv >= thresh), sv, 0.0), 0)
+        kept64 = above64 + tl.sum(tl.where(c_mask & (sv >= thresh), sv64, 0.0), 0)
         tl.store(ThreshOut + row, thresh)
-        tl.store(KeptSumOut + row, kept)
+        tl.store(KeptSumOut + row, kept64.to(tl.float32))
 
 
 @triton.jit(do_not_specialize=["vocab", "split_size_16"])
@@ -1218,7 +1228,7 @@ def _top_p_apply_renorm_split_kernel(
     while start < end:
         mask = offs < end
         raw = tl.load(SrcProbs + src_base + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
         tl.store(
             OutProbs + out_base + offs,
             tl.where((p > 0.0) & (p >= thresh), p * inv_ks, 0.0),
@@ -1326,8 +1336,9 @@ def _top_p_fallback_from_probs_kernel(
     top_p = (
         tl.load(TopPs + req).to(tl.float32)
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
-        else top_p_scalar
+        else tl.full((), top_p_scalar, tl.float32)
     )
+    top_p64 = top_p.to(tl.float64)
     min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
@@ -1359,36 +1370,41 @@ def _top_p_fallback_from_probs_kernel(
                     q5 = tl.minimum(lo_bits + step * 5, hi_bits)
                     q6 = tl.minimum(lo_bits + step * 6, hi_bits)
                     q7 = tl.minimum(lo_bits + step * 7, hi_bits)
-                    s1 = 0.0
-                    s2 = 0.0
-                    s3 = 0.0
-                    s4 = 0.0
-                    s5 = 0.0
-                    s6 = 0.0
-                    s7 = 0.0
+                    s1 = tl.full((), 0.0, tl.float64)
+                    s2 = tl.full((), 0.0, tl.float64)
+                    s3 = tl.full((), 0.0, tl.float64)
+                    s4 = tl.full((), 0.0, tl.float64)
+                    s5 = tl.full((), 0.0, tl.float64)
+                    s6 = tl.full((), 0.0, tl.float64)
+                    s7 = tl.full((), 0.0, tl.float64)
                     for start in range(0, vocab, BLOCK):
                         offs = start + tl.arange(0, BLOCK)
                         mask = offs < vocab
                         raw = tl.load(
                             SrcProbs + src_base + offs, mask=mask, other=0.0
                         ).to(tl.float32)
-                        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+                        p = tl.where(
+                            mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")),
+                            raw,
+                            0.0,
+                        )
                         bits = p.to(tl.int32, bitcast=True)
-                        s1 += tl.sum(tl.where(bits >= q1, p, 0.0), 0)
-                        s2 += tl.sum(tl.where(bits >= q2, p, 0.0), 0)
-                        s3 += tl.sum(tl.where(bits >= q3, p, 0.0), 0)
-                        s4 += tl.sum(tl.where(bits >= q4, p, 0.0), 0)
-                        s5 += tl.sum(tl.where(bits >= q5, p, 0.0), 0)
-                        s6 += tl.sum(tl.where(bits >= q6, p, 0.0), 0)
-                        s7 += tl.sum(tl.where(bits >= q7, p, 0.0), 0)
+                        p64 = p.to(tl.float64)
+                        s1 += tl.sum(tl.where(bits >= q1, p64, 0.0), 0)
+                        s2 += tl.sum(tl.where(bits >= q2, p64, 0.0), 0)
+                        s3 += tl.sum(tl.where(bits >= q3, p64, 0.0), 0)
+                        s4 += tl.sum(tl.where(bits >= q4, p64, 0.0), 0)
+                        s5 += tl.sum(tl.where(bits >= q5, p64, 0.0), 0)
+                        s6 += tl.sum(tl.where(bits >= q6, p64, 0.0), 0)
+                        s7 += tl.sum(tl.where(bits >= q7, p64, 0.0), 0)
                     best = tl.full((), 0, tl.int32)
-                    best = tl.where(s1 >= top_p, 1, best)
-                    best = tl.where(s2 >= top_p, 2, best)
-                    best = tl.where(s3 >= top_p, 3, best)
-                    best = tl.where(s4 >= top_p, 4, best)
-                    best = tl.where(s5 >= top_p, 5, best)
-                    best = tl.where(s6 >= top_p, 6, best)
-                    best = tl.where(s7 >= top_p, 7, best)
+                    best = tl.where(s1 >= top_p64, 1, best)
+                    best = tl.where(s2 >= top_p64, 2, best)
+                    best = tl.where(s3 >= top_p64, 3, best)
+                    best = tl.where(s4 >= top_p64, 4, best)
+                    best = tl.where(s5 >= top_p64, 5, best)
+                    best = tl.where(s6 >= top_p64, 6, best)
+                    best = tl.where(s7 >= top_p64, 7, best)
                     new_lo = tl.minimum(lo_bits + best * step, hi_bits)
                     new_hi = tl.where(
                         best == 7, hi_bits, tl.minimum(new_lo + step, hi_bits)
@@ -1397,19 +1413,20 @@ def _top_p_fallback_from_probs_kernel(
                     hi_bits = new_hi
 
     thresh = tl.maximum(lo_bits.to(tl.float32, bitcast=True), min_thresh)
-    kept = 0.0
+    kept64 = tl.full((), 0.0, tl.float64)
     for start in range(0, vocab, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < vocab
         raw = tl.load(SrcProbs + src_base + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
-        kept += tl.sum(tl.where((p > 0.0) & (p >= thresh), p, 0.0), 0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
+        kept64 += tl.sum(tl.where((p > 0.0) & (p >= thresh), p.to(tl.float64), 0.0), 0)
+    kept = kept64.to(tl.float32)
     inv_kept = tl.where(kept > 0.0, 1.0 / kept, 0.0)
     for start in range(0, vocab, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < vocab
         raw = tl.load(SrcProbs + src_base + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = tl.where(mask & (raw == raw) & (raw > 0.0) & (raw < float("inf")), raw, 0.0)
         tl.store(
             OutProbs + out_base + offs,
             tl.where((p > 0.0) & (p >= thresh), p * inv_kept, 0.0),
@@ -1456,8 +1473,9 @@ def _top_p_fallback_sample_kernel(
     top_p = (
         tl.load(TopPs + req).to(tl.float32)
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
-        else top_p_scalar
+        else tl.full((), top_p_scalar, tl.float32)
     )
+    top_p64 = top_p.to(tl.float64)
     min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
@@ -1482,13 +1500,13 @@ def _top_p_fallback_sample_kernel(
                     q5 = tl.minimum(lo_bits + step * 5, hi_bits)
                     q6 = tl.minimum(lo_bits + step * 6, hi_bits)
                     q7 = tl.minimum(lo_bits + step * 7, hi_bits)
-                    s1 = 0.0
-                    s2 = 0.0
-                    s3 = 0.0
-                    s4 = 0.0
-                    s5 = 0.0
-                    s6 = 0.0
-                    s7 = 0.0
+                    s1 = tl.full((), 0.0, tl.float64)
+                    s2 = tl.full((), 0.0, tl.float64)
+                    s3 = tl.full((), 0.0, tl.float64)
+                    s4 = tl.full((), 0.0, tl.float64)
+                    s5 = tl.full((), 0.0, tl.float64)
+                    s6 = tl.full((), 0.0, tl.float64)
+                    s7 = tl.full((), 0.0, tl.float64)
                     for start in range(0, vocab, BLOCK):
                         offs = start + tl.arange(0, BLOCK)
                         mask = offs < vocab
@@ -1503,21 +1521,22 @@ def _top_p_fallback_sample_kernel(
                             FROM_LOGITS,
                         )
                         bits = p.to(tl.int32, bitcast=True)
-                        s1 += tl.sum(tl.where(bits >= q1, p, 0.0), 0)
-                        s2 += tl.sum(tl.where(bits >= q2, p, 0.0), 0)
-                        s3 += tl.sum(tl.where(bits >= q3, p, 0.0), 0)
-                        s4 += tl.sum(tl.where(bits >= q4, p, 0.0), 0)
-                        s5 += tl.sum(tl.where(bits >= q5, p, 0.0), 0)
-                        s6 += tl.sum(tl.where(bits >= q6, p, 0.0), 0)
-                        s7 += tl.sum(tl.where(bits >= q7, p, 0.0), 0)
+                        p64 = p.to(tl.float64)
+                        s1 += tl.sum(tl.where(bits >= q1, p64, 0.0), 0)
+                        s2 += tl.sum(tl.where(bits >= q2, p64, 0.0), 0)
+                        s3 += tl.sum(tl.where(bits >= q3, p64, 0.0), 0)
+                        s4 += tl.sum(tl.where(bits >= q4, p64, 0.0), 0)
+                        s5 += tl.sum(tl.where(bits >= q5, p64, 0.0), 0)
+                        s6 += tl.sum(tl.where(bits >= q6, p64, 0.0), 0)
+                        s7 += tl.sum(tl.where(bits >= q7, p64, 0.0), 0)
                     best = tl.full((), 0, tl.int32)
-                    best = tl.where(s1 >= top_p, 1, best)
-                    best = tl.where(s2 >= top_p, 2, best)
-                    best = tl.where(s3 >= top_p, 3, best)
-                    best = tl.where(s4 >= top_p, 4, best)
-                    best = tl.where(s5 >= top_p, 5, best)
-                    best = tl.where(s6 >= top_p, 6, best)
-                    best = tl.where(s7 >= top_p, 7, best)
+                    best = tl.where(s1 >= top_p64, 1, best)
+                    best = tl.where(s2 >= top_p64, 2, best)
+                    best = tl.where(s3 >= top_p64, 3, best)
+                    best = tl.where(s4 >= top_p64, 4, best)
+                    best = tl.where(s5 >= top_p64, 5, best)
+                    best = tl.where(s6 >= top_p64, 6, best)
+                    best = tl.where(s7 >= top_p64, 7, best)
                     new_lo = tl.minimum(lo_bits + best * step, hi_bits)
                     new_hi = tl.where(
                         best == 7, hi_bits, tl.minimum(new_lo + step, hi_bits)

@@ -299,8 +299,22 @@ class Sampler(nn.Module):
                         min_p=sampling_info.min_ps,
                         out=logits if logits.dtype == torch.float32 else None,
                     )
+                    if (
+                        envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+                        or filtered_probs.shape[-1] == 0
+                    ):
+                        sample_probs = filtered_probs
+                    else:
+                        # Avoid torch.multinomial throwing on all-zero rows (e.g.
+                        # all -inf logits) while keeping filtered_probs exact for
+                        # SamplingMaskOutput invalid-row handling.
+                        empty_rows = filtered_probs.sum(dim=-1) <= 0
+                        sample_probs = filtered_probs.clone()
+                        sample_probs[:, 0] = torch.where(
+                            empty_rows, 1.0, sample_probs[:, 0]
+                        )
                     batch_next_token_ids = sampling_from_probs_torch(
-                        filtered_probs,
+                        sample_probs,
                         sampling_seeds=None,
                         positions=positions,
                     )
