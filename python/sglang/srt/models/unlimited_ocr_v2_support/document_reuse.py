@@ -35,13 +35,15 @@ from sglang.srt.models.unlimited_ocr_v2_support.window_params import (
     KEY_PAGE_BASE,
     KEY_REUSE,
 )
+from sglang.srt.sampling.penalties import uses_penalty
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.unlimited_ocr_v2_backend import (
         UnlimitedOCRV2AttnBackend,
     )
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-    from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
@@ -535,6 +537,21 @@ def _doc_params(req) -> Optional[dict]:
     return cp
 
 
+def validate_reuse_request(req: Req) -> Optional[str]:
+    cp = _doc_params(req)
+    if cp is None or not cp.get(KEY_REUSE):
+        return None
+    if uses_penalty(req.sampling_params):
+        return (
+            "Unlimited-OCR document reuse does not support sampling penalties "
+            "(frequency_penalty, presence_penalty, repetition_penalty, "
+            "min_new_tokens): a follow-up window's first output tokens are "
+            "copied from the previous window, not sampled, so no penalty can "
+            "count them. Remove the penalties from multi-window documents."
+        )
+    return None
+
+
 def _stop_ids(req) -> set:
     ids = set(req.eos_token_ids or ())
     tok = req.tokenizer
@@ -998,7 +1015,9 @@ class DocReuse:
         return True
 
     def _admission_need(self, req) -> int:
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            CLIP_MAX_NEW_TOKENS,
+        )
 
         max_new = max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
         return (

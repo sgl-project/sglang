@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4-Flash"
 metatags:
-  description: "Deploy DeepSeek-V4-Flash with SGLang on A3 and 950PR/DT series NPUs, including DSpark Compact, HiCache, and PD disaggregation."
+  description: "Deploy DeepSeek-V4-Flash model with SGLang on A3 and 950PR/DT series NPUs, including single-node PD mixed deployment, DSpark Compact, and HiCache."
 ---
 
 ## Introduction
@@ -11,9 +11,9 @@ attention (CSA + HCA) with the DeepSeekMoE architecture and supports a 1M-token 
 used in this tutorial includes a DSpark draft head for speculative decoding.
 
 This document demonstrates the deployment of DeepSeek-V4-Flash on Ascend NPUs using SGLang, covering both the A3
-Series and the 950PR/DT Series (SoC name A5), including single-node PD mixed deployment, multi-node PD disaggregation
-mode, DSpark speculative decoding with Static and optional Compact verification, HiCache L2/L3, feature configuration,
-and performance optimization.
+Series and the 950PR/DT Series (SoC name A5), including single-node PD mixed deployment, DSpark speculative decoding
+with Static and optional Compact verification, HiCache L2/L3, feature configuration, and performance optimization.
+Multi-node PD disaggregation is documented in the best practice.
 
 Compact combines confidence estimates with a profiled steps-per-second (SPS) cost table to select per-request
 draft-prefix lengths and pack them for target verification, reducing logical verification work. HiCache extends
@@ -34,17 +34,18 @@ recommended to use v0.5.16 or a later version.
 | Expert Parallelism            | `--ep-size 16 \`<br/>`--moe-a2a-backend deepep \`<br/>`--deepep-mode auto`                    |
 | PD Disaggregation             | `--disaggregation-mode prefill \`<br/>`--disaggregation-transfer-backend ascend`              |
 | Quantization                  | `--quantization modelslim`                                                                    |
-| NPU Graph                     | enabled by default; disable with `--disable-cuda-graph`;<br/>control range via `--cuda-graph-bs-decode` or `--cuda-graph-max-bs-decode`; e.g., `--cuda-graph-bs-decode 1 2 4 8 16 24 36 40 48 56` |
+| NPU Graph                     | enabled by default; disable with `--disable-decode-cuda-graph --disable-prefill-cuda-graph`;<br/>control range via `--cuda-graph-bs-decode` or `--cuda-graph-max-bs-decode`; e.g., `--cuda-graph-bs-decode 1 2 4 8 16 24 36 40 48 56` |
 | Speculative Decoding (DSpark Static) | `--speculative-algorithm DSPARK`<br/>`--speculative-dspark-block-size 5`<br/>`--speculative-num-draft-tokens 6` |
-| DSpark Compact | `export SGLANG_RAGGED_VERIFY_MODE=compact`<br/>`--speculative-dspark-sps-table-path /path/to/dspark_sps.json`<br/>See [Compact workflow](#dspark-compact-optional). |
+| DSpark Compact                | `export SGLANG_RAGGED_VERIFY_MODE=compact`<br/>`--speculative-dspark-sps-table-path /path/to/dspark_sps.json`<br/>See [Compact workflow](#dspark-compact-optional). |
+| Overlap Schedule              | `export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`                                                  |
 | DP LM Head                    | `--enable-dp-lm-head`                                                                         |
-| DP Attention                  | `--dp-size 16 \`<br/>`--enable-dp-attention`                                                                           |
-| HiCache (L2/L3) | `--enable-hierarchical-cache`<br/>Add a configured `--hicache-storage-backend` for L3. See [HiCache](#hicache-l2-and-l3-optional). |
+| DP Attention                  | `--attn-dp-size 16`                                                                           |
+| HiCache (L2/L3)               | `--enable-hierarchical-cache`<br/>Add a configured `--hicache-storage-backend` for L3. See [HiCache](#hicache-l2-and-l3-optional). |
 
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-descriptions); for
+[Parameter Reference](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#parameter-reference); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -94,70 +95,70 @@ Ensure sufficient disk space before pulling images. The Docker image requires at
 The dependencies required for the NPU runtime environment have been integrated into a Docker image and uploaded to the
 online platform. You can directly pull it.
 
-Both **stable releases** and **daily builds** are available. CANN 9.1.0 has no stable release yet, so the following
-commands use the validated build tags `cann9.1.0-a3-B105` (A3 Series) and `cann9.1.0-950-B105` (950PR/DT Series).
+Both **stable releases** and **daily builds** are available. CANN 9.2.0 has no final stable release yet,
+but the `cann9.2.0-a3-B060` and `cann9.2.0-950-B060` builds are validated and can be used as stable releases.
 For details, see [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
 
+The commands require
+[Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
+on the host; each selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 <Tabs>
   <Tab title="910(A3)">
 
 ```bash Command
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-a3-B105
+# ============================================================
+# Before running, update the following variables or use default values:
+#   NAME: container name
+# ============================================================
 
-docker run -itd --shm-size=16g --name ${NAME} \
+NAME=sglang-deepseek-v4-flash
+
+# pull image
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+# create container
+docker run -itd --shm-size=16g --name "$NAME" \
 --privileged=true --net=host \
--v /var/queue_schedule:/var/queue_schedule \
+-e ASCEND_VISIBLE_DEVICES=0-15 \
 -v /etc/ascend_install.info:/etc/ascend_install.info \
 -v /usr/local/sbin:/usr/local/sbin \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
---device=/dev/davinci0:/dev/davinci0  \
---device=/dev/davinci1:/dev/davinci1  \
---device=/dev/davinci2:/dev/davinci2  \
---device=/dev/davinci3:/dev/davinci3  \
---device=/dev/davinci4:/dev/davinci4  \
---device=/dev/davinci5:/dev/davinci5  \
---device=/dev/davinci6:/dev/davinci6  \
---device=/dev/davinci7:/dev/davinci7  \
---device=/dev/davinci8:/dev/davinci8  \
---device=/dev/davinci9:/dev/davinci9  \
---device=/dev/davinci10:/dev/davinci10  \
---device=/dev/davinci11:/dev/davinci11  \
---device=/dev/davinci12:/dev/davinci12  \
---device=/dev/davinci13:/dev/davinci13  \
---device=/dev/davinci14:/dev/davinci14  \
---device=/dev/davinci15:/dev/davinci15  \
---device=/dev/davinci_manager:/dev/davinci_manager \
---device=/dev/hisi_hdc:/dev/hisi_hdc \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-a3-B105
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+# enter container
+docker exec -it "$NAME" bash
 ```
 
   </Tab>
   <Tab title="950(A5)">
 
 ```bash Command
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-950-B105
+# ============================================================
+# Before running, update the following variables or use default values:
+#   NAME: container name
+# ============================================================
 
-docker run -itd --shm-size=16g --name ${NAME} \
+NAME=sglang-deepseek-v4-flash
+
+# pull image
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+
+# create container
+docker run -itd --shm-size=16g --name "$NAME" \
 --privileged=true --net=host \
--v /var/queue_schedule:/var/queue_schedule \
+-e ASCEND_USE_FIA=1 \
+-e ASCEND_VISIBLE_DEVICES=0-7 \
 -v /etc/ascend_install.info:/etc/ascend_install.info \
 -v /usr/local/sbin:/usr/local/sbin \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
---device=/dev/davinci0:/dev/davinci0  \
---device=/dev/davinci1:/dev/davinci1  \
---device=/dev/davinci2:/dev/davinci2  \
---device=/dev/davinci3:/dev/davinci3  \
---device=/dev/davinci4:/dev/davinci4  \
---device=/dev/davinci5:/dev/davinci5  \
---device=/dev/davinci6:/dev/davinci6  \
---device=/dev/davinci7:/dev/davinci7  \
---device=/dev/davinci_manager:/dev/davinci_manager \
---device=/dev/hisi_hdc:/dev/hisi_hdc \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-950-B105
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+
+# enter container
+docker exec -it "$NAME" bash
 ```
 
   </Tab>
@@ -166,7 +167,6 @@ swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.
 <Tip>
 - If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
   container, for example: `-v /path/to/models:/models`.
-- Replace `${NAME}` with your own container name or remove `--name` to use default name.
 </Tip>
 
 <Note>
@@ -180,8 +180,7 @@ install the matching build and device kernels before following the Compact workf
 
 ### Single-node PD mixed deployment
 
-Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
-with limited hardware resources. Select the script for your platform and run it inside the container.
+Prefill and decode run in the same instance. Select the script for your platform and run it inside the container.
 
 The DSpark examples below use one full 910(A3) node with 16 NPU dies (TP=16, DP Attention=16), or one full 950(A5)
 node with eight NPU devices (TP=8, DP Attention=8). Save the matching script and set `MODEL_PATH` to the local weights.
@@ -204,8 +203,6 @@ PORT="${PORT:-6688}"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
@@ -227,8 +224,7 @@ python3 -m sglang.launch_server \
     --max-prefill-tokens 65536 \
     --chunked-prefill-size 131072 \
     --max-running-requests 160 \
-    --dp-size 16 \
-    --enable-dp-attention \
+    --attn-dp-size 16 \
     --moe-a2a-backend deepep \
     --deepep-mode auto \
     --quantization modelslim \
@@ -273,10 +269,9 @@ echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
 sysctl -w vm.swappiness=0
 sysctl -w kernel.numa_balancing=0
 
-source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
+export ASCEND_USE_FIA=1
 
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
@@ -334,7 +329,7 @@ python3 -m sglang.launch_server \
     --kv-cache-dtype auto \
     --enable-dp-lm-head \
     --disable-radix-cache \
-    --enable-dp-attention --dp-size 8 \
+    --attn-dp-size 8 \
     --reasoning-parser deepseek-v4 \
     --speculative-algorithm DSPARK \
     --speculative-draft-attention-backend ascend \
@@ -478,15 +473,13 @@ Compact lengths `[6, 4, 2]` contain 12 logical verification positions instead of
 can still keep the executed graph size unchanged. Keep prompts, sampling, thinking settings, concurrency, output
 limits, and warmup fixed between Static and Compact; leave simulated acceptance unset during these checks.
 
-For the complete benchmark data and additional single-node configurations, see
-[DeepSeek-V4-Flash Best Practice — PD Mixed On A3 Series](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash#single-node-pd-mixed).
+For the A3 Series optimized configuration and benchmark data, see the
+[DeepSeek-V4-Flash Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) page.
 
 ### Multi-node PD disaggregation deployment
 
-PD disaggregation splits the prefill and decode stages onto separate nodes, reducing interference and improving
-throughput for high-concurrency scenarios. This scenario is already covered in the best practice. For the complete, optimized
-deployment commands and benchmark data, see
-[DeepSeek-V4-Flash Best Practice — PD Disaggregation On A3 Series](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash#pd-disaggregation).
+For prefill-decode disaggregation on multiple nodes, see the
+[DeepSeek-V4-Flash Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) page.
 
 ### HiCache L2 and L3 (optional)
 
@@ -521,31 +514,44 @@ Static and Compact. Validate their combined configuration on the selected hardwa
 
 ## Functional verification
 
-After the service is started, you can invoke the model by sending a prompt. The launch scripts set the served model
-name to `deepseek-v4-flash`. Set `HOST` and `PORT` for 910(A3) (`127.0.0.1:6688`) or 950(A5) (`127.0.0.1:8001`):
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model. The launch scripts set the served model name to
+`deepseek-v4-flash`; set `HOST` and `PORT` for 910(A3) (`127.0.0.1:6688`) or 950(A5) (`127.0.0.1:8001`):
 
 ```shell
-# ============================================================
-# Before running, update the following variables:
-#   HOST: the server host address (e.g., localhost)
-#   PORT: the server port number (e.g., 6688)
-# ============================================================
-
-curl http://${HOST}:${PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "deepseek-v4-flash",
-        "messages": [{"role": "user", "content": "What is the capital of France?"}]
-    }'
+curl http://127.0.0.1:6688/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
 Expected result: an HTTP 200 response with the generated text containing "Paris".
 
-Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more
-testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+<Tip>
+The commands on this page assume the default service address `127.0.0.1:6688` of the single-node deployments above. If you
+started the service with a different `--host` or `--port` (for example, the multi-node PD disaggregation deployment),
+replace the address in these commands accordingly.
+</Tip>
+
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
 see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 ## Accuracy evaluation
+
+A quick accuracy check on GSM8K with `sgl-eval`:
+
+```shell
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:6688/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ.
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
@@ -553,6 +559,26 @@ For Static/Compact accuracy comparisons, leave `SGLANG_SIMULATE_ACC_LEN` unset a
 reasoning settings, and generation limits identical. Confirm normal completion, cancellation, and subsequent requests.
 
 ## Performance
+
+A quick performance benchmark with random input/output lengths:
+
+```shell
+python -m sglang.benchmark.server_traffic \
+    --dataset-name random \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --max-concurrency 64 \
+    --num-prompts 64 \
+    --random-input-len 1000 \
+    --random-output-len 100 \
+    --random-range-ratio 1 \
+    --seed 1
+```
+
+<Note>
+`--backend sglang` targets `/generate`, so this measures raw text throughput without the chat template or reasoning parser. To benchmark the `/v1/chat/completions` path verified above, use `--backend sglang-oai-chat`.
+</Note>
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
@@ -575,4 +601,3 @@ guidance, see [Optimization on Ascend NPU](/docs/hardware-platforms/ascend-npus/
 ## FAQ
 
 For common environment, installation, and general parameter issues, please refer to the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
-
