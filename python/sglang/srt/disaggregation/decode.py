@@ -4097,11 +4097,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
         # Once the deadline passes the answer stays true, so ranks that saw
         # the failure at different times still agree in the waiter's reduction.
-        return (
-            receiver.kv_mgr.is_abort_release_safe(
-                decode_req.req.bootstrap_room, required_acks
-            )
-            or time.monotonic() >= deadline
+        return receiver.kv_mgr.is_abort_release_safe(
+            decode_req.req.bootstrap_room, required_acks
+        ) or (
+            getattr(receiver, "requires_proven_abort_drain", False) is not True
+            and time.monotonic() >= deadline
         )
 
     def _unregister_staging_room(self, room: int) -> None:
@@ -4155,7 +4155,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
                     decode_req.req.bootstrap_room, required_acks
                 )
-                is_ready = is_drained or now >= deadline
+                is_ready = is_drained or (
+                    getattr(
+                        decode_req.kv_receiver, "requires_proven_abort_drain", False
+                    )
+                    is not True
+                    and now >= deadline
+                )
             drained.append(is_drained)
             ready.append(is_ready)
         # Acks and deadlines are rank-local. Releasing only on some ranks would
