@@ -194,14 +194,9 @@ def _resolve_flydsl_sparse_decode():
     return qsa_flydsl
 
 
-@lru_cache(maxsize=1)
-def _resolve_flash_attn_varlen_func():
-    from sglang.srt.utils import is_hip, is_sm121
+def _resolve_default_flash_attn_varlen_func():
+    from sglang.srt.utils import is_hip
 
-    if is_sm121():
-        from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
-
-        return qwen38_qsa_sm121_varlen
     if is_hip():
         # ROCm ships neither flash_attn (FA2) nor the FA4 CuTe kernels; aiter provides an
         # FA2-compatible varlen kernel (CK) with the same call signature. Fall
@@ -240,6 +235,45 @@ def _resolve_flash_attn_varlen_func():
             "QSA decode requires flash_attn (FA2), the vendored FA4 CuTe kernels, "
             "or aiter (ROCm) for its packed varlen fallback."
         ) from exc
+
+
+@lru_cache(maxsize=1)
+def _resolve_flash_attn_varlen_func():
+    from sglang.srt.utils import is_sm121
+
+    if is_sm121():
+        from sglang.kernels.ops.attention import (
+            can_use_kda_qwen38_qsa_sm121,
+            qwen38_qsa_sm121_varlen,
+        )
+
+        fallback = None
+
+        def sm121_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, **kwargs
+        ):
+            nonlocal fallback
+            if max_seqlen_q == 1 and can_use_kda_qwen38_qsa_sm121(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+            ):
+                varlen_func = qwen38_qsa_sm121_varlen
+            else:
+                if fallback is None:
+                    fallback = _resolve_default_flash_attn_varlen_func()
+                varlen_func = fallback
+            return varlen_func(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                **kwargs,
+            )
+
+        return sm121_varlen_func
+    return _resolve_default_flash_attn_varlen_func()
 
 
 def _gather_cp_kv(

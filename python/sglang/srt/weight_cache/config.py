@@ -71,7 +71,8 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
     selection picks them; empty for a path that is not a local directory.
 
     It records which files a load reads, not what they hold: checkpoint_id
-    identifies the checkpoint, so a re-downloaded or rsynced copy matches. A
+    identifies the checkpoint, so a re-downloaded or rsynced copy matches, and
+    two formats that read the same files (auto and safetensors) match. A
     format that selects no checkpoint file (a store such as presharded or
     sharded_state, a remote source, dummy) gives the digest of its name alone:
     two such loads match when their formats do. A format that finds none of
@@ -91,8 +92,8 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
                 path, revision, fall_back_to_pt=True, verify_checksum=False
             )
     except ValueError:  # this format does not read the checkpoint's files
-        files = []
-    digest = hashlib.sha256(load_format.encode())
+        return hashlib.sha256(load_format.encode()).hexdigest()
+    digest = hashlib.sha256()
     for name in sorted(os.path.relpath(f, path) for f in files):
         size = os.stat(os.path.join(path, name)).st_size
         digest.update(f"\n{name}:{size}".encode())
@@ -103,12 +104,9 @@ def _weight_files(model_config: ModelConfig) -> str:
     """weight_files_of the checkpoint the loader reads (model_config's) with
     this process's --load-format. An engine loading over the weight cache
     stands for the disk load it replaces."""
-    load_format = get_model().load_format
-    load_format = str(getattr(load_format, "value", load_format)).lower()
-    if load_format == "ipc_cache":
-        load_format = "auto"
-    revision = getattr(model_config, "revision", None)
-    return weight_files_of(model_config.model_path, revision, load_format)
+    return weight_files_of(
+        model_config.model_path, model_config.revision, get_model().load_format
+    )
 
 
 def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
@@ -151,7 +149,7 @@ def _model_class(model_config: ModelConfig) -> str:
     It can import a model's remote code; the loader does the same when it builds
     the model.
     """
-    if not getattr(model_config.hf_config, "architectures", None):
+    if not model_config.hf_config.architectures:
         return ""
     model_cls, _ = get_model_architecture(model_config)
     return f"{model_cls.__module__}.{model_cls.__qualname__}"
