@@ -57,63 +57,67 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertIsNone(backend.selected_draft_extend_rows(idle_batch))
 
     def test_forward_extend_selected_rows_and_kv_cached_paths(self):
+        # Two requests use the same logical positions but disjoint physical slots.
+        select_idx = torch.tensor([1, 3])
+        slots = torch.tensor([[3, 4], [1, 2]])
+        k = torch.tensor([[0.0, 1.0], [1.0, 0.0], [0.0, 2.0], [2.0, 0.0]]).view(4, 1, 2)
+        v = torch.arange(8, dtype=torch.float32).view(4, 1, 2)
+        keys = torch.zeros(5, 1, 2)
+        values = torch.zeros_like(keys)
         stored = []
-        paged_calls = []
-        select_idx = torch.tensor([1, 3], dtype=torch.int64)
 
+        def store(layer, loc, key, value):
+            stored.append(loc)
+            keys[loc] = key
+            values[loc] = value
+
+        cache = SimpleNamespace(key=lambda: keys, value=lambda: values, store=store)
         backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
         backend._fused_kv_pool_eligible = False
+        backend.qsa_profile = None
         backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                layer=lambda _lid: SimpleNamespace(
-                    store=lambda layer, loc, k, v: stored.append((loc, k, v))
-                )
-            )
+            layer_router=SimpleNamespace(layer=lambda _: cache, read=lambda _: cache)
         )
-
-        def fake_paged(q, layer, forward_batch, topk_indices, rows=None):
-            paged_calls.append((q.shape[0], rows))
-            return torch.full((q.shape[0], 4), 7.0)
-
-        backend._forward_paged_attention = fake_paged
-        layer = SimpleNamespace(layer_id=0, tp_q_head_num=2, head_dim=2, v_head_dim=2)
-
-        # Case 1: kv_cached_rows == 0 -> stores KV, scatters selected rows.
-        spec_uncached = EagleDraftExtendInput(select_index=select_idx, kv_cached_rows=0)
+        backend.forward_metadata = SimpleNamespace(
+            token_to_batch_idx=torch.arange(4, dtype=torch.int32),
+            sequence_lengths=torch.tensor([1, 2, 1, 2], dtype=torch.int32),
+            token_slot_table=slots.repeat_interleave(2, dim=0),
+            is_cuda_graph=False,
+        )
+        layer = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=2, v_head_dim=2, scaling=1.0
+        )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-            spec_info=spec_uncached,
+            spec_info=EagleDraftExtendInput(select_index=select_idx, kv_cached_rows=0),
             attn_cp_metadata=None,
-            out_cache_loc=torch.arange(5),
+            out_cache_loc=slots.flatten(),
         )
-        q = torch.zeros(5, 4)
-        out = backend.forward_extend(
-            q, q.clone(), q.clone(), layer, batch, topk_indices=torch.zeros(2, 4)
+        q = torch.eye(4)
+        topk = torch.tensor([[0, -1], [0, 1], [0, -1], [0, 1]], dtype=torch.int32)
+        selected = backend.forward_extend(
+            q, k, v, layer, batch, topk_indices=topk[select_idx]
         )
         self.assertEqual(len(stored), 1)
-        self.assertEqual(paged_calls[-1][0], 2)
-        self.assertIs(paged_calls[-1][1], select_idx)
-        torch.testing.assert_close(out[select_idx], torch.full((2, 4), 7.0))
-        torch.testing.assert_close(out[[0, 2, 4]], torch.zeros(3, 4))
+        torch.testing.assert_close(selected[[0, 2]], torch.zeros(2, 4))
 
-        # Case 2: kv_cached_rows > 0 -> skips KV store and returns selected rows directly.
-        spec_cached = EagleDraftExtendInput(select_index=select_idx, kv_cached_rows=5)
-        batch_cached = SimpleNamespace(
-            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
-            spec_info=spec_cached,
-            attn_cp_metadata=None,
-            out_cache_loc=torch.arange(5),
+        batch.spec_info = EagleDraftExtendInput(select_index=None)
+        full = backend.forward_extend(
+            q, k, v, layer, batch, save_kv_cache=False, topk_indices=topk
         )
-        out_cached = backend.forward_extend(
-            torch.zeros(2, 4),
-            torch.zeros(2, 4),
-            torch.zeros(2, 4),
-            layer,
-            batch_cached,
-            topk_indices=torch.zeros(2, 4),
+        expected = full[select_idx]
+        # Disjoint value ranges expose swaps even if both paths use the wrong table.
+        self.assertTrue(torch.all(expected[0] < expected[1]))
+        torch.testing.assert_close(selected[select_idx], expected)
+
+        batch.spec_info = EagleDraftExtendInput(
+            select_index=select_idx, kv_cached_rows=4
+        )
+        cached = backend.forward_extend(
+            q[select_idx], None, None, layer, batch, topk_indices=topk[select_idx]
         )
         self.assertEqual(len(stored), 1)
-        self.assertEqual(out_cached.shape, (2, 4))
+        torch.testing.assert_close(cached, expected)
 
     def test_forward_selected_rows_slices_2d_mrope_positions(self):
         mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
