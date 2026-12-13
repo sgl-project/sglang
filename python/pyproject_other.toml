@@ -233,7 +233,7 @@ diffusion_musa = [
 # https://docs.sglang.io/hardware-platforms/apple_metal
 srt_mps = [
     "mlx>=0.32.4",
-    "mlx-lm",
+    "mlx-lm>=0.32.0",
     "sglang[runtime_common]",
     "torch==2.13.0",
     "torchaudio==2.11.0",
