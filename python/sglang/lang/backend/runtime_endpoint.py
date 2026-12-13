@@ -255,48 +255,55 @@ class RuntimeEndpoint(BaseBackend):
     ) -> ChoicesDecision:
         assert temperature <= 1e-5
 
-        # Cache common prefix
+        if not choices or any(not choice for choice in choices):
+            raise ValueError("select cannot score an empty choice or choice list")
+
+        # Cache the prefix, then compare token IDs over the same suffix of
+        # the prompt and each completion. Appending text can merge several tokens.
         data = {"text": s.text_, "sampling_params": {"max_new_tokens": 0}}
         obj = self._generate_http_request(s, data)
         prompt_len = obj["meta_info"]["prompt_tokens"]
-        logprob_start_len = max(prompt_len - 2, 0)  # For token healing
-
-        # Compute logprob
         data = {
-            "text": [s.text_ + c for c in choices],
-            "sampling_params": {
-                "max_new_tokens": 0,
-                "temperature": 0,
-            },
+            "text": [s.text_] + [s.text_ + c for c in choices],
+            "sampling_params": {"max_new_tokens": 0, "temperature": 0},
             "return_logprob": True,
             "return_text_in_logprobs": True,
-            "logprob_start_len": logprob_start_len,
+            "logprob_start_len": max(prompt_len - 8, 0),
         }
-        obj = self._generate_http_request(s, data)
+        while True:
+            prompt, *obj = self._generate_http_request(s, data)
+            prefix = prompt["meta_info"]["input_token_logprobs"]
+            input_token_logprobs = []
+            for result in obj:
+                tokens = result["meta_info"]["input_token_logprobs"]
+                shared = 0
+                for left, right in zip(prefix, tokens):
+                    if left[1] != right[1]:
+                        break
+                    shared += 1
+                # The first returned token has no score. Retry from the start
+                # if the boundary falls outside the scored suffix.
+                if not shared and data["logprob_start_len"]:
+                    data["logprob_start_len"] = 0
+                    break
+                if shared == len(tokens) or not shared:
+                    raise ValueError("select requires a scorable token for each choice")
+                input_token_logprobs.append(tokens[shared:])
+            else:
+                break
 
-        input_token_logprobs = [r["meta_info"]["input_token_logprobs"] for r in obj]
         output_token_logprobs = [r["meta_info"]["output_token_logprobs"] for r in obj]
         normalized_prompt_logprobs = [
-            compute_normalized_prompt_logprobs(r["meta_info"]["input_token_logprobs"])
-            for r in obj
+            compute_normalized_prompt_logprobs(tokens)
+            for tokens in input_token_logprobs
         ]
-
-        # Remove extra token if no token healing occurred
-        for i in range(len(input_token_logprobs)):
-            healed_token_str = input_token_logprobs[i][0][-1]
-            if s.text_.endswith(healed_token_str):
-                healed_token_logprob = input_token_logprobs[i][0][0]
-                normalized_prompt_logprobs[i] = (
-                    normalized_prompt_logprobs[i] * len(input_token_logprobs[i])
-                    - healed_token_logprob
-                ) / (len(input_token_logprobs[i]) - 1)
-                input_token_logprobs[i] = input_token_logprobs[i][1:]
 
         # Compute unconditional logprobs if required
         if choices_method.requires_unconditional_logprobs:
             input_ids = [[el[1] for el in subl] for subl in input_token_logprobs]
             data = {
                 "input_ids": input_ids,
+                "logprob_start_len": 0,
                 "sampling_params": {"max_new_tokens": 0},
                 "return_logprob": True,
             }
@@ -350,7 +357,7 @@ class RuntimeEndpoint(BaseBackend):
 
 
 def compute_normalized_prompt_logprobs(input_logprobs):
-    values = [x[0] for x in input_logprobs if x[0]]
+    values = [x[0] for x in input_logprobs if x[0] is not None]
     return sum(values) / len(values)
 
 
