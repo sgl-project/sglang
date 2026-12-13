@@ -388,7 +388,8 @@ def rocm_absorb_v_bmm(
                 # the monokernel's decode-sized batch: one launch, what the bmm writes
                 _fused_gate = None
                 if (
-                    not _is_block_scale_fp8(attn.o_proj)
+                    _use_aiter_gfx95
+                    and not _is_block_scale_fp8(attn.o_proj)
                     and not _SGLANG_EXPERIMENTAL_LORA_OPTI
                     and not is_kv_b_lora_active(attn)
                 ):

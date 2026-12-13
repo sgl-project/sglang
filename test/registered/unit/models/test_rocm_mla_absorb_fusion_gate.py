@@ -565,5 +565,80 @@ class TestOutputGateStreamJoin(CustomTestCase):
         self.assertIsNone(stub._gate_pending_stream)
 
 
+class TestGateStateDoesNotOutliveForward(CustomTestCase):
+    def test_a_forward_that_fails_before_o_proj_leaves_no_gate_for_the_next(self):
+        """A gate cached by a forward that raises before o_proj must not reach the next forward."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        base = KimiK3MLAAttention.__mro__[1]
+        stale = torch.full((2, 4), 0.5)
+        seen = []
+
+        def fake_forward(self, positions, hidden_states, *args, **kwargs):
+            seen.append(self._cached_output_gate)
+            if len(seen) == 1:
+                self._cached_output_gate = stale
+                raise RuntimeError("attention failed before o_proj")
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_alt_stream = None
+                self._gate_bs_limit = 0
+                self._gate_pending_stream = None
+                self._cached_output_gate = None
+
+        attn = _Attn()
+        hidden = torch.zeros(2, 4)
+        with (
+            mock.patch.object(kimi_k3, "_is_gfx95", False),
+            mock.patch.object(base, "forward", fake_forward),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "before o_proj"):
+                attn.forward(hidden, hidden, None, None)
+            attn.forward(hidden, hidden, None, None)
+        self.assertIsNone(seen[1])
+        self.assertIsNone(attn._cached_output_gate)
+        self.assertIs(attn._gate_hidden_states, None)
+
+
+class TestRocmAbsorbGateNeedsGfx95(CustomTestCase):
+    def test_monokernel_absorb_takes_no_gate_off_gfx95(self):
+        """The monokernel flag alone does not make the absorb consume the K3 gate."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as vab
+
+        heads, v_dim, rows = 12, 128, 8
+        attn = SimpleNamespace(
+            w_vc=torch.empty(heads, 512, v_dim, dtype=torch.bfloat16),
+            w_scale=1.0,
+            num_local_heads=heads,
+            kv_lora_rank=512,
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+        )
+        attn_output = torch.zeros(rows, heads, 512, dtype=torch.bfloat16)
+        consume = mock.MagicMock(return_value=None)
+        absorb = mock.MagicMock()
+        kernel = SimpleNamespace(enable_amd_monokernel=True)
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+            mock.patch.object(
+                forward_mla_rocm, "get_exec", lambda: SimpleNamespace(kernel=kernel)
+            ),
+            mock.patch.object(forward_mla_rocm, "_is_block_scale_fp8", lambda _: False),
+            mock.patch.object(forward_mla_rocm, "is_kv_b_lora_active", lambda _: False),
+            mock.patch.object(vab, "covered", lambda *_: True),
+            mock.patch.object(vab, "mla_v_absorb", absorb),
+            mock.patch(
+                "sglang.srt.models.kimi_k3_amd.kimi_k3_hip.consume_mla_output_gate_hip",
+                consume,
+            ),
+        ):
+            forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+        consume.assert_not_called()
+        self.assertIsNone(absorb.call_args.kwargs["gate"])
+
+
 if __name__ == "__main__":
     unittest.main()
