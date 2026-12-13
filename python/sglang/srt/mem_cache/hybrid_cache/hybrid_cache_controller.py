@@ -558,11 +558,18 @@ class HybridCacheController(BaseHiCacheController):
         ):
             if not isinstance(entry.host_pool, MHATokenToKVPoolFP4Host):
                 continue
-            if storage_backend == "file" or (
-                storage_backend == "fast_file"
-                and entry.host_pool.layout == "layer_first"
-            ):
+            if storage_backend == "file":
                 raise entry.host_pool.flat_storage_error()
+            if storage_backend == "fast_file":
+                from sglang.srt.mem_cache.storage.fast_file.fast_file_store import (
+                    HiCacheFastFile,
+                )
+
+                if (
+                    entry.host_pool.layout == "layer_first"
+                    or not HiCacheFastFile.supports_vector_io()
+                ):
+                    raise entry.host_pool.flat_storage_error()
         enable_pp_ticket = (
             self.host_memory_mode == "buffer_only"
             and self.pp_group is not None

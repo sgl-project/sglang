@@ -175,6 +175,10 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                 else recipe
             )
 
+        if layout == "page_first_direct":
+            # Direct pages store layers before tokens, unlike page_first.
+            self.storage_format_tag = f"{self.storage_format_tag or 'fp4'}_direct"
+
     def get_size_per_token(self) -> int:
         payload = super().get_size_per_token()
         return (
@@ -414,19 +418,19 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                 host_pages_dev, device_pages_dev = self._device_scale_page_ids(
                     host_pages, device_pages
                 )
-                if self.can_use_scale_jit:
-                    for src_ptrs, dst_ptrs, sf_bytes in (
-                        (
-                            self.k_scale_device_ptrs,
-                            self.k_scale_host_ptrs,
-                            self.k_sf_page_bytes,
-                        ),
-                        (
-                            self.v_scale_device_ptrs,
-                            self.v_scale_host_ptrs,
-                            self.v_sf_page_bytes,
-                        ),
-                    ):
+                for src_ptrs, dst_ptrs, sf_bytes in (
+                    (
+                        self.k_scale_device_ptrs,
+                        self.k_scale_host_ptrs,
+                        self.k_sf_page_bytes,
+                    ),
+                    (
+                        self.v_scale_device_ptrs,
+                        self.v_scale_host_ptrs,
+                        self.v_sf_page_bytes,
+                    ),
+                ):
+                    if self.can_use_scale_jit:
                         transfer_hicache_all_layer_mla(
                             ptr_dst=dst_ptrs,
                             indices_dst=host_pages_dev,
@@ -436,19 +440,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                             cache_dst_stride_bytes=sf_bytes,
                             element_size=sf_bytes,
                         )
-                else:
-                    for src_ptrs, dst_ptrs, sf_bytes in (
-                        (
-                            self.k_scale_device_ptrs,
-                            self.k_scale_host_ptrs,
-                            self.k_sf_page_bytes,
-                        ),
-                        (
-                            self.v_scale_device_ptrs,
-                            self.v_scale_host_ptrs,
-                            self.v_sf_page_bytes,
-                        ),
-                    ):
+                    else:
                         transfer_kv_all_layer_mla(
                             src_layers=src_ptrs,
                             dst_layers=dst_ptrs,

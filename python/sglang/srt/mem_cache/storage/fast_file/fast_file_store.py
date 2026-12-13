@@ -135,7 +135,7 @@ class HiCacheFastFile(HiCacheFile):
         self.enable_storage_metrics = storage_config.enable_storage_metrics
         self._is_rank_replicated = storage_config.is_mla_model
         self._tp_size = storage_config.tp_size
-        self._vector_io_supported = hasattr(os, "readv") and hasattr(os, "writev")
+        self._vector_io_supported = self.supports_vector_io()
         self._iov_max = self._get_iov_max() if self._vector_io_supported else 1
         self._write_locks = tuple(
             threading.Lock() for _ in range(self._WRITE_LOCK_STRIPES)
@@ -260,8 +260,7 @@ class HiCacheFastFile(HiCacheFile):
     def _log_key(self, pool_name: str, key: str) -> str:
         if pool_name == PoolName.KV:
             return key
-        # Must match HiCacheFile._log_key's sidecar key form.
-        storage_key = f"{key}.{pool_name}"
+        storage_key = super()._log_key(pool_name, key)
         tag = self._sidecar_key_tags.get(pool_name)
         return f"{storage_key}.{tag}" if tag else storage_key
 
@@ -288,6 +287,10 @@ class HiCacheFastFile(HiCacheFile):
                 "pools with a rank-replicated KV namespace at TP > 1; use a backend "
                 "with rank-aware side-pool keys such as mooncake."
             )
+
+    @staticmethod
+    def supports_vector_io() -> bool:
+        return hasattr(os, "readv") and hasattr(os, "writev")
 
     def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
         return self._supports_direct_io(host_pool)

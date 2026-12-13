@@ -235,6 +235,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
+            _check_native_fp4_scales(info)
             if info.scales is not None:
                 scale_layout = info.scales.layout
                 if scale_layout not in (
@@ -1911,7 +1912,13 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         )
 
 
+def _check_native_fp4_scales(info: MHABufferInfo) -> None:
+    if info.has_native_fp4_scales:
+        raise NotImplementedError("HiCache cannot restore native NVFP4 scale buffers.")
+
+
 def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
+    _check_native_fp4_scales(buffer_info)
     scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
     if scale_layout in (
         KVScaleLayout.MXFP8_INTERLEAVED,

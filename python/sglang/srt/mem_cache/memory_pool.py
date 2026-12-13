@@ -2786,6 +2786,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             dtype=self.store_dtype,
             device=buffers.k[0].device if len(buffers.k) else torch.device(self.device),
             scales=self._mha_scale_buffers(),
+            has_native_fp4_scales=self.quant_method.name == "nvfp4"
+            and self.native_k_scale_buffer is not None,
         )
 
     def _init_kv_copy_and_warmup(self):

@@ -269,6 +269,7 @@ class MHABufferInfo(msgspec.Struct, frozen=True, kw_only=True):
     dtype: torch.dtype
     device: torch.device
     scales: KVScaleBuffers | None = None
+    has_native_fp4_scales: bool = False
     page_envelope: PageEnvelopeBufferInfo | None = None
     # Resolve current contiguous backing at transfer time for relocatable pools.
     transfer_buffers: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None = None

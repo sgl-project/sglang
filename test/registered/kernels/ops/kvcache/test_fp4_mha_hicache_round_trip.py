@@ -151,7 +151,7 @@ def _check_device(buffers, before, page_size):
                     before[name][layer_id][_rows(evicted, page_size, "cuda")],
                 ), f"{name} layer {layer_id}: pages {evicted} -> {restored}"
             assert not got[_rows(untouched, page_size, "cuda")].any(), (
-                f"{name} layer {layer_id}: stray write outside {untouched}"
+                f"{name} layer {layer_id}: stray write to untouched pages {untouched}"
             )
 
 

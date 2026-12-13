@@ -5,11 +5,14 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
+    NVFP4KVCacheMethod,
 )
+from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.device_pool_info import (
     KVBufferLayout,
     KVBuffers,
@@ -320,50 +323,55 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         self.assertEqual(info.v_head_dim, PHYS_HEAD_DIM)
         self.assertIs(get_mha_host_pool_cls(info), MHATokenToKVPoolFP4Host)
 
+    def test_native_nvfp4_scales_require_a_native_host_transfer(self):
+        method = NVFP4KVCacheMethod(
+            LAYER_NUM, "cpu", PAGE_SIZE, native_scale_layout=True
+        )
+        for linear in (False, True):
+            with (
+                self.subTest(linear=linear),
+                mock.patch.object(method, "has_native_fp4_access", return_value=True),
+                mock.patch.object(
+                    method, "needs_linear_scale_buffer", return_value=linear
+                ),
+            ):
+                pool = MHATokenToKVPool(
+                    size=12,
+                    page_size=PAGE_SIZE,
+                    dtype=torch.uint8,
+                    head_num=HEAD_NUM,
+                    head_dim=64,
+                    layer_num=LAYER_NUM,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    quant_method=method,
+                )
+                info = pool._mha_buffer_info()
+                self.assertEqual(info.scales is not None, linear)
+                with self.assertRaisesRegex(NotImplementedError, "native NVFP4"):
+                    get_mha_host_pool_cls(info)
+
+    def test_packed_draft_rejects_native_nvfp4_scales(self):
+        draft = msgspec.structs.replace(
+            _make_fp4_buffer_info(layer_num=1, recipe="nvfp4"),
+            has_native_fp4_scales=True,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "native NVFP4"):
+            self._create_host(_make_fp4_buffer_info(), draft_buffer_infos=[draft])
+
     def test_validation_rejects_asymmetric_strided_and_unaligned_inputs(self):
         base = _make_fp4_buffer_info()
-        asym = MHABufferInfo(
-            buffers=base.buffers,
-            page_size=base.page_size,
-            head_num=base.head_num,
-            head_dim=PHYS_HEAD_DIM,
-            v_head_dim=PHYS_HEAD_DIM + 2,
-            dtype=base.dtype,
-            device=base.device,
-            scales=base.scales,
-        )
+        asym = msgspec.structs.replace(base, v_head_dim=PHYS_HEAD_DIM + 2)
         with self.assertRaises(NotImplementedError):
             get_mha_host_pool_cls(asym)
 
         strided_k = torch.zeros((16, HEAD_NUM, SF_DIM * 2), dtype=torch.uint8)[
             :, :, :SF_DIM
         ]
-        strided_info = MHABufferInfo(
-            buffers=base.buffers,
-            page_size=base.page_size,
-            head_num=base.head_num,
-            head_dim=PHYS_HEAD_DIM,
-            v_head_dim=PHYS_HEAD_DIM,
-            dtype=base.dtype,
-            device=base.device,
-            scales=KVScaleBuffers(
-                k=(strided_k, strided_k),
-                v=base.scales.v,
-                layout=KVScaleLayout.TOKEN,
-            ),
-        )
+        scales = msgspec.structs.replace(base.scales, k=(strided_k, strided_k))
+        strided_info = msgspec.structs.replace(base, scales=scales)
         with self.assertRaisesRegex(ValueError, "contiguous"):
-            MHATokenToKVPoolFP4Host(
-                strided_info,
-                1.0,
-                0,
-                PAGE_SIZE,
-                "page_first",
-                pin_memory=False,
-                device_capacity_tokens=16,
-                start_layer=0,
-                end_layer=LAYER_NUM,
-            )
+            self._create_host(strided_info)
 
         host = _make_host("page_first")
         with self.assertRaisesRegex(ValueError, "page-aligned"):
@@ -435,9 +443,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         waited = []
         pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
         pool.start_layer = 2
-        pool.layer_transfer_counter = SimpleNamespace(
-            wait_until=lambda lid: waited.append(lid)
-        )
+        pool.layer_transfer_counter = SimpleNamespace(wait_until=waited.append)
         pool.k_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
         pool.v_buffer = [torch.zeros(4, 2, 4, dtype=torch.uint8)]
         pool.k_scale_buffer = [torch.zeros(4, 2, 1, dtype=torch.uint8)]
@@ -452,7 +458,6 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         host_mx = self._create_host(_make_fp4_buffer_info(recipe="fp4_mx_block16"))
         self.assertEqual(host_nv.storage_format_tag, "nvfp4")
         self.assertEqual(host_mx.storage_format_tag, "fp4_mx_block16")
-        self.assertNotEqual(host_nv.storage_format_tag, host_mx.storage_format_tag)
 
     def test_tma_stage_limit_disables_scale_jit(self):
         info = _make_fp4_buffer_info()
@@ -536,25 +541,50 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         }
         draft_transfer = SimpleNamespace(name=PoolName.DRAFT)
         bf16_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
-        store.registered_pools[PoolName.DRAFT] = host
+        store.store = mock.Mock()
+        store.store.register_buffer.return_value = 0
+        store.register_mem_host_pool_v2(host, PoolName.DRAFT)
+        self.assertCountEqual(
+            store.store.register_buffer.call_args_list,
+            [
+                mock.call(buf.data_ptr(), buf.nbytes)
+                for buf in (host.kv_buffer, host.k_scale_host, host.v_scale_host)
+            ],
+        )
         fp4_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
         self.assertEqual(bf16_keys, ["k1_r0_draft_k", "k1_r0_draft_v"])
         self.assertNotEqual(fp4_keys, bf16_keys)
         self.assertIn(host.storage_format_tag, fp4_keys[0])
 
+        store.registered_pools[PoolName.DRAFT] = self._create_host(
+            _make_fp4_buffer_info(recipe="nvfp4"),
+            "page_first_direct",
+            io_backend="direct",
+        )
+        direct_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
+        self.assertTrue(set(fp4_keys).isdisjoint(direct_keys))
+
     def test_file_attach_rejects_fp4_draft_before_base_attach(self):
         host = self._create_host(_make_fp4_buffer_info())
         ctrl = HybridCacheController.__new__(HybridCacheController)
         ctrl.mem_pool_host = SimpleNamespace(entry_map={})
-        with mock.patch.object(
-            HybridCacheController.__mro__[1], "attach_storage_backend"
-        ) as base_attach:
-            with self.assertRaises(NotImplementedError):
-                ctrl.attach_storage_backend(
-                    "file",
-                    None,
-                    host_pools=[SimpleNamespace(host_pool=host, name="draft")],
-                )
+        with (
+            mock.patch.object(
+                HiCacheController, "attach_storage_backend"
+            ) as base_attach,
+            mock.patch.object(
+                HiCacheFastFile, "supports_vector_io", return_value=False
+            ),
+        ):
+            for backend in ("file", "fast_file"):
+                with (
+                    self.subTest(backend=backend),
+                    self.assertRaises(NotImplementedError),
+                ):
+                    ctrl.attach_storage_backend(
+                        backend,
+                        host_pools=[SimpleNamespace(host_pool=host, name="draft")],
+                    )
             base_attach.assert_not_called()
 
     def test_direct_io_backend_forwarded_and_skips_scale_jit_probes(self):
