@@ -31,6 +31,9 @@ class GSM8KAscendMixin(ABC):
     gsm8k_num_shots = 5
     num_questions = 200
     gsm8k_parallel = 128
+    # Stop strings for the raw-completion GSM8K client. None keeps the
+    # sglang.test.run_eval defaults (["Question", "Assistant:", "<|separator|>"]).
+    gsm8k_stop = None
 
     env = {
         **os.environ,
@@ -86,6 +89,9 @@ class GSM8KAscendMixin(ABC):
         }
 
         try:
+            eval_kwargs = {}
+            if self.gsm8k_stop:
+                eval_kwargs["stop"] = self.gsm8k_stop
             args = SimpleNamespace(
                 max_tokens=512,
                 base_url=self.base_url,
@@ -95,6 +101,7 @@ class GSM8KAscendMixin(ABC):
                 num_examples=self.num_questions,
                 num_threads=128,
                 num_shots=self.gsm8k_num_shots,
+                **eval_kwargs,
             )
             metrics = run_eval(args)
             model_metrics["accuracy"] = metrics["score"]
