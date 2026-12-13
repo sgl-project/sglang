@@ -20,6 +20,7 @@ capacity only sizes the symmetric buffer: there is no non-mega fallback.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -41,6 +42,52 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SYMM_BUFFERS: dict = {}
+_SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get()
+_SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
+_small_m_configured = False
+# DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
+# rows into the other ranks' mailboxes and builds its expert lists locally (no
+# count barrier, no remote pull), for launches of at most 16 rows per rank. It is
+# a different cross-rank protocol, so every rank must launch the same row count:
+# forward_ergo_mega_moe launches ceil(T / ranks) rows on every rank.
+_MAILBOX_DISPATCH_BIT = 16
+_MAILBOX_MAX_ROWS = 16
+
+
+def _configure_small_m(deep_gemm) -> bool:
+    """Hand SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M to DeepGEMM, which reads its variables
+    at every launch; True when the small-M kernels can be selected. Once per
+    process."""
+    global _small_m_configured
+    if not _SMALL_M_FLAGS:
+        return False
+    features = getattr(getattr(deep_gemm, "mega", None), "SMALL_M_FEATURES", None)
+    if features is None:
+        if not _small_m_configured:
+            logger.warning(
+                "SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M is set but this DeepGEMM has no "
+                "small-M MegaMoE (patch 0002): ignored."
+            )
+            _small_m_configured = True
+        return False
+    known = 0
+    for value in features.values():
+        known |= value
+    if _SMALL_M_FLAGS & ~known:
+        raise ValueError(
+            f"SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M={_SMALL_M_FLAGS} has bits outside "
+            f"DeepGEMM's small-M features {features}."
+        )
+    if not _small_m_configured:
+        os.environ["DG_MEGA_MOE_SMALL_M"] = str(_SMALL_M_FLAGS)
+        os.environ["DG_MEGA_MOE_SMALL_M_MAX_TOKENS"] = str(_SMALL_M_MAX_ROWS)
+        names = [k for k, v in features.items() if _SMALL_M_FLAGS & v]
+        logger.info(
+            f"Ergo MegaMoE small-M features {names} for launches of at most "
+            f"{_SMALL_M_MAX_ROWS} rows per rank"
+        )
+        _small_m_configured = True
+    return True
 
 
 def check_ergo_mega_moe_parallelism() -> None:
@@ -114,6 +161,7 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
             )
             # Only the SM100 kernels read the SM locality map; stop the MLOPart helper.
             _destroy_mega_moe_localizer()
+            _configure_small_m(deep_gemm)
             _warm_up_kernels(module, buf)
     return buf
 
@@ -141,8 +189,11 @@ def _launch(module: ErgoMoEFeedForward, buf: SymmBuffer, y: torch.Tensor) -> Non
 
 
 def _warm_up_key(deep_gemm, buf: SymmBuffer, num_tokens: int):
-    """What selects the kernel of a launch of ``num_tokens`` rows per rank."""
-    return deep_gemm.get_block_m_for_mega_moe(
+    """What selects the kernel of a launch of ``num_tokens`` rows per rank: its
+    BLOCK_M and, with the small-M features, whether the launch is small (and
+    with bit 16, whether it takes the mailbox dispatch, its own kernel for at most
+    _MAILBOX_MAX_ROWS rows whatever _SMALL_M_MAX_ROWS is)."""
+    block_m = deep_gemm.get_block_m_for_mega_moe(
         num_ranks=buf.group.size(),
         num_experts=buf.num_experts,
         num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
@@ -150,6 +201,12 @@ def _warm_up_key(deep_gemm, buf: SymmBuffer, num_tokens: int):
         num_topk=buf.num_topk,
         mma_type=buf.mma_type,
     )
+    if not _configure_small_m(deep_gemm):
+        return block_m
+    small = num_tokens <= _SMALL_M_MAX_ROWS
+    mailbox = bool(_SMALL_M_FLAGS & _MAILBOX_DISPATCH_BIT)
+    mailbox = mailbox and num_tokens <= min(_SMALL_M_MAX_ROWS, _MAILBOX_MAX_ROWS)
+    return (block_m, small, mailbox)
 
 
 @torch.no_grad()

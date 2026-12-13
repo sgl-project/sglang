@@ -1869,6 +1869,20 @@ class Envs:
     SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
         1920, deprecated_name="SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK"
     )
+    # Ergo DeepGEMM MegaMoE small-M decode features (docker/ergo/deepgemm/dg-0.2.9
+    # patches 0002 / 0003), an OR of: 1 combine in 8 chunks per token with every
+    # top-k slot loaded at once (bitwise the same output), 2 last-arriver grid syncs
+    # for the combine-ready and output-ready signals, 4 PDL trigger at the combine's
+    # start, 16 mailbox dispatch (0003 v5, DeepGEMM c141bcf: launches of at most 16
+    # rows per rank push their routes and rows into the peers' mailboxes; every
+    # rank must launch the same row count, as the Ergo path does). Applies to
+    # launches of at most SMALL_M_MAX_ROWS rows per rank; 0 (default) changes
+    # nothing. Sets DeepGEMM's DG_MEGA_MOE_SMALL_M / DG_MEGA_MOE_SMALL_M_MAX_TOKENS;
+    # a package without 0002 ignores them (warning), one without 0003 rejects 16.
+    # Served: 19 = 16 + 3. Rhea L0, EP8: 3 vs 0 is -3.6 us per MoE layer at 8
+    # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank (dg-0.2.9 README).
+    SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
+    SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
 
     # ===================================================================
     # Top-k kernels
