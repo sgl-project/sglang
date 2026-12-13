@@ -577,6 +577,23 @@ def _new_fp4_topk_workspace(
 _FP4_TOPK_LANES_BUFFER = "dsa_fp4_topk_lanes"
 
 
+def _fp4_topk_selector_reachable() -> bool:
+    """Whether the target or draft top-k backend can take the fused selector; the
+    workspaces are reserved before the pools are sized, so none is kept otherwise."""
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    names = (
+        get_exec().kernel.dsa_topk_backend,
+        get_spec().speculative_dsa_topk_backend,
+    )
+    for name in names:
+        backend = DSATopKBackend(name)
+        if backend.is_sgl_kernel() and not backend.should_use_topk_v2():
+            return True
+    return False
+
+
 def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
     """The gfx950 decode top-k's workspaces, the first two allocated before the
     pools are sized, or None where it does not run."""
@@ -595,6 +612,8 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
     if not envs.SGLANG_DSA_FUSE_TOPK.get():
         return None
     if not (supported_hardware() and indexer.index_topk == hip_topk.TOPK):
+        return None
+    if not _fp4_topk_selector_reachable():
         return None
     if loader.topk_module_or_none() is None:
         return None

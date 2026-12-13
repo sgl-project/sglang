@@ -505,6 +505,9 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             patch.object(loader, "topk_module_or_none", return_value=object()),
             patch.object(loader, "fp4_logits_modules_or_none", return_value=object()),
             patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                dsa_indexer_hip, "_fp4_topk_selector_reachable", return_value=True
+            ),
             patch(
                 "sglang.srt.mem_cache.allocation_sizing.get_req_to_token_row_width",
                 side_effect=lambda pos: pos,
@@ -526,6 +529,66 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         self.assertIn(dsa_indexer_hip._FP4_TOPK_LANES_BUFFER, get_resources().buffers)
         get_resources().buffers.pop(dsa_indexer_hip._FP4_TOPK_LANES_BUFFER, None)
 
+    def test_fp4_topk_lanes_reserved_only_where_a_backend_takes_the_selector(self):
+        """The workspaces are sized before the pools, so they are reserved only when the
+        target or draft top-k backend can take the fused selector at run time."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.runtime_context import get_parallel
+
+        config = SimpleNamespace(max_position_embeddings=4096)
+        indexer = SimpleNamespace(fp4_index_k=True, index_topk=2048, n_heads=32)
+        for target, draft, v2, reserved in (
+            ("sgl-kernel", "torch", False, True),
+            ("torch", "torch", False, False),
+            ("torch", "sgl-kernel", False, True),
+            ("sgl-kernel", "sgl-kernel", True, False),
+        ):
+            with (
+                get_parallel().override(attn_dcp_size=1),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                envs.SGLANG_OPT_USE_TOPK_V2.override(v2),
+                patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=SimpleNamespace(
+                        kernel=SimpleNamespace(dsa_topk_backend=target)
+                    ),
+                ),
+                patch(
+                    "sglang.srt.runtime_context.get_spec",
+                    return_value=SimpleNamespace(speculative_dsa_topk_backend=draft),
+                ),
+                patch(
+                    "sglang.srt.runtime_context.get_resources",
+                    return_value=SimpleNamespace(buffers={}),
+                ),
+                patch(
+                    "sglang.srt.layers.attention.dsa.gfx950_fused_indexer.supported_hardware",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.kernels.ops.attention.dsa.hip_gfx950.loader.topk_module_or_none",
+                    return_value=object(),
+                ),
+                patch(
+                    "sglang.kernels.ops.attention.dsa.hip_gfx950.loader.fp4_logits_modules_or_none",
+                    return_value=None,
+                ),
+                patch("torch.cuda.current_device", return_value=0),
+                patch(
+                    "sglang.srt.mem_cache.allocation_sizing.get_req_to_token_row_width",
+                    side_effect=lambda pos: pos,
+                ),
+                patch.object(
+                    dsa_indexer_hip,
+                    "_new_fp4_topk_workspace",
+                    return_value=object(),
+                ) as new_workspace,
+            ):
+                lanes = dsa_indexer_hip.fp4_topk_lanes(indexer, config)
+            self.assertEqual(lanes is not None, reserved, (target, draft, v2))
+            self.assertEqual(new_workspace.called, reserved, (target, draft, v2))
+
     def test_fp4_paged_mqa_topk_validates_scratch_before_scoring(self):
         """Malformed cursor/candidate scratch must fail before fp4_logits_hist writes ghist."""
         from unittest.mock import MagicMock
@@ -541,16 +604,16 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         w = torch.zeros(8, 32, dtype=torch.float32)
         payload = torch.zeros(1, 4096, dtype=torch.uint8)
         scale = torch.zeros(1, 256, dtype=torch.uint8)
-        tables = torch.zeros(1, 4, dtype=torch.int32)
+        tables = torch.zeros(1, 64, dtype=torch.int32)
         qstarts = torch.tensor([0, 8], dtype=torch.int32)
         row_ends = torch.full((8,), 64, dtype=torch.int32)
-        pt1 = torch.zeros(8, 256, dtype=torch.int32)
+        pt1 = torch.zeros(8, 4096, dtype=torch.int32)
         ghist = torch.zeros(8, 64, dtype=torch.int32)
         bad_cursor = torch.zeros(8, 16, dtype=torch.int32)
-        cand_idx = torch.zeros(8, 2048, dtype=torch.int32)
-        cand_val = torch.zeros(8, 2048, dtype=torch.float32)
+        cand_idx = torch.zeros(8, 4096, dtype=torch.int32)
+        cand_val = torch.zeros(8, 4096, dtype=torch.float32)
         good_cursor = torch.zeros(8, 32, dtype=torch.int32)
-        bad_pt1 = torch.zeros(8, 256, dtype=torch.int64)
+        bad_pt1 = torch.zeros(8, 4096, dtype=torch.int64)
         for label, use_pt1, use_cursor in (
             ("bad_cursor", pt1, bad_cursor),
             ("int64_pt1", bad_pt1, good_cursor),
