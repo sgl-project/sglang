@@ -39,7 +39,9 @@ def batch_invariant_mode():
 
 # requests: (request index, trailing query rows); returns each request's last-row
 # output. A repeated request index gets its own pages.
-def _last_rows(requests, keys, values, queries, window, query_values=None):
+def _last_rows(
+    requests, keys, values, queries, window, query_values=None, num_splits=1
+):
     from sglang.kernels.ops.attention.flash_attention_v4 import (
         flash_attn_with_kvcache,
     )
@@ -69,7 +71,7 @@ def _last_rows(requests, keys, values, queries, window, query_values=None):
         max_seqlen_q=max(num_q for _, num_q in requests),
         causal=True,
         window_size=window,
-        num_splits=1,
+        num_splits=num_splits,
         **(
             {}
             if query_values is None
@@ -160,6 +162,33 @@ def test_mla_last_row_bits_do_not_depend_on_the_pass(batch_invariant_mode, targe
         name for name, row in rows.items() if not torch.equal(row, rows["alone_1"])
     ]
     assert not differing, f"rows differ from the single-row decode pass: {differing}"
+
+
+@pytest.mark.parametrize(
+    "num_heads,num_kv_heads", [(16, 2), (4, 4)], ids=["hd128_gqa", "hd128"]
+)
+def test_open_split_count_does_not_depend_on_the_batch(
+    batch_invariant_mode, num_heads, num_kv_heads
+):
+    """A direct caller may leave the split count open (num_splits < 1). The automatic
+    count shrinks as the batch grows, so the mode must not use it: one long decode row
+    has the same bits alone, in a batch of 4 and in a batch of 64."""
+    torch.manual_seed(0)
+    device = "cuda"
+
+    def rand(heads):
+        return torch.randn(16384, heads, 128, device=device, dtype=torch.bfloat16)
+
+    keys, values = [rand(num_kv_heads)], [rand(num_kv_heads)]
+    queries = [rand(num_heads)]
+    rows = {
+        size: _last_rows(
+            [(0, 1)] * size, keys, values, queries, (-1, -1), num_splits=0
+        )[0]
+        for size in (1, 4, 64)
+    }
+    differing = [size for size, row in rows.items() if not torch.equal(row, rows[1])]
+    assert not differing, f"row differs from the single-row call at batch {differing}"
 
 
 if __name__ == "__main__":

@@ -976,6 +976,12 @@ def _flash_attn_fwd(
     if qv is not None:
         assert arch // 10 in [10, 11], "only support Blackwell arch with qv"
     num_sms = get_num_sms_for_selection(device.index, arch)
+    # The automatic split count grows with the keys per SM, so it changes with the batch
+    # size, and a row combined from another number of splits has other bits. Batch-invariant
+    # mode takes one split where the caller leaves the count open. MLA (qv) keeps its own
+    # rule in _get_fwd_config.
+    if num_splits < 1 and config is None and qv is None and is_batch_invariant():
+        num_splits = 1
     auto_splits = config is None and num_splits < 1
     config, inputs = _get_fwd_config(
         config=config, pack_gqa=pack_gqa, arch=arch, num_sms=num_sms, dtype=q_dtype,
