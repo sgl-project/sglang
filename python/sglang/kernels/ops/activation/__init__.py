@@ -237,6 +237,16 @@ for _fn in (
 del _fn
 
 
+register_kernel(
+    KernelSpec(
+        op="activation.silu_and_mul_with_fp32_gate",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.activation.activation:silu_and_mul_with_fp32_gate",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
 register_kernel(
     KernelSpec(

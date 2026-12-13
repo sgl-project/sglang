@@ -13,7 +13,10 @@ from safetensors import safe_open
 from torch import nn
 from torch.distributed.fsdp import MixedPrecisionPolicy
 
-from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.pi05 import (
+    Pi05PipelineConfig,
+    _DefaultTokenizerName,
+)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     tensor_model_parallel_all_gather,
@@ -52,6 +55,10 @@ from sglang.multimodal_gen.runtime.vla.observation import (
 from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
+)
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+    VLARaggedDenoiseRunner,
+    ragged_attention_available,
 )
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
@@ -194,7 +201,7 @@ class Pi05PolicyModel(nn.Module):
             )
 
             finalize_fp8_weights(self.core_model, self._fp8_projection_names)
-        self._int8_projection_names = self._quantize_int8_projections(
+        self._w8a8_projection_names = self._quantize_w8a8_projections(
             config=config,
             device=device,
             dtype=dtype,
@@ -214,6 +221,7 @@ class Pi05PolicyModel(nn.Module):
             max_entries=config.action_cuda_graph_max_entries,
             evict_on_miss=evict_graphs_on_miss,
         )
+        self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
     def _supports_resident_quantization(
         self,
@@ -242,7 +250,7 @@ class Pi05PolicyModel(nn.Module):
             or dtype != torch.bfloat16
         )
 
-    def _quantize_int8_projections(
+    def _quantize_w8a8_projections(
         self,
         *,
         config: Pi05PipelineConfig,
@@ -250,34 +258,42 @@ class Pi05PolicyModel(nn.Module):
         dtype: torch.dtype,
         prefix_tensor_parallel: bool,
     ) -> list[str]:
-        if not config.int8_components:
+        if config.fp8_components:
+            label, components, min_capability = "FP8", config.fp8_components, (8, 9)
+        elif config.int8_components:
+            label, components, min_capability = "INT8", config.int8_components, (8, 0)
+        else:
             return []
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
-            int8_supported,
-            quantize_projections_int8,
-        )
-
         if self._fp8_projection_names:
             raise ValueError(
-                "Pi0.5 INT8 cannot be combined with a ModelOpt FP8 checkpoint"
+                f"Pi0.5 online {label} cannot be combined with a ModelOpt FP8 checkpoint"
             )
-        if not int8_supported(device) or not self._supports_resident_quantization(
+        if not self._supports_resident_quantization(
             config=config,
             device=device,
             dtype=dtype,
             prefix_tensor_parallel=prefix_tensor_parallel,
-            min_capability=(8, 0),
+            min_capability=min_capability,
         ):
             raise ValueError(
-                "Pi0.5 INT8 requires single-GPU resident BF16 inference on SM8x or SM90"
+                f"Pi0.5 online {label} requires single-GPU resident BF16 inference "
+                f"on sm{min_capability[0]}{min_capability[1]}+"
             )
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            quantize_projections_fp8,
+            quantize_projections_int8,
+        )
 
-        names = quantize_projections_int8(self.core_model, config.int8_components)
+        quantize = (
+            quantize_projections_fp8 if label == "FP8" else quantize_projections_int8
+        )
+        names = quantize(self.core_model, components)
         torch.cuda.empty_cache()
         logger.info(
-            "Pi05 INT8 W8A8: quantized %d projections in %s",
+            "Pi05 %s W8A8: quantized %d projections in %s",
+            label,
             len(names),
-            config.int8_components,
+            components,
         )
         return names
 
@@ -545,6 +561,7 @@ class Pi05PolicyModel(nn.Module):
             force_diffusers_model=False,
             allow_patterns=["*.json", "*.model", "*.safetensors", "*.txt"],
         )
+        cls._apply_checkpoint_tokenizer(local_path, config)
         config_path = Path(local_path) / "config.json"
         quantization_config = None
         if config_path.exists():
@@ -579,6 +596,59 @@ class Pi05PolicyModel(nn.Module):
         if name in ("fp32", "float32"):
             return torch.float32
         raise ValueError(f"Unsupported Pi05 dtype: {dtype_name}")
+
+    _TOKENIZER_ARTIFACT_FILES = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "spiece.model",
+        "vocab.json",
+        "sentencepiece.bpe.model",
+    )
+
+    @staticmethod
+    def _apply_checkpoint_tokenizer(
+        model_path: str,
+        config: Pi05PipelineConfig,
+    ) -> None:
+        if isinstance(config.tokenizer_name, _DefaultTokenizerName):
+            processor_path = Path(model_path) / "policy_preprocessor.json"
+            try:
+                if processor_path.is_file():
+                    with processor_path.open(encoding="utf-8") as f:
+                        payload = json.load(f)
+                    steps = payload.get("steps") if isinstance(payload, dict) else None
+                    if isinstance(steps, list):
+                        model_root: Path | None = None
+                        for step in steps:
+                            if not isinstance(step, dict):
+                                continue
+                            artifacts = step.get("artifacts")
+                            if not isinstance(artifacts, dict):
+                                continue
+                            name = artifacts.get("tokenizer_name")
+                            if not isinstance(name, str) or not name or "\x00" in name:
+                                continue
+                            rel = Path(name)
+                            if rel.is_absolute():
+                                continue
+                            if model_root is None:
+                                model_root = Path(model_path).resolve()
+                            candidate = (model_root / rel).resolve()
+                            if (
+                                candidate.is_relative_to(model_root)
+                                and candidate.is_dir()
+                                and any(
+                                    (candidate / fname).is_file()
+                                    for fname in Pi05PolicyModel._TOKENIZER_ARTIFACT_FILES
+                                )
+                            ):
+                                config.tokenizer_name = str(candidate)
+                                break
+            except Exception as e:
+                logger.warning(
+                    "Ignoring LeRobot processor config %s: %s", processor_path, e
+                )
 
     @staticmethod
     def _inspect_checkpoint(
@@ -1397,6 +1467,110 @@ class Pi05PolicyModel(nn.Module):
             self._move_action_modules_to_device(torch.device("cpu"))
             torch.cuda.empty_cache()
         return x_t
+
+    def ragged_actions_supported(self, prefix_context: PrefixContext) -> bool:
+        """Whether a batch can denoise over ragged prefixes without padding."""
+        key = next(iter(prefix_context.past_key_values))[0]
+        return (
+            self.runtime_role == "all"
+            and get_vla_split_group() is None
+            and not self._offload_action_expert_between_requests()
+            and key.dtype in (torch.bfloat16, torch.float16)
+            and ragged_attention_available(key.device)
+        )
+
+    def _ragged_denoise_runner(self, batch_size: int) -> VLARaggedDenoiseRunner:
+        runner = self._ragged_runner
+        if runner is None or runner.max_batch_size < batch_size:
+            vision = (
+                self.core_model.paligemma_with_expert.paligemma.config.vision_config
+            )
+            tokens_per_camera = (vision.image_size // vision.patch_size) ** 2
+            longest = (
+                len(self.config.image_keys) * tokens_per_camera
+                + self.config.max_token_len
+                + self.config.action_horizon
+            )
+            expert = self.core_model.paligemma_with_expert.gemma_expert.model.config
+            runner = VLARaggedDenoiseRunner(
+                num_layers=expert.num_hidden_layers,
+                kv_heads=expert.num_key_value_heads,
+                head_dim=expert.head_dim,
+                stride=-(-longest // 64) * 64,
+                action_len=self.config.action_horizon,
+                # The default grouped batch cap; a larger group reallocates once.
+                max_batch_size=max(batch_size, 8),
+                dtype=self.dtype,
+                device=self.device,
+                use_cuda_graph=self.graph_runner.enabled,
+            )
+            self._ragged_runner = runner
+        return runner
+
+    @torch.inference_mode()
+    def ragged_denoise(
+        self,
+        prefix_context: PrefixContext,
+        x_t: torch.Tensor,
+        timesteps: list[torch.Tensor],
+        dts: list[float],
+        *,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Run one Euler step per entry of ``timesteps`` (each ``[batch]``) on ``x_t`` in place."""
+        batch_size = x_t.shape[0]
+        runner = self._ragged_denoise_runner(batch_size)
+        cache = runner.cache(batch_size)
+        cache.load(prefix_context)
+        position_ids = cache.action_position_ids()
+
+        def step(current_cache, current_positions, current_x, current_t):
+            return self.core_model.denoise_step(
+                None,
+                current_cache,
+                current_x,
+                current_t,
+                denoise_layout=(None, current_positions),
+            )
+
+        uniform_dt = dts[0] if all(dt == dts[0] for dt in dts) else None
+        for timestep in timesteps:
+            if use_cuda_graph:
+                velocity = runner.step(step, cache, position_ids, x_t, timestep)
+            else:
+                velocity = step(cache, position_ids, x_t, timestep)
+            if uniform_dt is not None:
+                x_t.add_(velocity, alpha=uniform_dt)
+            else:
+                for row, dt in enumerate(dts):
+                    x_t[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
+        return x_t
+
+    def sample_actions_ragged(
+        self,
+        prefix_context: PrefixContext,
+        *,
+        noise: torch.Tensor | None,
+        num_steps: int,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Denoise a grouped batch whose rows keep their own prefix lengths."""
+        batch_size = prefix_context.prefix_pad_masks.shape[0]
+        x_t = (
+            self.sample_noise(batch_size)
+            if noise is None
+            else noise.to(device=self.device, dtype=torch.float32).clone()
+        )
+        timesteps = torch.linspace(
+            1.0, 1.0 / num_steps, num_steps, dtype=torch.float32, device=self.device
+        )
+        return self.ragged_denoise(
+            prefix_context,
+            x_t,
+            [t.expand(batch_size) for t in timesteps],
+            [-1.0 / num_steps] * batch_size,
+            use_cuda_graph=use_cuda_graph,
+        )
 
     def warmup_actions(self, batch_size: int = 1) -> torch.Tensor:
         return torch.zeros(

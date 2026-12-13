@@ -7,9 +7,9 @@ use tch::Tensor;
 
 use crate::node::{ChildKeyType, Node, NodeArena, NodeId, NodeIdx_, TreeCoreRuntimeError};
 use crate::unified_tree_core::{
-    CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult, InsertParams,
-    InsertResult, LRURefreshPhase, MatchPrefixParams, MatchResult, PoolTransfer,
-    PoolTransferResult, UnifiedTreeCore,
+    CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult,
+    InsertCommitParams, InsertParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
+    MatchResult, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
 
 mod full;
@@ -246,7 +246,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertParams<'_, K>,
+        params: &InsertCommitParams<'_>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
