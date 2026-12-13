@@ -113,8 +113,9 @@ def track_shm_mapping(*, tensor: torch.Tensor, mapping: mmap.mmap) -> None:
 
     Callers track only mappings of at least ``MIN_STAGED_H2D_BYTES``.
     """
-    # Elsewhere, such as on Grace hosts, untracked sources keep copy_ until measured.
-    if _STAGES_H2D_ON_HOST:
+    # Measured on x86_64 hosts with NVIDIA GPUs only. Elsewhere, such as on Grace
+    # hosts or ROCm builds, untracked sources keep copy_ and skip the bookkeeping.
+    if _STAGES_H2D_ON_HOST and torch.version.cuda is not None:
         _shm_mappings[tensor.data_ptr()] = mapping
 
 
@@ -168,8 +169,6 @@ def _stages_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> bool:
         src.nbytes < MIN_STAGED_H2D_BYTES
         or not src.is_cpu
         or not dst.is_cuda
-        # Measured on NVIDIA GPUs only.
-        or torch.version.cuda is None
         or dst.shape != src.shape
         or not (src.is_contiguous() and dst.is_contiguous())
         # Memory that is already resident copies faster without staging.
@@ -205,17 +204,14 @@ def _mark_read(src: torch.Tensor) -> None:
     elements = 1 + sum(
         (size - 1) * stride for size, stride in zip(src.shape, src.stride())
     )
-    read = _merged(
-        [
-            *_copied_ranges.get(mapping, ()),
-            (start, start + elements * src.element_size()),
-        ]
-    )
-    if read == [(0, storage.nbytes())]:
-        del _shm_mappings[storage.data_ptr()]
-        _copied_ranges.pop(mapping, None)
-    else:
-        _copied_ranges[mapping] = read
+    read = (start, start + elements * src.element_size())
+    if read != (0, storage.nbytes()):
+        read = _merged([*_copied_ranges.get(mapping, ()), read])
+        if read != [(0, storage.nbytes())]:
+            _copied_ranges[mapping] = read
+            return
+    del _shm_mappings[storage.data_ptr()]
+    _copied_ranges.pop(mapping, None)
 
 
 def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:

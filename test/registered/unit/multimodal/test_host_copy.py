@@ -346,32 +346,39 @@ class TestCopyToDevice(CustomTestCase):
 
     def test_plain_copy_for_sources_staging_was_not_measured_faster_on(self):
         """Resident, small, strided or non-NVIDIA copies must be copy_ itself."""
-        tracked = self._tracked(torch.randn(64, 32))
+
+        def tracked():
+            # A fresh mapping per case: a plain copy also marks its bytes as read.
+            return self._tracked(torch.randn(64, 32))
+
         cases = {
-            "untracked memory": (torch.randn(64, 32), None),
-            "non-contiguous view": (tracked.t(), None),
+            "untracked memory": (lambda: torch.randn(64, 32), None),
+            "non-contiguous view": (lambda: tracked().t(), None),
             "view under the size floor": (
-                tracked[:1],
-                patch.object(host_copy, "MIN_STAGED_H2D_BYTES", tracked[:2].nbytes),
+                lambda: tracked()[:1],
+                patch.object(host_copy, "MIN_STAGED_H2D_BYTES", 2 * 32 * 4),
             ),
             "one copy thread": (
                 tracked,
                 patch.object(host_copy, "_available_cpus", return_value=1),
             ),
-            "not an NVIDIA build": (tracked, patch.object(torch.version, "cuda", None)),
+            "not an NVIDIA build": (
+                tracked,
+                patch.object(torch.version, "cuda", None),
+            ),
         }
-        for name, (src, condition) in cases.items():
+        for name, (make_source, condition) in cases.items():
             self._reset()
             with (
                 self.subTest(name),
                 condition or contextlib.nullcontext(),
                 patch.object(host_copy, "_pinned_buffers") as buffers,
             ):
-                self._assert_same_as_copy(src, src.dtype)
+                self._assert_same_as_copy(make_source(), torch.float32)
                 buffers.assert_not_called()
 
     def test_untracked_on_hosts_where_staging_was_not_measured(self):
-        """Off x86_64, a shared-memory source must still be copy_ itself."""
+        """Off x86_64, a shared-memory source must stay untracked and be copy_ itself."""
         with patch.object(host_copy, "_STAGES_H2D_ON_HOST", False):
             src = self._tracked(torch.randn(64, 32))
             self.assertNotIn(src.data_ptr(), host_copy._shm_mappings)
