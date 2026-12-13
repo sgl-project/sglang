@@ -335,14 +335,9 @@ def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
 @pytest.mark.skipif(not _IS_GFX950, reason="the 16-row HIP split plan is gfx950-only")
 @pytest.mark.parametrize("seq", [1, 8, REDUCE_MAX_TOKENS, REDUCE_MAX_TOKENS + 1, 16])
 def test_value_projection_through_sparse_mla(seq):
-    """Kimi-K3.1 verify at TP8 (12 heads, fp8_ds_mla rows): triton_sparse_mla_fwd
-    serves a value projection on up to REDUCE_MAX_TOKENS rows of its plain split-K
-    plan, also when replayed from a HIP graph, and leaves it alone past that and
-    on the 16-row HIP split plan.
-
-    A served result may differ from the unfused chain only by the two bf16
-    roundings: the latent (one ulp, at most 2**-7 of each |x|, when the merge
-    sums its splits in another order) and the absorbed output (one ulp)."""
+    """Kimi-K3.1 verify at TP8: served up to REDUCE_MAX_TOKENS rows (eager and graph
+    replay), declined past that. A served result may differ from the unfused
+    chain only by the latent's and the output's bf16 roundings."""
     heads, v_dim = 12, 128
     kv, _, q_nope, q_rope, idx = _scaled_kv_case(seq, heads, 2048, 8192, seed=seq)
     sm_scale = 576**-0.5
@@ -368,6 +363,23 @@ def test_value_projection_through_sparse_mla(seq):
         assert not request.projected
         assert out.isnan().all()
         return
+    # the LSE belongs to the latent, so a call that returns it is not projected
+    request.projected = True
+    with_lse = triton_sparse_mla_fwd(
+        q_nope,
+        q_rope,
+        kv,
+        idx.unsqueeze(1),
+        sm_scale,
+        return_lse=True,
+        value_projection=request,
+    )
+    assert not request.projected
+    assert out.isnan().all()
+    plain = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
+    )
+    assert torch.equal(with_lse[0], plain[0]) and torch.equal(with_lse[1], plain[1])
     run()
     assert request.projected
     graph = torch.cuda.CUDAGraph()
@@ -1010,6 +1022,33 @@ def test_reduce_w_tile_fits_the_devices_shared_memory():
     assert _reduce_block_k(512, 128, 64 << 10) == 256
     assert _reduce_block_k(512, 32, 64 << 10) == 512
     assert _reduce_block_k(192, 128, 16 << 10) == 64
+
+
+def test_reduce_declines_more_splits_than_its_tile_holds():
+    """The reduce holds a [next_pow2(splits), BLOCK_K] tile, so 2049 splits at K 512
+    pass Triton's tensor limit; it takes at most REDUCE_MAX_SPLITS."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        REDUCE_MAX_SPLITS,
+        mla_reduce_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N, T, splits = 16, 512, 128, 2, 2 * REDUCE_MAX_SPLITS
+    w_vc = torch.randn((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.randn((T, splits, H), dtype=torch.float32, device="cuda")
+    acc = torch.randn((T, splits, H, K), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+    assert not reduce_covered(acc, H, w_vc, out, lse_partial=lse)
+    assert not reduce_covered(
+        acc, H, w_vc, out, lse_partial=lse, active_splits=REDUCE_MAX_SPLITS + 1
+    )
+    with pytest.raises(ValueError, match="not covered"):
+        mla_reduce_v_absorb(lse, acc, REDUCE_MAX_SPLITS + 1, w_vc, out)
+    assert reduce_covered(
+        acc, H, w_vc, out, lse_partial=lse, active_splits=REDUCE_MAX_SPLITS
+    )
+    mla_reduce_v_absorb(lse, acc, REDUCE_MAX_SPLITS, w_vc, out)
+    torch.cuda.synchronize()
 
 
 def test_weight_offsets_must_fit_the_kernels_int32_index_math():

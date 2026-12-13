@@ -22,6 +22,8 @@ MAX_TOKENS = 64
 # Rows the merged reduce takes. On MI355X's 16-split plan from 11 rows the reduce
 # then gated mla_v_absorb is as fast or faster cold, so those rows keep the pair.
 REDUCE_MAX_TOKENS = 10
+# The reduce holds one [splits, BLOCK_K] tile; 64 is triton_sparse_mla's most.
+REDUCE_MAX_SPLITS = 64
 
 
 class MlaValueProjection(msgspec.Struct, kw_only=True):
@@ -333,7 +335,8 @@ def reduce_covered(
     active_splits: Optional[int] = None,
 ) -> bool:
     """Coverage of mla_reduce_v_absorb: contiguous bf16 [T, splits, H_padded, K]
-    partials of 1..REDUCE_MAX_TOKENS rows and ``heads`` <= H_padded query heads,
+    partials of 1..REDUCE_MAX_TOKENS rows, 1..REDUCE_MAX_SPLITS of the splits
+    merged, and ``heads`` <= H_padded query heads,
     bf16 w_vc [heads, K, N] (weight_covered), and a bf16 [T, heads, N] contiguous
     out overlapping none of them, every offset within int32."""
     if acc_partial.dim() != 4 or w_vc.dim() != 3 or out.dim() != 3:
@@ -349,7 +352,8 @@ def reduce_covered(
             or lse_partial.device != dev
         ):
             return False
-    if active_splits is not None and not (1 <= active_splits <= kv_splits):
+    active = kv_splits if active_splits is None else active_splits
+    if not 1 <= active <= min(kv_splits, REDUCE_MAX_SPLITS):
         return False
     return (
         acc_partial.dtype == out.dtype == torch.bfloat16

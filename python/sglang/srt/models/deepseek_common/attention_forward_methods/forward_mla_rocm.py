@@ -489,9 +489,8 @@ def _absorbed_v_to_o_proj_input(
 def _mla_value_projection(
     attn: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, rows: int
 ) -> Optional[MlaValueProjection]:
-    """Ask the DSA Triton sparse MLA to merge its split-K reduce with the v absorb
-    (and a K3 monokernel output gate) on a verify batch that rocm_absorb_v_bmm
-    would hand to mla_v_absorb; None where that path does not apply."""
+    """A request for the merged reduce + v absorb (+ monokernel gate) on a verify
+    batch mla_v_absorb covers, else None."""
     from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
     if not _use_aiter_gfx95:
