@@ -2849,6 +2849,28 @@ class Envs:
     # token (0/1 = one program per token). Each program still reduces every local route's full row for its rstd
     # (same bits); at c1 (8 tokens) one program per token leaves most SMs idle.
     SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS = EnvInt(0)
+    # Ergo under all-reduce EP over 8 ranks on sm_107 (VR) with MXFP4 experts: decode and
+    # target-verify steps of at most 8 rows run the routed experts, their output norm, the
+    # weighted sum and the all-reduce (with the shared expert's partial) as one persistent
+    # launch (layers/moe/ergo_persistent_experts.py). Each rank keeps WINDOWS blocks of 32
+    # experts (its own and its ring predecessors') in the kernel's layout besides the
+    # regular expert stack: about 1.1 GB per block and MoE layer. Needs
+    # SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST (the only build in this tree).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS = EnvBool(False)
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS = EnvInt(2)
+    # The persistent experts kernel's control loop: lane-parallel unit indices, the MMA
+    # warp waiting for groups of units and issuing them from one elected lane, a clock64
+    # watchdog. Same units, MMAs and results as the regular loop (not in this tree).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST = EnvBool(False)
+    # Units of a tile the MMA warp waits for before issuing them (1, 2 or 4).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST_GROUP = EnvInt(4)
+    # Units each CTA pulls into L2 ahead of its 8-stage ring on sm_107 (0..248; 0 off).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_L2_AHEAD_SM107 = EnvInt(0)
+    # 1: launch the kernel as a programmatic dependent (PDL) of the router GEMV before it
+    # (barriers, TMEM and bias set up before its griddepcontrol.wait, dependents triggered
+    # once its roles are done, the final units' gains loaded before they wait). 0 off;
+    # same results.
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL = EnvInt(0)
 
     # ===================================================================
     # MiniMax M3

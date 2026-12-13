@@ -30,6 +30,12 @@ from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_persistent_experts import (
+    ErgoPersistentExpertsWeights,
+    ergo_persistent_experts_supported,
+    forward_ergo_persistent_experts,
+    init_ergo_persistent_experts_runtime,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
@@ -144,6 +150,10 @@ class ErgoForCausalLM(nn.Module):
                     raise ValueError(
                         f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
                     )
+                if mod.persistent_experts is not None:
+                    mod.persistent_experts.load_slab(
+                        leaf_name=leaf, experts=weight, first_expert_id=first_id
+                    )
                 seen.update(_load_experts(mod, leaf, weight, first_id))
             else:
                 _load_checkpoint_weight(mod, leaf, weight)
@@ -162,9 +172,22 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        pe_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
+            elif isinstance(module, ErgoMoEFeedForward):
+                if module.persistent_experts is not None:
+                    pe_layers.append(module)
+        for module in pe_layers:
+            module.persistent_experts.finalize(
+                output_norm_scale=module.expert_output_norm.scale.data
+            )
+        if pe_layers:
+            p = get_parallel()
+            init_ergo_persistent_experts_runtime(
+                group=p.attn_tp_group, ep_rank=p.moe_ep_rank
+            )
         self._weights_loaded = True
 
     get_input_embeddings = lambda self: self.model.tok_embeddings
@@ -307,6 +330,27 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
+        self.routed_scaling_factor = c.moe_routed_scaling_factor
+        # Decode / verify steps of <= 8 rows on the persistent experts kernel
+        # (SGLANG_OPT_ERGO_PERSISTENT_EXPERTS); its own window of expert copies.
+        self.persistent_experts = None
+        qm = self.experts.quant_method
+        if (
+            self.allreduce_ep
+            and isinstance(qm, Mxfp4MoEMethod)
+            and not isinstance(qm, Mxfp4OnlineMoEMethod)
+            and ergo_persistent_experts_supported(
+                hidden_size=h,
+                intermediate_size=c.moe_intermediate_size,
+                num_experts=ne,
+                top_k=c.num_experts_per_tok,
+                ep_size=p.moe_ep_size,
+            )
+        ):
+            self.persistent_experts = ErgoPersistentExpertsWeights(
+                rank=p.moe_ep_rank,
+                windows=envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get(),
+            )
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
@@ -354,6 +398,8 @@ class ErgoMoEFeedForward(nn.Module):
             mode.is_decode_or_idle() or mode.is_target_verify()
         )
         n = x.shape[0]
+        if self._use_persistent_experts(x, fb):
+            return self._persistent_experts_forward(x, pack)
         side = None
         if pack and n and _ROUTER_SIDE_STREAM_EP and x.is_cuda:
             tk = self.topk_router if _ROUTER_SIDE_STREAM_EP_TOPK else None
@@ -382,6 +428,31 @@ class ErgoMoEFeedForward(nn.Module):
             sh, routed = buf[:n], buf[n:]
         elif n:
             routed = grp.all_reduce(routed)
+        sh_sc = self.shared_expert_output_norm.scale
+        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
+        return (routed.float() + sh_n.float()).to(x.dtype)
+
+    def _use_persistent_experts(self, x: torch.Tensor, fb) -> bool:
+        if self.persistent_experts is None or not 1 <= x.shape[0] <= 8:
+            return False
+        mode = fb.forward_mode
+        return mode.is_decode() or mode.is_target_verify()
+
+    def _persistent_experts_forward(self, x: torch.Tensor, pack: bool) -> torch.Tensor:
+        # The kernel routes, runs the window experts, normalizes and sums the
+        # routes, and all-reduces them with the shared partial (pack) itself.
+        sh, _ = self.shared_up_proj(x)
+        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False), skip_all_reduce=pack)
+        routed, sh_sum = forward_ergo_persistent_experts(
+            weights=self.persistent_experts,
+            hidden_states=x,
+            router_logits=self.compute_router_logits(x),
+            router_bias=self.router_bias,
+            shared_partial=sh if pack else None,
+            routed_scaling_factor=self.routed_scaling_factor,
+            eps=self.rms_norm_eps,
+        )
+        sh = sh_sum if pack else sh
         sh_sc = self.shared_expert_output_norm.scale
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)
