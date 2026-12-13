@@ -77,6 +77,11 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
                 autotune, "_kernels_take_flashinfer_tactics", return_value=True
             )
         )
+        # The per-rank JSON files, kept on GPUs the managed store doesn't cover;
+        # test_flashinfer_managed_autotune_cache.py has the managed store's joiner.
+        self.enterContext(
+            patch.object(autotune, "_MANAGED_AUTOTUNE_CACHE_SM_MAJORS", ())
+        )
         self.enterContext(
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))
         )

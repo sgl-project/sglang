@@ -109,7 +109,7 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
                 "_MANAGED_AUTOTUNE_CACHE_SM_MAJORS",
                 (torch.cuda.get_device_capability()[0],),
             ),
-            patch.object(autotune, "should_run_flashinfer_autotune", return_value=True),
+            patch.object(autotune, "_supports_flashinfer_autotune", return_value=True),
             # Eligibility has its own cases below.
             patch.object(autotune, "uses_flashinfer_capture_replay", return_value=True),
             patch.object(AutoTuner, "_profile_single_kernel", self._profile),

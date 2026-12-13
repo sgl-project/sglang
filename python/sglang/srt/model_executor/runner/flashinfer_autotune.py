@@ -96,12 +96,13 @@ def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
 
 
 def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
-    """Load persisted per-rank FlashInfer tactics without running a warmup forward.
+    """Serve persisted per-rank FlashInfer tactics without running a warmup forward.
 
     Used when a solo elastic-EP joiner skips the autotune dummy forward to avoid
-    an unmatched NIXL rendezvous; if a matching cache file already exists on
-    disk (for example in a shared cache directory), its tactics are still loaded
-    into ``AutoTuner`` before serving.
+    an unmatched NIXL rendezvous. A process with a managed store attached it
+    before warmup and serves its entries; otherwise a matching per-rank cache
+    file on disk (for example in a shared cache directory) is loaded into
+    ``AutoTuner`` before serving.
     """
     mr = model_runner
     if (
@@ -111,6 +112,15 @@ def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
         )
     ):
         return False
+
+    root = _process_managed_cache_root(mr)
+    if root is not None:
+        logger.info(
+            "Skipping FlashInfer autotune warmup forward on elastic-EP joiner (%s): "
+            "serving the attached managed store.",
+            root,
+        )
+        return True
 
     # Skip TP agreement: tactics affect only numerics, and deterministic inference is excluded above.
     cache_path = flashinfer_autotune_cache_path(mr, create_dir=False)
@@ -345,9 +355,6 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     # Disabled reuse writes a fresh per-run JSON file instead.
     if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
         return False
-    # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
-    if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
-        return False
     platform = get_platform()
     return (
         platform.has_flashinfer
@@ -355,26 +362,17 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     )
 
 
-def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node or several, with or without DP replicas, DP
-    attention or pipeline stages. Elastic EP keeps the per-rank JSON cache.
-
-    Across nodes each rank still keeps its own store, named by its global rank, and
-    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works. Each
-    pipeline stage tunes its own layers over its own TP group, into per-rank stores
-    named by its pp rank; a draft on the last stage tunes into that stage's store."""
-    parallel = get_parallel()
-    return (
-        not parallel.max_ep_size
-        and not parallel.ep_join_rank_offset
-        and get_exec().moe.elastic_ep_backend is None
-    )
-
-
 def flashinfer_managed_autotune_cache_root() -> Path:
     """This rank's store in the parallel layout in scope. Runners attach and tune
     through ``_process_managed_cache_root``, which a draft's narrower scope can't
-    change."""
+    change.
+
+    Across nodes each rank keeps its own store, named by its global rank, and no
+    rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works. Each pipeline
+    stage tunes its own layers over its own TP group, into per-rank stores named by
+    its pp rank; a draft on the last stage tunes into that stage's store. Elastic
+    EP joiners name theirs by their local ranks, so a joiner rank can open the
+    store of the primary rank it mirrors, as with the per-rank JSON files."""
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key = "|".join(
         [
@@ -402,8 +400,10 @@ def flashinfer_managed_autotune_cache_root() -> Path:
         / "managed"
         / cache_key
     )
-    # One writer per store, as with the per-rank JSON files: the ranks agree on
-    # every winner while tuning, and no other rank overwrites it afterwards.
+    # One store per rank, as with the per-rank JSON files: the ranks agree on
+    # every winner while tuning. A rank sharing a store (an elastic EP joiner)
+    # replaces entries whole, since FlashInfer writes each atomically, and a TP
+    # group whose ranks then disagree on an entry re-profiles it together.
     if get_parallel().max_world_size > 1:
         root /= _rank_key()
     return root
@@ -439,9 +439,10 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     if root is None:
         return
     # Else the store would serve tuned tactics to a process that declines them.
+    # A solo elastic EP joiner declines only the tuning forward, not the tactics.
     if not (
-        should_run_flashinfer_autotune(mr)
-        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        _supports_flashinfer_autotune(mr, for_speculative_draft=False)
+        or _supports_flashinfer_autotune(mr, for_speculative_draft=True)
     ):
         return
     from flashinfer import autotune_v2
