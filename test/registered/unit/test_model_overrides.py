@@ -2633,7 +2633,7 @@ class TestErgoServingBundle(CustomTestCase):
         def resolved(is_sm100=True, hf_config=mxfp4, **kw):
             with (
                 patch.object(ergo_module, "get_tokenizer", return_value=tok),
-                override_platform(is_sm100=is_sm100, device_sm=107),
+                override_platform(is_cuda=True, is_sm100=is_sm100, device_sm=107),
             ):
                 sa = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe", **kw)
                 sa.resolve_once()
@@ -2665,7 +2665,7 @@ class TestErgoServingBundle(CustomTestCase):
         def resolved(**kw):
             with (
                 patch.object(ergo_module, "get_tokenizer", return_value=tok),
-                override_platform(is_sm100=True, device_sm=107),
+                override_platform(is_cuda=True, is_sm100=True, device_sm=107),
             ):
                 kw |= {"moe_runner_backend": "flashinfer_mxfp4", "ep_size": 4}
                 sa = ServerArgs(model_path="dummy", **kw)
