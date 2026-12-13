@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -263,7 +264,12 @@ class PrefillAdder:
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
-        self.chunked_req_limit: Optional[int] = None
+        self._chunked_req_held: bool = False
+        self._held_chunked_req: Optional[Req] = None
+        self._held_chunked_min_len: int = 0
+        self._held_chunked_unfinished_paged: int = 0
+        self._chunked_req_hold_release = None
+        self._chunked_req_delayer_negotiated: bool = False
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -349,7 +355,10 @@ class PrefillAdder:
         self.waiting_queue_len = waiting_queue_len
 
     def _admitted_extend_lens(self) -> List[int]:
-        return [req.extend_len for req in self.can_run_list]
+        lens = [req.extend_len for req in self.can_run_list]
+        if self._chunked_req_held:
+            lens.append(self._held_chunked_min_len)
+        return lens
 
     def _tile_admission_metric_key(self) -> str:
         return f"{PREFILL_TILE_BUDGET_MODE}_q_tiles_per_head"
@@ -368,7 +377,7 @@ class PrefillAdder:
         if not _IS_HIP or PREFILL_TILE_BUDGET <= 0:
             return None
 
-        if not self.can_run_list:
+        if not self.can_run_list and not self._chunked_req_held:
             return None
 
         metrics = self._candidate_tile_metrics(candidate_extend_len)
@@ -902,16 +911,184 @@ class PrefillAdder:
             exhausted = self._get_dllm_remain_tokens(req) <= 0
         return AddReqResult.NO_TOKEN if exhausted else AddReqResult.CONTINUE
 
+    def _min_continuation_progress(self, remaining: int) -> int:
+        """Minimum tokens a continuing chunked request must be able to advance
+        while higher-priority waiting requests are admitted ahead of it."""
+        floor = self.logical_page_size
+        if self.strict_chunk_grid or self.windows_retire_behind_checkpoints:
+            floor = max(floor, self.mamba_chunk_grid)
+        if self.kv_shard_granule:
+            floor = max(floor, self.kv_shard_granule)
+        return min(remaining, floor)
+
+    def _negotiate_chunked_delayer(self) -> None:
+        # A mid-chunk rank prefills this pass regardless of the delayer
+        # verdict, so report prefillable=True once and ignore the result.
+        if (
+            self.prefill_delayer_single_pass is not None
+            and not self._chunked_req_delayer_negotiated
+        ):
+            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                local_prefillable=True,
+                running_batch=self.running_batch.batch_size(),
+                max_prefill_bs=self.max_prefill_bs,
+                max_running_requests=self.max_running_requests,
+                waiting_queue_len=self.waiting_queue_len,
+            )
+            self._chunked_req_delayer_negotiated = True
+
+    def hold_chunked_req(self, req: Req) -> bool:
+        """Reserve ``req``'s remaining KV memory and minimum progress floor so
+        higher-priority waiting requests can be admitted before sizing ``req``.
+
+        Returns True when the hold is active (caller must call
+        ``release_chunked_req_hold`` before ``add_chunked_req(req)``). Returns
+        False when there is no room to admit anything ahead of ``req`` or when
+        ``req`` cannot fit its minimum progress now (caller runs
+        ``add_chunked_req(req)`` directly).
+        """
+        if self.dllm_config is not None or self.rem_chunk_tokens is None:
+            return False
+        rem_tokens = self.memory_budget.available_chunk_tokens(self.rem_chunk_tokens)
+        if rem_tokens is None:
+            return False
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if cand_extend_input_len <= 0:
+            return False
+        min_chunk = self._min_continuation_progress(cand_extend_input_len)
+        min_charge = (
+            min_chunk if self.exact_chunk_fill else self.ceil_paged_tokens(min_chunk)
+        )
+        if (
+            min_chunk <= 0
+            or self.rem_chunk_tokens <= min_charge
+            or self.rem_input_tokens <= min_charge
+        ):
+            return False
+        uncapped_limit = self.grid_continuation_limit(rem_tokens, cand_extend_input_len)
+        min_limit = self.grid_continuation_limit(
+            min(rem_tokens, min_chunk), cand_extend_input_len
+        )
+        fit = self.memory_budget.fit_chunk(
+            req,
+            state_slots=self._state_slots_for_req(req),
+            extend_input_len=cand_extend_input_len,
+            max_new_tokens=self._swa_new_tokens(req),
+            chunk_limit=min_limit,
+            chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
+        )
+        if fit is None:
+            return False
+        held_len = self.floor_chunked_tokens(
+            min(cand_extend_input_len, fit), cand_extend_input_len
+        )
+        if held_len <= 0:
+            return False
+        truncated = cand_extend_input_len > held_len
+        request_slot_reserve = self._request_slot_reserve_for_req(
+            req, extend_input_len=held_len
+        )
+        if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
+            state_slots=self._state_slots_for_req(req),
+            request_rows=self._request_rows_for_req(req),
+            paged_input=(
+                self.ceil_paged_tokens(held_len)
+                + self.per_req_token_overhead
+                + request_slot_reserve
+            ),
+            extend_input_len=held_len,
+            max_new_tokens=self._swa_new_tokens(req) if not truncated else 0,
+            chunk_limit=self.rem_chunk_tokens,
+            admitted_chunk_limit=uncapped_limit,
+            cached_tokens=req.prefix_len,
+        ):
+            return False
+        scratch_before = (self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages)
+        if not self._kv_shard_reserve_scratch(
+            prefix_len=req.prefix_len, extend_len=held_len
+        ):
+            return False
+        scratch_after = (self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages)
+
+        self._negotiate_chunked_delayer()
+        held_charge = (
+            held_len if self.exact_chunk_fill else self.ceil_paged_tokens(held_len)
+        )
+        if is_cp_sharded_padded():
+            mem_extend_len = get_cp_sharded_padded_allocation_tokens(
+                held_len, prefix_tokens=req.prefix_len
+            )
+        else:
+            mem_extend_len = self.ceil_paged_tokens(held_len)
+        decode_budget = beam_decode_budget(
+            req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        )
+        release_mem = self.memory_budget.hold_reserve(
+            mem_extend_len,
+            0 if truncated else decode_budget,
+            extra_tokens=(
+                request_slot_reserve
+                + self.per_req_token_overhead
+                - self.logical_page_size
+            ),
+            state_slots=self._state_slots_for_req(req),
+            request_rows=self._request_rows_for_req(req),
+            chunk_limit=self.rem_chunk_tokens,
+            is_chunked_continuation=True,
+            unfinished_input_len=cand_extend_input_len - held_len,
+            deferred_max_new_tokens=decode_budget if truncated else 0,
+            admitted_chunk_limit=uncapped_limit,
+            cached_tokens=req.prefix_len,
+            commit_unfinished=truncated,
+        )
+        self.rem_input_tokens -= held_charge
+        self.rem_chunk_tokens -= held_charge
+        self._chunked_req_held = True
+        self._held_chunked_req = req
+        self._held_chunked_min_len = held_len
+        self._held_chunked_unfinished_paged = (
+            max(
+                0,
+                self._storage_tokens(
+                    len(req.full_untruncated_fill_ids), prefix_tokens=0
+                )
+                - self._storage_tokens(req.prefix_len + held_len, prefix_tokens=0),
+            )
+            if truncated and not self.is_hybrid_swa
+            else 0
+        )
+
+        def _release() -> None:
+            release_mem()
+            self.rem_input_tokens += held_charge
+            self.rem_chunk_tokens += held_charge
+            self.kv_shard_block_bound_pages -= scratch_after[0] - scratch_before[0]
+            self.kv_shard_chunk_pages -= scratch_after[1] - scratch_before[1]
+            self._chunked_req_held = False
+            self._held_chunked_req = None
+            self._held_chunked_min_len = 0
+            self._held_chunked_unfinished_paged = 0
+
+        self._chunked_req_hold_release = _release
+        return True
+
+    def release_chunked_req_hold(self) -> None:
+        """Release the temporary continuation hold before committing ``add_chunked_req``."""
+        release = self._chunked_req_hold_release
+        if release is not None:
+            self._chunked_req_hold_release = None
+            release()
+
     @capacity_decision
-    def add_chunked_req(self, req: Req):
+    def add_chunked_req(self, req: Req, *, commit_unfinished: bool = False):
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. Returned but not added, it waits and closes this pass."""
-        result = self._add_chunked_req(req)
+        result = self._add_chunked_req(req, commit_unfinished=commit_unfinished)
         if result is req and not any(r is req for r in self.can_run_list):
             self.chunked_req_waits = True
         return result
 
-    def _add_chunked_req(self, req: Req):
+    def _add_chunked_req(self, req: Req, *, commit_unfinished: bool = False):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -920,6 +1097,14 @@ class PrefillAdder:
             )
             if _rem_tokens is None:
                 return req
+            if self.kv_shard_scratch_spec is not None:
+                scratch_rem = (
+                    self.kv_shard_scratch_spec.chunk_tokens // self.kv_shard_granule
+                    - self.kv_shard_chunk_pages
+                ) * self.kv_shard_granule
+                _rem_tokens = min(_rem_tokens, scratch_rem)
+                if _rem_tokens <= 0:
+                    return req
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
                 prefix_len = req.prefix_len
@@ -934,25 +1119,7 @@ class PrefillAdder:
                 # Otherwise the chunk itself is shorter than one aligned step;
                 # take it unaligned to make progress.
 
-        # A mid-chunk rank prefills this pass regardless of the delayer
-        # verdict, so report prefillable=True and ignore the result.
-        if self.prefill_delayer_single_pass is not None:
-            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
-                local_prefillable=True,
-                running_batch=self.running_batch.batch_size(),
-                max_prefill_bs=self.max_prefill_bs,
-                max_running_requests=self.max_running_requests,
-                waiting_queue_len=self.waiting_queue_len,
-            )
-
-        if self.chunked_req_limit is not None:
-            assert self.chunked_req_limit > 0
-            limit = self.chunked_req_limit
-            if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
-                # A cut below the grid waits: the room kept for shorter
-                # requests must leave the continuation one grid unit.
-                limit = max(limit, self.mamba_chunk_grid)
-            _rem_tokens = min(_rem_tokens, limit)
+        self._negotiate_chunked_delayer()
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
@@ -971,10 +1138,28 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
-        truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if _IS_HIP and PREFILL_TILE_BUDGET > 0 and self.can_run_list:
+            # Cap the chunk so the combined batch with ahead waiters stays in budget.
+            other_lens = self._admitted_extend_lens()
+            metric_key = self._tile_admission_metric_key()
+            align = (
+                math.lcm(self.page_size, self.mamba_chunk_grid)
+                if self.mamba_chunk_grid > 1
+                else self.page_size
+            )
+            min_len = self._min_continuation_progress(cand_extend_input_len)
+            while new_len > min_len:
+                metrics = estimate_prefill_extend_tile_metrics(
+                    [*other_lens, int(new_len)],
+                    block_m=self.prefill_tile_block_m,
+                )
+                if int(metrics.get(metric_key) or 0) <= PREFILL_TILE_BUDGET:
+                    break
+                new_len = max(min_len, (new_len - 1) // align * align)
+        truncated = cand_extend_input_len > new_len
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return req
@@ -1005,7 +1190,7 @@ class PrefillAdder:
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
-        self.can_run_list.append(req)
+        self.can_run_list.insert(0, req)
         self._update_prefill_budget(
             prefix_tokens,
             req.extend_len,
@@ -1023,9 +1208,7 @@ class PrefillAdder:
                 self._admitted_decode_tokens(req) if truncated else 0
             ),
             admitted_chunk_limit=_rem_tokens,
-            # Under a chunk cap, requests are admitted after a chunk cut short;
-            # holding its rest and decode keeps them off the KV later passes need.
-            commit_unfinished=truncated and self.chunked_req_limit is not None,
+            commit_unfinished=truncated and commit_unfinished,
         )
 
         # Return if chunked prefill not finished
@@ -1049,7 +1232,8 @@ class PrefillAdder:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
     def _decode_projection(self, req: Req) -> DecodeProjection:
-        running, admitted = self._running_reqs(), [*self.can_run_list, req]
+        held = [self._held_chunked_req] if self._held_chunked_req is not None else []
+        running, admitted = self._running_reqs(), [*held, *self.can_run_list, req]
         # Paths are read fresh for each candidate: an earlier candidate's
         # match may have split a node on a running path.
         return DecodeProjection(
@@ -1067,7 +1251,8 @@ class PrefillAdder:
             self._running_decode_tokens = self._exact_tokens(
                 running
             ) + self._estimated_tokens(running, running=True)
-        admitted = [*self.can_run_list, req]
+        held = [self._held_chunked_req] if self._held_chunked_req is not None else []
+        admitted = [*held, *self.can_run_list, req]
         return DecodeProjection.at_once(
             self._running_decode_tokens
             + self._exact_tokens(admitted)
@@ -1079,11 +1264,14 @@ class PrefillAdder:
 
     def _paged_input(self, req: Req) -> int:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
-        its overhead and slot reserve, and each admitted chunk's rest."""
-        rests = sum(
-            self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.can_run_list
-            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
+        its overhead and slot reserve, and each admitted or held chunk's rest."""
+        rests = (
+            sum(
+                self._storage_tokens(rest, prefix_tokens=r.extend_end)
+                for r in self.can_run_list
+                if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
+            )
+            + self._held_chunked_unfinished_paged
         )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         return (
@@ -1188,13 +1376,19 @@ class PrefillAdder:
 
     def batch_is_full_after_rejection(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
-        return bool(self.can_run_list) or not self.running_batch.is_empty()
+        return (
+            bool(self.can_run_list)
+            or self._chunked_req_held
+            or not self.running_batch.is_empty()
+        )
 
     @capacity_decision
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
-        if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+        if (x := self.prefill_max_requests) is not None and (
+            len(self.can_run_list) + int(self._chunked_req_held) >= x
+        ):
             return AddReqResult.OTHER
 
         if self.chunked_req_waits:
@@ -1244,6 +1438,8 @@ class PrefillAdder:
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
+            scratch_mark = None
+            committed = False
             if self.kv_shard_scratch_spec is not None:
                 scratch_mark = (
                     self.kv_shard_block_bound_pages,
@@ -1255,123 +1451,133 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            if req.needs_host_load_back():
-                load_max_new = min(max_new, admission.max_new_tokens)
-                # Reclaim can write back device victims and evict host leaves.
-                # Pin the selected host/aux match until load-back owns its locks.
-                with (
-                    self._lock_node(req.best_match_node, lock_host=True)
-                    if isinstance(self.tree_cache, UnifiedRadixCache)
-                    else nullcontext()
-                ):
-                    full_load_tokens = req.host_hit_length
-                    if (
-                        self.memory_budget.load_back_needs_full_tokens
-                        and isinstance(self.tree_cache, UnifiedRadixCache)
-                        and self.tree_cache.buffer_pipeline is None
-                        and not (
-                            self.tree_cache.linker is not None
-                            and self.tree_cache.linker.has_hit(req.rid)
-                        )
+            try:
+                if req.needs_host_load_back():
+                    load_max_new = min(max_new, admission.max_new_tokens)
+                    # Reclaim can write back device victims and evict host leaves.
+                    # Pin the selected host/aux match until load-back owns its locks.
+                    with (
+                        self._lock_node(req.best_match_node, lock_host=True)
+                        if isinstance(self.tree_cache, UnifiedRadixCache)
+                        else nullcontext()
                     ):
-                        full_load_tokens = self.tree_cache.full_load_back_tokens(
-                            req.best_match_node
-                        )
-                    load_budget = dict(
-                        state_slots=state_slots,
-                        request_rows=self._request_rows_for_req(req),
-                        full_tokens=(
-                            full_load_tokens
-                            + admission.extend_len
-                            + load_max_new
-                            + self.page_size
-                        ),
-                        extend_input_len=admission.extend_len,
-                        max_new_tokens=load_max_new,
-                        window_host_hit_lengths=req.window_host_hit_lengths,
-                        chunk_limit=admission.chunk_limit,
-                    )
-                    if not self.memory_budget.prepare_load_back(**load_budget):
-                        self._defer_staged_for_capacity_if_idle(
-                            req, pool="load_back_budget"
-                        )
-                        return AddReqResult.NO_TOKEN
-                    promised_host_hit = req.host_hit_length
-                    with self.memory_budget.load_back_scope(**load_budget):
-                        loaded = self.tree_cache.init_load_back(
-                            InitLoadBackParams(
-                                best_match_node=req.best_match_node,
-                                host_hit_length=req.host_hit_length,
-                                req=req,
+                        full_load_tokens = req.host_hit_length
+                        if (
+                            self.memory_budget.load_back_needs_full_tokens
+                            and isinstance(self.tree_cache, UnifiedRadixCache)
+                            and self.tree_cache.buffer_pipeline is None
+                            and not (
+                                self.tree_cache.linker is not None
+                                and self.tree_cache.linker.has_hit(req.rid)
                             )
+                        ):
+                            full_load_tokens = self.tree_cache.full_load_back_tokens(
+                                req.best_match_node
+                            )
+                        load_budget = dict(
+                            state_slots=state_slots,
+                            request_rows=self._request_rows_for_req(req),
+                            full_tokens=(
+                                full_load_tokens
+                                + admission.extend_len
+                                + load_max_new
+                                + self.page_size
+                            ),
+                            extend_input_len=admission.extend_len,
+                            max_new_tokens=load_max_new,
+                            window_host_hit_lengths=req.window_host_hit_lengths,
+                            chunk_limit=admission.chunk_limit,
                         )
-                if loaded is None:
-                    return AddReqResult.OTHER
-                req.host_loaded_length, req.last_node = loaded
-                state_slots = self._state_slots_for_req(req)
-                if 0 < req.host_loaded_length < promised_host_hit:
-                    raise RuntimeError(
-                        "HiCache load-back must commit all promised FULL tokens or none: "
-                        f"req={req.rid} promised={promised_host_hit} "
-                        f"loaded={req.host_loaded_length}"
-                    )
-                if req.host_loaded_length > promised_host_hit:
-                    # A load can expose resident FULL behind host-only aux state; its
-                    # H2D is queued, so keep the approved budget and shrink the work.
-                    prefix_len = req.prefix_len + req.host_loaded_length
-                    extend_len = admission.extend_len
-                    if self.dllm_config is None:
-                        extend_len = min(
-                            extend_len, len(req.full_untruncated_fill_ids) - prefix_len
+                        if not self.memory_budget.prepare_load_back(**load_budget):
+                            self._defer_staged_for_capacity_if_idle(
+                                req, pool="load_back_budget"
+                            )
+                            return AddReqResult.NO_TOKEN
+                        promised_host_hit = req.host_hit_length
+                        with self.memory_budget.load_back_scope(**load_budget):
+                            loaded = self.tree_cache.init_load_back(
+                                InitLoadBackParams(
+                                    best_match_node=req.best_match_node,
+                                    host_hit_length=req.host_hit_length,
+                                    req=req,
+                                )
+                            )
+                    if loaded is None:
+                        return AddReqResult.OTHER
+                    req.host_loaded_length, req.last_node = loaded
+                    state_slots = self._state_slots_for_req(req)
+                    if 0 < req.host_loaded_length < promised_host_hit:
+                        raise RuntimeError(
+                            "HiCache load-back must commit all promised FULL tokens or none: "
+                            f"req={req.rid} promised={promised_host_hit} "
+                            f"loaded={req.host_loaded_length}"
                         )
-                    is_chunked = admission.is_chunked and (
-                        prefix_len + extend_len < len(req.full_untruncated_fill_ids)
-                    )
-                    max_new_tokens = admission.max_new_tokens
-                    if admission.is_chunked and not is_chunked:
-                        max_new_tokens = min(
-                            req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
+                    if req.host_loaded_length > promised_host_hit:
+                        # A load can expose resident FULL behind host-only aux state; its
+                        # H2D is queued, so keep the approved budget and shrink the work.
+                        prefix_len = req.prefix_len + req.host_loaded_length
+                        extend_len = admission.extend_len
+                        if self.dllm_config is None:
+                            extend_len = min(
+                                extend_len,
+                                len(req.full_untruncated_fill_ids) - prefix_len,
+                            )
+                        is_chunked = admission.is_chunked and (
+                            prefix_len + extend_len < len(req.full_untruncated_fill_ids)
                         )
-                    admission = _PrefillAdmission(
-                        prefix_len,
-                        extend_len,
-                        max_new_tokens,
-                        is_chunked,
-                        self._replay_len(req, prefix_len),
-                        admission.chunk_limit,
-                    )
-                elif req.host_loaded_length < promised_host_hit:
-                    # No FULL was loaded; recomputation may no longer fit.
-                    admission = self._select_prefill_admission(
-                        req,
-                        total_tokens=total_tokens,
-                        state_slots=state_slots,
-                        host_hit_length=0,
-                        window_host_hit_lengths={},
-                        truncation_align_size=truncation_align_size,
-                        has_chunked_req=has_chunked_req,
-                    )
-                    if isinstance(admission, AddReqResult):
-                        return admission
-                req.prefix_len += req.host_loaded_length
-                if self.tree_cache.load_back_is_cache_owned():
-                    req.kv.protect_prefix(req.prefix_len)
+                        max_new_tokens = admission.max_new_tokens
+                        if admission.is_chunked and not is_chunked:
+                            max_new_tokens = min(
+                                req.sampling_params.max_new_tokens,
+                                CLIP_MAX_NEW_TOKENS,
+                            )
+                        admission = _PrefillAdmission(
+                            prefix_len,
+                            extend_len,
+                            max_new_tokens,
+                            is_chunked,
+                            self._replay_len(req, prefix_len),
+                            admission.chunk_limit,
+                        )
+                    elif req.host_loaded_length < promised_host_hit:
+                        # No FULL was loaded; recomputation may no longer fit.
+                        admission = self._select_prefill_admission(
+                            req,
+                            total_tokens=total_tokens,
+                            state_slots=state_slots,
+                            host_hit_length=0,
+                            window_host_hit_lengths={},
+                            truncation_align_size=truncation_align_size,
+                            has_chunked_req=has_chunked_req,
+                        )
+                        if isinstance(admission, AddReqResult):
+                            return admission
+                    req.prefix_len += req.host_loaded_length
+                    if self.tree_cache.load_back_is_cache_owned():
+                        req.kv.protect_prefix(req.prefix_len)
 
-            if (
-                self.kv_shard_scratch_spec is not None
-                and (admission.prefix_len, admission.extend_len) != reserved_for
-            ):
-                # No FULL was loaded (sharded trees have no aux components),
-                # so deferring here leaves no H2D without its consumer.
-                self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
-                    scratch_mark
-                )
-                if not self._kv_shard_reserve_scratch(
-                    prefix_len=admission.prefix_len, extend_len=admission.extend_len
+                if (
+                    self.kv_shard_scratch_spec is not None
+                    and (admission.prefix_len, admission.extend_len) != reserved_for
                 ):
-                    return AddReqResult.OTHER
+                    # No FULL was loaded (sharded trees have no aux components),
+                    # so deferring here leaves no H2D without its consumer.
+                    self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
+                        scratch_mark
+                    )
+                    if not self._kv_shard_reserve_scratch(
+                        prefix_len=admission.prefix_len,
+                        extend_len=admission.extend_len,
+                    ):
+                        return AddReqResult.OTHER
 
-            self._commit_prefill_admission(req, admission, state_slots)
+                self._commit_prefill_admission(req, admission, state_slots)
+                committed = True
+            finally:
+                if not committed and scratch_mark is not None:
+                    self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
+                        scratch_mark
+                    )
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
