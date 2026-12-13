@@ -1670,6 +1670,21 @@ class Envs:
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
     # otherwise --kv-cache-dtype for both sub-pools.
     SGLANG_OPT_SWA_KV_CACHE_DTYPE = EnvStr("")
+    # InferenceX Ergo precision policy (docs/MODELS.md ae803c9): the attention query is
+    # BF16 only, in decode, verify and prefill/extend, whatever the KV dtype (FP8 E4M3
+    # global K/V stays allowed, the sliding window stays BF16). trtllm_mha hands every
+    # attention kernel a BF16 Q next to FP8 or BF16 K/V. STRICT (default on): raise if
+    # any trtllm_mha attention call would receive a Q that is not in the model dtype,
+    # and at start-up if a configuration would plan one (native FP4 KV on trtllm-gen,
+    # FP8 fmha_v2 prefill on SM90/SM120).
+    SGLANG_ATTN_Q_BF16_STRICT = EnvBool(True)
+    # BF16 Q over FP8 K/V on trtllm-gen's generation kernels (decode, verify incl.
+    # ragged, the mixed-prefill tail, generation-kernel prefill): "k_only" (default: K
+    # converted to BF16 in SMEM for the BF16 BMM1, the softmax P quantized to FP8 E4M3
+    # for the FP8 BMM2 with the FP8 V; Q stays BF16; FP8 P is allowed by the policy
+    # ruling of 12-11) or "separate_kv" (FlashInfer's own default: K and V converted to
+    # BF16 in SMEM, BF16 P).
+    SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM = EnvStr("k_only")
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page

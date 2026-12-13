@@ -139,6 +139,11 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
             )
         )
         if native_fp4:
+            # Native FP4 KV takes an FP8 query: only allowed with the BF16-Q
+            # policy off.
+            stack.enter_context(
+                trtllm_mha_backend.envs.SGLANG_ATTN_Q_BF16_STRICT.override(False)
+            )
             stack.enter_context(
                 patch.object(
                     trtllm_mha_backend,
