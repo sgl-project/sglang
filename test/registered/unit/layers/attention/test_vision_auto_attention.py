@@ -593,7 +593,9 @@ def test_implicit_offsets_probe_the_segments_kernels_resolve(
     )
 
 
-def test_an_edge_out_of_memory_keeps_the_default_and_the_request(stubbed, monkeypatch):
+def test_an_edge_out_of_memory_keeps_the_default_and_the_request(
+    stubbed, tmp_path, monkeypatch
+):
     """A first forward's own bucket is timed on synthetic inputs inside the
     out-of-memory guard: an edge probe that cannot be allocated leaves the
     default in place instead of failing the request, and the forward's own
@@ -608,11 +610,23 @@ def test_an_edge_out_of_memory_keeps_the_default_and_the_request(stubbed, monkey
     monkeypatch.setattr(
         vision_auto, "_synthetic_call", short_of_memory_at_the_lower_edge
     )
-    layer = _auto()
-    call = _call([1936] * 4)
-    layer.forward(**call)
-    assert _chosen(layer, call).best == "default"
-    assert stubbed and all(keywords["q"] is not call["q"] for _, keywords in stubbed)
+    monkeypatch.setattr(vision_auto, "_software_stack", lambda: {"gpu": "stub"})
+    with envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.override(str(tmp_path)):
+        vision_auto._disk_cache.cache_clear()
+        layer = _auto()
+        call = _call([1936] * 4)
+        layer.forward(**call)
+        assert _chosen(layer, call).best == "default"
+        assert stubbed and all(
+            keywords["q"] is not call["q"] for _, keywords in stubbed
+        )
+
+        # The next forward flushes the first forward's measurements to disk.
+        layer.forward(**call)
+        key = layer._bucket_key(dict(call))
+        decisions, pending = vision_auto._disk_cache().load(layer._layer_shape)
+        assert key not in decisions
+        assert key in pending
 
 
 def test_a_failed_cudnn_probe_releases_its_workspace(monkeypatch):

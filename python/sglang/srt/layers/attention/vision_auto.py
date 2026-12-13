@@ -122,6 +122,8 @@ class _LayerShapeState(msgspec.Struct):
     calls: dict[int, int] = {}
     # segment lengths some kernel has run at this layer shape
     timed_lengths: set[int] = set()
+    # Only completed probes can replace pending buckets on disk.
+    measured: dict[tuple, _Decision] = {}
 
 
 # bucket key -> decision
@@ -416,13 +418,8 @@ class VisionAutoAttention(nn.Module):
             state.calls[group] = state.calls.get(group, 0) + 1
             return
         state.calls_per_forward = min(state.calls.values())
-        _disk_cache().record(
-            decisions={
-                key: decision
-                for key, decision in _DECISIONS.items()
-                if key[0] is self._layer_shape
-            }
-        )
+        _disk_cache().record(decisions=state.measured)
+        state.measured.clear()
 
     def _measurable(self, call: dict) -> bool:
         q = call["q"]
@@ -622,6 +619,7 @@ class VisionAutoAttention(nn.Module):
             required_calls=required_calls,
         )
         _DECISIONS[key] = decision
+        state.measured[key] = decision
         logger.info(
             "vision attention auto: %s for %s, timed in %.2fs (%s)",
             _describe_decision(decision),
