@@ -393,6 +393,34 @@ class TestHeadParallel(CustomTestCase):
         )
 
 
+class TestPeerEmbeddingSupport(CustomTestCase):
+    """SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2 serves even, unpadded fp32 vocab
+    shards of the TP group only."""
+
+    def _embedding(self, rank=1, tp=4, per=8, vocab=32, added=0, dtype=torch.float32):
+        indices = SimpleNamespace(
+            num_added_elements=added,
+            org_vocab_start_index=rank * per,
+            org_vocab_end_index=(rank + 1) * per,
+        )
+        return SimpleNamespace(
+            tp_size=tp,
+            weight=torch.empty(per, 4, dtype=dtype),
+            use_attn_tp_group=False,
+            shard_indices=indices,
+            num_embeddings_per_partition=per,
+            org_vocab_size=vocab,
+        )
+
+    def test_reasons(self):
+        from sglang.srt.layers.communication.ergo_peer_embedding import PeerEmbedding
+
+        group = SimpleNamespace(world_size=4, rank_in_group=1)
+        self.assertIsNone(PeerEmbedding.supported(self._embedding(), group))
+        for kw in ({"vocab": 30}, {"added": 2}, {"dtype": torch.bfloat16}, {"tp": 2}):
+            self.assertIsNotNone(PeerEmbedding.supported(self._embedding(**kw), group))
+
+
 class TestPrefillSeqShardDecision(CustomTestCase):
     def _decide(self, mode, num_tokens, min_tokens=512):
         group = SimpleNamespace(world_size=4, rank_in_group=1)

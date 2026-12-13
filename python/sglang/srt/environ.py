@@ -3156,6 +3156,12 @@ class Envs:
     # bytes). wqkv is bitexact; wo's TP sum becomes the GEMM's own fp32
     # accumulation. "peer" or "" (off).
     SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN = EnvStr("")
+    # Extend embedding without the fp32 all-reduce of [tokens, hidden]: 2 = each
+    # rank reads its rows (its sequence-parallel rows, or every row of a
+    # replicated extend) from the owning rank's vocab shard over NVLink (the
+    # shards move into a symmetric allocation after loading; no collective per
+    # pass; bit-identical). 0 = off.
+    SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER = EnvInt(0)
 
     # ===================================================================
     # Symmetric memory

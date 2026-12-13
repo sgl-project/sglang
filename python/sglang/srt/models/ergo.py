@@ -136,12 +136,14 @@ class ErgoModel(nn.Module):
             w = self.layers[0].attention
             n, k = w.wqkv.weight.shape[0], w.wo.weight.shape[1]
             _sp.init_head_parallel_peer(n, k, w.wqkv.weight.dtype)
+        # SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2: set after loading.
+        self.peer_embedding = None
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         n = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
         sp = self._seq_shard(forward_batch, n)
-        res = self._embed(input_ids, input_embeds, sp)
+        res = self._embed(input_ids, input_embeds, forward_batch, sp)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         aux = []
@@ -162,11 +164,50 @@ class ErgoModel(nn.Module):
             return None
         return _sp.prefill_seq_shard(forward_batch, num_tokens, self.config.hidden_size)
 
-    def _embed(self, input_ids, input_embeds, sp) -> torch.Tensor:
+    def _embed(self, input_ids, input_embeds, forward_batch, sp) -> torch.Tensor:
         """The fp32 residual stream's first rows: this rank's rows under `sp`,
         else every token."""
+        pe = self.peer_embedding
+        if (
+            pe is not None
+            and input_embeds is None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Each row read from the owning rank's vocab shard: no all-reduce.
+            if sp is not None:
+                return pe.rows(input_ids, sp.first_row, sp.num_real_rows, sp.rows)
+            return pe.rows(input_ids, 0, n := input_ids.shape[0], n)
         x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
         return x.float() if sp is None else sp.shard(x.float())
+
+    def setup_peer_embedding(self) -> None:
+        """SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2: move the vocab shards into a
+        symmetric allocation of the TP group (a collective; every rank calls it
+        after loading)."""
+        from sglang.srt.layers.communication.ergo_peer_embedding import PeerEmbedding
+
+        if is_dp_attention_enabled():
+            return
+        coordinator = get_parallel().tp_group
+        reason = PeerEmbedding.supported(self.tok_embeddings, coordinator)
+        if reason is not None:
+            # Same answer on every rank: the shards are even or not everywhere.
+            logger.warning(
+                "SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2: %s; the extend embedding "
+                "keeps the all-reduce.",
+                reason,
+            )
+            return
+        self.peer_embedding = PeerEmbedding(self.tok_embeddings, coordinator)
+        if coordinator.rank_in_group == 0:
+            logger.info(
+                "Ergo extend embedding reads rows from the owning rank's vocab shard "
+                "(SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2): %d x %d fp32 per rank "
+                "symmetric",
+                self.peer_embedding.rows_per_shard,
+                self.peer_embedding.hidden,
+            )
 
 
 class ErgoForCausalLM(nn.Module):
@@ -231,6 +272,10 @@ class ErgoForCausalLM(nn.Module):
                     f"Missing Ergo weights (r={p.tp_rank}): {missing[:10]}"
                 )
         self.post_load_weights()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if _embed_gather_mode() == 2 and self.model.peer_embedding is None:
+            self.model.setup_peer_embedding()
 
     def post_load_weights(self) -> None:
         for layer in self.model.layers:
@@ -1074,6 +1119,15 @@ class ErgoResidual(nn.Module):
         hi = sig * torch.sqrt(2.0 * torch.exp(-s) + torch.exp(-2.0 * s))
         rc = torch.where(s < 1.0, torch.sqrt(1.0 - sig * sig), hi)
         self.residual_coefficient.copy_(rc)
+
+
+def _embed_gather_mode() -> int:
+    """SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER, checked: 0 (the embedding's
+    all-reduce) or 2 (extend rows read from the owning rank's shard)."""
+    mode = envs.SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER.get()
+    if mode not in (0, 2):
+        raise ValueError(f"SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER={mode}: 0 or 2")
+    return mode
 
 
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
