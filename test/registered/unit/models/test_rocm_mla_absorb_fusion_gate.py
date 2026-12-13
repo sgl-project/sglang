@@ -493,5 +493,6 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             want = absorbed if gate is None else absorbed * torch.sigmoid(gate)
             self.assertTrue(torch.equal(got, want))
 
+
 if __name__ == "__main__":
     unittest.main()
