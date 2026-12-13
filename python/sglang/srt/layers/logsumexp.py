@@ -35,11 +35,18 @@ def _accumulate_block_lse(x, m_i, l_i):
     Shared by both kernels so their (max, log_sum) outputs are bitwise
     identical by construction.
     """
-    x_bits = x.to(tl.uint32, bitcast=True)
-    has_nan = tl.max(((x_bits & 0x7FFFFFFF) > 0x7F800000).to(tl.int32)) > 0
-    m_blk = tl.where(has_nan, float("nan"), tl.max(x))
-    l_blk = tl.sum(tl.exp(x - m_blk))
-    l_blk = tl.where((m_blk == float("inf")) | (m_blk == float("-inf")), 1.0, l_blk)
+    m_blk = tl.max(x)
+    if (m_blk == float("inf")) | (m_blk == float("-inf")):
+        # Finite blocks cannot produce l_blk = NaN without an input NaN, so
+        # only the rare +/-inf block branch needs the explicit bitmask scan.
+        x_bits = x.to(tl.uint32, bitcast=True)
+        has_nan = tl.max(((x_bits & 0x7FFFFFFF) > 0x7F800000).to(tl.int32)) > 0
+        m_blk = tl.where(has_nan, float("nan"), m_blk)
+        l_blk = tl.where(has_nan, float("nan"), 1.0)
+    else:
+        l_blk = tl.sum(tl.exp(x - m_blk))
+        has_nan = l_blk != l_blk
+        m_blk = tl.where(has_nan, float("nan"), m_blk)
     m_i, l_i = _combine_lse(m_i, l_i, m_blk, l_blk)
     return m_i, l_i, m_blk, has_nan
 
@@ -122,21 +129,16 @@ def _fpval_to_key(x):
     """fp32 bits (as uint32) -> unsigned key with float order.
 
     The standard sign-flip transform, specialized to 32-bit from
-    kernels.ops.moe.gate_topk's generic helpers.
+    kernels.ops.moe.gate_topk's generic helpers. Normalizes -0.0 to +0.0
+    so both zeros share a single ranking key and break ties by lowest index.
     """
+    x = tl.where(x == 0x80000000, 0, x)
     return x ^ tl.where((x & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000)
 
 
 @triton.jit
 def _key_to_fpval(x):
     return x ^ tl.where((x & 0x80000000) == 0, 0xFFFFFFFF, 0x80000000)
-
-
-@triton.jit
-def _pack_bits_key(bits, idxs):
-    """Pack raw fp32 uint32 bits + int32 index into an order-encoding int64 key."""
-    sortable = _fpval_to_key(bits)
-    return (sortable.to(tl.int64) << 31) | (2147483647 - idxs).to(tl.int64)
 
 
 @triton.jit
@@ -152,7 +154,8 @@ def _pack_key(vals, idxs):
     (-inf, sentinel) candidates lose against everything, including genuine
     -inf lanes.
     """
-    return _pack_bits_key(vals.to(tl.uint32, bitcast=True), idxs)
+    sortable = _fpval_to_key(vals.to(tl.uint32, bitcast=True))
+    return (sortable.to(tl.int64) << 31) | (2147483647 - idxs).to(tl.int64)
 
 
 @triton.jit
@@ -164,6 +167,22 @@ def _unpack_val(keys):
 @triton.jit
 def _unpack_idx(keys):
     return 2147483647 - (keys & 0x7FFFFFFF).to(tl.int32)
+
+
+@triton.jit
+def _merge_topk(run_keys, cand_keys, kth_key, slots, K: tl.constexpr):
+    """Merge a sorted-candidate batch into the running top-K register vector."""
+    go = tl.max(cand_keys) > kth_key
+    if go:
+        # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
+        # top-K_PAD of the union (both inputs sorted descending, keys
+        # distinct), then re-sort. Compare-exchange networks only; no
+        # reductions.
+        cand_sorted = tl.sort(cand_keys, descending=True)
+        merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
+        run_keys = tl.sort(merged, descending=True)
+        kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
+    return go, run_keys, kth_key
 
 
 @triton.jit
@@ -196,8 +215,7 @@ def _row_logsumexp_topk_kernel(
         tl.full((K_PAD,), float("-inf"), tl.float32),
         tl.full((K_PAD,), 2147483647, tl.int32),
     )
-    sentinel_key = tl.min(run_keys)
-    kth_key = sentinel_key
+    kth_key = tl.min(run_keys)
 
     for start in range(0, num_cols, BLOCK_N):
         offs = start + tl.arange(0, BLOCK_N)
@@ -224,32 +242,47 @@ def _row_logsumexp_topk_kernel(
         avail2 = i2 < num_cols
         go = (start == 0) | (m_blk > _unpack_val(kth_key)) | has_nan
         if go:
-            x_bits2 = tl.reshape(x, (K_PAD, SEG)).to(tl.uint32, bitcast=True)
-            is_nan2 = (x_bits2 & 0x7FFFFFFF) > 0x7F800000
-            # Canonicalize all NaNs (+NaN/-NaN/sNaN) to +qNaN (0x7FC00000) so
-            # every NaN ranks above +inf and matches torch.topk priority.
-            canon_bits2 = tl.where(
-                is_nan2, tl.full(x_bits2.shape, 0x7FC00000, tl.uint32), x_bits2
-            )
-            keys2 = _pack_bits_key(canon_bits2, i2)
-            while go:
-                ka2 = tl.where(avail2, keys2, sentinel_key)
-                cand_keys = tl.max(ka2, axis=1)
-                # Surfaced lanes are distinct int64 keys and spent either way:
-                # winners enter the running top-K and losers lost against a set
-                # that only ever improves, so neither can matter again.
-                avail2 = avail2 & (ka2 != cand_keys[:, None])
+            if has_nan:
+                x_bits2 = tl.reshape(x, (K_PAD, SEG)).to(tl.uint32, bitcast=True)
+                is_nan2 = (x_bits2 & 0x7FFFFFFF) > 0x7F800000
+                # Canonicalize all NaNs (+NaN/-NaN/sNaN) to +qNaN (0x7FC00000)
+                # and rank 32-bit unsigned keys so NaN > +inf without NaN == NaN
+                # misses or full-tile int64 reductions.
+                canon_bits2 = tl.where(
+                    is_nan2, tl.full(x_bits2.shape, 0x7FC00000, tl.uint32), x_bits2
+                )
+                sort2 = _fpval_to_key(canon_bits2)
+                # 0x007FFFFF is _fpval_to_key(-inf), matching the finite path's
+                # float("-inf") fill so empty masked segments unpack to -inf.
+                empty_sort = tl.full(sort2.shape, 0x007FFFFF, tl.uint32)
+                while go:
+                    sa2 = tl.where(avail2, sort2, empty_sort)
+                    cand_sort = tl.max(sa2, axis=1)
+                    attain = avail2 & (sa2 == cand_sort[:, None])
+                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
+                    avail2 = avail2 & (i2 != cand_idxs[:, None])
 
-                go = tl.max(cand_keys) > kth_key
-                if go:
-                    # Sorted-sequence merge: max(A, reverse(B)) holds exactly
-                    # the top-K_PAD of the union (both inputs sorted descending,
-                    # keys distinct), then re-sort. Compare-exchange networks
-                    # only; no reductions.
-                    cand_sorted = tl.sort(cand_keys, descending=True)
-                    merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
-                    run_keys = tl.sort(merged, descending=True)
-                    kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
+                    cand_vals = _key_to_fpval(cand_sort).to(tl.float32, bitcast=True)
+                    cand_keys = _pack_key(cand_vals, cand_idxs)
+                    go, run_keys, kth_key = _merge_topk(
+                        run_keys, cand_keys, kth_key, slots, K
+                    )
+            else:
+                x2 = tl.reshape(x, (K_PAD, SEG))
+                while go:
+                    xa2 = tl.where(avail2, x2, float("-inf"))
+                    cand_vals = tl.max(xa2, axis=1)
+                    attain = avail2 & (xa2 == cand_vals[:, None])
+                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
+                    # Surfaced lanes are spent either way: winners enter the running
+                    # top-K and losers lost against a set that only ever improves,
+                    # so neither can matter again.
+                    avail2 = avail2 & (i2 != cand_idxs[:, None])
+
+                    cand_keys = _pack_key(cand_vals, cand_idxs)
+                    go, run_keys, kth_key = _merge_topk(
+                        run_keys, cand_keys, kth_key, slots, K
+                    )
 
     tl.store(out_max_ptr + row, m_i)
     tl.store(out_log_sum_ptr + row, tl.log(l_i))

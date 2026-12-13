@@ -307,6 +307,20 @@ class TestFastInputLogprobs(CustomTestCase):
         _, _, _, got_i = row_logsumexp_topk(logits, 3)
         self.assertEqual(got_i[0].tolist(), [3, 7, 500])
 
+        # -0.0 and +0.0 must share the same ranking key both within a segment
+        # and across segments/blocks, breaking ties by lowest index.
+        signed_zeros = torch.tensor([[-0.0, 0.0, -1.0, -2.0]], device="cuda")
+        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 1)
+        self.assertEqual(got_i[0].tolist(), [0])
+        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 2)
+        self.assertEqual(got_i[0].tolist(), [0, 1])
+
+        cross_seg = torch.full((1, 20000), -1.0, device="cuda")
+        cross_seg[0, 10] = -0.0
+        cross_seg[0, 17000] = 0.0
+        _, _, _, got_i = row_logsumexp_topk(cross_seg, 2)
+        self.assertEqual(got_i[0].tolist(), [10, 17000])
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_topk_inf_rows(self):
         from sglang.srt.layers.logsumexp import row_logsumexp_topk
