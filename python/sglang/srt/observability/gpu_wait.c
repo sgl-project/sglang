@@ -27,9 +27,9 @@ typedef unsigned long long CUdeviceptr;
 
 #define MIN_WAIT_NS 20000
 #define CUDA_MEMCPY_HOST_TO_DEVICE 1
-#define ALWAYS 1
-#define TIMED (waited >= MIN_WAIT_NS)
-#define TIMED_UNLESS_TO_DEVICE (k != CUDA_MEMCPY_HOST_TO_DEVICE && TIMED)
+#define COUNT_ALWAYS 1
+#define COUNT_IF_LONG (waited >= MIN_WAIT_NS)
+#define COUNT_IF_LONG_UNLESS_H2D (k != CUDA_MEMCPY_HOST_TO_DEVICE && COUNT_IF_LONG)
 
 static __thread uint64_t t_wait_ns = 0;
 static __thread int t_depth = 0;
@@ -42,9 +42,10 @@ static inline uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-// WRAP(counts, ret type, name, (parameters), (arguments)): the interposed function; `counts` is
-// evaluated after the call, with `waited` its duration. A real function that cannot be found
-// fails with error 999 (cudaErrorUnknown, CUDA_ERROR_UNKNOWN) instead of jumping to 0.
+// WRAP(counts, ret type, name, (parameters), (arguments)): the interposed function. `counts` is
+// evaluated after the call and may use `waited`, its duration, and the wrapped function's
+// parameters (`k`, the copy kind). A real function that cannot be found fails with error 999
+// (cudaErrorUnknown, CUDA_ERROR_UNKNOWN) instead of jumping to 0.
 #define WRAP(COUNTS, RET, NAME, PARAMS, ARGS)                       \
   RET NAME PARAMS {                                                 \
     static RET(*real) PARAMS = 0;                                   \
@@ -59,33 +60,33 @@ static inline uint64_t now_ns(void) {
     return r;                                                       \
   }
 
-WRAP(ALWAYS, cudaError_t, cudaEventSynchronize, (cudaEvent_t e), (e))
-WRAP(ALWAYS, cudaError_t, cudaStreamSynchronize, (cudaStream_t s), (s))
-WRAP(ALWAYS, cudaError_t, cudaDeviceSynchronize, (void), ())
-WRAP(TIMED_UNLESS_TO_DEVICE, cudaError_t, cudaMemcpy, (void *d, const void *s, size_t n, int k),
+WRAP(COUNT_ALWAYS, cudaError_t, cudaEventSynchronize, (cudaEvent_t e), (e))
+WRAP(COUNT_ALWAYS, cudaError_t, cudaStreamSynchronize, (cudaStream_t s), (s))
+WRAP(COUNT_ALWAYS, cudaError_t, cudaDeviceSynchronize, (void), ())
+WRAP(COUNT_IF_LONG_UNLESS_H2D, cudaError_t, cudaMemcpy, (void *d, const void *s, size_t n, int k),
      (d, s, n, k))
-WRAP(TIMED_UNLESS_TO_DEVICE, cudaError_t, cudaMemcpyAsync,
+WRAP(COUNT_IF_LONG_UNLESS_H2D, cudaError_t, cudaMemcpyAsync,
      (void *d, const void *s, size_t n, int k, cudaStream_t st), (d, s, n, k, st))
-WRAP(TIMED_UNLESS_TO_DEVICE, cudaError_t, cudaMemcpy2D,
+WRAP(COUNT_IF_LONG_UNLESS_H2D, cudaError_t, cudaMemcpy2D,
      (void *d, size_t dp, const void *s, size_t sp, size_t w, size_t h, int k), (d, dp, s, sp, w, h, k))
-WRAP(TIMED_UNLESS_TO_DEVICE, cudaError_t, cudaMemcpy2DAsync,
+WRAP(COUNT_IF_LONG_UNLESS_H2D, cudaError_t, cudaMemcpy2DAsync,
      (void *d, size_t dp, const void *s, size_t sp, size_t w, size_t h, int k, cudaStream_t st),
      (d, dp, s, sp, w, h, k, st))
-WRAP(TIMED, cudaError_t, cudaMemset, (void *d, int v, size_t n), (d, v, n))
-WRAP(TIMED, cudaError_t, cudaFree, (void *p), (p))
-WRAP(TIMED, cudaError_t, cudaFreeHost, (void *p), (p))
+WRAP(COUNT_IF_LONG, cudaError_t, cudaMemset, (void *d, int v, size_t n), (d, v, n))
+WRAP(COUNT_IF_LONG, cudaError_t, cudaFree, (void *p), (p))
+WRAP(COUNT_IF_LONG, cudaError_t, cudaFreeHost, (void *p), (p))
 
-WRAP(ALWAYS, CUresult, cuCtxSynchronize, (void), ())
-WRAP(ALWAYS, CUresult, cuStreamSynchronize, (CUstream s), (s))
-WRAP(ALWAYS, CUresult, cuEventSynchronize, (CUevent e), (e))
-WRAP(TIMED, CUresult, cuMemcpyDtoH, (void *d, CUdeviceptr s, size_t n), (d, s, n))
-WRAP(TIMED, CUresult, cuMemcpyDtoH_v2, (void *d, CUdeviceptr s, size_t n), (d, s, n))
-WRAP(TIMED, CUresult, cuMemcpyDtoD, (CUdeviceptr d, CUdeviceptr s, size_t n), (d, s, n))
-WRAP(TIMED, CUresult, cuMemcpyDtoD_v2, (CUdeviceptr d, CUdeviceptr s, size_t n), (d, s, n))
-WRAP(TIMED, CUresult, cuMemcpyDtoHAsync, (void *d, CUdeviceptr s, size_t n, CUstream st), (d, s, n, st))
-WRAP(TIMED, CUresult, cuMemcpyDtoHAsync_v2, (void *d, CUdeviceptr s, size_t n, CUstream st),
+WRAP(COUNT_ALWAYS, CUresult, cuCtxSynchronize, (void), ())
+WRAP(COUNT_ALWAYS, CUresult, cuStreamSynchronize, (CUstream s), (s))
+WRAP(COUNT_ALWAYS, CUresult, cuEventSynchronize, (CUevent e), (e))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoH, (void *d, CUdeviceptr s, size_t n), (d, s, n))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoH_v2, (void *d, CUdeviceptr s, size_t n), (d, s, n))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoD, (CUdeviceptr d, CUdeviceptr s, size_t n), (d, s, n))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoD_v2, (CUdeviceptr d, CUdeviceptr s, size_t n), (d, s, n))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoHAsync, (void *d, CUdeviceptr s, size_t n, CUstream st), (d, s, n, st))
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoHAsync_v2, (void *d, CUdeviceptr s, size_t n, CUstream st),
      (d, s, n, st))
-WRAP(TIMED, CUresult, cuMemcpyDtoDAsync, (CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st),
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoDAsync, (CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st),
      (d, s, n, st))
-WRAP(TIMED, CUresult, cuMemcpyDtoDAsync_v2, (CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st),
+WRAP(COUNT_IF_LONG, CUresult, cuMemcpyDtoDAsync_v2, (CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st),
      (d, s, n, st))

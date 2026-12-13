@@ -18,11 +18,16 @@ import msgspec
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 
+from sglang.benchmark.stream_metrics import SteadyStateWindow
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STAGE_IDLE,
+    SCHEDULER_STAGE_WAIT_GPU,
+)
+
 _STAGE_SECONDS = "sglang:scheduler_stage_seconds_total"
 # Counts every forward pass, labelled by mode: decode_cuda_graph, decode_none, prefill_*.
-_PASSES = "sglang:cuda_graph_passes_total"
+_CUDA_GRAPH_PASSES = "sglang:cuda_graph_passes_total"
 _PER_STAGE_LABELS = ("category", "forward_overlap")
-_WAIT_GPU = "wait_gpu"
 _INTERVAL_S = 0.25
 
 # One scheduler's counters are keyed by its labels (dp rank, tp rank, ...).
@@ -40,7 +45,7 @@ class _Sample(msgspec.Struct, frozen=True):
     stage_seconds: Dict[_SchedulerKey, Dict[str, float]]
 
 
-def _read(session: requests.Session, url: str) -> Optional[_Sample]:
+def _read_sample(session: requests.Session, url: str) -> Optional[_Sample]:
     response = session.get(url + "/metrics", timeout=2)
     if response.status_code != 200:
         return None
@@ -50,7 +55,7 @@ def _read(session: requests.Session, url: str) -> Optional[_Sample]:
     text = "\n".join(
         line
         for line in response.text.splitlines()
-        if line.startswith((_STAGE_SECONDS, _PASSES))
+        if line.startswith((_STAGE_SECONDS, _CUDA_GRAPH_PASSES))
     )
     decode_steps: Dict[_SchedulerKey, float] = defaultdict(float)
     stage_seconds: Dict[_SchedulerKey, Dict[str, float]] = defaultdict(
@@ -58,7 +63,7 @@ def _read(session: requests.Session, url: str) -> Optional[_Sample]:
     )
     for family in text_string_to_metric_families(text):
         for sample in family.samples:
-            if sample.name == _PASSES:
+            if sample.name == _CUDA_GRAPH_PASSES:
                 labels = {k: v for k, v in sample.labels.items() if k != "mode"}
                 if sample.labels["mode"].startswith("decode"):
                     decode_steps[frozenset(labels.items())] += sample.value
@@ -97,26 +102,32 @@ class SchedulerTimeSampler:
         with requests.Session() as session:
             session.trust_env = self.trust_env
             try:
-                first = _read(session, self.url)
+                first = _read_sample(session, self.url)
             except requests.RequestException:
                 return
             if first is None or not any(
-                _WAIT_GPU in stages for stages in first.stage_seconds.values()
+                SCHEDULER_STAGE_WAIT_GPU in stages
+                for stages in first.stage_seconds.values()
             ):
                 return
             self.samples.append(first)
             while not self._stop.wait(_INTERVAL_S):
                 try:
-                    sample = _read(session, self.url)
+                    sample = _read_sample(session, self.url)
                 except requests.RequestException:
                     continue  # A slow scrape under load: try again next tick.
                 if sample is not None:
                     self.samples.append(sample)
 
-    def step_time(self, start: float, end: float) -> Optional[SchedulerStepTime]:
-        """Mean over the schedulers of their per-step split within [start, end]; None
-        when fewer than two samples fall inside it or no GPU wait was recorded there."""
-        inside = [s for s in self.samples if start <= s.time <= end]
+    def step_time(
+        self, window: Optional[SteadyStateWindow]
+    ) -> Optional[SchedulerStepTime]:
+        """Mean over the schedulers of their per-step split within `window`; None
+        without a window, when fewer than two samples fall inside it, or when no GPU
+        wait was recorded there."""
+        if window is None:
+            return None
+        inside = [s for s in self.samples if window.start <= s.time <= window.end]
         if len(inside) < 2:
             return None
         first, last = inside[0], inside[-1]
@@ -128,11 +139,11 @@ class SchedulerTimeSampler:
             steps = last.decode_steps.get(scheduler, 0.0) - first.decode_steps.get(
                 scheduler, 0.0
             )
-            wait = delta.get(_WAIT_GPU, 0.0)
+            wait = delta.get(SCHEDULER_STAGE_WAIT_GPU, 0.0)
             if wall <= 0 or steps <= 0 or wait <= 0:
                 continue
             step_ms = (last.time - first.time) / steps * 1e3
-            host = wall - wait - delta.get("idle", 0.0)
+            host = wall - wait - delta.get(SCHEDULER_STAGE_IDLE, 0.0)
             splits.append((host / wall * step_ms, wait / wall * step_ms))
         if not splits:
             return None

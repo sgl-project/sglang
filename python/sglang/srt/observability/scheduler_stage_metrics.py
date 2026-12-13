@@ -168,25 +168,21 @@ class SchedulerStageMetricsRecorder:
             overlap = FORWARD_OVERLAP_PARTIAL
         else:
             overlap = FORWARD_OVERLAP_NONE
-        # CRIU restore without a time namespace can move the monotonic clock
-        # backwards. Drop that span so drained totals stay non-negative.
-        if self.query_gpu_wait_ns is None:
-            if wall_ns >= self._last_wall_ns:
-                self._wall_ns[self._current_stage, overlap] += (
-                    wall_ns - self._last_wall_ns
-                )
-        else:
+        waited_ns = 0
+        if self.query_gpu_wait_ns is not None:
             gpu_wait_ns = self.query_gpu_wait_ns()
             waited_ns = gpu_wait_ns - self._last_gpu_wait_ns
             self._last_gpu_wait_ns = gpu_wait_ns
-            if wall_ns >= self._last_wall_ns:
-                span_ns = wall_ns - self._last_wall_ns
-                # The waits happen on this thread between two wall reads; the cap
-                # only guards against the two reads' ordering.
-                waited_ns = min(waited_ns, span_ns)
-                if waited_ns:
-                    self._wall_ns[SCHEDULER_STAGE_WAIT_GPU, overlap] += waited_ns
-                self._wall_ns[self._current_stage, overlap] += span_ns - waited_ns
+        # CRIU restore without a time namespace can move the monotonic clock
+        # backwards. Drop that span so drained totals stay non-negative.
+        if wall_ns >= self._last_wall_ns:
+            span_ns = wall_ns - self._last_wall_ns
+            # The waits happen on this thread between two wall reads; the cap
+            # only guards against the two reads' ordering.
+            waited_ns = min(waited_ns, span_ns)
+            if waited_ns:
+                self._wall_ns[SCHEDULER_STAGE_WAIT_GPU, overlap] += waited_ns
+            self._wall_ns[self._current_stage, overlap] += span_ns - waited_ns
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
 

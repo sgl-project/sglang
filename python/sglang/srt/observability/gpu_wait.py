@@ -5,7 +5,7 @@ start with ``libsglang_gpu_wait.so`` (built from ``gpu_wait.c``) preloaded. The 
 every CUDA call in which a host thread can wait for the device (synchronizations, blocking
 copies such as the one under ``.tolist()`` of a device tensor) and adds it to a per-thread
 counter, so no call site needs to mark its waits. The scheduler's stage recorder reads its own
-thread's counter.
+thread's counter. Schedulers started as Ray actors do not inherit the preload.
 """
 
 import ctypes
@@ -19,11 +19,22 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_device, get_observability
+
 logger = logging.getLogger(__name__)
 
 _SOURCE = Path(__file__).with_name("gpu_wait.c")
 _LIBRARY = "libsglang_gpu_wait.so"
 _SYMBOL = "sglang_gpu_wait_ns"
+
+
+def gpu_wait_enabled() -> bool:
+    return (
+        envs.SGLANG_ENABLE_METRICS_GPU_WAIT.get()
+        and get_observability().enable_metrics
+        and get_device().device == "cuda"
+    )
 
 
 def _build_library() -> Path:
@@ -54,10 +65,10 @@ def _build_library() -> Path:
 
 
 @contextmanager
-def preloaded_in_subprocesses(enabled: bool) -> Iterator[None]:
-    """With `enabled`, subprocesses started inside the block load the library; the
+def preload_gpu_wait_library() -> Iterator[None]:
+    """When enabled, subprocesses started inside the block load the library; the
     environment is restored on exit. A failed build is logged and skips the preload."""
-    if not enabled:
+    if not gpu_wait_enabled():
         yield
         return
     try:
@@ -82,7 +93,7 @@ def preloaded_in_subprocesses(enabled: bool) -> Iterator[None]:
             os.environ["LD_PRELOAD"] = preload
 
 
-def thread_wait_ns_reader() -> Optional[Callable[[], int]]:
+def gpu_wait_ns_reader() -> Optional[Callable[[], int]]:
     """A function returning the calling thread's GPU wait so far in ns, or None when the
     library is not loaded in this process."""
     try:
@@ -90,7 +101,8 @@ def thread_wait_ns_reader() -> Optional[Callable[[], int]]:
     except AttributeError:
         logger.warning(
             "SGLANG_ENABLE_METRICS_GPU_WAIT is set but %s is not loaded in this "
-            "process; the wait_gpu stage stays empty.",
+            "process (a scheduler started as a Ray actor does not inherit the "
+            "preload); the wait_gpu stage stays empty.",
             _LIBRARY,
         )
         return None

@@ -321,8 +321,8 @@ class ServerBatchResult(BaseModel):
     steady_state_output_throughput: Optional[float] = None
     steady_state_window_s: Optional[float] = None
     cache_hit_rate: Optional[float] = None
-    scheduler_host_ms: Optional[float] = None
-    scheduler_gpu_wait_ms: Optional[float] = None
+    scheduler_step_host_ms: Optional[float] = None
+    scheduler_step_gpu_wait_ms: Optional[float] = None
     profile_link: Optional[str] = None
 
     def dump_to_jsonl(self, result_filename: str):
@@ -356,14 +356,14 @@ class ServerBatchResult(BaseModel):
                     if self.cache_hit_rate is not None
                     else None
                 ),
-                "scheduler_host_ms": (
-                    round(self.scheduler_host_ms, 4)
-                    if self.scheduler_host_ms is not None
+                "scheduler_step_host_ms": (
+                    round(self.scheduler_step_host_ms, 4)
+                    if self.scheduler_step_host_ms is not None
                     else None
                 ),
-                "scheduler_gpu_wait_ms": (
-                    round(self.scheduler_gpu_wait_ms, 4)
-                    if self.scheduler_gpu_wait_ms is not None
+                "scheduler_step_gpu_wait_ms": (
+                    round(self.scheduler_step_gpu_wait_ms, 4)
+                    if self.scheduler_step_gpu_wait_ms is not None
                     else None
                 ),
             }
@@ -895,11 +895,7 @@ def run_one_case(
     total_output_tokens = recorder.total_output_tokens
     num_early_stopped = recorder.num_early_stopped
     steady_state_window = recorder.steady_state_window()
-    step_time = (
-        scheduler_time.step_time(steady_state_window.start, steady_state_window.end)
-        if steady_state_window is not None
-        else None
-    )
+    step_time = scheduler_time.step_time(steady_state_window)
     if ignore_eos and bench_args.dataset_name not in REPLAY_TEXT_DATASETS:
         # Historical numerator; CI throughput floors are calibrated to it.
         decode_window_tokens = float(total_output_tokens)
@@ -1000,8 +996,10 @@ def run_one_case(
             steady_state_window.duration if steady_state_window is not None else None
         ),
         cache_hit_rate=metrics_cache_hit_rate,
-        scheduler_host_ms=step_time.host_ms if step_time is not None else None,
-        scheduler_gpu_wait_ms=step_time.gpu_wait_ms if step_time is not None else None,
+        scheduler_step_host_ms=step_time.host_ms if step_time is not None else None,
+        scheduler_step_gpu_wait_ms=(
+            step_time.gpu_wait_ms if step_time is not None else None
+        ),
         profile_link=profile_link,
     )
 
