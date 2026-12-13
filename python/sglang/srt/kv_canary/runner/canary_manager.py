@@ -3,12 +3,13 @@ from __future__ import annotations
 import contextlib
 import logging
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
-from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.kernels.ops.kv_canary.consts import TOKEN_TO_KV_SLOT_PADDING
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.canary_info.aux_output import CanaryInfoDeviceOutput
@@ -440,42 +441,104 @@ class CanaryManager:
         self._perturb_manager.attach_radix_cache(radix_cache)
 
     def stamp_prompt_rows(
-        self, *, input_ids: Sequence[int], slots: torch.Tensor
+        self,
+        *,
+        input_ids: Sequence[int],
+        slots: torch.Tensor,
+        committed_prefix: int,
+        retained_from: Mapping[str, int],
     ) -> None:
         """Writes the labels a prefill forward writes for a prompt at positions
         ``0..len(input_ids)`` in ``slots``, for a PD decode request whose rows
         arrived without a transfer (a fake-transfer warmup): its next forward
-        then checks them like any other. Returns once they are written."""
+        then checks them like any other. Returns once they are written.
+
+        Each band stamps only the rows this handoff gave the decode: from the
+        prefix committed to it (``committed_prefix``, rows the decode already
+        held, which keep their own labels) or, for a window, from the cursor
+        ``retained_from`` gives the band's sub-pool (``Req.kv.evicted_seqlens``),
+        whichever is later; a band with nothing past that launches nothing. A
+        row missing inside the interval is reported, as before. The positions
+        before it get no row here, yet the first stamped row must carry the
+        chain a prefill leaves there: the head runs the chain over them into
+        the padding row 0, which no read resolves, and the stamped rows chain
+        on from it. The tail never sees the padding row, whose one label could
+        seal only the last of them."""
         device = slots.device
         num_tokens = len(input_ids)
-        plan = WritePlan(
-            write_offsets=torch.tensor(
-                [0, num_tokens], dtype=torch.int64, device=device
-            ),
-            write_seed_slot_indices=torch.full(
-                (1,), -1, dtype=torch.int64, device=device
-            ),
-            write_num_valid_reqs=torch.ones(1, dtype=torch.int32, device=device),
-        )
         tokens = torch.tensor(input_ids, dtype=torch.int64, device=device)
         positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
         for band in self._bands:
-            rows = band.resolve_rows(slots)
-            for endpoint in self._endpoints:
-                if is_sweep_tag(endpoint.kernel_kind) or not launches_for(
-                    endpoint, band
-                ):
-                    continue
-                endpoint.launch_write(
-                    write_plan=plan,
-                    input_ids=tokens,
-                    positions=positions,
-                    write_rows=rows,
-                    violation_log=self._device_state.violation_log,
-                    real_kv_hash_mode=self.config.real_kv_hash_mode,
+            endpoints = [
+                endpoint
+                for endpoint in self._endpoints
+                if not is_sweep_tag(endpoint.kernel_kind)
+                and launches_for(endpoint, band)
+            ]
+            retained = retained_from.get(band.sub_pool, 0)
+            start = min(max(committed_prefix, retained), num_tokens)
+            if start == num_tokens:
+                continue
+            seed = -1
+            if start > 0:
+                self._stamp(
+                    endpoints=[
+                        endpoint
+                        for endpoint in endpoints
+                        if endpoint.kernel_kind.canary_pass is CanaryPass.HEAD
+                    ],
+                    tokens=tokens[:start],
+                    positions=positions[:start],
+                    rows=torch.full(
+                        (start,),
+                        TOKEN_TO_KV_SLOT_PADDING,
+                        dtype=torch.int64,
+                        device=device,
+                    ),
+                    seed=-1,
                 )
+                seed = TOKEN_TO_KV_SLOT_PADDING
+            self._stamp(
+                endpoints=endpoints,
+                tokens=tokens[start:],
+                positions=positions[start:],
+                # Translated once, as the forward's writes translate them.
+                rows=band.resolve_rows(slots[start:num_tokens]),
+                seed=seed,
+            )
         # The scheduler stream wrote them; the request's forward runs on another.
         torch.get_device_module(device).current_stream(device).synchronize()
+
+    def _stamp(
+        self,
+        *,
+        endpoints: Sequence[CanaryEndpoint],
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        rows: torch.Tensor,
+        seed: int,
+    ) -> None:
+        """One request's ``rows`` written by ``endpoints``, chaining from the
+        label at row ``seed``, or from the anchor when it is -1."""
+        device = tokens.device
+        plan = WritePlan(
+            write_offsets=torch.tensor(
+                [0, tokens.shape[0]], dtype=torch.int64, device=device
+            ),
+            write_seed_slot_indices=torch.full(
+                (1,), seed, dtype=torch.int64, device=device
+            ),
+            write_num_valid_reqs=torch.ones(1, dtype=torch.int32, device=device),
+        )
+        for endpoint in endpoints:
+            endpoint.launch_write(
+                write_plan=plan,
+                input_ids=tokens,
+                positions=positions,
+                write_rows=rows,
+                violation_log=self._device_state.violation_log,
+                real_kv_hash_mode=self.config.real_kv_hash_mode,
+            )
 
     def _get_outer_step_counter(self) -> int:
         return self._outer_step_counter

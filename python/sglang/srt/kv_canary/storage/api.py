@@ -49,6 +49,9 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     for a window band; None when they index the labels directly.
     ``kv_token_id_vs_position_offset``: 0 for the target's chain; 1 for an
     EAGLE draft runner's, whose slot ``p`` holds the token at ``p + 1``.
+    ``sub_pool``: the sub-pool whose slots the band labels, by the name a
+    request's window cursor keys it (``Req.kv.evicted_seqlens``): ``swa`` for
+    a static window; None when the band does not say.
     """
 
     kind: PoolKind
@@ -56,6 +59,7 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     real_kv_sources: tuple[RealKvSource, ...]
     id_translation: Optional[IdTranslation]
     kv_token_id_vs_position_offset: int
+    sub_pool: Optional[str] = None
 
     def resolve_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """The label rows of request-table ``ids`` in this band, or
