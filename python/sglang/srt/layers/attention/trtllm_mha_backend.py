@@ -43,6 +43,7 @@ from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     run_planned_groups,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
+    grow_multi_ctas_kv_counter_buffer_if_needed,
     make_persistent_multi_ctas_kv_counter_buffer,
 )
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
@@ -444,11 +445,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # Owned here, and sized for the widest batch this backend can see, so
         # FlashInfer does not allocate and zero a fresh counter buffer per
-        # attention layer inside the captured decode graph.
+        # attention layer, in the captured decode graph or in a prefill pass.
+        self._multi_ctas_kv_counter_num_q_heads = config.num_attention_heads
         self._multi_ctas_kv_counter_buffer = (
             make_persistent_multi_ctas_kv_counter_buffer(
                 torch.device(self.device),
-                num_q_heads=config.num_attention_heads,
+                num_q_heads=self._multi_ctas_kv_counter_num_q_heads,
                 max_batch_size=(model_runner.max_running_requests + 1)
                 * max(1, self.speculative_num_draft_tokens or 1),
             )
@@ -512,6 +514,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             f"splits per (request, KV head) at batch >= "
             f"{self._full_attn_kv_split_min_bs}."
         )
+
+    def _multi_ctas_kv_counter_for(self, batch_size: int) -> Optional[torch.Tensor]:
+        """The persistent counter buffer when it holds ``batch_size`` requests.
+
+        A wider batch takes a temporary instead of rebinding the buffer, since
+        the decode graphs captured its address. During capture a too-small
+        buffer yields ``None``, so FlashInfer allocates its own, as it does
+        when no buffer is passed.
+        """
+        counter = grow_multi_ctas_kv_counter_buffer_if_needed(
+            buffer=self._multi_ctas_kv_counter_buffer,
+            device=torch.device(self.device),
+            num_q_heads=self._multi_ctas_kv_counter_num_q_heads,
+            batch_size=batch_size,
+        )
+        if (
+            counter is not self._multi_ctas_kv_counter_buffer
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return counter
 
     def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
         """The SM-count scope of one trtllm-gen decode call under
@@ -2188,6 +2211,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     window_left=layer.sliding_window_size,
                     sinks=attention_sink,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_for(
+                        cu_seqlens_q.shape[0] - 1
+                    ),
                     out=out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
                     kv_cache_sf=kv_cache_block_scales,
