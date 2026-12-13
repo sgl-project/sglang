@@ -3065,6 +3065,14 @@ class Envs:
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
 
     # ===================================================================
+    # Ergo attention projection and dense BF16 GEMMs (models/ergo.py)
+    # ===================================================================
+    # Normalize the q and k heads straight from the strided QKV projection output
+    # in one launch (replaces two contiguous copies and two norm launches per
+    # attention layer). Bit-identical to the unfused path.
+    SGLANG_ERGO_FUSE_QK_NORM = EnvBool(False)
+
+    # ===================================================================
     # Weight Cache Daemon
     # ===================================================================
     # Paths the daemon and the engine ranks it serves must agree on. Both are

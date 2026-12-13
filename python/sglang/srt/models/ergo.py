@@ -13,7 +13,10 @@ from torch import nn
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
-from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+from sglang.kernels.ops.layernorm.fused_rmsnorm import (
+    fused_qk_rmsnorm_from_qkv,
+    fused_rmsnorm,
+)
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
 from sglang.kernels.ops.moe.ergo_router_gemv import (
@@ -227,6 +230,11 @@ class ErgoBlock(nn.Module):
         return _blend(self.feed_forward(ffn_in, fb), res, fn, fr, next_norm)
 
 
+# SGLANG_ERGO_FUSE_QK_NORM: the q and k head norms read the strided QKV output in
+# one launch (bit-identical to the contiguous copies + per-head norm launches).
+_FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
+
+
 class ErgoAttention(nn.Module):
     def __init__(self, c: ErgoConfig, layer_id: int, prefix: str) -> None:
         super().__init__()
@@ -256,8 +264,21 @@ class ErgoAttention(nn.Module):
             return hidden_states
         qkv, _ = self.wqkv(hidden_states)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
-        q, k, v = qkv.split([qs, kvs, kvs], dim=-1)
-        q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
+        if _FUSE_QK_NORM:
+            qn, kn = self.q_norm, self.k_norm
+            q, k = fused_qk_rmsnorm_from_qkv(
+                qkv,
+                qn.weight,
+                kn.weight,
+                qn.eps,
+                q_size=qs,
+                k_size=kvs,
+                head_dim=self.head_dim,
+            )
+            v = qkv[:, qs + kvs :]
+        else:
+            q, k, v = qkv.split([qs, kvs, kvs], dim=-1)
+            q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         return self.wo(self.attn(q, k, v, forward_batch))[0]
