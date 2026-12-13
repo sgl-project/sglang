@@ -10,6 +10,7 @@ one launch."""
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import msgspec
@@ -369,6 +370,19 @@ def reduce_covered(
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _max_shared_memory(device_index: int) -> int:
+    props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+    return int(props["max_shared_mem"])
+
+
+def _reduce_block_k(k: int, block_n: int, max_shared_memory: int) -> int:
+    # The w tile, BLOCK_K x BLOCK_N bf16, is the kernel's shared memory: 512 x 128
+    # fits gfx950's 160 KiB but not gfx942's 64 KiB.
+    fits = [b for b in (512, 256, 128, 64) if k % b == 0]
+    return next((b for b in fits if b * block_n * 2 <= max_shared_memory), fits[-1])
+
+
 def _reduce_block_n(tokens: int, heads: int, n: int) -> int:
     # A token a program: the narrowest value block whose programs still fit one
     # wave of the GPU.
@@ -442,7 +456,7 @@ def mla_reduce_v_absorb(
     block_n = _reduce_block_n(T, H, N)
     # MI355X, K=512, 1-10 rows (cold L2): one K block, its loads all in flight,
     # beats 64/128/256-wide blocks by 0.4-15 us.
-    block_k = next(b for b in (512, 256, 128, 64) if K % b == 0)
+    block_k = _reduce_block_k(K, block_n, _max_shared_memory(dev.index))
     _reduce_v_absorb_kernel[(H, N // block_n, T)](
         lse_partial,
         acc_partial,

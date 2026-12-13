@@ -2042,10 +2042,12 @@ def triton_sparse_mla_fwd(
     A ``value_projection`` the plain split-K plan can serve (reduce_covered) has
     its reduce merged with the v absorb; the call then returns
     [1, seq, H, v_head_dim] in ``value_projection.out`` and sets ``projected``.
-    Every other plan leaves it untouched.
+    Every other plan leaves ``out`` untouched and ``projected`` False.
     """
     if kv_format not in ("auto", "mxfp4"):
         raise ValueError(f"Unsupported sparse MLA KV format: {kv_format!r}.")
+    if value_projection is not None:
+        value_projection.projected = False
     kv_mxfp4 = kv_format == "mxfp4"
     seq = q_nope.shape[0]
     H = q_nope.shape[1]

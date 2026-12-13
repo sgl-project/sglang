@@ -465,10 +465,8 @@ class TestMlaValueProjectionRequest(CustomTestCase):
             self.assertIs(attn._gate_hidden_states, hidden)
 
     def test_gate_applied_once_on_both_sides_of_the_row_limit(self):
-        """Through o_proj's wrapper, a layer's output is absorb * sigmoid(gate) with
-        the gate applied exactly once: by the attention that served the request,
-        by the finishing absorb when attention declined it, and past the row
-        limit, where no request is made, by rocm_absorb_v_bmm's absorb."""
+        """The gate is applied exactly once whether attention serves the request,
+        declines it, or no request is made past the row limit."""
         from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
 
         heads, k, v_dim = self._HEADS, 512, self._V_DIM

@@ -288,13 +288,9 @@ def _gate_reference(y, gate):
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("rows", range(1, REDUCE_MAX_TOKENS + 1))
 def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
-    """mla_reduce_v_absorb is the split reduce, a bf16 latent, the v absorb and
-    the gate, in that order. Every live split of a head shares its lse and a head
-    has a power-of-two number of them, so the merge weights are exact powers of
-    two; with small integer partials and weights both fp32 sums are then exact in
-    any order while the latent still needs rounding to bf16. The merged kernel
-    must match the unfused chain bit for bit, and must not read the splits past
-    active_splits or the padded heads (NaN there)."""
+    """Bit for bit against the unfused chain: power-of-two merge weights and small
+    integer partials make every fp32 sum exact, so only the bf16 roundings remain.
+    NaN past active_splits and in the padded heads must never be read."""
     torch.manual_seed(rows)
     heads, h_padded, kv_splits, active, k_dim, v_dim = 12, 16, 32, 30, 512, 128
     dev = "cuda"
@@ -365,11 +361,14 @@ def test_value_projection_through_sparse_mla(seq):
             q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, value_projection=request
         )
 
-    run()
     if seq > REDUCE_MAX_TOKENS or seq >= tsm._HIP_SPLIT_MIN_ROWS:
+        # a request reused from a served call must not stay marked done
+        request.projected = True
+        run()
         assert not request.projected
         assert out.isnan().all()
         return
+    run()
     assert request.projected
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -1001,6 +1000,16 @@ def test_absorb_outputs_are_contiguous_and_overlap_no_input():
         mla_v_absorb(attn, w_vc, gate.view(T, H, N), gate)
     beside = buf[n_in + n_out :].view(T, H, N)
     assert mla_v_absorb(attn, w_vc, beside, gate) is beside
+
+
+def test_reduce_w_tile_fits_the_devices_shared_memory():
+    """gfx942 (64 KiB) halves the K tile gfx950 (160 KiB) takes at N block 128."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import _reduce_block_k
+
+    assert _reduce_block_k(512, 128, 160 << 10) == 512
+    assert _reduce_block_k(512, 128, 64 << 10) == 256
+    assert _reduce_block_k(512, 32, 64 << 10) == 512
+    assert _reduce_block_k(192, 128, 16 << 10) == 64
 
 
 def test_weight_offsets_must_fit_the_kernels_int32_index_math():

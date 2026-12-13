@@ -3034,9 +3034,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if self.all_reduce_fusion:
             # Hand the GEMM a slice of the persistent symmetric buffer
             # (a k3_ar_fusion.SymmBuffer); the fused AR reduces it in place.
-            # The captured name must differ from the gate block's
-            # `_orig_o_proj_forward` — closures capture the __init__ local by
-            # reference, and reusing it would rebind to this wrapper (recursion).
             _symm_inner_o_proj_forward = self.o_proj.forward
             _symm_o_proj_out_buffer = k3_ar_fusion.request_buffer(
                 k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size

@@ -9,7 +9,7 @@ mla_reduce_v_absorb, gate included. One JSON line per case (TP8: 12 heads padded
 16, K=512, N=128), over the split plans the Triton sparse MLA makes for them: 32
 splits, all live, at 1..8 rows, and 16 splits, all live, at 9..15 rows (16 rows take
 the HIP split plan, which serves no value projection). By default only the rows the
-merged launch takes (up to REDUCE_MAX_TOKENS); --past-limit adds the rest of the
+merged launch takes (1..10); --past-limit adds the rest of the
 16-split plan, lifting the limit for the merged variant.
 
     PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_reduce_v_absorb.py
@@ -72,7 +72,8 @@ def main():
     from sglang.kernels.ops.elementwise import mla_output_gate
 
     heads, h_padded, k_dim, v_dim = 12, 16, 512, 128
-    last = 15 if args.past_limit else absorb.REDUCE_MAX_TOKENS
+    # 10 is the merged launch's row limit; a --baseline tree has no such constant.
+    last = 15 if args.past_limit else 10
     plans = [(32, 32, list(range(1, 9))), (16, 16, list(range(9, last + 1)))]
     if args.past_limit and not (args.baseline or args.unmerged):
         absorb.REDUCE_MAX_TOKENS = last
