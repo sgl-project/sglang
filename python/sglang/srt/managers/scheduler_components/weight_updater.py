@@ -111,11 +111,15 @@ def _parse_runner_selector(selector: str) -> Set[str]:
 
 
 def _resolve_load_selector(
-    selector: Optional[str], session_selector: str
+    selector: Optional[str], session_selector: str, has_draft_model: bool
 ) -> Tuple[Optional[str], Optional[str]]:
     if selector is None:
         return session_selector, None
-    if _parse_runner_selector(selector) <= _parse_runner_selector(session_selector):
+    # without a draft model, "all" selects the same runners as "target"
+    roles = {"target", "draft"} if has_draft_model else {"target"}
+    if (_parse_runner_selector(selector) & roles) <= (
+        _parse_runner_selector(session_selector) & roles
+    ):
         return selector, None
     # begin restores and end finalizes only the session's runners
     return None, (
@@ -280,7 +284,9 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         selector, error = _resolve_load_selector(
-            selector=recv_req.selector, session_selector=self._session.selector
+            selector=recv_req.selector,
+            session_selector=self._session.selector,
+            has_draft_model=self.spec_algorithm.has_draft_model(),
         )
         if error is None:
             error = self._weight_update_error(
@@ -339,7 +345,9 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         selector, error = _resolve_load_selector(
-            selector=recv_req.selector, session_selector=self._session.selector
+            selector=recv_req.selector,
+            session_selector=self._session.selector,
+            has_draft_model=self.spec_algorithm.has_draft_model(),
         )
         if error is None:
             error = self._weight_update_error("update_weights_from_tensor", selector)
@@ -469,7 +477,9 @@ class SchedulerWeightUpdaterManager:
                 message=f"this platform has no weight-update handler {recv_req.handler!r}",
             )
         selector, error = _resolve_load_selector(
-            selector=recv_req.selector, session_selector=self._session.selector
+            selector=recv_req.selector,
+            session_selector=self._session.selector,
+            has_draft_model=self.spec_algorithm.has_draft_model(),
         )
         if error is None:
             error = self._weight_update_error("plugin_weight_update", selector)

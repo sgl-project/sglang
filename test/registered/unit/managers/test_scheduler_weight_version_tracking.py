@@ -521,6 +521,33 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
                 self.assertEqual(target.weight_updater.mock_calls, [])
                 self.assertEqual(draft.weight_updater.mock_calls, [])
 
+    def test_a_target_session_accepts_all_on_a_server_without_a_draft(self):
+        """Without a draft model "all" selects only the target, so a "target" session
+        accepts it; a refusal here would leave the trainer's broadcast hanging."""
+        for spec_algorithm, draft_worker in (
+            (SpeculativeAlgorithm.NONE, None),
+            (
+                SpeculativeAlgorithm.NGRAM,
+                SimpleNamespace(weight_update_runners=lambda: []),
+            ),
+        ):
+            target = _runner()
+            manager = self._manager(
+                target, session=False, spec_algorithm=spec_algorithm
+            )
+            manager.draft_worker = draft_worker
+            manager._session = _WeightUpdateSession(selector="target")
+            for name, update in (
+                ("distributed", manager.update_weights_from_distributed),
+                ("tensor", manager.update_weights_from_tensor),
+            ):
+                with self.subTest(spec_algorithm=spec_algorithm, load=name):
+                    output = update(_request(selector="all"))
+
+                    self.assertTrue(output.success, output.message)
+            target.weight_updater.load_weights_from_distributed.assert_called_once()
+            target.weight_updater.update_weights_from_tensor.assert_called_once()
+
     def test_selectors_that_select_no_runner_are_rejected_without_a_draft(self):
         """Without a draft model, a "draft" session or load would report success and
         record the weight version having loaded nothing. NGRAM has a draft worker

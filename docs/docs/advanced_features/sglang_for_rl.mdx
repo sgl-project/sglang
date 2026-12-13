@@ -412,7 +412,7 @@ This strategy requires the training process and rollout engine to share access t
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>selector</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Runners to load into; defaults to the session's. One beyond the session, or with no runner on the server, is rejected.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Runners to load into; defaults to the session's. One that selects a runner outside the session, or none on this server, is rejected.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>target</code>, <code>draft</code>, <code>all</code></td>
     </tr>
@@ -569,7 +569,7 @@ With PyTorch 2.15 on NVIDIA, set `TORCH_DIST_USE_NCCL2=0` before starting an ext
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>selector</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Runners to load into; defaults to the session's. One beyond the session, or with no runner on the server, is rejected.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Runners to load into; defaults to the session's. One that selects a runner outside the session, or none on this server, is rejected.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>target</code>, <code>draft</code>, <code>all</code></td>
     </tr>
