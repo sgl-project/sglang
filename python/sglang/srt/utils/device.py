@@ -32,6 +32,7 @@ import msgspec
 import psutil
 import torch
 
+from sglang._checkpoint_stop import cuda_queries_answered
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
@@ -945,7 +946,13 @@ def get_device_sm(device_id: Optional[int] = None):
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
         # torch.cuda here would create a context and poison fork() startup.
-        if not is_musa() and not torch.cuda.is_initialized():
+        if (
+            not is_musa()
+            and not torch.cuda.is_initialized()
+            # Before a checkpoint stop, torch.cuda answers without the driver;
+            # NVML would open it.
+            and not cuda_queries_answered()
+        ):
             sm = _get_device_sm_via_nvml(0 if device_id is None else device_id)
             if sm is not None:
                 return sm

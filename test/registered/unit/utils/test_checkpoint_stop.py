@@ -1,10 +1,15 @@
-"""Tests for the checkpoint stop point of a scheduler process (sglang._checkpoint_stop)."""
+"""Tests for the checkpoint stop point (sglang._checkpoint_stop)."""
 
+import multiprocessing
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest.mock
 from contextlib import ExitStack, contextmanager
+
+import torch
 
 from sglang import _checkpoint_stop
 from sglang.srt.environ import envs
@@ -44,7 +49,9 @@ class TestCheckpointStop(CustomTestCase):
                     self._preload_file(*(module_names or ("json",)))
                 )
             )
-            stack.enter_context(envs.SGLANG_CHECKPOINT_STOP_PENDING.override(True))
+            stack.enter_context(
+                envs.SGLANG_CHECKPOINT_STOP_PENDING.override("scheduler")
+            )
             # On a GPU host the test process opened the driver through its imports.
             stack.enter_context(
                 unittest.mock.patch.object(
@@ -56,22 +63,33 @@ class TestCheckpointStop(CustomTestCase):
             yield
 
     def test_disabled_without_the_directory(self):
-        with envs.SGLANG_CHECKPOINT_STOP_PENDING.override(True):
+        with envs.SGLANG_CHECKPOINT_STOP_PENDING.override("scheduler"):
             _checkpoint_stop.stop_before_driver_imports()
         self.assertEqual(os.listdir(self.stop_dir), [])
 
     def test_only_a_marked_process_stops(self):
-        with envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir):
+        with (
+            envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
+            unittest.mock.patch.object(
+                _checkpoint_stop, "_run_on_without_driver"
+            ) as run_on,
+        ):
             _checkpoint_stop.stop_before_driver_imports()
+        run_on.assert_called_once_with()
         self.assertEqual(os.listdir(self.stop_dir), [])
 
     def test_mark_reaches_only_processes_started_inside_the_block(self):
-        with _checkpoint_stop.mark_scheduler_subprocess():
-            self.assertFalse(envs.SGLANG_CHECKPOINT_STOP_PENDING.get())
+        with _checkpoint_stop.mark_stopping_subprocess("scheduler"):
+            self.assertIsNone(envs.SGLANG_CHECKPOINT_STOP_PENDING.get())
+            self.assertTrue(envs.SGLANG_NUMA_BIND_V2.get())
         with envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir):
-            with _checkpoint_stop.mark_scheduler_subprocess():
-                self.assertTrue(envs.SGLANG_CHECKPOINT_STOP_PENDING.get())
-            self.assertFalse(envs.SGLANG_CHECKPOINT_STOP_PENDING.get())
+            with _checkpoint_stop.mark_stopping_subprocess("detokenizer"):
+                self.assertEqual(
+                    envs.SGLANG_CHECKPOINT_STOP_PENDING.get(), "detokenizer"
+                )
+                # The launcher-side NUMA query would open the GPU driver.
+                self.assertFalse(envs.SGLANG_NUMA_BIND_V2.get())
+            self.assertIsNone(envs.SGLANG_CHECKPOINT_STOP_PENDING.get())
 
     def test_an_unmarked_scheduler_start_fails_only_with_the_directory(self):
         _checkpoint_stop.reject_unmarked_scheduler_start(start_path="a test path")
@@ -158,6 +176,106 @@ class TestCheckpointStop(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "launcher exited"):
                 _checkpoint_stop.stop_before_driver_imports()
         self.assertNotIn(f"scheduler.{os.getpid()}.resumed", os.listdir(self.stop_dir))
+
+    def test_a_launcher_holding_a_gpu_device_fails_its_stop(self):
+        """A cuInit in the launcher or a child of it ties the dumped image to GPUs."""
+        child = multiprocessing.get_context("fork").Process(
+            target=time.sleep, args=(30,)
+        )
+        child.start()
+        self.addCleanup(child.join)
+        self.addCleanup(child.kill)
+        held_by = {"self": ["/dev/nvidiactl"], child.pid: ["/dev/nvidia0"]}
+        for holder in held_by:
+            with (
+                envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
+                unittest.mock.patch.object(
+                    _checkpoint_stop,
+                    "_open_gpu_devices",
+                    side_effect=lambda pid="self": (
+                        held_by[pid] if pid == holder else []
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, held_by[holder][0]):
+                    _checkpoint_stop.finish_launcher_stop()
+            self.assertEqual(os.listdir(self.stop_dir), [])
+
+    def test_the_launcher_marker_lists_the_processes_that_stop(self):
+        with (
+            envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
+            unittest.mock.patch.object(
+                _checkpoint_stop, "_open_gpu_devices", side_effect=lambda pid="self": []
+            ),
+            unittest.mock.patch.object(_checkpoint_stop, "_stopping_pids", []),
+        ):
+            with _checkpoint_stop.mark_stopping_subprocess("detokenizer"):
+                child = multiprocessing.get_context("fork").Process(
+                    target=time.sleep, args=(30,)
+                )
+                child.start()
+            self.addCleanup(child.join)
+            self.addCleanup(child.kill)
+            _checkpoint_stop.finish_launcher_stop()
+            # Processes the launcher starts after its marker are not in the image.
+            self.assertFalse(envs.SGLANG_CHECKPOINT_STOP_DIR.is_set())
+
+        with open(os.path.join(self.stop_dir, f"launcher.{os.getpid()}.stopped")) as f:
+            self.assertTrue(f.read().rstrip().endswith(f"stopping={child.pid}"))
+
+    def test_a_stopping_child_with_large_arguments_does_not_block_start(self):
+        """A child stopped before reading its large process object blocked start()."""
+        spawn = multiprocessing.get_context("spawn")
+        # A start() that blocks until the resume then fails the case instead of hanging.
+        late_resume = threading.Timer(60, self._write_resume)
+        self.addCleanup(late_resume.cancel)
+        with (
+            envs.SGLANG_CHECKPOINT_STOP_DIR.override(self.stop_dir),
+            envs.SGLANG_CHECKPOINT_STOP_PRELOAD.override(self._preload_file("json")),
+            unittest.mock.patch.object(_checkpoint_stop, "multiprocessing", spawn),
+            unittest.mock.patch.object(_checkpoint_stop, "_stopping_pids", []),
+        ):
+            late_resume.start()
+            started = time.monotonic()
+            proc = _checkpoint_stop.start_stopping_subprocess(
+                role="detokenizer", target=len, args=(b"x" * (1 << 20),)
+            )
+            start_seconds = time.monotonic() - started
+            self.addCleanup(proc.kill)
+            self._write_resume()
+            proc.join(timeout=120)
+        self.assertLess(start_seconds, 30)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertIn(f"detokenizer.{proc.pid}.resumed", os.listdir(self.stop_dir))
+
+    def test_cuda_queries_are_answered_without_initializing_cuda(self):
+        snapshot = {
+            "available": True,
+            "devices": [{"name": "GPU A", "major": 9, "minor": 0}] * 2,
+        }
+        query_names = _checkpoint_stop._ANSWERED_CUDA_QUERIES
+        originals = {name: getattr(torch.cuda, name) for name in query_names}
+        with (
+            unittest.mock.patch.object(
+                _checkpoint_stop, "_cuda_snapshot", return_value=snapshot
+            ),
+            unittest.mock.patch.object(
+                torch.cuda, "is_initialized", return_value=False
+            ),
+        ):
+            restore = _checkpoint_stop._answer_cuda_queries_from_child()
+            try:
+                self.assertTrue(torch.cuda.is_available())
+                self.assertEqual(torch.cuda.device_count(), 2)
+                self.assertEqual(torch.cuda.get_device_name(), "GPU A")
+                self.assertEqual(torch.cuda.get_device_capability("cuda:1"), (9, 0))
+                with self.assertRaises(AssertionError):
+                    torch.cuda.get_device_properties(2)
+            finally:
+                restore()
+        self.assertEqual(
+            {name: getattr(torch.cuda, name) for name in query_names}, originals
+        )
 
 
 if __name__ == "__main__":
