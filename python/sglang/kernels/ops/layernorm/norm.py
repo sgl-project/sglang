@@ -131,6 +131,14 @@ def _schedule_rmsnorm(
     )
 
 
+def rmsnorm_schedule(
+    dim: int, dtype_bytes: int, fused_add: bool
+) -> Tuple[RMSNormSchedule, RMSNormSchedule, int]:
+    """The JIT RMSNorm's (decode schedule, prefill schedule, token threshold) for rows of ``dim``
+    elements of ``dtype_bytes`` each; the decode schedule serves up to the threshold."""
+    return _schedule_rmsnorm(dim, dtype_bytes, fused_add)
+
+
 @cache_once
 def _jit_rmsnorm_module(
     dim: int,
@@ -138,7 +146,10 @@ def _jit_rmsnorm_module(
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
     schedule: RMSNormSchedule,
+    trigger_at_entry: bool = False,
 ) -> Module:
+    # The default module keeps the template's default trigger, so its name is unchanged.
+    extra = (True,) if trigger_at_entry else ()
     args = make_cpp_args(
         dtype,
         dim,
@@ -148,6 +159,7 @@ def _jit_rmsnorm_module(
         schedule.vec_bytes,
         schedule.threads_per_row,
         schedule.rows_per_cta,
+        *extra,
     )
     return load_jit(
         "rmsnorm",
@@ -175,13 +187,16 @@ def precompile_rmsnorm(
     dtype: torch.dtype,
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
+    trigger_at_entry: bool = False,
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
-    (e.g. inside a CUDA graph capture) never compiles."""
+    (e.g. inside a CUDA graph capture) never compiles. ``trigger_at_entry``: the kernel lets
+    its PDL dependents launch at entry as well as after its stores."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
+    extra = (True,) if trigger_at_entry else ()
     modules = parallel_compile(
         functools.partial(
-            _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s
+            _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s, *extra
         )
         for s in dict.fromkeys((decode, prefill))
     )
@@ -225,11 +240,13 @@ def rmsnorm(
     eps: float = 1e-6,
     *,
     cast_x_before_out_mul: bool = False,
+    trigger_at_entry: bool = False,
 ) -> None:
     out = out if out is not None else input
     hidden_size = input.size(-1)
+    extra = (True,) if trigger_at_entry else ()
     dispatch = precompile_rmsnorm(
-        hidden_size, input.dtype, RMSNormMode.PLAIN, cast_x_before_out_mul
+        hidden_size, input.dtype, RMSNormMode.PLAIN, cast_x_before_out_mul, *extra
     )
     dispatch(input.size(0)).rmsnorm(input, weight, out, None, None, eps)
 
@@ -242,10 +259,16 @@ def fused_add_rmsnorm(
     eps: float = 1e-6,
     *,
     cast_x_before_out_mul: bool = False,
+    trigger_at_entry: bool = False,
 ) -> None:
     """In place: residual = T(input + residual); input = rmsnorm(residual) * weight."""
+    extra = (True,) if trigger_at_entry else ()
     dispatch = precompile_rmsnorm(
-        input.size(-1), input.dtype, RMSNormMode.FUSED_ADD, cast_x_before_out_mul
+        input.size(-1),
+        input.dtype,
+        RMSNormMode.FUSED_ADD,
+        cast_x_before_out_mul,
+        *extra,
     )
     dispatch(input.size(0)).rmsnorm(input, weight, None, residual, None, eps)
 

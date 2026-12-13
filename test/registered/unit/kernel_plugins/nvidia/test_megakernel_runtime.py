@@ -14,6 +14,7 @@ from sglang.kernels.plugin_kernels.nvidia import spec as registry
 from sglang.srt.kernel_plugins.nvidia import binding, kimi_k31_dflash_binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.speculative.domino_corrector import TransformerCorrector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -396,7 +397,7 @@ class TestDFlashBinding(CustomTestCase):
             },
         )
         self.assertIsNone(self._bind(names, runtime=serves))
-        corrector = kimi_k31_dflash_binding.TransformerCorrector(
+        corrector = TransformerCorrector(
             4,
             {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
             1e-5,

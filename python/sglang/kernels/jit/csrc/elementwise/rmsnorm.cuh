@@ -80,8 +80,9 @@ struct RMSNormParams {
 // One row tile per CTA. The row stays in registers between its two uses, the weight slice is loaded
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
-// join the barrier.
-template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL>
+// join the barrier. `kTriggerAtEntry` also triggers the dependents at entry, for a successor that reads only
+// weights before its `griddepcontrol.wait`.
+template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL, bool kTriggerAtEntry>
 __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
@@ -107,6 +108,10 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   const bool valid = Tile::kRowsPerCTA == 1 || row < params.num_tokens;
 
   __shared__ float s_partial[Tile::kRowsPerCTA][kWarpsPerRow];
+
+  if constexpr (kTriggerAtEntry) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   vec_t weight[kVecsPerThread];
 #pragma unroll
@@ -258,7 +263,8 @@ template <
     bool kUsePDL,
     uint32_t kVecBytes,
     uint32_t kThreadsPerRow,
-    uint32_t kRowsPerCTA>
+    uint32_t kRowsPerCTA,
+    bool kTriggerAtEntry = false>
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
@@ -267,7 +273,7 @@ struct RMSNormKernel {
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
-  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL>;
+  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kTriggerAtEntry>;
 
   static void
   run(const tvm::ffi::TensorView input,

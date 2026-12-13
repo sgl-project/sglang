@@ -413,11 +413,56 @@ class FusedKVMaterializeHelper:
                 "positions must match ctx_hidden token count for fused KV materialization: "
                 f"positions={positions.numel()}, total_ctx={total_ctx}."
             )
+        self.materialize_projected(
+            proj_out_2d=self.project(ctx_hidden),
+            positions=positions,
+            write_layer_kv=write_layer_kv,
+        )
 
+    @staticmethod
+    def _capturing() -> bool:
+        # A captured graph keeps writing to the buffers it saw at capture, and a later,
+        # larger eager call reallocates the workspace, so capture uses the graph's pool.
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+    def project(self, ctx_hidden: torch.Tensor) -> torch.Tensor:
+        """Every layer's K/V projection of the context hidden states: [tokens, n_layers * 2 * kv_size],
+        laid out as ``materialize_projected`` reads it."""
+        total_ctx = ctx_hidden.shape[0]
         if ctx_hidden.device != self.device:
             ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
         if ctx_hidden.dtype != self.flat_kv_weight.dtype:
             ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
+
+        if self._capturing():
+            proj_out_2d = None
+        else:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            proj_out_2d = self._proj_workspace[:total_ctx]
+
+        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+            proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+        elif self._mm_out_supported and proj_out_2d is not None:
+            try:
+                torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
+            except Exception:
+                self._mm_out_supported = False
+                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+        else:
+            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+        return proj_out_2d
+
+    def materialize_projected(
+        self,
+        *,
+        proj_out_2d: torch.Tensor,
+        positions: torch.Tensor,
+        write_layer_kv: Callable[[int, torch.Tensor, torch.Tensor], None],
+    ) -> None:
+        """K norm + RoPE on ``project``'s output (``positions`` [tokens], one per row), then
+        ``write_layer_kv(layer, k, v)`` for each layer in order."""
+        total_ctx = proj_out_2d.shape[0]
         if positions.device != self.device:
             positions = positions.to(
                 device=self.device, dtype=torch.int64, non_blocking=True
@@ -432,32 +477,14 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        # A captured graph keeps writing to the buffers it saw at capture, and a later,
-        # larger eager call reallocates the workspace, so capture uses the graph's pool.
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
-        if capturing:
-            proj_out_2d = tmp_k = tmp_v = None
+        if self._capturing():
+            tmp_k = tmp_v = None
         else:
-            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-            assert self._proj_workspace is not None
+            self._ensure_workspace(total_ctx, proj_out_2d.dtype)
             assert self._k_workspace is not None
             assert self._v_workspace is not None
-            proj_out_2d = self._proj_workspace[:total_ctx]
             tmp_k = self._k_workspace[:, :total_ctx]
             tmp_v = self._v_workspace[:, :total_ctx]
-
-        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
-            proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
-        elif self._mm_out_supported and proj_out_2d is not None:
-            try:
-                torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
-            except Exception:
-                self._mm_out_supported = False
-                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
-        else:
-            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
         cache_k, cache_v = _fused_norm_rope_stacked(

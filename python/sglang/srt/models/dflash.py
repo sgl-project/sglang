@@ -5,27 +5,25 @@
 from __future__ import annotations
 
 import logging
-from functools import cache, partial
-from typing import Iterable, Optional, Tuple
+from functools import partial
+from typing import Iterable, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.kernels.ops.communication import sp_collective
-from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
 )
-from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.communication import k3_ar_fusion
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -37,12 +35,10 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
-    should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
-    bf16_gemm_dispatch,
-    get_bf16_gemm_backend,
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -62,11 +58,18 @@ from sglang.srt.models.utils import (
     keeps_no_quant_config,
 )
 from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.speculative.dflash_candidate_topk import (
+    CandidateShard,
+    candidate_logits,
+    candidate_shard_topk,
+    candidate_topk,
+    merge_shard_candidates,
+    muse_gfx95_like,
+)
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
     get_dflash_layer_types,
-    is_dense_head_weight,
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
@@ -86,33 +89,13 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
-
-
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
-if _muse_gfx95_like:
+if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
         rowmajor_gemm_partials,
     )
-    from sglang.kernels.ops.speculative.dflash_candidates import (
-        MAX_PACKED_ID,
-        merge_candidates,
-        topk_packed,
-    )
+    from sglang.kernels.ops.speculative.dflash_candidates import MAX_PACKED_ID
     from sglang.kernels.ops.speculative.dflash_grouped_conv import (
         conv_applies,
         conv_finish_add_rmsnorm,
@@ -145,187 +128,6 @@ def _logical_linear_weight_shape(
     if logical_numel % output_features == 0:
         return (output_features, logical_numel // output_features)
     return (logical_numel,)
-
-
-def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
-) -> torch.Tensor:
-    """Project draft hiddens through the target head, restricted to the org vocab."""
-    if not use_quant_head:
-        weight = lm_head.weight
-        h = hidden.to(weight.dtype)
-        if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
-            # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
-            # (BF16 out) is bandwidth-bound.
-            from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
-                applies,
-                lmhead_fp32,
-            )
-
-            w = weight[:num_org]
-            if applies(h.contiguous(), w):
-                return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
-        # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
-        backend = get_bf16_gemm_backend()
-        if (
-            (backend.is_cutedsl() or backend.is_gemv())
-            and h.is_cuda
-            and weight.dtype == torch.bfloat16
-        ):
-            return bf16_gemm_dispatch(h, weight[:num_org], None)
-        return torch.matmul(h, weight[:num_org].T)
-    # A packed weight can't be row-sliced to the org vocab like the dense path,
-    # and flashinfer's radix top-k only reads dense rows (a crop view would be
-    # copied), so mask the padded tail out of the top-k instead.
-    logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
-    if logits.shape[-1] > num_org:
-        logits[:, num_org:] = float("-inf")
-    return logits
-
-
-def _candidate_ag_ready(group) -> bool:
-    # The kernel barriers on k3_ar_fusion's communicator, so only the TP group works.
-    return (
-        envs.SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG.get()
-        and k3_ar_fusion.enabled()
-        and group is get_parallel().tp_group
-        and _candidate_ag_registered()
-    )
-
-
-@cache
-def _candidate_ag_registered() -> bool:
-    if not k3_ar_fusion.register_sp_collective_comm():
-        logger.warning(
-            "DFLASH fused candidate all-gather: another communicator owns "
-            "TP%d; using NCCL.",
-            get_parallel().tp_size,
-        )
-        return False
-    logger.info(
-        "DFLASH fused candidate all-gather enabled (TP%d, one direct multicast "
-        "all-gather of the top-k values and ids)",
-        get_parallel().tp_size,
-    )
-    return True
-
-
-def _fused_candidate_all_gather(
-    group, vals: torch.Tensor, global_ids: torch.Tensor
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """[N, K] vals/ids -> [N, tp*K] fp32 vals, int32 ids, rank-major; None for NCCL."""
-    if not _candidate_ag_ready(group):
-        return None
-
-    rows, k = vals.shape
-    tp = group.world_size
-    # Each rank's [N, 2K] int32 shard must be whole 16 B vectors.
-    if (rows * k) % 2:
-        return None
-    # The kernel copies raw 16 B vectors; bf16 is only its host-side dtype check.
-    # One buffer per k: a symm_buffer name fixes its width.
-    out = k3_ar_fusion.try_symm_buffer(
-        f"dflash_candidate_ag_k{k}", rows, tp * 4 * k, torch.bfloat16
-    )
-    if out is None:
-        return None
-    payload = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
-    payload[:, :k].view(torch.float32).copy_(vals)
-    payload[:, k:].copy_(global_ids)
-    sp_collective.all_gather_direct(
-        tp,
-        payload.view(torch.bfloat16),
-        out,
-        output_mc_ptr=k3_ar_fusion.get_mc_ptr(out),
-        # One CTA covers the few hundred bytes each rank sends.
-        tuning=sp_collective.Tuning(num_blocks=1, block_size=128),
-    )
-    # [tp, N, 2K] rank-major -> [N, tp, 2K]; reshape copies each half contiguous.
-    gathered = out.view(torch.int32).view(tp, rows, 2 * k).transpose(0, 1)
-    gathered_vals = gathered[..., :k].view(torch.float32).reshape(rows, tp * k)
-    gathered_ids = gathered[..., k:].reshape(rows, tp * k)
-    return gathered_vals, gathered_ids
-
-
-def candidate_topk(
-    hidden: torch.Tensor,
-    lm_head: nn.Module,
-    k: int,
-    *,
-    with_partition: bool = False,
-    merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
-
-    Under TP (vocab-sharded lm_head): local top-k per shard, all-gather K logits/ids (not
-    the full vocab), then a global top-k -- identical candidates at O(tp*K) instead of
-    O(vocab) gather bandwidth. with_partition also returns the full-vocabulary lse [N] fp32.
-    merged_unary_transform (TP > 1 without the partition, power-of-two TP, gfx950 kernels):
-    ``(multiplier, softcap)``; the local top-k packs values and ids for one FP32 all-gather,
-    one kernel merges them and returns ``tanh(v * multiplier / softcap) * softcap`` as the values.
-    """
-    # The worker screens the head before capture, but the eager fallbacks attach
-    # whatever the target has.
-    weight = getattr(lm_head, "weight", None)
-    quant_method = getattr(lm_head, "quant_method", None)
-    use_quant_head = should_apply_lm_head_quant_method(lm_head, quant_method)
-    if not use_quant_head and not is_dense_head_weight(weight):
-        raise RuntimeError(
-            "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
-            "or a supported lm_head.quant_method."
-        )
-    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
-    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
-    replicated = isinstance(lm_head, nn.Embedding)
-    if (
-        not replicated
-        and lm_head.tp_size > 1
-        and lm_head.tp_size != get_parallel().tp_size
-    ):
-        raise RuntimeError(
-            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
-            "group other than the draft's; with dp attention, pass "
-            "--enable-dp-lm-head."
-        )
-    tp = replicated or lm_head.tp_size == 1
-    if replicated:
-        num_org = int(weight.shape[0])
-    elif tp:
-        num_org = int(lm_head.org_vocab_size)
-    else:
-        num_org = int(lm_head.shard_indices.num_org_elements)
-    logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
-    )
-    if merged_unary_transform is not None and not tp and not with_partition:
-        multiplier, softcap = merged_unary_transform
-        start = int(lm_head.shard_indices.org_vocab_start_index)
-        gathered = lm_head.tp_group.all_gather(topk_packed(logits, k, start), dim=-1)
-        ids, vals = merge_candidates(
-            gathered, k, multiplier=multiplier, softcap=softcap
-        )
-        return ids, vals, None
-    lse = None
-    if with_partition:
-        vals, ids, lse = lilicorr_topk_lse(logits, k)
-    else:
-        # The selector's largest single cost: it reads the whole logits tensor.
-        vals, ids = radix_topk(logits, k)
-    if tp:
-        return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
-    if gathered is not None:
-        gathered_vals, gathered_ids = gathered
-    else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
-    if lse is not None:
-        lse = torch.logsumexp(
-            lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
-        )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
 
 
 def _is_pow2_above_one(n: int) -> bool:
@@ -556,7 +358,11 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
+        """``skip_all_reduce``: o_proj returns this rank's partial sum (see
+        ``DFlashDecoderLayer.defer_boundary_reduce``)."""
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
@@ -569,7 +375,7 @@ class DFlashAttention(nn.Module):
                 # ROCm Muse path: K and V land in their own contiguous rows, which the
                 # attention backend would otherwise copy them into.
                 kv_out = None
-                if _muse_gfx95_like:
+                if muse_gfx95_like:
                     kv_out = (
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
                         qkv.new_empty((qkv.shape[0], self.kv_size)),
@@ -616,7 +422,10 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        if skip_all_reduce:
+            output, _ = self.o_proj(attn_output, skip_all_reduce=True)
+        else:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -900,13 +709,23 @@ class DFlashMLP(nn.Module):
             and tuple(self.gate_up_proj.weight.shape) in _GFX950_HIPBLASLT_WEIGHTS
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def gate_up_act(self, x: torch.Tensor) -> torch.Tensor:
+        """The merged gate/up projection and its activation: down_proj's input."""
         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
             gate_up = F.linear(x, self.gate_up_proj.weight)
         else:
             gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        return self.act_fn(gate_up)
+
+    def forward(
+        self, x: torch.Tensor, *, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
+        """``skip_all_reduce``: down_proj returns this rank's partial sum."""
+        x = self.gate_up_act(x)
+        if skip_all_reduce:
+            x, _ = self.down_proj(x, skip_all_reduce=True)
+        else:
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -927,7 +746,7 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
     return out.flatten(-2)
 
 
-def _is_plain_rmsnorm(norm: RMSNorm) -> bool:
+def is_plain_rmsnorm(norm: RMSNorm) -> bool:
     """Whether ``norm`` computes the plain BF16 add-RMSNorm the fused output convolution implements."""
     return (
         type(norm) is RMSNorm
@@ -938,6 +757,22 @@ def _is_plain_rmsnorm(norm: RMSNorm) -> bool:
         and norm.override_orig_dtype is None
         and norm.variance_size_override is None
     )
+
+
+def _row_parallel_all_reduce(linear: RowParallelLinear, partial: torch.Tensor):
+    """The all-reduce ``linear.forward`` skips under ``skip_all_reduce``, with no forward batch (no quantized
+    communication) and outside sequence parallelism, as the draft layers call it."""
+    _, tp_size = get_group_rank_size(linear.tp_group)
+    if not (
+        ((linear.reduce_results and tp_size > 1) or linear.use_decode_attn_tp)
+        and not should_skip_mlp_all_reduce()
+    ):
+        return partial
+    if linear.use_dp_attention_reduce:
+        return get_parallel().attn_tp_group.all_reduce(partial)
+    if linear.parallel_group == "tp":
+        return get_parallel().tp_group.all_reduce(partial)
+    return tensor_model_parallel_all_reduce(partial)
 
 
 class DFlashGroupedConv(nn.Module):
@@ -970,7 +805,7 @@ class DFlashGroupedConv(nn.Module):
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
-        self.fused = _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -1040,7 +875,7 @@ class DFlashGroupedConv(nn.Module):
         norm: RMSNorm,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """``norm(finish(hidden_states, coefficients), residual)``, in one kernel on the fused path."""
-        if self._fused_applies(hidden_states) and _is_plain_rmsnorm(norm):
+        if self._fused_applies(hidden_states) and is_plain_rmsnorm(norm):
             return conv_finish_add_rmsnorm(
                 hidden_states,
                 coefficients,
@@ -1051,6 +886,15 @@ class DFlashGroupedConv(nn.Module):
                 block_size=self.block_size,
             )
         return norm(self.finish(hidden_states, coefficients), residual)
+
+
+class PendingBoundary(NamedTuple):
+    """A sublayer output still to finish: its output convolution ``(conv, coefficients)`` and, when its row-parallel
+    projection skipped the all-reduce, that projection (``pending_reduce``)."""
+
+    conv: DFlashGroupedConv
+    coefficients: torch.Tensor
+    pending_reduce: Optional[RowParallelLinear] = None
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -1096,17 +940,13 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
-        input_conv: Optional[Tuple[DFlashGroupedConv, torch.Tensor]] = None,
+        input_conv: Optional[PendingBoundary] = None,
         **attn_kwargs,
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        Optional[Tuple[DFlashGroupedConv, torch.Tensor]],
-    ]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[PendingBoundary]]:
         """Returns ``(hidden_states, residual, output_conv)``.
 
-        ``input_conv`` / ``output_conv`` is an output convolution ``(conv, coefficients)`` still to apply to the
-        hidden states it travels with; the consumer runs it inside its residual add + RMSNorm.
+        ``input_conv`` / ``output_conv`` is a sublayer boundary still to finish on the hidden states it travels with;
+        the consumer runs it inside its residual add + RMSNorm (``sublayer_boundary``).
         """
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
@@ -1117,14 +957,28 @@ class DFlashDecoderLayer(nn.Module):
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
         if residual is None:
             residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states = self._norm(self.input_layernorm, hidden_states)
         elif input_conv is not None:
-            conv, coefficients = input_conv
-            hidden_states, residual = conv.finish_add_norm(
-                hidden_states, coefficients, residual, self.input_layernorm
+            hidden_states, residual = self.sublayer_boundary(
+                hidden_states,
+                boundary=input_conv,
+                residual=residual,
+                norm=self.input_layernorm,
             )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states, residual = self._norm(
+                self.input_layernorm, hidden_states, residual
+            )
+
+        defer_reduce = (
+            self.attention_conv is not None
+            and self.mlp_conv is not None
+            and self.post_self_attn_layernorm is None
+            and self.post_feedforward_layernorm is None
+            and self.defer_boundary_reduce(hidden_states)
+        )
+        if defer_reduce:
+            attn_kwargs = {**attn_kwargs, "skip_all_reduce": True}
 
         attention_kernel = None
         if self.attention_conv is not None:
@@ -1137,29 +991,85 @@ class DFlashDecoderLayer(nn.Module):
             **attn_kwargs,
         )
         if attention_kernel is not None and self.post_self_attn_layernorm is None:
-            hidden_states, residual = self.attention_conv.finish_add_norm(
-                attn_out, attention_kernel, residual, self.post_attention_layernorm
+            hidden_states, residual = self.sublayer_boundary(
+                attn_out,
+                boundary=PendingBoundary(
+                    self.attention_conv,
+                    attention_kernel,
+                    self.self_attn.o_proj if defer_reduce else None,
+                ),
+                residual=residual,
+                norm=self.post_attention_layernorm,
             )
         else:
             if attention_kernel is not None:
                 attn_out = self.attention_conv.finish(attn_out, attention_kernel)
             if self.post_self_attn_layernorm is not None:
                 attn_out = self.post_self_attn_layernorm(attn_out)
-            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            hidden_states, residual = self._norm(
+                self.post_attention_layernorm, attn_out, residual
+            )
 
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        if defer_reduce:
+            hidden_states = self.mlp(hidden_states, skip_all_reduce=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
         if self.post_feedforward_layernorm is not None:
             if mlp_kernel is not None:
                 hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
-            return hidden_states, residual, (self.mlp_conv, mlp_kernel)
+        if defer_reduce:
+            return (
+                hidden_states,
+                residual,
+                PendingBoundary(self.mlp_conv, mlp_kernel, self.mlp.down_proj),
+            )
+        if self.defers_output(hidden_states):
+            return hidden_states, residual, PendingBoundary(self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
+
+    def defers_output(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the MLP's output convolution travels to the consumer's residual add + RMSNorm instead of
+        finishing in this layer; asked only of a layer with an MLP convolution and no post-feed-forward norm."""
+        return self.mlp_conv.fused
+
+    def defer_boundary_reduce(self, hidden_states: torch.Tensor) -> bool:
+        """Whether o_proj and down_proj skip their all-reduce, leaving it to ``sublayer_boundary``; asked only of a
+        layer with both convolutions and no sandwich norms. True is valid only outside sequence parallelism."""
+        return False
+
+    def sublayer_boundary(
+        self,
+        partial: torch.Tensor,
+        *,
+        boundary: PendingBoundary,
+        residual: torch.Tensor,
+        norm: nn.Module,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """A sublayer's end: the projection's pending all-reduce (if deferred), the output convolution and the next
+        residual add + RMSNorm (the next sublayer's norm, or the model's final norm)."""
+        if boundary.pending_reduce is not None:
+            partial = _row_parallel_all_reduce(boundary.pending_reduce, partial)
+        return boundary.conv.finish_add_norm(
+            partial, boundary.coefficients, residual, norm
+        )
+
+    def norm_trigger_at_entry(self, norm: nn.Module, x: torch.Tensor) -> bool:
+        """Whether ``norm`` (this layer's input or post-attention norm) lets its PDL dependents launch at kernel entry
+        instead of after its stores; for a successor that reads only weights before its wait."""
+        return False
+
+    def _norm(self, norm: nn.Module, x: torch.Tensor, residual=None):
+        if self.norm_trigger_at_entry(norm, x):
+            return norm(x, residual, trigger_at_entry=True)
+        if residual is None:
+            return norm(x)
+        return norm(x, residual)
 
 
 class DFlashDraftModel(nn.Module):
@@ -1225,7 +1135,7 @@ class DFlashDraftModel(nn.Module):
                 prefix=embed_prefix,
             )
 
-        if _muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
+        if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
                 rowmajor_weights=_GFX950_ROWMAJOR_WEIGHTS
             )
@@ -1386,10 +1296,10 @@ class DFlashDraftModel(nn.Module):
         if self.quantizable:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
-            projected = self._gather_fc_columns(self.fc(target_hidden))
+            return self.finish_fc_columns(self.scatter_fc_columns(target_hidden))
         elif (
             self.shards_context_fc
-            and _muse_gfx95_like
+            and muse_gfx95_like
             and get_parallel().tp_size > 1
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
@@ -1398,6 +1308,15 @@ class DFlashDraftModel(nn.Module):
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def projection_is_local(self) -> bool:
+        """Whether ``project_target_hidden`` is this class's own projection with no collective inside (no TP-split
+        fc, no sharded gfx95 projection); fixed at construction, alike on every rank."""
+        return (
+            type(self).project_target_hidden is DFlashDraftModel.project_target_hidden
+            and self.fc_tp_columns is None
+            and not (self.shards_context_fc and muse_gfx95_like)
+        )
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1416,13 +1335,21 @@ class DFlashDraftModel(nn.Module):
         width = hidden_size // parallel.tp_size
         return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
 
-    def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
-        # Each element is one rank's value plus zeros, so the all-reduce gathers
-        # exactly (a -0.0 comes back as +0.0).
+    def scatter_fc_columns(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """With a TP-split fc (``fc_tp_columns``): this rank's fc columns of ``target_hidden``, placed in a
+        zero [N, hidden_size] row; no collective. ``finish_fc_columns`` completes the projection."""
+        local = self.fc(target_hidden)
         start, end = self.fc_tp_columns
         full = local.new_zeros(local.shape[0], int(self.config.hidden_size))
         full[:, start:end] = local
-        return get_parallel().tp_group.all_reduce(full)
+        return full
+
+    def finish_fc_columns(self, full: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden`` from every rank's ``scatter_fc_columns``: their all-reduce, then the
+        hidden norm; call it on every TP rank."""
+        # Each element is one rank's value plus zeros, so the all-reduce gathers
+        # exactly (a -0.0 comes back as +0.0).
+        return self.hidden_norm(get_parallel().tp_group.all_reduce(full))
 
     def _project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """``fc(target_hidden)`` with each TP rank projecting its contiguous slice of the
@@ -1432,7 +1359,7 @@ class DFlashDraftModel(nn.Module):
         parallel = get_parallel()
         rows = weight.shape[0] // parallel.tp_size
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
-        if _muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
+        if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
@@ -1484,9 +1411,11 @@ class DFlashDraftModel(nn.Module):
             if residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
-                conv, coefficients = output_conv
-                hidden_states, _ = conv.finish_add_norm(
-                    hidden_states, coefficients, residual, self.norm
+                hidden_states, _ = self.layers[-1].sublayer_boundary(
+                    hidden_states,
+                    boundary=output_conv,
+                    residual=residual,
+                    norm=self.norm,
                 )
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
@@ -1822,6 +1751,11 @@ class CandidateSelector(nn.Module):
         )
         self.hidden_projection = nn.Linear(hidden_size, state_rank, bias=False)
 
+    def early_projection(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        """``hidden_projection(hidden_states)`` started before the candidates, for ``build_lattice``'s
+        ``projected_hidden``; None projects inside ``build_lattice``."""
+        return None
+
     def build_lattice(
         self,
         *,
@@ -1829,14 +1763,19 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        projected_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """score[b,e,p,c] = unary[b,e,c] + <A[pred[b,e,p]] * project(h[b,e]), B[c]>
 
-        pred is cand[b,e-1], and the verified anchor for slot 0.
+        pred is cand[b,e-1], and the verified anchor for slot 0. ``projected_hidden`` is
+        ``hidden_projection(hidden_states)`` when the caller has it already.
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        if projected_hidden is None:
+            hidden = self.hidden_projection(hidden_states)
+        else:
+            hidden = projected_hidden
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -1921,7 +1860,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # worker rewrites the block's committed cache rows from the target's hidden states
         # after verify; no later step reads the rest. So the block's K/V never need to reach
         # the cache there. Other backends read the block's K/V from the cache.
-        if _muse_gfx95_like:
+        if muse_gfx95_like:
             for layer in self.layers:
                 layer.self_attn.save_kv_cache = False
         draft_config = self.draft_config
@@ -1942,7 +1881,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
         self.merge_candidates_fused = (
-            _muse_gfx95_like
+            muse_gfx95_like
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
@@ -1976,8 +1915,17 @@ class DFlash2DraftModel(DFlashDraftModel):
                 ),
             )
             return ids, vals
-        ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+        shard = candidate_shard_topk(
+            candidate_logits(hidden, self.lm_head), self.candidate_selector.top_k
+        )
+        return self.merge_and_transform(shard)
+
+    def merge_and_transform(
+        self, shard: CandidateShard
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Every rank's shard candidates -> global candidate_ids / unary_logits [N, K]."""
+        ids, vals, _ = merge_shard_candidates(
+            shard, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
 

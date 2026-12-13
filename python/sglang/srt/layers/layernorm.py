@@ -546,7 +546,12 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        trigger_at_entry: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """``trigger_at_entry`` (CUDA only): the JIT kernel lets its PDL dependents launch at
+        entry (``kernels.ops.layernorm.norm.rmsnorm``); the non-JIT CUDA paths ignore it."""
+        trigger_kwargs = {"trigger_at_entry": True} if trigger_at_entry else {}
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -665,7 +670,11 @@ class RMSNorm(BaseFusedOp):
                     and x.dtype == self.weight.dtype
                 ):
                     _jit_fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
+                        x,
+                        residual,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        **trigger_kwargs,
                     )
                 else:
                     fused_add_rmsnorm(
@@ -678,7 +687,13 @@ class RMSNorm(BaseFusedOp):
             and x.dtype == self.weight.dtype
         ):
             result = torch.empty_like(x)
-            _jit_rmsnorm(x, self.weight.data, result, self.variance_epsilon)
+            _jit_rmsnorm(
+                x,
+                self.weight.data,
+                result,
+                self.variance_epsilon,
+                **trigger_kwargs,
+            )
         else:
             result = rmsnorm(x, self.weight.data, self.variance_epsilon)
 

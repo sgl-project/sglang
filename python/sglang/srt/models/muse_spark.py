@@ -190,9 +190,9 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
                     alpha=self.lm_scale,
                     out=out,
                 )
-            logits = torch.mm(
-                hidden_states.to(lm_head.weight.dtype),
-                lm_head.weight.T,
+            logits = self.lm_head_matmul(
+                hidden_states=hidden_states,
+                weight=lm_head.weight,
                 out_dtype=output_dtype,
                 out=out,
             )
