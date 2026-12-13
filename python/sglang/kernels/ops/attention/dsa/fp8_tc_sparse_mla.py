@@ -1,8 +1,9 @@
-"""Custom SM120 FP8 Tensor-Core Scaled-FP8 Sparse MLA kernel with fused learnable attn_sink.
+# SPDX-License-Identifier: Apache-2.0
+"""Triton sparse MLA for the scaled FP8 DSA KV layout on NVIDIA SM12x.
 
-Reads SGLang's fp8_ds_mla KV pool directly (656 B/token: 512 FP8 E4M3 NoPE + 4xFP32 scales + 64 BF16 RoPE),
-quantizes Q per 128-dim group in registers once before the KV loop, and executes BOTH QK and PV NoPE tiles
-directly on SM120 FP8 Tensor Cores (1.85x faster than BF16-dequant Triton Sparse MLA, cos > 0.9996).
+Each 656-byte row contains 512 E4M3 values, four FP32 scales and 64 BF16
+RoPE values. Quantize Q once per 128-element group before the KV loop.
+The NoPE QK and PV dots use FP8 Tensor Cores and accumulate in FP32.
 """
 
 from typing import Optional
@@ -10,6 +11,8 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.arch import current_arch
 
 
 @triton.jit
@@ -200,11 +203,22 @@ def fp8_tc_sparse_mla_forward(
     topk_length: Optional[torch.Tensor] = None,
     attn_sink: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """Attend to physical KV slots, skipping -1 entries and each masked tail."""
+    if not current_arch().is_sm(12):
+        raise RuntimeError("FP8 Tensor Core sparse MLA requires NVIDIA SM12x.")
     B, H, D_QK = q_all.shape
     assert v_head_dim == 512 and D_QK == 576
-    kv_flat = kv_cache.reshape(-1, kv_cache.shape[-1])
-    assert kv_flat.shape[-1] == 656 and kv_flat.is_contiguous()
-    kv_f8 = kv_flat.view(torch.float8_e4m3fn)
+    assert q_all.dtype == torch.bfloat16 and q_all.stride(-1) == 1
+    assert kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+    assert kv_cache.shape[-1] == 656 and kv_cache.is_contiguous()
+    assert page_table_1.shape[0] == B and page_table_1.stride(-1) == 1
+    if topk_length is not None:
+        assert topk_length.numel() == B
+        topk_length = topk_length.contiguous()
+    if attn_sink is not None:
+        assert attn_sink.shape == (H,) and attn_sink.dtype == torch.float32
+        attn_sink = attn_sink.contiguous()
+    kv_f8 = kv_cache.view(torch.float8_e4m3fn)
     out = torch.empty((B, H, v_head_dim), dtype=torch.bfloat16, device=q_all.device)
     if B == 0:
         return out

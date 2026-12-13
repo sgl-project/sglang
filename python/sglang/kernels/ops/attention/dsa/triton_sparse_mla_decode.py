@@ -10,6 +10,7 @@ on DSA shapes:
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _FP8_MAX,
     _LOG2E,
@@ -131,11 +132,8 @@ def triton_sparse_mla_decode_splitk(
 
     BLOCK_H = 16
     BLOCK_K = _sparse_mla_block_k(kv)
-    if (
-        q_nope.is_cuda
-        and torch.version.hip is None
-        and torch.cuda.get_device_capability(q_nope.device) in ((12, 0), (12, 1))
-    ):
+    # Keep the split-K tile within SM12x's shared memory budget.
+    if current_arch().is_sm(12):
         BLOCK_K = min(BLOCK_K, 32)
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H

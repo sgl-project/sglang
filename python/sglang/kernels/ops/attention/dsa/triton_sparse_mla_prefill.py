@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Fused Triton sparse-MLA prefill for DeepSeek Sparse Attention (DSA) on CUDA.
 
-One Triton program per query token: the heads are padded into a 16-row MMA tile
-rather than into the grid, the online softmax stays in registers, and ``V`` is
-read as ``kv[:, :d_v]``, so there are no partials and no merge pass.
+Each program handles one query token and up to 32 heads. The online softmax
+stays in registers and reads ``V`` as ``kv[:, :d_v]``, with no partials or merge
+pass. Larger head counts use multiple independent programs per token.
 ``dsa/triton_sparse_mla.py`` is the ROCm sibling of this bf16 module; it takes FP8 and
 BF16 KV on gfx942 and gfx950.
 
@@ -366,8 +366,9 @@ def _config():
         return _PINNED[cap]
     if cap not in _UNTUNED_ARCH_WARNED:
         _UNTUNED_ARCH_WARNED.add(cap)
-        # A working tile is not necessarily a tuned one. Say so rather than
-        # silently claiming performance on an architecture outside _PINNED.
+        # The kernel is correct on any SM90+ device, but the tile was only swept
+        # on the architectures in _PINNED. Say so rather than quietly running a
+        # config nobody has measured; add an entry there once swept.
         logger.warning(
             "triton_sparse_mla: no tuned tile for sm_%d%d; falling back to %s. "
             "Sweep and add it to _PINNED for best throughput.",
