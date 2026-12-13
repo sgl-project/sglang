@@ -134,6 +134,18 @@ _AR_NORM_TRIGGER = envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get()
 _AR_NORM_TWO_SHOT_TRIGGER = (
     envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get()
 )
+# MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
+# kernel beside it and the reduce + MoE boundary norms after it, in decode and target
+# verify of at most _SHARED_AR_SPLIT_MAX_ROWS rows
+# (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE). The push runs _PUSH_CTAS CTAs of
+# _PUSH_THREADS threads after a _PUSH_DELAY_US start delay; the consumer releases PDL
+# right after its wait.
+_SHARED_AR_SPLIT = envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get()
+_SHARED_AR_SPLIT_MAX_ROWS = 160
+_SHARED_AR_SPLIT_PUSH_CTAS = 2
+_SHARED_AR_SPLIT_PUSH_THREADS = 1024
+_SHARED_AR_SPLIT_PUSH_DELAY_US = 20
+_SHARED_AR_SPLIT_STREAMS: dict = {}
 
 
 def _parse_ar_norm_cluster_from_rows() -> tuple[int, int]:
@@ -188,8 +200,9 @@ def _ar_norm_cluster_for(hidden_size: int, wide: bool) -> int:
 
 def _request_ar_norm_workspace(hidden_size: int):
     """The fused TP boundaries' lease on the TP group's symmetric workspace (the
-    custom all-reduce's push slot), or None when they cannot run."""
-    if not _AR_NORM_FUSION or not torch.cuda.is_available():
+    custom all-reduce's push slot), or None when they cannot run. Also the
+    split-phase shared all-reduce's (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE)."""
+    if not (_AR_NORM_FUSION or _SHARED_AR_SPLIT) or not torch.cuda.is_available():
         return None
     p = get_parallel()
     if (
@@ -217,6 +230,8 @@ def _request_ar_norm_workspace(hidden_size: int):
             "workspace; keeping the unfused all-reduce and norms"
         )
         return None
+    if not _AR_NORM_FUSION:
+        return lease
     logger.info(
         "Ergo all-reduce + norm fusion on (SGLANG_OPT_ERGO_AR_NORM_FUSION): tp=%d, "
         "cluster=%d, multicast=%s, trigger_after_push=%s, slot=%d B, max_tokens=%d, "
@@ -258,6 +273,68 @@ def _projects_draft_hidden(projector, forward_mode, capture_hidden_mode) -> bool
     )
 
 
+def _shared_split_stream(device: torch.device) -> torch.cuda.Stream:
+    """The side stream of the split-phase push (one per device, created lazily)."""
+    stream = _SHARED_AR_SPLIT_STREAMS.get(device)
+    if stream is None:
+        stream = _SHARED_AR_SPLIT_STREAMS[device] = torch.cuda.Stream(device=device)
+    return stream
+
+
+def _mega_moe_free_sms() -> int:
+    """SMs MegaMoE's whole-grid launch leaves free on sm_100+: at least the physical
+    count minus its even CTA count (SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS); 0
+    below sm_100, where nothing is reserved."""
+    if not current_arch().is_sm_at_least(10):
+        return 0
+    dev = torch.cuda.current_device()
+    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    reserved = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
+    mega = max(2, num_sms - reserved)
+    return num_sms - (mega - mega % 2)
+
+
+def _log_shared_split(lease, hidden_size: int) -> bool:
+    """Startup line of SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE (or why it cannot run);
+    whether the split path may run."""
+    knob = "SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE"
+    if lease is None:
+        logger.warning(
+            "%s: no push workspace on the TP group; keeping the shared expert's "
+            "all-reduce",
+            knob,
+        )
+        return False
+    free = _mega_moe_free_sms()
+    if free < _SHARED_AR_SPLIT_PUSH_CTAS:
+        # The push is ready (shared down end) before MegaMoE (routing join): on SMs
+        # MegaMoE's grid needs, its last clusters would wait for the whole push.
+        logger.warning(
+            "%s needs %d SM(s) MegaMoE leaves free, it leaves %d "
+            "(SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS=%d); keeping the shared "
+            "expert's all-reduce",
+            knob,
+            _SHARED_AR_SPLIT_PUSH_CTAS,
+            free,
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(),
+        )
+        return False
+    slot = lease.request.push_slot_bytes
+    logger.info(
+        "Ergo split-phase shared all-reduce on (%s): rows 1-%d, push %d CTA(s) x %d "
+        "threads after %d us, %s, consumer cluster %d, trigger_early=True, slot=%d B",
+        knob,
+        min(_SHARED_AR_SPLIT_MAX_ROWS, slot // (2 * hidden_size)),
+        _SHARED_AR_SPLIT_PUSH_CTAS,
+        _SHARED_AR_SPLIT_PUSH_THREADS,
+        _SHARED_AR_SPLIT_PUSH_DELAY_US,
+        "multicast" if lease.has_multicast else "unicast",
+        _ar_norm_cluster(hidden_size),
+        slot,
+    )
+    return True
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -289,8 +366,9 @@ class ErgoModel(nn.Module):
         # SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: the DSpark draft's context
         # projection (set by the DSpark worker through ErgoForCausalLM).
         self.draft_projector = None
-        # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION).
+        # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION / _SHARED_AR_SPLIT_PHASE).
         self.ar_norm_lease = None
+        self.shared_split_ok = False
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -303,6 +381,11 @@ class ErgoModel(nn.Module):
         # boundary's algorithm, once per forward (not in sequence-parallel extends)
         ar_comm = self._ar_norm_comm(forward_batch, n) if sp is None else None
         ar = {"ar_comm": ar_comm, "ar_two_shot": 0 < _AR_NORM_TWO_SHOT_ATTN <= n}
+        # SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: the split shared all-reduce's
+        # communicator, once per forward
+        ar["ar_split"] = (
+            self._shared_split_comm(forward_batch, n) if sp is None else None
+        )
         aux = []
         for lid, layer in enumerate(self.layers):
             res, hidden = layer(
@@ -329,12 +412,30 @@ class ErgoModel(nn.Module):
         """The push communicator of the fused TP boundaries for this batch, or None
         (SGLANG_OPT_ERGO_AR_NORM_FUSION). The same on every rank."""
         lease = self.ar_norm_lease
-        if lease is None or not 1 <= num_tokens <= _AR_NORM_MAX_TOKENS:
+        if not _AR_NORM_FUSION or lease is None:
+            return None
+        if not 1 <= num_tokens <= _AR_NORM_MAX_TOKENS:
             return None
         if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
             return None
         # The MoE boundary stages shared and routed rows: 2 * hidden bf16 a token.
         if num_tokens * 4 * self.config.hidden_size > lease.request.push_slot_bytes:
+            return None
+        return lease.get_communicator()
+
+    def _shared_split_comm(self, fb, num_tokens: int):
+        """The push communicator of the split-phase shared all-reduce for this batch,
+        or None (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE): decode / target verify of
+        1.._SHARED_AR_SPLIT_MAX_ROWS rows whose H rows fit the push slot. The same
+        on every rank."""
+        lease = self.ar_norm_lease
+        if not _SHARED_AR_SPLIT or lease is None or not self.shared_split_ok:
+            return None
+        if not 1 <= num_tokens <= _SHARED_AR_SPLIT_MAX_ROWS:
+            return None
+        if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
+            return None
+        if num_tokens * 2 * self.config.hidden_size > lease.request.push_slot_bytes:
             return None
         return lease.get_communicator()
 
@@ -453,9 +554,11 @@ class ErgoForCausalLM(nn.Module):
     def precompile_kernels_after_loading(self) -> None:
         if _embed_gather_mode() == 2 and self.model.peer_embedding is None:
             self.model.setup_peer_embedding()
-        if _AR_NORM_FUSION and self.model.ar_norm_lease is None:
-            lease = _request_ar_norm_workspace(self.config.hidden_size)
-            self.model.ar_norm_lease = lease
+        m, hidden = self.model, self.config.hidden_size
+        if (_AR_NORM_FUSION or _SHARED_AR_SPLIT) and m.ar_norm_lease is None:
+            m.ar_norm_lease = _request_ar_norm_workspace(hidden)
+        if _SHARED_AR_SPLIT:
+            m.shared_split_ok = _log_shared_split(m.ar_norm_lease, hidden)
         _precompile_dense_gemm_kernels(self)
 
     def post_load_weights(self) -> None:
@@ -544,12 +647,24 @@ class ErgoBlock(nn.Module):
         self.post_ffn_residual = ErgoResidual(h)
 
     def forward(
-        self, res, x, next_norm, pos, fb, sp=None, ar_comm=None, ar_two_shot=False
+        self,
+        res,
+        x,
+        next_norm,
+        pos,
+        fb,
+        sp=None,
+        ar_comm=None,
+        ar_two_shot=False,
+        ar_split=None,
     ):
         """With `sp` (a sequence-parallel extend), res, x and both outputs hold
         this rank's rows only. With `ar_comm` (SGLANG_OPT_ERGO_AR_NORM_FUSION;
         never with `sp`), the TP all-reduces run fused with the boundary norms
-        after them; `ar_two_shot` picks the attention boundary's 2-shot push."""
+        after them; `ar_two_shot` picks the attention boundary's 2-shot push. With
+        `ar_split` (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE; never with `sp`), a
+        MegaMoE layer's shared all-reduce is split around MegaMoE and fused with
+        the MoE boundary norms."""
         an, ar = self.post_attention_norm, self.post_attention_residual
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
@@ -563,6 +678,11 @@ class ErgoBlock(nn.Module):
         else:
             attn = self.attention(x, pos, fb, sp)
             res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
+        if ar_split is not None and moe:
+            routed = self.feed_forward.forward_mega_moe_split(ffn_in, fb, ar_split)
+            if routed is not None:
+                # The shared partial was pushed beside MegaMoE: reduce it here.
+                return self._split_megamoe_boundary(ar_split, routed, res, next_norm)
         if sp is not None and moe and _PREFILL_FUSE_FFN_OUT_NORMS:
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
@@ -616,6 +736,28 @@ class ErgoBlock(nn.Module):
             eps=fn.eps,
             cluster_size=_ar_norm_cluster(shared.shape[1]),
             trigger_after_push=_AR_NORM_TRIGGER,
+        )
+
+    def _split_megamoe_boundary(self, comm, routed, res, next_norm):
+        """The consumer half of the split-phase shared all-reduce
+        (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE): `allreduce(shared)` from the partials
+        `forward_mega_moe_split` pushed, then `ergo_moe_out_norm_residual_norm(.,
+        routed, ...)` in the same kernel. `routed`: MegaMoE's rows."""
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
+        return push.ergo_megamoe_out_split_norm_residual_norm(
+            comm,
+            routed.contiguous(),
+            res.contiguous(),
+            shared_norm_weight=ff.shared_expert_output_norm.scale,
+            branch_norm_weight=fn.weight,
+            branch_coefficient=fr.branch_coefficient,
+            residual_coefficient=fr.residual_coefficient,
+            next_norm_weight=next_norm.weight,
+            eps=fn.eps,
+            cluster_size=_ar_norm_cluster(routed.shape[1]),
+            trigger_early=True,
         )
 
 
@@ -1218,6 +1360,76 @@ class ErgoMoEFeedForward(nn.Module):
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
         # The pack kernel casts the routed rows to the shared rows' dtype too.
         return sh, self._run_routed_experts(x, side=side).to(sh.dtype)
+
+    def forward_mega_moe_split(self, x: torch.Tensor, fb, comm):
+        """The producer half of the split-phase shared all-reduce
+        (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE): the shared expert without its
+        all-reduce, this rank's partial pushed by `ergo_shared_partial_push` on a side
+        stream forked right after the down projection (on the TPC MegaMoE leaves
+        free), then MegaMoE on the current stream (its routing front on its own side
+        stream with SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM), then the push stream
+        joined back, so the caller's consumer runs after this rank's push. Returns
+        MegaMoE's routed rows, [T, H] bf16 (a view of its symmetric buffer, valid
+        until the next MegaMoE launch); None, with nothing run, outside MegaMoE decode
+        / target verify with a TP-sharded bf16 shared expert, or with NCCL symmetric
+        memory on (`record_stream` does not track its pool).
+
+        Hazards: the push reads the plane's phase after this layer's attention
+        all-reduce (stream order through the fork) and before its consumer commits
+        (the join), with no plane kernel in between. A peer pushes into this rank's
+        slots for the next round only after the next attention all-reduce, which needs
+        this rank's consumer to have restored the empty markers. The push polls
+        nothing, so MegaMoE's grid barrier never waits for it."""
+        mode = fb.forward_mode
+        if not (
+            self.use_mega_moe
+            and self.shard_shared_expert
+            and x.shape[0] > 0
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and (mode.is_decode_or_idle() or mode.is_target_verify())
+        ):
+            return None
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            is_symmetric_memory_enabled,
+        )
+
+        if is_symmetric_memory_enabled():
+            return None
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        side_route = None
+        if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get():
+            # The routing front runs beside the shared expert (None: it stays in
+            # forward_ergo_mega_moe).
+            side_route = ErgoMegaMoeSideRoute.start(self, x)
+        sh = _up_relu2(self.shared_up_proj, x)
+        sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
+        if sh.dtype != torch.bfloat16 or sh.shape != x.shape:
+            raise RuntimeError(
+                "SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: the shared expert's partial "
+                f"must be bf16 {tuple(x.shape)}, got {sh.dtype} {tuple(sh.shape)}"
+            )
+        sh = sh.contiguous()
+        main = torch.cuda.current_stream(x.device)
+        side = _shared_split_stream(x.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            push.ergo_shared_partial_push(
+                comm,
+                sh,
+                num_ctas=_SHARED_AR_SPLIT_PUSH_CTAS,
+                num_threads=_SHARED_AR_SPLIT_PUSH_THREADS,
+                delay_ns=_SHARED_AR_SPLIT_PUSH_DELAY_US * 1000,
+            )
+        # Only the push reads the partial: keep its memory until it has.
+        sh.record_stream(side)
+        if side_route is not None:
+            routed = side_route.launch(self)
+        else:
+            routed = forward_ergo_mega_moe(self, x)
+        main.wait_stream(side)
+        return routed
 
     def _use_persistent_experts(self, x: torch.Tensor, fb) -> bool:
         if self.persistent_experts is None or not 1 <= x.shape[0] <= 8:

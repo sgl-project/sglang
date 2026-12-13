@@ -5,6 +5,7 @@ CUDA, or on CPU under TRITON_INTERPRET=1."""
 import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -28,6 +29,7 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get())
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.get(), "")
         self.assertFalse(envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get())
 
 
 class TestDFlashArNormComm(CustomTestCase):
@@ -90,20 +92,25 @@ def _mode(decode=False, verify=False):
     )
 
 
+def _fake_model(lease=True, split_ok=True):
+    lease_ = SimpleNamespace(
+        request=SimpleNamespace(push_slot_bytes=4 << 20),
+        get_communicator=lambda: "comm",
+    )
+    return SimpleNamespace(
+        ar_norm_lease=lease_ if lease else None,
+        shared_split_ok=split_ok,
+        config=SimpleNamespace(hidden_size=8192),
+    )
+
+
 class TestErgoArNormComm(CustomTestCase):
-    def _comm(self, rows, lease=True, **mode):
+    def _comm(self, rows, lease=True, on=True, **mode):
         from sglang.srt.models import ergo
 
-        lease_ = SimpleNamespace(
-            request=SimpleNamespace(push_slot_bytes=4 << 20),
-            get_communicator=lambda: "comm",
-        )
-        model = SimpleNamespace(
-            ar_norm_lease=lease_ if lease else None,
-            config=SimpleNamespace(hidden_size=8192),
-        )
         fb = SimpleNamespace(forward_mode=_mode(**mode))
-        return ergo.ErgoModel._ar_norm_comm(model, fb, rows)
+        with mock.patch.object(ergo, "_AR_NORM_FUSION", on):
+            return ergo.ErgoModel._ar_norm_comm(_fake_model(lease), fb, rows)
 
     def test_decode_and_verify_up_to_the_row_cap(self):
         self.assertEqual(self._comm(1, decode=True), "comm")
@@ -111,9 +118,33 @@ class TestErgoArNormComm(CustomTestCase):
         self.assertIsNone(self._comm(17, verify=True))  # default cap 16
         self.assertIsNone(self._comm(0, decode=True))
 
-    def test_not_in_extend_or_without_a_lease(self):
+    def test_not_in_extend_without_a_lease_or_knob(self):
         self.assertIsNone(self._comm(4))
         self.assertIsNone(self._comm(4, lease=False, decode=True))
+        # The lease alone (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE) does not fuse.
+        self.assertIsNone(self._comm(4, on=False, decode=True))
+
+
+class TestErgoSharedSplitComm(CustomTestCase):
+    def _comm(self, rows, lease=True, split_ok=True, on=True, **mode):
+        from sglang.srt.models import ergo
+
+        fb = SimpleNamespace(forward_mode=_mode(**mode))
+        model = _fake_model(lease, split_ok)
+        with mock.patch.object(ergo, "_SHARED_AR_SPLIT", on):
+            return ergo.ErgoModel._shared_split_comm(model, fb, rows)
+
+    def test_decode_and_verify_up_to_the_row_cap(self):
+        self.assertEqual(self._comm(1, decode=True), "comm")
+        self.assertEqual(self._comm(160, verify=True), "comm")
+        self.assertIsNone(self._comm(161, verify=True))
+        self.assertIsNone(self._comm(0, decode=True))
+
+    def test_off_outside_decode_or_without_the_lease_or_free_sms(self):
+        self.assertIsNone(self._comm(4))
+        self.assertIsNone(self._comm(4, on=False, decode=True))
+        self.assertIsNone(self._comm(4, lease=False, decode=True))
+        self.assertIsNone(self._comm(4, split_ok=False, decode=True))
 
 
 @unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")

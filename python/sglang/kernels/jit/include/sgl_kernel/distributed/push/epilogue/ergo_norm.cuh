@@ -297,4 +297,66 @@ struct ErgoMoeOutNormResidualNorm {
   ergo::BlendInputs m_in;
 };
 
+/// `ErgoBoundaryParams` plus the routed experts' rows, already complete on every rank (MegaMoE's gathered output).
+struct ErgoLocalRoutedParams {
+  ErgoBoundaryParams b;
+  const bf16_t* routed;  // [num_tokens, hidden_size]
+};
+
+/**
+ * \brief Ergo's MoE boundary (`ergo_moe_out_norm_residual_norm`) when only the shared expert's partial needs the
+ *        all-reduce (MegaMoE layers, SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE): the AR row is `kHiddenSize` wide and
+ *        holds `allreduce(shared)`; `routed` is this rank's complete routed row (MegaMoE returns every token's row on
+ *        every rank), read locally. Then the arithmetic of `ErgoMoeOutNormResidualNorm`:
+ *        `branch = bf16(routed + bf16(shared / rms(shared) * sw))`, then `ErgoNormResidualNorm` of the branch.
+ */
+template <uint32_t kHiddenSize>
+struct ErgoMoeOutLocalRoutedNormResidualNorm {
+ public:
+  using Vec = VecStorage<bf16_t>;
+  template <uint32_t kClusterSize, uint32_t kNumWarps>
+  using Smem = ClusterRowSum<kClusterSize, kNumWarps, 3>;
+  using Params = ErgoLocalRoutedParams;
+
+  // Constructed after the kernel's `griddepcontrol.wait`, so the routed rows of the preceding MegaMoE launch are
+  // complete here.
+  SGL_DEVICE ErgoMoeOutLocalRoutedNormResidualNorm(const Params& p, uint32_t /*row*/, uint32_t col, uint32_t vid)
+      : m_params(p.b), m_vid(vid) {
+    m_routed.load(assume_global(p.routed), vid);
+    m_shared_norm_weight.load(p.b.shared_norm_weight, col);
+    m_in.residual.load(p.b.residual, vid);
+    m_in.branch_norm_weight.load(p.b.branch_norm_weight, col);
+    m_in.branch_coefficient.load(p.b.branch_coefficient, col);
+    m_in.residual_coefficient.load(p.b.residual_coefficient, col);
+    m_in.next_norm_weight.load(p.b.next_norm_weight, col);
+  }
+
+  template <typename SmemT>
+  SGL_DEVICE void store(const Vec& x, SmemT& smem) const {
+    smem.wait_peers();
+    const auto shared = ergo::F8::from_bf16(x);
+    const float shared_sum = smem.sum(shared.square_sum(), 0);
+    const float rms = ergo::sqrt_approx(__fadd_rn(ergo::div_full(shared_sum, float(kHiddenSize)), m_params.eps));
+    const auto routed = ergo::F8::from_bf16(m_routed);
+    ergo::F8 branch;
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float s = float(bf16_t(__fmul_rn(ergo::div_full(shared.v[i], rms), m_shared_norm_weight.v[i])));
+      branch.v[i] = float(bf16_t(__fadd_rn(routed.v[i], s)));
+    }
+    const float r = ergo::rms_factor<kHiddenSize>(smem.sum(branch.square_sum(), 1), m_params.eps);
+    const auto residual = ergo::blend(branch, r, m_in);
+    residual.store(m_params.residual_out, m_vid);
+    const float r2 = ergo::rms_factor<kHiddenSize>(smem.sum(residual.square_sum(), 2), m_params.eps);
+    ergo::next_norm(residual, r2, m_in.next_norm_weight).store(m_params.next_input, m_vid);
+  }
+
+ private:
+  const ErgoBoundaryParams& m_params;
+  uint32_t m_vid;
+  Vec m_routed;
+  ergo::F8 m_shared_norm_weight;
+  ergo::BlendInputs m_in;
+};
+
 }  // namespace sglang::device::distributed::push

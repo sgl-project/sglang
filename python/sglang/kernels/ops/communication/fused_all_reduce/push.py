@@ -14,7 +14,8 @@ most 1024 threads.
 - Beam 1.0: :func:`all_reduce_sandwich_norm`, :func:`topk_sum_all_reduce_sandwich_norm` (multicast when the plane has
   a multicast VA)
 - Ergo: :func:`all_reduce_ergo_norm_residual_norm` (1-shot, multicast when the plane has a multicast VA, or 2-shot),
-  :func:`ergo_moe_out_all_reduce_norm_residual_norm` (1-shot)
+  :func:`ergo_moe_out_all_reduce_norm_residual_norm` (1-shot); the split-phase pair :func:`ergo_shared_partial_push`
+  (beside MegaMoE) + :func:`ergo_megamoe_out_split_norm_residual_norm` (after it)
 
 The reduce is an fp32 sum of the ranks' bf16 partials in rank order, rounded to bf16; every epilogue starts from that
 bf16 row. An empty batch returns empty outputs without a launch where the op allows it (every rank of an idle batch
@@ -644,6 +645,86 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
     ).run(
         comm,
         shared,
+        routed,
+        residual,
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input
+
+
+# Ergo split-phase shared all-reduce (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE)
+
+
+def ergo_shared_partial_push(
+    comm: Communicator,
+    partial: torch.Tensor,
+    *,
+    num_ctas: int = 2,
+    num_threads: int = 1024,
+    delay_ns: int = 0,
+) -> None:
+    """The producer half of the split-phase 1-shot all-reduce: pushes ``partial [T, H]`` bf16 (this rank's
+    shared-expert partial) into slot ``rank`` of every rank's current phase with ``num_ctas`` CTAs (1, or 2 as one
+    cluster: one TPC) on the current stream, without PDL. It reads the plane's phase and commits nothing: launch it
+    after the plane's previous commit and pair it with exactly one consumer
+    (:func:`ergo_megamoe_out_split_norm_residual_norm`) on the same rows, ordered after it by a stream join, with no
+    other plane kernel in between. ``delay_ns`` (< 2^32) holds the push back that long after the grid starts, off
+    MegaMoE's dispatch. Nothing to do for an empty batch (every rank skips both halves together)."""
+    if partial.shape[0] == 0:
+        return
+    if not 0 <= delay_ns < 1 << 32:
+        raise ValueError(f"delay_ns must be in [0, 2^32), got {delay_ns}")
+    _module(
+        "ergo_split",
+        "ergo_shared_partial_push",
+        comm.world_size,
+        partial.shape[1],
+        num_ctas,
+        num_threads,
+    ).run(comm, partial, delay_ns)
+
+
+def ergo_megamoe_out_split_norm_residual_norm(
+    comm: Communicator,
+    routed: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+    trigger_early: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The consumer half: ``allreduce(shared)`` from the paired :func:`ergo_shared_partial_push` round (rank-order fp32
+    sum rounded to bf16, the 1-shot kernel's bits), then ``ergo_moe_out_norm_residual_norm(., routed, residual, ...)``
+    with ``routed [T, H]`` bf16 (MegaMoE's rows, complete on every rank). ``trigger_early`` releases the dependent
+    grid right after the PDL wait.
+
+    :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
+    """
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(routed)
+    if routed.shape[0] == 0:
+        return residual_out, next_input
+    _module(
+        "ergo_split",
+        "ergo_megamoe_out_split_norm_residual_norm",
+        comm.world_size,
+        routed.shape[1],
+        cluster_size,
+        trigger_early,
+    ).run(
+        comm,
         routed,
         residual,
         shared_norm_weight,

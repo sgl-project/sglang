@@ -2228,6 +2228,20 @@ class Envs:
     # narrower cluster (VR c56: "96:2"). A size the row does not split into whole warps
     # of at most 1024 threads falls back to automatic.
     SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS = EnvStr("")
+    # MegaMoE layers, decode / target verify of 1..160 rows: the shared expert's
+    # all-reduce as a split-phase 1-shot push instead of the custom all-reduce between
+    # the shared down projection and the router. Right after the down projection a
+    # push-only kernel (2 CTAs x 1024 threads, one TPC MegaMoE leaves free:
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS >= 2, else the split stays off; 20 us
+    # start delay, off MegaMoE's dispatch) multicasts this rank's partial into every
+    # rank's push slot on a side stream, beside routing and MegaMoE; after MegaMoE one
+    # kernel polls the partials, sums them in rank order (fp32, rounded to bf16: the
+    # 1-shot all-reduce's bits) and runs the MoE output norm + post-FFN norm-blend-norm,
+    # replacing the shared all-reduce and the MoE output norm. Uses the AR-norm lease on
+    # the TP group's custom all-reduce workspace (requested also when
+    # SGLANG_OPT_ERGO_AR_NORM_FUSION is off). Row norms sum in another order than the
+    # Triton norm.
+    SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE = EnvBool(False)
     # DFlash / DSpark dense draft layers (models/dflash.py): each o_proj / down_proj
     # TP all-reduce and the residual add + RMSNorm after it as one push kernel
     # (decode-sized blocks, plain pre-norm layers, TP 2/4/8 on CUDA).
