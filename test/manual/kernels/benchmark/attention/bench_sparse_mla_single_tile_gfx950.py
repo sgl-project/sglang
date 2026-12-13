@@ -60,14 +60,15 @@ def _inputs(tokens, pool, pattern, seed):
 def _benchmark(runs, args, flush, rounds, seed):
     out, lse = args[-2:]
     baseline, candidate = runs
-    baseline(*args, 1 / 24, 1)
+    baseline(*args, 1 / 24)
     ref_out, ref_lse = out.clone(), lse.clone()
     out.fill_(float("nan"))
     lse.fill_(float("nan"))
-    candidate(*args, 1 / 24, 1)
+    candidate(*args, 1 / 24)
     assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16))
     assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
 
+    timed_args = (*args[:-1], None, 1 / 24)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     rng = random.Random(seed)
@@ -80,11 +81,11 @@ def _benchmark(runs, args, flush, rounds, seed):
                     flush.add_(1)  # 512 MiB eviction sweep, outside the timed interval
                     launches = 1
                 else:
-                    run(*args, 1 / 24, 0)  # same inputs primed; not a cold-cache timing
+                    run(*timed_args)  # same inputs primed; not a cold-cache timing
                     launches = 2
                 start.record()
                 for _ in range(launches):
-                    run(*args, 1 / 24, 0)
+                    run(*timed_args)
                 end.record()
                 end.synchronize()
                 samples[arm].append(start.elapsed_time(end) * 1000 / launches)

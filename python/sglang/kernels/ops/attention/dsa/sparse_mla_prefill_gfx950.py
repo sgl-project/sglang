@@ -54,8 +54,6 @@ def supports_sparse_mla_prefill_gfx950(
         and kv.shape[-1] == _ROW_BYTES
         and kv.element_size() == 1
         and kv.stride(0) == _ROW_BYTES
-        # rows are addressed by a 31-bit buffer offset
-        and kv.shape[0] * _ROW_BYTES <= 0x7FFFFFFF
     )
 
 
@@ -78,7 +76,6 @@ def sparse_mla_prefill_gfx950(
     idx = idx.contiguous()
     kv_rows = kv.view(torch.uint8).reshape(kv.shape[0], _ROW_BYTES)
     out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
-    lse = torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
     # The single-tile schedule was measured on the Kimi-K3.1 TP8 prefill shape.
     single_tile = (
         seq >= 1024
@@ -89,8 +86,13 @@ def sparse_mla_prefill_gfx950(
         and (hip := current_arch().hip) is not None
         and hip.gcn_arch == "gfx950"
     )
+    lse = (
+        torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
+        if return_lse
+        else None
+    )
     _jit_module(single_tile).run(
-        q_nope, q_rope, kv_rows, idx, out, lse, float(sm_scale), int(return_lse)
+        q_nope, q_rope, kv_rows, idx, out, lse, float(sm_scale)
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
@@ -128,7 +130,11 @@ def sparse_mla_split_gfx950(
     idx = idx.contiguous()
     kv_rows = kv.view(torch.uint8).reshape(kv.shape[0], _ROW_BYTES)
     out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
-    lse = torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
+    lse = (
+        torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
+        if return_lse
+        else None
+    )
     part_acc = torch.empty(
         seq, splits, H, d_v, device=q_nope.device, dtype=torch.float32
     )
@@ -143,7 +149,6 @@ def sparse_mla_split_gfx950(
         part_acc,
         part_ml,
         float(sm_scale),
-        int(return_lse),
         splits,
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
