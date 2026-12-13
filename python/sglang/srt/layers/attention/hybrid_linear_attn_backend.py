@@ -85,11 +85,28 @@ class MambaAttnBackendBase(AttentionBackend):
                 "declares MIS support."
             )
 
-    # Per-request-row accept lengths for the KDA fused-accept spec path;
-    # allocated only by KDAAttnBackend where `_can_fuse_accept_state` holds.
-    # None everywhere else — update_mamba_state_after_mtp_verify keys the fused
-    # branch on it.
-    accept_lens_pool: Optional[torch.Tensor] = None
+    # Zero-based accepted-draft counts of the last verify, keyed as the verify
+    # scratch is (request units on unified storage, request rows otherwise),
+    # for the KDA fused-accept spec path; set only by KDAAttnBackend where
+    # `_can_fuse_accept_state` holds. None everywhere else —
+    # update_mamba_state_after_mtp_verify keys the fused branch on it.
+    accept_count: Optional[torch.Tensor] = None
+    # Its verify writers and commits address verify scratch at the forward's
+    # verify_scratch_rows (request-unit verify scratch); see
+    # linear/verify_scratch_writers.py. Its verify kernels declare their own.
+    supports_request_scratch: bool = False
+    # Declarations are per class, but some kernel classes bind per-platform
+    # kernels; this backend's XPU ones keep batch-position scratch.
+    request_scratch_refused_on_xpu: bool = False
+    # Its verify writers read request_units_list / verify_scratch_rows_list and
+    # forward_metadata.mamba_cache_indices, which no in-graph metadata prep
+    # refills, so the debug verify scratch audit can set them per run.
+    audits_verify_scratch_maps: bool = True
+
+    def request_scratch_verify_kernels(self) -> dict:
+        """Verify kernels by role, each checked for request-scratch support."""
+        return {}
+
     # Per-bs static request rows, units and verify scratch rows for captured
     # graphs; each None where its ForwardMetadata field is.
     request_rows_list: Optional[list[torch.Tensor]] = None
@@ -694,12 +711,13 @@ class MambaAttnBackendBase(AttentionBackend):
         """Whether the forward needs request rows, request units and verify
         scratch rows.
 
-        Verify scratch rows exist only when the pool keeps verify scratch per
-        request unit: writers then address them, and commits read them back.
-        Otherwise both stay on fixed scratch's positional (or PP-stable) rows."""
+        Verify scratch rows exist only on a unified pool, which keeps verify
+        scratch per request unit: writers then address them, and commits read
+        them back. A static pool's scratch stays on positional (or PP-stable)
+        rows."""
         scratch = self._holds_verify_scratch()
         return (
-            scratch or self.accept_lens_pool is not None,
+            scratch or self.accept_count is not None,
             scratch or self._replayssm_request_ring(),
             scratch and self.state_pool.verify_scratch_by_request_unit,
         )
@@ -1252,6 +1270,8 @@ class MambaAttnBackendBase(AttentionBackend):
 
 class Mamba2AttnBackend(MambaAttnBackendBase):
     """Attention backend wrapper for Mamba2Mixer kernels."""
+
+    supports_request_scratch: bool = True
 
     needs_cpu_seq_lens: bool = False
 
@@ -1949,7 +1969,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             request_rows=req_pool_indices,
             num_requests=request_number,
         )
-        # PLE side states keep fixed scratch.
+        # PLE side states keep their own static scratch (refused under unified
+        # memory).
         ple_src_indices_raw = verify_scratch_source_rows(
             by_request_unit=False,
             state_slots=state_slots,
@@ -2054,13 +2075,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # KDA fused-accept: the next verify seeds itself in-kernel from the
         # accepted checkpoint step (recurrent_kda's num_accepted_tokens), so the
         # SSM state never round-trips through `temporal` and only the conv
-        # windows still need the accept rollback. Recording this round's accept
-        # length is what selects that seed next round; chain layout only (see
-        # above), so accept_lens == last_correct_step_indices + 1. The pool
-        # exists only where KDAAttnBackend found the contract satisfied, which
-        # includes mamba radix tracking being off.
-        accept_lens_pool = self.linear_attn_backend.accept_lens_pool
-        if accept_lens_pool is not None:
+        # windows still need the accept rollback. Recording this round's
+        # accepted-draft count is what selects that seed next round; chain
+        # layout only (see above), so the count is last_correct_step_indices.
+        # It exists only where KDAAttnBackend found the contract satisfied,
+        # which includes mamba radix tracking being off.
+        accept_count = self.linear_attn_backend.accept_count
+        if accept_count is not None:
             assert mamba_track_indices is None, "fused-accept runs with radix off"
             assert req_pool_indices is not None, "fused-accept needs request rows"
             for conv_states, intermediate_conv_window in zip(
@@ -2073,8 +2094,15 @@ class HybridLinearAttnBackend(AttentionBackend):
                     last_correct_step_indices,
                     src_indices_raw,
                 )
-            accept_lens_pool[req_pool_indices[:request_number].to(torch.int64)] = (
-                last_correct_step_indices.to(torch.int32) + 1
+            if mamba_pool.verify_scratch_by_request_unit:
+                assert state_slots.request_units is not None, (
+                    "fused-accept on request-unit scratch needs request units"
+                )
+                keys = state_slots.request_units[:request_number]
+            else:
+                keys = req_pool_indices[:request_number]
+            accept_count[keys.to(torch.int64)] = last_correct_step_indices.to(
+                accept_count.dtype
             )
             return
 

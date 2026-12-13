@@ -134,6 +134,10 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
