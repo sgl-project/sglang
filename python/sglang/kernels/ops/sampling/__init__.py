@@ -296,3 +296,19 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="sampling.top_p_min_p_renorm_probs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.split_vocab_top_p:top_p_min_p_renorm_probs",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.softmax_top_p_min_p_renorm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.split_vocab_top_p:softmax_top_p_min_p_renorm",
+        capabilities=CUDA_ONLY,
+    )
+)
