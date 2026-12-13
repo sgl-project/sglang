@@ -415,6 +415,66 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 stream = _stream_segments(segments, self.tools)
                 self.assertEqual(non_stream, stream)
 
+    def test_streaming_nested_same_name_tags(self):
+        """A nested child sharing the parameter's tag name must not close
+        the outer parameter early when streaming."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="wrap",
+                    description="Wrap an item",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "item": {
+                                "type": "object",
+                                "properties": {
+                                    "item": {"type": "string"},
+                                    "tag": {"type": "string"},
+                                },
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        segments = (
+            "<tool_call>",
+            '<invoke name="wrap">',
+            "<item>",
+            "<item>inner",
+            "</item>",
+            "<tag>after",
+            "</tag>",
+            "</item>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        expected = [
+            {"name": "wrap", "args": {"item": {"item": "inner", "tag": "after"}}}
+        ]
+        non_stream, _ = _parse_segments(segments, tools)
+        self.assertEqual(non_stream, expected)
+        self.assertEqual(_stream_segments(segments, tools), expected)
+
+        # Small chunks split the nested tags themselves.
+        wire = _wire(*segments)
+        detector = MinimaxM3Detector()
+        calls = []
+        for i in range(0, len(wire), 3):
+            calls.extend(
+                detector.parse_streaming_increment(wire[i : i + 3], tools).calls
+            )
+        collected = _collect_streamed_tool_calls(calls)
+        self.assertEqual(
+            [
+                {"name": c["name"], "args": json.loads(c["parameters"])}
+                for c in collected
+            ],
+            expected,
+        )
+
     def test_streaming_sequential_tool_index(self):
         segments = (
             "<tool_call>",

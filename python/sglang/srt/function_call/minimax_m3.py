@@ -46,6 +46,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_schema: Optional[Dict[str, Any]] = None
         self._current_param_buffer = ""
         self._current_param_is_complex = False
+        self._current_param_depth = 0
         self._current_string_started = False
         self._is_first_param = True
 
@@ -292,6 +293,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_name = tag
         self._current_param_schema = param_schema
         self._current_param_buffer = ""
+        self._current_param_depth = 0
         self._current_param_is_complex = self._schema_has_type(
             self._current_param_schema, ("object", "array")
         ) or self._buffer.startswith(self.PARAM_START_PREFIX)
@@ -307,9 +309,28 @@ class MinimaxM3Detector(BaseFormatDetector):
 
     def _consume_complex_param(self, calls: List[ToolCallItem]) -> bool:
         end_token = self._parameter_end_token(self._current_param_name)
+        start_token = MINIMAX_NS_TOKEN + f"<{self._current_param_name}>"
+        start = self._buffer.find(start_token)
         end = self._buffer.find(end_token)
+        # A nested child sharing this parameter's tag name must not close
+        # it early: track same-name nesting depth across chunks.
+        if start != -1 and (end == -1 or start < end):
+            self._current_param_depth += 1
+            cut = start + len(start_token)
+        elif end != -1 and self._current_param_depth:
+            self._current_param_depth -= 1
+            cut = end + len(end_token)
+        else:
+            cut = 0
+        if cut:
+            self._current_param_buffer += self._buffer[:cut]
+            self._buffer = self._buffer[cut:]
+            return True
         if end == -1:
-            flush_length = self._flushable_prefix_length(self._buffer, end_token)
+            flush_length = min(
+                self._flushable_prefix_length(self._buffer, token)
+                for token in (start_token, end_token)
+            )
             self._current_param_buffer += self._buffer[:flush_length]
             self._buffer = self._buffer[flush_length:]
             return False
@@ -367,6 +388,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_schema = None
         self._current_param_buffer = ""
         self._current_param_is_complex = False
+        self._current_param_depth = 0
         self._current_string_started = False
 
     def _append_stream_call(
