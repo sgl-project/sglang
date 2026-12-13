@@ -10,6 +10,7 @@ use crate::py::{python_float, python_json, python_json_reencode};
 pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 
 pub const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
+pub const BEAM_JSON_ARRAY_PARSER: &str = "__beam_json_array";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
 pub(crate) const BEAM_EXTENDED_THINK_CLOSES: &[&str] = &[

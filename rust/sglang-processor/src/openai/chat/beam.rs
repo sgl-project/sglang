@@ -77,6 +77,7 @@ pub(super) struct BeamLowering {
     pub(super) clear_require_reasoning: bool,
     pub(super) constrained: bool,
     pub(super) skip_tool_extraction: bool,
+    pub(super) json_call_array: bool,
     pub(super) json_keys: HashMap<String, HashSet<String>>,
     pub(super) grammar_start: Option<BeamGrammarStart>,
     pub(super) prompt_prefix: String,
@@ -251,6 +252,9 @@ fn apply_grammar_plan(
     if plan.clear_json_schema {
         sampling.json_schema = None;
     }
+    if let Some(schema) = &plan.json_schema {
+        sampling.json_schema = Some(schema.clone());
+    }
     if let Some(tag) = &plan.structural_tag {
         sampling.structural_tag = Some(tag.clone());
     }
@@ -302,6 +306,7 @@ pub(super) fn lower(
         clear_require_reasoning: plan.clear_require_reasoning,
         constrained: plan.constrained,
         skip_tool_extraction: plan.skip_tool_extraction,
+        json_call_array: plan.json_call_array,
         json_keys,
         grammar_start: plan.grammar_start,
         prompt_prefix: prompt_prefix.clone(),
