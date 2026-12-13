@@ -148,6 +148,11 @@ class WindowRetirement(msgspec.Struct, frozen=True):
     # Whether the cache shares prefixes: its tree then locks a prompt's rows,
     # and retirement keeps the window in whole pages.
     shares_prefixes: bool = True
+    # Whether a prefill's previous chunk may still run when its next chunk
+    # retires window rows (`launches_before_result`): retirement then waits for
+    # a prefill's second chunk and, without prefix sharing, retires a chunk
+    # behind (``prefill_retire_lag``).
+    prefill_waits_for_result: bool = False
 
     def kept_bound(
         self,
@@ -652,8 +657,9 @@ def windows_retire_by_forward() -> bool:
 
 def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     """When the scheduler retires a request's window rows
-    (`ScheduleBatch.maybe_evict_swa`). Without prefix sharing, the overlap
-    scheduler retires a prefill's rows a chunk behind its frontier; decode
+    (`ScheduleBatch.maybe_evict_swa`). Without prefix sharing, a loop that
+    launches before the previous result retires a prefill's rows a chunk behind
+    its frontier; decode
     retires once SGLANG_SWA_EVICTION_INTERVAL rows fell out of the window,
     behind the processed length, while each step allocates ahead of it by the
     decode-ahead (`get_decode_ahead`)."""
@@ -662,8 +668,8 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
 
     schedule = get_schedule()
     chunk = schedule.chunked_prefill_size or 0
-    overlap = not schedule.disable_overlap_schedule
-    prefill_lag = chunk if overlap and not shares_prefixes and chunk > 0 else 0
+    waits = schedule.launches_before_result
+    prefill_lag = chunk if waits and not shares_prefixes and chunk > 0 else 0
     decode_lag = get_decode_ahead()
     interval = window_retire_interval()
     if windows_retire_by_forward():
@@ -677,7 +683,13 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
             else 1
         )
         interval *= per_forward
-    return WindowRetirement(prefill_lag, decode_lag, interval, shares_prefixes)
+    return WindowRetirement(
+        prefill_lag,
+        decode_lag,
+        interval,
+        shares_prefixes,
+        prefill_waits_for_result=waits,
+    )
 
 
 class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):

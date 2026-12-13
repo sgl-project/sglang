@@ -84,6 +84,7 @@ from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
+    window_retirement,
     windows_retire_by_forward,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -2096,6 +2097,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             window_evict_due, window_interval = self._window_eviction_trigger(
                 eviction_interval
             )
+            retirement = (
+                window_retirement(
+                    shares_prefixes=self.tree_cache.supports_prefix_sharing()
+                )
+                if self.forward_mode.is_extend()
+                else None
+            )
             self.token_to_kv_pool_allocator.free_group_begin()
             for idx, req in enumerate(self.reqs):
                 if self.forward_mode.is_decode():
@@ -2124,19 +2132,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    if get_schedule().launches_before_result:
+                    if retirement.prefill_waits_for_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
                             continue
-                        else:
-                            pre_len = (
-                                pre_len - get_schedule().chunked_prefill_size
-                                if get_schedule().chunked_prefill_size > 0
-                                else pre_len
-                            )
-                            self._evict_swa(req, pre_len)
-                    else:
-                        self._evict_swa(req, pre_len)
+                        pre_len -= retirement.prefill_retire_lag
+                    self._evict_swa(req, pre_len)
                 elif (
                     self.forward_mode.is_extend()
                     and req.kv.holds_kv
@@ -2152,7 +2153,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # be in flight.
                     pre_len = self.prefix_lens[idx]
                     chunk = get_schedule().chunked_prefill_size
-                    if get_schedule().launches_before_result and chunk > 0:
+                    if retirement.prefill_waits_for_result and chunk > 0:
                         pre_len -= chunk
                     self._evict_swa(req, pre_len)
             self.token_to_kv_pool_allocator.free_group_end()
