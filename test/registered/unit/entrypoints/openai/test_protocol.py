@@ -538,6 +538,79 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertIsNone(json_schema.strict)
         self.assertEqual(json_schema.schema_["properties"], {"strict": True})
 
+    def test_set_json_schema_rejects_non_dict_response_format_as_validation_error(self):
+        """Non-dict response_format raises ValidationError (HTTP 422), not AttributeError (HTTP 500)."""
+        for bad_rf in ("not-a-dict", 123, ["json_schema"]):
+            with self.subTest(response_format=bad_rf):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest.model_validate(
+                        {
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "response_format": bad_rf,
+                        }
+                    )
+
+        with self.assertRaises(ValidationError):
+            ChatCompletionRequest.model_validate("not-a-dict")
+
+    def test_set_json_schema_does_not_mutate_caller_payload(self):
+        """Validation must not mutate caller-owned dicts on either failure or success."""
+        import copy
+
+        invalid_payloads = [
+            {
+                "type": "json_schema",
+                "schema": {"title": "T", "properties": None},
+            },
+            {
+                "type": "json_schema",
+                "schema": {"title": "T", "properties": ["strict"]},
+            },
+            {
+                "type": "json_schema",
+                "schema": "not-a-dict",
+            },
+        ]
+        for rf in invalid_payloads:
+            with self.subTest(response_format=rf):
+                payload = {
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": rf,
+                }
+                original = copy.deepcopy(payload)
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest.model_validate(payload)
+                self.assertEqual(payload, original)
+                # Repeated validation on the same dict must still fail, not silently drop `schema`.
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest.model_validate(payload)
+
+        valid_payload = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "schema": {
+                    "title": "Note",
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "strict": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+        }
+        original_valid = copy.deepcopy(valid_payload)
+        request = ChatCompletionRequest.model_validate(valid_payload)
+        self.assertEqual(valid_payload, original_valid)
+        self.assertEqual(request.response_format.json_schema.name, "Note")
+        self.assertIs(request.response_format.json_schema.strict, True)
+        self.assertNotIn(
+            "strict", request.response_format.json_schema.schema_["properties"]
+        )
+
     def test_non_strict_response_format_constraint_gated_on_renderer(self):
         request = ChatCompletionRequest(
             model="test-model",
