@@ -412,8 +412,7 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
 
 
 class TestDeepSeekV41StringArgumentRoundTrip(CustomTestCase):
-    """String arguments the encoder renders must parse back unchanged, as
-    deepseek-recipe reads them; stripping rewrote a file's trailing newline."""
+    """V4.1 string arguments retain whitespace through a DSML round trip."""
 
     def setUp(self):
         self.tools = _tools()

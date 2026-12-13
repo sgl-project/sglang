@@ -422,8 +422,7 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
 
 
 class TestDeepSeekV32StringArguments(CustomTestCase):
-    """A string parameter's value is verbatim in DSML, the way DeepSeek's
-    encoding_dsv32.py / encoding_dsv4.py write and parse it."""
+    """DSML string arguments retain indentation and trailing newlines."""
 
     def setUp(self):
         self.tools = [
@@ -444,15 +443,10 @@ class TestDeepSeekV32StringArguments(CustomTestCase):
         self.content = "  def f():\n    return 1\n"
 
     def _output(self, detector):
-        dsml = detector.dsml_token
-        param = f"{dsml}{detector.parameter_tag_name}"
-        return (
-            f"{detector.bot_token}\n"
-            f'<{dsml}{detector.invoke_tag_name} name="write_file">\n'
-            f'<{param} name="path" string="true">f.py</{param}>\n'
-            f'<{param} name="content" string="true">{self.content}</{param}>\n'
-            f"{detector.invoke_end_token}\n{detector.eot_token}"
+        params = "\n".join(
+            (_param("path", "true", "f.py"), _param("content", "true", self.content))
         )
+        return f"{detector.bot_token}\n{_invoke('write_file', params)}\n{detector.eot_token}"
 
     def test_string_values_keep_whitespace(self):
         for detector_cls in (DeepSeekV32Detector, DeepSeekV4Detector):

@@ -168,9 +168,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
             last_match_end = match.end()
             # Convert value based on type
             if param_type == "true":  # string type
-                # NOTE: Verbatim, as DeepSeek's encoder writes it and its
-                # reference parser reads it back; a file's trailing newline
-                # is part of the argument.
+                # DeepSeek's reference parser preserves string values verbatim.
                 parameters[param_name] = param_value
             else:
                 # Try to parse as JSON for other types
