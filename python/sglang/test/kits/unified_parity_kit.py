@@ -4,7 +4,7 @@ A test class sets ``model`` and ``other_args``; ``test_unified_matches_static``
 serves the model twice, without and with ``--enable-unified-memory``, runs the
 same few-shot GSM8K on each, and checks that the unified pool keeps the static
 pools' accuracy and speculative acceptance length. Subclasses that serve
-through more than one process (PD disaggregation) override ``launch``.
+the model another way override ``launch``.
 """
 
 from types import SimpleNamespace

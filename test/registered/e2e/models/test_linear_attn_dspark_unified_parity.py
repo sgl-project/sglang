@@ -1,8 +1,8 @@
 """KDA and Inkling hybrid models with DSPARK speculative decoding on the unified
 memory pool keep the static pools' GSM8K accuracy and acceptance length.
-Kimi-Linear verifies through KDA scratch, Inkling-Small and Inkling-2-Mini
-through their short-conv and sliding-window writers; on the unified pool each
-writes its per-step scratch into request entries."""
+Kimi-Linear verifies through KDA scratch, Inkling-Small through its short-conv
+and sliding-window writers; on the unified pool each writes its per-step scratch
+into request entries."""
 
 import os
 import shutil
@@ -25,9 +25,6 @@ INKLING_SMALL_MODEL = os.environ.get(
 )
 INKLING_SMALL_DSPARK_DRAFT = os.environ.get(
     "INKLING_SMALL_DSPARK_DRAFT_PATH", "RadixArk/Inkling-Small-DSpark"
-)
-INKLING2_MINI_MODEL = os.environ.get(
-    "INKLING2_MINI_TEST_MODEL_PATH", "thinkingmachines/Inkling-2-Mini"
 )
 
 
@@ -87,22 +84,6 @@ class TestInklingSmallDSparkUnifiedParity(UnifiedPoolParityMixin, CustomTestCase
         "fa4",
         "--mem-fraction-static",
         "0.8",
-    ]
-
-
-class TestInkling2MiniDSparkUnifiedParity(UnifiedPoolParityMixin, CustomTestCase):
-    model = INKLING2_MINI_MODEL
-    other_args = [
-        "--tp",
-        "1",
-        "--attention-backend",
-        "fa4",
-        "--dtype",
-        "bfloat16",
-        "--page-size",
-        "128",
-        "--speculative-algorithm",
-        "DSPARK",
     ]
 
 

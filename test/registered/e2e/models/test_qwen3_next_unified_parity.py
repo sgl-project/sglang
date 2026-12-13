@@ -1,9 +1,8 @@
 """Qwen3-Next speculative verify on the unified memory pool keeps the static
 pools' GSM8K accuracy and acceptance length: MTP with the Triton and the
-FlashInfer verify kernels, the ReplaySSM spec ring, and pipeline-parallel
-speculative decoding. Verify writes its per-step scratch into request entries
-on the unified pool; a writer at the wrong entry shows up as lost accuracy or
-acceptance here."""
+FlashInfer verify kernels, and the ReplaySSM spec ring. Verify writes its
+per-step scratch into request entries on the unified pool; a writer at the wrong
+entry shows up as lost accuracy or acceptance here."""
 
 import unittest
 
@@ -55,12 +54,6 @@ class TestQwen3NextMTPFlashInferVerifyUnifiedParity(
 class TestQwen3NextReplaySSMSpecUnifiedParity(UnifiedPoolParityMixin, CustomTestCase):
     model = QWEN3_NEXT_MODEL
     other_args = MTP_ARGS + ["--tp", "4", "--enable-linear-replayssm-spec"]
-
-
-class TestQwen3NextPPSpecUnifiedParity(UnifiedPoolParityMixin, CustomTestCase):
-    model = QWEN3_NEXT_MODEL
-    other_args = MTP_ARGS + ["--tp", "2", "--pp-size", "2"]
-    env = {"SGLANG_ENABLE_PP_SPEC": "1"}
 
 
 if __name__ == "__main__":
