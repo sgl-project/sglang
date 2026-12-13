@@ -1,12 +1,5 @@
-"""Time a scheduler thread spends blocked on the GPU, measured at the CUDA API.
-
-With ``SGLANG_ENABLE_METRICS_GPU_WAIT`` and ``--enable-metrics``, the scheduler processes
-start with ``libsglang_gpu_wait.so`` (built from ``gpu_wait.c``) preloaded. The library times
-every CUDA call in which a host thread can wait for the device (synchronizations, blocking
-copies such as the one under ``.tolist()`` of a device tensor) and adds it to a per-thread
-counter, so no call site needs to mark its waits. The scheduler's stage recorder reads its own
-thread's counter. Schedulers started as Ray actors do not inherit the preload.
-"""
+"""Time a scheduler thread spends blocked on the GPU, timed at the CUDA API by a preloaded
+library (gpu_wait.c), so no call site marks its waits."""
 
 import ctypes
 import hashlib
@@ -38,7 +31,6 @@ def gpu_wait_enabled() -> bool:
 
 
 def _build_library() -> Path:
-    """Compile the library into the JIT cache, once per source version and machine type."""
     from sglang.kernels.jit.utils.compile.cache import cache_root
 
     digest = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]
@@ -46,8 +38,7 @@ def _build_library() -> Path:
     if path.exists():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Several launches may build at once, also from hosts sharing the cache: each
-    # writes its own file, then renames it into place.
+    # Concurrent builds, also from hosts sharing the cache, rename their own file into place.
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     os.close(fd)
     try:
@@ -66,8 +57,7 @@ def _build_library() -> Path:
 
 @contextmanager
 def preload_gpu_wait_library() -> Iterator[None]:
-    """When enabled, subprocesses started inside the block load the library; the
-    environment is restored on exit. A failed build is logged and skips the preload."""
+    """When enabled, subprocesses started inside the block preload the library."""
     if not gpu_wait_enabled():
         yield
         return
@@ -94,8 +84,7 @@ def preload_gpu_wait_library() -> Iterator[None]:
 
 
 def gpu_wait_ns_reader() -> Optional[Callable[[], int]]:
-    """A function returning the calling thread's GPU wait so far in ns, or None when the
-    library is not loaded in this process."""
+    """Reads the calling thread's GPU wait in ns; None if the library is not loaded."""
     try:
         read = getattr(ctypes.CDLL(None), _SYMBOL)
     except AttributeError:

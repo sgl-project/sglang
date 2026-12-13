@@ -1,16 +1,13 @@
-// LD_PRELOAD library that adds up, per host thread, the time spent blocked in the CUDA calls in
-// which a thread can wait for the device. Each call is forwarded unchanged to the real function
-// (resolved with dlsym(RTLD_NEXT)) and timed with CLOCK_MONOTONIC; sglang_gpu_wait_ns() returns the
-// calling thread's total. Loaded by sglang.srt.observability.gpu_wait.
+// LD_PRELOAD library: per host thread, the time blocked in CUDA calls that can wait for the
+// device. sglang_gpu_wait_ns() returns the calling thread's total.
 //
-// A synchronize call counts in full. Any other call (a device-to-host or device-to-device copy,
-// cudaMemset, cudaFree, cudaFreeHost) counts only when it lasts at least MIN_WAIT_NS: an
-// asynchronous call returns in a few microseconds, a blocking one waits for the device first. A
-// host-to-device copy never counts: a long one is the host staging pageable memory. Nested calls
-// count once, as the outermost one.
+// A synchronize counts in full. A D2H or D2D copy, cudaMemset, cudaFree or cudaFreeHost counts
+// only when it lasts >= MIN_WAIT_NS: an asynchronous one returns well under it. An H2D copy never
+// counts: a long one is mostly host staging of pageable memory, and a stream wait before the
+// staging cannot be told apart from it. Nested calls count once.
 //
-// A driver call is seen only from a caller that binds libcuda through the dynamic linker; a caller
-// that takes the address with dlsym on its own handle (libcudart, ctypes) bypasses this library.
+// Driver calls are seen only from callers that bind libcuda through the dynamic linker, not from
+// those that dlsym it on their own handle (libcudart, ctypes).
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stddef.h>
@@ -42,15 +39,18 @@ static inline uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-// WRAP(counts, ret type, name, (parameters), (arguments)): the interposed function. `counts` is
-// evaluated after the call and may use `waited`, its duration, and the wrapped function's
-// parameters (`k`, the copy kind). A real function that cannot be found fails with error 999
-// (cudaErrorUnknown, CUDA_ERROR_UNKNOWN) instead of jumping to 0.
+// COUNTS is evaluated after the call and may use `waited` and the parameters (`k`, the copy
+// kind). A missing real function returns 999 (cudaErrorUnknown, CUDA_ERROR_UNKNOWN). The cached
+// pointer is atomic because threads may make their first call at once.
 #define WRAP(COUNTS, RET, NAME, PARAMS, ARGS)                       \
   RET NAME PARAMS {                                                 \
-    static RET(*real) PARAMS = 0;                                   \
-    if (!real) real = (RET(*) PARAMS)dlsym(RTLD_NEXT, #NAME);       \
-    if (!real) return (RET)999;                                     \
+    static RET(*cached) PARAMS = 0;                                 \
+    RET(*real) PARAMS = __atomic_load_n(&cached, __ATOMIC_ACQUIRE); \
+    if (!real) {                                                    \
+      real = (RET(*) PARAMS)dlsym(RTLD_NEXT, #NAME);                \
+      if (!real) return (RET)999;                                   \
+      __atomic_store_n(&cached, real, __ATOMIC_RELEASE);            \
+    }                                                               \
     uint64_t t0 = now_ns();                                         \
     t_depth++;                                                      \
     RET r = real ARGS;                                              \

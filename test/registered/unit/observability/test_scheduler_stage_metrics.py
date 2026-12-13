@@ -49,8 +49,7 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
         self.assertEqual(sum(wall_ns.values()), 100)
 
     def test_gpu_wait_moves_out_of_its_stage(self):
-        # Counter reads at start, enter, exit and drain; the last delta (70) exceeds
-        # its span (40) and is capped so the categories still sum to wall time.
+        # Reads at start, enter, exit, drain; the last delta (70) is capped at its span (40).
         gpu_wait_ns = iter([1000, 1000, 1030, 1100])
         recorder = SchedulerStageMetricsRecorder(
             enabled=True, query_gpu_wait_ns=lambda: next(gpu_wait_ns)

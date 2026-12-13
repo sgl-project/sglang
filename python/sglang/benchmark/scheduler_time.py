@@ -1,13 +1,7 @@
-"""The scheduler's host and GPU-wait time per step over a window of a run, read from the
-server's /metrics.
+"""The scheduler's host and GPU-wait time per decode step, from /metrics of a server run
+with --enable-metrics and SGLANG_ENABLE_METRICS_GPU_WAIT.
 
-The server reports ``sglang:scheduler_stage_seconds_total{category="wait_gpu"}`` when it runs
-with ``--enable-metrics`` and ``SGLANG_ENABLE_METRICS_GPU_WAIT``; every other category except
-``idle`` is host work. Stage seconds reach /metrics about once a second and the decode pass
-counter at every step, so the step time comes from the pass counter and the split from the
-stage shares over the same window. (``scheduler_iterations_total`` also counts the loop's idle
-turns, so it is no step count.)
-"""
+The step count is the decode passes: ``scheduler_iterations_total`` also counts idle turns."""
 
 import threading
 import time
@@ -25,12 +19,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 
 _STAGE_SECONDS = "sglang:scheduler_stage_seconds_total"
-# Counts every forward pass, labelled by mode: decode_cuda_graph, decode_none, prefill_*.
+# All forward passes, by mode; the decode_* ones are steps.
 _CUDA_GRAPH_PASSES = "sglang:cuda_graph_passes_total"
 _PER_STAGE_LABELS = ("category", "forward_overlap")
 _INTERVAL_S = 0.25
 
-# One scheduler's counters are keyed by its labels (dp rank, tp rank, ...).
 _SchedulerKey = FrozenSet[Tuple[str, str]]
 
 
@@ -50,8 +43,7 @@ def _read_sample(session: requests.Session, url: str) -> Optional[_Sample]:
     if response.status_code != 200:
         return None
     now = time.perf_counter()
-    # Parse only the two counters: the full exposition is large, and this runs next to
-    # the threads timing the streamed chunks.
+    # Filter before parsing: the full exposition is large.
     text = "\n".join(
         line
         for line in response.text.splitlines()
@@ -79,9 +71,8 @@ def _read_sample(session: requests.Session, url: str) -> Optional[_Sample]:
 
 
 class SchedulerTimeSampler:
-    """Reads /metrics every `_INTERVAL_S` from a background thread while in use, if the
-    server reports GPU wait; otherwise reads it once. The `wait_gpu` series appears with
-    the first wait the server records, so a run warmed up beforehand finds it."""
+    """Polls /metrics in a background thread; stops after one read when the server
+    reports no `wait_gpu`, which appears with its first wait (so warm up first)."""
 
     def __init__(self, url: str, trust_env: bool = True):
         self.url = url
@@ -115,16 +106,14 @@ class SchedulerTimeSampler:
                 try:
                     sample = _read_sample(session, self.url)
                 except requests.RequestException:
-                    continue  # A slow scrape under load: try again next tick.
+                    continue
                 if sample is not None:
                     self.samples.append(sample)
 
     def step_time(
         self, window: Optional[SteadyStateWindow]
     ) -> Optional[SchedulerStepTime]:
-        """Mean over the schedulers of their per-step split within `window`; None
-        without a window, when fewer than two samples fall inside it, or when no GPU
-        wait was recorded there."""
+        """Mean per-step split over the schedulers within `window`, or None."""
         if window is None:
             return None
         inside = [s for s in self.samples if window.start <= s.time <= window.end]

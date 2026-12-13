@@ -51,8 +51,8 @@ SCHEDULER_STAGE_CATEGORIES = (
 )
 _SCHEDULER_STAGE_CATEGORY_SET = frozenset(SCHEDULER_STAGE_CATEGORIES)
 
-# Filled from the GPU wait counter (observability/gpu_wait.py), never entered; not
-# in SCHEDULER_STAGE_CATEGORIES, so its series exists only on servers that report it.
+# Never entered, filled from the GPU wait counter; kept out of SCHEDULER_STAGE_CATEGORIES
+# so its series exists only on servers that report it.
 SCHEDULER_STAGE_WAIT_GPU = "wait_gpu"
 
 FORWARD_OVERLAP_FULL = "full"
@@ -177,8 +177,7 @@ class SchedulerStageMetricsRecorder:
         # backwards. Drop that span so drained totals stay non-negative.
         if wall_ns >= self._last_wall_ns:
             span_ns = wall_ns - self._last_wall_ns
-            # The waits happen on this thread between two wall reads; the cap
-            # only guards against the two reads' ordering.
+            # Counter and clock are read apart; the cap keeps the sum at wall time.
             waited_ns = min(waited_ns, span_ns)
             if waited_ns:
                 self._wall_ns[SCHEDULER_STAGE_WAIT_GPU, overlap] += waited_ns
