@@ -324,6 +324,12 @@ def ensure_cutedsl_wrapper(
     if layer._cutedsl_wrapper is not None:
         return
 
+    from sglang.srt.layers.moe import sm103_moe_fc1_prefetch as _fc1_pf
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+    _fc1_pf.warm()
+    _fc2_push.warm()
+
     try:
         from flashinfer import ActivationType, CuteDslMoEWrapper
     except ImportError as e:
@@ -423,6 +429,7 @@ def ensure_cutedsl_wrapper(
                 used_input_scale = _make_per_token_global_scale(used_input_scale)
     layer._cutedsl_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     layer._cutedsl_input_scale = used_input_scale
+    _fc1_pf.attach_layer(layer)
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +656,12 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
             seq_len, hidden_size // _FP4_SF_VEC_SIZE
         )
 
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+    _swapab_tactic = _fc2_push.resolve_swap_ab_tactic(
+        quant_info.wrapper, num_tokens=int(x_fp4.shape[0])
+    )
+    _run_kwargs = {"tactic": _swapab_tactic} if _swapab_tactic is not None else {}
     output = quant_info.wrapper.run(
         x=x_fp4,
         x_sf=x_sf,
@@ -664,12 +677,18 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
         w2_weight_sf=quant_info.w2_weight_sf,
         w2_alpha=quant_info.w2_alpha,
         per_token_scale=per_token_scale,
+        **_run_kwargs,
     )
 
     # Note: output contains routed expert results; shared_expert is handled separately
 
-    # Write into pre-allocated workspace buffer if available
-    if dispatch_output.moe_output is not None:
+    # Write into pre-allocated workspace buffer if available (skip copy when K1 stashed unfinalized output)
+    from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+    _k1_disp = _k1_a2a._ACTIVE_DISPATCHER[0]
+    if dispatch_output.moe_output is not None and not (
+        _k1_disp is not None and _k1_a2a.has_stashed_unfinalized(_k1_disp)
+    ):
         dispatch_output.moe_output.copy_(output)
         output = dispatch_output.moe_output
 

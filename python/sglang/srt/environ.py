@@ -1559,6 +1559,36 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Opt-in SM103 paced side-stream L2 prefetch of FlashInfer CuteDSL SwapAB FC1
+    # NVFP4 weight + scale tiles overlapped with MoE A2A dispatch. Accepts "0" (off),
+    # "1" (defaults), or "<m_tiles>[:<tbps>[:<ctas>[:<budget_us>[:<m_first>]]]]".
+    SGLANG_SM103_MOE_FC1_PREFETCH = EnvStr("0")
+    # SM clock in GHz (cycles/ns) used to pace SM103 MoE FC1 L2 prefetch chunks.
+    SGLANG_SM103_MOE_FC1_PREFETCH_CLK_GHZ = EnvFloat(1.95)
+    # Opt-in SM103 CuteDSL SwapAB FC1 warp-specialized persistent scheduler override:
+    # "0" (off/stock), "clc", "mmaj", or "clc+mmaj".
+    SGLANG_SM103_MOE_WS_FC1 = EnvStr("0")
+    # Maximum tokens-per-rank T that engages SM103 FC1 prefetch or FC1 scheduler override.
+    SGLANG_SM103_MOE_FC1_PREFETCH_MAX_T = EnvInt(64)
+    # Opt-in SM103 CuTeDSL MoE FC2-epilogue direct NVLink Lamport combine push for
+    # single-local-expert rows (preserves strictly lossless BF16 MoE combine).
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH = EnvBool(False)
+    # Minimum tokens-per-rank T to engage SM103 FC2-epilogue Lamport combine push.
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_MIN_T = EnvInt(0)
+    # Use the one-wave combine tail kernel when grid <= 4 CTAs/SM (requires FC2 push enabled).
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_WAVE = EnvBool(True)
+    # Maximum tokens-per-rank T eligible for the one-wave combine tail kernel (0 = no limit).
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_WAVE_MAX_T = EnvInt(0)
+    # Extra shared-memory reserve in bytes for PDL co-residency during FC2 epilogue push.
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_RESERVE_BYTES = EnvInt(16384)
+    # Force static FC2 tile schedule so the scheduler warp drives the push metadata ring.
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_FORCE_STATIC = EnvBool(True)
+    # Diagnostic mode for SM103 FC2-epilogue Lamport combine push ("" | "noprod" | "nopush" | "noring").
+    SGLANG_SM103_MOE_FC2_LAMPORT_PUSH_DEBUG = EnvStr("")
+    # Pin FlashInfer CuteDSL SwapAB MoE route tile size on the A2A path (0 = off, or 16/32/64/128).
+    SGLANG_SM103_MOE_SWAPAB_ROUTE_TILE = EnvInt(0)
+    # Largest dispatched token count (ep * T) using the pinned SwapAB route tile (0 = no limit).
+    SGLANG_SM103_MOE_SWAPAB_ROUTE_TILE_MAX_M = EnvInt(0)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
