@@ -28,9 +28,34 @@ def paged_layout(buffer: torch.Tensor) -> Optional[Tuple[int, int, int]]:
     return page_size, buffer.stride(0), buffer.stride(1)
 
 
+def rows_fit_int32(*buffers: torch.Tensor) -> bool:
+    """Whether every offset a kernel forms inside each buffer fits int32: the
+    buffer's last element, plus one span of its last dim for lanes a kernel pads
+    to a power of two, lies below element 2**31. An offset's terms are not
+    negative, so its partial sums fit too, and `paged_row_offset` may keep an
+    int32 slot in 32 bits (``ROWS_I32``)."""
+    return all(
+        sum((size - 1) * stride for size, stride in zip(b.shape, b.stride()))
+        + b.shape[-1]
+        < 2**31
+        for b in buffers
+    )
+
+
 @triton.jit
-def paged_row_offset(loc, page_stride, row_stride, PAGE_SIZE: tl.constexpr):
-    """Element offset of token ``loc``'s row; see the module docstring."""
+def paged_row_offset(
+    loc,
+    page_stride,
+    row_stride,
+    PAGE_SIZE: tl.constexpr,
+    ROWS_I32: tl.constexpr = False,
+):
+    """Element offset of token ``loc``'s row; see the module docstring. It is
+    int64 whatever ``loc``'s integer type, unless ``ROWS_I32``, which a caller
+    sets only where `rows_fit_int32` holds for the buffer."""
+    if not ROWS_I32:
+        # A slot and a stride can each fit 32 bits while their product does not.
+        loc = loc.to(tl.int64)
     if PAGE_SIZE == 1:
         return loc * row_stride
     return (loc // PAGE_SIZE) * page_stride + (loc % PAGE_SIZE) * row_stride

@@ -162,9 +162,10 @@ def _draft_verify_prefix_stage1(
         for start_n in tl.range(split_start, split_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             n_mask = offs_n < split_end
+            # int64: an int32 slot times a 32-bit stride can pass 2**31.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n, mask=n_mask, other=0
-            )
+            ).to(tl.int64)
             base = kv_loc[None, :] * stride_buf_kbs + kv_head_off_k
             k_nope = tl.load(
                 K_Buffer + base + offs_dn[:, None],
