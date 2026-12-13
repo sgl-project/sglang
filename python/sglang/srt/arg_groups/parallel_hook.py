@@ -207,10 +207,22 @@ def handle_context_parallelism(server_args: Any):
         )
 
 
+_KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+_SHARED_EXPERTS_EP_A2A_BACKENDS = (
+    "deepep",
+    "megamoe",
+    "flashinfer_megamoe",
+    "mooncake",
+    "ascend_ops",
+    "ascend_fuseep",
+    "mori",
+)
+
+
 def handle_shared_experts_tp(server_args: Any):
     cfg = resolving_view(server_args)
     size = cfg.shared_experts_tp_size
-    if size is None:
+    if size is None and not cfg.enable_shared_experts_attn_tp:
         return
 
     view = resolved_view(server_args)
@@ -219,6 +231,32 @@ def handle_shared_experts_tp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        model_arch = None
+    else:
+        model_arch = model_config_of(server_args).hf_config.architectures[0]
+    is_kimi_k3 = model_arch in _KIMI_K3_ARCHS
+    ep_a2a = cfg.moe_a2a_backend in _SHARED_EXPERTS_EP_A2A_BACKENDS
+    if size is None:
+        # The deprecated bool only took effect on Ergo and on Kimi-K3 under EP a2a.
+        if model_arch != "ErgoForCausalLM" and not (is_kimi_k3 and ep_a2a):
+            return
+        size = attn_tp_size
+        declare_resolution(
+            server_args, "handle_shared_experts_tp", shared_experts_tp_size=size
+        )
+
+    if model_arch == "ErgoForCausalLM":
+        if size not in (1, attn_tp_size):
+            raise ValueError(
+                f"--shared-experts-tp-size ({size}) for Ergo must be 1 or the "
+                f"attention TP size ({attn_tp_size})."
+            )
+        return
+    if not is_kimi_k3:
+        raise ValueError(
+            "--shared-experts-tp-size is only supported for Kimi-K3 and Ergo."
+        )
     # Shared experts can gather token rows across CP as well as attention TP,
     # then reduce-scatter to the original shards. A subgroup must still fit
     # inside one attention-DP replica / PP stage.
@@ -228,26 +266,10 @@ def handle_shared_experts_tp(server_args: Any):
             f"--shared-experts-tp-size ({size}) must be a positive divisor "
             f"of attention replica size ({replica_size}, attention TP x CP)."
         )
-    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
-        raise ValueError(
-            "--shared-experts-tp-size requires a Kimi-K3 model configuration."
-        )
-    model_arch = model_config_of(server_args).hf_config.architectures[0]
-    if model_arch not in (
-        "KimiK3ForConditionalGeneration",
-        "KimiK31ForConditionalGeneration",
-    ):
-        raise ValueError("--shared-experts-tp-size is only supported for Kimi-K3.")
-    if cfg.moe_a2a_backend not in (
-        "deepep",
-        "megamoe",
-        "mooncake",
-        "ascend_fuseep",
-        "mori",
-    ):
+    if not ep_a2a:
         raise ValueError(
             "--shared-experts-tp-size requires an expert-parallel all-to-all "
-            "backend (deepep, megamoe, mooncake, ascend_fuseep or mori)."
+            "backend (" + ", ".join(_SHARED_EXPERTS_EP_A2A_BACKENDS) + ")."
         )
 
 
