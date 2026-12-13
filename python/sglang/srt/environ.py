@@ -710,6 +710,13 @@ class Envs:
     # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
     # pulled rows are copied straight into the step-logits buffer. Same values.
     SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
+    # SGLANG_SIMULATE_ACC_LEN with truncating sampling (top-p ...), eager DSpark accept:
+    # draw the simulated bonus from the sampling accept's target probs row at the
+    # simulated length instead of recomputing that row's softmax + renorm alone, and draw
+    # it with torch.multinomial's single-sample steps (exponential_, div, argmax) without
+    # its validity asserts. Benchmark path only. Same RNG draws; the probs row can differ
+    # from the one-row recompute in the last bits (softmax kernel variant by row count).
+    SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the

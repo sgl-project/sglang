@@ -78,6 +78,8 @@ _is_npu = is_npu()
 _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNaN())
 
 _PADDING_LOGIT = -1.0e4
+# SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS (see environ.py).
+_SIM_BONUS_FROM_ACCEPT_PROBS = envs.SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS.get()
 
 
 def target_model_type(target_worker) -> Optional[str]:
@@ -407,6 +409,17 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        # SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS: the simulated bonus reads the
+        # accept's truncated target probs instead of recomputing its row.
+        accept_target_probs = (
+            []
+            if _SIM_BONUS_FROM_ACCEPT_PROBS
+            and self._simulated_num_correct_drafts is not None
+            and simulate_bonus_sampling_info is sampling_info
+            and sampling_info.facts.truncates
+            and not sampling_info.facts.any_greedy
+            else None
+        )
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
@@ -418,6 +431,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_probs_out=accept_target_probs,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -441,6 +455,9 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            simulated_target_probs=(
+                accept_target_probs[0] if accept_target_probs else None
+            ),
         )
 
     def begin_simulated_step(self) -> None:
@@ -1380,10 +1397,13 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    simulated_target_probs: Optional[torch.Tensor] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
-    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
+    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus.
+    ``simulated_target_probs``: the sampling accept's truncated target probs, which a
+    truncating simulated bonus then samples instead of recomputing its row."""
     bs = correct_len.shape[0]
     if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
@@ -1398,6 +1418,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                target_probs=simulated_target_probs,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1457,10 +1478,17 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
-    if sampling_info.facts.truncates:
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p.
+    ``target_probs`` ([bs, rows, vocab]): that distribution as the accept built it."""
+    if sampling_info.facts.truncates and target_probs is not None:
+        rows = target_probs.reshape(bs * verify_num_draft_tokens, -1).index_select(
+            0, _simulated_rows(correct_len, verify_num_draft_tokens)
+        )
+        bonus = _multinomial_one(rows)
+    elif sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1480,6 +1508,15 @@ def sample_simulated_bonus(
             rows_per_request=verify_num_draft_tokens,
         )
     return bonus.to(greedy_bonus.dtype).view_as(greedy_bonus)
+
+
+def _multinomial_one(probs: torch.Tensor) -> torch.Tensor:
+    """torch.multinomial(probs, 1) on [rows, vocab] probs: its single-sample path
+    (q ~ Exp(1) from the default generator, argmax(probs / q)) without the validity
+    asserts around it; the same draws, so the same token."""
+    q = torch.empty_like(probs).exponential_(1)
+    torch.div(probs, q, out=q)
+    return torch.argmax(q, dim=-1, keepdim=True)
 
 
 def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.Tensor:
@@ -1569,7 +1606,10 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_probs_out: Optional[list] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``target_probs_out``: a list that gets the truncated target probs when the
+    sampling accept builds them (SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS)."""
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
@@ -1625,6 +1665,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            target_probs_out=target_probs_out,
         )
     if not sampling_info.facts.any_greedy:
         return sampled
