@@ -1662,6 +1662,18 @@ class TestNixlUnifiedMemory(CustomTestCase):
         self.assertIn("offline", mgr.decode_kv_args_table["decode"].layout_error)
         self.assertNotIn("decode", mgr._peers)
         mgr._prepare_payload_xfer.assert_not_called()
+
+        self.agent.remove_remote_agent = MagicMock()
+        with patch.object(
+            mgr, "_prepare_payload_xfer", side_effect=RuntimeError("prep_xfer_dlist")
+        ):
+            mgr._on_prefill_inbound(nixl_legacy.parse_register(plain))
+        self.assertIn(
+            "prep_xfer_dlist", mgr.decode_kv_args_table["decode"].layout_error
+        )
+        self.assertNotIn("decode", mgr._peers)
+        self.agent.remove_remote_agent.assert_called_once_with("decode")
+
         retry = nixl_legacy.parse_register(plain)
         mgr._on_prefill_inbound(retry)
         self.assertIs(mgr.decode_kv_args_table["decode"], retry)

@@ -2014,8 +2014,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _add_remote_peer(self, decode_kv_args: KVArgsRegisterInfo):
         agent_name = decode_kv_args.agent_name
-        # Rejected metadata alone must not block a retry. Once imported,
-        # buffers may still be in use, even if a later REGISTER was malformed.
+        # Once prepared, buffers may still be in use even if a later
+        # REGISTER was malformed.
         if agent_name in self._peers:
             logger.info(f"Peer {agent_name} was already registered, ignoring.")
             return
@@ -2078,11 +2078,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
         self._peers[agent_name] = self._import_peer(decode_kv_args)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.check_peer_aux_buffer_count(
-                agent_name, len(decode_kv_args.dst_aux_ptrs)
-            )
-            self._prepare_payload_xfer(decode_kv_args)
-            self._prepare_state_xfer(decode_kv_args)
+            try:
+                self.check_peer_aux_buffer_count(
+                    agent_name, len(decode_kv_args.dst_aux_ptrs)
+                )
+                self._prepare_payload_xfer(decode_kv_args)
+                self._prepare_state_xfer(decode_kv_args)
+            except Exception:
+                # No transfer can use this new peer yet. Allow REGISTER to retry.
+                peer = self._peers.pop(agent_name)
+                self.transport.discard_registration(peer.remote)
+                raise
         self.decode_kv_args_table[agent_name] = decode_kv_args
 
     def _reload_invalidated_peers(self, room_transfer_infos: Dict[str, Any]) -> None:
