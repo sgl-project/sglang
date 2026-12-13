@@ -1,4 +1,4 @@
-"""The scheduler's host and GPU-wait time per decode step, from /metrics of a server run
+"""The scheduler's busy and wait_gpu time per decode step, from /metrics of a server run
 with --enable-metrics and SGLANG_ENABLE_METRICS_GPU_WAIT.
 
 The step count is the decode passes: ``scheduler_iterations_total`` also counts idle turns."""
@@ -28,8 +28,8 @@ _SchedulerKey = FrozenSet[Tuple[str, str]]
 
 
 class SchedulerStepTime(msgspec.Struct, frozen=True):
-    host_ms: float
-    gpu_wait_ms: float
+    busy_ms: float
+    wait_gpu_ms: float
 
 
 class _Sample(msgspec.Struct, frozen=True):
@@ -132,11 +132,11 @@ class SchedulerTimeSampler:
             if wall <= 0 or steps <= 0 or wait <= 0:
                 continue
             step_ms = (last.time - first.time) / steps * 1e3
-            host = wall - wait - delta.get(SCHEDULER_STAGE_IDLE, 0.0)
-            splits.append((host / wall * step_ms, wait / wall * step_ms))
+            busy = wall - wait - delta.get(SCHEDULER_STAGE_IDLE, 0.0)
+            splits.append((busy / wall * step_ms, wait / wall * step_ms))
         if not splits:
             return None
         return SchedulerStepTime(
-            host_ms=sum(h for h, _ in splits) / len(splits),
-            gpu_wait_ms=sum(w for _, w in splits) / len(splits),
+            busy_ms=sum(b for b, _ in splits) / len(splits),
+            wait_gpu_ms=sum(w for _, w in splits) / len(splits),
         )

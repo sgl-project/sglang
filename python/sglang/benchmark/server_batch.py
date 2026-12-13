@@ -321,8 +321,8 @@ class ServerBatchResult(BaseModel):
     steady_state_output_throughput: Optional[float] = None
     steady_state_window_s: Optional[float] = None
     cache_hit_rate: Optional[float] = None
-    scheduler_step_host_ms: Optional[float] = None
-    scheduler_step_gpu_wait_ms: Optional[float] = None
+    scheduler_step_busy_ms: Optional[float] = None
+    scheduler_step_wait_gpu_ms: Optional[float] = None
     profile_link: Optional[str] = None
 
     def dump_to_jsonl(self, result_filename: str):
@@ -356,14 +356,14 @@ class ServerBatchResult(BaseModel):
                     if self.cache_hit_rate is not None
                     else None
                 ),
-                "scheduler_step_host_ms": (
-                    round(self.scheduler_step_host_ms, 4)
-                    if self.scheduler_step_host_ms is not None
+                "scheduler_step_busy_ms": (
+                    round(self.scheduler_step_busy_ms, 4)
+                    if self.scheduler_step_busy_ms is not None
                     else None
                 ),
-                "scheduler_step_gpu_wait_ms": (
-                    round(self.scheduler_step_gpu_wait_ms, 4)
-                    if self.scheduler_step_gpu_wait_ms is not None
+                "scheduler_step_wait_gpu_ms": (
+                    round(self.scheduler_step_wait_gpu_ms, 4)
+                    if self.scheduler_step_wait_gpu_ms is not None
                     else None
                 ),
             }
@@ -954,8 +954,8 @@ def run_one_case(
         print(f"cache hit rate: {metrics_cache_hit_rate:.4f}")
     if step_time is not None:
         print(
-            f"scheduler per step: host {step_time.host_ms:.3f} ms, "
-            f"GPU wait {step_time.gpu_wait_ms:.3f} ms"
+            f"scheduler per step: busy {step_time.busy_ms:.3f} ms, "
+            f"wait_gpu {step_time.wait_gpu_ms:.3f} ms"
         )
     if not ignore_eos:
         print(
@@ -996,9 +996,9 @@ def run_one_case(
             steady_state_window.duration if steady_state_window is not None else None
         ),
         cache_hit_rate=metrics_cache_hit_rate,
-        scheduler_step_host_ms=step_time.host_ms if step_time is not None else None,
-        scheduler_step_gpu_wait_ms=(
-            step_time.gpu_wait_ms if step_time is not None else None
+        scheduler_step_busy_ms=step_time.busy_ms if step_time is not None else None,
+        scheduler_step_wait_gpu_ms=(
+            step_time.wait_gpu_ms if step_time is not None else None
         ),
         profile_link=profile_link,
     )
