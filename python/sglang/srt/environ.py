@@ -3085,6 +3085,22 @@ class Envs:
     # the TGV / cuBLAS routes. Same math, different fp32 summation order. Needs the
     # cutedsl BF16 GEMM backend (the default on SM10x).
     SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
+    # With SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV and SGLANG_OPT_ERGO_VR_GEMM_TABLE on VR
+    # (sm_107), decode / verify of 8 or 16 rows: the attention QKV projection runs
+    # as a warp split-K GEMM launched in clusters of one head whose epilogue gathers
+    # each head's rows over DSMEM and runs the q/k RMSNorm, RoPE and K/V cache store
+    # of `_fused_qk_rmsnorm_rope_kv_kernel` op for op (same Q and cache bytes); the
+    # separate launch goes away. Elsewhere a no-op.
+    SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE, the QKV GEMM triggers its PDL dependents
+    # (the attention) when its main loop ends instead of at its exit. Every such
+    # dependent reads Q and the K/V cache only after its griddepcontrol.wait, which
+    # waits for the QKV grid to complete: same bits.
+    SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER = EnvBool(False)
+    # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: also a tactic for the TP4 / TEP4
+    # per-rank wqkv (16 q + 2 k + 2 v heads of 128, hidden 8192: n 2560) at m <= 8.
+    # Off keeps the table TP8-only.
+    SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4 = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon

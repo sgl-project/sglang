@@ -5,7 +5,9 @@ store), RoPE (sliding) and no-RoPE (global) layers.
 
 * fused_qk_rmsnorm_from_qkv against the per-head fused_rmsnorm path
   (SGLANG_ERGO_FUSE_QK_NORM);
-* Triton per-row kernel (SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV).
+* Triton per-row kernel (SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV);
+* CuTe QKV GEMM epilogue (SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE) against the plain warp
+  split-K GEMM with the same tactic plus the unfused chain (sm_107 tactics only).
 
 Ergo-1 TP8 per-rank shapes: 8 q heads + 1 k + 1 v head of 128, fp32 norm weights.
 """
@@ -165,4 +167,80 @@ def test_triton_per_row(env, m, rope, kvdt):
     k1, v1, k2, v2 = bk.clone(), bv.clone(), bk.clone(), bv.clone()
     q1 = _per_row(env, qkv, pos, loc, k1, v1, rope)
     q2 = _unfused(env, qkv, pos, loc, k2, v2, rope)
+    _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)
+
+
+def _epilogue_cases():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        return [pytest.param(0, 0, None, marks=pytest.mark.skip(reason="sm_107 only"))]
+    # ergo.py _QKV_EPILOGUE_TACTICS_SM107 (TP8) and _SM107_TP4 (n_q heads, m, tactic)
+    return [
+        (NQ, 8, (16, 8, 256, 16, 2)),
+        (NQ, 16, (16, 8, 256, 16, 2)),
+        (2 * NQ, 8, (16, 8, 256, 16, 2)),
+    ]
+
+
+@pytest.mark.parametrize("nq,m,tactic", _epilogue_cases())
+@pytest.mark.parametrize("rope", [True, False])
+@pytest.mark.parametrize("kvdt", KV_DTYPES)
+@pytest.mark.parametrize("early_trigger", [False, True])
+def test_qkv_gemm_epilogue(env, nq, m, tactic, rope, kvdt, early_trigger):
+    from sglang.kernels.ops.gemm import dense_bf16_gemm_warp_splitk_qkv as qk
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+        run_warp_splitk_dense,
+    )
+    from sglang.kernels.ops.layernorm.fused_rmsnorm import (
+        fused_qk_rmsnorm_rope_kv_from_qkv,
+    )
+
+    g, dev = env["g"], env["dev"]
+    nkv, slots = nq // NQ, 4096
+    qs, ks = nq * HD, nkv * KS
+    n = qs + 2 * ks
+    tac = WarpSplitKTactic(*tactic)
+    w = (torch.randn(n, HIDDEN, device=dev, generator=g) * 0.02).to(BF16)
+    x = torch.randn(m, HIDDEN, device=dev, generator=g).to(BF16)
+    pos = torch.randint(0, 60000, (m,), device=dev, generator=g)
+    loc = torch.randperm(slots, device=dev, generator=g)[:m].to(torch.int64)
+    plain = torch.empty(m, n, device=dev, dtype=BF16)
+    run_warp_splitk_dense(x, w.T, plain, False, tac)
+    bk, bv = (
+        torch.randn(slots, ks, device=dev, generator=g).to(BF16).to(kvdt)
+        for _ in range(2)
+    )
+    k1, v1, k2, v2 = bk.clone(), bv.clone(), bk.clone(), bv.clone()
+    scratch = torch.empty(m, n, device=dev, dtype=BF16)
+    common = dict(k_scale=env["ks"], v_scale=env["vs"], cache_loc=loc)
+    common |= dict(positions=pos if rope else None)
+    common |= dict(cos_sin_cache=env["cs"] if rope else None)
+    q1 = qk.run_qkv_norm_rope_kv(
+        x,
+        w.T,
+        scratch,
+        tac,
+        q_weight=env["qw"],
+        k_weight=env["kw"],
+        eps=EPS,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        k_cache=k1,
+        v_cache=v1,
+        early_trigger=early_trigger,
+        **common,
+    )
+    assert _ndiff(scratch, plain) == 0
+    q2 = fused_qk_rmsnorm_rope_kv_from_qkv(
+        plain,
+        env["qw"],
+        env["kw"],
+        EPS,
+        q_size=qs,
+        k_size=ks,
+        head_dim=HD,
+        k_cache=k2,
+        v_cache=v2,
+        **common,
+    )
     _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)

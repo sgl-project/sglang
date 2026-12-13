@@ -51,6 +51,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
     precompile_splitk_tactics,
     register_bf16_splitk_tactics,
 )
@@ -58,6 +59,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -278,6 +280,11 @@ class ErgoAttention(nn.Module):
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
+        if _QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV:
+            q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
+            if q is not None:
+                out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
+                return self.wo(out)[0]
         qkv, _ = self.wqkv(hidden_states)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if _FUSE_QK_NORM_ROPE_KV:
@@ -343,6 +350,97 @@ class ErgoAttention(nn.Module):
             v_scale=target.v_scale,
             positions=positions if rope is not None else None,
             cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+        )
+
+    def _qkv_norm_rope_store_kv(self, hidden_states, positions, forward_batch):
+        """`_norm_rope_store_kv(wqkv(hidden_states), ...)` as one warp split-K GEMM
+        with the norm, RoPE and K/V store in its epilogue
+        (SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE, same bytes); None where it does not
+        apply (then the caller takes the unfused path)."""
+        weight, m = self.wqkv.weight, hidden_states.shape[0]
+        tactic = _qkv_epilogue_tactic(m, *weight.shape)
+        if tactic is None or not (
+            self.head_dim == 128
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == weight.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and weight.is_contiguous()
+            and hidden_states.data_ptr() % 32 == 0
+            and weight.data_ptr() % 32 == 0
+            and getattr(self.wqkv, "bias", None) is None
+            and isinstance(self.wqkv.quant_method, UnquantizedLinearMethod)
+            and positions.dim() == 1
+            and positions.dtype == torch.int64
+            and positions.is_contiguous()
+        ):
+            return None
+        target = self._fused_kv_write_target(forward_batch)
+        if target is None:
+            return None
+        # The layer's pool dtype: FP8 E4M3 (scaled) or BF16 (the BF16 SWA window
+        # sub-pool, SGLANG_OPT_SWA_KV_CACHE_DTYPE).
+        kc, vc, loc = target.k_cache, target.v_cache, target.cache_loc
+        if (
+            kc.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+            or vc.dtype != kc.dtype
+            or loc.dtype != torch.int64
+            or not loc.is_contiguous()
+            or loc.shape[0] != m
+            or kc.stride(1) != 1
+            or vc.stride(1) != 1
+        ):
+            return None
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+            WarpSplitKTactic,
+        )
+        from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
+            qkv_epilogue_compile_key,
+            qkv_epilogue_compiled,
+            run_qkv_norm_rope_kv,
+        )
+
+        tactic, rope, qn = WarpSplitKTactic(*tactic), self.rotary_emb, self.q_norm
+        n_q, n_kv = self.wqkv.num_heads, self.wqkv.num_kv_heads
+        capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
+        if capturing and not qkv_epilogue_compiled(
+            qkv_epilogue_compile_key(
+                hidden_states.device.index,
+                *weight.shape,
+                tactic,
+                num_q_heads=n_q,
+                num_kv_heads=n_kv,
+                eps=qn.eps,
+                apply_rope=rope is not None,
+                norm_weight_dtype=qn.weight.dtype,
+                loc_dtype=loc.dtype,
+                pos_dtype=positions.dtype,
+                early_trigger=_QKV_GEMM_EARLY_TRIGGER,
+                store_fp8_kv=kc.dtype == torch.float8_e4m3fn,
+            )
+        ):
+            # Not precompiled: no JIT compile under graph capture. Never expected
+            # (_precompile_qkv_epilogue covers every pool dtype the layer can get).
+            sliding = self.attn.sliding_window_size >= 0
+            _warn_qkv_epilogue_not_precompiled(sliding, kc.dtype, m)
+            return None
+        return run_qkv_norm_rope_kv(
+            hidden_states,
+            weight.T,
+            hidden_states.new_empty((m, weight.shape[0])),
+            tactic,
+            q_weight=qn.weight,
+            k_weight=self.k_norm.weight,
+            eps=qn.eps,
+            num_q_heads=n_q,
+            num_kv_heads=n_kv,
+            k_cache=kc,
+            v_cache=vc,
+            cache_loc=loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+            early_trigger=_QKV_GEMM_EARLY_TRIGGER,
         )
 
     def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
@@ -879,9 +977,170 @@ def _register_vr_gemm_table() -> bool:
     return True
 
 
+# SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: the attention QKV projection with the q/k norm,
+# RoPE and K/V store of SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV in its epilogue
+# (dense_bf16_gemm_warp_splitk_qkv; same Q and cache bytes). Per (n, k) of this
+# rank's QKV weight, (first m, last m, warp split-K tactic). VR (sm_107), with
+# SGLANG_OPT_ERGO_VR_GEMM_TABLE: the m whose plain wqkv GEMM is warp split-K with
+# k_tile 256 there (the bits depend on k_tile only); the others take cuBLAS or
+# cluster split-K. L0 against that table's plain GEMM + Triton kernel, 64 layers:
+# at m = 8 no change when an o_proj GEMM follows with PDL, -0.9 us a layer when a
+# non-PDL consumer of Q and the cache (as attention) follows; at m = 16 -0.5 / -1.0 us.
+_QKV_GEMM_EPILOGUE = envs.SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE.get()
+# SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER: that kernel releases its PDL dependent when
+# its main loop ends instead of at exit; the dependent (attention) still waits for
+# the QKV grid before reading Q / K / V (same bits).
+_QKV_GEMM_EARLY_TRIGGER = envs.SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER.get()
+# TP8: 8 q heads + 1 k + 1 v head of 128, hidden 8192.
+_QKV_EPILOGUE_TACTICS_SM107 = {
+    (1280, 8192): ((8, 8, (16, 8, 256, 16, 2)), (16, 16, (16, 8, 256, 16, 2))),
+}
+# SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4: also the TP4 / TEP4 per-rank wqkv (16 q +
+# 2 k + 2 v heads of 128, hidden 8192: n 2560) at m <= 8 (batch-1 verify, block
+# <= 7); the TP8 row's 16-wide tactic is best for n 2560 too. VR L0 (same 64-layer
+# chain, m = 8): cuBLAS + Triton 8.94-9.03 us a layer, plain warp split-K + Triton
+# 6.89, fused 5.56; Q and K/V bitwise equal to the plain warp split-K + Triton chain
+# of the same tactic.
+_QKV_GEMM_EPILOGUE_TP4 = envs.SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4.get()
+_QKV_EPILOGUE_TACTICS_SM107_TP4 = {
+    (2560, 8192): ((1, 8, (16, 8, 256, 16, 2)),),
+}
+
+
+def _qkv_epilogue_table() -> dict:
+    if not (_QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV and _vr_gemm_table_on()):
+        return {}
+    if _QKV_GEMM_EPILOGUE_TP4:
+        return {**_QKV_EPILOGUE_TACTICS_SM107, **_QKV_EPILOGUE_TACTICS_SM107_TP4}
+    return _QKV_EPILOGUE_TACTICS_SM107
+
+
+def _qkv_epilogue_tactic(m: int, n: int, k: int):
+    for first, last, tactic in _qkv_epilogue_table().get((n, k), ()):
+        if first <= m <= last:
+            return tactic
+    return None
+
+
+def _layer_kv_cache_dtypes(sliding: bool) -> tuple:
+    """The KV cache dtypes a target layer's pool can have, for kernels compiled
+    ahead of graph capture (the pools do not exist yet): the global pool's
+    (--kv-cache-dtype) and, for sliding-window layers, the window sub-pool's
+    (SGLANG_OPT_SWA_KV_CACHE_DTYPE). Only FP8 E4M3 and BF16 have fused K/V stores;
+    "auto" may resolve to either, so both are listed."""
+    from sglang.srt.mem_cache.kv_cache_dtype import resolve_swa_kv_cache_dtype
+    from sglang.srt.runtime_context import (
+        attention_backends,
+        get_memory,
+        get_model,
+        process_model_config,
+    )
+
+    fp8, bf16 = torch.float8_e4m3fn, torch.bfloat16
+    raw = (get_model().kv_cache_dtype or "auto").strip().lower()
+    if raw in ("fp8_e4m3", "mxfp8"):
+        dtypes = (fp8,)
+    elif raw in ("bf16", "bfloat16"):
+        dtypes = (bf16,)
+    else:
+        dtypes = (fp8, bf16)
+    if sliding:
+        kw = {"is_hybrid_swa": bool(process_model_config().is_hybrid_swa)}
+        kw |= {"unified_memory": bool(get_memory().enable_unified_memory)}
+        kw |= {"attention_backends": attention_backends(), "bf16_default": True}
+        label = raw if raw in ("fp8_e4m3", "mxfp8") else None
+
+        def window_dtype(d):
+            # As the target pool resolves it; a setting the pool refuses (it
+            # raises there) keeps the global dtype here.
+            try:
+                swa, _ = resolve_swa_kv_cache_dtype(d, kv_cache_dtype_str=label, **kw)
+            except ValueError:
+                return d
+            return swa or d
+
+        dtypes = tuple(dict.fromkeys(window_dtype(d) for d in dtypes))
+    return tuple(d for d in dtypes if d in (fp8, bf16))
+
+
+_qkv_epilogue_missing_logged: set = set()
+
+
+def _warn_qkv_epilogue_not_precompiled(sliding: bool, kv_dtype, m: int) -> None:
+    key = (sliding, kv_dtype)
+    if key in _qkv_epilogue_missing_logged:
+        return
+    _qkv_epilogue_missing_logged.add(key)
+    msg = (
+        "Ergo QKV GEMM epilogue (SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE) not precompiled "
+        f"for {'sliding' if sliding else 'global'} layers with a {kv_dtype} KV cache "
+        f"(m={m}): this graph captures the unfused QKV GEMM + fused q/k-norm/RoPE/KV "
+        "kernel instead"
+    )
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT (the trtllm_mha lane's no-fallback guard
+    # of the BF16 SWA KV gates): a capture-time miss is an error there.
+    strict = getattr(envs, "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT", None)
+    if strict is not None and strict.get():
+        raise RuntimeError(f"SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: {msg}")
+    logger.warning(msg)
+
+
+def _precompile_qkv_epilogue(model: nn.Module) -> int:
+    """Compile the QKV-epilogue kernels the decode / verify graphs use (sliding
+    and global layers, every KV dtype their pool can have, int64 positions and
+    cache locations, BF16 Q) before CUDA graph capture; returns how many."""
+    table = _qkv_epilogue_table()
+    if not table:
+        return 0
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk import (
+        WarpSplitKTactic,
+    )
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_warp_splitk_qkv import (
+        HEAD_DIM,
+        precompile_qkv_epilogue,
+        qkv_epilogue_compile_key,
+    )
+
+    keys, device = set(), torch.cuda.current_device()
+    for mod in model.modules():
+        if not isinstance(mod, ErgoAttention) or mod.head_dim != HEAD_DIM:
+            continue
+        n, k = mod.wqkv.weight.shape
+        sliding = mod.attn.sliding_window_size >= 0
+        for kv_dtype in _layer_kv_cache_dtypes(sliding):
+            for _, _, tactic in table.get((n, k), ()):
+                keys.add(
+                    qkv_epilogue_compile_key(
+                        device,
+                        n,
+                        k,
+                        WarpSplitKTactic(*tactic),
+                        num_q_heads=mod.wqkv.num_heads,
+                        num_kv_heads=mod.wqkv.num_kv_heads,
+                        eps=mod.q_norm.eps,
+                        apply_rope=mod.rotary_emb is not None,
+                        norm_weight_dtype=mod.q_norm.weight.dtype,
+                        loc_dtype=torch.int64,
+                        pos_dtype=torch.int64,
+                        store_fp8_kv=kv_dtype == torch.float8_e4m3fn,
+                        early_trigger=_QKV_GEMM_EARLY_TRIGGER,
+                    )
+                )
+    for key in keys:
+        precompile_qkv_epilogue(key)
+    return len(keys)
+
+
 def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
     """JIT-compile the dense BF16 GEMM / epilogue kernels the decode and verify
     graphs use, before CUDA graph capture."""
+    num_qkv_epilogue = _precompile_qkv_epilogue(model)
+    if num_qkv_epilogue:
+        logger.info(
+            "Ergo QKV GEMM with the q/k norm, RoPE and KV store in its epilogue "
+            "(SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE): %d kernels precompiled",
+            num_qkv_epilogue,
+        )
     if model.vr_gemm_table and precompile_splitk_tactics(
         keys={**_VR_SPLITK_CLUSTER, **_VR_SPLITK_WARP}
     ):
