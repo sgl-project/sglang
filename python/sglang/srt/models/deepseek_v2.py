@@ -696,6 +696,7 @@ class DeepseekV2MoE(nn.Module):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
         reduce_results: bool = True,
+        use_mn_major_fp32_scales: bool = False,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -802,6 +803,7 @@ class DeepseekV2MoE(nn.Module):
             swiglu_limit=getattr(config, "swiglu_limit", None),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
+            use_mn_major_fp32_scales=use_mn_major_fp32_scales,
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):

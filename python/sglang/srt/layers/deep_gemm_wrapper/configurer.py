@@ -95,6 +95,9 @@ DEEPGEMM_SCALE_UE8M0 = (
 DEEPGEMM_NEED_TMA_ALIGNED_SCALES = not (
     DEEPGEMM_SCALE_UE8M0 or _is_musa or _DEEPGEMM_BUILD == "sail"
 )
+DEEPGEMM_MASKED_FP32_MN_MAJOR = (
+    ENABLE_JIT_DEEPGEMM and _DEEPGEMM_BUILD == "cuda" and get_device_sm() == 90
+)
 
 
 def _supports_paged_sparse_mqa_logits() -> bool:
