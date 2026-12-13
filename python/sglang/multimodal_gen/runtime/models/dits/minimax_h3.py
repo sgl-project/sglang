@@ -172,7 +172,6 @@ if current_platform.is_xpu():
     from sglang.kernels.ops.diffusion import (
         can_use_fused_inplace_qknorm_rope_sycl as _xpu_can_use_qknorm_rope,
     )
-    from sglang.kernels.ops.diffusion import can_use_indexed_modulation_sycl
     from sglang.kernels.ops.diffusion import (
         can_use_rmsnorm_indexed_scale_shift_sycl as _xpu_can_use_rmsnorm_indexed_scale_shift,
     )
@@ -187,13 +186,13 @@ if current_platform.is_xpu():
     )
     from sglang.kernels.ops.diffusion import silu_and_mul_sycl as _xpu_silu_and_mul
 
-    if can_use_indexed_modulation_sycl():
-        from sglang.kernels.ops.diffusion import (
-            indexed_gate_bf16_sycl_ as _xpu_indexed_gate_bf16_,
+    try:
+        from sgl_kernel import indexed_gate_bf16_ as _xpu_indexed_gate_bf16_
+        from sgl_kernel import (
+            indexed_scale_shift_bf16_ as _xpu_indexed_scale_shift_bf16_,
         )
-        from sglang.kernels.ops.diffusion import (
-            indexed_scale_shift_bf16_sycl_ as _xpu_indexed_scale_shift_bf16_,
-        )
+    except ImportError:  # sgl-kernel-xpu builds before sgl-project/sgl-kernel-xpu#627
+        _xpu_indexed_gate_bf16_ = _xpu_indexed_scale_shift_bf16_ = None
 
 logger = init_logger(__name__)
 

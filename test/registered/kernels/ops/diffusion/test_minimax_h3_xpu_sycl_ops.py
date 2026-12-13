@@ -10,12 +10,9 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     can_use_fused_inplace_qknorm_rope_sycl,
-    can_use_indexed_modulation_sycl,
     can_use_rmsnorm_indexed_scale_shift_sycl,
     can_use_silu_and_mul_sycl,
     fused_inplace_qknorm_rope_sycl,
-    indexed_gate_bf16_sycl_,
-    indexed_scale_shift_bf16_sycl_,
     rmsnorm_indexed_scale_shift_sycl,
     silu_and_mul_sycl,
 )
@@ -37,9 +34,10 @@ def _eager_neox_rope(x: torch.Tensor, cache: torch.Tensor) -> torch.Tensor:
     # rotate the first rope_dim dims as eager does; dtype follows promotion with the cache
     half = cache.shape[-1] // 2
     cos, sin = cache.split(half, dim=-1)
-    cos, sin = torch.cat((cos, cos), -1).unsqueeze(1), torch.cat(
-        (sin, sin), -1
-    ).unsqueeze(1)
+    cos, sin = (
+        torch.cat((cos, cos), -1).unsqueeze(1),
+        torch.cat((sin, sin), -1).unsqueeze(1),
+    )
     x_rot, x_pass = x[..., : 2 * half], x[..., 2 * half :]
     x1, x2 = x_rot.chunk(2, dim=-1)
     rotated = x_rot * cos + torch.cat((-x2, x1), dim=-1) * sin
@@ -96,7 +94,9 @@ class TestMiniMaxH3XpuSyclOps(CustomTestCase):
                 self.assertTrue(torch.equal(out_k, ref_k))
 
     def test_indexed_modulation_matches_eager(self):
-        if not can_use_indexed_modulation_sycl():
+        try:
+            from sgl_kernel import indexed_gate_bf16_, indexed_scale_shift_bf16_
+        except ImportError:
             self.skipTest("sgl-kernel-xpu without the indexed modulation ops")
         g = torch.Generator(device="xpu").manual_seed(1)
         rows, tables = 1031, 3
@@ -109,13 +109,11 @@ class TestMiniMaxH3XpuSyclOps(CustomTestCase):
             _BF16
         )
         self.assertTrue(
-            torch.equal(
-                indexed_scale_shift_bf16_sycl_(x.clone(), shift, scale, idx), ref
-            )
+            torch.equal(indexed_scale_shift_bf16_(x.clone(), shift, scale, idx), ref)
         )
         ref = (x + gate.index_select(0, idx) * other).to(_BF16)
         self.assertTrue(
-            torch.equal(indexed_gate_bf16_sycl_(x.clone(), gate, other, idx), ref)
+            torch.equal(indexed_gate_bf16_(x.clone(), gate, other, idx), ref)
         )
 
     def test_rmsnorm_indexed_scale_shift_matches_eager(self):
