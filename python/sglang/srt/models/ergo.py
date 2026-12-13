@@ -8,6 +8,8 @@ from typing import Iterable
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
@@ -72,7 +74,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
-from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,11 @@ class ErgoModel(nn.Module):
             # A collective: every rank makes the multimem buffers here, before
             # the KV cache is sized and CUDA graphs are captured.
             _sp.get_multimem_plane(c.hidden_size)
+        if _sp.head_parallel_requested():
+            # SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN: its peer buffers, likewise.
+            w = self.layers[0].attention
+            n, k = w.wqkv.weight.shape[0], w.wo.weight.shape[1]
+            _sp.init_head_parallel_peer(n, k, w.wqkv.weight.dtype)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -227,6 +233,8 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        for layer in self.model.layers:
+            layer.attention.fill_head_parallel_weights()
         pe_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
@@ -331,6 +339,38 @@ class ErgoAttention(nn.Module):
         a_kw |= {"sliding_window_size": win if is_local else -1}
         a_kw["prefix"] = add_prefix("attn", prefix)
         self.attn = RadixAttention(q.num_heads, hd, hd**-0.5 * g_scale, **a_kw)
+        # SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN: every rank's wqkv rows (rank-major)
+        # and wo columns, filled from the TP shards after loading; else None.
+        hp, world = _sp.head_parallel_requested(), get_parallel().attn_tp_size
+        (n, hid), (o, k) = self.wqkv.weight.shape, self.wo.weight.shape
+        for name, shape in (
+            ("prefill_wqkv_full", (world * n, hid)),
+            ("prefill_wo_full", (o, world * k)),
+        ):
+            buf = torch.empty(shape, dtype=self.wqkv.weight.dtype) if hp else None
+            self.register_buffer(name, buf, persistent=False)
+
+    def fill_head_parallel_weights(self) -> None:
+        """Gather the whole projections from the TP shards (a collective over
+        the attention TP group; every rank calls it for every layer)."""
+        if self.prefill_wqkv_full is None:
+            return
+        lins = (self.wqkv, self.wo)
+        if not all(
+            isinstance(m.quant_method, UnquantizedLinearMethod) and m.bias is None
+            for m in lins
+        ):
+            raise ValueError(
+                "SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN needs unquantized, "
+                "bias-free wqkv and wo"
+            )
+        _sp.gather_head_parallel_weights(
+            self.wqkv.weight.data,
+            self.wo.weight.data,
+            self.prefill_wqkv_full,
+            self.prefill_wo_full,
+            get_parallel().attn_tp_group.device_group,
+        )
 
     def forward(self, hidden_states, positions, forward_batch, sp=None):
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
@@ -383,7 +423,15 @@ class ErgoAttention(nn.Module):
     def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
         """wqkv of every token of the pass. Under a sequence-parallel extend
         `hidden_states` is this rank's rows: the heads in between see every
-        token, so the rows are gathered first."""
+        token, so the rows are gathered first (or, head-parallel, projected
+        through the whole wqkv and the head blocks exchanged)."""
+        hp = sp is not None and sp.head_parallel is not None
+        if hp and self.prefill_wqkv_full is not None:
+            # This rank's rows through the whole wqkv, then the heads exchanged.
+            w = self.prefill_wqkv_full
+            return _sp.head_parallel_qkv(hidden_states, w, sp.head_parallel)[
+                : sp.num_tokens
+            ]
         if sp is not None:
             hidden_states = sp.gather(hidden_states)[: sp.num_tokens]
         return self.wqkv(hidden_states)[0]
@@ -391,6 +439,11 @@ class ErgoAttention(nn.Module):
     def _project_out(self, attn_out, sp) -> torch.Tensor:
         """wo summed over TP; under a sequence-parallel extend, this rank's
         rows of that sum (reduce-scattered instead of all-reduced)."""
+        hp = sp is not None and sp.head_parallel is not None
+        if hp and self.prefill_wo_full is not None:
+            # Every head of this rank's rows exchanged, then the whole wo.
+            w, n = self.prefill_wo_full, sp.padded_tokens
+            return _sp.head_parallel_out(attn_out, n, w, sp.head_parallel)
         if sp is not None:
             return sp.row_parallel(self.wo, attn_out)
         return self.wo(attn_out)[0]

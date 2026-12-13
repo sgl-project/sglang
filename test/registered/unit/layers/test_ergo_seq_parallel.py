@@ -277,6 +277,122 @@ class TestMultimemPath(CustomTestCase):
             torch.testing.assert_close(rows, shard.shard(torch.full((5, 2), 3.0)))
 
 
+def _cpu_peer_store(
+    src,
+    src_p_stride,
+    src_row_stride,
+    peers,
+    rank,
+    dst_offset,
+    dst_row_stride,
+    rows,
+    cols,
+    world,
+):
+    """ergo_head_parallel_kernel.peer_store_2d's copy, with `peers` the ranks'
+    buffers themselves (threads share memory)."""
+    flat = src.reshape(-1)
+    for p in range(world):
+        dst = peers[p].view(-1)
+        for r in range(rows):
+            s0, d0 = (
+                p * src_p_stride + r * src_row_stride,
+                dst_offset + r * dst_row_stride,
+            )
+            dst[d0 : d0 + cols] = flat[s0 : s0 + cols]
+
+
+class _ThreadPeers:
+    """Every rank's HeadParallelPeer buffers over threads."""
+
+    def __init__(self, world: _World, max_tokens: int, n: int, k: int) -> None:
+        w = world.world_size
+        max_rows = -(-max_tokens // w)
+        self.qkv = [torch.full((max_rows * w, n), float("nan")) for _ in range(w)]
+        self.out = [torch.full((max_rows, w * k), float("nan")) for _ in range(w)]
+        self.handle = SimpleNamespace(barrier=lambda channel=0: world.barrier.wait())
+
+    def peer(self, rank: int):
+        return SimpleNamespace(
+            world=len(self.qkv),
+            rank=rank,
+            qkv=self.qkv[rank],
+            out=self.out[rank],
+            qkv_handle=self.handle,
+            out_handle=self.handle,
+            qkv_peers=self.qkv,
+            out_peers=self.out,
+        )
+
+
+class TestHeadParallel(CustomTestCase):
+    def test_mode_is_peer_or_off(self):
+        for value, mode in (("", ""), ("peer", "peer"), (" PEER ", "peer")):
+            with envs.SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN.override(value):
+                self.assertEqual(sp.head_parallel_mode(), mode)
+        with envs.SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN.override("nccl"):
+            with self.assertRaises(ValueError):
+                sp.head_parallel_mode()
+
+    def test_matches_gather_project_and_row_parallel(self):
+        torch.manual_seed(0)
+        num_tokens, world_size, hidden, n, k = 13, 4, 8, 6, 5
+        full = torch.randn(num_tokens, hidden)
+        wqkv_full = torch.randn(world_size * n, hidden)  # rank-major blocks
+        wo_full = torch.randn(hidden, world_size * k)  # rank p's columns at p*k
+        attn = [torch.randn(num_tokens, k) for _ in range(world_size)]
+        world = _World(world_size)
+        peers = _ThreadPeers(world, 16, n, k)
+
+        def rank_fn(group):
+            rank = group.rank_in_group
+            shard = sp.SeqShard(
+                num_tokens, group, hidden_size=hidden, head_parallel=peers.peer(rank)
+            )
+            qkv = sp.head_parallel_qkv(
+                shard.shard(full), wqkv_full, shard.head_parallel
+            )[:num_tokens].clone()
+            out = sp.head_parallel_out(
+                attn[rank], shard.padded_tokens, wo_full, shard.head_parallel
+            )
+            return shard, qkv, out
+
+        results = [None] * world_size
+
+        def body(rank):
+            results[rank] = rank_fn(_Group(world, rank))
+
+        with patch.object(sp, "_peer_store", _cpu_peer_store):
+            threads = [
+                threading.Thread(target=body, args=(r,)) for r in range(world_size)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        expected_out = sum(
+            attn[p] @ wo_full[:, p * k : (p + 1) * k].t() for p in range(world_size)
+        )
+        for rank, (shard, qkv, out) in enumerate(results):
+            torch.testing.assert_close(
+                qkv, full @ wqkv_full[rank * n : (rank + 1) * n].t()
+            )
+            torch.testing.assert_close(
+                out, shard.shard(expected_out), rtol=1e-5, atol=1e-5
+            )
+
+    def test_pass_larger_than_the_buffers_keeps_the_gather(self):
+        group = SimpleNamespace(world_size=4, rank_in_group=0)
+        peer = SimpleNamespace(out=torch.empty(4, 1))
+        self.assertIs(
+            sp.SeqShard(16, group, hidden_size=8, head_parallel=peer).head_parallel,
+            peer,
+        )
+        self.assertIsNone(
+            sp.SeqShard(17, group, hidden_size=8, head_parallel=peer).head_parallel
+        )
+
+
 class TestPrefillSeqShardDecision(CustomTestCase):
     def _decide(self, mode, num_tokens, min_tokens=512):
         group = SimpleNamespace(world_size=4, rank_in_group=1)

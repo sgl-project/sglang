@@ -43,6 +43,14 @@ a copy. Both kernels barrier on the group workspace's pull semaphores at entry
 and exit and run on the compute stream, as the custom all-reduce does, so a
 buffer is rewritten only after every rank is done reading it. NCCL when the
 group has no multicast workspace or a pass does not fit the buffers.
+
+``SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN=peer``: head-parallel (Ulysses-style)
+attention projections. Every rank keeps the whole wqkv and wo, runs wqkv on its
+own rows and sends each rank its heads; the attention output comes back as row
+blocks and goes through the whole wo (``head_parallel_qkv`` /
+``head_parallel_out``). The pieces are stored straight into the peers' symmetric
+buffers (``HeadParallelPeer``) instead of the hidden-wide all-gather and
+reduce-scatter.
 """
 
 from __future__ import annotations
@@ -229,6 +237,22 @@ def get_multimem_plane(hidden_size: int) -> Optional[MultimemPlane]:
     return plane
 
 
+def head_parallel_mode() -> str:
+    """SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN, checked: "" (off) or "peer"."""
+    mode = envs.SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN.get().strip().lower()
+    if mode not in ("", "peer"):
+        raise ValueError(
+            f"SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN={mode!r}: '' or 'peer' expected"
+        )
+    return mode
+
+
+def head_parallel_requested() -> bool:
+    """Head-parallel attention projections in this server's sequence-parallel
+    extends. Static per server, like `seq_parallel_requested`."""
+    return head_parallel_mode() == "peer" and seq_parallel_requested()
+
+
 def seq_parallel_requested() -> bool:
     """Whether this server runs sequence-parallel extends at all: under
     ``--moe-a2a-backend megamoe`` with SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL (its
@@ -262,7 +286,9 @@ class SeqShard:
     inputs and outputs) is ``[rows, hidden]``. The methods below move between
     that and every token (``[num_tokens or padded_tokens, ...]``). ``multimem``:
     the group's ``MultimemPlane`` when this pass fits it (hidden-wide BF16 rows
-    then take the multimem kernels), else None (NCCL).
+    then take the multimem kernels), else None (NCCL). ``head_parallel``: the
+    group's ``HeadParallelPeer`` when this pass fits it, else None (attention
+    keeps the gather / reduce-scatter).
     """
 
     def __init__(
@@ -272,6 +298,7 @@ class SeqShard:
         *,
         hidden_size: int,
         multimem: Optional[MultimemPlane] = None,
+        head_parallel: Optional[HeadParallelPeer] = None,
     ) -> None:
         self.group = group
         self.num_tokens = num_tokens
@@ -283,6 +310,11 @@ class SeqShard:
         self.multimem = (
             multimem
             if multimem is not None and multimem.fits(self.padded_tokens, hidden_size)
+            else None
+        )
+        self.head_parallel = (
+            head_parallel
+            if head_parallel is not None and head_parallel.out.shape[0] >= self.rows
             else None
         )
 
@@ -413,6 +445,7 @@ def prefill_seq_shard(
         get_parallel().attn_tp_group,
         hidden_size=hidden_size,
         multimem=get_multimem_plane(hidden_size),
+        head_parallel=_head_parallel_peer,
     )
     global _logged
     if not _logged:
@@ -428,3 +461,176 @@ def prefill_seq_shard(
                 seq_shard.multimem is not None,
             )
     return seq_shard
+
+
+# ---- head-parallel attention projections (SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN) ----
+
+
+def gather_head_parallel_weights(
+    wqkv_local: torch.Tensor,
+    wo_local: torch.Tensor,
+    wqkv_full: torch.Tensor,
+    wo_full: torch.Tensor,
+    group,
+) -> None:
+    """Fill the replicated projections from every rank's TP shard (a collective
+    over the attention TP group). ``wqkv_full`` [world * n, hidden] is rank-major:
+    rank p's block is p's own [q, k, v] rows, so the exchange sends block p to
+    rank p. ``wo_full`` [hidden, world * k] holds rank p's columns at
+    [p * k, (p + 1) * k), the head order of the exchange's receive rows."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size(group)
+    dist.all_gather_into_tensor(wqkv_full, wqkv_local.contiguous(), group=group)
+    hidden, k = wo_local.shape
+    stacked = wo_local.new_empty((world, hidden, k))
+    dist.all_gather_into_tensor(stacked, wo_local.contiguous(), group=group)
+    wo_full.view(hidden, world, k).copy_(stacked.transpose(0, 1))
+
+
+class HeadParallelPeer:
+    """Symmetric receive buffers of the head-parallel exchange on one group: the
+    qkv rows ``[max_tokens, n]`` and the attention-output rows
+    ``[max_rows, world * k]``. A sender stores its pieces straight into its
+    peers' buffers in their final layout; a barrier before (peers are done
+    reading) and after (every store landed) fences each exchange."""
+
+    def __init__(self, group, max_tokens: int, n: int, k: int, dtype, device):
+        import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
+
+        self.world = dist.get_world_size(group)
+        self.rank = dist.get_rank(group)
+        max_rows = -(-max_tokens // self.world)
+        self.qkv = symm_mem.empty(
+            (max_rows * self.world, n), dtype=dtype, device=device
+        )
+        self.qkv_handle = symm_mem.rendezvous(self.qkv, group)
+        self.out = symm_mem.empty(
+            (max_rows, self.world * k), dtype=dtype, device=device
+        )
+        self.out_handle = symm_mem.rendezvous(self.out, group)
+        self.qkv_peers = torch.tensor(
+            list(self.qkv_handle.buffer_ptrs), dtype=torch.int64, device=device
+        )
+        self.out_peers = torch.tensor(
+            list(self.out_handle.buffer_ptrs), dtype=torch.int64, device=device
+        )
+        self.qkv_handle.barrier(channel=0)
+
+
+_head_parallel_peer: Optional[HeadParallelPeer] = None
+
+
+def init_head_parallel_peer(n: int, k: int, dtype: torch.dtype) -> None:
+    """Make the attention TP group's head-parallel buffers for the largest extend
+    pass (a collective: every rank calls it at model init, before the KV cache is
+    sized and graphs are captured). n: a rank's wqkv rows; k: its wo columns."""
+    global _head_parallel_peer
+    coordinator = get_parallel().attn_tp_group
+    _head_parallel_peer = HeadParallelPeer(
+        coordinator.device_group,
+        _max_pass_rows(coordinator.world_size),
+        n,
+        k,
+        dtype,
+        torch.device("cuda", torch.cuda.current_device()),
+    )
+
+
+def _peer_store(
+    src,
+    src_p_stride,
+    src_row_stride,
+    peers,
+    rank,
+    dst_offset,
+    dst_row_stride,
+    rows,
+    cols,
+    world,
+):
+    from sglang.srt.layers.communication.ergo_head_parallel_kernel import (
+        peer_store_2d,
+    )
+
+    peer_store_2d(
+        src,
+        src_p_stride,
+        src_row_stride,
+        peers,
+        rank,
+        dst_offset,
+        dst_row_stride,
+        rows,
+        cols,
+        world,
+    )
+
+
+def head_parallel_qkv(
+    local_rows: torch.Tensor, wqkv_full: torch.Tensor, peer: HeadParallelPeer
+) -> torch.Tensor:
+    """``all_gather(local_rows) @ wqkv_local.T`` ([world * rows, n], token order;
+    a view of the peer buffer that the next exchange overwrites) as this rank's
+    rows through the whole wqkv, then an exchange of the head blocks. Bit-exact
+    with the gather-then-project path when the GEMM picks the same kernel per
+    row (each output element is one full-K dot)."""
+    world = peer.world
+    rows = local_rows.shape[0]
+    n = wqkv_full.shape[0] // world
+    y = torch.mm(local_rows, wqkv_full.t())  # [rows, world * n]
+    handle = peer.qkv_handle
+    handle.barrier(channel=0)  # peers are done reading their qkv buffer
+    # Block p = y[:, p*n:(p+1)*n] -> rank p's rows [rank*rows, (rank+1)*rows).
+    _peer_store(
+        y,
+        n,
+        world * n,
+        peer.qkv_peers,
+        peer.rank,
+        peer.rank * rows * n,
+        n,
+        rows,
+        n,
+        world,
+    )
+    handle.barrier(channel=0)  # every store landed
+    return peer.qkv[: world * rows]
+
+
+def head_parallel_out(
+    attn_out: torch.Tensor,
+    padded_rows: int,
+    wo_full: torch.Tensor,
+    peer: HeadParallelPeer,
+) -> torch.Tensor:
+    """This rank's rows of the TP sum of ``attn_out @ wo_local.T``
+    ([padded_rows / world, hidden]): an exchange brings every head of this rank's
+    rows, then one GEMM through the whole wo (its fp32 accumulation replaces the
+    reduce-scatter of BF16 partials)."""
+    world = peer.world
+    rows = padded_rows // world
+    k = attn_out.shape[1]
+    if attn_out.shape[0] != padded_rows:
+        attn_out = torch.nn.functional.pad(
+            attn_out, (0, 0, 0, padded_rows - attn_out.shape[0])
+        )
+    attn_out = attn_out.contiguous()
+    handle = peer.out_handle
+    handle.barrier(channel=0)
+    # Rows [p*rows, (p+1)*rows) -> rank p's columns [rank*k, (rank+1)*k).
+    _peer_store(
+        attn_out,
+        rows * k,
+        k,
+        peer.out_peers,
+        peer.rank,
+        peer.rank * k,
+        world * k,
+        rows,
+        k,
+        world,
+    )
+    handle.barrier(channel=0)
+    return torch.mm(peer.out[:rows], wo_full.t())

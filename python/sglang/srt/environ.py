@@ -3147,6 +3147,15 @@ class Envs:
     # rows in sequence-parallel extends, which drops the shared expert's
     # all-gather and reduce-scatter. Decode keeps the sharded copy.
     SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT = EnvBool(False)
+    # Head-parallel attention projections in the sequence-parallel extend
+    # (Ulysses-style): every rank keeps the whole wqkv and wo (+7/8 x (wqkv +
+    # wo) BF16 per layer at TP8, 252 MiB on Ergo-1, 16 GiB over 64 layers) and
+    # runs them on its own rows; one Triton kernel stores each rank's piece
+    # straight into its peers' symmetric buffers, which moves the heads instead
+    # of the all-gather / reduce-scatter of hidden-wide rows (6.4x / 8x fewer
+    # bytes). wqkv is bitexact; wo's TP sum becomes the GEMM's own fp32
+    # accumulation. "peer" or "" (off).
+    SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN = EnvStr("")
 
     # ===================================================================
     # Symmetric memory
