@@ -148,7 +148,7 @@ def resolve_verify_shards(
     need_full_draft: bool,
 ) -> tuple[bool, torch.Tensor | None]:
     """Run the same collective sequence for active and idle (bs=0) peers."""
-    shard = output.next_token_logits_vocab_shard if output is not None else None
+    shard = output.vocab_slice if output is not None else None
     use_shards, gather_draft = vp_group_verify_plan(
         group,
         can_vp_sharded=can_accept,
@@ -159,14 +159,7 @@ def resolve_verify_shards(
     if use_shards:
         return True, None
     if shard is not None:
-        output.next_token_logits = row_all_to_all(
-            group,
-            output.next_token_logits,
-            local_rows=bs * slots,
-            vocab_size=shard.vocab_size,
-            softcap=None,
-        )
-        output.next_token_logits_vocab_shard = None
+        output.materialize_logits(raw_num_tokens=bs * slots)
     if not gather_draft:
         return False, None
     assert draft_logits is not None

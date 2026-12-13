@@ -329,11 +329,7 @@ class TargetVerifyExecutor:
             return
         vp_size = vp_group.world_size
         logits_output = target_out.logits_output if target_out is not None else None
-        shard_meta = (
-            logits_output.next_token_logits_vocab_shard
-            if logits_output is not None
-            else None
-        )
+        shard_meta = logits_output.vocab_slice if logits_output is not None else None
         has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
         slots = self.verify_num_draft_tokens
         bsg = (
@@ -753,7 +749,7 @@ class DsparkVerifyEpilogue:
         if (
             not isinstance(out, LogitsProcessorOutput)
             or out.next_token_logits is None
-            or out.next_token_logits_vocab_shard is not None
+            or out.vocab_slice is not None
             or out.hidden_states is None
         ):
             return

@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -67,16 +69,23 @@ class TestReplayLogits(CustomTestCase):
             output = LogitsProcessorOutput(
                 next_token_logits=sends[rank],
                 hidden_states=torch.ones(4, 2),
-                next_token_logits_vocab_shard=SimpleNamespace(vocab_size=4),
-                vocab_shard_group=_FakeGroup(rank, sends),
-                vocab_shard_local_rows=4,
+                next_token_logits_layout=LogitsLayout(
+                    kind="vocab",
+                    group="lm_head_vp",
+                    vocab=VocabSlice(start=rank * 2, valid=2, vocab_size=4),
+                    local_rows=4,
+                ),
             )
             replay = output.trim_to_batch(rows, is_dllm=False)
             self.assertEqual(replay.hidden_states.shape[0], rows)
             self.assertIs(replay.next_token_logits, sends[rank])
             expected = torch.cat([s[rank * 4 : rank * 4 + rows] for s in sends], dim=1)
-            torch.testing.assert_close(replay.gather_vocab_shard(), expected)
-            self.assertEqual(output.vocab_shard_local_rows, 4)
+            with patch.object(
+                LogitsLayout, "process_group", return_value=_FakeGroup(rank, sends)
+            ):
+                torch.testing.assert_close(replay.gather_vocab_shard(), expected)
+            self.assertIsNone(replay.next_token_logits_layout)
+            self.assertEqual(output.next_token_logits_layout.local_rows, 4)
 
     def test_trim_dense_and_diffusion_logits(self):
         values = torch.arange(16).reshape(4, 4)

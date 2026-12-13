@@ -1214,16 +1214,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._vp_shard is None:
             return False, draft_block
         vp_group = self._vp_shard.group
-        shard = logits_output.next_token_logits_vocab_shard
+        shard = logits_output.vocab_slice
         needs_full = self._vp_verify_needs_full_logits(
             batch=batch, sampling_info=sampling_info, run_compact=run_compact
         )
         if not self._vp_spans_dp:
             if shard is not None and needs_full:
-                logits_output.next_token_logits = vp_group.all_gather(
-                    logits_output.next_token_logits, dim=-1
-                )[:, : shard.vocab_size].float()
-                logits_output.next_token_logits_vocab_shard = None
+                logits_output.materialize_logits()
             return False, draft_block
 
         has_draft_vp = (
@@ -1524,7 +1521,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             not folded_accept
             and can_run_cuda_graph
             and not run_compact
-            and logits_output.next_token_logits_vocab_shard is None
+            and logits_output.vocab_slice is None
             and self._sampling_graph_eligible(
                 proposal_folded=proposal.folded,
                 sampling_info=sampling_info,
@@ -1557,7 +1554,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-                target_sharded=logits_output.next_token_logits_vocab_shard is not None,
+                target_sharded=logits_output.vocab_slice is not None,
                 vp_stacked_target=use_vp_sharded,
             )
         accept = verify.commit(accept, logits_output=logits_output)

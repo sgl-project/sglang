@@ -64,6 +64,7 @@ from sglang.srt.layers.dp_attention import (
     lm_head_vp_spans_replicas,
     note_dp_exchange_in_prefill_graph,
 )
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
@@ -100,7 +101,6 @@ from sglang.srt.utils.device import (
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
-    from sglang.srt.distributed.parallel_state import GroupCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -262,9 +262,8 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
-    # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
-    # laid out as this VocabShard describes.
-    next_token_logits_vocab_shard: Optional[Any] = None
+    # None means next_token_logits is the full [rows, V] logits.
+    next_token_logits_layout: Optional[LogitsLayout] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -338,8 +337,28 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
-    vocab_shard_group: Optional["GroupCoordinator"] = None
-    vocab_shard_local_rows: Optional[int] = None
+    def replace_next_token_logits(
+        self,
+        logits: Optional[torch.Tensor],
+        layout: Optional[LogitsLayout] = None,
+    ) -> None:
+        self.next_token_logits = logits
+        self.next_token_logits_layout = layout
+
+    def materialize_logits(
+        self, raw_num_tokens: Optional[int] = None
+    ) -> Optional[torch.Tensor]:
+        layout = self.next_token_logits_layout
+        if self.next_token_logits is not None:
+            if layout is not None:
+                self.replace_next_token_logits(
+                    layout.to_full(
+                        self.next_token_logits, raw_num_tokens=raw_num_tokens
+                    )
+                )
+            elif raw_num_tokens is not None:
+                self.next_token_logits = self.next_token_logits[:raw_num_tokens]
+        return self.next_token_logits
 
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
@@ -361,14 +380,16 @@ class LogitsProcessorOutput:
             ready.record()
         self.customized_info = owned
 
+    @property
+    def vocab_slice(self) -> Optional[VocabSlice]:
+        layout = self.next_token_logits_layout
+        return layout.vocab if layout is not None and layout.kind == "vocab" else None
+
     def trim_to_batch(self, rows: int, *, is_dllm: bool) -> "LogitsProcessorOutput":
         """Return a replay view while retaining all peer rows needed for VP exchange."""
         next_logits = None if is_dllm else self.next_token_logits
-        stacked = (
-            self.next_token_logits_vocab_shard is not None
-            and self.vocab_shard_local_rows is not None
-        )
-        if next_logits is not None and not stacked:
+        layout = self.next_token_logits_layout
+        if next_logits is not None and (layout is None or layout.local_rows is None):
             next_logits = next_logits[:rows]
         return dataclasses.replace(
             self,
@@ -378,8 +399,8 @@ class LogitsProcessorOutput:
                 if is_dllm and self.full_logits is not None
                 else None
             ),
-            vocab_shard_local_rows=(
-                rows if self.vocab_shard_local_rows is not None else None
+            next_token_logits_layout=(
+                layout.for_replay(rows) if layout is not None else None
             ),
             hidden_states=(
                 self.hidden_states[:rows] if self.hidden_states is not None else None
@@ -392,26 +413,9 @@ class LogitsProcessorOutput:
         )
 
     def gather_vocab_shard(self) -> torch.Tensor:
-        """Materialize full FP32 logits using the producing shard group and row layout."""
-        shard = self.next_token_logits_vocab_shard
-        if shard is not None:
-            from sglang.srt.speculative.sharded_verify import gather_full_logits
-
-            if self.vocab_shard_local_rows is not None:
-                self.next_token_logits = row_all_to_all(
-                    self.vocab_shard_group,
-                    self.next_token_logits,
-                    local_rows=self.vocab_shard_local_rows,
-                    vocab_size=shard.vocab_size,
-                    softcap=None,
-                )
-            else:
-                group = self.vocab_shard_group or get_parallel().tp_group
-                self.next_token_logits = gather_full_logits(
-                    self.next_token_logits, shard, group
-                )
-            self.next_token_logits_vocab_shard = None
-        return self.next_token_logits
+        """Replace a vocabulary shard of `next_token_logits` with the full FP32
+        logits, gathered over its layout's group; returns `next_token_logits`."""
+        return self.materialize_logits()
 
     def finalize_input_logprobs(
         self, keep_top_logprob_spans: Optional[Sequence[bool]] = None
@@ -662,6 +666,8 @@ class LogitsProcessor(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
+        # Columns at [valid_vocab_size:] are padding, masked to -inf.
+        self.valid_vocab_size: Optional[int] = None
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = (
@@ -717,7 +723,7 @@ class LogitsProcessor(nn.Module):
             and self._lm_head_vp_group is None
         )
         # A speculative worker must explicitly opt in after establishing that
-        # its verify consumer understands ``next_token_logits_vocab_shard``.
+        # its verify consumer understands ``next_token_logits_layout``.
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
         # full-vocabulary gather even when the runtime master switch is on.
         self.vp_sharded_verify = False
@@ -728,7 +734,7 @@ class LogitsProcessor(nn.Module):
         )
         if (
             self.final_logit_softcapping is not None
-            and self.final_logit_softcapping < 0
+            and self.final_logit_softcapping <= 0
         ):
             self.final_logit_softcapping = None
 
@@ -978,7 +984,12 @@ class LogitsProcessor(nn.Module):
                     next_token_logits=self._get_shard_logits(
                         pruned_states, lm_head, logits_metadata
                     ),
-                    next_token_logits_vocab_shard=vocab_shard,
+                    next_token_logits_layout=LogitsLayout(
+                        kind="vocab",
+                        group="tp",
+                        vocab=vocab_shard,
+                        valid_vocab_size=self.valid_vocab_size,
+                    ),
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -996,10 +1007,18 @@ class LogitsProcessor(nn.Module):
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
+            logits_layout = (
+                self._deferred_vocab_layout(sampled_logits)
+                if beam_normalizer is None
+                and logits_metadata.forward_mode.is_target_verify()
+                and self.is_deferred_shard(sampled_logits)
+                else None
+            )
 
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
+                next_token_logits_layout=logits_layout,
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1051,11 +1070,10 @@ class LogitsProcessor(nn.Module):
             and self._is_lm_head_vp(lm_head)
             and logits_metadata.forward_mode.is_target_verify()
             and self.final_logit_softcapping is None
+            and self.valid_vocab_limit == self.vocab_size
             and lm_head.shard_indices.num_added_elements_padded == 0
         ):
             return None
-        from sglang.srt.speculative.sharded_verify import VocabShard
-
         if self._lm_head_vp_spans_replicas:
             from sglang.srt.model_executor.runner_utils.capture_mode import (
                 get_is_capture_mode,
@@ -1079,14 +1097,18 @@ class LogitsProcessor(nn.Module):
         indices = lm_head.shard_indices
         return LogitsProcessorOutput(
             next_token_logits=shard_logits,
-            vocab_shard_group=self._lm_head_vp_group,
-            vocab_shard_local_rows=(
-                pruned_states.shape[0] if self._lm_head_vp_spans_replicas else None
-            ),
-            next_token_logits_vocab_shard=VocabShard(
-                start=indices.org_vocab_start_index,
-                valid=indices.num_org_elements,
-                vocab_size=self.vocab_size,
+            next_token_logits_layout=LogitsLayout(
+                kind="vocab",
+                group="lm_head_vp",
+                vocab=VocabSlice(
+                    start=indices.org_vocab_start_index,
+                    valid=indices.num_org_elements,
+                    vocab_size=self.vocab_size,
+                ),
+                local_rows=(
+                    pruned_states.shape[0] if self._lm_head_vp_spans_replicas else None
+                ),
+                valid_vocab_size=self.valid_vocab_size,
             ),
             hidden_states=hidden_states_to_store,
             last_hidden_states=last_hidden_states_to_store,
@@ -1107,12 +1129,12 @@ class LogitsProcessor(nn.Module):
             and lm_head.shard_indices.num_added_elements_padded == 0
         ):
             return None
-        from sglang.srt.speculative.sharded_verify import VocabShard
-
         indices = lm_head.shard_indices
-        return VocabShard(
-            start=indices.org_vocab_start_index,
-            valid=indices.num_org_elements,
+        start = indices.org_vocab_start_index
+        valid = self._shard_valid_width(start, indices.num_org_elements)
+        return VocabSlice(
+            start=start,
+            valid=valid,
             vocab_size=self.vocab_size,
         )
 
@@ -1490,13 +1512,15 @@ class LogitsProcessor(nn.Module):
         out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
         if out is not None and tuple(out.shape) != (local_rows, self.vocab_size):
             out = None
-        return row_all_to_all(
-            group,
-            local_logits,
-            local_rows=local_rows,
-            vocab_size=self.vocab_size,
-            softcap=self.final_logit_softcapping,
-            out=out,
+        return self._mask_invalid_vocab_columns(
+            row_all_to_all(
+                group,
+                local_logits,
+                local_rows=local_rows,
+                vocab_size=self.vocab_size,
+                softcap=self.final_logit_softcapping,
+                out=out,
+            )
         )
 
     def _lm_head_vp_max_rows(
@@ -1538,6 +1562,39 @@ class LogitsProcessor(nn.Module):
             attn_tp_size=parallel.attn_tp_size,
             is_extend_in_batch=get_is_extend_in_batch(),
         )
+
+    @property
+    def valid_vocab_limit(self) -> int:
+        return (
+            self.vocab_size if self.valid_vocab_size is None else self.valid_vocab_size
+        )
+
+    def _shard_valid_width(self, start: int, shard_width: int) -> int:
+        return max(0, min(shard_width, self.valid_vocab_limit - start))
+
+    def _deferred_vocab_layout(self, logits: torch.Tensor) -> LogitsLayout:
+        group = get_parallel().tp_group
+        shard_width = logits.shape[-1]
+        start = group.rank_in_group * shard_width
+        return LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(
+                start=start,
+                valid=self._shard_valid_width(start, shard_width),
+                vocab_size=self.vocab_size,
+            ),
+            softcap=self.final_logit_softcapping,
+            valid_vocab_size=self.valid_vocab_size,
+        )
+
+    def _mask_invalid_vocab_columns(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            self.valid_vocab_size is not None
+            and self.valid_vocab_size < logits.shape[-1]
+        ):
+            logits[..., self.valid_vocab_size :] = float("-inf")
+        return logits
 
     def _get_logits(
         self,
@@ -1667,7 +1724,7 @@ class LogitsProcessor(nn.Module):
             )
 
         if keeps_lm_head_dtype:
-            return logits[:, : self.vocab_size]
+            return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size])
         return self._finish_logits(logits, logits_metadata, use_logits_buffer)
 
     def _finish_logits(
@@ -1697,7 +1754,7 @@ class LogitsProcessor(nn.Module):
                     logits / self.final_logit_softcapping
                 )
 
-        return logits
+        return self._mask_invalid_vocab_columns(logits)
 
     def _can_gather_softcap_fused(
         self,
@@ -1752,7 +1809,17 @@ class LogitsProcessor(nn.Module):
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
-        return self._logits_gatherer(logits)[:, : self.vocab_size].float()
+        return self._mask_invalid_vocab_columns(
+            self._logits_gatherer(logits)[:, : self.vocab_size].float()
+        )
+
+    def materialize_deferred_logits(
+        self, logits_output: LogitsProcessorOutput
+    ) -> torch.Tensor:
+        assert logits_output.next_token_logits is not None
+        full = self.finish_deferred_gather(logits_output.next_token_logits)
+        logits_output.replace_next_token_logits(full)
+        return full
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
@@ -1784,7 +1851,7 @@ class LogitsProcessor(nn.Module):
         group = get_parallel().tp_group
         shard_width = logits.shape[1]
         col_offset = group.rank_in_group * shard_width
-        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        valid_width = self._shard_valid_width(col_offset, shard_width)
         return softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
@@ -1810,7 +1877,9 @@ class LogitsProcessor(nn.Module):
                 (num_tokens, width), dtype=torch.float32, device=logits.device
             )
         assert output.dtype == torch.float32
-        return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+        return self._mask_invalid_vocab_columns(
+            gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+        )
 
     def lm_head_scratch_bytes(
         self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding

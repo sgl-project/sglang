@@ -308,6 +308,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
+    _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
     _target_metadata_glue = False
     _padded_glue = False
@@ -1656,6 +1657,61 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                self._precapture_metadata_glue(
+                    attn_backend=attn_backend,
+                    forward_batch=forward_batch,
+                    bs=bs,
+                    num_tokens=num_tokens,
+                    attention_variant=attention_variant,
+                )
+
+    def _precapture_metadata_glue(
+        self,
+        *,
+        attn_backend,
+        forward_batch: ForwardBatch,
+        bs: int,
+        num_tokens: int,
+        attention_variant: Optional[str],
+    ) -> None:
+        if (
+            self._metadata_glue is None
+            or not isinstance(self._metadata_glue, MetadataGlueGraph)
+            or self._metadata_glue.disabled
+            or self.enable_two_batch_overlap
+            or self.model_runner.lora_manager is not None
+            or self.ragged_verify_mode
+        ):
+            return
+        glue_key = self._glue_key(
+            bs, str(forward_batch.forward_mode), attention_variant
+        )
+        if self._metadata_glue.is_captured(glue_key):
+            return
+        fb_view = build_replay_fb_view(
+            forward_batch=forward_batch,
+            buffers=self.buffers,
+            bs=bs,
+            raw_bs=bs,
+            num_tokens=num_tokens,
+            global_num_tokens_cpu=self._global_num_tokens_for_graph(num_tokens),
+            seq_len_fill_value=self.seq_len_fill_value,
+            capture_forward_mode=self.capture_forward_mode,
+            is_encoder_decoder=self.is_encoder_decoder,
+        )
+        if (
+            self._verify_checkpoint_ids is not None
+            and fb_view.mamba_track_indices is None
+        ):
+            fb_view.mamba_track_indices = self._verify_checkpoint_ids[:bs]
+        self._glue_draft_inputs(fb_view, num_tokens)
+        self.device_module.synchronize()
+        with self._prep_attention_variant(attention_variant):
+            for _ in range(self._metadata_glue.NUM_WARMUP + 1):
+                if self._metadata_glue.disabled:
+                    break
+                self._metadata_glue.run(attn_backend, fb_view, glue_key)
+        self.device_module.synchronize()
 
     def _init_capture_attn_metadata(self, attn_backend, forward_batch) -> None:
         """The attention backend's out-of-graph metadata prep for one capture."""
