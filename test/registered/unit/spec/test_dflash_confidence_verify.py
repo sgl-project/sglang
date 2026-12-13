@@ -301,6 +301,7 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
             _hosts_draft=True,
             draft_parallel_layout=None,
             draft_kv_ring=None,
+            _maybe_build_verify_epilogue=lambda: None,
             model_runner=types.SimpleNamespace(
                 model_config=None,
                 attn_backend=types.SimpleNamespace(
