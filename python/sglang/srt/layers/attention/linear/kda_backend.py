@@ -1843,27 +1843,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
 
-        verify_ssm_states = ssm_states
-        verify_cache_indices = cache_indices
-        verify_intermediate_indices = intermediate_state_indices
         if (
             self.accept_count is not None
             and self.kernel_dispatcher.verify_backend.is_triton()
         ):
-            assert retrieve_parent_token is None, (
-                "Triton KDA fused-accept requires chain verification (topk == 1)"
+            assert retrieve_parent_token is None and (
+                draft_token_num <= intermediate_state_cache.shape[1]
             )
-            assert draft_token_num <= intermediate_state_cache.shape[1], (
-                f"draft_token_num ({draft_token_num}) exceeds scratch width "
-                f"({intermediate_state_cache.shape[1]})"
-            )
-            # The Triton verify kernel loads each request's initial state tile
-            # into registers before writing intermediate_state_cache, so a flat
+            # Triton loads initial state tiles before writing scratch, so a flat
             # zero-copy view seeds the next round with no post-verify SSM scatter.
-            verify_ssm_states = intermediate_state_cache.view(
+            ssm_states = intermediate_state_cache.view(
                 -1, *intermediate_state_cache.shape[2:]
             )
-            verify_cache_indices, verify_intermediate_indices = (
+            cache_indices, intermediate_state_indices = (
                 self._fused_accept_triton_indices(
                     cache_indices,
                     query_start_loc.shape[0] - 1,
@@ -1879,11 +1871,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             v=v,
             a=a,
             b=b,
-            ssm_states=verify_ssm_states,
-            cache_indices=verify_cache_indices,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             intermediate_states_buffer=intermediate_state_cache,
-            intermediate_state_indices=verify_intermediate_indices,
+            intermediate_state_indices=intermediate_state_indices,
             cache_steps=draft_token_num,
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=layer.lower_bound,
