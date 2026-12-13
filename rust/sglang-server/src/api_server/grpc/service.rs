@@ -61,6 +61,7 @@ pub(crate) struct GrpcService {
     server_args: Arc<ServerArgs>,
     /// The served chat template, for the chat-shaped data planes.
     chat_formatter: Option<ChatFormatter>,
+    beam_thinking_closers: crate::api_server::handlers::BeamTemplateSupport,
 }
 
 impl GrpcService {
@@ -68,6 +69,7 @@ impl GrpcService {
         core: CoreHandle,
         server_args: Arc<ServerArgs>,
         hicache_manager: Arc<HiCacheManager>,
+        beam_thinking_closers: crate::api_server::handlers::BeamTemplateSupport,
     ) -> Self {
         Self {
             core,
@@ -84,6 +86,7 @@ impl GrpcService {
             hicache_manager,
             chat_formatter: load_chat_support(&server_args),
             server_args,
+            beam_thinking_closers,
         }
     }
 
@@ -119,6 +122,7 @@ impl GrpcService {
                 ..Default::default()
             }),
             chat_formatter: None,
+            beam_thinking_closers: Default::default(),
         }
     }
 }
@@ -182,6 +186,7 @@ impl GrpcService {
             core: &self.core,
             chat_formatter: self.chat_formatter.as_ref(),
             server_args: &self.server_args,
+            beam_thinking_closers: self.beam_thinking_closers.closers(),
         }
     }
 
@@ -512,10 +517,14 @@ impl SglangService for GrpcService {
                 }
             })
             .collect();
-        let (normal_text, calls) =
-            parse_function_call(&request.text, &tools, request.tool_call_parser.as_deref())
-                .await
-                .map_err(native_api::status)?;
+        let (normal_text, calls) = parse_function_call(
+            &request.text,
+            &tools,
+            request.tool_call_parser.as_deref(),
+            self.beam_thinking_closers.require_tools(),
+        )
+        .await
+        .map_err(native_api::status)?;
         Ok(Response::new(api::ParseFunctionCallResponse {
             normal_text,
             calls: calls
@@ -534,8 +543,12 @@ impl SglangService for GrpcService {
         request: Request<api::SeparateReasoningRequest>,
     ) -> Result<Response<api::SeparateReasoningResponse>, Status> {
         let request = request.into_inner();
-        let (reasoning_text, text) = separate_reasoning(&request.text, &request.reasoning_parser)
-            .map_err(native_api::status)?;
+        let (reasoning_text, text) = separate_reasoning(
+            &request.text,
+            &request.reasoning_parser,
+            self.beam_thinking_closers.require_reasoning(),
+        )
+        .map_err(native_api::status)?;
         let blocks = request.return_blocks;
         Ok(Response::new(api::SeparateReasoningResponse {
             reasoning_blocks: blocks.then(|| api::StringList {
@@ -1281,6 +1294,7 @@ impl SglangService for GrpcService {
             core: &self.core,
             chat_formatter: self.chat_formatter.as_ref(),
             server_args: &self.server_args,
+            beam_thinking_closers: self.beam_thinking_closers.closers(),
         };
         let value = adapter
             .create(&request)
@@ -1793,6 +1807,7 @@ mod tests {
                 harness.service.core.clone(),
                 Arc::new(server_args),
                 harness.service.hicache_manager.clone(),
+                Default::default(),
             )
             .config
             .response_timeout
@@ -2162,6 +2177,7 @@ mod tests {
             )),
             server_args: service.server_args.clone(),
             chat_formatter: None,
+            beam_thinking_closers: Default::default(),
         };
         let attach = refusing
             .attach_hi_cache_storage(Request::new(api::AttachHiCacheStorageRequest {

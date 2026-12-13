@@ -136,14 +136,23 @@ async fn tokenize(
             // The ids chat would send, from the lowered path where chat takes it.
             if add_generation_prompt.is_none() {
                 let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
-                if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
-                    return Json(one(ids)).into_response();
+                match lowered::prompt_ids(&state, bytes.into()).await {
+                    Ok(Some(ids)) => return Json(one(ids)).into_response(),
+                    Ok(None) => {}
+                    Err(lowered::LowerError::BadRequest(message)) => return bad_request(message),
+                    Err(lowered::LowerError::Internal(message)) => {
+                        return error_body(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalServerError",
+                            message,
+                        );
+                    }
                 }
             }
-            let mut rendered = match render_chat_prompt(&state, chat, add_generation_prompt) {
+            let mut rendered = match render_chat_prompt(&state, chat, add_generation_prompt).await {
                 Ok(rendered) => rendered,
-                Err((error_type, message)) => {
-                    return error_body(StatusCode::BAD_REQUEST, error_type, message);
+                Err((status, error_type, message)) => {
+                    return error_body(status, error_type, message);
                 }
             };
             if format_add_special_tokens {
@@ -236,45 +245,101 @@ fn render_raw_chat_prompt(
     })
 }
 
-fn render_chat_prompt(
-    state: &AppState,
+async fn render_chat_prompt(
+    state: &Arc<AppState>,
     body: Value,
     add_generation_prompt: Option<bool>,
-) -> Result<RenderedChat, (&'static str, String)> {
+) -> Result<RenderedChat, (StatusCode, &'static str, String)> {
     const INVALID_BODY: &str = "Bad Request";
     const BAD_REQUEST: &str = "BadRequestError";
     let Some(formatter) = &state.chat_formatter else {
-        return Err((BAD_REQUEST, "this model has no usable chat template".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            BAD_REQUEST,
+            "this model has no usable chat template".into(),
+        ));
     };
     if add_generation_prompt.is_some() && !formatter.supports_add_generation_prompt() {
         return Err((
+            StatusCode::BAD_REQUEST,
             BAD_REQUEST,
             "add_generation_prompt is supported only with a Jinja chat template.".into(),
         ));
     }
     if add_generation_prompt == Some(false)
         && sglang_processor::continues_final_message(&body)
-            .map_err(|message| (BAD_REQUEST, message))?
+            .map_err(|message| (StatusCode::BAD_REQUEST, BAD_REQUEST, message))?
     {
         return Err((
+            StatusCode::BAD_REQUEST,
             BAD_REQUEST,
             "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
         ));
     }
-    if let Err(message) = sglang_processor::openai::validate_tokenize_chat_request(&body) {
-        return Err((BAD_REQUEST, message));
+    let map_validation_err = |err: sglang_processor::openai::TokenizeValidationError| match err {
+        sglang_processor::openai::TokenizeValidationError::BadRequest(message) => {
+            (StatusCode::BAD_REQUEST, BAD_REQUEST, message)
+        }
+        sglang_processor::openai::TokenizeValidationError::Internal(message) => {
+            tracing::error!(error = %message, "tool schema validation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Internal server error during tool schema validation".into(),
+            )
+        }
+    };
+    let mut needs_blocking = false;
+    let inline_result = sglang_processor::openai::validate_tokenize_chat_request_with(&body, |s| {
+        match state.check_tool_schema_cached(s) {
+            Some(valid) => Ok(valid),
+            None => {
+                needs_blocking = true;
+                Ok(true)
+            }
+        }
+    });
+    if let Err(err) = inline_result {
+        return Err(map_validation_err(err));
+    }
+    if needs_blocking {
+        let state_for_blocking = state.clone();
+        let body_for_blocking = body.clone();
+        let validation = tokio::task::spawn_blocking(move || {
+            sglang_processor::openai::validate_tokenize_chat_request_with(&body_for_blocking, |s| {
+                state_for_blocking.validate_tool_schema_blocking(s)
+            })
+        })
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "tool schema validation task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Internal server error during tool schema validation".into(),
+            )
+        })?;
+        if let Err(err) = validation {
+            return Err(map_validation_err(err));
+        }
     }
     if formatter.renders_raw_request() {
-        return render_raw_chat_prompt(state, formatter, body, add_generation_prompt);
+        return render_raw_chat_prompt(state, formatter, body, add_generation_prompt)
+            .map_err(|(error_type, message)| (StatusCode::BAD_REQUEST, error_type, message));
     }
     let adapted = prepare_body_for_dynamo(&body);
     let ChatRequest { request, .. } = ChatRequest::deserialize(adapted.as_ref())
-        .map_err(|error| (INVALID_BODY, error.to_string()))?;
+        .map_err(|error| (StatusCode::BAD_REQUEST, INVALID_BODY, error.to_string()))?;
     if request.messages.is_empty() {
-        return Err((BAD_REQUEST, "messages cannot be empty".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            BAD_REQUEST,
+            "messages cannot be empty".into(),
+        ));
     }
     if serde_json::to_value(&request.messages).is_ok_and(|messages| contains_media(&messages)) {
         return Err((
+            StatusCode::BAD_REQUEST,
             BAD_REQUEST,
             "image, audio, video, and file message content is not supported".into(),
         ));
@@ -286,7 +351,13 @@ fn render_chat_prompt(
         &state.server_args.default_chat_template_kwargs,
         add_generation_prompt,
     )
-    .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
+    .map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            BAD_REQUEST,
+            format!("chat template render failed: {error}"),
+        )
+    })
 }
 
 async fn detokenize(
@@ -415,6 +486,8 @@ mod tests {
             ),
             generate_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         })
     }
 

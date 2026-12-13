@@ -7,10 +7,10 @@ use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use dynamo_renderer::RenderedPrompt;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::models::{
-    continues_final_message, function_dump, parse_tool_arguments, pydantic_bool, split_continuation,
+    continues_final_message, parse_tool_arguments, split_continuation, tool_model_dump,
 };
 use super::{
     ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, requested_effort,
@@ -70,7 +70,12 @@ impl TemplateArgs {
                         let tools = (is_root || is_dev || is_sys)
                             .then(|| {
                                 msg.get("tools").and_then(Value::as_array).map(|items| {
-                                    Value::Array(items.iter().filter_map(tool_model_dump).collect())
+                                    Value::Array(
+                                        items
+                                            .iter()
+                                            .filter_map(|tool| tool_model_dump(tool).ok())
+                                            .collect(),
+                                    )
                                 })
                             })
                             .flatten();
@@ -262,27 +267,9 @@ fn jinja_tools(body: &Value) -> Option<Value> {
         .iter()
         .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
         // A tool Python's validation rejects never reaches its template.
-        .filter_map(tool_model_dump)
+        .filter_map(|tool| tool_model_dump(tool).ok())
         .collect();
     (!tools.is_empty()).then_some(Value::Array(tools))
-}
-
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
-/// `Tool._serialize` drops an unset `defer_loading`, null included.
-fn tool_model_dump(tool: &Value) -> Option<Value> {
-    let defer = match &tool["defer_loading"] {
-        Value::Null => None,
-        defer => Some(pydantic_bool(defer).ok()?),
-    };
-    let kind = tool
-        .get("type")
-        .cloned()
-        .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
-    if let Some(defer) = defer {
-        dump["defer_loading"] = defer.into();
-    }
-    Some(dump)
 }
 
 /// [`split_continuation`] over the request's messages when the last is an

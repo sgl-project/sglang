@@ -8,10 +8,11 @@ mod qwen3_coder;
 use serde_json::Value;
 
 use super::ToolDetector;
+use crate::beam_format::BeamThinkingClosers;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
-    tool_detector_with_prefix(tool_parser, tools, false, "")
+    tool_detector_with_prefix(tool_parser, tools, false, "", BeamThinkingClosers::Default)
 }
 
 pub(crate) fn tool_detector_with_prefix(
@@ -19,12 +20,14 @@ pub(crate) fn tool_detector_with_prefix(
     tools: &[Value],
     constrained: bool,
     prefix: &str,
+    thinking_closers: BeamThinkingClosers,
 ) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
         "beam" => Box::new(beam::BeamToolDetector::new_with_prefix(
             tools,
             constrained,
             prefix,
+            thinking_closers,
         )),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),

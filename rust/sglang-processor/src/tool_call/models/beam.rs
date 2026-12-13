@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::beam_format::{
-    BeamPrefixState, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_json_param_keys,
-    beam_prefix_region_state_with_keys, closer_prefix_at_eof, coerce_xml_value,
-    find_beam_tool_closer, find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
-    parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
-    schema_types,
+    BeamPrefixState, BeamThinkingClosers, CONTENT_OPEN, THINK_OPEN, TOOL_CLOSES,
+    beam_json_param_keys, beam_prefix_region_state_with_keys_and_closers, closer_prefix_at_eof,
+    coerce_xml_value, find_beam_tool_closer, find_earliest_literal, find_tool_opener,
+    longest_literal_prefix_hold, parse_xml_parameters_with_json_keys, partial_tool_opener_len,
+    resolve_property_schema, schema_types,
 };
 use crate::py::python_dict;
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
@@ -28,6 +28,7 @@ pub(crate) struct BeamToolDetector {
     known_tools: HashMap<String, Option<Value>>,
     constrained: bool,
     json_keys: HashMap<String, HashSet<String>>,
+    thinking_closers: BeamThinkingClosers,
     forward_unknown: bool,
     prefix_state: BeamPrefixState,
     state: ToolState,
@@ -39,14 +40,24 @@ pub(crate) struct BeamToolDetector {
 }
 
 impl BeamToolDetector {
-    pub(crate) fn new_with_prefix(tools: &[Value], constrained: bool, prefix: &str) -> Self {
+    pub(crate) fn new_with_prefix(
+        tools: &[Value],
+        constrained: bool,
+        prefix: &str,
+        thinking_closers: BeamThinkingClosers,
+    ) -> Self {
         let json_keys = if constrained {
             beam_json_param_keys(tools)
         } else {
             HashMap::new()
         };
         let prefix_state = if !prefix.is_empty() {
-            beam_prefix_region_state_with_keys(prefix, &json_keys, constrained)
+            beam_prefix_region_state_with_keys_and_closers(
+                prefix,
+                &json_keys,
+                constrained,
+                thinking_closers,
+            )
         } else {
             BeamPrefixState::Outside
         };
@@ -55,6 +66,7 @@ impl BeamToolDetector {
             known_tools: collect_known_tools(tools),
             constrained,
             json_keys,
+            thinking_closers,
             forward_unknown: forward_unknown_tools(),
             prefix_state,
             state,
@@ -227,14 +239,15 @@ impl BeamToolDetector {
     }
 
     fn step_thinking(&mut self, normal: &mut String) -> bool {
-        if let Some((pos, len)) = find_earliest_literal(&self.buf, THINK_CLOSES) {
+        let closers = self.thinking_closers.literals();
+        if let Some((pos, len)) = find_earliest_literal(&self.buf, closers) {
             let end = pos + len;
             normal.push_str(&self.buf[..end]);
             self.buf.drain(..end);
             self.state = ToolState::Outside;
             return true;
         }
-        let keep = longest_literal_prefix_hold(&self.buf, THINK_CLOSES);
+        let keep = longest_literal_prefix_hold(&self.buf, closers);
         let emit_len = self.buf.len() - keep;
         if emit_len > 0 {
             normal.push_str(&self.buf[..emit_len]);
@@ -344,7 +357,7 @@ impl BeamToolDetector {
 impl ToolDetector for BeamToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
         if self.constrained {
-            return has_tool_call_constrained(&self.prefix_state, text);
+            return has_tool_call_constrained(&self.prefix_state, text, self.thinking_closers);
         }
         matches!(self.prefix_state, BeamPrefixState::InToolCall { .. })
             || find_tool_opener(text).is_some()
@@ -356,6 +369,7 @@ impl ToolDetector for BeamToolDetector {
             known_tools: self.known_tools.clone(),
             constrained: self.constrained,
             json_keys: self.json_keys.clone(),
+            thinking_closers: self.thinking_closers,
             forward_unknown: self.forward_unknown,
             prefix_state: self.prefix_state.clone(),
             state,
@@ -402,12 +416,17 @@ impl ToolDetector for BeamToolDetector {
     }
 }
 
-fn has_tool_call_constrained(prefix_state: &BeamPrefixState, text: &str) -> bool {
+fn has_tool_call_constrained(
+    prefix_state: &BeamPrefixState,
+    text: &str,
+    thinking_closers: BeamThinkingClosers,
+) -> bool {
+    let closers = thinking_closers.literals();
     let mut rest = match prefix_state {
         BeamPrefixState::InContent => return false,
         BeamPrefixState::InToolCall { .. } => return true,
         BeamPrefixState::InThinking => {
-            let Some((close_pos, close_len)) = find_earliest_literal(text, THINK_CLOSES) else {
+            let Some((close_pos, close_len)) = find_earliest_literal(text, closers) else {
                 return false;
             };
             &text[close_pos + close_len..]
@@ -426,7 +445,7 @@ fn has_tool_call_constrained(prefix_state: &BeamPrefixState, text: &str) -> bool
         match earliest {
             Some((pos, 0)) => {
                 let after_open = &rest[pos + THINK_OPEN.len()..];
-                let Some((close_pos, close_len)) = find_earliest_literal(after_open, THINK_CLOSES)
+                let Some((close_pos, close_len)) = find_earliest_literal(after_open, closers)
                 else {
                     return false;
                 };

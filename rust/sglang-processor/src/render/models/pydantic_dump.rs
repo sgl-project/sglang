@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::schema_types::normalize_json_schema_types;
+use super::schema_types::prepare_tool_schema;
 use crate::render::RenderError;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`.
@@ -147,7 +147,7 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
         None => flag(tool.get("defer_loading"))?,
     };
     let mut parameters = f["parameters"].clone();
-    normalize_json_schema_types(&mut parameters);
+    prepare_tool_schema(&mut parameters);
     let declared = [
         ("description", Some(f["description"].clone())),
         ("name", Some(name.into())),
@@ -166,6 +166,22 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
         }
     }
     Ok(function)
+}
+
+pub(crate) fn tool_model_dump(tool: &Value) -> Result<Value, String> {
+    let defer = match &tool["defer_loading"] {
+        Value::Null => None,
+        defer => Some(pydantic_bool(defer)?),
+    };
+    let kind = tool
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "function".into());
+    let mut dump = json!({"type": kind, "function": function_dump(tool)?});
+    if let Some(defer) = defer {
+        dump["defer_loading"] = defer.into();
+    }
+    Ok(dump)
 }
 
 /// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.

@@ -621,6 +621,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            schema_validator: None,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),

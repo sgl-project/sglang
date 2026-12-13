@@ -153,6 +153,8 @@ pub(super) fn app_state(core: CoreHandle) -> Arc<super::AppState> {
         chat_formatter: None,
         generate_hook: None,
         openai_chat: None,
+        schema_validator: None,
+        beam_thinking_closers: Default::default(),
     })
 }
 
@@ -285,10 +287,13 @@ pub(super) fn answering_app_state_built(
     Arc::new(super::AppState {
         core,
         generation_policy: crate::message::request::GenerationPolicy::from(server_args.as_ref()),
-        openai_chat: tokenizer.map(|t| super::OpenAiChat::new(&server_args, &formatter, t)),
+        openai_chat: tokenizer
+            .map(|t| super::OpenAiChat::new(&server_args, &formatter, t, Default::default())),
         server_args,
         chat_formatter: Some(formatter),
         generate_hook: None,
+        schema_validator: None,
+        beam_thinking_closers: Default::default(),
     })
 }
 

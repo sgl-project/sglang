@@ -26,7 +26,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 /// `POST /parse_function_call` — Python's `{"normal_text", "calls": [{"tool_index",
 /// "name", "parameters"}]}`; a parser the server does not know is a 400.
 async fn parse_function_call_route(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     body: Result<Json<api::ParseFunctionCallRequest>, JsonRejection>,
 ) -> Response {
     let request = match body {
@@ -46,7 +46,14 @@ async fn parse_function_call_route(
             }
         })
         .collect();
-    match parse_function_call(&request.text, &tools, request.tool_call_parser.as_deref()).await {
+    match parse_function_call(
+        &request.text,
+        &tools,
+        request.tool_call_parser.as_deref(),
+        state.beam_thinking_closers.require_tools(),
+    )
+    .await
+    {
         Ok((normal_text, calls)) => Json(api::ParseFunctionCallResponse {
             normal_text,
             calls: calls
@@ -66,7 +73,7 @@ async fn parse_function_call_route(
 /// `POST /separate_reasoning` — Python's `{"reasoning_text", "text"}`, plus
 /// `reasoning_blocks` / `text_blocks` with `return_blocks`.
 async fn separate_reasoning_route(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     body: Result<Json<api::SeparateReasoningRequest>, JsonRejection>,
 ) -> Response {
     let request = match body {
@@ -75,7 +82,11 @@ async fn separate_reasoning_route(
             return native_error(StatusCode::BAD_REQUEST, &rejection.body_text(), false);
         }
     };
-    match separate_reasoning(&request.text, &request.reasoning_parser) {
+    match separate_reasoning(
+        &request.text,
+        &request.reasoning_parser,
+        state.beam_thinking_closers.require_reasoning(),
+    ) {
         Ok((reasoning_text, text)) => {
             let blocks = request.return_blocks;
             Json(api::SeparateReasoningResponse {
@@ -140,6 +151,8 @@ mod tests {
             chat_formatter: None,
             generate_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         })
     }
 

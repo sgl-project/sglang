@@ -24,6 +24,9 @@ mod parser;
 mod py;
 #[cfg(feature = "render")]
 mod render;
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+#[path = "render/models/schema_types.rs"]
+pub(crate) mod schema_types;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod think;
 #[cfg(feature = "tokenizer")]
@@ -35,8 +38,9 @@ mod tool_call;
 pub use beam_format::preserved_stop_token_ids;
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use beam_format::{
-    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, apply_continuation_opener,
-    beam_json_param_keys, settle_beam_stop,
+    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, BeamTemplateInfo,
+    BeamThinkingClosers, apply_continuation_opener, beam_json_param_keys, settle_beam_stop,
+    validate_beam_response_template, validate_beam_response_template_json,
 };
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
@@ -59,7 +63,7 @@ pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
     GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions,
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
-    split_reasoning, tool_call_stream, tool_constraint,
+    parse_tool_calls_with_beam_closers, split_reasoning, tool_call_stream, tool_constraint,
 };
 #[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
 pub use py::parse_pydantic_bool;
@@ -68,6 +72,10 @@ pub use render::{
     ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
     TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+};
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+pub use schema_types::{
+    is_valid_tool_schema, prepare_tool_schema, schema_is_server_fast_path, schema_is_standard,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{BeamReasoningOptions, ReasoningOptions};

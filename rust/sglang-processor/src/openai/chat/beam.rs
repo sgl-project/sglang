@@ -8,8 +8,8 @@ pub(super) use super::super::beam_tag::BeamToolChoice;
 use super::super::beam_tag::{BeamGrammarInput, REASONING_IN_GRAMMAR_KEY, plan_beam_grammar};
 use super::{OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::beam_format::{
-    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, CONTENT_OPEN, START_ANCHOR,
-    beam_json_param_keys, settle_beam_stop,
+    BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig, BeamThinkingClosers,
+    CONTENT_OPEN, START_ANCHOR, beam_json_param_keys, settle_beam_stop,
 };
 
 pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice, Unsupported> {
@@ -36,46 +36,6 @@ pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice
     }
 }
 
-pub(super) fn request_tools(
-    raw: &Map<String, Value>,
-    beam_choice: &BeamToolChoice,
-) -> Result<bool, Unsupported> {
-    if raw
-        .get("parallel_tool_calls")
-        .is_some_and(|p| !p.is_boolean())
-    {
-        return Err(Unsupported("tool_choice"));
-    }
-    let tools = match raw.get("tools") {
-        None | Some(Value::Null) => {
-            validate_tool_choice(beam_choice, None)?;
-            return Ok(false);
-        }
-        Some(Value::Array(tools)) => tools,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("defer_loading").is_none_or(Value::is_null)
-            && function
-                .get("strict")
-                .is_none_or(|s| s.is_boolean() || s.is_null())
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || function["parameters"].is_object());
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name.to_owned());
-    }
-    validate_tool_choice(beam_choice, Some(&names))?;
-    Ok(!tools.is_empty() && !matches!(beam_choice, BeamToolChoice::None))
-}
-
 pub(super) fn validate_tool_choice_msg(
     choice: &BeamToolChoice,
     tool_names: Option<&[String]>,
@@ -95,13 +55,6 @@ pub(super) fn validate_tool_choice_msg(
     }
 }
 
-fn validate_tool_choice(
-    choice: &BeamToolChoice,
-    tool_names: Option<&[String]>,
-) -> Result<(), Unsupported> {
-    validate_tool_choice_msg(choice, tool_names).map_err(|_| Unsupported("tool_choice"))
-}
-
 pub(super) struct BeamLowerContext<'a> {
     pub(super) settings: &'a OpenAiSettings,
     pub(super) reasoning_parser: Option<&'a str>,
@@ -117,6 +70,7 @@ pub(super) struct BeamLowerContext<'a> {
     pub(super) no_stop_trim: bool,
     pub(super) caller_stop_token_ids: Vec<i64>,
     pub(super) tokenizer: Option<&'a Arc<dyn OpenAiTokenizer>>,
+    pub(super) thinking_closers: BeamThinkingClosers,
 }
 
 pub(super) struct BeamLowering {
@@ -131,6 +85,7 @@ pub(super) struct BeamLowering {
 
 pub(super) struct BeamStreamState {
     prompt_prefix: String,
+    thinking_closers: BeamThinkingClosers,
     settlement: Option<BeamStopSettlementConfig>,
     raw_output: HashMap<u64, String>,
 }
@@ -144,6 +99,10 @@ impl BeamStreamState {
 
     pub(super) fn prompt_prefix(&self) -> &str {
         &self.prompt_prefix
+    }
+
+    pub(super) fn thinking_closers(&self) -> BeamThinkingClosers {
+        self.thinking_closers
     }
 
     pub(super) fn settle_unary(
@@ -239,7 +198,10 @@ fn extract_beam_tools<'a>(ctx: &BeamLowerContext<'a>) -> Vec<(&'a str, Option<&'
                     let func = def.get("function")?;
                     let name = func.get("name")?.as_str()?;
                     let params = func.get("parameters").filter(|v| !v.is_null());
-                    let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                    let strict = func
+                        .get("strict")
+                        .and_then(crate::py::parse_pydantic_bool)
+                        .unwrap_or(false);
                     Some((name, params, strict))
                 })
                 .collect()
@@ -283,6 +245,7 @@ fn apply_grammar_plan(
             && ctx.settings.enable_response_template_turn_grammar != Some(false),
         existing_json_schema: sampling.json_schema.as_deref(),
         has_other_constraint,
+        thinking_closers: ctx.thinking_closers,
     })
     .map_err(|_| Unsupported("invalid_request"))?;
     if plan.clear_json_schema {
@@ -330,6 +293,7 @@ pub(super) fn lower(
         call_token_id,
         caller_stop_token_ids: ctx.caller_stop_token_ids,
         prompt_prefix: prompt_prefix.clone(),
+        thinking_closers: ctx.thinking_closers,
     };
     if is_beam_tools && settlement.active() && call_token_id.is_none() {
         return Err(Unsupported("beam_stop_settlement"));
@@ -343,6 +307,7 @@ pub(super) fn lower(
         prompt_prefix: prompt_prefix.clone(),
         stream_state: BeamStreamState {
             prompt_prefix,
+            thinking_closers: ctx.thinking_closers,
             settlement: settlement.active().then_some(settlement),
             raw_output: HashMap::new(),
         },

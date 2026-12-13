@@ -151,6 +151,8 @@ mod tests {
             chat_formatter: None,
             generate_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         for (method, uri, body, message) in [
             (

@@ -20,7 +20,8 @@ use serde_json::Value;
 
 use super::ChatToolCallDelta;
 use crate::ProcessorError;
-use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
+use crate::beam_format::BeamThinkingClosers;
+use crate::tool_call::{ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -278,7 +279,19 @@ pub async fn parse_tool_calls(
     text: &str,
     tools: Option<&[ToolDefinition]>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+    parse_tool_calls_with_beam_closers(parser, text, tools, BeamThinkingClosers::Default).await
+}
+
+/// Like [`parse_tool_calls`], with the checkpoint's validated Beam thinking closers.
+pub async fn parse_tool_calls_with_beam_closers(
+    parser: &str,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+    thinking_closers: BeamThinkingClosers,
+) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+    let Some(detector) =
+        tool_detector_with_prefix(parser, &tool_values(tools), false, "", thinking_closers)
+    else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await
