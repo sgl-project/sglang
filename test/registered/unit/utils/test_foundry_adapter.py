@@ -464,7 +464,8 @@ class TestFoundryAdapter(CustomTestCase):
 
     def test_first_request_state_is_built_only_with_the_flag(self):
         """LOAD runs no forward before the first request: the draft's lazy logits
-        all-gather and the lm_head GEMM are built after the graphs; without the flag, nothing."""
+        all-gather, the lm_head GEMM and what the model's own method builds come after
+        the graphs; without the flag, nothing."""
         from sglang.srt.layers import logits_processor
         from sglang.srt.model_executor.model_runner_components.capture_state import (
             prepare_first_request_state,
@@ -473,6 +474,9 @@ class TestFoundryAdapter(CustomTestCase):
         for mode in (None, "load"):
             with self.subTest(mode=mode):
                 target = _lm_head_model(gatherer_pending=False)
+                target.prebuild_first_request_state = mock.Mock(
+                    return_value={"eager prefill kernels": 3}
+                )
                 draft = _lm_head_model(gatherer_pending=True)
                 with (
                     _installed(_fake_api()),
@@ -497,11 +501,13 @@ class TestFoundryAdapter(CustomTestCase):
                 if mode is None:
                     draft_prebuild.assert_not_called()
                     lm_head_gemm.assert_not_called()
+                    target.prebuild_first_request_state.assert_not_called()
                 else:
                     draft_prebuild.assert_called_once_with(
                         hidden_size=8, dtype=torch.bfloat16
                     )
                     self.assertEqual(lm_head_gemm.call_count, 2)
+                    target.prebuild_first_request_state.assert_called_once_with()
 
     def test_muse_spark_sp_workspace_is_torch_size_for_the_largest_shape(self):
         """SAVE captures the largest prefill shape without an eager pass, so the
@@ -668,6 +674,41 @@ class TestFoundryAdapter(CustomTestCase):
             self.assertEqual(len(row), 128)
         finally:
             verify_sm90._FREQ.pop(theta, None)
+
+    def test_muse_spark_eager_prefill_kernels_are_built_before_serving(self):
+        """A restored start runs no eager prefill before its first request: the
+        extend attention module and the embedding norm's kernel are built in the
+        first-request step, on the Hopper path only."""
+        from sglang.kernels.ops.attention import muse_spark_extend_sm90 as extend_sm90
+        from sglang.srt.models import muse_spark
+
+        layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(_fused_attn=fused))
+            for fused in (True, True, False)
+        ]
+        embed_tokens = SimpleNamespace(weight=torch.zeros(2, 8))
+        embed_norm = mock.Mock(hidden_size=8)
+        for hopper, expected in ((False, 0), (True, 2)):
+            with self.subTest(hopper=hopper):
+                embed_norm.reset_mock()
+                with (
+                    mock.patch.object(torch.cuda, "current_device", return_value=0),
+                    mock.patch.object(extend_sm90, "prebuild") as prebuild,
+                ):
+                    built = muse_spark.prebuild_eager_prefill(
+                        layers=layers,
+                        embed_tokens=embed_tokens,
+                        embed_norm=embed_norm,
+                        hopper_kernels=hopper,
+                    )
+                self.assertEqual(built, expected)
+                if expected:
+                    prebuild.assert_called_once_with(torch.device("cuda", 0))
+                    (row,), _ = embed_norm.call_args
+                    self.assertEqual(tuple(row.shape), (1, 8))
+                else:
+                    prebuild.assert_not_called()
+                    embed_norm.assert_not_called()
 
 
 # (file, function, first, then): in the function's source, ``then`` follows ``first``.

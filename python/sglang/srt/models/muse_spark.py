@@ -1973,6 +1973,18 @@ class MuseSpark1xModel(nn.Module):
             "verify attention layers": prebuild_verify_attention(self.layers),
         }
 
+    def prebuild_first_request_state(self) -> dict[str, int]:
+        """Under CUDA graph persistence, after the graphs: the kernels of the eager
+        prefill parts, which a load start otherwise compiles in its first request."""
+        return {
+            "eager prefill kernels": prebuild_eager_prefill(
+                layers=self.layers,
+                embed_tokens=self.embed_tokens,
+                embed_norm=self.embed_norm,
+                hopper_kernels=self.hopper_kernels,
+            )
+        }
+
     def _logits_rows(self, fb: ForwardBatch) -> Optional[torch.Tensor]:
         """Rows LogitsProcessor keeps, if nothing else reads the last layer's other rows."""
         if (
@@ -2550,6 +2562,25 @@ def prebuild_verify_attention(layers) -> int:
     ).is_dflash():
         return 0
     return glue.prebuild_verify_attention(layer.self_attn for layer in layers)
+
+
+@torch.no_grad()
+def prebuild_eager_prefill(
+    *, layers, embed_tokens, embed_norm, hopper_kernels: bool
+) -> int:
+    """Under CUDA graph persistence, after the last capture: the kernels that the
+    eager parts of a prefill (the SP embedding rows ahead of the graph, the attention
+    breaks inside it) build at their first call, which a restored start otherwise
+    meets in its first request. Returns the number of kernels built."""
+    if not hopper_kernels:
+        return 0
+    built = min(1, glue.prebuild_prefill_attention(layer.self_attn for layer in layers))
+    if embed_norm is not None:
+        # torch compiles its CuTe-DSL RMSNorm per hidden size and dtype at the
+        # first call; one zero row of the embedding dtype builds it.
+        embed_norm(embed_tokens.weight.new_zeros((1, embed_norm.hidden_size)))
+        built += 1
+    return built
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.

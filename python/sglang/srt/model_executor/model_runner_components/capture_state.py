@@ -83,7 +83,8 @@ def prepare_first_request_state(
     draft_parallel_layout: Optional[DraftParallelLayout],
 ) -> None:
     """Build what the first request otherwise creates lazily under CUDA graph persistence,
-    where LOAD runs no forward: the drafts' logits all-gather state and the lm_head GEMM."""
+    where LOAD runs no forward: the drafts' logits all-gather state, the lm_head GEMM and
+    the kernels of the model's eager prefill parts."""
     if not get_foundry_adapter().enabled:
         return
     from sglang.srt.layers.logits_processor import (
@@ -104,11 +105,12 @@ def prepare_first_request_state(
     num_gemms = prewarm_lm_head(model, dtype=dtype) + sum(
         prewarm_lm_head(runner.model, dtype=runner.dtype) for runner in draft_runners
     )
+    model_state = _model_state(model, "prebuild_first_request_state")
     # A gatherer resolved without being built fell back to NCCL (e.g. no multicast).
     log_info_on_rank0(
         logger,
         f"Prebuilt first-request state: {num_resolved} draft logits gatherers resolved "
-        f"({num_built} built), {num_gemms} lm_head GEMMs.",
+        f"({num_built} built), {num_gemms} lm_head GEMMs{_described(model_state)}.",
     )
 
 
