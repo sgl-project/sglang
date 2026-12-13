@@ -1877,6 +1877,10 @@ def get_block_fp8_tuple_input_layout(
     """Return ``(scale_ue8m0, scale_transposed)`` if ``linear`` can directly
     consume a pre-quantized group-128 block-FP8 ``(q, scale)`` tuple, else None.
     """
+    # Fp8LinearMethod.apply needs BF16 activations for its small-M W8A16 kernel.
+    if m <= _FP8_MAX_TOKENS and getattr(linear, "small_m_w8a16", False):
+        return None
+
     from sglang.kernels.fused_op import get_fused_op_backend
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.runtime_context import get_exec, get_lora
@@ -1928,10 +1932,6 @@ def get_block_fp8_tuple_input_layout(
         is deepgemm_w8a8_block_fp8_linear_with_fallback
         and tuple(quant_method.weight_block_size) == (128, 128)
     ):
-        return None
-
-    # Fp8LinearMethod.apply needs BF16 activations for its small-M W8A16 kernel.
-    if m <= _FP8_MAX_TOKENS and getattr(linear, "small_m_w8a16", False):
         return None
 
     weight = getattr(linear, "weight", None)
