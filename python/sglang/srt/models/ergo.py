@@ -8,8 +8,6 @@ from typing import Iterable
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
@@ -26,6 +24,7 @@ from sglang.kernels.ops.moe.ergo_router_gemv import (
     router_gemv_covered,
     router_gemv_token_bucket,
 )
+from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -66,6 +65,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -787,6 +787,14 @@ class ErgoMoEFeedForward(nn.Module):
         lo, hi = self.first_local_expert_id, self.end_local_expert_id
         sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
         eps = self.rms_norm_eps
+        if isinstance(routes, _td.PermutedRoutes):
+            # flashinfer_prims_ts (all-reduce EP): rows in the runner's
+            # expert-grouped order, indexed per route of the token rows.
+            r = routes
+            rows = (r.route_rows, r.route_experts, r.route_weights)
+            kw = {"top_k": r.top_k, "num_out_rows": r.num_out_rows}
+            out = expert_rmsnorm_permuted_routes(hs, *rows, sc, eps, **kw)
+            return StandardCombineInput(out)
         is_std = isinstance(routes, StandardCombineInput)
         if is_std and routes.route_index is not None and _FUSED_MOE_FINALIZE:
             # Global ids with this rank's offset (flashinfer_mxfp4) or local ids
