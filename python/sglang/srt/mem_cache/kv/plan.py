@@ -9,7 +9,7 @@ buffer's low end, the last grows down from its high end, any between float.
 """
 
 import math
-from typing import Dict, List, Optional, Sequence, Tuple, Type
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
 
 import msgspec
 import torch
@@ -35,7 +35,7 @@ from sglang.srt.mem_cache.kv.decl import (
     primary_window,
     sub_pool_name,
 )
-from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
+from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.composite import (
     CompositeSubPoolSpec,
     LayerMajorRows,
@@ -48,14 +48,8 @@ from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
-from sglang.srt.mem_cache.layout.fused_draft import (
-    LAYER_STATE,
-    LAYER_WINDOW,
-    DenseDraftRegion,
-    DraftStateRegion,
-    FusedDraftPlacement,
-    MLADraftRegion,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
 class SubPoolExternal(msgspec.Struct, frozen=True, kw_only=True):
@@ -270,11 +264,16 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         ]
         return tuple([primary] * (primary is not None) + rest)
 
+    def draft_only_names(self) -> FrozenSet[str]:
+        """The sub-pools only a fused draft's parts are stored in: every target
+        sub-pool holds a target layer."""
+        return frozenset(s.name for s in self.sub_pools if not s.layer_ids)
+
     def primary_window(self) -> Optional[PlannedSubPool]:
         """The longest window the target's layers declare, or the longest
         window when the target declares none: the window a single-window reader
         sizes and retains by."""
-        drafts = set() if self.fused_draft is None else set(self.fused_draft.new_bands)
+        drafts = self.draft_only_names()
         windows = [s for s in self.sub_pools if isinstance(s.lifetime, WindowLifetime)]
         candidates = [s for s in windows if s.name not in drafts] or windows
         if not candidates:
@@ -665,7 +664,7 @@ def _spec_for(
             head_num=geometry.head_num,
             head_dim=geometry.head_dim,
             v_head_dim=geometry.v_head_dim,
-            store_dtype=_store_dtype_for(geometry.kv_cache_dtype),
+            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             kv_cache_dtype=geometry.kv_cache_dtype,
             is_mxfp8=geometry.is_mxfp8,
             grow_direction=grow_direction,
@@ -677,7 +676,7 @@ def _spec_for(
             layer_num=layer_num,
             kv_lora_rank=geometry.kv_lora_rank,
             qk_rope_head_dim=geometry.qk_rope_head_dim,
-            store_dtype=_store_dtype_for(geometry.kv_cache_dtype),
+            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             grow_direction=grow_direction,
             draft_region=draft_region,
         )
@@ -725,40 +724,18 @@ def plan_kv_storage(
         raise ValueError("unified storage needs a FULL virtual-id owner")
     names_by_key = {key: sub_pool_name(key[0]) for key in groups}
     if fused_draft is not None:
-        for name, band in fused_draft.new_bands.items():
-            region = fused_draft.region(name)
-            if band.kind == LAYER_WINDOW:
-                lifetime = WindowLifetime(window=band.window)
-                assert isinstance(region, (DenseDraftRegion, MLADraftRegion))
-                geometry = (
-                    MLAGeometry(
-                        kv_lora_rank=region.kv_lora_rank,
-                        qk_rope_head_dim=region.qk_rope_head_dim,
-                        kv_cache_dtype=region.resolved_kv_dtype(),
-                    )
-                    if isinstance(region, MLADraftRegion)
-                    else MHAGeometry(
-                        head_num=region.head_num,
-                        head_dim=region.head_dim,
-                        v_head_dim=region.resolved_v_head_dim(),
-                        kv_cache_dtype=region.resolved_kv_dtype(),
-                    )
+        # A draft part whose lifetime the target does not retain alike is
+        # stored in a band of its own; the rest ride in target sub-pools.
+        for name in fused_draft.own_bands([lifetime for lifetime, _ in groups]):
+            part = fused_draft.parts[name]
+            key = (part.lifetime, _unit(part.lifetime, page_size))
+            if key in names_by_key:
+                raise ValueError(
+                    f"draft band {name!r} duplicates {names_by_key[key]!r}'s lifetime"
                 )
-            else:
-                assert band.kind == LAYER_STATE and isinstance(region, DraftStateRegion)
-                lifetime = StateLifetime()
-                geometry = StateGeometry(
-                    conv_state_shapes=region.state.conv_state_shapes,
-                    conv_dtype=region.state.conv_dtype,
-                    temporal_state_shape=region.state.temporal_state_shape,
-                    temporal_dtype=region.state.temporal_dtype,
-                )
-            key = (lifetime, _unit(lifetime, page_size))
-            if key in groups:
-                raise ValueError(f"draft band {name!r} duplicates a target lifetime")
             if name in names_by_key.values():
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
-            groups[key] = [(geometry, [])]
+            groups[key] = [(part.geometry, [])]
             names_by_key[key] = name
         unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
         if unknown:

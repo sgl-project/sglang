@@ -1,6 +1,7 @@
 """Unit tests for ROCm rocprofiler-sdk ROCTx profiler control (`roctxProfilerResume`/`Pause`)."""
 
 import ctypes
+import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -159,28 +160,28 @@ class TestRoctxProfiler(CustomTestCase):
         fake_lib = _FakeRoctxLib(event_log=events)
         runner = _FakeModelRunner(events)
         messages: list[str] = []
+        bench_args = model_batch.ModelBatchArgs(
+            profile=True,
+            profile_activities=("ROCPROF",),
+            profile_stage="decode",
+            profile_prefix="",
+            profile_start_step=8,
+            profile_steps=1,
+        )
 
         with (
             patch.object(model_batch, "use_mlx", return_value=False),
             patch.object(roctx_profiler, "_load_roctx_lib", return_value=fake_lib),
         ):
             model_batch.latency_test_run_once(
-                run_name="test",
+                bench_args=bench_args,
                 model_runner=runner,
                 rank_print=messages.append,
                 reqs=[object()],
                 batch_size=1,
                 input_len=4,
                 output_len=16,
-                log_decode_step=0,
                 profile=True,
-                profile_record_shapes=False,
-                profile_activities=("ROCPROF",),
-                profile_prefix="",
-                profile_stage="decode",
-                tp_rank=0,
-                profile_start_step=8,
-                profile_steps=1,
             )
 
         # Decode step 8 is bracketed by resume/pause; steps 9..14 run outside capture.
@@ -207,22 +208,14 @@ class TestRoctxProfiler(CustomTestCase):
             patch.object(roctx_profiler, "_load_roctx_lib", return_value=tail_lib),
         ):
             model_batch.latency_test_run_once(
-                run_name="tail",
+                bench_args=dataclasses.replace(bench_args, profile_steps=5),
                 model_runner=_FakeModelRunner(tail_events),
                 rank_print=lambda *args, **kwargs: None,
                 reqs=[object()],
                 batch_size=1,
                 input_len=4,
                 output_len=10,
-                log_decode_step=0,
                 profile=True,
-                profile_record_shapes=False,
-                profile_activities=("ROCPROF",),
-                profile_prefix="",
-                profile_stage="decode",
-                tp_rank=0,
-                profile_start_step=8,
-                profile_steps=5,
             )
         self.assertEqual(tail_events[-3:], [("resume", 0), ("decode", 8), ("pause", 0)])
 
@@ -241,7 +234,7 @@ class TestRoctxProfiler(CustomTestCase):
                 prof,
                 ("ROCPROF",),
                 rank_print=fail_messages.append,
-                save_trace=True,
+                trace_filename=None,
                 stage="decode",
             )
         self.assertEqual(fail_lib.calls, [("resume", 0)])
