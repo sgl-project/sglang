@@ -9,11 +9,12 @@ from torch import nn
 
 from sglang.srt.models import llama_eagle3
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestEagle3ReducedVocabHead(unittest.TestCase):
+class TestEagle3ReducedVocabHead(CustomTestCase):
     def build(self, draft_vocab):
         config = SimpleNamespace(
             vocab_size=8,

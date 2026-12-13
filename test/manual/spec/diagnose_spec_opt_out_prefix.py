@@ -135,7 +135,7 @@ def install_probes():
 
     original = ModelRunner.sample
 
-    def sample(self, output, batch):
+    def sample(self, output, batch, **kwargs):
         records = []
         if not self.is_draft_worker:
             if batch.forward_mode.is_decode():
@@ -152,14 +152,14 @@ def install_probes():
                 batch.req_pool_indices,
                 "decode" if batch.forward_mode.is_decode() else "prefill",
             )
-        selected = original(self, output, batch)
+        selected = original(self, output, batch, **kwargs)
         finish(records, selected)
         return selected
 
     ModelRunner.sample = sample
     original_roots = eagle_utils._sample_spec_opt_out_roots
 
-    def roots(logits, verify, batch, sampler):
+    def roots(logits, verify, batch, sampler, sampling_info):
         idx = verify.retrieve_index[:, 0].long()
         records = capture(
             logits[idx],
@@ -169,7 +169,7 @@ def install_probes():
             batch.req_pool_indices,
             "verify_root",
         )
-        selected = original_roots(logits, verify, batch, sampler)
+        selected = original_roots(logits, verify, batch, sampler, sampling_info)
         finish(records, selected)
         return selected
 

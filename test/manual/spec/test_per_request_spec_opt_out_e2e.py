@@ -60,9 +60,10 @@ def install_probes():
     def sample_probe(verify, batch, logits, *args, **kwargs):
         result = sample(verify, batch, logits, *args, **kwargs)
         info = batch.sampling_info
-        if getattr(info, "has_spec_opt_out", False):
+        if info.spec_opt_out_rows is not None:
             assert not torch.cuda.is_current_stream_capturing()
-            flags = info.spec_opt_out_mask.tolist()
+            rows = set(info.spec_opt_out_rows.tolist())
+            flags = [i in rows for i in range(len(batch.seq_lens))]
             lengths = result[1].tolist()
             counts = (result[2] >= 0).sum(1).tolist()
             assert all(n == c for n, c in zip(lengths, counts))
@@ -75,7 +76,7 @@ def install_probes():
 
     def extend_probe(self, batch, result, *args, **kwargs):
         out = extend(self, batch, result, *args, **kwargs)
-        if getattr(batch.sampling_info, "has_spec_opt_out", False):
+        if batch.sampling_info.spec_opt_out_rows is not None:
             torch.cuda.synchronize()
             record(
                 "draft_extend",

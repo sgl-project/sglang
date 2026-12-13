@@ -10,8 +10,9 @@ import torch
 
 from sglang.srt.layers import sampler as sampler_impl
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.speculative import eagle_utils, eagle_worker_v2
 from sglang.srt.speculative.eagle_utils import (
     _sample_spec_opt_out_roots,
@@ -29,28 +30,19 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 def fixture(flags=(False, True, False), device="cpu"):
     bs, width, vocab = len(flags), 4, 8
-    info = SimpleNamespace(
+    info = SamplingBatchInfo(
+        vocab_size=vocab,
+        device=device,
         temperatures=torch.ones(bs, 1, device=device),
         top_ks=torch.ones(bs, dtype=torch.int32, device=device),
         top_ps=torch.ones(bs, device=device),
         min_ps=torch.zeros(bs, device=device),
-        is_all_greedy=True,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
-        logit_bias=None,
-        sampling_seed=None,
-        has_watermark_candidates=False,
-        has_custom_logit_processor=False,
-        max_top_k=8,
-        sampling_mask_batch_indices=None,
-        sampling_support_logprobs_capture_indices=None,
-        grammars=None,
-        has_spec_opt_out=any(flags),
-        is_all_spec_opt_out=bool(flags) and all(flags),
-        spec_opt_out_mask=torch.tensor(flags, device=device),
+        facts=SamplingFacts(all_greedy=True),
+        spec_opt_out_rows=torch.tensor(
+            [i for i, flag in enumerate(flags) if flag], dtype=torch.long, device=device
+        )
+        if any(flags)
+        else None,
     )
     batch = SimpleNamespace(
         device=device,
@@ -58,6 +50,7 @@ def fixture(flags=(False, True, False), device="cpu"):
         sampling_info=info,
         forward_mode=ForwardMode.TARGET_VERIFY,
         has_grammar=False,
+        return_logprob=False,
         hisparse_coordinator=None,
         req_pool_indices=torch.arange(bs, device=device),
         top_logprobs_nums=None,
@@ -114,7 +107,15 @@ class TestPerRequestSpecOptOut(CustomTestCase):
                 eagle_utils, "verify_tree_greedy_func", side_effect=full_acceptance
             ),
         ):
-            result = eagle_sample(verify, batch, output, target_sampler=target_sampler)
+            result = eagle_sample(
+                verify,
+                batch,
+                output,
+                output.next_token_logits,
+                batch.sampling_info,
+                watermark=False,
+                target_sampler=target_sampler,
+            )
         return result, target_sampler
 
     def test_spec_opt_out_truncates_both_acceptance_representations(self):
@@ -139,7 +140,9 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             batch, verify, output, root_token=5
         )
         self.assertEqual(predict[indices[:, 0]].tolist(), [3, 5, 3])
-        compute_spec_logprobs(batch, output, predict, accept_index=indices)
+        TreeAccept(
+            tokens=predict, accept_lens=lengths, accept_index=indices
+        ).compute_logprobs(batch, output)
         expected = output.next_token_logits[4].log_softmax(-1)[5]
         torch.testing.assert_close(output.next_token_logprobs[1, 0], expected)
         compact = _compact_accept_to_front(predict, indices, 3, num_draft_tokens=4)
@@ -151,7 +154,7 @@ class TestPerRequestSpecOptOut(CustomTestCase):
 
     def test_rejection_sampling_cannot_retain_an_opt_out_draft_proposal(self):
         batch, verify, output = fixture()
-        batch.sampling_info.is_all_greedy = False
+        batch.sampling_info.facts = SamplingFacts()
         verify.draft_probs = torch.full((3, 3, 8), 1 / 8)
         config = SimpleNamespace(
             speculative_use_rejection_sampling=True,
@@ -181,7 +184,13 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             ),
         ):
             predict, lengths, indices = eagle_sample(
-                verify, batch, output, target_sampler=target_sampler
+                verify,
+                batch,
+                output,
+                output.next_token_logits,
+                batch.sampling_info,
+                watermark=False,
+                target_sampler=target_sampler,
             )
         reject_kernel.assert_called_once()
         self.assertEqual(predict[indices[:, 0]].tolist(), [3, 5, 3])
@@ -230,9 +239,8 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             torch.randn(12, 8, generator=torch.Generator().manual_seed(42)).to(device)
         )
         info = batch.sampling_info
-        info.is_all_greedy = greedy
         info.top_ks.fill_(8)
-        info.sampling_seed = (
+        info.sampling_seeds = (
             torch.tensor([11, 22, 33], device=device) if seeded else None
         )
         config = SimpleNamespace(
@@ -267,15 +275,20 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             # The ordinary sampler supports seeded top-k/top-p, but explicitly
             # rejects seeded min-p. Cover min-p only on its unseeded path.
             for filtered in (False, True):
-                info.need_top_k_sampling = info.need_top_p_sampling = filtered
-                info.need_min_p_sampling = filtered and not seeded
+                info.facts = SamplingFacts(
+                    all_greedy=greedy,
+                    seeded=seeded,
+                    need_top_k=filtered,
+                    need_top_p=filtered,
+                    need_min_p=filtered and not seeded,
+                )
                 if filtered:
                     info.top_ks.fill_(4)
                     info.top_ps.fill_(0.9)
                     info.min_ps.fill_(0.0 if seeded else 0.01)
                 torch.manual_seed(1234)
                 actual = _sample_spec_opt_out_roots(
-                    output.next_token_logits, verify, batch, sampler
+                    output.next_token_logits, verify, batch, sampler, info
                 )
                 torch.manual_seed(4321 if greedy else 1234)
                 expected = sampler(
@@ -303,6 +316,7 @@ class TestPerRequestSpecOptOut(CustomTestCase):
         )
         worker.speculative_num_steps = 3
         worker.speculative_num_draft_tokens = 4
+        worker._wait_for_fused_hicache_load = Mock()
         worker.activate_step_by_batch = Mock()
         worker.verify = Mock(return_value=SimpleNamespace())
         worker._post_verify_graphs = None
@@ -314,14 +328,7 @@ class TestPerRequestSpecOptOut(CustomTestCase):
                 eagle_worker_v2, "draft_tp_context", return_value=nullcontext()
             ),
             patch.object(
-                eagle_worker_v2,
-                "speculative_moe_backend_context",
-                return_value=nullcontext(),
-            ),
-            patch.object(
-                eagle_worker_v2,
-                "speculative_moe_a2a_backend_context",
-                return_value=nullcontext(),
+                eagle_worker_v2, "draft_model_scope", return_value=nullcontext()
             ),
             patch.object(
                 eagle_worker_v2, "spec_stage_span", return_value=nullcontext()

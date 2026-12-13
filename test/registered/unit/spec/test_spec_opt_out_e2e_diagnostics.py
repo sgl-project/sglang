@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -28,7 +29,7 @@ analysis = importlib.util.module_from_spec(analysis_spec)
 analysis_spec.loader.exec_module(analysis)
 
 
-class TestPrefixAnalysis(unittest.TestCase):
+class TestPrefixAnalysis(CustomTestCase):
     def test_same_last_token_does_not_establish_same_prefix(self):
         self.assertTrue(analysis.same_prefix([1, 2], [3, 4], [1, 2, 3]))
         self.assertFalse(analysis.same_prefix([9, 2], [3, 4], [1, 2, 3]))
@@ -52,7 +53,7 @@ class TestPrefixAnalysis(unittest.TestCase):
                 analysis.score_summary(values, 0, [1, 1])
 
 
-class TestOptOutE2EDiagnostics(unittest.TestCase):
+class TestOptOutE2EDiagnostics(CustomTestCase):
     def test_stream_prefix_must_be_monotonic(self):
         module_spec = importlib.util.spec_from_file_location(
             "lifecycle", path.with_name("test_eagle3_opt_out_lifecycle.py")
