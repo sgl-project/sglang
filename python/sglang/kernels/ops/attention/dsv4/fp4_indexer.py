@@ -635,9 +635,19 @@ def fp4_index_logits_paged(
     )
     if not batch or not max_len:
         return out
+    # A request's union is at most a few times one row's candidates; below
+    # about twice that union the dense tiles cost no more than the gather.
+    sparse_min_len = (
+        4 * _CANDIDATE_BLOCK_SIZE * candidate_blocks.shape[1]
+        if candidate_blocks is not None
+        else 0
+    )
     if (
         candidate_blocks is not None
         and candidate_mask is not None
+        # Below the threshold every group takes dense tiles: the grouped kernel
+        # does that in one launch. A graph's bound covers its longest replay.
+        and max_len >= sparse_min_len
         and 1 < rows_per_request <= 16
         and batch % rows_per_request == 0
         and heads == 32
@@ -651,9 +661,6 @@ def fp4_index_logits_paged(
         union = torch.empty((groups, entries), dtype=torch.int32, device=q.device)
         count = torch.zeros(groups, dtype=torch.int32, device=q.device)
         workers = triton.cdiv(current_arch().num_sms * 4, groups)
-        # A request's union is at most a few times one row's candidates; below
-        # about twice that union the dense tiles cost no more than the gather.
-        sparse_min_len = 4 * _CANDIDATE_BLOCK_SIZE * candidate_blocks.shape[1]
         _fp4_index_sparse_prep_kernel[(groups, workers)](
             lens,
             candidate_mask,
