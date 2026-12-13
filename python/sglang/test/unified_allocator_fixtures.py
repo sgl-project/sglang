@@ -22,13 +22,15 @@ from sglang.srt.mem_cache.kv.decl import (
     StateLifetime,
     WindowLifetime,
     kv_layer_decls,
+    window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
-from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement, _holds
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -275,10 +277,12 @@ def arena_of(
     """An arena over hand-built sub-pool specs, as a plan of them lays it out:
     a state sub-pool's unit is one entry, every other one's a page."""
     for s in sub_pool_specs:
-        expected = None if fused_draft is None else fused_draft.region(s.name)
-        assert s.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not match "
-            f"the fused draft placement's {expected}"
+        part = None if fused_draft is None else fused_draft.parts.get(s.name)
+        assert (s.draft_region is None) == (part is None) and (
+            part is None or _holds(s.draft_region, part)
+        ), (
+            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not lay "
+            f"out the fused draft placement's part {part}"
         )
     bands = [
         ArenaBand(
@@ -606,6 +610,9 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
     # carry the attribute do.
     conv_slice_axis: Optional[int] = None
     fused_draft: Optional[FusedDraftPlacement] = None
+    # Draft tokens a verify step checks; set, state sub-pools keep their verify
+    # scratch in request entries.
+    speculative_num_draft_tokens: Optional[int] = None
     full_tokens: int = 64
     swa_tokens: int = 64
     state_slots: int = 8
@@ -825,6 +832,7 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         head_dim=g.head_dim,
         max_num_reqs=g.max_num_reqs,
         state_cache_params=cache_params,
+        speculative_num_draft_tokens=g.speculative_num_draft_tokens,
     )
     return storage_parts(
         build_unified_pools(
@@ -894,7 +902,10 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
         "kind": type(spec).__name__,
         "layer_num": spec.layer_num,
         "entry_bytes": spec.entry_bytes(),
-        "host_entry_bytes": spec.host_entry_bytes(),
+        # A request sub-pool's payload never goes to the host.
+        "host_entry_bytes": (
+            None if isinstance(spec, RequestSubPoolSpec) else spec.host_entry_bytes()
+        ),
         "draft_offset": (
             None if spec.draft_region is None else spec.draft_offset_in_entry()
         ),
@@ -918,6 +929,32 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             d_conv, d_temporal = spec.draft_views(arena)
             out["views"]["draft_conv"] = tuple(_view_summary(v) for v in d_conv)
             out["views"]["draft_temporal"] = _view_summary(d_temporal)
+        return out
+    if isinstance(spec, RequestSubPoolSpec):
+        layout = spec.entry_layout()
+        out["alignment"] = {
+            "base": layout.base_alignment,
+            "offset": layout.alignment,
+            "pitch_multiple": spec.pitch_multiple,
+            "rows": tuple(spec.row_alignments),
+            "offsets": tuple(spec.offset_alignments),
+        }
+        out["parts"] = tuple(
+            (
+                p.name,
+                layout.offsets[p.name],
+                layout.layer_strides[p.name],
+                len(p.layer_ids),
+                tuple(p.shape),
+                str(p.dtype),
+            )
+            for p in spec.parts
+        )
+        layered = {p.name for p in spec.parts if p.layer_ids}
+        out["views"] = {
+            name: _ends_summary(view) if name in layered else _view_summary(view)
+            for name, view in spec.part_views(arena).items()
+        }
         return out
     out["parts"] = tuple(
         (
@@ -1268,6 +1305,13 @@ def _draft_id_facts(bundle, pool) -> dict:
     return out
 
 
+def _draft_band_fact(lifetime) -> tuple:
+    """A draft-only band as (layer kind, window)."""
+    if isinstance(lifetime, WindowLifetime):
+        return ("window", lifetime.window)
+    return ("state" if isinstance(lifetime, StateLifetime) else "full", None)
+
+
 def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     """Plain data pinning every byte a target and its fused draft runners
     address, read off the built views (offsets from the arena's first byte,
@@ -1317,9 +1361,16 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
             "regions": {h: placement.region(h).lane_num for h in placement.hosts()},
             "runners": tuple(dict(sorted(r.ranges.items())) for r in placement.runners),
             "new_bands": {
-                n: (b.kind, b.window) for n, b in sorted(placement.new_bands.items())
+                n: _draft_band_fact(placement.parts[n].lifetime)
+                for n in sorted(plan.draft_only_names())
             },
-            "hosted": dict(sorted(placement.hosted.items())),
+            "hosted": {
+                n: "window"
+                for n, part in sorted(placement.parts.items())
+                if isinstance(part.lifetime, WindowLifetime)
+                and n not in plan.draft_only_names()
+                and n != window_sub_pool_name(None)
+            },
         }
         out["fused_entry_bytes"] = {
             h: plan.sub_pool(h).spec.entry_bytes() for h in placement.hosts()

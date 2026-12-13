@@ -725,10 +725,12 @@ supporting it, and a request that ends with a system turn is never a prefill.
 template, without calling an engine. Image tokens are not counted, and a model
 without a chat template answers 500 rather than a raw-text estimate.
 
-`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. The
-engine's own `/v1/messages` also adapts it per reasoning parser (for example
-`reasoning_effort` for Hunyuan), which the router cannot see; on such models
-use `output_config.effort` or `chat_template_kwargs` directly.
+`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. When
+every worker for the model reports `supports_mistral_common_thinking` in
+`/server_info`, the router also maps `enabled` and `adaptive` to
+`reasoning_effort: high` and `disabled` to `none`, unless `output_config.effort`
+or `chat_template_kwargs.reasoning_effort` is non-null. For other parsers that
+need an effort, such as Hunyuan, set it explicitly.
 
 ## DeepSeek V4 and V4.1
 
