@@ -1243,10 +1243,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 f"{transfer.name} has no unified keys."
             )
         host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
-        if host_pool is None:
+        if host_pool is None and pool_suffix is None:
             raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
 
-        if isinstance(host_pool, DevicePoolEntry):
+        if pool_suffix is not None or isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
             if pool_suffix is None:

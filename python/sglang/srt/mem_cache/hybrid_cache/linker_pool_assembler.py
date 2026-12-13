@@ -451,13 +451,20 @@ def _build_deepseek_v4_device_pool_group(
     for name, device_pool, buffers, layer_mapping in _dsv4_low_ratio_regions(
         kvcache, infos, page_size
     ):
+        region = infos[name].buffer_info
+        formats = (region.layout,)
+        if region.layout in ("index_fused", "index_fp4"):
+            # The full-page view folds native rows with distinct scale offsets.
+            formats += (str(region.page_slots),)
+        if region.layout == "index_fp4":
+            formats += (str(device_pool.index_k_page8),)
         add(
             name,
             PoolName.KV,
             device_pool,
             buffers,
             layer_mapping,
-            (infos[name].buffer_info.layout,),
+            formats,
         )
 
     # fp8 two-pool unified_kv: one row index addresses both kv_buffer (fp8 nope) and

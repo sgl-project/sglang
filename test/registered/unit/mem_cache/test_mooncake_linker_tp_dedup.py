@@ -331,6 +331,33 @@ class TestStorageSharing(CustomTestCase):
         objects.setdefault(keys(3), "new PP1")
         self.assertEqual(objects[keys(3)], "new PP1")
 
+    def test_pp_probe_includes_the_last_stages_draft_pool(self):
+        """The final stage may be the only stage that loads a draft sidecar."""
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.pp_rank = 0
+        linker.stats = {"lookup": 0}
+        kv = PoolName.KV
+        draft = PoolName.DRAFT
+        linker.pp_stage_suffixes = [
+            {kv: (kv, "pp0_target")},
+            {kv: (kv, "pp1_target"), draft: (kv, "pp1_draft_v2")},
+        ]
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers: transfers
+        )
+        store = linker.storage = object.__new__(MooncakeStore)
+        store.unified_suffixes = store.config_prefix = None
+        store.registered_pools = {kv: object.__new__(DevicePoolEntry)}
+        stored = {f"p{i}_pp{stage}_target_k" for stage in (0, 1) for i in (0, 1)}
+        stored.update({"p0_pp1_draft_v1_draft", "p1_pp1_draft_v1_draft"})
+        store._batch_exist = lambda keys: [int(key in stored) for key in keys]
+        transfers = [PoolTransfer(name=kv, keys=["p0", "p1"])]
+        self.assertEqual(linker.lookup("rid", transfers), [])
+        stored.add("p0_pp1_draft_v2_draft")
+        self.assertEqual(linker.lookup("rid", transfers), [1])
+        stored.add("p1_pp1_draft_v2_draft")
+        self.assertEqual(linker.lookup("rid", transfers), [1, 2])
+
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())

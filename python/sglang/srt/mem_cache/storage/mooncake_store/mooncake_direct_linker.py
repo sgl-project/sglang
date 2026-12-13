@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -269,11 +270,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pp_rank = params.pp_rank
         local_suffixes = {
-            name: f"{self.storage.pool_suffixes.get(name, storage_suffix)}_"
-            f"{pool.key_tag}"
+            name: (
+                pool.indices_from_pool,
+                f"{self.storage.pool_suffixes.get(name, storage_suffix)}_{pool.key_tag}",
+            )
             for name, pool in self.pools.items()
         }
-        # PP0 probes every stage's keys, so it records each stage's suffixes.
+        # A physical pool (e.g. the last stage's draft) can be absent on PP0.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
@@ -409,18 +412,29 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         keys: list[str] = []
         plans = []
         for index, (rid, transfers) in enumerate(requests):
-            expanded = self.pool_group.resolve_transfers(transfers)
-            kv = next(
-                transfer for transfer in transfers if transfer.name == PoolName.KV
-            )
-            page_keys = list(kv.keys)
-            if not expanded or not page_keys:
+            sources = {t.name: t for t in transfers if t.keys}
+            if PoolName.KV not in sources or any(
+                source not in sources
+                for stage in self.pp_stage_suffixes
+                for source, _ in stage.values()
+            ):
                 continue
+            page_keys = list(sources[PoolName.KV].keys)
             rows = []
             for stage_suffixes in self.pp_stage_suffixes:
-                for transfer in expanded:
+                for name, (source, suffix) in stage_suffixes.items():
+                    logical = sources[source]
+                    transfer = replace(
+                        logical,
+                        name=name,
+                        hit_policy=(
+                            PoolHitPolicy.ALL_PAGES
+                            if source == PoolName.KV
+                            else logical.hit_policy
+                        ),
+                    )
                     component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        page_keys, transfer, stage_suffixes[transfer.name]
+                        page_keys, transfer, suffix
                     )
                     rows.append((transfer, len(keys)))
                     keys.extend(self.storage._tag_keys(component_keys))
