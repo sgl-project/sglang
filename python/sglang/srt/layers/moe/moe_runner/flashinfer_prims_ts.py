@@ -14,6 +14,10 @@ the shuffled MajorK layout the TRT-LLM-gen MoE kernels read
 
 from __future__ import annotations
 
+import functools
+import logging
+import math
+
 import torch
 from torch.nn import Module
 
@@ -27,6 +31,8 @@ from sglang.srt.layers.moe.moe_runner.base import (
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import get_activation_type
 from sglang.srt.layers.moe.token_dispatcher.base import PermutedRoutes
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+
+logger = logging.getLogger(__name__)
 
 # Autotune bucket ceiling. All-reduce EP rows: the batch's tokens, at most a
 # 16384-token chunk.
@@ -81,6 +87,7 @@ def fused_experts_none_prims_ts(
     """All-reduce EP: every rank holds all tokens, runs the routes to its local
     experts and leaves the cross-rank sum to the model's all-reduce."""
     _check_supported(quant_info, runner_config)
+    _install_ep_default_tile()
     activation_type = get_activation_type(
         runner_config.activation, is_gated=runner_config.is_gated
     )
@@ -239,6 +246,75 @@ def _run_prims_ts(
         ),
     )
     return rows, route_rows
+
+
+@functools.cache
+def _install_ep_default_tile() -> None:
+    """Under expert parallelism, make the untuned Prims-TS MoE default tile cover
+    the busy experts, as docker/ergo/flashinfer patch 0002 does in FlashInfer.
+
+    FlashInfer 0.7.7 picks the smallest tile that covers the average rows per
+    local expert. Per-expert row counts are roughly Poisson(avg), so that tile
+    still splits about half of the experts into two token tiles and reads their
+    weights twice; the patched default covers avg + 3 * sqrt(avg) rows. Replaces
+    config_mapper._default_tile_n (read only through the module's globals:
+    _parse_tactic for untuned tactics) on FlashInfer 0.7.7 only; a FlashInfer
+    that already carries the patch is left as is.
+    """
+    import flashinfer
+    from flashinfer.prims_ts.moe import config_mapper
+    from packaging.version import Version
+
+    stock = config_mapper._default_tile_n
+    if "sqrt" in stock.__code__.co_names:
+        return  # Patch 0002 is in this FlashInfer.
+    if Version(flashinfer.__version__).base_version != "0.7.7":
+        logger.warning(
+            "flashinfer_prims_ts: the EP default-tile override is written for "
+            "FlashInfer 0.7.7, not %s; keeping FlashInfer's default tile.",
+            flashinfer.__version__,
+        )
+        return
+
+    def _default_tile_n(
+        *,
+        num_tokens,
+        top_k,
+        num_local_experts,
+        num_experts=None,
+        supported_tiles=config_mapper.SUPPORTED_BF16_TILE_N,
+    ) -> int:
+        expert_parallel = config_mapper._is_expert_parallel(
+            num_local_experts, num_experts
+        )
+        if num_tokens is None or top_k is None or not expert_parallel:
+            return stock(
+                num_tokens=num_tokens,
+                top_k=top_k,
+                num_local_experts=num_local_experts,
+                num_experts=num_experts,
+                supported_tiles=supported_tiles,
+            )
+        selected = config_mapper._selected_tile_ns(
+            num_tokens=num_tokens,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            num_experts=num_experts,
+            supported_tiles=supported_tiles,
+        )
+        avg = config_mapper._avg_tokens_per_expert(
+            num_tokens=num_tokens,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            num_experts=num_experts,
+        )
+        covered_rows = avg + 3.0 * math.sqrt(avg)
+        for tile in selected:
+            if tile >= covered_rows:
+                return tile
+        return selected[-1]
+
+    config_mapper._default_tile_n = _default_tile_n
 
 
 def _untuned_default_tile(num_tokens: int, top_k: int, quant_info) -> int:
