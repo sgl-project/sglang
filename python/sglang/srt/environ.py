@@ -697,6 +697,13 @@ class Envs:
     # before it. Same Gumbel noise per global token id; the shard GEMM's sum order
     # may differ from the full-vocab one in the last bf16 bit of the bias.
     SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT = EnvBool(False)
+    # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT on a vanilla markov head: each
+    # draft step is one kernel (resolve the previous token from the exchanged
+    # candidates, its w1 row, the w2-shard bias GEMV, add, round, keep and select)
+    # plus the candidate exchange, instead of five kernels. Changes draft numerics:
+    # the in-kernel bias GEMV sums in another order than cuBLAS (last bf16 bit of
+    # a bias), which can move a near-tie draft token.
+    SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP = EnvBool(False)
     # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: row capacity of the NVLink pull
     # output of the draft's vocab gather (the kept step logits, bs * gamma rows). 0
     # keeps the default (max_running_requests rows), which sends B >= 3 blocks to the
