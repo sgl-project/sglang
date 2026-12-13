@@ -60,7 +60,12 @@ class Apertus2509Detector(BaseFormatDetector):
                 normal_parts.append(tool_part)
                 break
 
-            if (suffix_pos := tool_part.find(self.suffix, json_end)) == -1:
+            if (suffix_pos := tool_part.find(self.suffix, json_end)) != -1:
+                block_end = suffix_pos + len(self.suffix)
+            elif not tool_part[json_end:].strip():
+                # <|tools_suffix|> is an EOS token, so a stopped output ends without it.
+                block_end = len(tool_part)
+            else:
                 normal_parts.append(tool_part)
                 break
 
@@ -70,7 +75,7 @@ class Apertus2509Detector(BaseFormatDetector):
                 )
             )
 
-            cursor = start + suffix_pos + len(self.suffix)
+            cursor = start + block_end
 
         return StreamingParseResult(
             normal_text="".join(normal_parts).strip(), calls=calls
@@ -198,6 +203,13 @@ class Apertus2509Detector(BaseFormatDetector):
                 return StreamingParseResult(normal_text=out_normal, calls=out_calls)
 
             continue
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        # <|tools_suffix|> is an EOS token, so a stopped stream ends without it.
+        parsed_arr, json_end = self._try_parse_json_array(self._buffer)
+        if parsed_arr is not None and not self._buffer[json_end:].strip():
+            return self.parse_streaming_increment(self.suffix, tools)
+        return StreamingParseResult()
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
