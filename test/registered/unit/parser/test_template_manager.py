@@ -851,6 +851,32 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
         self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
+    def test_dict_chat_template_selects_named_template(self):
+        # A tokenizer with named templates exposes chat_template as a dict;
+        # detection must run on the selected template string, not the dict.
+        for name, templates in (
+            (
+                "tool_use",
+                {"default": "unrecognized", "tool_use": self.qwen3_template},
+            ),
+            (None, {"default": self.qwen3_template, "tool_use": "unrecognized"}),
+        ):
+            with self.subTest(hf_chat_template_name=name):
+                args = ServerArgs(
+                    model_path="dummy",
+                    reasoning_parser="auto",
+                    tool_call_parser="auto",
+                    trust_remote_code=False,
+                    hf_chat_template_name=name,
+                )
+                tokenizer = _DummyTokenizer([], chat_template=templates)
+
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
+
+                self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+                self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
     def test_uses_runtime_tokenizer_configuration(self):
         args = ServerArgs(
             model_path="weights-path",

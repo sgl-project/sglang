@@ -1191,6 +1191,15 @@ def resolve_auto_parsers(server_args) -> None:
     template = explicit_jinja_template
     if template is None and tokenizer is not None:
         template = getattr(tokenizer, "chat_template", None)
+        if isinstance(template, dict):
+            # Named Hugging Face templates: detect from the template that
+            # will render, mirroring TemplateManager._select_named_template.
+            name = getattr(cfg, "hf_chat_template_name", None)
+            template = (
+                template[name]
+                if name in template
+                else next(iter(template.values()), None)
+            )
 
     # A Python chat template replacing the checkpoint's renders this model's
     # prompts, so its declared parsers decide; the Jinja source is not consulted.
