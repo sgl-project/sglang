@@ -133,12 +133,18 @@ def _full_attn_kv_split_sm_count(
     num_kv_heads: int,
     device_sm_count: int,
     max_split_ctas: int,
+    exact: bool = False,
 ) -> Optional[int]:
     """The SM count that makes trtllm-gen split each (request, KV head) into
     ``splits`` CTAs, capped at ``max_split_ctas`` CTAs in total; None where
-    FlashInfer's own choice, max(1, sm_count // (batch * kv_heads)), is as high."""
+    FlashInfer's own choice, max(1, sm_count // (batch * kv_heads)), is as high
+    (``exact``: None only where it is equal; fewer splits are applied too)."""
     base_ctas = batch_size * num_kv_heads
     splits = min(splits, max_split_ctas // base_ctas)
+    if exact:
+        if splits < 1 or max(1, device_sm_count // base_ctas) == splits:
+            return None
+        return splits * base_ctas
     if splits < 2 or device_sm_count // base_ctas >= splits:
         return None
     return splits * base_ctas
@@ -253,6 +259,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     swa_data_type: Optional[torch.dtype] = None
     _pf_sm_count: Optional[int] = None
     _encoder_verify_kv_splits: int = 0
+    _full_attn_kv_splits_exact: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -510,6 +517,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
+        self._full_attn_kv_splits_exact = (
+            envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_EXACT.get()
+        )
         # Draft (ENCODER_ONLY) verify rows: the same mechanism, separate knob.
         self._encoder_verify_kv_splits = (
             0
@@ -644,7 +654,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             print_info_once(
                 f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
                 f"splits per (request, KV head) at batch >= "
-                f"{self._full_attn_kv_split_min_bs}."
+                f"{self._full_attn_kv_split_min_bs}"
+                + (
+                    " (exact: also below FlashInfer's choice)."
+                    if self._full_attn_kv_splits_exact
+                    else "."
+                )
             )
         if self._encoder_verify_kv_splits > 1:
             print_info_once(
@@ -664,8 +679,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """The SM-count scope of one trtllm-gen decode call under
         SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS (or, with ``splits``/``min_bs``, another
         knob's split count); a no-op on sliding-window layers."""
+        exact = False
         if splits is None:
             splits = self._full_attn_kv_splits
+            exact = self._full_attn_kv_splits_exact
         if splits < 2 or window_left >= 0:
             return contextlib.nullcontext()
         if min_bs is None:
@@ -679,6 +696,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
             max_split_ctas=self._full_attn_kv_split_max_ctas,
+            exact=exact,
         )
         if sm_count is None:
             return contextlib.nullcontext()

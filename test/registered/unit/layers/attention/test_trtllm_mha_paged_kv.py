@@ -379,6 +379,29 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
             self.SMS,
         )
 
+    def test_exact_also_applies_fewer_splits_than_flashinfer_picks(self):
+        # SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_EXACT: at bs 1 FlashInfer picks
+        # 148 // 4 = 37 splits; exact 8 goes below it, equal stays unscoped.
+        sm_count = trtllm_mha_backend._full_attn_kv_split_sm_count
+        common = dict(
+            batch_size=1,
+            num_kv_heads=self.KV_HEADS,
+            device_sm_count=self.SMS,
+            max_split_ctas=1 << 20,
+        )
+        self.assertIsNone(sm_count(splits=8, **common))
+        self.assertEqual(sm_count(splits=8, exact=True, **common), 8 * self.KV_HEADS)
+        self.assertIsNone(sm_count(splits=37, exact=True, **common))
+        backend = self._backend(min_bs=1)
+        backend._full_attn_kv_splits_exact = True
+        decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
+        with self._flashinfer(decode):
+            with backend._full_attn_kv_split_scope(
+                window_left=-1, batch_size=1, kv_cache=self._kv_cache()
+            ):
+                seen = decode.get_device_sm_count(None)
+        self.assertEqual(seen, self.SPLITS * self.KV_HEADS)
+
     def test_encoder_verify_splits_use_their_own_count_at_any_batch(self):
         # SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS passes its own split count
         # and min_bs 1, with FULL_ATTN_KV_SPLITS off: bs 8 is under MIN_BS 12.

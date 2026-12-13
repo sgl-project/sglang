@@ -1663,6 +1663,11 @@ class Envs:
     # verify), at batch sizes >= MIN_BS. FlashInfer stops splitting once
     # batch * kv_heads exceeds half the SMs. 0 keeps FlashInfer's choice.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS = EnvInt(0)
+    # With SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS: apply that split count exactly, also
+    # when it is below FlashInfer's own sm_count // (batch * kv_heads) (fewer, longer
+    # splits: less partial/reduction traffic). VR L0 at batch 1, q_len 8, 1 KV head per
+    # rank: 106 splits beat FlashInfer's 212 at 100K-800K context. Off = raise only.
+    SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_EXACT = EnvBool(False)
     # Measured with 4 KV heads per rank on one GPU type; re-tune elsewhere.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS = EnvInt(12)
     # Same KV split for the ENCODER_ONLY target-verify call (the DSPARK/DFLASH draft's
