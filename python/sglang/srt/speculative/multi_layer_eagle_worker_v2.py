@@ -14,10 +14,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -57,6 +58,7 @@ from sglang.srt.speculative.eagle_info import (
     EagleVerifyInput,
 )
 from sglang.srt.speculative.eagle_utils import (
+    chunked_prefill_tail_tokens,
     default_tree_mask_mode,
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
@@ -235,8 +237,29 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         ):
             super().init_cuda_graphs()
 
+        for runner in self.draft_runner_list:
+            if (c := runner.canary_manager) is not None:
+                c.mark_init_finished()
+
     def mtp_model_runner(self, step: int):
         return self.draft_runner_list[step]
+
+    @contextlib.contextmanager
+    def _draft_canary_ctx(
+        self, forward_batch: ForwardBatch, *, steps: Sequence[int]
+    ) -> Iterator[None]:
+        # Each step's runner checks its own pool with its own canary manager.
+        with contextlib.ExitStack() as stack:
+            for step in steps:
+                if (c := self.draft_runner_list[step].canary_manager) is not None:
+                    stack.enter_context(
+                        c.with_ops_outside_graph(
+                            single_forward_indices=[0],
+                            maybe_inaccurate_forward_batch=forward_batch,
+                        )
+                    )
+                    stack.enter_context(c.with_active_single_forward_manager(0))
+            yield
 
     def _init_boundary_kv_fix_state(self):
         """Boundary-KV fix state: stash + widened draft-extend front. Chain topk=1 only."""
@@ -667,14 +690,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
 
         self._apply_deferred_mamba_init_to_draft_pools(forward_batch)
 
-        # Construct input_ids
-        # TODO: same chunked-prefill chain divergence as PR #26329.
+        # Construct input_ids. A non-final chunk's rows read the prompt tokens
+        # past its end, not the target's sample nor the draft's guesses, as
+        # EAGLE's since PR #26329: no later chunk writes those rows again.
         if not batch.forward_mode.is_idle():
             rotate_input_ids(
                 forward_batch.input_ids,
                 forward_batch.extend_start_loc,
                 forward_batch.extend_seq_lens,
-                next_token_ids,
+                chunked_prefill_tail_tokens(batch, next_token_ids, ahead=0),
             )
 
         self._seed_boundary_kv_stash(forward_batch, target_hidden_states)
@@ -692,9 +716,10 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             # DP/MLP-sync padding mutates ForwardBatch fields in place. Keep
             # those per-runner mutations from leaking into the next MTP step.
             step_forward_batch = replace(forward_batch)
-            output: ModelRunnerOutput = self.draft_runner_list[step].forward(
-                step_forward_batch
-            )
+            with self._draft_canary_ctx(step_forward_batch, steps=[step]):
+                output: ModelRunnerOutput = self.draft_runner_list[step].forward(
+                    step_forward_batch
+                )
             maybe_detect_nan(
                 output.logits_output.next_token_logits,
                 f"draft_extend_for_prefill step {step}",
@@ -737,7 +762,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.input_ids,
                     forward_batch.extend_start_loc,
                     forward_batch.extend_seq_lens,
-                    topk_index,
+                    chunked_prefill_tail_tokens(batch, topk_index, ahead=step + 1),
                 )
 
         next_draft_input = EagleDraftInput(
@@ -767,9 +792,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             "Draft graphs require initialized attention backends"
         )
         target_graph = self.target_worker.model_runner.decode_cuda_graph_runner
+        # Staging hands the target's read-done event out as the last fence, but
+        # each draft step's KV canary reads the request table in its draft extend.
+        canary_on = any(
+            runner.canary_manager is not None
+            for runner in (self.target_worker.model_runner, *self.draft_runner_list)
+        )
         # In-graph mapping reads still require the final draft fence.
         if (
-            batch.forward_mode.is_idle()
+            canary_on
+            or batch.forward_mode.is_idle()
             or getattr(target_graph, "in_graph_metadata_prep_done", None) is None
             or not all(
                 b.supports_draft_extend_metadata_staging
@@ -900,7 +932,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         if can_run_decode_cuda_graph:
             # Graph replay bypasses ModelRunner.forward, which emits the
             # step[...] trace span for every other phase; emit it here.
-            with forward_nvtx_range(build_step_span_name(forward_batch)):
+            # Every step's bracket spans the loop: the single-CG runner replays
+            # all steps at step 0.
+            with (
+                forward_nvtx_range(build_step_span_name(forward_batch)),
+                self._draft_canary_ctx(
+                    forward_batch, steps=range(self.speculative_num_steps)
+                ),
+            ):
                 cgr = self.cuda_graph_runner_for_draft_extend
                 # Populate the single shared buffer set once; each step replays
                 # against it and the chain is advanced in place between steps.
@@ -995,9 +1034,10 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_runner_list[step].attn_backend.init_forward_metadata(
                         forward_batch
                     )
-                draft_logits_output = self.draft_runner_list[step].forward(
-                    forward_batch
-                )
+                with self._draft_canary_ctx(forward_batch, steps=[step]):
+                    draft_logits_output = self.draft_runner_list[step].forward(
+                        forward_batch
+                    )
                 if prune_logits:
                     logits_sel = draft_logits_output.logits_output.next_token_logits
                 else:

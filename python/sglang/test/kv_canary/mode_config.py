@@ -26,6 +26,15 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
     "dsv4": _ModeConfig(
         model_path="deepseek-ai/DeepSeek-V4-Flash",
     ),
+    # Hybrid linear pools: labels cover the full-attention layers' KV, MHA here.
+    "hybrid_linear": _ModeConfig(
+        model_path="yujiepan/qwen3.5-tiny-random",
+    ),
+    # ... and MLA latent rows here.
+    "hybrid_linear_mla": _ModeConfig(
+        model_path="yujiepan/kimi-linear-tiny-random",
+        server_args=("--trust-remote-code",),
+    ),
     "eagle": _ModeConfig(
         model_path=DEFAULT_TARGET_MODEL_EAGLE,
         server_args=(
@@ -46,6 +55,23 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
             # trips the verify-logits NaN assert.
             "--dtype",
             "bfloat16",
+        ),
+    ),
+    # An ungated target with a public EAGLE3 draft, which reads the target's
+    # hidden states from three of its layers.
+    "eagle3": _ModeConfig(
+        model_path="Qwen/Qwen3-1.7B",
+        server_args=(
+            "--speculative-algorithm",
+            "EAGLE3",
+            "--speculative-draft-model-path",
+            "AngelSlim/Qwen3-1.7B_eagle3",
+            "--speculative-num-steps",
+            "3",
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            "4",
         ),
     ),
 }

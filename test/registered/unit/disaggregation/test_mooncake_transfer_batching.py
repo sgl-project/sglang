@@ -857,6 +857,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             mooncake_session_id="peer",
             dst_device_kv_indices=None,
             dst_kv_indices=[10],
+            dst_state_indices=[],
         )
         registration = SimpleNamespace(
             requires_dcp_relayout=False,
@@ -893,7 +894,11 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+        for name in (
+            "_add_staging_outstanding",
+            "_pop_staging_outstanding",
+            "_last_chunk_window_refusal",
+        ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 

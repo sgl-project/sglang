@@ -10,6 +10,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include "canary_common.cuh"
+#include "canary_label_rows.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -20,9 +21,8 @@ constexpr uint32_t kVerifyBlockSize = 512;
 constexpr uint32_t kPersistentBlocks = 64;
 
 struct VerifyKernelParams {
-  // Canary buffer this launch verifies. Read-only.
-  const uint8_t* canary_buf;
-  int64_t slot_stride_bytes;
+  // Label rows this launch verifies. Read-only.
+  LabelRows labels;
 
   // Plan tensors.
   const int64_t* verify_slot_indices;
@@ -46,7 +46,13 @@ struct VerifyKernelParams {
   RealKvHashMode real_kv_hash_mode;
 };
 
-template <bool CHECK_VERIFY_EXPECTED_TOKEN>
+// CHECK_FINGERPRINT: compare each row's fingerprint with its bytes. Off for the head
+// pass, which runs before this forward's tail seals the rows it stamped.
+// SKIP_UNKNOWN_STORED_TOKEN: a row whose label records its token as unknown is not
+// compared with the request's token. Only a manager whose rows can hold its draft's
+// own guesses (multi-layer EAGLE's later steps) labels rows so; everywhere else an
+// unknown stored token against a known expected one is a mismatch.
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool SKIP_UNKNOWN_STORED_TOKEN>
 __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t stride = gridDim.x * blockDim.x;
@@ -73,41 +79,51 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       expected_input_id = p.verify_expected_tokens[entry_idx];
     }
 
-    if (slot_idx == kTokenToKvSlotPadding) {
+    // A required row the plan could not resolve: nothing to read, so report it.
+    // Every other row, the padding row 0 included, is checked.
+    if (slot_idx == kUnboundRow) {
+      record_violation(
+          p.violation_sink,
+          ViolationRow{
+              /* slot_idx = */ slot_idx,
+              /* position = */ expected_position,
+              /* stored_token = */ -1,
+              /* expected_token = */ expected_input_id,
+              /* stored_chain_hash = */ 0,
+              /* expected_aux = */ prev_slot_idx,
+              /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kVerifyRowUnbound),
+          });
       continue;
     }
 
-    const int64_t stored_token = canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldToken);
-    const int64_t stored_position =
-        canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldPosition);
-    const int64_t stored_chain_hash =
-        canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldPrevHash);
-    const int64_t stored_real_kv_hash =
-        canary_load_field(p.canary_buf, slot_idx, p.slot_stride_bytes, kCanaryFieldRealKvHash);
+    const int64_t stored_token = canary_load_field<PAGED>(p.labels, slot_idx, kCanaryFieldToken);
+    const int64_t stored_position = canary_load_field<PAGED>(p.labels, slot_idx, kCanaryFieldPosition);
+    const int64_t stored_chain_hash = canary_load_field<PAGED>(p.labels, slot_idx, kCanaryFieldPrevHash);
 
     const bool prev_reachable = (prev_slot_idx != kTokenToKvSlotPadding);
     const int64_t expected_chain_hash =
-        prev_reachable ? static_cast<int64_t>(compute_slot_hash(p.canary_buf, p.slot_stride_bytes, prev_slot_idx))
-                       : stored_chain_hash;
-
-    const uint64_t expected_real_kv_hash_u64 =
-        real_kv_fold_sources(p.sources, p.num_sources, slot_idx, p.real_kv_hash_mode);
-    const int64_t expected_real_kv_hash = static_cast<int64_t>(expected_real_kv_hash_u64);
+        prev_reachable ? static_cast<int64_t>(compute_slot_hash<PAGED>(p.labels, prev_slot_idx)) : stored_chain_hash;
 
     FailReason fail_reason_bits{};
     if (prev_reachable && stored_chain_hash != expected_chain_hash) {
       fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
     }
     if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {
-      if (expected_input_id != -1 && stored_token != expected_input_id) {
+      const bool guessed = SKIP_UNKNOWN_STORED_TOKEN && stored_token == kUnknownToken;
+      if (expected_input_id != kUnknownToken && !guessed && stored_token != expected_input_id) {
         fail_reason_bits |= FailReason::kVerifyTokenMismatch;
       }
     }
     if (stored_position != expected_position) {
       fail_reason_bits |= FailReason::kVerifyPositionMismatch;
     }
-    if (stored_real_kv_hash != expected_real_kv_hash) {
-      fail_reason_bits |= FailReason::kVerifyRealKvHashMismatch;
+    if constexpr (CHECK_FINGERPRINT) {
+      const int64_t stored_real_kv_hash = canary_load_field<PAGED>(p.labels, slot_idx, kCanaryFieldRealKvHash);
+      const int64_t expected_real_kv_hash =
+          static_cast<int64_t>(real_kv_fold_sources(p.sources, p.num_sources, slot_idx, p.real_kv_hash_mode));
+      if (stored_real_kv_hash != expected_real_kv_hash) {
+        fail_reason_bits |= FailReason::kVerifyRealKvHashMismatch;
+      }
     }
 
     if (fail_reason_bits != FailReason{}) {
@@ -141,12 +157,12 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
 //
 // ABI notes:
 // - real_kv_buf_0 .. real_kv_buf_3 are 4 fixed uint8 tensor slots. Unused slots are dummy 1-byte tensors;
-//   the host wrapper sets real_kv_source_params[s, 2] (read_bytes) = 0 for them.
-// - real_kv_source_params is a CPU int32 tensor of shape [kMaxRealKvSources, 3]: per-source (page_size,
-//   num_bytes_per_token, read_bytes). Lives on CPU because the host wrapper materializes it from a tuple
-//   of Python dataclasses.
+//   the host wrapper leaves their parameters zero.
+// - real_kv_source_params is a CPU int32 tensor of shape [kMaxRealKvSources, kRealKvSourceFieldsPerEntry]:
+//   per-source (page_size, num_bytes_per_token, read_bytes, num_segments, segment_stride_bytes). Lives on
+//   CPU because the host wrapper materializes it from a tuple of Python dataclasses.
 // - num_sources is passed as int64 (tvm-ffi scalar convention) but always in [0, kMaxRealKvSources].
-template <bool CHECK_VERIFY_EXPECTED_TOKEN>
+template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED, bool CHECK_FINGERPRINT, bool SKIP_UNKNOWN_STORED_TOKEN>
 struct CanaryVerifyKernel {
   static void
   run(tvm::ffi::TensorView canary_buf,
@@ -170,13 +186,11 @@ struct CanaryVerifyKernel {
       int64_t real_kv_hash_mode) {
     using namespace host;
 
-    SymbolicSize N_slots = {"num_canary_slots"};
-    SymbolicSize N_stride = {"slot_stride_bytes"};
     SymbolicSize N_verify = {"verify_capacity"};
     SymbolicDevice device_;
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N_slots, N_stride}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(canary_buf);
+    const LabelRows labels = match_label_rows<PAGED>(canary_buf, device_);
 
     TensorMatcher({N_verify})
         .with_dtype<int64_t>()
@@ -235,17 +249,10 @@ struct CanaryVerifyKernel {
         .with_device<kDLCPU>()
         .verify(real_kv_source_params);
 
-    const int64_t slot_stride_bytes = N_stride.unwrap();
     const int32_t verify_capacity = static_cast<int32_t>(N_verify.unwrap());
     const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
     const DLDevice device = device_.unwrap();
 
-    RuntimeCheck(
-        slot_stride_bytes >= static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-        "canary_verify: slot_stride_bytes must hold at least ",
-        static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-        " bytes per slot, got ",
-        slot_stride_bytes);
     RuntimeCheck(
         num_sources >= 0 && num_sources <= static_cast<int64_t>(kMaxRealKvSources),
         "canary_verify: num_sources must be in [0, ",
@@ -254,8 +261,7 @@ struct CanaryVerifyKernel {
         num_sources);
 
     VerifyKernelParams p{};
-    p.canary_buf = static_cast<const uint8_t*>(canary_buf.data_ptr());
-    p.slot_stride_bytes = slot_stride_bytes;
+    p.labels = labels;
     p.verify_slot_indices = static_cast<const int64_t*>(verify_slot_indices.data_ptr());
     p.verify_expected_tokens = static_cast<const int64_t*>(verify_expected_tokens.data_ptr());
     p.verify_expected_positions = static_cast<const int64_t*>(verify_expected_positions.data_ptr());
@@ -274,17 +280,21 @@ struct CanaryVerifyKernel {
     const int32_t* params = static_cast<const int32_t*>(real_kv_source_params.data_ptr());
     tvm::ffi::TensorView source_bufs[kMaxRealKvSources] = {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3};
     for (int s = 0; s < kMaxRealKvSources; ++s) {
+      const int32_t* source_params = params + s * kRealKvSourceFieldsPerEntry;
       p.sources[s].tensor = static_cast<const uint8_t*>(source_bufs[s].data_ptr());
-      p.sources[s].row_stride_bytes = static_cast<int32_t>(source_bufs[s].stride(0));
-      p.sources[s].page_size = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldPageSize];
-      p.sources[s].num_bytes_per_token = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldNumBytesPerToken];
-      p.sources[s].read_bytes = params[s * kRealKvSourceFieldsPerEntry + kRealKvSourceFieldReadBytes];
+      p.sources[s].row_stride_bytes = source_bufs[s].stride(0);
+      p.sources[s].segment_stride_bytes = source_params[kRealKvSourceFieldSegmentStrideBytes];
+      p.sources[s].page_size = source_params[kRealKvSourceFieldPageSize];
+      p.sources[s].num_bytes_per_token = source_params[kRealKvSourceFieldNumBytesPerToken];
+      p.sources[s].read_bytes = source_params[kRealKvSourceFieldReadBytes];
+      p.sources[s].num_segments = source_params[kRealKvSourceFieldNumSegments];
     }
     p.num_sources = static_cast<int32_t>(num_sources);
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
 
     const uint32_t grid = kPersistentBlocks;
-    LaunchKernel(grid, kVerifyBlockSize, device)(canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN>, p);
+    LaunchKernel(grid, kVerifyBlockSize, device)(
+        canary_verify_kernel<CHECK_VERIFY_EXPECTED_TOKEN, PAGED, CHECK_FINGERPRINT, SKIP_UNKNOWN_STORED_TOKEN>, p);
   }
 };
 

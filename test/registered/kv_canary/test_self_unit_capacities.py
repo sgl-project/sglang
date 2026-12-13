@@ -1,24 +1,52 @@
 from __future__ import annotations
 
+import dataclasses
 import unittest
 
+import msgspec
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.srt.kv_canary.capacities import (
+    CanaryLaunchCapacities,
+    fixed_canary_bytes,
+    pool_proportional_bytes,
+)
+from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.pool_patcher.buffer_alloc import alloc_canary_buf
+from sglang.srt.kv_canary.single_forward_manager.data import (
+    ForwardWorkspace,
+    PostOpsInsideGraphOutputBuffer,
+)
+from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.sweep_plan_builder import SweepWorkspace
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.phase_checker import SimplePhaseChecker
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def make_base_config() -> CanaryConfig:
+    """The kv-canary fixtures' base configuration, built here: the fixtures
+    module picks an accelerator when it is imported, and this file runs on CPU
+    runners, which have none."""
+    return CanaryConfig(
+        mode=CanaryMode.RAISE,
+        ring_capacity=1024,
+        sweep_interval=0,
+        real_kv_hash_mode=RealKvHashMode.NONE,
+        enable_write_input_assert=False,
+        enable_verify_token_assert=True,
+        stats_print_every_n_steps=100,
+    )
 
 
 class TestComputeLaunchCapacities(CustomTestCase):
@@ -29,6 +57,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
         max_seq_len: int,
         max_total_num_tokens: int | None = None,
         speculative_num_draft_tokens: int | None = 0,
+        req_pool_size: int | None = None,
     ) -> CanaryLaunchCapacities:
         """`from_args` reads the published configuration, so publish one.
 
@@ -49,50 +78,123 @@ class TestComputeLaunchCapacities(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         return CanaryLaunchCapacities.from_args(
-            req_to_token_pool_size=max_bs,
+            req_to_token_pool_size=max_bs if req_pool_size is None else req_pool_size,
             max_seq_len_per_req=max_seq_len,
             pool_slot_count=max_total_num_tokens,
         )
 
-    def test_workspace_matches_allocated_tensors(self) -> None:
+    def test_the_reserved_bytes_match_what_install_allocates(self) -> None:
+        """The pool is sized with room for everything the canary allocates
+        beside it: each band's label rows with their padding page and its
+        verify plan, which grow with the pool, and each manager's workspace and
+        device state, the expected-token table included when the token check is
+        on. Each draft pool has its own canary manager, so multi-layer EAGLE's
+        steps each bring one, each with its token table. A field
+        added to any of them without its count would leave the canary to run
+        out of memory beside a full pool."""
         device = torch.device("cpu")
-        for slots, requests, entries, groups in ((1, 1, 1, 1), (1024, 8, 128, 3)):
-            with self.subTest(slots=slots, groups=groups):
-                capacities = CanaryLaunchCapacities(
-                    per_forward_verify_capacity=3 * slots,
-                    per_forward_write_req_capacity=requests,
-                    per_forward_write_entry_capacity=entries,
+        page_size, slots, req_rows, row_width = 4, 64, 6, 16
+        for window_slots, num_draft_pools, token_check, sweep in (
+            (0, 0, False, False),
+            (0, 0, True, False),
+            (32, 1, True, True),
+            (0, 3, True, False),
+        ):
+            with self.subTest(
+                window_slots=window_slots,
+                num_draft_pools=num_draft_pools,
+                token_check=token_check,
+                sweep=sweep,
+            ):
+                config = dataclasses.replace(
+                    make_base_config(),
+                    enable_verify_token_assert=token_check,
+                    sweep_interval=4 if sweep else 0,
                 )
-                verify = VerifyPlan.allocate(verify_capacity=3 * slots, device=device)
-                write = WritePlan.allocate(write_req_capacity=requests, device=device)
-                expected = ExpectedInputs.allocate(capacity=entries, device=device)
-                plan = PlanInput.allocate(bs_capacity=requests, device=device)
-                group_tensors = (
-                    verify.verify_slot_indices,
-                    verify.verify_expected_tokens,
-                    verify.verify_expected_positions,
-                    verify.verify_prev_slot_indices,
-                    verify.verify_num_valid,
-                    verify.enable,
-                    write.write_offsets,
-                    write.write_seed_slot_indices,
-                    write.write_num_valid_reqs,
+                capacities = self._from_args(
+                    max_bs=4,
+                    max_seq_len=row_width,
+                    max_total_num_tokens=slots,
+                    req_pool_size=req_rows,
                 )
-                shared_tensors = (
-                    expected.tokens,
-                    expected.positions,
-                    plan.req_pool_indices,
-                    plan.prefix_lens,
-                    plan.extend_seq_lens,
-                    plan.req_to_verify_expected_tokens_valid_lens,
+                # (band slots, token check) per manager: the target's bands,
+                # then each draft pool's one, as install_canary sets them up.
+                managers = [([slots] + ([window_slots] if window_slots else []), True)]
+                managers += [([slots], True) for _ in range(num_draft_pools)]
+                allocated = 0
+                for band_slots, manager_token_check in managers:
+                    workspace = ForwardWorkspace.allocate(
+                        num_bands=len(band_slots),
+                        verify_capacity=capacities.per_forward_verify_capacity,
+                        write_req_capacity=capacities.per_forward_write_req_capacity,
+                        write_entry_capacity=capacities.per_forward_write_entry_capacity,
+                        device=device,
+                    )
+                    state = CanaryDeviceState.allocate(
+                        config=dataclasses.replace(
+                            config,
+                            enable_verify_token_assert=token_check
+                            and manager_token_check,
+                        ),
+                        device=device,
+                        num_tags=len(CanaryLaunchTag),
+                        req_to_token_alloc_size=req_rows + 1,
+                        req_to_token_row_width=row_width,
+                    )
+                    labels = [
+                        alloc_canary_buf(num_slots=n + page_size, device=device)
+                        for n in band_slots
+                    ]
+                    # The one single-forward manager of a runner without draft steps.
+                    output = PostOpsInsideGraphOutputBuffer.allocate(
+                        num_kernel_tags=len(CanaryLaunchTag),
+                        num_slot_tags=len(CanaryLaunchTag),
+                        swa_verify_total_count_shape=None,
+                        device=device,
+                    )
+                    checker = SimplePhaseChecker(initial_phase=0, device=device)
+                    allocated += _nbytes((workspace, state, labels, output))
+                    allocated += _nbytes(list(vars(checker).values()))
+                if sweep:
+                    # The target's, at its largest chunk: a pool past 65,536 slots.
+                    allocated += _nbytes(
+                        SweepWorkspace.allocate(
+                            num_bands=len(managers[0][0]),
+                            chunk_rows=1 << 16,
+                            device=device,
+                        )
+                    )
+                reserved = pool_proportional_bytes(
+                    full_slots=slots,
+                    window_slots=window_slots,
+                    num_draft_pools=num_draft_pools,
+                    page_size=page_size,
+                ) + fixed_canary_bytes(
+                    config=config,
+                    num_target_bands=len(managers[0][0]),
+                    num_draft_pools=num_draft_pools,
+                    req_pool_size=req_rows,
+                    req_to_token_rows=req_rows + 1,
+                    req_to_token_row_width=row_width,
+                    forward_managers_per_runner=1,
+                    swa_divergence_report=False,
                 )
-                actual_bytes = groups * sum(t.nbytes for t in group_tensors) + sum(
-                    t.nbytes for t in shared_tensors
-                )
-                self.assertEqual(
-                    capacities.per_forward_workspace_bytes(num_buffer_groups=groups),
-                    actual_bytes,
-                )
+                self.assertEqual(reserved, allocated)
+
+
+def _nbytes(value) -> int:
+    """The bytes of every tensor ``value`` holds, through structs and tuples."""
+    if isinstance(value, torch.Tensor):
+        return value.nbytes
+    if isinstance(value, (list, tuple)):
+        return sum(_nbytes(item) for item in value)
+    if dataclasses.is_dataclass(value):
+        fields = [field.name for field in dataclasses.fields(value)]
+    elif isinstance(value, msgspec.Struct):
+        fields = value.__struct_fields__
+    else:
+        return 0
+    return sum(_nbytes(getattr(value, name)) for name in fields)
 
 
 if __name__ == "__main__":

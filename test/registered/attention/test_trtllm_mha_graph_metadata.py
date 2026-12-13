@@ -511,15 +511,15 @@ def test_native_nvfp4_output_capacity_includes_unchunked_batch(
     )
 
 
-def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
+def _make_backend_for_hook_test(speculative_num_draft_tokens=None, device="cpu"):
     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-    backend.device = torch.device("cpu")
+    backend.device = torch.device(device)
     backend.max_kv_len = 1024
     backend.page_size = PAGE_SIZE
     backend.max_num_pages = 8
-    backend.req_to_token = torch.zeros(4, 1024, dtype=torch.int32)
+    backend.req_to_token = torch.zeros(4, 1024, dtype=torch.int32, device=device)
     backend.use_sliding_window_kv_pool = False
     backend.use_fmha_v2 = False
     backend._swa_kv_pool = None
@@ -539,7 +539,7 @@ def _make_backend_for_hook_test(speculative_num_draft_tokens=None):
             id_spaces=lambda: {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
         ),
         page_size=PAGE_SIZE,
-        device="cpu",
+        device=device,
     )
     backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
     return backend
@@ -640,6 +640,112 @@ def test_draft_extend_in_graph_uses_captured_static_q_stride(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["q_mode"] == Q_MODE_STRIDED
     assert calls[0]["q_stride"] == 4
+
+
+_PREFILL_GRAPH_SLOTS = 4
+_PREFILL_GRAPH_BUCKET = 256
+
+
+def _full_prefill_graph_batch(mode, req_rows, seq_lens, prefix_lens, device):
+    """A prefill batch as the full-graph runner hands it to the backend: padded
+    to its request slots with zero-length requests on request row 0."""
+    pad = _PREFILL_GRAPH_SLOTS - len(seq_lens)
+    seq_lens = torch.tensor(seq_lens + [0] * pad, device=device)
+    prefix_lens = torch.tensor(prefix_lens + [0] * pad, device=device)
+    return SimpleNamespace(
+        batch_size=_PREFILL_GRAPH_SLOTS,
+        forward_mode=mode,
+        spec_info=None,
+        ragged_verify_layout=None,
+        req_pool_indices=torch.tensor(req_rows + [0] * pad, device=device),
+        seq_lens=seq_lens,
+        extend_seq_lens=seq_lens - prefix_lens,
+        positions=torch.zeros(_PREFILL_GRAPH_BUCKET, dtype=torch.int64, device=device),
+        out_cache_loc=torch.zeros(
+            _PREFILL_GRAPH_BUCKET, dtype=torch.int64, device=device
+        ),
+    )
+
+
+def _cumsum_from_zero(lengths):
+    return [0] + torch.tensor(lengths).cumsum(0).tolist()
+
+
+def test_full_prefill_graph_replays_refill_the_captured_metadata():
+    """Full prefill CUDA graphs capture plain EXTEND over fixed request slots.
+    The captured kernels keep reading one metadata object, so each replay prep
+    refills it in place for the live batch: query lengths apart from KV
+    lengths under a cached prefix, every page of every live row, the bucket as
+    the query bound. trtllm_mha used to reject EXTEND at capture."""
+    backend = _make_backend_for_hook_test(device=DEVICE)
+    rows, width = backend.req_to_token.shape
+    # Row r holds slots r * width + PAGE_SIZE, ...: every page id is distinct.
+    backend.req_to_token.copy_(
+        torch.arange(rows * width, dtype=torch.int32).view(rows, width) + PAGE_SIZE
+    )
+    capture = _full_prefill_graph_batch(
+        ForwardMode.EXTEND, [0], [_PREFILL_GRAPH_BUCKET], [0], DEVICE
+    )
+    backend.init_forward_metadata_out_graph(capture, in_capture=True)
+    backend.init_forward_metadata_in_graph(capture)
+    captured = backend.forward_metadata
+    # Baked into the captured launch; the dataclass default is one query row.
+    assert captured.max_seq_len_q == _PREFILL_GRAPH_BUCKET
+
+    def addresses(metadata):
+        return [
+            tensor.data_ptr()
+            for tensor in (
+                metadata.cache_seqlens_int32,
+                metadata.cu_seqlens_q,
+                metadata.cu_seqlens_k,
+                metadata.page_table,
+            )
+        ]
+
+    captured_addresses = addresses(captured)
+    # Rows cross page boundaries and trade lengths; MIXED replays the EXTEND
+    # graph with a one-token decode tail.
+    for mode, req_rows, seq_lens, prefix_lens in (
+        (ForwardMode.EXTEND, [2, 1], [300, 5], [200, 0]),
+        (ForwardMode.MIXED, [1, 3, 2], [120, 700, 9], [0, 690, 8]),
+    ):
+        replay = _full_prefill_graph_batch(
+            mode, req_rows, seq_lens, prefix_lens, DEVICE
+        )
+        backend.init_forward_metadata_out_graph(replay)
+        # The scheduler can give these rows away before the graph runs.
+        live_rows = backend.req_to_token
+        backend.req_to_token = torch.zeros_like(live_rows)
+        backend.init_forward_metadata_in_graph(replay)
+        backend.req_to_token = live_rows
+        metadata = backend.forward_metadata
+        assert metadata is captured
+        assert addresses(metadata) == captured_addresses
+        padded = replay.seq_lens.tolist()
+        assert metadata.cache_seqlens_int32.tolist() == padded
+        assert metadata.cu_seqlens_k.tolist() == _cumsum_from_zero(padded)
+        assert metadata.cu_seqlens_q.tolist() == _cumsum_from_zero(
+            replay.extend_seq_lens.tolist()
+        )
+        for slot, (row, length) in enumerate(zip(req_rows, seq_lens)):
+            pages = -(-length // PAGE_SIZE)
+            first_slots = backend.req_to_token[row, : pages * PAGE_SIZE : PAGE_SIZE]
+            assert torch.equal(
+                metadata.page_table[slot, :pages], first_slots // PAGE_SIZE
+            )
+
+
+def test_full_prefill_graph_capture_refused_on_fmha_v2():
+    """fmha_v2 (SM90/SM120) sizes its page copy per batch on the host, which a
+    captured graph cannot follow: capture names the breakable graph instead."""
+    backend = _make_backend_for_hook_test()
+    backend.use_fmha_v2 = True
+    capture = _full_prefill_graph_batch(
+        ForwardMode.EXTEND, [0], [_PREFILL_GRAPH_BUCKET], [0], "cpu"
+    )
+    with pytest.raises(NotImplementedError, match="breakable"):
+        backend.init_forward_metadata_out_graph(capture, in_capture=True)
 
 
 def _translate_through_a_moving_page_map(backend):
