@@ -270,10 +270,13 @@ def weight_covered(w_vc: torch.Tensor, heads: int, k: int) -> bool:
 
 
 def covered(attn_output: torch.Tensor, w_vc: torch.Tensor) -> bool:
+    """Whether mla_v_absorb takes attn_output [T, H, K] and w_vc; the kernels index
+    both with int32 stride products, so neither may reach 2**31 elements."""
     return (
         attn_output.dim() == 3
         and attn_output.dtype == torch.bfloat16
         and attn_output.stride(-1) == 1
+        and _offsets_fit_i32(attn_output)
         and 0 < attn_output.shape[0] <= MAX_TOKENS
         and weight_covered(w_vc, *attn_output.shape[1:])
         # a unit-stride K or N axis keeps the weight loads coalesced; DeepSeek-style
@@ -291,6 +294,7 @@ def gate_covered(
         and gate.dim() == 2
         and gate.shape == (tokens, heads * v_dim)
         and gate.stride(-1) == 1
+        and _offsets_fit_i32(gate)
     )
 
 
@@ -439,13 +443,12 @@ def mla_reduce_v_absorb(
     gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``mla_v_absorb(reduce(lse_partial, acc_partial), w_vc, out, gate)`` in one
-    launch, where reduce is _sparse_mla_reduce_kernel's log2 merge of the first
-    ``active_splits`` splits rounded to bf16.
+    launch; reduce is _sparse_mla_reduce_kernel's log2 merge of ``active_splits``
+    splits rounded to bf16. lse_partial is [T, splits, H_padded] fp32 (log2),
+    acc_partial [T, splits, H_padded, K] bf16. Caller checks reduce_covered.
 
-    lse_partial [T, splits, H_padded] fp32 (log2), acc_partial [T, splits,
-    H_padded, K] bf16; the rest as for mla_v_absorb. Caller checks reduce_covered.
-    The merge and the dot sum in their own orders, so a result can differ from
-    the unfused pair in the last bf16 place.
+    The merge and the dot sum in other orders than the unfused pair, so results
+    agree to rounding, not bit for bit.
     """
     H = w_vc.shape[0] if w_vc.dim() == 3 else -1
     if not out.is_contiguous():

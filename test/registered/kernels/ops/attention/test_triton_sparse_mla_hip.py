@@ -1023,6 +1023,32 @@ def test_weight_offsets_must_fit_the_kernels_int32_index_math():
     w_vc = torch.zeros((3, 32, 64), dtype=torch.bfloat16, device="cuda")
     assert weight_covered(w_vc.transpose(1, 2), 3, 64)
 
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import covered, gate_covered
+
+    class View:
+        """A bf16 view the predicates can inspect without backing storage."""
+
+        dtype = torch.bfloat16
+
+        def __init__(self, shape, strides):
+            self.shape, self._strides = torch.Size(shape), strides
+
+        def dim(self):
+            return len(self.shape)
+
+        def stride(self, d=None):
+            return self._strides if d is None else self._strides[d]
+
+    heads, k, v_dim, rows = 3, 64, 32, 5
+    w_ok = torch.zeros((heads, k, v_dim), dtype=torch.bfloat16, device="cuda")
+    far = 2**29
+    assert not covered(View((rows, heads, k), (far, k, 1)), w_ok)
+    assert covered(View((rows, heads, k), (heads * k, k, 1)), w_ok)
+    assert not gate_covered(View((rows, heads * v_dim), (far, 1)), rows, heads, v_dim)
+    assert gate_covered(
+        View((rows, heads * v_dim), (heads * v_dim, 1)), rows, heads, v_dim
+    )
+
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("heads,tokens", [(12, 8), (12, 16), (96, 48)])
