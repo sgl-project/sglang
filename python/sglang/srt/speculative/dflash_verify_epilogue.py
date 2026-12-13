@@ -14,6 +14,7 @@ Padded rows of a replayed bucket are gated off the same way.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Optional
 
 import torch
@@ -25,6 +26,8 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.verify_accept import BlockAccept
+
+logger = logging.getLogger(__name__)
 
 
 def kda_commit_backend(backend):
@@ -81,6 +84,7 @@ class DFlashVerifyEpilogue:
         self.captured_bs: set[int] = set()
         self.folds_kda_commit = False
         self._step_state: Optional[tuple] = None
+        self._logged_first_serve = False
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -169,7 +173,15 @@ class DFlashVerifyEpilogue:
         self._step_state = state
 
     def serves(self, *, bs: int, armed: bool, ran_graph: bool) -> bool:
-        return armed and ran_graph and any(b >= bs for b in self.captured_bs)
+        served = armed and ran_graph and any(b >= bs for b in self.captured_bs)
+        if served and not self._logged_first_serve:
+            logger.info(
+                "DFLASH verify epilogue serves its first round: bs=%d, KDA commit %s",
+                bs,
+                "folded" if self.folds_kda_commit else "eager",
+            )
+            self._logged_first_serve = True
+        return served
 
     def read_accept(self, bs: int, dsts: tuple) -> BlockAccept:
         """Copy this round's accept out of the graph's buffers into ``dsts`` (the
