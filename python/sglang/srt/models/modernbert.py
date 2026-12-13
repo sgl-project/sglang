@@ -144,6 +144,15 @@ class ModernBertSelfAttention(nn.Module):
                 f"ModernBERT {layer_type} layers do not support "
                 f"rope_type={unsupported[0]!r}, only 'default'."
             )
+        # rope_scaling=None below: only the type and the theta reach the table,
+        # so a scaling field left in the dict would be silently dropped.
+        unused = sorted(set(rope_parameters) - {"rope_type", "type", "rope_theta"})
+        if unused:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers do not apply "
+                f"rope_parameters[{layer_type!r}][{unused[0]!r}]: only 'default' "
+                "RoPE is applied, so a scaling field is refused."
+            )
         scalar_theta = getattr(
             config,
             "global_rope_theta" if self.is_global_layer else "local_rope_theta",
@@ -472,10 +481,7 @@ class ModernBertModel(nn.Module):
         )
 
         for name, loaded_weight in weights:
-            # A checkpoint saved from the bare encoder names its modules at the
-            # top level (`layers.N...`, `final_norm`); a masked-LM one keeps them
-            # under `model.`. Give the bare form that prefix so both read the
-            # rules below instead of skipping every encoder weight.
+            # A bare-encoder checkpoint has no `model.` prefix; the rules below need it.
             if name.startswith(("layers.", "final_norm.")):
                 name = f"model.{name}"
             for src, dst in replace_rules:

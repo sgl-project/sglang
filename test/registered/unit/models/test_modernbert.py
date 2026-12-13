@@ -495,6 +495,12 @@ class TestModernBertRopeOverride(_LayerParityCase):
         with self.assertRaisesRegex(ValueError, "full_attention.*rope_theta"):
             ModernBertModel(config)
 
+    def test_a_scaling_field_with_the_default_type_is_refused(self):
+        """A factor default RoPE cannot apply raises and names the kind."""
+        override = {"rope_parameters": {"full_attention": {"factor": 2.0}}}
+        with self.assertRaisesRegex(ValueError, "full_attention.*factor"):
+            self._bases(override)
+
     def test_a_scaled_rope_under_the_legacy_key_is_refused(self):
         """An override that spells YaRN as `type` is refused, not ignored."""
         for layer_type in ("full_attention", "sliding_attention"):
