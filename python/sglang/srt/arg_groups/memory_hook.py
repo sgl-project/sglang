@@ -287,7 +287,6 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
-        # Cap MLA capture at 8192 unless post-capture sizing needs every chunk graphed.
         if (
             not use_mla_backend(server_args)
             or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
