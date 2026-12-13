@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import re
 from typing import Iterable
@@ -135,12 +136,54 @@ _AR_NORM_TWO_SHOT_TRIGGER = (
 )
 
 
-def _ar_norm_cluster(hidden_size: int) -> int:
+def _parse_ar_norm_cluster_from_rows() -> tuple[int, int]:
+    """(min rows, cluster) of SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS, or
+    (0, 0) when off."""
+    spec = envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.get().strip()
+    if not spec:
+        return 0, 0
+    knob = "SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS"
+    try:
+        rows, cluster = (int(v) for v in spec.split(":"))
+    except ValueError:
+        raise ValueError(f"{knob} takes 'min_rows:cluster', got {spec!r}") from None
+    if rows < 1 or cluster not in (1, 2, 4, 8):
+        msg = f"{knob}: min_rows >= 1 and cluster 1, 2, 4 or 8, got {spec!r}"
+        raise ValueError(msg)
+    return rows, cluster
+
+
+# VR c56 (Rhea L0, 8 ranks, 2-shot): cluster 8 is fastest at 24-80 rows, but at 96
+# rows its 768 CTAs run 2 waves (15.1 us a boundary) while cluster 2 runs 12.4 us.
+_AR_NORM_CLUSTER_ATTN_FROM_ROWS = _parse_ar_norm_cluster_from_rows()
+
+
+def _ar_norm_cluster(hidden_size: int, num_tokens: int = 0) -> int:
     """CTAs per row of a fused boundary (the MoE row is 2 * hidden wide: twice the
-    threads per CTA)."""
+    threads per CTA). The attention boundary passes `num_tokens`: from
+    SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS's rows up it takes that cluster."""
+    from_rows, _ = _AR_NORM_CLUSTER_ATTN_FROM_ROWS
+    return _ar_norm_cluster_for(hidden_size, 0 < from_rows <= num_tokens)
+
+
+@functools.cache
+def _ar_norm_cluster_for(hidden_size: int, wide: bool) -> int:
     from sglang.srt.layers.communication.ar_fusion import get_cluster_size
 
-    return get_cluster_size(hidden_size)
+    cluster = get_cluster_size(hidden_size)
+    if wide:
+        requested, vecs = _AR_NORM_CLUSTER_ATTN_FROM_ROWS[1], hidden_size // 8
+        per_cta = vecs // requested
+        if vecs % requested == 0 and per_cta % 32 == 0 and per_cta <= 1024:
+            return requested
+        logger.warning(
+            "SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS=%d does not split hidden "
+            "%d; using %d",
+            requested,
+            hidden_size,
+            cluster,
+        )
+    return cluster
 
 
 def _request_ar_norm_workspace(hidden_size: int):
@@ -177,7 +220,8 @@ def _request_ar_norm_workspace(hidden_size: int):
     logger.info(
         "Ergo all-reduce + norm fusion on (SGLANG_OPT_ERGO_AR_NORM_FUSION): tp=%d, "
         "cluster=%d, multicast=%s, trigger_after_push=%s, slot=%d B, max_tokens=%d, "
-        "two_shot_min_rows attn=%d, two_shot_trigger_after_push=%s",
+        "two_shot_min_rows attn=%d, two_shot_trigger_after_push=%s, "
+        "attn cluster from rows=%s",
         lease.world_size,
         cluster,
         lease.has_multicast,
@@ -186,6 +230,9 @@ def _request_ar_norm_workspace(hidden_size: int):
         _AR_NORM_MAX_TOKENS,
         _AR_NORM_TWO_SHOT_ATTN,
         _AR_NORM_TWO_SHOT_TRIGGER,
+        "%d:%d" % _AR_NORM_CLUSTER_ATTN_FROM_ROWS
+        if _AR_NORM_CLUSTER_ATTN_FROM_ROWS[0]
+        else "off",
     )
     return lease
 
@@ -1431,7 +1478,7 @@ def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
         residual_coefficient=blend.residual_coefficient,
         next_norm_weight=nn_.weight,
         eps=bn.eps,
-        cluster_size=_ar_norm_cluster(partial.shape[1]),
+        cluster_size=_ar_norm_cluster(partial.shape[1], partial.shape[0]),
         trigger_after_push=_AR_NORM_TWO_SHOT_TRIGGER if two_shot else _AR_NORM_TRIGGER,
         two_shot=two_shot,
     )

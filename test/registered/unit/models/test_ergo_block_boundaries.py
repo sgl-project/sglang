@@ -26,6 +26,45 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get(), 0)
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get())
+        self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.get(), "")
+
+
+class TestErgoArNormCluster(CustomTestCase):
+    def _cluster(self, spec, hidden, rows):
+        from sglang.srt.models import ergo
+
+        with envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.override(spec):
+            parsed = ergo._parse_ar_norm_cluster_from_rows()
+        saved = ergo._AR_NORM_CLUSTER_ATTN_FROM_ROWS
+        ergo._AR_NORM_CLUSTER_ATTN_FROM_ROWS = parsed
+        ergo._ar_norm_cluster_for.cache_clear()
+        try:
+            return ergo._ar_norm_cluster(hidden, rows)
+        finally:
+            ergo._AR_NORM_CLUSTER_ATTN_FROM_ROWS = saved
+            ergo._ar_norm_cluster_for.cache_clear()
+
+    def test_automatic_without_the_knob(self):
+        self.assertEqual(self._cluster("", 8192, 96), 8)
+        self.assertEqual(self._cluster("", 8192, 1), 8)
+
+    def test_from_rows(self):
+        self.assertEqual(self._cluster("96:2", 8192, 95), 8)
+        self.assertEqual(self._cluster("96:2", 8192, 96), 2)
+        self.assertEqual(self._cluster("96:2", 8192, 128), 2)
+        # 8192 / 8 / 1 = 1024 vectors: still one CTA of 1024 threads
+        self.assertEqual(self._cluster("1:1", 8192, 4), 1)
+        # 2048 / 8 / 8 = 32 threads: whole warps; 1024 / 8 / 8 = 16 is not
+        self.assertEqual(self._cluster("1:8", 2048, 4), 8)
+        self.assertEqual(self._cluster("1:8", 1024, 4), 1)
+
+    def test_bad_spec(self):
+        for spec in ("96", "96:3", "0:2", "a:b"):
+            with envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.override(spec):
+                from sglang.srt.models import ergo
+
+                with self.assertRaises(ValueError):
+                    ergo._parse_ar_norm_cluster_from_rows()
 
 
 def _mode(decode=False, verify=False):

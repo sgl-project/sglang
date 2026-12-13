@@ -2222,6 +2222,12 @@ class Envs:
     # the exchange. The dependent still waits for the whole grid
     # (griddepcontrol.wait), so only the overlap changes.
     SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH = EnvBool(False)
+    # The attention boundary's cluster size (CTAs per row) from a row count up,
+    # "min_rows:cluster" with cluster 1, 2, 4 or 8 (empty = off: automatic, 8 at hidden
+    # 8192): wide verify batches whose cluster-8 grid spills into a second wave take a
+    # narrower cluster (VR c56: "96:2"). A size the row does not split into whole warps
+    # of at most 1024 threads falls back to automatic.
+    SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS = EnvStr("")
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
