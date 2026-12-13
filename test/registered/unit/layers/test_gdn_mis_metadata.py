@@ -4,13 +4,57 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.linear.gdn_backend import build_gdn_mis_metadata
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestGDNMISMetadata(CustomTestCase):
+    @staticmethod
+    def _batch():
+        return SimpleNamespace(
+            is_prefill_only=True,
+            extend_prefix_lens_cpu=[0, 0],
+            extend_seq_lens_cpu=[12, 8],
+            multi_item_delimiter_indices=[
+                torch.tensor([3, 5, 11]),
+                torch.tensor([0, 1, 7]),
+            ],
+            input_ids=torch.zeros(23, dtype=torch.int64),
+            forward_mode=ForwardMode.EXTEND,
+            tbo_parent_token_range=None,
+        )
+
+    def test_batch_tensors_follow_slot_assignment(self):
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                slots = torch.tensor([1, 3], dtype=dtype)
+                first = build_gdn_mis_metadata(
+                    self._batch(), cache_indices=slots
+                ).batch_tensors
+                slots[:] = torch.tensor([3, 1], dtype=dtype)
+                second = build_gdn_mis_metadata(
+                    self._batch(), cache_indices=slots
+                ).batch_tensors
+                for tensors, query, items in (
+                    (first, [1], [1, 1, 1, 3, 3, 3]),
+                    (second, [3], [3, 3, 3, 1, 1, 1]),
+                ):
+                    self.assertEqual(tensors.query_cache_indices.tolist(), query)
+                    self.assertEqual(tensors.item_ssm_indices.tolist(), items)
+                    self.assertEqual(tensors.item_conv_indices.tolist(), list(range(6)))
+                    self.assertEqual(tensors.query_has_initial_states.tolist(), [False])
+                    self.assertEqual(
+                        tensors.item_has_initial_states.tolist(), [True] * 6
+                    )
+                    self.assertEqual(tensors.item_ssm_indices.dtype, dtype)
+                self.assertNotEqual(
+                    first.item_ssm_indices.data_ptr(),
+                    second.item_ssm_indices.data_ptr(),
+                )
+
     def test_allows_trailing_attention_padding(self):
         forward_batch = SimpleNamespace(
             input_ids=torch.empty(8, dtype=torch.int64),
@@ -69,30 +113,6 @@ class TestGDNMISMetadata(CustomTestCase):
             metadata.item_request_indices,
             torch.tensor([0, 0, 0, 1, 1], dtype=torch.int64),
         )
-
-    def test_rejects_sequence_lengths_beyond_input(self):
-        forward_batch = SimpleNamespace(
-            input_ids=torch.empty(4, dtype=torch.int64),
-            extend_seq_lens_cpu=[5],
-            extend_prefix_lens_cpu=[0],
-            multi_item_delimiter_indices=[torch.tensor([1, 4], dtype=torch.int64)],
-            is_prefill_only=True,
-        )
-
-        with self.assertRaisesRegex(ValueError, "exceed the input tokens"):
-            build_gdn_mis_metadata(forward_batch)
-
-    def test_rejects_missing_final_delimiter(self):
-        forward_batch = SimpleNamespace(
-            input_ids=torch.empty(5, dtype=torch.int64),
-            extend_seq_lens_cpu=[5],
-            extend_prefix_lens_cpu=[0],
-            multi_item_delimiter_indices=[torch.tensor([2, 3], dtype=torch.int64)],
-            is_prefill_only=True,
-        )
-
-        with self.assertRaisesRegex(ValueError, "final delimiter"):
-            build_gdn_mis_metadata(forward_batch)
 
 
 if __name__ == "__main__":

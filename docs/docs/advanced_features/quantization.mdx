@@ -51,10 +51,10 @@ The following table summarizes quantization method support across NVIDIA and AMD
     </tr>
     <tr>
       <td><code>mxfp8</code></td>
-      <td>No</td>
-      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
       <td>Yes (950PR/DT Series for Diffusion, LLM Dense Linear and LLM MoE)</td>
-      <td>Ascend NPU only; online + offline MXFP8 for Diffusion models (e.g., Wan2.2), LLM Dense Linear, and LLM MoE (FusedMoE, e.g. Qwen3-30B-A3B) on 950PR/DT Series; uses CANN <code>npu_dynamic_mx_quant</code> / <code>npu_quant_matmul</code> (dense) and <code>npu_grouped_matmul_swiglu_quant_v2</code> / <code>npu_grouped_matmul</code> (MoE) kernels</td>
+      <td>On NVIDIA: Blackwell with FlashInfer, or Hopper (SM90) with DeepGEMM. On AMD: ROCm gfx95. On Ascend NPU: online + offline MXFP8 for Diffusion models (e.g., Wan2.2), LLM Dense Linear, and LLM MoE (FusedMoE, e.g. Qwen3-30B-A3B) on 950PR/DT Series; uses CANN <code>npu_dynamic_mx_quant</code> / <code>npu_quant_matmul</code> (dense) and <code>npu_grouped_matmul_swiglu_quant_v2</code> / <code>npu_grouped_matmul</code> (MoE) kernels</td>
     </tr>
     <tr>
       <td><code>mxfp_w4a8</code></td>
@@ -94,9 +94,9 @@ The following table summarizes quantization method support across NVIDIA and AMD
     <tr>
       <td><code>gptq</code></td>
       <td>No</td>
-      <td>No</td>
       <td>Yes</td>
-      <td>Removed on NVIDIA and AMD GPUs — use <code>gptq_marlin</code> instead. Uses CANN kernels on Ascend. Still supported on Intel CPUs with AMX</td>
+      <td>Yes</td>
+      <td>Removed on NVIDIA GPUs — use <code>gptq_marlin</code> instead. Triton W4A16 on AMD (4-bit, no <code>desc_act</code>, linear layers only). Uses CANN kernels on Ascend. Still supported on Intel CPUs with AMX</td>
     </tr>
     <tr>
       <td><code>compressed-tensors</code></td>
@@ -259,7 +259,30 @@ Backend selection applies to **blockwise FP8**, **MXFP8** (dense linear), and **
 
 **`auto` selection order:** 1) DeepGEMM (SM90/SM100, installed); 2) FlashInfer TRTLLM (SM100, FlashInfer available); 3) CUTLASS (SM120); 4) AITER (AMD); 5) Triton (fallback).
 
-**MXFP8 dense linear:** `auto` uses `flashinfer_cutlass` on SM100 (else `triton`). `flashinfer_cutlass` is fastest on most shapes; `flashinfer_trtllm` is faster only at small M.
+**MXFP8 dense linear:** `auto` picks `flashinfer_cutedsl` on Blackwell GPUs where FlashInfer's CuTe DSL kernel is supported and `flashinfer_cutlass` on other Blackwell GPUs, DeepGEMM on Hopper (SM90), the gfx95 kernel on ROCm, and `xpu_scaled_mm` on Intel XPU. Other devices have no MXFP8 dense kernel and raise an error. `flashinfer_cutlass` is fastest on most shapes; `flashinfer_trtllm` is faster only at small M.
+
+**MXFP8 dense linear, HALOps (opt-in):** `--fp8-gemm-backend halops` routes MXFP8 (group-32) dense linear GEMM through [HALOps](https://github.com/PaddlePaddle/HALOps) w8a8 kernels on SM100. The package is published on PaddlePaddle's CUDA 13.2 package page rather than PyPI; the official Docker image installs it, and outside Docker install it explicitly:
+
+```bash Command
+uv pip install halops==0.1.0 \
+  -f https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
+```
+
+The wheel is cp312 Linux only (x86_64 and aarch64); selecting the backend without it raises an install hint.
+
+Both quantization paths work: `--quantization mxfp8` on a BF16 checkpoint (quantized at load), and a pre-quantized MXFP8 checkpoint, whose uint8 UE8M0 weight scales are used as they are.
+
+### Tuned tiles for per-token x per-channel FP8
+
+Per-token activation x per-channel weight FP8 (for example `compressed-tensors`
+W8A8 checkpoints) runs through `triton_scaled_mm`, which can take a tile tuned
+per weight shape and M bucket instead of the fixed dispatch. The tables are
+plain JSON under `python/sglang/kernels/ops/gemm/configs/`, named
+`N={N},K={K},device_name={DEVICE},dtype=fp8_w8a8_channelwise.json`; a bucket set
+to `null` keeps the default dispatch. The lookup only matches the exact device
+name, so any other GPU, or a shape with no table, keeps the default dispatch
+unchanged. The file format is documented in
+`python/sglang/kernels/ops/gemm/configs/README.md`.
 
 ### `--fp4-gemm-backend` (NVFP4 GEMM)
 
@@ -414,7 +437,12 @@ Several limitations currently affect offline quantized model loading in sglang, 
 
 1. Mixed-bit Quantization Limitations
 
-    Mixed-bit quantization is not fully supported. Due to vLLM's layer fusion (e.g., QKV fusion), applying different bit-widths to components within the same fused layer can lead to compatibility issues.
+    Mixed-bit quantization is not fully supported by the generic fused-layer
+    path. Due to vLLM's layer fusion (e.g., QKV fusion), applying different
+    bit-widths to components within the same fused layer can lead to
+    compatibility issues. The Intel AMX CPU path described below supports
+    per-layer mixed W4/W8/W16 when all components of a fused module use the
+    same width.
 
 
 2. Limited Support for Quantized MoE Models
@@ -443,16 +471,54 @@ Several limitations currently affect offline quantized model loading in sglang, 
 
 - CPU serving
 
-    AutoRound INT4 checkpoints (both `auto_round:auto_gptq` and `auto_round:auto_awq` packing formats) can be served on Intel CPUs with AMX support:
+    With [SGLang installed for CPU](../hardware-platforms/cpu_server#installation), AutoRound checkpoints can be served on Intel CPUs with AMX support. The CPU backend supports:
+
+    - 4-bit and 8-bit INT checkpoints in `auto_round:auto_gptq` packing format.
+    - 4-bit INT checkpoints in `auto_round:auto_awq` packing format.
+    - Mixed-precision checkpoints that keep some decoder layers at 16-bit (BF16/FP16).
+
+    AMX executes every INT checkpoint with dynamic per-token INT8 activations:
+    4-bit weights use the W4A8 kernel and 8-bit weights use the W8A8 kernel.
+    SGLang logs this policy once at startup, including the `act_bits` and
+    `act_dynamic` values declared by the checkpoint.
+
+    For 8-bit layers, SGLang dequantizes AutoRound's group-wise weights and
+    requantizes them to per-channel INT8 at load time so they can use the
+    existing AMX W8A8 GEMM. W4 layers keep using the AMX W4A8 kernel, so mixed
+    checkpoints dispatch each layer to its declared precision. W8 remains the
+    higher-accuracy option; the load-time step adds one small additional
+    rounding. Exact group-scale W8 execution would require a separate
+    grouped-scale AMX kernel.
+
+    W4A16 checkpoint example (executed as W4A8 on AMX):
 
     ```bash
-    SGLANG_USE_CPU_ENGINE=1 python3 -m sglang.launch_server \
+    sglang serve \
         --model-path OPEA/Qwen2.5-0.5B-Instruct-int4-sym-inc \
         --quantization auto-round \
         --device cpu --trust-remote-code
     ```
 
-    The current SGLang CPU backend supports only 4-bit AutoRound checkpoints on Intel AMX. Other AutoRound bit-widths and non-AMX CPU backends are not supported by this path.
+    W8A16 checkpoint example (executed as W8A8 on AMX):
+
+    ```bash
+    sglang serve \
+        --model-path INCModel4/Phi-4-multimodal-instruct-W8A16-AutoRound \
+        --quantization auto-round \
+        --device cpu --dtype bfloat16 --trust-remote-code
+    ```
+
+    Mixed W4A16/W8A16 checkpoint example:
+
+    ```bash
+    sglang serve \
+        --model-path INCModel4/Phi-4-multimodal-instruct-W4A16-Mixed-AutoRound \
+        --quantization auto-round \
+        --device cpu --dtype bfloat16 --trust-remote-code
+    ```
+
+    Limitations: 8-bit AutoRound MoE experts, 8-bit AWQ, and non-AMX CPU
+    backends are not supported by this path.
 
 
 #### Using [GPTQModel](https://github.com/ModelCloud/GPTQModel)
@@ -837,14 +903,14 @@ Our team is working on supporting more online quantization methods. SGLang will 
 
 ### `nvfp4_online` online quantization method
 
-Use `--quantization nvfp4_online` to convert eligible BF16, FP16, or FP8 MoE expert weights to NVFP4 at load time with per-token FP32 activation scales. Use `modelopt_fp4` for serialized NVFP4 checkpoints or the same load-time conversion with per-tensor FP32 activation scales.
+Use `--quantization nvfp4_online` to convert eligible BF16, FP16, or FP8 MoE expert weights, and the dense linear weights of BF16 or FP16 dense models, to NVFP4 at load time with per-token FP32 activation scales. Use `modelopt_fp4` for serialized NVFP4 checkpoints or the same load-time conversion with per-tensor FP32 activation scales.
 
 The design separates weight quantization from activation scaling:
 
 - **Weights:** SGLang quantizes each eligible MoE expert weight tensor as it is loaded, using standard 2D NVFP4 weight quantization. The generated NVFP4 weights use static E4M3 block scales plus static per-tensor FP32 scales derived from the weight amax. For gated MoE experts, the w1/w3 pair shares one per-tensor FP32 scale.
 - **Activations:** FlashInfer computes and propagates one FP32 scale per token at runtime. Backends that accept one per-tensor FP32 activation scale must use `modelopt_fp4`.
 - **FP8 checkpoints:** If an eligible expert weight is stored as FP8, SGLang first dequantizes that tensor with the checkpoint scale and then requantizes it to NVFP4 during loading.
-- **Other layers:** Dense linear layers stay in their source checkpoint precision or checkpoint quantization path.
+- **Dense linear layers:** In a BF16 or FP16 dense model, every linear layer is converted to NVFP4 and runs through the FlashInfer cute-dsl FP4 GEMM, which applies the per-token scale in its epilogue, so `--fp4-gemm-backend` must be `auto` or `flashinfer_cutedsl`. Linear shards whose N or K is not a multiple of 32, or whose weights are not BF16 or FP16, stay in source precision. In an MoE model, dense linear layers stay in their source precision unless `SGLANG_NVFP4_ONLINE_DENSE_LINEAR=1` is set. FP8 checkpoints keep dense linear layers in FP8.
 
 Only `--moe-runner-backend flashinfer_trtllm` and `--moe-runner-backend flashinfer_trtllm_routed` are supported. If `--moe-runner-backend` is omitted, SGLang selects `flashinfer_trtllm`. Tensor parallelism is supported; activation per-token scales are computed locally on each TP rank, while online weight quantization still uses the loaded expert tensor's per-tensor amax-derived FP32 scale.
 

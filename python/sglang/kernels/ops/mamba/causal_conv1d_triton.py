@@ -4,23 +4,29 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 
-from typing import List, Optional, Union
+import functools
+import logging
+from typing import Callable, List, Optional, Union
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+
+logger = logging.getLogger(__name__)
 
 PAD_SLOT_ID = -1
 
 
 # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
 # (sequence, chunk) pairs in these units.
-CAUSAL_CONV1D_FWD_BLOCK_M = 8
+CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
-@triton.jit()
+@triton.jit(do_not_specialize=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -34,8 +40,10 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     block_table_ptr,  # (num_blocks, 2) int32 (seq, chunk) rows; USE_BLOCK_TABLE only
     # Matrix dimensions
     dim: tl.constexpr,
-    seqlen: tl.int32,  # cu_seqlen
-    num_cache_lines: tl.constexpr,  # added to support vLLM larger cache lines
+    total_tokens: tl.int32,  # cu_seqlen
+    # Runtime and unspecialized: a staged copy of the state pool is sized by the
+    # batch, so a constexpr here recompiles for every batch size.
+    num_cache_lines,
     # Strides
     stride_x_seq: tl.constexpr,  # stride to get to next sequence,
     stride_x_dim: tl.constexpr,  # stride to get to next feature-value,
@@ -62,6 +70,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
+    OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -346,66 +355,110 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if KERNEL_WIDTH >= 4:
         w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
         w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
+    if KERNEL_WIDTH >= 5:
+        w_col4 = tl.load(w_base + 4 * stride_w_width, mask_w, other=0.0)
+    # x * w promotes x to fp32 when the weights are fp32: do it once per input
+    # instead of once per tap. Other dtype pairs multiply as loaded.
+    W_FP32: tl.constexpr = w_col0.dtype == tl.float32
+    if W_FP32:
+        col0 = col0.to(tl.float32)
+        if KERNEL_WIDTH >= 3:
+            col1 = col1.to(tl.float32)
+        if KERNEL_WIDTH >= 4:
+            col2 = col2.to(tl.float32)
+        if KERNEL_WIDTH >= 5:
+            col3 = col3.to(tl.float32)
     mask_x_1d = idx_feats < dim
-    for idx_token in range(segment_len):
-        acc = acc_preload
-
-        matrix_w = w_col0
-        matrix_x = col0
-        for j in tl.static_range(KERNEL_WIDTH):
+    # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
+    # turns into register renaming. The compiler cannot prove x and the output do
+    # not alias, so it does not hoist a row's load above the previous token's store.
+    r0 = tl.load(x_base_1d, mask=mask_x_1d, other=0.0)
+    r1 = tl.load(
+        x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0
+    )
+    r2 = tl.load(
+        x_base_1d + 2 * stride_x_token, mask=mask_x_1d & (2 < segment_len), other=0.0
+    )
+    r3 = tl.load(
+        x_base_1d + 3 * stride_x_token, mask=mask_x_1d & (3 < segment_len), other=0.0
+    )
+    r4 = tl.load(
+        x_base_1d + 4 * stride_x_token, mask=mask_x_1d & (4 < segment_len), other=0.0
+    )
+    r5 = tl.load(
+        x_base_1d + 5 * stride_x_token, mask=mask_x_1d & (5 < segment_len), other=0.0
+    )
+    r6 = tl.load(
+        x_base_1d + 6 * stride_x_token, mask=mask_x_1d & (6 < segment_len), other=0.0
+    )
+    r7 = tl.load(
+        x_base_1d + 7 * stride_x_token, mask=mask_x_1d & (7 < segment_len), other=0.0
+    )
+    for idx_token in tl.static_range(BLOCK_M):
+        # Uniform per program: a short segment skips the rest of the unrolled tokens.
+        if idx_token < segment_len:
+            x_new = r0
+            if W_FP32:
+                x_new = r0.to(tl.float32)
+            r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
+            if idx_token + 8 < BLOCK_M:
+                r7 = tl.load(
+                    x_base_1d + (idx_token + 8) * stride_x_token,
+                    mask=mask_x_1d & (idx_token + 8 < segment_len),
+                    other=0.0,
+                )
+            # Taps accumulate oldest first.
             if KERNEL_WIDTH == 2:
-                if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = acc_preload + col0 * w_col0 + x_new * w_col1
+                col0 = x_new
             elif KERNEL_WIDTH == 3:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = acc_preload + col0 * w_col0 + col1 * w_col1 + x_new * w_col2
+                col0, col1 = col1, x_new
             elif KERNEL_WIDTH == 4:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + x_new * w_col3
+                )
+                col0, col1, col2 = col1, col2, x_new
+            else:
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + col3 * w_col3
+                    + x_new * w_col4
+                )
+                col0, col1, col2, col3 = col1, col2, col3, x_new
 
-            acc += matrix_x * matrix_w  # [BLOCK_N]
+            if SILU_ACTIVATION:
+                acc = acc / (1 + tl.exp(-acc))
+            output_token = (sequence_start_index + token_offset + idx_token).to(
+                tl.int64
+            )
+            if OUTPUT_SPLIT_SIZE:
+                # Store each channel group as a contiguous [tokens, channels] plane.
+                # KDA can consume Q/K/V directly without three materialization copies.
+                o_ptrs = (
+                    o_ptr
+                    + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                    * total_tokens
+                    * OUTPUT_SPLIT_SIZE
+                    + output_token * OUTPUT_SPLIT_SIZE
+                    + idx_feats % OUTPUT_SPLIT_SIZE
+                )
+            else:
+                o_ptrs = (
+                    o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
+                )
 
-        if KERNEL_WIDTH == 2:
-            col0 = matrix_x
-        elif KERNEL_WIDTH == 3:
-            col0 = col1
-            col1 = matrix_x
-        elif KERNEL_WIDTH == 4:
-            col0 = col1
-            col1 = col2
-            col2 = matrix_x
-
-        if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
-        mask_1d = (idx_token < segment_len) & (
-            idx_feats < dim
-        )  # token-index  # feature-index
-        o_ptrs = (
-            o_ptr
-            + (sequence_start_index + token_offset + idx_token).to(tl.int64)
-            * stride_o_token
-            + (idx_feats * stride_o_dim)
-        )
-
-        tl.store(o_ptrs, acc, mask=mask_1d)
+            tl.store(o_ptrs, acc, mask=mask_x_1d)
 
 
-def causal_conv1d_fn(
+def _causal_conv1d_fn_triton(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Union[torch.Tensor, None],
@@ -418,6 +471,7 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
+    output_split_size: int = 0,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -462,15 +516,26 @@ def causal_conv1d_fn(
         in this case, the kernel will not process entries at
         indices 0 and 3
 
-    out: same shape as `x`
+    output_split_size: channel width of each independently contiguous output
+        plane, or zero for the original layout. Must divide dim.
+    out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
+        output_split_size) when output_split_size is nonzero.
     """
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
-    out = torch.empty_like(x)
-
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
+    if output_split_size:
+        if output_split_size < 0 or dim % output_split_size:
+            raise ValueError("output_split_size must be positive and divide dim")
+        out = torch.empty(
+            (dim // output_split_size, cu_seqlen, output_split_size),
+            dtype=x.dtype,
+            device=x.device,
+        )
+    else:
+        out = torch.empty_like(x)
     _, width = weight.shape
     state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
@@ -500,7 +565,13 @@ def causal_conv1d_fn(
         stride_istate_dim = conv_states.stride(1)
         stride_istate_token = conv_states.stride(2)
         # assert stride_istate_dim == 1
-    if out.dim() == 2:
+    if output_split_size:
+        # The plane pitch uses runtime total_tokens in the kernel; do not
+        # specialize the launch on every ragged prefill's token count.
+        stride_o_seq = 0
+        stride_o_dim = 1
+        stride_o_token = output_split_size
+    elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
         stride_o_token = out.stride(1)
@@ -583,9 +654,210 @@ def causal_conv1d_fn(
         BLOCK_M=CAUSAL_CONV1D_FWD_BLOCK_M,
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
+        OUTPUT_SPLIT_SIZE=output_split_size,
         num_stages=2,
+        num_warps=2,
     )
     return out
+
+
+@functools.lru_cache(maxsize=1)
+def _flydsl_causal_conv1d() -> Optional[Callable]:
+    """AITER's FlyDSL ``causal_conv1d_fn``, or None where it is not used.
+
+    Same contract as the Triton kernel: one output, ``conv_states`` updated in
+    place. Validated and tuned on gfx950 (MI355X) only, under SGLANG_USE_AITER.
+    """
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.environ import envs
+
+    hip = current_arch().hip
+    if (
+        hip is None
+        or not hip.gcn_arch.startswith("gfx95")
+        or not envs.SGLANG_USE_AITER.get()
+    ):
+        return None
+    try:
+        from aiter.ops.flydsl.causal_conv1d_flydsl import (
+            causal_conv1d_prefill_flydsl_fn,
+        )
+    except ImportError:
+        logger.info("aiter FlyDSL causal conv1d unavailable; using the Triton kernel")
+        return None
+    return causal_conv1d_prefill_flydsl_fn
+
+
+# Measured crossovers on MI355X (bf16, widths 3-4, 1-4 sequences): below these
+# sizes FlyDSL is 0.88-0.99x Triton. Re-tune when either kernel changes.
+_FLYDSL_MIN_NUMEL_CHANNEL_CONTIGUOUS = 1 << 22  # [tokens, dim].T, as GDN passes
+_FLYDSL_MIN_NUMEL_TOKEN_CONTIGUOUS = 1 << 19  # contiguous [dim, tokens]
+
+
+def _flydsl_beats_triton(x: torch.Tensor) -> bool:
+    min_numel = (
+        _FLYDSL_MIN_NUMEL_CHANNEL_CONTIGUOUS
+        if x.stride(0) == 1
+        else _FLYDSL_MIN_NUMEL_TOKEN_CONTIGUOUS
+    )
+    return x.numel() >= min_numel
+
+
+class CausalConv1dOp(BaseFusedOp):
+    op = "mamba.causal_conv1d_fn"
+    # FlyDSL measured 1.1-1.8x Triton on MI355X at Qwen3.5/3.8 GDN prefill shapes.
+    priority = (KernelBackend.FLYDSL, KernelBackend.TRITON)
+    capabilities = {
+        KernelBackend.FLYDSL: frozenset({CapabilityRequirement.HIP}),
+        KernelBackend.TRITON: frozenset(),
+    }
+
+    def _auto_backend_candidates(self):
+        # FlyDSL availability is fixed per process, so it is settled once here
+        # instead of in a per-call backend_eligible gate.
+        candidates = super()._auto_backend_candidates()
+        if _flydsl_causal_conv1d() is None:
+            return tuple(b for b in candidates if b is not KernelBackend.FLYDSL)
+        return candidates
+
+    def _torch_compile_forward(self, num_tokens: int) -> None:
+        return None
+
+    def forward_native(self, *args, **kwargs):
+        raise NotImplementedError("causal_conv1d_fn has no native implementation")
+
+    def forward_triton(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Union[torch.Tensor, None],
+        conv_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens_cpu: List[int],
+        cache_indices: Optional[torch.Tensor] = None,
+        has_initial_state: Optional[torch.Tensor] = None,
+        activation: Optional[str] = "silu",
+        pad_slot_id: int = PAD_SLOT_ID,
+        validate_data=False,
+        block_table: Optional[torch.Tensor] = None,
+        output_split_size: int = 0,
+        **kwargs,
+    ) -> torch.Tensor:
+        return _causal_conv1d_fn_triton(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            seq_lens_cpu,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            validate_data=validate_data,
+            block_table=block_table,
+            output_split_size=output_split_size,
+            **kwargs,
+        )
+
+    def forward_flydsl(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Union[torch.Tensor, None],
+        conv_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens_cpu: List[int],
+        cache_indices: Optional[torch.Tensor] = None,
+        has_initial_state: Optional[torch.Tensor] = None,
+        activation: Optional[str] = "silu",
+        pad_slot_id: int = PAD_SLOT_ID,
+        validate_data=False,
+        block_table: Optional[torch.Tensor] = None,
+        output_split_size: int = 0,
+        **kwargs,
+    ) -> torch.Tensor:
+        flydsl_conv = _flydsl_causal_conv1d()
+        if flydsl_conv is None:
+            raise NotImplementedError(f"{self._op_label()}: FlyDSL is unavailable")
+        # Block-table and split-output launches are Triton-only;
+        # strided conv-state pools were not validated with FlyDSL.
+        if (
+            block_table is None
+            and not output_split_size
+            and (conv_states is None or conv_states.is_contiguous())
+            and _flydsl_beats_triton(x)
+        ):
+            try:
+                return flydsl_conv(
+                    x,
+                    weight,
+                    bias,
+                    conv_states,
+                    query_start_loc,
+                    seq_lens_cpu,
+                    cache_indices=cache_indices,
+                    has_initial_state=has_initial_state,
+                    activation=activation,
+                    pad_slot_id=pad_slot_id,
+                    validate_data=validate_data,
+                )
+            except ValueError as exc:
+                # AITER raises on shapes and dtypes it does not cover.
+                logger.debug("FlyDSL causal conv1d declined this batch: %s", exc)
+        return self.forward_triton(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            seq_lens_cpu,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            pad_slot_id=pad_slot_id,
+            validate_data=validate_data,
+            block_table=block_table,
+            output_split_size=output_split_size,
+            **kwargs,
+        )
+
+
+_CAUSAL_CONV1D_OP = CausalConv1dOp()
+
+
+def causal_conv1d_fn(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Union[torch.Tensor, None],
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens_cpu: List[int],
+    cache_indices: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
+    activation: Optional[str] = "silu",
+    pad_slot_id: int = PAD_SLOT_ID,
+    validate_data=False,
+    block_table: Optional[torch.Tensor] = None,
+    output_split_size: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    return _CAUSAL_CONV1D_OP(
+        x,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        seq_lens_cpu,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation=activation,
+        pad_slot_id=pad_slot_id,
+        validate_data=validate_data,
+        block_table=block_table,
+        output_split_size=output_split_size,
+        **kwargs,
+    )
 
 
 # HAS_EAGLE_TREE_CUSTOM_ATTN_MASK is added to support eagle tree attention mask
@@ -664,6 +936,8 @@ def _causal_conv1d_update_kernel(
     SAVE_INTERMEDIATE: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
     USE_GDC: tl.constexpr = False,
+    DEDUP_CONV_WINDOW: tl.constexpr = False,
+    NP2_WINDOW_COLS: tl.constexpr = 1,
 ):
     # ruff: noqa: E501
     if USE_GDC:
@@ -832,6 +1106,34 @@ def _causal_conv1d_update_kernel(
     x_base_1d = x_base  # starting of chunk [BLOCK_N]
     mask_x_1d = idx_feats < dim
 
+    if SAVE_INTERMEDIATE and DEDUP_CONV_WINDOW:
+        tl.static_assert(KERNEL_WIDTH == 4)
+        tl.static_assert(not HAS_EAGLE_TREE_CUSTOM_ATTN_MASK)
+        # Deduplicated window (KERNEL_WIDTH == 4, linear chain): step t's window is
+        # columns t..t+2 of one shared per-channel row
+        # [state[1], state[2], x_0, ..., x_{seqlen-1}]. Write those seqlen + 2
+        # columns as one [BLOCK_N, NP2_WINDOW_COLS] tile instead of three
+        # lane-strided stores per token; the bytes are the same.
+        idx_c = tl.arange(0, NP2_WINDOW_COLS)
+        x_win = tl.load(
+            x_base[:, None] + ((idx_c - 2) * stride_x_token)[None, :],
+            mask_w[:, None] & ((idx_c >= 2) & (idx_c < seqlen + 2))[None, :],
+            other=0.0,
+        )
+        win = tl.where(
+            (idx_c == 0)[None, :],
+            col1[:, None],
+            tl.where((idx_c == 1)[None, :], col2[:, None], x_win),
+        )
+        tl.store(
+            intermediate_conv_window_ptr
+            + intermediate_state_batch_coord * stride_inter_seq
+            + (idx_feats * stride_inter_dim)[:, None]
+            + (idx_c * stride_inter_win)[None, :],
+            win,
+            mask=mask_w[:, None] & (idx_c < seqlen + 2)[None, :],
+        )
+
     # STEP 5: compute each token
     for idx_token in tl.static_range(seqlen):
         acc = acc_preload
@@ -861,7 +1163,6 @@ def _causal_conv1d_update_kernel(
                     parent_idx_token,
                     parent_idx_tokens,
                 )
-            # tl.device_print("am", parent_idx_tokens)
 
             _idx_token = idx_token
             x_ptrs_1d = x_base_1d + _idx_token * stride_x_token  # [BLOCK_N]
@@ -977,7 +1278,7 @@ def _causal_conv1d_update_kernel(
                 col1 = col2
                 col2 = matrix_x
 
-            if SAVE_INTERMEDIATE:
+            if SAVE_INTERMEDIATE and not DEDUP_CONV_WINDOW:
                 # Save the window state after consuming this token
                 # Layout: [seq(cache line), step, dim, win(K-1)]
                 base_ptr = (
@@ -1135,6 +1436,19 @@ def causal_conv1d_update(
         )
     else:
         stride_inter_seq = stride_inter_step = stride_inter_dim = stride_inter_win = 0
+    # In a width-4 linear chain, step t's window is columns t..t+2 of the row
+    # [state[1], state[2], x_0, ..., x_{seqlen-1}]. When the window view's step
+    # stride equals its window stride s, the per-token stores write column t + w
+    # of that row at (t + w) * s, and one store of the whole row writes column c
+    # at c * s: the same addresses and values for any layout with these strides
+    # (MambaPool's deduplicated view is one). The kernel then writes the row as
+    # one tile. Tree verify and other widths keep the per-token stores.
+    dedup_conv_window = (
+        intermediate_conv_window is not None
+        and retrieve_next_token is None
+        and width == 4
+        and stride_inter_step == stride_inter_win
+    )
 
     # prepare retrieve next token buffer strides if provided
     if retrieve_next_token is not None:
@@ -1224,6 +1538,10 @@ def causal_conv1d_update(
         BLOCK_N=256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
+        DEDUP_CONV_WINDOW=dedup_conv_window,
+        NP2_WINDOW_COLS=(
+            triton.next_power_of_2(seqlen + width - 2) if dedup_conv_window else 1
+        ),
         **pdl_kwargs,
     )
     if unsqueeze:

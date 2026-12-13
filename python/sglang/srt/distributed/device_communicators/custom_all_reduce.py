@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 class CustomAllreduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8]
+    # The kernels throw on other dtypes (csrc/allreduce/custom_all_reduce.cu, .hip).
+    _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
     _MAX_CAR_SIZE = 8192 * 1024
     if _is_hip:
         # crossover is at 16MB buffer size for ROCm
@@ -53,6 +55,7 @@ class CustomAllreduce:
         group: ProcessGroup,
         device: Union[int, str, torch.device],
         max_size=_MAX_CAR_SIZE,
+        enable_register_for_capturing: bool = True,
     ) -> None:
         """
         Args:
@@ -60,6 +63,8 @@ class CustomAllreduce:
                 default process group.
             device: the device to bind the CustomAllreduce to. If None,
                 it will be bind to f"cuda:{local_rank}".
+            enable_register_for_capturing: directly register graph-owned input
+                buffers instead of staging them through the shared input buffer.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device, and all communicators in this group
         are in the same node.
@@ -98,6 +103,9 @@ class CustomAllreduce:
         self.rank = rank
         self.world_size = world_size
         self.full_nvlink = full_nvlink
+        # Only the ROCm path takes its IPC staging buffer from the caching
+        # allocator; the CUDA path uses cudaMalloc and does not check it.
+        expandable_segments = False
 
         if not _is_hip:
             # Buffers memory are owned by this Python class and passed to C++.
@@ -124,7 +132,14 @@ class CustomAllreduce:
         else:
             # meta data buffers need to be "uncached" for signal on MI200
             self.meta = ops.allocate_meta_buffer(ops.meta_size() + max_size)
-            self.buffer = torch.empty(max_size, dtype=torch.uint8, device=self.device)
+            allocator_settings = _allocator_settings()
+            expandable_segments = bool(allocator_settings.get("expandable_segments"))
+            # `self.buffer` is exported with hipIpcGetMemHandle, which rejects
+            # the VMM-backed memory of an expandable segment.
+            with _expandable_segments_disabled(allocator_settings):
+                self.buffer = torch.empty(
+                    max_size, dtype=torch.uint8, device=self.device
+                )
             handle = ops.get_meta_buffer_ipc_handle(self.meta)
             shard_data = (
                 bytes(handle),  # ipc handle to base ptr
@@ -142,6 +157,12 @@ class CustomAllreduce:
         self.disabled = False
         self.original_disabled = False  # Ensure original_disabled == disabled
         self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        # Tensors captured into a graph come from the caching allocator, so with
+        # expandable segments they cannot be exported to peers either; copy them
+        # into the pre-registered `self.buffer` instead.
+        self.enable_register_for_capturing = enable_register_for_capturing and not (
+            self.tms_cudagraph or expandable_segments
+        )
 
     @staticmethod
     def create_shared_buffer(
@@ -260,6 +281,8 @@ class CustomAllreduce:
     def should_custom_ar(self, inp: torch.Tensor):
         if self.disabled:
             return False
+        if inp.dtype not in self._SUPPORTED_DTYPES:
+            return False
         inp_size = inp.numel() * inp.element_size()
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
@@ -293,18 +316,47 @@ class CustomAllreduce:
                 )
         elif self.use_amd_deterministic_impl:
             inp_size = inp.numel() * inp.element_size()
-            if inp_size < self.max_size:
+            if inp_size <= self.max_size:
                 reg_buffer = self.buffer.view(inp.dtype)[: inp.numel()]
                 ops.deterministic_all_reduce_unreg(self._ptr, inp, reg_buffer, out)
             else:
-                self.register_buffer(inp)
-                ops.deterministic_all_reduce_reg(self._ptr, inp, out)
+                self._deterministic_all_reduce_oversized(inp, out)
         else:  # normal AMD ROCm path
             if registered:
                 ops.all_reduce_reg(self._ptr, inp, out)
             else:
                 ops.all_reduce_unreg(self._ptr, inp, self.buffer, out)
         return out
+
+    def _deterministic_all_reduce_oversized(
+        self, inp: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        """Reduce an input larger than `self.buffer` one piece at a time.
+
+        Registering the input instead would be cheaper per call, but each
+        registration permanently consumes a `rank_data` slot, so a server that
+        keeps seeing oversized inputs (a large `chunked_prefill_size` is enough
+        to produce one per forward pass) eventually dies with "Rank data buffer
+        is overflowed". Splitting cannot change the result of any element: an
+        all-reduce is elementwise, and the 1-stage kernel accumulates ranks in
+        a fixed order regardless of how many elements it is given.
+        """
+        # `should_custom_ar` only guarantees weak contiguity, so alias the flat
+        # memory span the kernel reads rather than going through `view`.
+        flat_inp = inp.as_strided((inp.numel(),), (1,))
+        flat_out = out.as_strided((out.numel(),), (1,))
+        reg_buffer = self.buffer.view(inp.dtype)
+        # `max_size` is a multiple of 16 bytes, so every piece keeps the 16-byte
+        # size and alignment the kernel requires.
+        chunk = self.max_size // inp.element_size()
+        for beg in range(0, flat_inp.numel(), chunk):
+            piece = flat_inp[beg : beg + chunk]
+            ops.deterministic_all_reduce_unreg(
+                self._ptr,
+                piece,
+                reg_buffer[: piece.numel()],
+                flat_out[beg : beg + chunk],
+            )
 
     def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
         """The main allreduce API that provides support for cuda graph."""
@@ -313,7 +365,9 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self._all_reduce_impl(input, registered=not self.tms_cudagraph)
+                return self._all_reduce_impl(
+                    input, registered=self.enable_register_for_capturing
+                )
             else:
                 # Could be warmup OR piecewise cuda graph split op execution.
                 # In piecewise cuda graph, split ops run eagerly outside the graph
@@ -345,30 +399,41 @@ def dispatch_custom_allreduce(
     group: ProcessGroup,
     device: torch.device,
 ):
-    """Return the CustomAllreduce class to use (aiter on ROCm if enabled).
+    """Return the custom all-reduce class to use.
 
-    On AMD with 1-stage AR enabled, use sglang's CustomAllreduce.
-    Otherwise use AiterCustomAllreduce if available.
-
-    On CUDA, the JIT-compiled v2 implementation is used by default.
-    Set SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=0 to fall back to the legacy CustomAllreduce.
-    Multi-node v2 is admitted only for a single NVLink clique (see
+    The JIT-compiled CustomAllReduceV2 is the default on CUDA and, on ROCm
+    gfx1250, for single-node all-SPX groups of 2 or 4 ranks (see
+    default_on_gfx1250), where deterministic inference, AITER all-reduce fusion
+    and DP attention keep the AITER / 1-stage path unless
+    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 is set. Other ROCm archs use v2 only
+    with SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
+    for a single NVLink clique, or on ROCm a single gfx1250 fabric clique (see
     can_use_custom_all_reduce_v2); other cross-node groups fall back to NCCL.
+
+    Otherwise CUDA uses the legacy CustomAllreduce. ROCm uses sglang's
+    CustomAllreduce with 1-stage AR enabled, else AiterCustomAllreduce if
+    available. Either is built for copy-in graph capture when DP lanes may
+    replay different graphs (see _enable_register_for_capturing).
     """
-    if _is_cuda and envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.get():
+    if _use_custom_all_reduce_v2(group, device):
         from .custom_all_reduce_v2 import (
             CustomAllReduceV2,
             can_use_custom_all_reduce_v2,
         )
 
         if can_use_custom_all_reduce_v2(group=group, device=device):
-            logger.debug("[AR] Using CustomAllReduceV2 (JIT-compiled)")
+            if _is_hip:
+                log_info_on_rank0(logger, "[AR] Using CustomAllReduceV2 (JIT)")
+            else:
+                logger.debug("[AR] Using CustomAllReduceV2 (JIT-compiled)")
             return CustomAllReduceV2
 
     if _is_cuda or _is_musa:
         return CustomAllreduce
 
     assert _is_hip
+
+    enable_register_for_capturing = _enable_register_for_capturing()
 
     if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
         if envs.SGLANG_USE_1STAGE_ALLREDUCE.get():
@@ -387,7 +452,10 @@ def dispatch_custom_allreduce(
     # On AMD with 1-stage AR, use sglang's CustomAllreduce
     # (AiterCustomAllreduce doesn't have deterministic_all_reduce method)
     if _use_amd_deterministic_impl():
-        return CustomAllreduce
+        return partial(
+            CustomAllreduce,
+            enable_register_for_capturing=enable_register_for_capturing,
+        )
 
     if get_bool_env_var("SGLANG_USE_AITER_AR", default="true"):
         try:
@@ -396,10 +464,9 @@ def dispatch_custom_allreduce(
             )
 
             logger.info("[AR] Using AiterCustomAllreduce (AMD default)")
-            tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
             return partial(
                 AiterCustomAllreduce,
-                enable_register_for_capturing=not tms_cudagraph,
+                enable_register_for_capturing=enable_register_for_capturing,
             )
         except ImportError as e:
             logger.warning(
@@ -407,9 +474,119 @@ def dispatch_custom_allreduce(
                 "falling back to sglang CustomAllreduce. Details: %s",
                 e,
             )
-            return CustomAllreduce
+            return partial(
+                CustomAllreduce,
+                enable_register_for_capturing=enable_register_for_capturing,
+            )
 
-    return CustomAllreduce
+    return partial(
+        CustomAllreduce,
+        enable_register_for_capturing=enable_register_for_capturing,
+    )
+
+
+def _use_custom_all_reduce_v2(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether dispatch tries CustomAllReduceV2 before the platform default."""
+    use_v2 = envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+    if _is_cuda:
+        return use_v2.get()
+    if not _is_hip:
+        return False
+    if use_v2.is_set():
+        return use_v2.get()
+    from .custom_all_reduce_v2 import _is_gfx1250, default_on_gfx1250
+
+    if not _is_gfx1250(device):
+        return False
+    if _use_amd_deterministic_impl() or _uses_aiter_only_collectives():
+        return False
+    return default_on_gfx1250(group, device)
+
+
+def _uses_aiter_only_collectives() -> bool:
+    """Whether the run relies on AITER collectives CustomAllReduceV2 lacks.
+
+    AITER all-reduce fusion calls fused_allreduce_rmsnorm, and DP attention
+    uses the reduce-scatter DP-MoE combine (SGLANG_DP_USE_REDUCE_SCATTER); with
+    v2 these fall back to unfused or RCCL.
+    """
+    from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+
+    # unknown config: keep the platform default
+    if not get_context().is_config_namespace_published("exec"):
+        return True
+    return (
+        get_exec().comm.enable_aiter_allreduce_fusion or get_parallel().attn_dp_enabled
+    )
+
+
+def _enable_register_for_capturing() -> bool:
+    """Whether custom AR may bind graph-owned input pointers directly.
+
+    DSA DP-attention lanes may replay different decode graphs at the same time.
+    Direct registration bakes a peer-pointer tuple for one captured graph into
+    each custom-AR call. If another rank replays a different graph, that tuple
+    still points at the peer buffer from the original graph and reads stale
+    data. Copy-in uses one pre-registered address per rank across every graph,
+    so independently selected graph variants remain compatible.
+    """
+    if envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get():
+        return False
+
+    from sglang.srt.runtime_context import (
+        attention_backends,
+        get_context,
+        get_parallel,
+    )
+
+    # Before publish there is no backend to check; raising here would make the
+    # caller drop custom AR for the group.
+    if not get_context().is_config_namespace_published("exec"):
+        return True
+
+    _prefill_backend, decode_backend = attention_backends()
+    # "nsa" is the deprecated alias for "dsa".
+    if get_parallel().attn_dp_enabled and decode_backend in ("dsa", "nsa"):
+        logger.info(
+            "[AR] DSA with DP attention: custom all-reduce, all-gather and "
+            "reduce-scatter use copy-in buffers during CUDA graph capture"
+        )
+        return False
+    return True
+
+
+def _allocator_settings() -> dict:
+    """Return the caching allocator's current settings, or `{}` for another backend.
+
+    Only the native backend has expandable segments, and the cudaMallocAsync
+    backend raises on `_snapshot()`.
+    """
+    if torch.cuda.get_allocator_backend() != "native":
+        return {}
+    # torch only gained a direct getter for these in 2.12; the snapshot carries
+    # them on every version the ROCm images ship.
+    return torch.cuda.memory._snapshot().get("allocator_settings", {})
+
+
+@contextmanager
+def _expandable_segments_disabled(settings: dict):
+    """Allocate from regular segments inside the block, then restore the settings.
+
+    `settings` is the current configuration, as returned by `_allocator_settings()`.
+    """
+    if not settings.get("expandable_segments"):
+        yield
+        return
+    # Every call resets max_split_size_mb, roundup_power2_divisions and
+    # garbage_collection_threshold unless it names them, so restore the last
+    # configuration string, re-enabling expandable segments in case it did not.
+    last_config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+    restore = ",".join(filter(None, [last_config, "expandable_segments:True"]))
+    torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+    try:
+        yield
+    finally:
+        torch.cuda.memory._set_allocator_settings(restore)
 
 
 def _use_amd_deterministic_impl() -> bool:

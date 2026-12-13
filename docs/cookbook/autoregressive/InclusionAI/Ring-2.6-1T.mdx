@@ -2,6 +2,7 @@
 title: Ring-2.6-1T
 metatags:
     description: "Deploy Ring-2.6-1T with SGLang - a trillion-parameter InclusionAI reasoning model for agent workflows, high/xhigh reasoning effort, and tool use."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
@@ -167,7 +168,7 @@ curl -s http://localhost:${PORT}/v1/models
 - Test Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port ${PORT} \
@@ -251,7 +252,7 @@ Mean ITL (ms):                           13.17
 - Test Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port ${PORT} \
