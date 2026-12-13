@@ -74,11 +74,7 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     2,
     8,
     16,
-    32,
-    40,
-    45,
-    50,
-    54,
+    24,
     "--enable-multimodal",
     "--quantization",
     "modelslim",
@@ -114,8 +110,7 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     accuracy = 0.878
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
-    # Smaller eval batches keep pinned host memory spikes low.
-    eval_batch_size = 8
+    eval_batch_size = 16
     generation_config = {
         "max_tokens": 81920,
         "temperature": 0,

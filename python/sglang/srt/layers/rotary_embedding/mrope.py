@@ -23,18 +23,20 @@ from sglang.srt.runtime_context import attention_backends
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_hip,
+    is_mlu,
     is_npu,
     is_xpu,
     support_triton,
 )
 
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
 
 if _is_xpu:
     try:
@@ -136,6 +138,9 @@ class MRotaryEmbedding(RotaryEmbedding):
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
         """The map only where the older rope kernels read it; one is out of tree."""
         return self.axis_map if self.mrope_interleaved_glm else None
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
 
     def get_cos_sin_with_position(self, positions):
         if positions.ndim == 1:
@@ -260,6 +265,18 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            _is_hip
+            and self.mrope_section
+            and fused_set_kv_buffer_arg is None
+            and positions.is_contiguous()
+            and query.ndim == 2
+            and key.ndim == 2
+        ):
+            # Text positions are M-RoPE positions with equal rows: the fused kernel
+            # then rotates every frequency by the token's position, as the native
+            # path does, in one launch instead of ~10.
+            return self.forward_triton(positions.unsqueeze(0).expand(3, -1), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
@@ -306,7 +323,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         rotary_mode = "half" if self.is_neox_style else "interleave"
         mrope_section = [0, 0, 0]
-        query_out, key_out = torch_npu.npu_mrope(
+        query_out, key_out = npu_rope_ops.mrope(
             positions,
             query,
             key,
@@ -345,6 +362,23 @@ class MRotaryEmbedding(RotaryEmbedding):
                 self._legacy_axis_map,
             )
             return query, key
+        return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
+
+    def forward_mlu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        fused_set_kv_buffer_arg=None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if positions.ndim == 1 or query.numel() == 0:
+            return RotaryEmbedding.forward_mlu(
+                self,
+                positions,
+                query,
+                key,
+                fused_set_kv_buffer_arg=fused_set_kv_buffer_arg,
+            )
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     @staticmethod
@@ -664,4 +698,12 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
         assert positions.ndim == 1 or positions.ndim == 2
         if _is_xpu:
             return self.forward_xpu(positions, query, key)
+        if _is_mlu:
+            if fused_set_kv_buffer_arg is not None:
+                raise NotImplementedError(
+                    "fused_set_kv_buffer_arg is not supported for Ernie MRoPE"
+                )
+            if query.numel() == 0:
+                return query, key
+            return self.forward_native(positions, query, key)
         return self.forward_cuda(positions, query, key)

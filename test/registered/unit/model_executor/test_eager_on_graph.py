@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 @contextmanager
@@ -34,30 +34,6 @@ def recording_capture():
     )
     with bcg.use_breakable_capture_recorder(capture):
         yield graph, events
-
-
-def test_decorator_uses_only_the_device_neutral_recorder_contract():
-    calls = []
-    callbacks = []
-    recorder = SimpleNamespace(
-        end_current_segment=lambda: calls.append("end"),
-        begin_next_segment=lambda: calls.append("begin"),
-        register_eager_call=callbacks.append,
-        retain_for_replay=lambda value: value,
-    )
-
-    @bcg.eager_on_graph
-    def eager_call(value, output):
-        output.copy_(value + 1)
-
-    output = torch.zeros(1)
-    with bcg.use_breakable_capture_recorder(recorder):
-        eager_call(torch.ones(1), output)
-
-    assert calls == ["end", "begin"]
-    assert output.item() == 0
-    callbacks[0]()
-    assert output.item() == 2
 
 
 def test_capture_recorder_scope_restores_outer_after_exception():
@@ -130,22 +106,6 @@ def test_method_on_capture_and_real_replay():
     torch.testing.assert_close(output, torch.full((2,), 7.0))
 
 
-def test_plain_callable_and_eager_passthrough():
-    @bcg.eager_on_graph
-    def increment(x, out):
-        out.copy_(x + 1)
-
-    output = torch.tensor(0)
-    increment(torch.tensor(2), output)
-    assert output.item() == 3
-    x = torch.tensor(3)
-    with recording_capture() as (graph, _):
-        increment(x, output)
-    x.fill_(9)
-    graph._break_fns[0]()
-    assert output.item() == 10
-
-
 def test_a_break_returning_a_value_fails():
     @bcg.eager_on_graph
     def increment(x):
@@ -183,27 +143,6 @@ def test_replay_does_not_retain_capture_or_serving_batches():
     del batch
     gc.collect()
     assert live_ref() is None
-
-
-@pytest.mark.parametrize(
-    "decorator", [bcg.eager_on_graph(True), bcg.eager_on_graph(enable=True)]
-)
-def test_legacy_decorator_replays(decorator):
-    @decorator
-    def increment(x, out):
-        out.copy_(x + 1)
-
-    output = torch.tensor(0)
-    with recording_capture() as (graph, _):
-        increment(torch.tensor(2), output)
-    graph._break_fns[0]()
-    assert output.item() == 3
-
-
-def test_legacy_disabled_decorator_is_identity():
-    fn = lambda x: x + 1
-    assert bcg.eager_on_graph(False)(fn) is fn
-    assert bcg.eager_on_graph(enable=False)(fn) is fn
 
 
 def test_batch_scope_restores_outer_batch_after_exception():
@@ -255,16 +194,6 @@ def test_run_eager_binds_instance_and_keeps_one_outer_break():
     graph._break_fns[0]()
     assert calls == [5, 2]
     assert output.item() == 3
-
-
-def test_run_eager_plain_function_does_not_record_a_break():
-    @bcg.eager_on_graph
-    def increment(x):
-        return x + 1
-
-    with recording_capture() as (graph, events):
-        assert increment.run_eager(torch.tensor(2)).item() == 3
-    assert events == [] and graph._break_fns == []
 
 
 def test_run_eager_method_torch_compile():

@@ -117,6 +117,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.FLASHINFER: "forward_flashinfer",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
     KernelBackend.AITER: "forward_aiter",
+    KernelBackend.HALOPS: "forward_halops",
     KernelBackend.TORCH_NPU: "forward_torch_npu",
 }
 
@@ -127,8 +128,8 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
 # best -> fallback. ``torch_compile`` is deliberately absent: auto-selection
 # must never trigger a surprise compilation in a serving process; force it
 # explicitly when wanted. ``tlx`` is absent too: it needs facebookexperimental/triton
-# or the uTLX plugin, which capabilities cannot express. Per-op priority overrides
-# this (see BaseFusedOp).
+# or the uTLX plugin, which capabilities cannot express; ``halops`` likewise
+# needs its optional wheel. Per-op priority overrides this (see BaseFusedOp).
 DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.KDA,
     KernelBackend.CAKE,
@@ -494,6 +495,9 @@ class BaseFusedOp(nn.Module, ABC):
     def forward_aiter(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no aiter backend")
 
+    def forward_halops(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no halops backend")
+
     def forward_torch_npu(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no torch_npu backend")
 
@@ -609,6 +613,10 @@ class BaseFusedOp(nn.Module, ABC):
             if self._defined_method("backend_eligible") is not None:
                 # Per-call shape/dtype gates: keep selection dynamic.
                 self._dynamic_backend_candidates = candidates
+                fallback = self._platform_method(_platform_key())
+                self._dynamic_fallback_attr = (
+                    fallback.__name__ if fallback is not None else "forward_native"
+                )
                 return self._forward_backend_dynamic
             platform = _platform()
             for backend in candidates:
@@ -633,8 +641,7 @@ class BaseFusedOp(nn.Module, ABC):
                 if _trace_enabled:
                     _record_trace(self, backend.value, args, kwargs)
                 return result
-        method = self._platform_method(_platform_key())
-        method = method or self.forward_native
+        method = getattr(self, self._dynamic_fallback_attr)
         result = method(*args, **kwargs)
         if _trace_enabled:
             _record_trace(self, _dispatch_label(method), args, kwargs)

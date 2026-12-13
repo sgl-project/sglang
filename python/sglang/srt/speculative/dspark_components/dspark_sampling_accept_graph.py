@@ -39,14 +39,14 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AcceptOuts,
     DsparkVerifyEpilogue,
     StaticVerifyIO,
     accept_draft_tokens,
-    build_accept_outs,
+    build_block_accept,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
@@ -58,11 +58,7 @@ class GraphSamplingInfo(msgspec.Struct, frozen=True):
     batch without top-k / top-p / min-p."""
 
     temperatures: torch.Tensor
-    is_all_greedy: bool = False
-    is_any_greedy: bool = False
-    need_top_k_sampling: bool = False
-    need_top_p_sampling: bool = False
-    need_min_p_sampling: bool = False
+    facts: SamplingFacts = SamplingFacts()
 
 
 def sampling_accept_commit_lens(
@@ -95,10 +91,11 @@ def sampling_accept_commit_lens(
         candidates=io.candidates,
         target_logits=io.logits,
         draft_block=draft_block,
-        # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
+        # params.temperatures is the batch's, clamped at 1e-5
+        # (resolve_draft_params_by_slot).
+        # Default facts: only steps without logit edits or truncated sampling
+        # reach here.
         sampling_info=GraphSamplingInfo(temperatures=params.temperatures[:bs]),
-        # Only steps without logit adjustments or truncated sampling reach here.
-        route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
         draft_input=None,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
@@ -106,10 +103,10 @@ def sampling_accept_commit_lens(
         rejection_noise=rejection_noise,
     )
     bonus_logits = io.logits
-    if epilogue.simulated_correct_len is not None:
+    if epilogue.simulated_num_correct_drafts is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
-    commit_lens = build_accept_outs(
+    accept_lens = build_block_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=cap_trim_lens,
@@ -119,14 +116,14 @@ def sampling_accept_commit_lens(
         verify_num_draft_tokens=stride,
         tp_sync=tp_sync,
         sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
-        simulated_correct_len=epilogue.simulated_correct_len,
+        simulated_num_correct_drafts=epilogue.simulated_num_correct_drafts,
         target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
-    ).commit_lens
+    ).accept_lens
     if not gated:
         return None
-    return torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+    return torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
 
 
 class DsparkSamplingAcceptGraph:
@@ -161,7 +158,7 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[AcceptOuts]:
+    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[BlockAccept]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
