@@ -36,11 +36,12 @@ class LoRAOverlapLoader:
         """
         Check a LoRA adapter's asynchronous load status, and try to load it if there's capacity
         in the memory pool. Returns whether or not the adapter has been loaded.
-        """
-        # Drain completed async loads before status/capacity checks so finished
-        # adapters no longer count as in-flight.
-        self._drain_completed_overlap_loads()
 
+        A load started here stays LOADING until the next finish_pending_loads().
+        Whether a copy has finished is never asked of the device mid-round: each
+        TP rank and PP stage runs its own copy, and asking would let one rank
+        admit a request that another holds back.
+        """
         lora_pipeline_load_status = self._check_overlap_load_status(lora_id)
         if lora_pipeline_load_status == LoRAOverlapLoadStatus.LOADING:
             return False
@@ -51,11 +52,19 @@ class LoRAOverlapLoader:
         if not self._try_start_overlap_load(lora_id, running_loras):
             return False
         logger.debug(f"Loading LoRA adapter {lora_id} asynchronously")
+        return False
 
-        # Report an already-finished copy as LOADED, or a sibling's load could
-        # evict it before it is ever scheduled. No-op while still in flight.
-        self._drain_completed_overlap_loads()
-        return self._check_overlap_load_status(lora_id) == LoRAOverlapLoadStatus.LOADED
+    def finish_pending_loads(self) -> None:
+        """Wait for every load started in an earlier scheduling round.
+
+        The scheduler calls this at the same point of every round on every
+        rank, so all ranks see the same adapters become LOADED in the same
+        round and admit the same requests. The copies were queued a round
+        earlier and overlapped that round's forward, so this rarely waits.
+        """
+        for event in self.lora_to_overlap_load_event.values():
+            event.synchronize()
+        self.lora_to_overlap_load_event.clear()
 
     def _check_overlap_load_status(
         self, lora_id: Optional[str]
@@ -63,22 +72,12 @@ class LoRAOverlapLoader:
         if lora_id in self.lora_to_overlap_load_event:
             return LoRAOverlapLoadStatus.LOADING
 
-        # After completed events have been drained, a memory-pool entry with no
-        # pending event is safe to use on the current stream.
+        # After finish_pending_loads(), a memory-pool entry with no pending
+        # event is safe to use on the current stream.
         if lora_id in self.lora_manager.memory_pool.uid_to_buffer_id:
             return LoRAOverlapLoadStatus.LOADED
 
         return LoRAOverlapLoadStatus.NOT_LOADED
-
-    def _drain_completed_overlap_loads(self) -> None:
-        completed_loads = [
-            (lora_id, event)
-            for lora_id, event in self.lora_to_overlap_load_event.items()
-            if event.query()
-        ]
-        for lora_id, event in completed_loads:
-            self.device_module.current_stream().wait_event(event)
-            del self.lora_to_overlap_load_event[lora_id]
 
     def _try_start_overlap_load(
         self, lora_id: Optional[str], running_loras: set[Optional[str]]

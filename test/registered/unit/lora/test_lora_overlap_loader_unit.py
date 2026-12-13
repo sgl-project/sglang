@@ -14,9 +14,10 @@
 
 """LoRAOverlapLoader bookkeeping with the device module mocked out. A stale
 in-flight event, a dropped pending load, a finished copy still counted as in
-flight, or a capacity check that omits pending and running adapters would
-schedule a request on partially copied weights, or evict an adapter before
-it is scheduled, with no error."""
+flight, a capacity check that omits pending and running adapters, or a load
+status that differs between ranks would schedule a request on partially
+copied weights, evict an adapter before it is scheduled, or split the batch
+between ranks, with no error."""
 
 import unittest
 from typing import cast
@@ -53,7 +54,7 @@ class TestLoRAOverlapLoader(CustomTestCase):
         self.mock_stream = MagicMock(spec=CudaStream)
         self.mock_stream_context = MagicMock()
         self.mock_event = MagicMock(spec=CudaEvent)
-        # Default to an in-flight copy; cases needing completion flip query().
+        # query() is never consulted; a test that sets it proves it is ignored.
         self.mock_event.query.return_value = False
 
         self.mock_device_module.Stream.return_value = self.mock_stream
@@ -87,45 +88,45 @@ class TestLoRAOverlapLoader(CustomTestCase):
         event.query.return_value = query_return
         return event
 
-    def test_finished_loads_drain_before_capacity_validation(self):
-        """A finished copy still listed as in flight must be drained before the
-        capacity check: with one slot, lora_B only fits once lora_A's stale
-        event is gone."""
+    def test_finished_loads_free_their_slot_before_capacity_validation(self):
+        """A load finished by finish_pending_loads() must no longer count as in
+        flight: with one slot, lora_B only fits once lora_A's event is gone."""
         loader = self._create_loader()
-        self.mock_lora_manager.memory_pool = MagicMock()
-        self.mock_lora_manager.memory_pool.uid_to_buffer_id = {}
-        events = [
-            self._create_mock_event(query_return=True),
-            self._create_mock_event(query_return=False),
-        ]
-        self.mock_device_module.Event.side_effect = events
         self.mock_lora_manager.validate_lora_batch.side_effect = lambda lora_ids: (
             len(lora_ids) <= 1
         )
 
-        self.assertTrue(loader._try_start_overlap_load("lora_A", running_loras=set()))
-        self.assertIn("lora_A", loader.lora_to_overlap_load_event)
+        self.assertFalse(loader.try_overlap_load_lora("lora_A", running_loras=set()))
+        self.assertFalse(loader.try_overlap_load_lora("lora_B", running_loras=set()))
+        self.assertNotIn("lora_B", loader.lora_to_overlap_load_event)
+
+        loader.finish_pending_loads()
+        self.mock_event.synchronize.assert_called_once_with()
+        self.assertEqual(loader.lora_to_overlap_load_event, {})
 
         self.mock_lora_manager.fetch_new_loras.reset_mock()
         self.assertFalse(loader.try_overlap_load_lora("lora_B", running_loras=set()))
-        self.assertNotIn("lora_A", loader.lora_to_overlap_load_event)
         self.assertIn("lora_B", loader.lora_to_overlap_load_event)
         self.mock_lora_manager.fetch_new_loras.assert_called_once_with(
             {"lora_B"}, set()
         )
 
-    def test_already_finished_copy_is_reported_loaded_by_the_call_that_started_it(
-        self,
-    ):
-        """A copy whose event has completed by the time it is recorded must
-        come back LOADED from the call that started it, with the event gone;
-        reported as LOADING, a sibling's load could evict the adapter before
-        it is ever scheduled."""
+    def test_load_is_loading_until_the_next_round_even_if_the_copy_is_done(self):
+        """Every TP rank and PP stage runs its own copy. Asking the device
+        whether it finished would let one rank admit the request in this
+        round and another hold it back, after which the ranks run different
+        batches (TP hangs in a collective, PP fails on a shape mismatch). The
+        answer must depend only on the round, never on the event."""
         loader = self._create_loader()
         self.mock_event.query.return_value = True
 
+        self.assertFalse(loader.try_overlap_load_lora("lora_A", running_loras=set()))
+        self.assertFalse(loader.try_overlap_load_lora("lora_A", running_loras=set()))
+        self.assertIn("lora_A", loader.lora_to_overlap_load_event)
+
+        loader.finish_pending_loads()
         self.assertTrue(loader.try_overlap_load_lora("lora_A", running_loras=set()))
-        self.assertNotIn("lora_A", loader.lora_to_overlap_load_event)
+        self.mock_event.query.assert_not_called()
         self.mock_lora_manager.fetch_new_loras.assert_called_once_with(
             {"lora_A"}, set()
         )
