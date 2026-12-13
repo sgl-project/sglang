@@ -69,7 +69,7 @@ class TestMooncakePrefillRetractPause(PDDisaggregationServerBase):
             *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
         cls.extra_prefill_args = list(common)
-        cls.extra_decode_args = list(common)
+        cls.extra_decode_args = [*common, "--hicache-ratio", "1"]
         cls.launch_all()
 
     def _admin(self, url, path, **payload):
