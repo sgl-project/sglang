@@ -25,6 +25,17 @@ sum handed to NCCL, through pynccl or torch.distributed:
 ``SGLANG_REDUCTION_FP32_STRICT=0`` restores the pre-vj behaviour (BF16 handed to
 NCCL ring/tree; NON-COMPLIANT, logged once per path).
 
+``SGLANG_REDUCTION_CHUNKED_CUSTOM_AR`` (default on, under STRICT): a BF16/FP16
+all-reduce above the custom all-reduce v2 cap runs custom AR v2 chunk by chunk
+(GroupCoordinator.all_reduce) instead of reaching NCCL at all; measured on GB300
+TP4 faster than the NCCL ring up to ~4K rows x 8192 and within 1.1-1.35x above.
+
+``SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH`` (default on, code version vj-vr):
+the same inside CUDA-graph capture on groups whose custom AR v2 stages graph
+inputs through its pull buffer (multi-node, e.g. VR TP8 over two trays), so VR
+verify steps above 1024 rows (MRR 160 at block 6) stay on custom AR v2 instead
+of an FP32 copy through NCCL.
+
 ``SGLANG_REDUCTION_TRACE=1``: count every reduction per path, function, dtype and
 size bucket, and log the table (TP rank 0 of each group's process) every 30 s.
 """
@@ -65,12 +76,15 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def _flags() -> Tuple[bool, bool, bool]:
-    """(STRICT, UPCAST, TRACE), read once per process; reset_cache() re-reads."""
+def _flags() -> Tuple[bool, bool, bool, bool, bool]:
+    """(STRICT, UPCAST, TRACE, CHUNKED_CUSTOM_AR, CHUNKED_CUSTOM_AR_GRAPH), read
+    once per process; reset_cache() re-reads."""
     return (
         _env_bool("SGLANG_REDUCTION_FP32_STRICT", True),
         _env_bool("SGLANG_REDUCTION_NCCL_FP32_UPCAST", True),
         _env_bool("SGLANG_REDUCTION_TRACE", False),
+        _env_bool("SGLANG_REDUCTION_CHUNKED_CUSTOM_AR", True),
+        _env_bool("SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH", True),
     )
 
 
@@ -86,9 +100,25 @@ def trace_enabled() -> bool:
     return _flags()[2]
 
 
+def chunked_custom_ar_enabled() -> bool:
+    """All-reduces above the custom all-reduce cap run custom AR v2 chunk by
+    chunk (FP32 accumulation) instead of NCCL. Under STRICT only, so STRICT=0
+    keeps the pre-vj NCCL path for A/B controls."""
+    return _flags()[0] and _flags()[3]
+
+
+def chunked_custom_ar_graph_enabled() -> bool:
+    """The chunked custom AR also inside CUDA-graph capture, on groups whose
+    custom AR v2 stages graph inputs through its pull buffer (multi-node). Code
+    version vj-vr; off restores vj (FP32 copy through NCCL inside graphs)."""
+    return chunked_custom_ar_enabled() and _flags()[4]
+
+
 def reset_cache() -> None:
     """Re-read the environment (tests)."""
+    global _TRACE_ON
     _flags.cache_clear()
+    _TRACE_ON = _env_bool("SGLANG_REDUCTION_TRACE", False)
     _nvls_forced_cached.cache_clear()
     _decide.cache_clear()
     with _ONCE_LOCK:
@@ -181,7 +211,7 @@ def nccl_action(path: str, func: str, tensor: torch.Tensor, op) -> str:
     """What to do with a sum-reduction of `tensor` that is about to reach NCCL
     through `path` (pynccl / torch.distributed): PASS, UPCAST or LEGACY; raises
     ReductionPolicyError under STRICT when neither NVLS nor the upcast applies."""
-    strict, upcast, trace = _flags()
+    strict, upcast, trace = _flags()[:3]
     if not tensor.is_cuda or not is_sum(op):
         return PASS
     action = _decide(func, tensor.dtype, strict, upcast, _nvls_forced_cached(func))
@@ -266,9 +296,14 @@ def trace_snapshot() -> Dict[Tuple[str, str, str], int]:
         return dict(_TRACE)
 
 
+# Module-level copy of SGLANG_REDUCTION_TRACE for the hot all-reduce dispatch
+# (one global load when off); reset_cache() refreshes it.
+_TRACE_ON = _env_bool("SGLANG_REDUCTION_TRACE", False)
+
+
 def maybe_record(path: str, tensor: torch.Tensor, rows: Optional[int] = None) -> None:
     """record() when SGLANG_REDUCTION_TRACE is on; for non-NCCL paths."""
-    if trace_enabled():
+    if _TRACE_ON:
         record(path, tensor, rows)
 
 
@@ -443,7 +478,18 @@ def describe() -> str:
             nccl.append(f"{func}=REFUSED")
     return (
         "reduction policy: FP32 accumulation everywhere (paths: custom AR v2 / "
-        "AR+norm / Lamport fp32-acc kernels; SP multimem RS ld_reduce.acc::f32; "
+        "AR+norm / Lamport fp32-acc kernels"
+        + (
+            "; all-reduce above the custom-AR cap = custom AR v2 in chunks"
+            if chunked_custom_ar_enabled()
+            else ""
+        )
+        + (
+            " (also in multi-node CUDA graphs)"
+            if chunked_custom_ar_graph_enabled()
+            else ""
+        )
+        + "; SP multimem RS ld_reduce.acc::f32; "
         "MegaMoE combine fp32; NCCL bf16/fp16 sum via pynccl + torch.distributed: "
         + ", ".join(nccl)
         + "; STRICT=1"

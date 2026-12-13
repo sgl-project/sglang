@@ -1956,6 +1956,14 @@ class Envs:
     SGLANG_REDUCTION_FP32_STRICT = EnvBool(True)
     SGLANG_REDUCTION_NCCL_FP32_UPCAST = EnvBool(True)
     SGLANG_REDUCTION_TRACE = EnvBool(False)
+    # Under STRICT: a BF16/FP16 all-reduce above the custom AR v2 cap runs custom
+    # AR v2 chunk by chunk (FP32 accumulation) instead of reaching NCCL.
+    SGLANG_REDUCTION_CHUNKED_CUSTOM_AR = EnvBool(True)
+    # Code version vj-vr: the chunked custom AR also inside CUDA-graph capture
+    # on groups whose custom AR v2 stages graph inputs through its pull buffer
+    # (multi-node, e.g. VR TP8 verify steps above 1024 rows); off = vj (FP32
+    # copy through NCCL inside graphs).
+    SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

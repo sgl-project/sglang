@@ -864,6 +864,13 @@ class GroupCoordinator:
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
         )
+        if not should_use_custom_allreduce and not should_use_pymscclpp_allreduce:
+            # Above the custom all-reduce cap: custom AR v2 chunk by chunk (FP32
+            # accumulation, MODELS.md M:182) instead of an NCCL ring/tree that
+            # sums BF16 per hop (code version vj, SGLANG_REDUCTION_CHUNKED_CUSTOM_AR).
+            chunked = self._maybe_chunked_custom_all_reduce(input_)
+            if chunked is not None:
+                return chunked
         if (
             pynccl_comm is not None
             and self.is_symmetric_memory_enabled()
@@ -1106,6 +1113,75 @@ class GroupCoordinator:
             return "pynccl"
         return None
 
+    def _custom_ar_rows_cap(self, input_: torch.Tensor) -> int:
+        """The most leading-dim rows of `input_` one custom all-reduce takes
+        (eager), cached per (row bytes, dtype); 0 when none."""
+        row_numel = input_[0].numel() if input_.dim() > 1 else 1
+        key = (row_numel, input_.dtype)
+        cache = self.__dict__.setdefault("_ca_rows_cap_cache", {})
+        if key not in cache:
+            ca = self.ca_comm
+            lo, hi = 0, input_.shape[0]
+            while lo < hi:  # should_custom_ar is monotone in the byte size
+                mid = (lo + hi + 1) // 2
+                if ca.should_custom_ar(input_[:mid]):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo == input_.shape[0]:
+                return lo  # the whole tensor fits; do not cache a bound below the cap
+            cache[key] = lo
+        return cache[key]
+
+    def _chunked_custom_ar_in_graph_ok(self) -> bool:
+        """Inside CUDA-graph capture, whether custom AR v2 may run chunk by chunk.
+
+        Yes when the group stages graph inputs through its symmetric pull buffer
+        (multi-node MNNVL groups, e.g. TP8 over two VR trays): each chunk is then
+        the same eager-plan launch the captured all-reduces below the cap already
+        use. Single-node groups register graph inputs by pointer (one table row
+        per launch), so they keep the FP32-copy path. Code version vj-vr
+        (SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH): VR verify steps of
+        MRR x (block + 1) > 1024 rows (e.g. MRR 160 at block 6) would otherwise
+        reduce an FP32 copy through NCCL inside the graph."""
+        zero_copy = getattr(self.ca_comm, "_zero_copy_inputs", None)
+        return (
+            reduction_policy.chunked_custom_ar_graph_enabled()
+            and zero_copy is not None
+            and not zero_copy()
+            and not is_in_tc_piecewise_cuda_graph()
+        )
+
+    def _maybe_chunked_custom_all_reduce(
+        self, input_: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        ca = self.ca_comm
+        if (
+            ca is None
+            or ca.disabled
+            or input_.dtype not in (torch.bfloat16, torch.float16)
+            or input_.dim() < 1
+            or input_.shape[0] < 2
+            or not input_.is_contiguous()
+            or (input_[0].numel() * input_.element_size()) % 16
+            or not reduction_policy.chunked_custom_ar_enabled()
+        ):
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and not self._chunked_custom_ar_in_graph_ok():
+            return None
+        cap = self._custom_ar_rows_cap(input_)
+        if cap <= 0 or cap >= input_.shape[0]:
+            return None
+        reduction_policy.maybe_record(
+            "ar:ca_chunked_graph" if capturing else "ar:ca_chunked", input_
+        )
+        out = torch.empty_like(input_)
+        for start in range(0, input_.shape[0], cap):
+            end = min(start + cap, input_.shape[0])
+            out[start:end].copy_(ca.custom_all_reduce(input_[start:end]))
+        return out
+
     def _can_use_flashinfer_allreduce(self, input_: torch.Tensor) -> bool:
         if self._fi_workspace_hint is None:
             return False
@@ -1155,7 +1231,8 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
-        reduction_policy.maybe_record(f"ar:{outplace_all_reduce_method}", input_)
+        if reduction_policy._TRACE_ON:
+            reduction_policy.record(f"ar:{outplace_all_reduce_method}", input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled

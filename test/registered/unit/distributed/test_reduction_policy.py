@@ -20,6 +20,8 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ENV_KEYS = (
+    "SGLANG_REDUCTION_CHUNKED_CUSTOM_AR",
+    "SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH",
     "SGLANG_REDUCTION_FP32_STRICT",
     "SGLANG_REDUCTION_NCCL_FP32_UPCAST",
     "SGLANG_REDUCTION_TRACE",
@@ -231,6 +233,81 @@ class TestUpcastNumerics(_EnvCase):
         # FP32 accumulation is (nearly) exact; the BF16 ring is not.
         self.assertLess(int((once != exact).sum()), int((ring != exact).sum()))
         self.assertGreater(int((ring != exact).sum()), 0)
+
+
+class TestChunkedCustomAllReduce(_EnvCase):
+    """All-reduces above the custom-AR cap run custom AR v2 chunk by chunk."""
+
+    def _coordinator(self, cap_bytes):
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        calls = []
+
+        class FakeCA:
+            disabled = False
+            zero_copy = False
+
+            def _zero_copy_inputs(self):
+                return self.zero_copy
+
+            def should_custom_ar(self, t):
+                return t.numel() * t.element_size() <= cap_bytes
+
+            def custom_all_reduce(self, t):
+                calls.append(t.shape[0])
+                return t * 4  # four ranks holding the same rows
+
+        coord = GroupCoordinator.__new__(GroupCoordinator)
+        coord.ca_comm = FakeCA()
+        return coord, calls
+
+    def test_chunks_at_the_cap(self):
+        coord, calls = self._coordinator(
+            cap_bytes=1024 * 64 * 2
+        )  # 1024 rows of 64 bf16
+        x = torch.randn(2500, 64).to(torch.bfloat16)
+        out = coord._maybe_chunked_custom_all_reduce(x)
+        self.assertEqual(calls, [1024, 1024, 452])
+        self.assertTrue(torch.equal(out, x * 4))
+        # fits whole: not chunked (the regular custom AR path takes it)
+        self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x[:1000]))
+        # fp32 and STRICT=0 keep their pre-vj path
+        self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x.float()))
+        self.set_env(SGLANG_REDUCTION_FP32_STRICT="0")
+        self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
+        self.set_env(
+            SGLANG_REDUCTION_FP32_STRICT="1", SGLANG_REDUCTION_CHUNKED_CUSTOM_AR="0"
+        )
+        self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
+
+    def test_chunks_in_graph_capture_only_without_zero_copy(self):
+        import sglang.srt.distributed.parallel_state as ps
+
+        coord, calls = self._coordinator(cap_bytes=1024 * 64 * 2)
+        x = torch.randn(1120, 64).to(torch.bfloat16)  # MRR 160 x 7 verify rows
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            patch.object(ps, "is_in_tc_piecewise_cuda_graph", return_value=False),
+        ):
+            # multi-node group (graph inputs staged through the pull buffer): chunked
+            out = coord._maybe_chunked_custom_all_reduce(x)
+            self.assertEqual(calls, [1024, 96])
+            self.assertTrue(torch.equal(out, x * 4))
+            # single-node zero-copy graph inputs: keep the FP32-copy path
+            coord.ca_comm.zero_copy = True
+            self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
+            coord.ca_comm.zero_copy = False
+            # knob off = vj behaviour inside graphs
+            self.set_env(SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH="0")
+            self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
+            self.set_env(SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH="1")
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            patch.object(ps, "is_in_tc_piecewise_cuda_graph", return_value=True),
+        ):
+            self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
+        rp.reset_cache()
+        self.assertIn("(also in multi-node CUDA graphs)", rp.describe())
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA")
