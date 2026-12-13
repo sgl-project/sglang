@@ -697,6 +697,12 @@ class Envs:
     # before it. Same Gumbel noise per global token id; the shard GEMM's sum order
     # may differ from the full-vocab one in the last bf16 bit of the bias.
     SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT = EnvBool(False)
+    # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: row capacity of the NVLink pull
+    # output of the draft's vocab gather (the kept step logits, bs * gamma rows). 0
+    # keeps the default (max_running_requests rows), which sends B >= 3 blocks to the
+    # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
+    # pulled rows are copied straight into the step-logits buffer. Same values.
+    SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the

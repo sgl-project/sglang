@@ -279,11 +279,15 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         start = int(lm_head.shard_indices.org_vocab_start_index)
         end = int(lm_head.shard_indices.org_vocab_end_index)
         self._w2_rows = slice(start, end)
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: room for the kept step logits
+        # (bs * gamma rows) on the NVLink pull path; None keeps the default rows.
+        spec_rows = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
             dtype=self.step_logits_dtype(lm_head.weight.dtype),
             prefer_nvlink=prefer_nvlink,
+            symm_rows=spec_rows if spec_rows > 0 else None,
         )
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")

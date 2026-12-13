@@ -206,6 +206,7 @@ _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
 
 
 _VOCAB_PARALLEL_DRAFT = envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+_DRAFT_VOCAB_GATHER_ROWS = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
 
 
 def draft_noise_key(random_seed: int) -> int:
@@ -426,6 +427,9 @@ def _gather_step_logits(markov_head, shard_logits, logits_out, rows: int) -> Non
     """The vocab-parallel block's one gather of its kept step logits."""
     local = shard_logits.view(rows, -1)
     out = logits_out.view(rows, -1)
+    if _DRAFT_VOCAB_GATHER_ROWS > 0:
+        markov_head.vocab_shard.gather.gather_into(local, out)
+        return
     full = markov_head.vocab_shard.gather(local)
     out.copy_(full[:, : logits_out.shape[-1]])
 

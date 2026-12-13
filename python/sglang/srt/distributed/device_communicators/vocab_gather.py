@@ -28,6 +28,11 @@ class VocabGather(ABC):
         """Gather compact row blocks as [world_size * rows, local_width]."""
         ...
 
+    def gather_into(self, local: torch.Tensor, out: torch.Tensor) -> None:
+        """``out[:] = self(local)[:, :out.shape[1]]``; a subclass may write the
+        gathered rows into ``out`` without the intermediate whole-row tensor."""
+        out.copy_(self(local)[:, : out.shape[1]])
+
 
 class LocalVocabGather(VocabGather):
     """A group of one: the slice is the whole row."""
@@ -154,6 +159,37 @@ class NVLinkVocabGather(VocabGather):
         if local.is_contiguous() and local.data_ptr() % 16 == 0:
             return local
         return local.clone(memory_format=torch.contiguous_format)
+
+    def gather_into(self, local: torch.Tensor, out: torch.Tensor) -> None:
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: the rank-major gathered rows go
+        # into ``out`` with one transposing copy (no whole-row temporary, then a
+        # second copy). Same values as the default.
+        rows, width = local.shape
+        if (
+            rows <= 1
+            or not out.is_contiguous()
+            or out.shape != (rows, self.world_size * width)
+            or out.dtype != local.dtype
+        ):
+            return super().gather_into(local, out)
+        if local.nbytes <= self.slot_bytes:
+            stacked = self._push_stacked(local)
+        else:
+            total_rows = self.world_size * rows
+            if self.pull_out is None or total_rows > self.pull_out.shape[0]:
+                return super().gather_into(local, out)
+            from sglang.kernels.ops.communication import nvlink_comm
+
+            stacked = self.pull_out[:total_rows]
+            nvlink_comm.all_gather_pull(
+                self.comm,
+                self._kernel_input(local),
+                stacked,
+                out_mc_ptr=self.pull_mc_ptr,
+            )
+        out.view(rows, self.world_size, width).copy_(
+            stacked.view(self.world_size, rows, width).transpose(0, 1)
+        )
 
     def _push(self, local: torch.Tensor) -> torch.Tensor:
         return self._unstack(self._push_stacked(local))
