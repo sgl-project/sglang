@@ -67,12 +67,6 @@ def apply_simulator_defaults(raw_args: argparse.Namespace, argv: list[str]) -> N
         raw_args.disable_prefill_cuda_graph = True
         raw_args.disable_decode_cuda_graph = True
 
-    # CPU-only model validation may still query CUDA capability while
-    # constructing ServerArgs, before the simulator runner is spawned.
-    import torch
-
-    torch.cuda.get_device_capability = lambda *_args, **_kwargs: (10, 0)
-
 
 if __name__ == "__main__":
     install_simulator_runtime_hooks()

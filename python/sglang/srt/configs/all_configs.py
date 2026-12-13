@@ -16,6 +16,7 @@ from sglang.srt.configs.deepseekvl2 import DeepseekVL2Config
 from sglang.srt.configs.dots3 import Dots3Config
 from sglang.srt.configs.dots_ocr import DotsOCRConfig
 from sglang.srt.configs.dots_vlm import DotsVLMConfig
+from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.configs.exaone import ExaoneConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
@@ -80,6 +81,9 @@ from sglang.srt.configs.nano_nemotron_vl import (
 )
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
+from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its layout
+    NemotronShortcutLayout,
+)
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5Config,
@@ -151,6 +155,7 @@ __all__ = [
     "InternS2PreviewConfig",
     "IQuestQ1Config",
     "FlintConfig",
+    "ErgoConfig",
     "IQuestQ1MTPConfig",
     "InternS2MobiusConfig",
     "InternS2MobiusTextConfig",
