@@ -1086,6 +1086,23 @@ def _manager_for_stage(stage, modules):
     return manager, server_args
 
 
+def test_declared_use_dtypes_skips_components_whose_uses_disagree():
+    """Only a dtype every use agrees on may be baked into a layerwise host store;
+    an I2V VAE encodes in fp32 and decodes in bf16, so it keeps its load dtype."""
+    stage = _Stage(
+        ComponentUse("decode", "vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "i2v_vae", target_dtype=torch.float32),
+        ComponentUse("decode", "i2v_vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "text_encoder"),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("vae", "i2v_vae", "text_encoder")
+    }
+    manager, _ = _manager_for_stage(stage, modules)
+
+    assert manager.declared_use_dtypes() == {"vae": torch.bfloat16}
+
+
 def _server_args_with_component_offload(component_name):
     server_args = ServerArgs.__new__(ServerArgs)
     server_args.component_residency = {component_name: "component-offload"}
