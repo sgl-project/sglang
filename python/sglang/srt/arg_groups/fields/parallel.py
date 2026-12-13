@@ -262,6 +262,13 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    shared_experts_dwdp_size: A[
+        Optional[int],
+        "DWDP group size for the Kimi-K3 shared experts without attention DP: each "
+        "rank keeps 1/N and gathers a layer over NVLink before it runs. PD prefill "
+        "only, with an expert-parallel all-to-all backend and replicated shared "
+        "experts (--shared-experts-tp-size 1); N consecutive TP ranks form a group.",
+    ] = None
     enable_dense_mlp_attn_tp: A[
         bool,
         "Shard dense MLP weights across the attention TP group under DP attention.",
