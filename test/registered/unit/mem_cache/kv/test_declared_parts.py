@@ -1,5 +1,6 @@
 """Declared payloads preserve identity through reset, relocation and checkpointing."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -104,19 +105,21 @@ def _build(
     lazy_compaction=True,
     enable_mamba_extra_buffer=False,
     setup=True,
+    geometry=None,
 ):
     if setup:
         setup_allocator_context()
     dense = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
     )
-    geometry = StateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-        extra_parts=extra,
-    )
+    if geometry is None:
+        geometry = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+            extra_parts=extra,
+        )
     if replay is not None:
         geometry = with_state_replay(
             geometry, replay, layer_ids=(1, 2), speculative_num_draft_tokens=gamma
@@ -846,12 +849,8 @@ class TestDeclaredParts(CustomTestCase):
             conv_dtype=torch.float32,
             temporal_state_shape=(1024, 1024),
             temporal_dtype=torch.float32,
-            scratch_parts=(
-                TensorPartDecl(
-                    name="intermediate", shape=(4 * 1024 * 1024,), dtype=torch.float32
-                ),
-            ),
         )
+        # Four verify steps of a 4 MiB state: 16 MiB of scratch per request.
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -860,6 +859,7 @@ class TestDeclaredParts(CustomTestCase):
                 state_geometry=state,
             ),
             page_size=4,
+            speculative_num_draft_tokens=4,
         )
         inp = KVSizingInputs(
             budget_bytes=512 * 1024 * 1024,
@@ -876,8 +876,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized, smaller_estimate)
         self.assertGreaterEqual(sized.max_running_requests, 1)
         self.assertLess(sized.max_running_requests, 8)
-        self.assertEqual(sized.scratch_rows, sized.max_running_requests + 1)
-        self.assertEqual(sized.request_rows, sized.scratch_rows)
+        self.assertEqual(sized.request_rows, sized.max_running_requests + 1)
         self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, inp.budget_bytes)
         frozen = size_plan(
             plan,
@@ -885,7 +884,7 @@ class TestDeclaredParts(CustomTestCase):
             frozen=sized,
         )
         self.assertEqual(frozen.fixed, sized.fixed)
-        self.assertEqual(frozen.scratch_rows, sized.scratch_rows)
+        self.assertEqual(frozen.request_rows, sized.request_rows)
         self.assertLessEqual(frozen.max_running_requests, sized.max_running_requests)
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 
@@ -1038,8 +1037,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized.fixed[0].bytes, expected_table)
         self.assertEqual(
             sized.units("mamba"),
-            int((sized.total_bytes - plan.sink_bytes()) * 0.2)
-            // plan.sub_pool("mamba").spec.entry_bytes(),
+            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").spec.entry_bytes(),
         )
         smaller = size_plan(
             plan, msgspec.structs.replace(inp, budget_bytes=700000), frozen=sized
@@ -3331,10 +3329,54 @@ class TestDeclaredParts(CustomTestCase):
         finally:
             allocator.free(ids)
 
+    def test_conv_only_state_has_no_ssm_verify_scratch(self):
+        """Inkling's short convs and LFM2's ShortConv declare a zero-element SSM
+        state: their verify scratch is the conv windows and the accept count,
+        with no per-step SSM part to size the entry pitch by."""
+        from sglang.srt.configs.inkling import InklingModelConfig
+        from sglang.srt.configs.lfm2 import Lfm2Config
+
+        configs = {
+            "inkling": InklingModelConfig,
+            # Lfm2Config's defaults declare no conv layer.
+            "lfm2": lambda: Lfm2Config(
+                num_hidden_layers=3, layer_types=["full_attention", "conv", "conv"]
+            ),
+        }
+        for name, config in configs.items():
+            with self.subTest(model=name):
+                setup_allocator_context()
+                geometry = StateGeometry.of(config().mamba2_cache_params)
+                self.assertEqual(math.prod(geometry.temporal_state_shape), 0)
+                storage, plan, _ = _build(
+                    state=True, gamma=3, geometry=geometry, setup=False
+                )
+                (request,) = plan.requests()
+                windows = [
+                    f"mamba.intermediate_conv_window.{i}"
+                    for i in range(len(geometry.conv_state_shapes))
+                ]
+                self.assertEqual(
+                    [part.name for part in request.spec.parts],
+                    [*windows, "mamba.accept_count"],
+                )
+                cache = storage.allocator.state.pool.mamba_cache
+                self.assertIsNone(cache.intermediate_ssm)
+                for window, shape in zip(
+                    cache.intermediate_conv_window, geometry.conv_state_shapes
+                ):
+                    self.assertEqual(tuple(window.shape[2:]), (3, *shape))
+
+    def test_unified_refuses_side_state_verify_scratch(self):
+        # Per-layer-embedding side states keep their verify scratch per batch
+        # position, which unified memory no longer allocates.
+        with self.assertRaisesRegex(ValueError, "per-layer-embedding"):
+            _build(state=True, ple=True, gamma=3)
+
     def test_frozen_sizing_reduces_auto_state_demand_with_concurrency(self):
-        for gamma in (None, 3):
-            with self.subTest(scratch=gamma):
-                _, plan, _ = _build(state=True, ple=True, gamma=gamma)
+        for ple, gamma in ((True, None), (False, 3)):
+            with self.subTest(ple=ple, scratch=gamma):
+                _, plan, _ = _build(state=True, ple=ple, gamma=gamma)
                 inp = KVSizingInputs(
                     budget_bytes=1 << 20,
                     context_len=16,
@@ -3350,6 +3392,8 @@ class TestDeclaredParts(CustomTestCase):
                     captured.fixed_bytes
                     + plan.sink_bytes()
                     + 5 * state_bytes
+                    # Each running request's verify scratch entry.
+                    + 5 * sum(r.spec.entry_bytes() for r in plan.requests())
                     + 16 * plan.owner().spec.entry_bytes()
                 )
                 smaller = msgspec.structs.replace(inp, budget_bytes=budget)
@@ -3361,7 +3405,6 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 self.assertEqual(sized.fixed, captured.fixed)
                 self.assertEqual(sized.request_rows, captured.request_rows)
-                self.assertEqual(sized.scratch_rows, captured.scratch_rows)
                 self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, budget)
                 # An explicit state capacity remains a constraint, even if fewer
                 # requests would fit after reducing an automatic capacity.
