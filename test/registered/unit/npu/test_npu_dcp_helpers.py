@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention import dcp as dcp_mod
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -68,14 +69,18 @@ class TestForwardMlaAttentionNpu(CustomTestCase):
         self.assertEqual(out.shape, (2, 2, 4))
         module.attn_mqa.assert_called_once()
 
-    def test_dcp_dsa_merges_with_lse_ag(self):
-        module = self._module((torch.zeros(2, 4, 4), "lse"))
+    def test_dcp_dsa_falls_back_without_triton_ascend(self):
+        lse = torch.arange(8, dtype=torch.float32).view(2, 4)
+        module = self._module((torch.zeros(2, 4, 4), lse))
         backend = SimpleNamespace(
             uses_dcp_partial_attention=MagicMock(return_value=True),
             dcp_size=2,
             use_dsa=True,
         )
         with (
+            envs.SGLANG_ENABLE_NPU_DCP_TRITON_A2A.override(True),
+            patch.object(dcp_mod, "is_triton_ascend_available", return_value=False),
+            patch.object(dcp_mod, "dcp_a2a_reduce_npu_triton") as triton_merge,
             patch.object(
                 dcp_mod, "cp_lse_ag_out_rs_mla_npu", return_value=torch.zeros(2, 2, 4)
             ) as merge,
@@ -87,7 +92,12 @@ class TestForwardMlaAttentionNpu(CustomTestCase):
                 module, backend, object(), "q", "k", "qr", "kr"
             )
         self.assertEqual(out.shape, (2, 2, 4))
+        kwargs = module.attn_mqa_for_dcp_decode.call_args.kwargs
+        self.assertTrue(kwargs["return_softmax_lse"])
+        self.assertFalse(kwargs.get("return_raw_lse_stats", False))
+        triton_merge.assert_not_called()
         merge.assert_called_once()
+        torch.testing.assert_close(merge.call_args.args[1], lse)
 
     def test_dcp_dense_uses_a2a_reduce(self):
         module = self._module((torch.zeros(2, 4, 4), "lse"))
