@@ -208,7 +208,7 @@ python3 -m sglang.benchmark.server_traffic \
 ### Other key options
 
 - `--output-file FILE.jsonl`: append JSONL results to file; auto-named if unspecified
-- `--output-details`: include per-request arrays (generated texts, errors, ttfts, itls, input/output lens)
+- Use `--output-details` to save per-request lengths, timings, generated text, and errors.
 - `--extra-request-body '&#123;"top_p":0.9,"temperature":0.6&#125;'`: merged into payload (sampling params, etc.)
 - `--disable-ignore-eos`: pass through EOS behavior (varies by backend)
 - `--warmup-requests N`: run warmup requests with short output first (default 1)
@@ -294,6 +294,7 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 With `--output-details`, an extended object also includes arrays:
 
 - `input_lens`, `output_lens`
+- `e2e_latencies` records end-to-end latency in seconds in the same order as `errors`. Failed requests have a `null` entry. To reproduce `mean_e2e_latency_ms`, average the non-null values and multiply by 1000.
 - `ttfts`, `itls` (per request: ITL arrays)
 - `generated_texts`, `errors`
 

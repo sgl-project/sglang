@@ -147,8 +147,8 @@ pub struct Args {
     #[arg(long)]
     pub output_file: Option<String>,
 
-    /// Also write the per-request columns (input/output lens, TTFTs, ITLs,
-    /// generated texts, errors) into the result line.
+    /// Also write per-request input/output lengths, end-to-end latencies,
+    /// TTFTs, ITLs, generated texts, and errors into the result line.
     #[arg(long)]
     pub output_details: bool,
 

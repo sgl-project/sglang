@@ -499,6 +499,7 @@ pub fn result_json(
         let details = serde_json::json!({
             "input_lens": outputs.iter().map(|o| o.prompt_len).collect::<Vec<_>>(),
             "output_lens": metrics.output_lens,
+            "e2e_latencies": outputs.iter().map(|o| o.success.then_some(o.latency)).collect::<Vec<_>>(),
             "ttfts": outputs.iter().map(|o| o.ttft).collect::<Vec<_>>(),
             "itls": outputs.iter().map(|o| o.itl.clone()).collect::<Vec<_>>(),
             "generated_texts": outputs.iter().map(|o| o.generated_text.clone()).collect::<Vec<_>>(),
@@ -673,6 +674,41 @@ mod tests {
             None
         );
         assert_eq!(accept_length_from_server_info(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn result_json_keeps_failed_request_slots_in_e2e_latencies() {
+        let outputs = [
+            output(0.05, vec![], 0.12, 1),
+            RequestOutput {
+                success: false,
+                latency: 0.08,
+                error: "invalid response".into(),
+                ..Default::default()
+            },
+            output(0.05, vec![], 0.32, 1),
+        ];
+        let metrics = calculate(&outputs, &[1, 0, 1], 1.0);
+        let result_for = |output_details| {
+            let args = Args {
+                output_details,
+                ..Default::default()
+            };
+            result_json(&metrics, &args, f64::INFINITY, 1.0, None, None, &outputs)
+        };
+
+        let details = result_for(true);
+        assert_eq!(details["completed"], 2);
+        assert!((metrics.e2e.mean - 220.0).abs() < 1e-9);
+        assert_eq!(
+            details["errors"],
+            serde_json::json!(["", "invalid response", ""])
+        );
+        assert_eq!(
+            details["e2e_latencies"],
+            serde_json::json!([0.12, null, 0.32])
+        );
+        assert!(result_for(false).get("e2e_latencies").is_none());
     }
 
     /// The result names only the shaping args of the dataset that ran, so a
