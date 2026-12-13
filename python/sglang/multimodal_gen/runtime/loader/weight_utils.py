@@ -9,10 +9,13 @@ import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 import filelock
 import torch
+from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import safe_open
 from torch.distributed.tensor import DTensor
 from tqdm.auto import tqdm
@@ -25,11 +28,18 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
     FALLBACK_READER,
+    ParallelSafetensorsReader,
     RunaiStreamerReader,
     select_weight_reader,
 )
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    checkpoint_metadata_check,
+)
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     HAS_RUNAI_MODEL_STREAMER,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -53,9 +63,9 @@ def checkpoint_weights_iterator(
         )
         return
     if os.path.isfile(model_path):
-        files = [model_path] if model_path.endswith((".bin", ".pt")) else []
+        files = [model_path] if model_path.endswith((".bin", ".pt", ".pth")) else []
     else:
-        for suffix in ("*.bin", "*.pt"):
+        for suffix in ("*.bin", "*.pt", "*.pth"):
             files = filter_files_not_needed_for_inference(
                 sorted(str(path) for path in Path(model_path).glob(suffix))
             )
@@ -111,12 +121,6 @@ if HAS_RUNAI_MODEL_STREAMER:
 # lock files in the temp directory will be automatically deleted when the
 # system reboots, so users will not complain about annoying lock files
 temp_dir = tempfile.gettempdir()
-
-
-class DisabledTqdm(tqdm):
-    def __init__(self, *args, **kwargs):
-        kwargs["disable"] = True
-        super().__init__(*args, **kwargs)
 
 
 def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
@@ -216,6 +220,17 @@ def _raise_if_duplicate_safetensors_keys(
     )
 
 
+def load_safetensors_file(
+    path: str | os.PathLike[str], *, device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    tensors, move_to = on_device_or_cpu(
+        partial(safetensors_load_file, str(path)), device=str(device)
+    )
+    if move_to is not None:
+        tensors = {name: tensor.to(move_to) for name, tensor in tensors.items()}
+    return tensors
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     to_cpu: bool = True,
@@ -223,8 +238,13 @@ def safetensors_weights_iterator(
     key_filter: Callable[[str], bool] | None = None,
     clone_streamed_tensors: bool = True,
     weight_load_plan: WeightLoadPlan | None = None,
+    load_group: torch.distributed.ProcessGroup | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    `load_group` names ranks that all load these files now; a reader may split the
+    reads across them.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -234,9 +254,6 @@ def safetensors_weights_iterator(
         device = str(checkpoint_device)
     else:
         device = "cpu" if to_cpu else str(get_local_torch_device())
-    # The caller may still pass the old boolean; map it onto a backend name so
-    # there is one place that decides, and it is the place that knows which
-    # backends can skip keys.
     requested = None
     if use_runai_model_streamer is not None:
         requested = (
@@ -258,16 +275,23 @@ def safetensors_weights_iterator(
     )
 
     # validation must not modify checkpoints or shared cache blobs
-    unreadable_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
-    if unreadable_files:
-        raise RuntimeError(
-            f"Cannot read {len(unreadable_files)} safetensors file(s): "
-            f"{[os.path.basename(f) for f in unreadable_files]}. "
-            "Files were not modified. Check permissions and checkpoint integrity; "
-            "repair or re-download the checkpoint if needed."
+    with (
+        checkpoint_metadata_check(torch.device(device), load_group)
+        if isinstance(backend, ParallelSafetensorsReader) and load_group is not None
+        else nullcontext()
+    ):
+        unreadable_files, duplicate_files_by_key = _scan_safetensors_files(
+            hf_weights_files
         )
+        if unreadable_files:
+            raise RuntimeError(
+                f"Cannot read {len(unreadable_files)} safetensors file(s): "
+                f"{[os.path.basename(f) for f in unreadable_files]}. "
+                "Files were not modified. Check permissions and checkpoint integrity; "
+                "repair or re-download the checkpoint if needed."
+            )
 
-    _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
+        _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
 
     yield from backend.iter_weights(
         hf_weights_files,
@@ -276,7 +300,21 @@ def safetensors_weights_iterator(
         key_filter=key_filter,
         clone_tensors=clone_streamed_tensors,
         show_progress=enable_tqdm,
+        load_group=load_group,
     )
+
+
+def mmap_safetensors_to_device(
+    files: list[str],
+    device: torch.device,
+    *,
+    key_filter: Callable[[str], bool] | None = None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Upload one CPU mapping at a time; the caller can adopt its device storage."""
+    for name, tensor in safetensors_weights_iterator(
+        files, to_cpu=True, key_filter=key_filter
+    ):
+        yield name, tensor.to(device)
 
 
 def _load_pt_file(bin_file: str, device: str) -> dict:
