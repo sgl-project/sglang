@@ -2240,7 +2240,15 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
     if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
         return False
-    if mla_enabled and not cfg.enable_unified_memory:
+    if (
+        mla_enabled
+        and not cfg.enable_unified_memory
+        and (
+            cfg.enable_hisparse
+            or cfg.enable_dsa_cache_layer_split
+            or cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16")
+        )
+    ):
         return False
     if cfg.prefill_only_disable_kv_cache:
         return False
