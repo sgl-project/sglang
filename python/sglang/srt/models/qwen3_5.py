@@ -2464,6 +2464,13 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if self.pp_group.is_last_rank and head is not None:
             del self.lm_head.weight
             self.lm_head.weight = head
+            # binding only the weight tensor leaves the draft's stale
+            # UnquantizedEmbeddingMethod + no scale. Recover them from the tensor.
+            from sglang.srt.layers.quantization.lm_head_fp8 import (
+                install_lm_head_fp8_from_tensor,
+            )
+
+            install_lm_head_fp8_from_tensor(self.lm_head, head, dst_model=self)
         if _is_xpu:
             torch.xpu.empty_cache()
             torch.xpu.synchronize()

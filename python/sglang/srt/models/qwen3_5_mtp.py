@@ -228,6 +228,14 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         if head is not None and not self.config.tie_word_embeddings:
             del self.lm_head.weight
             self.lm_head.weight = head
+            # tensor-shared FP8 head must carry scale + method to the draft.
+            # (set_lm_head_from_target shares the whole module; the draft worker's
+            # propagate_lm_head_fp8_state records that borrowing.)
+            from sglang.srt.layers.quantization.lm_head_fp8 import (
+                install_lm_head_fp8_from_tensor,
+            )
+
+            install_lm_head_fp8_from_tensor(self.lm_head, head, dst_model=self)
         current_platform.empty_cache()
         current_platform.synchronize()
 

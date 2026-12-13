@@ -25,6 +25,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -171,6 +172,29 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         pin_memory=target_device.type != "cpu" and is_pin_memory_available(),
     ):
         yield module
+
+
+# Which model a restore/postprocess pass belongs to. A speculative draft can share
+# the target's lm_head *module*, so one quant method is visited once per model on an
+# online weight update; a method that repacks in place needs to tell the owner's pass
+# (restore -> load -> requantize) from a borrower's pass (must leave the shared weight
+# alone). None outside a load pass.
+_LOAD_PASS_MODEL: ContextVar[Optional[torch.nn.Module]] = ContextVar(
+    "load_pass_model", default=None
+)
+
+
+@contextmanager
+def load_pass_model(model: torch.nn.Module):
+    token = _LOAD_PASS_MODEL.set(model)
+    try:
+        yield
+    finally:
+        _LOAD_PASS_MODEL.reset(token)
+
+
+def get_load_pass_model() -> Optional[torch.nn.Module]:
+    return _LOAD_PASS_MODEL.get()
 
 
 # The checkpoint files the default loader read, as (folder, files), by the weight source's
@@ -1212,14 +1236,15 @@ class DefaultModelLoader(BaseModelLoader):
     def postprocess_weights(model, target_device):
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
-        for module, quant_method in _modules_with_quant_method(model):
-            # When quant methods need to process weights after loading
-            # (for repacking, quantizing, etc), they expect parameters
-            # to be on the global target device. This scope is for the
-            # case where cpu offloading is used, where we will move the
-            # parameters onto device for processing and back off after.
-            with device_loading_context(module, target_device):
-                quant_method.process_weights_after_loading(module)
+        with load_pass_model(model):
+            for module, quant_method in _modules_with_quant_method(model):
+                # When quant methods need to process weights after loading
+                # (for repacking, quantizing, etc), they expect parameters
+                # to be on the global target device. This scope is for the
+                # case where cpu offloading is used, where we will move the
+                # parameters onto device for processing and back off after.
+                with device_loading_context(module, target_device):
+                    quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
 
     @staticmethod
@@ -1227,11 +1252,12 @@ class DefaultModelLoader(BaseModelLoader):
         """Undo in-place quant packing so fresh weights can be loaded."""
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
-        for module, quant_method in _modules_with_quant_method(model):
-            # AMX packing and the MXFP4 backend wrappers are duck-typed and cannot restore
-            if isinstance(quant_method, QuantizeMethodBase):
-                with device_loading_context(module, target_device):
-                    quant_method.restore_weights_before_loading(module)
+        with load_pass_model(model):
+            for module, quant_method in _modules_with_quant_method(model):
+                # AMX packing and the MXFP4 backend wrappers are duck-typed and cannot restore
+                if isinstance(quant_method, QuantizeMethodBase):
+                    with device_loading_context(module, target_device):
+                        quant_method.restore_weights_before_loading(module)
 
 
 class LayeredModelLoader(DefaultModelLoader):

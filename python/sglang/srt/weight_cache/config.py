@@ -31,8 +31,9 @@ from .transport import weight_cache_quant_hash
 
 if TYPE_CHECKING:
     import torch
-    from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
+
+    from sglang.srt.configs.model_config import ModelConfig
 
 
 def _hf_config_hash(hf_config: PretrainedConfig) -> str:
@@ -159,6 +160,7 @@ def _expert_placement() -> str:
     one. The daemon and the engine compute it before loading (the EPLB
     algorithm, redundant experts and --init-expert-location all shape it)."""
     import torch
+
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 
     metadata = get_global_expert_location_metadata()

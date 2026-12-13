@@ -405,7 +405,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--quantize-lm-head-fp8`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantize a bf16 LM head to block-FP8 [128, 128] at load time. The head is read once per speculative draft step plus once per verify step, so halving its bytes speeds up decode; the weight is stored once and the logits stay FP32. Opt-in because it changes the logits.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantize a bf16 LM head to block-FP8 [128, 128] at load time. The head is read once per speculative draft step plus once per verify step, so halving its bytes speeds up decode; the weight is stored once and the logits stay FP32. Opt-in because it changes the logits. CUDA sm>=89 only; on other devices (CPU/ROCm/XPU/NPU), for tied embeddings, and for speculative token-map / EAGLE3 hot-token head slicing, the head stays bf16 with a warning.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
