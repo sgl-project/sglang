@@ -820,7 +820,6 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 )
             )
 
-
     def test_fp4_front_padding_slot_zero_is_never_written(self):
         """Repeated zero padding locs leave the reserved slot 0 untouched and the valid rows exact."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
@@ -854,6 +853,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(k_pay, k_pay_ref))
         self.assertTrue(torch.equal(k_scl, k_scl_ref))
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
