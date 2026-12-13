@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
@@ -49,6 +50,10 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_back
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
+from sglang.srt.layers.quantization.unquant import (
+    precompile_splitk_tactics,
+    register_bf16_splitk_tactics,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -128,6 +133,10 @@ class ErgoForCausalLM(nn.Module):
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
+        self.vr_gemm_table = _register_vr_gemm_table()
+
+    def precompile_kernels_after_loading(self) -> None:
+        _precompile_dense_gemm_kernels(self)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -817,6 +826,70 @@ def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
         param.data[loc_sl].copy_(qw.view(loc.shape))
         scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
     return range(lo, hi)
+
+
+# SGLANG_OPT_ERGO_VR_GEMM_TABLE: Ergo-1 TP8 dense BF16 GEMMs on VR (sm_107), measured
+# with cold weights under CUDA-graph replay.
+# Exact (m, n, k) -> FlashInfer cluster split-K (mma_m, mma_n, split_k, stages); decode
+# rows are 5 x batch (DSpark block 4), and the DSpark draft's qkv shares wqkv's shape.
+_VR_SPLITK_CLUSTER = {
+    **{
+        (m, 1024, 8192): t  # shared-expert up: 6.2 -> 2.6-3.5 us (TGV)
+        for m, t in [(5, (64, 8, 8, 10)), (10, (64, 8, 4, 11))]
+        + [(m, (64, 16, 4, 10)) for m in (20, 25, 30)]
+    },
+    # VR c1 (DSpark block 7, m = 8 x batch): the shared-expert up keeps the split_k of
+    # its built-in row (the bits depend on split_k only; split 4 was (64, 16, 4, 10))
+    # with faster tiles: 0.25 us a layer at m = 8 (63-layer chain with the router GEMV
+    # on the side stream).
+    **{(m, 1024, 8192): (64, 8, 4, 14) for m in (4, 8)},
+    **{(m, 1024, 8192): (64, 8, 4, 11) for m in (12, 15, 16)},
+    **{
+        (m, 1280, 8192): t  # wqkv: 4.8-5.1 -> 3.0-3.8 us (cuBLAS)
+        for m, t in [(4, (64, 8, 8, 10)), (5, (64, 8, 8, 10)), (8, (64, 8, 8, 10))]
+        + [(m, (64, 16, 8, 12)) for m in (10, 12)]
+        + [(m, (64, 16, 4, 10)) for m in (15, 16, 20, 24, 25, 28, 30, 32)]
+    },
+    **{
+        (m, 4096, 8192): t  # dense block up: 7.8-9.6 -> 6.3-7.8 us
+        for m, t in [(5, (128, 8, 4, 9)), (10, (128, 16, 4, 8))]
+        + [(m, (64, 32, 2, 13)) for m in (15, 20, 25, 30)]
+    },
+}
+# Exact (m, n, k) -> FlashInfer warp split-K (output_tile, token_tile, k_tile, stages,
+# loaders).
+_VR_SPLITK_WARP = {
+    (5, 8192, 4096): (16, 8, 128, 8, 1),  # dense block down: 7.5 -> 6.3 us (TGV)
+    (10, 8192, 4096): (16, 16, 128, 6, 1),
+    # wqkv at VR c1: the built-in rows' k_tile 256 (the bits depend on k_tile only) with
+    # 16 stages; 0.5 us a layer at m = 8 (64-layer QKV + q/k-norm + o_proj chain).
+    (8, 1280, 8192): (16, 8, 256, 16, 2),
+    (16, 1280, 8192): (16, 8, 256, 16, 2),
+}
+
+
+def _vr_gemm_table_on() -> bool:
+    return envs.SGLANG_OPT_ERGO_VR_GEMM_TABLE.get() and current_arch().is_sm(10, 7)
+
+
+def _register_vr_gemm_table() -> bool:
+    if not _vr_gemm_table_on():
+        return False
+    register_bf16_splitk_tactics(cluster=_VR_SPLITK_CLUSTER, warp=_VR_SPLITK_WARP)
+    return True
+
+
+def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
+    """JIT-compile the dense BF16 GEMM / epilogue kernels the decode and verify
+    graphs use, before CUDA graph capture."""
+    if model.vr_gemm_table and precompile_splitk_tactics(
+        keys={**_VR_SPLITK_CLUSTER, **_VR_SPLITK_WARP}
+    ):
+        logger.info(
+            "Ergo VR200 BF16 GEMM table on (SGLANG_OPT_ERGO_VR_GEMM_TABLE): "
+            "%d split-K tactics precompiled",
+            len(_VR_SPLITK_CLUSTER) + len(_VR_SPLITK_WARP),
+        )
 
 
 EntryClass = ErgoForCausalLM
