@@ -54,6 +54,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     precompile_splitk_tactics,
     register_bf16_splitk_tactics,
+    register_bf16_wide_splitk_tactics,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -136,6 +137,7 @@ class ErgoForCausalLM(nn.Module):
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
         self.vr_gemm_table = _register_vr_gemm_table()
+        self.vr_qkv_wide_table = _register_vr_qkv_wide_table()
 
     def precompile_kernels_after_loading(self) -> None:
         _precompile_dense_gemm_kernels(self)
@@ -1131,6 +1133,42 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
     return len(keys)
 
 
+# SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK: wqkv (8 q + 1 k + 1 v heads of 128 at TP8,
+# hidden 8192; the DSpark draft's qkv has the same shape) at 33..64 rows (DSpark
+# block 7: 5-8 requests), where cuBLAS runs nvjet split-K 8 plus a splitKreduce
+# launch (Rhea, real weights, 8 requests: +4.35 us GEMM + 1.76 us reduce a layer).
+# The cluster split-K reduces its K slices over DSMEM in the kernel (no reduce
+# launch) and streams its weight tiles before the PDL wait. Rhea L0 (one GPU, cold
+# weights, 64-call CUDA graph): at 40-64 rows (64, 32, 4, 8) runs 4.73-4.77 us
+# chained after a GEMM against cuBLAS 5.53-5.64 (the gain needs the PDL lead the
+# server's predecessor gives). From 65 rows cuBLAS wins (best cluster tactic
+# (64, 32, 2, 9) 6.09-7.43 us), so _MAX_M stays 64 by default; rows 65..128
+# (opt-in via _MAX_M) take (64, 32, 2, 9).
+_VR_QKV_WIDE_SHAPE = (1280, 8192)
+_VR_QKV_WIDE_TACTIC_LE64 = (64, 32, 4, 8)
+_VR_QKV_WIDE_TACTIC_LE128 = (64, 32, 2, 9)
+
+
+def _vr_qkv_wide_table() -> dict:
+    max_m = min(128, max(32, envs.SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M.get()))
+    n, k = _VR_QKV_WIDE_SHAPE
+    return {
+        (m, n, k): _VR_QKV_WIDE_TACTIC_LE64 if m <= 64 else _VR_QKV_WIDE_TACTIC_LE128
+        for m in range(33, max_m + 1)
+    }
+
+
+def _register_vr_qkv_wide_table() -> dict:
+    """The wqkv rows above 32 registered on VR (sm_107), or {} when off."""
+    if not (
+        envs.SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK.get() and current_arch().is_sm(10, 7)
+    ):
+        return {}
+    table = _vr_qkv_wide_table()
+    register_bf16_wide_splitk_tactics(table)
+    return table
+
+
 def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
     """JIT-compile the dense BF16 GEMM / epilogue kernels the decode and verify
     graphs use, before CUDA graph capture."""
@@ -1149,6 +1187,21 @@ def _precompile_dense_gemm_kernels(model: ErgoForCausalLM) -> None:
             "%d split-K tactics precompiled",
             len(_VR_SPLITK_CLUSTER) + len(_VR_SPLITK_WARP),
         )
+    if model.vr_qkv_wide_table:
+        if precompile_splitk_tactics(keys=model.vr_qkv_wide_table):
+            logger.info(
+                "Ergo VR200 wqkv cluster split-K above 32 rows on "
+                "(SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK): rows 33-%d, tactics %s",
+                max(m for m, _, _ in model.vr_qkv_wide_table),
+                sorted(set(model.vr_qkv_wide_table.values())),
+            )
+        else:
+            # The split-K routes exist only with the cutedsl BF16 GEMM backend;
+            # without it the rows are never dispatched and wqkv stays on cuBLAS.
+            logger.warning(
+                "SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK is set but the BF16 split-K "
+                "GEMM path is off (--bf16-gemm-backend is not cutedsl): no effect"
+            )
 
 
 EntryClass = ErgoForCausalLM

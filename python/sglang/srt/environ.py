@@ -3085,6 +3085,15 @@ class Envs:
     # the TGV / cuBLAS routes. Same math, different fp32 summation order. Needs the
     # cutedsl BF16 GEMM backend (the default on SM10x).
     SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
+    # Ergo-1 TP8 on VR (sm_107), wqkv (and the DSpark draft's qkv, same shape) at 33
+    # to SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M decode / verify rows: the cluster
+    # split-K GEMM (split partials reduced in-kernel over DSMEM, weights loaded before
+    # the PDL wait) instead of cuBLAS's split-K tile and its separate splitKreduce
+    # launch. Same math, another fp32 summation order (not bitwise to cuBLAS).
+    SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK = EnvBool(False)
+    # Largest row count the knob above serves (33..128). Above 64 rows cuBLAS measured
+    # faster on VR, so the default keeps them on cuBLAS.
+    SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M = EnvInt(64)
     # With SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV and SGLANG_OPT_ERGO_VR_GEMM_TABLE on VR
     # (sm_107), decode / verify of 8 or 16 rows: the attention QKV projection runs
     # as a warp split-K GEMM launched in clusters of one head whose epilogue gathers

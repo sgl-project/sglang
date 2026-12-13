@@ -1220,9 +1220,11 @@ def run_splitk_dense(
     out,
     pdl: bool,
     tactic: SplitKTactic,
+    *,
+    max_m: int = _MAX_M,
 ):
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
-    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
+    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out), max_m=max_m)
     has_bias = bias is not None
     cute_tensors = _to_cute_swap(a, b, out, bias)
     compiled = _get_compiled_splitk_kernel(
