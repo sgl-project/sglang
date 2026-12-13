@@ -26,7 +26,7 @@ from sglang.srt.models import qwen2_moe
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
+def _make_fake_moe(overlap_spec, seen_pre_quant):
     alt_event = object()
     cur_event = object()
     waits = []
@@ -53,7 +53,7 @@ def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
 
     moe = SimpleNamespace(
         alt_stream=alt_stream,
-        shared_expert=shared_expert,
+        shared_expert=object(),
         shared_expert_gate=None,
         supports_deferred_finalize=True,
         enable_shared_expert_fusion=False,
@@ -84,16 +84,16 @@ def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
     return moe, cur_stream, alt_stream, cur_event, alt_event, waits
 
 
-def _make_spec_probe_moe(*, quant_method, hidden_size=256, fp4_allgather=False):
+def _make_spec_probe_moe(quant_method):
     dispatcher = object.__new__(StandardDispatcher)
-    dispatcher.fp4_allgather = fp4_allgather
+    dispatcher.fp4_allgather = False
 
     experts = object.__new__(FusedMoE)
     experts._use_ascend_fuseep = False
     experts._mega_moe_nvfp4 = False
     experts.dispatcher = dispatcher
     experts.quant_method = quant_method
-    experts.hidden_size = hidden_size
+    experts.hidden_size = 256
     experts.trtllm_padded_hidden_size = None
     experts.w13_input_scale_quant = torch.tensor([1.0], dtype=torch.float32)
 
@@ -176,7 +176,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
             patch.object(
                 qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
-            ),
+            ) as piecewise,
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
             patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
@@ -184,54 +184,30 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 "quantize_nvfp4_static_input",
                 return_value=fake_static,
             ),
-        ):
-            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
-                moe, x, defer_finalize=True
-            )
-
-        self.assertEqual(len(seen), 1)
-        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4InputPreQuant)
-        self.assertIs(seen[0][1].ready, alt_event)
-
-        seen.clear()
-        moe._router_quant_overlap_spec = ("nvfp4_per_token", None)
-        with (
-            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
-            patch.object(
-                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
-            ),
-            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_nvfp4_per_token_input",
                 return_value=fake_pt,
-            ),
+            ) as per_token,
         ):
-            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
-                moe, x, defer_finalize=True
-            )
-        self.assertEqual(len(seen), 1)
-        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant)
-        self.assertIs(seen[0][1].ready, alt_event)
+            forward = qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream
+            forward(moe, x, defer_finalize=True)
+            moe._router_quant_overlap_spec = ("nvfp4_per_token", None)
+            forward(moe, x, defer_finalize=True)
+            piecewise.return_value = True
+            forward(moe, x, defer_finalize=True)
 
-        # Under TC piecewise CUDA graph, pre_quant must be skipped.
-        seen.clear()
-        with (
-            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
-            patch.object(qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=True),
-            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
-            patch.object(torch.cuda, "stream", return_value=nullcontext()),
-            patch.object(
-                flashinfer_trtllm,
-                "quantize_nvfp4_per_token_input",
-                side_effect=AssertionError("should not pre-quant under TC piecewise"),
-            ),
-        ):
-            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
-                moe, x, defer_finalize=True
-            )
-        self.assertEqual(seen, [("deferred", None)])
+        per_token.assert_called_once_with(x)
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4InputPreQuant)
+        self.assertIsInstance(seen[1][1], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant)
+        self.assertEqual(
+            seen,
+            [
+                ("deferred", fake_static._replace(ready=alt_event)),
+                ("deferred", fake_pt._replace(ready=alt_event)),
+                ("deferred", None),
+            ],
+        )
 
     def test_resolve_spec_accepts_and_rejects_configurations(self):
         fp8_method = object.__new__(Fp8MoEMethod)
@@ -240,7 +216,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         fp8_method.block_quant = True
         fp8_method.use_mxfp8 = False
         fp8_method.is_fp4_expert = False
-        moe, experts = _make_spec_probe_moe(quant_method=fp8_method, hidden_size=256)
+        moe, experts = _make_spec_probe_moe(fp8_method)
 
         with (
             patch.object(qwen2_moe, "_is_cuda", True),
@@ -303,16 +279,10 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
 
         cur_stream = SimpleNamespace(wait_event=lambda ev: events.append(ev))
         ready_ev = object()
-        pre_quant = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
-            _TensorStub("q"), _TensorStub("sf"), ready=ready_ev
-        )
+        q, sf = _TensorStub("q"), _TensorStub("sf")
         with patch.object(torch.cuda, "current_stream", return_value=cur_stream):
-            flashinfer_trtllm._consume_pre_quant_ready(
-                pre_quant, pre_quant.x_q, pre_quant.x_sf_t
-            )
-            flashinfer_trtllm._consume_pre_quant_ready(
-                pre_quant._replace(ready=None), pre_quant.x_q, pre_quant.x_sf_t
-            )
+            flashinfer_trtllm._consume_pre_quant_ready(ready_ev, q, sf)
+            flashinfer_trtllm._consume_pre_quant_ready(None, q, sf)
 
         self.assertEqual(events, [ready_ev])
         self.assertEqual(recorded, [("q", cur_stream), ("sf", cur_stream)])

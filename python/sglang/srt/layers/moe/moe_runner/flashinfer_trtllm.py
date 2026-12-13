@@ -1239,7 +1239,9 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
             if isinstance(pre_quant, Fp8GroupQuantInputPreQuant):
                 assert pre_quant.x_q.shape[0] == hidden_states.shape[0]
-                _consume_pre_quant_ready(pre_quant, pre_quant.x_q, pre_quant.x_sf_t)
+                _consume_pre_quant_ready(
+                    pre_quant.ready, pre_quant.x_q, pre_quant.x_sf_t
+                )
                 a_q, a_sf_t = pre_quant.x_q, pre_quant.x_sf_t
             else:
                 a_q, a_sf = per_token_group_quant_fp8(
@@ -1941,10 +1943,12 @@ class Nvfp4PerTokenInputPreQuant(NamedTuple):
     ready: Optional[torch.cuda.Event] = None
 
 
-def _consume_pre_quant_ready(pre_quant: Any, *tensors: torch.Tensor) -> None:
-    if pre_quant.ready is not None:
+def _consume_pre_quant_ready(
+    ready: Optional[torch.cuda.Event], *tensors: torch.Tensor
+) -> None:
+    if ready is not None:
         current_stream = torch.cuda.current_stream()
-        current_stream.wait_event(pre_quant.ready)
+        current_stream.wait_event(ready)
         for tensor in tensors:
             tensor.record_stream(current_stream)
 
@@ -2116,23 +2120,23 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
                 hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
             )
             _consume_pre_quant_ready(
-                pre_quant, pre_quant.x_fp4, pre_quant.x_sf, pre_quant.per_token_scale
+                pre_quant.ready,
+                pre_quant.x_fp4,
+                pre_quant.x_sf,
+                pre_quant.per_token_scale,
             )
         else:
             pre_quant = quantize_nvfp4_per_token_input(hidden_states)
         hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
         per_token_scale = pre_quant.per_token_scale
+    elif isinstance(pre_quant, Nvfp4InputPreQuant):
+        assert hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
+        _consume_pre_quant_ready(pre_quant.ready, pre_quant.x_fp4, pre_quant.x_sf)
+        hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
     else:
-        if isinstance(pre_quant, Nvfp4InputPreQuant):
-            assert (
-                hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
-            )
-            _consume_pre_quant_ready(pre_quant, pre_quant.x_fp4, pre_quant.x_sf)
-            hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
-        else:
-            hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
-                hidden_states, quant_info.w13_input_scale_quant
-            )
+        hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
+            hidden_states, quant_info.w13_input_scale_quant
+        )
     hs_scale = hs_scale_linear.view(torch.float8_e4m3fn).reshape(
         *hs_scale_linear.shape[:-1], -1
     )
