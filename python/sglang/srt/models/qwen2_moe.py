@@ -234,10 +234,12 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
-        choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
-        if choice is not None:
-            x, _ = self.down_proj(self.dual_gemm(x, self.gate_up_proj, choice))
-            return x
+        # dual_gemm off (shared experts, ineligible layers): skip select()'s module lookups.
+        if self.dual_gemm.enabled:
+            choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+            if choice is not None:
+                x, _ = self.down_proj(self.dual_gemm(x, self.gate_up_proj, choice))
+                return x
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))

@@ -119,6 +119,11 @@ class DualGemm:
         self.mode = None
         self.quack_prefill_min_tokens = None
 
+    @property
+    def enabled(self) -> bool:
+        # False: select() can only return None.
+        return self.mode is not None or self.quack_prefill_min_tokens is not None
+
     @staticmethod
     def _use_quack_swiglu_gemm(gate_up_proj: "MergedColumnParallelLinear") -> bool:
         if not is_cuda():
