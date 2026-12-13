@@ -452,6 +452,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_1_npu_a3 }}
         run: |
           set -o pipefail
@@ -524,6 +525,20 @@ jobs:
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
 
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Coverage data is staged in the job-local /tmp/precise-test (see
+          # PRECISE_TEST_CACHE_ROOT above) and keeps the
+          # <run>-attempt-<n>/outputs/... layout, so setup-covstub can cp -a
+          # 1:1 into the shared cache exactly like the extra-a relay.
+          name: coverage-outputs-multimodal-gen-test-1-npu-a3-part${{ matrix.part }}
+          path: /tmp/precise-test/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
       - name: Upload diffusion failure artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -594,6 +609,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_4_npu_a3 }}
         run: |
           set -o pipefail
@@ -665,6 +681,18 @@ jobs:
             --partition-id ${{ matrix.part }} \
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
+
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Same local staging and layout as multimodal-gen-test-1-npu-a3
+          # above — setup-covstub cp -a's it 1:1 into the shared cache.
+          name: coverage-outputs-multimodal-gen-test-4-npu-a3-part${{ matrix.part }}
+          path: /tmp/precise-test/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
 
       - name: Upload diffusion failure artifacts
         if: always()
@@ -1020,17 +1048,39 @@ jobs:
           name: coverage-outputs-extra-a-test-npu
           path: /tmp/extra-a-coverage
 
-      - name: Merge extra-a coverage and earlier attempts into shared run dir
+      - name: Collect multimodal coverage artifacts
+        # Multimodal gen tests stage coverage in their job-local /tmp and ship
+        # it here via artifacts — same relay pattern as extra-a. Two partitions
+        # per suite → two artifacts each. A pattern that matches nothing is a
+        # no-op (e.g. all suites skipped), while a real download failure fails
+        # this job instead of silently publishing a baseline with gaps.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-outputs-multimodal-gen-test-*-part*
+          path: /tmp/multimodal-coverage
+          merge-multiple: true
+
+      - name: Merge coverage artifacts and earlier attempts into shared run dir
         shell: bash
         run: |
           set -euo pipefail
 
-          # Artifact stages {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
+          # Artifacts stage {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
           CACHE_ROOT="/root/.cache/tests/precise-test"
           mkdir -p "${CACHE_ROOT}"
           cp -a /tmp/extra-a-coverage/. "${CACHE_ROOT}/"
           echo "Merged extra-a coverage into ${CACHE_ROOT}:"
           find "${CACHE_ROOT}" -maxdepth 3 -type d | head -20 || true
+
+          # Multimodal coverage (2 suites × 2 partitions) is staged exactly
+          # like extra-a: <run>-attempt-<n>/outputs/... → cp -a 1:1.
+          if [ -d /tmp/multimodal-coverage ]; then
+            cp -a /tmp/multimodal-coverage/. "${CACHE_ROOT}/"
+            echo "Merged multimodal coverage into ${CACHE_ROOT}:"
+            find "${CACHE_ROOT}" -maxdepth 6 -path '*multimodal_gen*' -type d | head -20 || true
+          else
+            echo "No multimodal coverage artifact downloaded (not a scheduled run or all suites skipped)"
+          fi
 
           # Re-run only re-executes failed jobs; union all attempts of this run
           # (newest first, current attempt wins) so the report stays complete.
