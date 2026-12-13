@@ -739,6 +739,10 @@ pub struct StartProfileRequest {
     pub profile_stages: ::core::option::Option<StringList>,
     #[prost(bool, tag = "12")]
     pub detailed_annotations: bool,
+    /// Trace serialization format: "chrome" (default `.trace.json.gz`) or
+    /// "perfetto" (`.pftrace` via `torch.profiler.profile.export_perfetto_trace`).
+    #[prost(string, optional, tag = "13")]
+    pub trace_format: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StopProfileRequest {}

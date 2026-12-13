@@ -4,7 +4,7 @@ import time
 from abc import ABC
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -37,6 +37,86 @@ if _is_npu:
 
 logger = logging.getLogger(__name__)
 
+TRACE_FORMAT_CHROME = "chrome"
+TRACE_FORMAT_PERFETTO = "perfetto"
+SUPPORTED_TRACE_FORMATS: Tuple[str, ...] = (
+    TRACE_FORMAT_CHROME,
+    TRACE_FORMAT_PERFETTO,
+)
+
+
+def resolve_trace_format(trace_format: Optional[str] = None) -> str:
+    """Resolve and validate the requested trace format ('chrome' or 'perfetto')."""
+    raw = trace_format
+    if raw is None or not raw.strip():
+        raw = envs.SGLANG_PROFILE_FORMAT.get()
+    fmt = (raw or TRACE_FORMAT_CHROME).strip().lower()
+    if fmt not in SUPPORTED_TRACE_FORMATS:
+        raise ValueError(
+            f"Unsupported trace_format {trace_format!r}; "
+            f"expected one of {SUPPORTED_TRACE_FORMATS}."
+        )
+    return fmt
+
+
+def _has_torch_profiler_activity(activities: List[str]) -> bool:
+    torch_activities = {"CPU", "GPU", "XPU", "MLU"}
+    if current_platform.is_out_of_tree():
+        torch_activities.add(current_platform.get_torch_profiler_activity_str())
+    return any(a in torch_activities for a in activities)
+
+
+def ensure_trace_format_supported(
+    trace_format: str,
+    profiler_obj: Any = None,
+    *,
+    activities: Optional[List[str]] = None,
+    is_npu_backend: bool = False,
+) -> None:
+    """Verify the active backend and installed PyTorch support ``trace_format``."""
+    if trace_format != TRACE_FORMAT_PERFETTO:
+        return
+    if is_npu_backend:
+        raise ValueError(
+            "trace_format='perfetto' is not supported with the Ascend NPU profiler."
+        )
+    if activities is not None:
+        if "RPD" in activities:
+            raise ValueError(
+                "trace_format='perfetto' is not supported with RPD activity."
+            )
+        if not _has_torch_profiler_activity(activities):
+            raise ValueError(
+                "trace_format='perfetto' requires at least one torch.profiler "
+                "activity (e.g. CPU or GPU)."
+            )
+    target = profiler_obj if profiler_obj is not None else torch.profiler.profile
+    if not hasattr(target, "export_perfetto_trace"):
+        raise RuntimeError(
+            "trace_format='perfetto' requires a PyTorch build with "
+            "torch.profiler.profile.export_perfetto_trace()."
+        )
+
+
+def export_torch_profiler_trace(
+    prof: Any,
+    output_dir: str | Path,
+    stem: str,
+    trace_format: str = TRACE_FORMAT_CHROME,
+    *,
+    chrome_ext: str = ".trace.json.gz",
+) -> str:
+    """Export a stopped ``torch.profiler.profile`` session in the chosen format."""
+    if trace_format == TRACE_FORMAT_PERFETTO:
+        ensure_trace_format_supported(trace_format, prof)
+        path = os.path.join(output_dir, f"{stem}.pftrace")
+        prof.export_perfetto_trace(path)
+        return path
+    path = os.path.join(output_dir, f"{stem}{chrome_ext}")
+    prof.export_chrome_trace(path)
+    return path
+
+
 # Single source of truth for the CUDA-graph capture trace output directory,
 # shared by both the original single-trace export and the per-batch-size
 # (SGLANG_GRAPH_BATCH_CAPTURE) traces so they land in the same place.
@@ -52,7 +132,7 @@ def graph_capture_profile_dir() -> str:
 
 
 def export_cuda_graph_capture_trace(prof_context, *, runner_name: str):
-    """Persist a CUDA-graph capture profiler trace (chrome trace) to disk.
+    """Persist a CUDA-graph capture profiler trace to disk.
 
     Opt-in via ``SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE`` (no-op otherwise). The
     capture profiler must have run with ``record_shapes=True`` so the trace can
@@ -66,10 +146,14 @@ def export_cuda_graph_capture_trace(prof_context, *, runner_name: str):
     tp_rank = get_parallel().tp_rank
     output_dir = graph_capture_profile_dir()
     os.makedirs(output_dir, exist_ok=True)
-    path = os.path.join(
-        output_dir, f"cuda_graph_capture-{runner_name}-TP-{tp_rank}.json.gz"
+    trace_format = resolve_trace_format()
+    path = export_torch_profiler_trace(
+        prof_context,
+        output_dir,
+        f"cuda_graph_capture-{runner_name}-TP-{tp_rank}",
+        trace_format,
+        chrome_ext=".json.gz",
     )
-    prof_context.export_chrome_trace(path)
     logger.info(f"CUDA graph capture trace saved to: {path}")
 
 
@@ -107,14 +191,8 @@ class ProfileManager:
         profile_prefix: str,
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
+        trace_format: Optional[str] = None,
     ):
-        # not supported yet
-        assert start_step is None
-        assert profile_by_stage, (
-            "only support profile_by_stage=true now"
-        )  # `false` can be easily supported
-        assert not merge_profiles
-
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
@@ -123,7 +201,23 @@ class ProfileManager:
         if err := validate_native_profiler_activities(activities, self.cpu_group):
             return ProfileReqOutput(success=False, message=err)
 
+        try:
+            resolved_format = resolve_trace_format(trace_format)
+            ensure_trace_format_supported(
+                resolved_format,
+                activities=activities,
+                is_npu_backend=_is_npu,
+            )
+        except (ValueError, RuntimeError) as e:
+            return ProfileReqOutput(success=False, message=str(e))
+
         self.detailed_annotations = detailed_annotations
+        # not supported yet
+        assert start_step is None
+        assert profile_by_stage, (
+            "only support profile_by_stage=true now"
+        )  # `false` can be easily supported
+        assert not merge_profiles
         self.profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
@@ -131,6 +225,7 @@ class ProfileManager:
             output_dir=output_dir,
             output_prefix=profile_prefix,
             profile_id=profile_id,
+            trace_format=resolved_format,
         )
 
         self.stage_based_trigger.configure(
@@ -257,7 +352,13 @@ class _StageBasedTrigger:
 
 class _ProfilerBase(ABC):
     @staticmethod
-    def create(activities, with_stack, record_shapes, **kwargs):
+    def create(
+        activities,
+        with_stack,
+        record_shapes,
+        trace_format: str = TRACE_FORMAT_CHROME,
+        **kwargs,
+    ):
         inners = []
         # Start native hardware profilers first so a startup failure does not leave
         # torch.profiler or memory history recording enabled, and pause them before
@@ -274,6 +375,7 @@ class _ProfilerBase(ABC):
                         activities=activities,
                         with_stack=with_stack,
                         record_shapes=record_shapes,
+                        trace_format=trace_format,
                     )
                 )
         if (
@@ -287,6 +389,7 @@ class _ProfilerBase(ABC):
                     activities=activities,
                     with_stack=with_stack,
                     record_shapes=record_shapes,
+                    trace_format=trace_format,
                 )
             )
         if "MEM" in activities:
@@ -346,11 +449,19 @@ class _ProfilerConcreteBase(_ProfilerBase):
 
 
 class _ProfilerTorch(_ProfilerConcreteBase):
-    def __init__(self, with_stack: bool, record_shapes: bool, activities, **kwargs):
+    def __init__(
+        self,
+        with_stack: bool,
+        record_shapes: bool,
+        activities,
+        trace_format: str = TRACE_FORMAT_CHROME,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.with_stack = with_stack
         self.record_shapes = record_shapes
         self.activities = activities
+        self.trace_format = trace_format
 
     def start(self):
         activity_map = {
@@ -400,15 +511,16 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             if get_parallel().moe_ep_size > 1:
                 filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
 
-            filename = (
+            stem = (
                 (self.output_prefix + "-" if self.output_prefix else "")
                 + "-".join(filename_parts)
                 + self.output_suffix
-                + ".trace.json.gz"
             )
-
-            self.torch_profiler.export_chrome_trace(
-                os.path.join(self.output_dir, filename)
+            export_torch_profiler_trace(
+                self.torch_profiler,
+                self.output_dir,
+                stem,
+                self.trace_format,
             )
         torch.distributed.barrier(self.cpu_group)
 

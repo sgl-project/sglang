@@ -138,6 +138,7 @@ control_messages! {
         profile_prefix: Option<String>,
         profile_stages: Option<Vec<String>>,
         detailed_annotations: bool,
+        trace_format: Option<String>,
     }
 
     /// The expert-distribution recorder; `action` is `ExpertDistributionReqType`'s
@@ -383,6 +384,7 @@ pub(crate) struct ProfileOptions {
     pub(crate) profile_prefix: Option<String>,
     pub(crate) profile_stages: Option<Vec<String>>,
     pub(crate) detailed_annotations: bool,
+    pub(crate) trace_format: Option<String>,
 }
 
 /// Borrow a request as its wire struct, resolving `Option` scalars to the wire
@@ -970,6 +972,7 @@ impl ProfileReq {
             profile_prefix,
             profile_stages,
             detailed_annotations,
+            trace_format,
         } = options;
         Self {
             rid,
@@ -986,6 +989,7 @@ impl ProfileReq {
             profile_prefix,
             profile_stages,
             detailed_annotations,
+            trace_format,
         }
     }
 
@@ -1124,7 +1128,7 @@ mod tests {
         assert_eq!(arr[7][0].as_str(), Some("model.weight"));
     }
 
-    /// `ProfileReq` decodes positionally into Python's 15-field struct: a
+    /// `ProfileReq` decodes positionally into Python's 16-field struct: a
     /// shift would hand the scheduler e.g. `num_steps` as `start_step`.
     #[test]
     fn profile_req_msgpack_shape() {
@@ -1143,6 +1147,7 @@ mod tests {
                 profile_prefix: Some("pre".into()),
                 profile_stages: Some(vec!["decode".into()]),
                 detailed_annotations: true,
+                trace_format: Some("perfetto".into()),
             },
         );
         let val = rmpv::decode::read_value(&mut &start.encode().unwrap()[..]).unwrap();
@@ -1163,15 +1168,16 @@ mod tests {
             "pre".into(),
             rmpv::Value::Array(vec!["decode".into()]),
             true.into(),
+            "perfetto".into(),
         ]);
         assert_eq!(val, expected);
 
         let stop = ProfileReq::stop("8".into());
         let val = rmpv::decode::read_value(&mut &stop.encode().unwrap()[..]).unwrap();
         let arr = val.as_array().expect("array");
-        assert_eq!(arr.len(), 16);
+        assert_eq!(arr.len(), 17);
         assert_eq!(arr[3].as_u64(), Some(2), "req_type STOP_PROFILE");
-        for i in [4, 5, 6, 7, 9, 10, 11, 13, 14] {
+        for i in [4, 5, 6, 7, 9, 10, 11, 13, 14, 16] {
             assert!(arr[i].is_nil(), "idx {i} must be a nil default");
         }
         for i in [8, 12, 15] {

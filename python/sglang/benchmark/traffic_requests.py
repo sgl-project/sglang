@@ -843,6 +843,8 @@ async def async_request_profile(
                     "output_dir": output_dir,
                     "profile_prefix": args.profile_prefix,
                 }
+                if args.profile_format is not None:
+                    body["trace_format"] = args.profile_format
             else:
                 # stop_profile doesn't need any parameters
                 body = {}
