@@ -166,7 +166,7 @@ def moe_forward_native(
     # A dropped route must remain zero even if its routing weight is NaN/Inf.
     topk_weights = topk_weights.masked_fill(topk_ids < 0, 0)
     final_out = (
-        new_x.view(*topk_ids.shape, -1)
+        new_x.view(*topk_ids.shape, x.shape[-1])
         .type(topk_weights.dtype)
         .mul_(topk_weights.unsqueeze(dim=-1))
         .sum(dim=1)

@@ -106,18 +106,20 @@ class TestFusedMoeNative(CustomTestCase):
             w2_weight=torch.full((3, 2, 2), float("nan")),
             moe_runner_config=MoeRunnerConfig(),
         )
-        hidden_states = torch.full((2, 2), float("nan"))
-        topk_ids = torch.full((2, 2), -1, dtype=torch.int32)
-        topk_weights = torch.full((2, 2), float("nan"))
+        for num_tokens in (0, 2):
+            with self.subTest(num_tokens=num_tokens):
+                hidden_states = torch.full((num_tokens, 2), float("nan"))
+                topk_ids = torch.full((num_tokens, 2), -1, dtype=torch.int32)
+                topk_weights = torch.full((num_tokens, 2), float("nan"))
 
-        output = moe_forward_native(
-            layer,
-            hidden_states,
-            StandardTopKOutput(topk_weights, topk_ids, None),
-            layer.moe_runner_config,
-        )
+                output = moe_forward_native(
+                    layer,
+                    hidden_states,
+                    StandardTopKOutput(topk_weights, topk_ids, None),
+                    layer.moe_runner_config,
+                )
 
-        torch.testing.assert_close(output, torch.zeros_like(hidden_states))
+                torch.testing.assert_close(output, torch.zeros_like(hidden_states))
 
     def test_noncontiguous_topk_ids(self):
         torch.manual_seed(0)
