@@ -116,6 +116,10 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     # Fully device-side extend path, so the ZAYA1-style host mirrors would only
     # add a device->host sync per step.
     needs_extend_host_mirrors: bool = False
+    # Its in-graph metadata prep refills its own request units, verify scratch
+    # rows and state slots from the batch, over any map the debug verify
+    # scratch audit sets: the audit skips it.
+    audits_verify_scratch_maps: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
