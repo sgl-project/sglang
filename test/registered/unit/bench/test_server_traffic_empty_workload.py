@@ -1,12 +1,12 @@
 import json
 import tempfile
 import unittest
-from argparse import Namespace
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from sglang.benchmark import server_traffic
 from sglang.benchmark.datasets.sharegpt import sample_sharegpt_requests
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -30,12 +30,6 @@ class TestBenchServingEmptyWorkload(unittest.IsolatedAsyncioTestCase):
         for dataset_name in ("sharegpt", "mooncake"):
             with (
                 self.subTest(dataset=dataset_name),
-                patch.object(
-                    server_traffic,
-                    "args",
-                    Namespace(dataset_name=dataset_name),
-                    create=True,
-                ),
                 self.assertRaisesRegex(ValueError, f"No requests.*{dataset_name}"),
             ):
                 await server_traffic.benchmark(
@@ -54,6 +48,7 @@ class TestBenchServingEmptyWorkload(unittest.IsolatedAsyncioTestCase):
                     extra_request_body={},
                     profile=False,
                     warmup_requests=0,
+                    args=TrafficArgs(dataset_name=dataset_name),
                 )
 
 
