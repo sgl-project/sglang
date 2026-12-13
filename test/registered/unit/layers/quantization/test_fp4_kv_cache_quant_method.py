@@ -208,5 +208,67 @@ class TestNVFP4KVQuantizeUtilSM90Dequantize(CustomTestCase):
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+class TestNVFP4KVQuantizeUtilSM90Quantize(CustomTestCase):
+    """FlashInfer's FP4 quantizers refuse SM90, so the fallback is PyTorch."""
+
+    _SM90 = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+
+    def _quantize(self, x, global_scale):
+        from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
+
+        with patch(
+            "sglang.srt.layers.quantization.kvfp4_tensor.get_platform",
+            return_value=self._SM90,
+        ):
+            return NVFP4KVQuantizeUtil.quantize(x, global_scale)
+
+    def test_quantize_matches_reference_bytes(self):
+        from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+        global_scale = torch.tensor([0.5])
+        # Every E2M1 midpoint, so ties must go to the even code; a zero block;
+        # and a block whose scale saturates at E4M3's max.
+        ties = torch.tensor(
+            [6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+            + [-6.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0]
+        )
+        edge = torch.stack([ties, torch.zeros(16), torch.full((16,), 1e6)])
+        for x in [
+            edge.to(torch.bfloat16).view(3, 1, 16),
+            torch.randn(5, 8, 128, dtype=torch.bfloat16),
+            torch.randn(2, 3, 64, dtype=torch.float16),
+        ]:
+            b, m, n = x.shape
+            packed, scales, _ = self._quantize(x, global_scale)
+            ref_packed, ref_scales = nvfp4_kv_quantize(
+                x.reshape(b * m, n), global_scale
+            )
+            self.assertEqual(packed.shape, (b, m, n // 2))
+            self.assertEqual(scales.shape, (b, m, n // 16))
+            self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+            self.assertTrue(torch.equal(packed.reshape(b * m, -1), ref_packed))
+            self.assertTrue(
+                torch.equal(scales.view(torch.uint8).reshape(b * m, -1), ref_scales)
+            )
+
+    def test_round_trip_through_sm90_dequantize(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import NVFP4KVQuantizeUtil
+
+        global_scale = torch.tensor([0.5])
+        x = torch.randn(4, 8, 128, dtype=torch.bfloat16)
+        packed, scales, _ = self._quantize(x, global_scale)
+        with patch(
+            "sglang.srt.layers.quantization.kvfp4_tensor.get_platform",
+            return_value=self._SM90,
+        ):
+            out = NVFP4KVQuantizeUtil.dequantize(
+                packed, scales, global_scale, dtype=torch.float32
+            )
+        # The E2M1 grid is at most 2 apart below 6, scaled by amax / 6 per block.
+        bound = x.float().view(4, 8, 8, 16).abs().amax(-1, keepdim=True) / 6
+        err = (out - x.float()).view(4, 8, 8, 16).abs()
+        self.assertTrue(bool((err <= bound * 1.07).all()))
+
+
 if __name__ == "__main__":
     unittest.main()
