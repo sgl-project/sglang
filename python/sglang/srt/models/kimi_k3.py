@@ -793,12 +793,10 @@ class KimiK3MoE(nn.Module):
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
-            # DWDP rebinds these weights to its slots; never allocating them avoids fragmentation.
             with torch.device("meta") if dwdp_shared else contextlib.nullcontext():
                 self.shared_experts = KimiK3MLP(
                     **mlp_args, parallel_group=shared_experts_parallel_group
                 )
-                # Unregistered: its weights are views of the shard that ``shared_experts`` loads.
                 tp_mlp = (
                     KimiK3MLP(**mlp_args, parallel_group="tp")
                     if self._dwdp_tp_split
@@ -820,7 +818,6 @@ class KimiK3MoE(nn.Module):
             self.shared_experts = None
             self._dwdp_pure_tp = False
             self._dwdp_tp_split = False
-        # Set per pass by _select_shared_pass; not a second submodule registration.
         object.__setattr__(self, "_shared_mlp", self.shared_experts)
         self._shared_serial = False
 
@@ -1421,9 +1418,7 @@ class KimiK3MoE(nn.Module):
         return output
 
     def _select_shared_pass(self, sp_rows: bool) -> None:
-        """Pure-TP DWDP: SP passes run the gathered whole MLP, others the TP-sharded one."""
         if self._dwdp_pure_tp:
-            # Measured: on the side stream it stretches MegaMoE's persistent grid.
             self._shared_serial = sp_rows
         if not self._dwdp_tp_split:
             return
@@ -1495,7 +1490,6 @@ class KimiK3MoE(nn.Module):
         group = self._shared_experts_tp_group
         shared_on_stream = (
             self._shared_experts_stream is not None
-            # TP-split DWDP reaches here under pure TP; only its TP-sharded passes may.
             and self._shared_experts_tp_comm
             and hidden_states.is_contiguous()
             and k3_sp_collective.push_covers(
@@ -3638,7 +3632,6 @@ class KimiK3DecoderLayer(nn.Module):
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         dwdp = self._dense_dwdp
-        # Positions are never sequence-sharded; sp_active is not set until prepare below.
         num_tokens = positions.shape[0]
         if (
             dwdp is not None
@@ -3646,7 +3639,6 @@ class KimiK3DecoderLayer(nn.Module):
             and not layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
         ):
             dwdp = None
-        # Pure TP: gather after the SP attention all-gather so they do not share NVLink.
         after_gather = None
         if dwdp is not None:
             if dwdp.tp_only:
@@ -3793,7 +3785,6 @@ class KimiK3LinearModel(nn.Module):
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
             moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
-            # Pure TP: the other dense families are already TP-sharded.
             tp_only = get_parallel().attn_dp_size <= 1
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,

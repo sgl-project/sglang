@@ -311,8 +311,6 @@ def handle_dense_dwdp(server_args: Any):
         attn_dp_size=cfg.attn_dp_size,
     )
     if cfg.attn_dp_size <= 1:
-        # Pure TP: the KDA projections are TP-sharded, so only the shared experts,
-        # replicated on every rank of an EP all-to-all MoE, are sharded.
         shared_tp = cfg.shared_experts_tp_size
         if shared_tp is None and cfg.enable_shared_experts_attn_tp:
             shared_tp = attn_tp_size

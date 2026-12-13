@@ -62,7 +62,6 @@ class SlotPrefetcher:
         )
 
     def drop_issued(self) -> None:
-        # Safe without waiting: ``wait`` still guards each slot before it is read.
         self._issued = []
 
     def wait_issued(self) -> None:

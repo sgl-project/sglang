@@ -1,8 +1,7 @@
 """DWDP for Kimi-K3 dense projections (``--dense-dwdp-size N``).
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
-gathered into a rotating slot by copy-engine peer pulls before it runs. Without attention
-DP only the replicated shared experts are sharded; with N = TP size only SP passes gather.
+gathered into a rotating slot by copy-engine peer pulls before it runs.
 """
 
 from __future__ import annotations
@@ -32,8 +31,6 @@ logger = logging.getLogger(__name__)
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
-# Pure TP: the FFN waits for the next gather only from this many rows. Measured on
-# GB300 K3.1: just above the largest prefill CUDA graph bucket (8192).
 _PURE_TP_WAIT_MIN_TOKENS = 8193
 
 _ONLINE_UPDATE_ERROR = (
@@ -73,7 +70,6 @@ class DwdpWeights:
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
-        # (unit, TP in-proj, TP out-proj) whose weights become shard views at build.
         self._tp_views: list = []
 
     @property
@@ -222,7 +218,6 @@ class DwdpWeights:
                 )
             blocks = self._proj_blocks(proj, kind)
             if blocks is not None and kind == "row" and tp_in_proj is not None:
-                # TP views need the out-proj's columns cut N ways (its TP slice).
                 blocks = 0 if proj.weight.shape[1] % self._group_size == 0 else None
             if blocks is None:
                 raise ValueError(
@@ -277,7 +272,6 @@ class DwdpWeights:
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
             if w.is_meta:
-                # A meta tensor cannot take device data; swap in a parameter over the view.
                 slot_w = torch.nn.Parameter(
                     store.param_view(u, idx), requires_grad=False
                 )
@@ -505,7 +499,6 @@ class DenseDwdp:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)
 
     def waits_for_issued(self, num_tokens: int) -> bool:
-        """Whether the FFN waits for the gathers this layer's start issued."""
         return num_tokens >= self._wait_min_tokens
 
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
@@ -514,7 +507,6 @@ class DenseDwdp:
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
                 if self.tp_only:
-                    # An unwaited gather is still waited for by its own layer's start.
                     w.drop_issued()
                 w.on_layer_start(layer_idx)
 

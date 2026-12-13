@@ -115,7 +115,6 @@ class MoeA2ABackend(Enum):
         )
 
     def is_ep_a2a(self) -> bool:
-        """Whether rows go straight to their experts, with no DP gather or TP reduce."""
         return self in (
             MoeA2ABackend.MEGAMOE,
             MoeA2ABackend.FLASHINFER_MEGAMOE,
