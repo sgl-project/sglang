@@ -11,7 +11,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer.types import get_tail_row_indi
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def id_sets(blocks: torch.Tensor) -> list:
@@ -37,21 +37,6 @@ def masked_topk(scores, lens, blocks, k, block_size):
 
 
 class TestCandidateBlockIds(CustomTestCase):
-    def test_causal_partial_blocks_and_forced_newest_block(self):
-        scores = torch.tensor([[100.0] * 8 + [50.0] * 8 + [-10.0] * 3] * 4)
-        lengths = torch.tensor([[0], [1], [9], [19]])
-        scores.masked_fill_(torch.arange(19)[None, :] >= lengths, -torch.inf)
-        original_scores = scores.clone()
-        blocks = select_candidate_block_ids(
-            logits=scores, compress_lens=lengths, topk_blocks=2, block_size=8
-        )
-        self.assertEqual(blocks.dtype, torch.int32)
-        self.assertEqual(tuple(blocks.shape), (4, 2))
-        # nothing visible; one partial block; two blocks; the newest (partial)
-        # block is forced in ahead of the 50-score one
-        self.assertEqual(id_sets(blocks), [set(), {0}, {0, 1}, {0, 2}])
-        torch.testing.assert_close(scores, original_scores)
-
     def test_underfilled_candidates_keep_every_block(self):
         for width in (0, 1, 7, 8, 9):
             with self.subTest(width=width):

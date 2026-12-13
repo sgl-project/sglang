@@ -8,12 +8,19 @@ export const config = (() => {
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
   const plan = (s) => {
-    const flags = ["--model-path " + modelOf(s), ...["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]];
+    const flags = [
+      "--model-path " + modelOf(s),
+      ...(s.hw === "xeon" ? ["--port {{PORT}}"] : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
+    ];
+    if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
+      flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
+    }
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
     const warnings = [];
     const errors = [];
+    if (s.hw === "xeon") env.push("SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu");
     env.push("HF_TOKEN=$HF_TOKEN");
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
@@ -35,8 +42,12 @@ export const config = (() => {
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "b200"],
-    hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
+    supportedHardware: ["cuda", "b200", "xeon", "arc_b"],
+    hardware: [
+      { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
+    ],
     groupHardware: false,
     matchDims: [],
     overlayDims: [
@@ -47,8 +58,8 @@ export const config = (() => {
         default: "nf4",
         options: [
           { id: "nf4", label: "ideogram-4-nf4" },
-          { id: "fp8", label: "ideogram-4-fp8" },
-          { id: "nvfp4", label: "Ideogram-4" },
+          { id: "fp8", label: "ideogram-4-fp8", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "nvfp4", label: "Ideogram-4", showWhen: (s) => s.hw !== "arc_b", disabled: (s) => s.hw === "xeon", disableReason: "NVFP4 requires a Blackwell GPU." },
           { id: "fast", label: "ideogram-v4-fast" },
           { id: "instant", label: "ideogram-v4-instant" },
         ],
@@ -58,7 +69,7 @@ export const config = (() => {
       defaultSelection: defaults,
       resource: {
         limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
-        verifiedRecipes: ["cuda", "b200"].map((hw) => {
+        verifiedRecipes: ["cuda", "b200", "xeon", "arc_b"].map((hw) => {
           const s = { ...defaults, hw };
           const p = plan(s);
           return {

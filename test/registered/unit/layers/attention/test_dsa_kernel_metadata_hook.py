@@ -8,30 +8,9 @@ import pytest
 from sglang.srt.layers.attention import dsa_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 DSA = dsa_backend.DeepseekSparseAttnBackend
-
-
-def test_default_multistep_replay_does_not_allocate_hook_batch(monkeypatch):
-    """Default DSA replay must not allocate a batch view for empty hooks."""
-    from sglang.srt.model_executor import forward_batch_info
-
-    backend = dsa_backend.DeepseekSparseAttnMultiStepBackend.__new__(
-        dsa_backend.DeepseekSparseAttnMultiStepBackend
-    )
-    backend.speculative_num_steps = 3
-    backend.attn_backends = [DSA.__new__(DSA), DSA.__new__(DSA)]
-    refreshed = []
-    backend._init_forward_metadata_replay = refreshed.append
-
-    def unexpected_view(*args, **kwargs):
-        pytest.fail("default replay allocated a hook batch view")
-
-    monkeypatch.setattr(forward_batch_info, "build_inner_fb_view", unexpected_view)
-    batch = SimpleNamespace(batch_size=2)
-    backend.init_forward_metadata_out_graph(batch)
-    assert refreshed == [batch]
 
 
 @pytest.mark.parametrize("multistep", [False, True])

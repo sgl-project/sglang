@@ -2,6 +2,7 @@
 title: Llama 4
 metatags:
     description: "Deploy Llama 4 Scout and Maverick with SGLang - Meta's latest generation open-source LLMs with industry-leading performance."
+modalities: [text]
 ---
 
 import { Llama4ScoutDeployment } from '/src/snippets/autoregressive/llama4-scout-deployment.jsx';

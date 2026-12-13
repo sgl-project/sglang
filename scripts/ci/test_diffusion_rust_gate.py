@@ -16,22 +16,24 @@ class TestDiffusionRustGate(unittest.TestCase):
             "jobs"
         ]
         for name in ("rust-ext-build", "rust-ext-build-aarch64"):
-            for event in ("pull_request", "schedule", "workflow_dispatch"):
-                for main, jit, kernel, diffusion in (
-                    (False, False, False, True),
-                    (True, False, False, True),
-                    (False, True, False, True),
-                    (False, False, True, True),
-                    (False, False, False, False),
+            for event in ("pull_request_target", "schedule", "workflow_dispatch"):
+                for main, jit, kernel, diffusion, vlm in (
+                    (False, False, False, True, False),
+                    (True, False, False, True, False),
+                    (False, True, False, True, False),
+                    (False, False, True, True, False),
+                    (False, False, False, True, True),
+                    (False, False, False, False, False),
                 ):
                     with self.subTest(
-                        job=name, event=event, flags=(main, jit, kernel, diffusion)
+                        job=name, event=event, flags=(main, jit, kernel, diffusion, vlm)
                     ):
                         expression = jobs[name]["if"]
                         values = {
                             "github.event_name": event,
                             "needs.check-changes.result": "success",
                             "needs.call-gate.result": "success",
+                            "needs.call-gate.outputs.opted-in": "true",
                             "needs.check-changes.outputs.main_package": str(
                                 main
                             ).lower(),
@@ -42,6 +44,7 @@ class TestDiffusionRustGate(unittest.TestCase):
                             "needs.check-changes.outputs.multimodal_gen": str(
                                 diffusion
                             ).lower(),
+                            "needs.check-changes.outputs.vlm": str(vlm).lower(),
                         }
                         for key, value in values.items():
                             expression = expression.replace(key, repr(value))
@@ -53,11 +56,12 @@ class TestDiffusionRustGate(unittest.TestCase):
                             " ".join(expression.split()), {"__builtins__": {}}
                         )
                         expected = (
-                            event != "pull_request"
+                            event != "pull_request_target"
                             or not diffusion
                             or main
                             or jit
                             or kernel
+                            or vlm
                         )
                         self.assertEqual(actual, expected)
 

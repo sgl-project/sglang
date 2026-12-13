@@ -2,6 +2,7 @@
 title: Ring-2.6-1T
 metatags:
     description: "Deploy Ring-2.6-1T with SGLang - a trillion-parameter InclusionAI reasoning model for agent workflows, high/xhigh reasoning effort, and tool use."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

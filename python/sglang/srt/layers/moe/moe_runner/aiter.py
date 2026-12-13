@@ -220,7 +220,9 @@ class AiterRunnerCore(MoeRunnerCore):
         if self.config.activation == "situ":
             from aiter.ops.flydsl.moe_common import GateMode
 
-            extra["gate_mode"] = GateMode.SEPARATED.value
+            # gfx95: a GU-interleaved w13 passes INTERLEAVE in fused_moe_kwargs
+            if not (is_gfx95 and "gate_mode" in extra):
+                extra["gate_mode"] = GateMode.SEPARATED.value
             if self.config.gemm1_alpha is not None:
                 extra["beta"] = float(self.config.gemm1_alpha)
             if self.config.gemm1_clamp_limit is not None:
@@ -308,6 +310,7 @@ class AiterRunnerCore(MoeRunnerCore):
                         runner_input.topk_ids,
                         quant_info.w13_scale,
                         quant_info.w2_scale,
+                        swiglu_limit=quant_info.swiglu_limit,
                     )
                     if out is not None:
                         return AiterRunnerOutput(hidden_states=out)
@@ -317,7 +320,10 @@ class AiterRunnerCore(MoeRunnerCore):
         if (
             quant_info.fp8_activations
             and is_gfx95
-            and runner_input.hidden_states.dtype == torch.bfloat16
+            and (
+                runner_input.hidden_states.dtype == torch.bfloat16
+                or runner_input.a1_scale is not None
+            )
         ):
             from aiter import dtypes
             from aiter.ops.flydsl.moe_common import GateMode
@@ -381,11 +387,21 @@ def pre_permute_standard_to_aiter(
         hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         topk_weights = torch.ones_like(topk_weights)
 
+    # MXFP8 rows (fp8 + group-32 e8m0 scales) take aiter's activation passthrough.
+    mxfp8_scale = dispatch_output.hidden_states_scale
+    mxfp8_rows = (
+        mxfp8_scale is not None
+        and quant_info.quant_type == AiterQuantType.PER_1X32
+        and hidden_states.element_size() == 1
+        and mxfp8_scale.dtype == torch.float8_e8m0fnu
+    )
     return AiterRunnerInput(
         hidden_states=hidden_states,
         topk_ids=topk_ids.to(torch.int32),
         topk_weights=topk_weights,
         quant_type=quant_info.quant_type,
+        a1_scale=mxfp8_scale if mxfp8_rows else None,
+        output_dtype=torch.bfloat16 if mxfp8_rows else None,
     )
 
 

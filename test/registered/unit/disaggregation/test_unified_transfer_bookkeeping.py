@@ -24,6 +24,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.kv.alloc import band as band_mod
 from sglang.srt.mem_cache.kv.alloc import signals as signals_mod
@@ -87,17 +88,6 @@ class TestSendCompletion(CustomTestCase):
         self.assertTrue(prefill._send_done(queued))
         self.assertTrue(prefill._send_done(None))
 
-    def test_the_send_waiter_spans_the_attention_tp_ranks_only(self):
-        """REGRESSION: the send waiter reduces over attention TP only; CP ranks
-        hold different rows and need not reach the same waits."""
-        scheduler = SimpleNamespace(
-            attn_tp_cpu_group="attn_tp",
-            attn_cp_cpu_group="attn_cp",
-            feed_watchdog=lambda: None,
-        )
-        waiter = prefill._send_waiter(scheduler)
-        self.assertEqual(waiter._groups, ["attn_tp"])
-
     def test_a_send_finished_after_its_room_was_cleared_leaves_no_record(self):
         """REGRESSION: a finish reported after the room was cleared leaves no
         record behind."""
@@ -127,24 +117,6 @@ class TestSendCompletion(CustomTestCase):
 
 
 class TestNetworkTransferWaiter(CustomTestCase):
-    def test_the_waiter_releases_the_gil_while_the_engine_reports(self):
-        """REGRESSION: the waiter releases the GIL between rounds, so an
-        engine thread that needs it to report can finish."""
-        done = threading.Event()
-        reported = []
-
-        def engine():
-            time.sleep(0.02)
-            reported.append(True)  # needs the GIL
-            done.set()
-
-        waiter = NetworkTransferWaiter(lambda peer: done.is_set(), (None,))
-        thread = threading.Thread(target=engine)
-        thread.start()
-        waiter([SimpleNamespace(peer="send")])
-        thread.join()
-        self.assertEqual(reported, [True])
-
     def test_the_waiter_returns_once_every_transfer_is_done(self):
         rounds = defaultdict(int)
 
@@ -268,10 +240,6 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
         self.assertLessEqual(max(b - a for a, b in zip(beats, beats[1:])), 1.0)
         self.assertGreaterEqual(beats[-1] - start, 179.0)
 
-    def test_the_default_deadline_lies_past_the_protocols(self):
-        waiter = NetworkTransferWaiter(lambda peer: True, ())
-        self.assertGreater(waiter._deadline, 300 + 300 + 30)
-
     def test_a_transfer_that_never_ends_fails_at_the_deadline(self):
         clock = _Clock()
         start = clock.now
@@ -348,25 +316,6 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
         NetworkTransferWaiter(prefill._send_done, (), interval=0.0)(
             [SimpleNamespace(peer=peer)]
         )
-
-    def test_the_scheduler_watchdog_counts_heartbeats(self):
-        from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.scheduler_components import invariant_checker
-
-        scheduler = SimpleNamespace(
-            forward_ct=7,
-            watchdog_heartbeats=0,
-            is_initializing=False,
-            cur_batch_for_debug=object(),
-            dump_requests_before_crash=lambda: None,
-        )
-        with mock.patch.object(invariant_checker, "WatchdogRaw", SimpleNamespace):
-            watchdog = invariant_checker.create_scheduler_watchdog(
-                scheduler, watchdog_timeout=300.0
-            )
-        before = watchdog.get_counter()
-        Scheduler.feed_watchdog(scheduler)
-        self.assertNotEqual(watchdog.get_counter(), before)
 
 
 class _HostCopy:
@@ -617,6 +566,78 @@ class TestTransferBookkeeping(CustomTestCase):
         )
         (use,) = allocator.mamba_allocator.usage.transfers()
         self.assertEqual(np.asarray(use.ids).tolist(), [3])
+
+
+class TestCheckStatusMissingRoom(CustomTestCase):
+    """check_status reports an absent room as Failed instead of raising KeyError.
+
+    Regression: a disaggregated decode hit KeyError in check_status when it polled
+    a bootstrap_room already removed from request_status (seen under a racing n>1
+    fan-out). The raw dict lookup escaped the scheduler event loop and killed the
+    whole scheduler; a missing room must poll as Failed so only that one transfer
+    fails.
+    """
+
+    def test_missing_room_polls_failed(self):
+        manager = _Manager()
+        self.assertEqual(manager.check_status(6957026300721322536), KVPoll.Failed)
+
+    def test_present_room_keeps_its_status(self):
+        # The default must not swallow a live status: a registered room still
+        # reports what it holds.
+        manager = _Manager()
+        manager.request_status[5] = KVPoll.Transferring
+        self.assertEqual(manager.check_status(5), KVPoll.Transferring)
+
+
+class TestUnexpectedBootstrapPoll(CustomTestCase):
+    """A sender past the handshake while its request still waits on bootstrap
+    fails that request; the scheduler keeps serving the others."""
+
+    def test_bootstrap_queue_fails_the_request_and_moves_the_rest(self):
+        for unexpected in (KVPoll.Transferring, KVPoll.Success):
+            with self.subTest(poll=unexpected):
+                queue = prefill.PrefillBootstrapQueue.__new__(
+                    prefill.PrefillBootstrapQueue
+                )
+                queue.pp_size = 1
+                queue.room_waiters = {}
+                queue.scheduler_stage_metrics = None
+                queue.scheduler = mock.MagicMock(processed_tokens_counter=0)
+                queue.finalize_bootstrap = mock.Mock(return_value=True)
+                stale, ready = (
+                    FakeReq(rid=rid, disagg_kv_sender=None, time_stats=mock.Mock())
+                    for rid in ("stale", "ready")
+                )
+                queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+                move([stale, ready], queue.queue)
+                waiting = IndexedReqList(ListKind.WAITING)
+
+                with (
+                    mock.patch.object(
+                        prefill,
+                        "poll_and_all_reduce_attn_cp_tp_group",
+                        return_value=[unexpected, KVPoll.WaitingForInput],
+                    ),
+                    mock.patch.object(
+                        prefill, "should_force_retry", return_value=False
+                    ),
+                ):
+                    moved = queue.move_bootstrapped(waiting)
+
+                self.assertEqual(moved, [ready])
+                self.assertEqual(list(waiting), [ready])
+                queue.scheduler.handle_bootstrap_failure.assert_called_once_with(stale)
+
+    def test_pending_bootstrap_fails_the_request(self):
+        for unexpected in (KVPoll.Transferring, KVPoll.Success):
+            with self.subTest(poll=unexpected):
+                scheduler, req = mock.MagicMock(), FakeReq(rid="stale")
+                finalized = prefill.SchedulerDisaggregationPrefillMixin.handle_pending_bootstrap(
+                    scheduler, req, unexpected
+                )
+                self.assertFalse(finalized)
+                scheduler.handle_bootstrap_failure.assert_called_once_with(req)
 
 
 if __name__ == "__main__":

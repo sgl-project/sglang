@@ -125,6 +125,10 @@ class BailingMRotaryEmbedding(RotaryEmbedding):
             device=self.cos_sin_cache.device, dtype=self.cos_sin_cache.dtype
         )
 
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        # The 1D path drops fused_set_kv_buffer_arg; the 2D path rejects it.
+        return False
+
     def forward(
         self,
         positions: torch.Tensor,

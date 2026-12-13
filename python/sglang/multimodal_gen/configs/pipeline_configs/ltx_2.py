@@ -47,8 +47,6 @@ def pack_text_embeds(
             Per-layer hidden_states from a text encoder (e.g. `Gemma3ForConditionalGeneration`).
         sequence_lengths (`torch.Tensor of shape `(batch_size,)`):
             The number of valid (non-padded) tokens for each batch instance.
-        device: (`str` or `torch.device`, *optional*):
-            torch device to place the resulting embeddings on
         padding_side: (`str`, *optional*, defaults to `"left"`):
             Whether the text tokenizer performs padding on the `"left"` or `"right"`.
         scale_factor (`int`, *optional*, defaults to `8`):
@@ -177,6 +175,7 @@ class LTX2PipelineConfig(PipelineConfig):
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
     generator_device: str = "cpu"
+    light_decoder_arch: str | None = "taeltx2"
     dit_config: LTX2Config = field(default_factory=LTX2Config)
 
     # Distilled checkpoints are trained against one fixed sigma schedule rather
@@ -189,7 +188,7 @@ class LTX2PipelineConfig(PipelineConfig):
     patch_size: int = 1
     patch_size_t: int = 1
 
-    # Audio VAE configuration
+    # Video and audio VAE configuration
     vae_config: LTXVideoVAEConfig = field(default_factory=LTXVideoVAEConfig)
     vae_precision: str = "bf16"
     audio_vae_config: LTXAudioVAEConfig = field(default_factory=LTXAudioVAEConfig)
@@ -677,6 +676,9 @@ class LTX2PipelineConfig(PipelineConfig):
 @dataclasses.dataclass
 class LTX23PipelineConfig(LTX2PipelineConfig):
     """Configuration overrides for LTX-2.3."""
+
+    # taeltx2 targets the LTX-2 VAE only
+    light_decoder_arch: str | None = None
 
     # original-mode lora swaps invalidate post-warmup timing calibration
     supports_auto_residency: bool = False

@@ -324,7 +324,7 @@ class CLIPEncoderLayer(nn.Module):
             prefix=f"{prefix}.mlp.fc1",
             parallel_group="replicated" if use_data_parallel else "attn_tp",
         )
-        hidden_act = getattr(config, "hidden_act", "gelu")
+        hidden_act = config.hidden_act
         assert hidden_act == "gelu", (
             f"Only gelu activation is supported, got {hidden_act}"
         )
@@ -806,6 +806,10 @@ class MiniMaxVLVisionModel(nn.Module):
         self.dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
         # Required by run_dp_sharded_mrope_vision_model when input is empty.
         self.out_hidden_size = text_hidden_size
+
+    @property
+    def device(self) -> torch.device:
+        return self.vision_model.embeddings.patch_embedding.weight.device
 
     def forward(
         self,

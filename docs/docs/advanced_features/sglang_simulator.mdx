@@ -39,7 +39,7 @@ The SDK requires Python 3.11–3.13 and NumPy `>=2.1,<3`. Prepare a compatible S
 
 ## Start a simulator server
 
-Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory.
+Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory. `SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu` is installed (it is still required for standard `sglang` installs or source checkouts).
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1

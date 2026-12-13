@@ -115,9 +115,8 @@ class WeightExporter:
         group_port = ports_list[self.tp_rank]
         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
 
-        if self._weights_send_group[group_name] is not None:
-            send_group = self._weights_send_group[group_name]
-        else:
+        send_group = self._weights_send_group.get(group_name)
+        if send_group is None:
             message = f"Group {group_name} not in _weights_send_group list. Please call `init_weights_send_group_for_remote_instance` first."
             logger.error(message)
             return False, message
@@ -127,9 +126,16 @@ class WeightExporter:
         na = NetworkAddress(master_address, group_port)
         message = ""
         try:
-            for _, weights in self.get_model().named_parameters():
+            model = self.get_model()
+            prepare_send = getattr(
+                model, "prepare_remote_instance_nccl_send_tensor", None
+            )
+            for name, weights in model.named_parameters():
+                send_tensor = (
+                    prepare_send(name, weights) if prepare_send is not None else weights
+                )
                 torch.distributed.broadcast(
-                    weights,
+                    send_tensor,
                     src=0,
                     group=send_group,
                 )
