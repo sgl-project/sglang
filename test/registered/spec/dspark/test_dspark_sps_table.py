@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sglang.benchmark.dspark_sps_profiler import build_table_from_summaries
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsCostTable,
     load_sps_table_from_path,
@@ -42,6 +43,35 @@ class TestProfileSpsTable(CustomTestCase):
         )
         self.assertEqual(table.sample_batch_tokens, [8, 16, 32])
         self.assertEqual(table.sample_steps_per_sec, [1000.0, 950.0, 500.0])
+
+    def test_additive_fit_preserves_verify_cost_in_single_bin_sweep(self):
+        """A small sweep still prices larger verify budgets higher."""
+        summaries = [
+            dict(
+                batch_size_per_rank=bs,
+                batch_tokens=verify_tokens,
+                steps_per_sec=1 / (0.01 + 0.001 * bs + 0.0001 * verify_tokens),
+            )
+            for bs in (3, 4)
+            for verify_tokens in (8, 16, 32)
+        ]
+        table = build_table_from_summaries(
+            summaries=summaries, max_batch_tokens=None, offdiag=True
+        )
+        # At four requests, budgets of 4 and 28 correspond to 8 and 32 verify rows.
+        self.assertAlmostEqual(table.step_time(num_reqs=4, budget=4), 0.0148)
+        self.assertAlmostEqual(table.step_time(num_reqs=4, budget=28), 0.0172)
+
+    def test_additive_fit_keeps_coarse_bins_for_wide_sweep(self):
+        summaries = [
+            dict(batch_size_per_rank=bs, batch_tokens=verify_tokens, steps_per_sec=100)
+            for bs in (3, 4)
+            for verify_tokens in (8, 16, 72, 80)
+        ]
+        table = build_table_from_summaries(
+            summaries=summaries, max_batch_tokens=None, offdiag=True
+        )
+        self.assertEqual(table.m_probes, [0, 64])
 
 
 if __name__ == "__main__":
