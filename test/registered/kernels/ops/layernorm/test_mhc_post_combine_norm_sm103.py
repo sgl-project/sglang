@@ -249,4 +249,5 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, *sys.argv[1:]]))
+    args = ["-x" if arg == "-f" else arg for arg in sys.argv[1:]]
+    sys.exit(pytest.main([__file__, *args]))
