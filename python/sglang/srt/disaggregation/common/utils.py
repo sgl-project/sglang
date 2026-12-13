@@ -98,6 +98,10 @@ class FastQueue:
         self._buf = deque()
         self._cond = threading.Condition()
 
+    def empty(self):
+        with self._cond:
+            return not self._buf
+
     def put(self, item):
         with self._cond:
             self._buf.append(item)

@@ -66,3 +66,4 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    requires_session_refresh: bool = False

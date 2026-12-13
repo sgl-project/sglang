@@ -4898,6 +4898,13 @@ impl ::serde::Serialize for PdRoleSwitchRequest {
             )?;
         }
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "prepare_only", &self.prepare_only)?;
+        if let Some(v) = &self.decode_staging_buffer_size_mb {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "decode_staging_buffer_size_mb",
+                v,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -4918,6 +4925,7 @@ impl<'de> ::serde::Deserialize<'de> for PdRoleSwitchRequest {
                 let mut f_decode_cuda_graph_bs = None;
                 let mut f_decode_cuda_graph_memory_gb = None;
                 let mut f_prepare_only = None;
+                let mut f_decode_staging_buffer_size_mb = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "new_role" => {
@@ -4951,6 +4959,15 @@ impl<'de> ::serde::Deserialize<'de> for PdRoleSwitchRequest {
                             }
                             f_prepare_only = Some(map.next_value::<bool>()?);
                         }
+                        "decode_staging_buffer_size_mb" => {
+                            if f_decode_staging_buffer_size_mb.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "decode_staging_buffer_size_mb",
+                                ));
+                            }
+                            f_decode_staging_buffer_size_mb =
+                                Some(map.next_value::<Option<i64>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -4961,6 +4978,7 @@ impl<'de> ::serde::Deserialize<'de> for PdRoleSwitchRequest {
                     decode_cuda_graph_bs: f_decode_cuda_graph_bs.flatten(),
                     decode_cuda_graph_memory_gb: f_decode_cuda_graph_memory_gb.flatten(),
                     prepare_only: f_prepare_only.unwrap_or_default(),
+                    decode_staging_buffer_size_mb: f_decode_staging_buffer_size_mb.flatten(),
                 })
             }
         }

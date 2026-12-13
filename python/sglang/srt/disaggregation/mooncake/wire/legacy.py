@@ -80,7 +80,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
     staging = info.staging_base_ptr != 0 or info.staging_total_size != 0
     slot_layer_ids = info.staging.slot_layer_ids if info.staging is not None else []
-    return [
+    frames = [
         _LEGACY_REGISTER_ROOM,
         info.endpoint.encode("ascii"),
         _ascii(info.dst_port),
@@ -107,6 +107,9 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
     ]
+    if info.requires_session_refresh:
+        frames.append(b"1")
+    return frames
 
 
 def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
@@ -153,6 +156,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
         num_draft_entries=_int_or(msg, 22, None),
         dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+        requires_session_refresh=len(msg) > 24 and msg[24] == b"1",
         staging=staging,
     )
 

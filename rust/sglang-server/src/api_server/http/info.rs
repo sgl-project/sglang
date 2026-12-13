@@ -371,6 +371,7 @@ async fn pd_role_switch(
         new_role: body.new_role.unwrap_or_default(),
         decode_cuda_graph_bs: body.decode_cuda_graph_bs.map(|list| list.items),
         decode_cuda_graph_memory_gb: body.decode_cuda_graph_memory_gb,
+        decode_staging_buffer_size_mb: body.decode_staging_buffer_size_mb,
         prepare_only: body.prepare_only,
     };
     match state.core.pd_role_switch(switch).await {
