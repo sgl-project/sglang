@@ -71,6 +71,27 @@ logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
+# TARGET_VERIFY under CUDA graph capture: absorbed bmm + FP8 RoPE/quantize + KV store on a
+# side stream, concurrent with the DSA indexer; joined before attention.
+_ENABLE_VERIFY_QPREP_SIDE_STREAM = envs.SGLANG_DSA_VERIFY_QPREP_SIDE_STREAM.get()
+_QPREP_SIDE_STREAMS: dict = {}
+_QPREP_LOGGED: set = set()
+
+
+def _log_verify_qprep_once(kind: str, detail: str) -> None:
+    if kind in _QPREP_LOGGED:
+        return
+    _QPREP_LOGGED.add(kind)
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    logger.info(f"VERIFY_QPREP_SIDE {kind} {detail} tp_rank={rank}")
+
+
+def _qprep_side_stream(device: torch.device) -> torch.cuda.Stream:
+    # Not self.alt_stream: the indexer forks and joins on that one internally.
+    stream = _QPREP_SIDE_STREAMS.get(device.index)
+    if stream is None:
+        stream = _QPREP_SIDE_STREAMS[device.index] = torch.cuda.Stream(device=device)
+    return stream
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -180,6 +201,7 @@ class DeepseekMLAForwardMixin:
     dsa_decode_absorb_under_indexer = False
     save_kv_cache: bool = True
     _kv_cache_saved_early = False
+    _qprep_side_stored = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
     _dcp_v_weights: Optional[torch.Tensor] = None
@@ -481,6 +503,7 @@ class DeepseekMLAForwardMixin:
         # block; also suppresses the duplicate split/rope on that path.
         self._q8kv8_qprep_overlap_pending = False
         self._kv_cache_saved_early = False
+        self._qprep_side_stored = False
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
             if hasattr(self, "prepare_attention_output_gate")
@@ -629,6 +652,29 @@ class DeepseekMLAForwardMixin:
                 else:
                     q = self.q_b_proj_forward(q)
 
+                qprep_side = None
+                if self._verify_qprep_side_ok(
+                    forward_batch,
+                    cp_overlap,
+                    q_replicate_active,
+                    fuse_bmm_attention,
+                    llama_4_scaling,
+                ):
+                    from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+                        defer_until_topk,
+                    )
+
+                    # Forked at the GVR launch (after the logits), so the side work
+                    # fills GVR's idle SMs; run_deferred() below covers no-GVR layers.
+                    qprep_side = {}
+                    defer_until_topk(
+                        lambda q=q, latent_cache=latent_cache, k_nope=k_nope: qprep_side.update(
+                            r=self._verify_qprep_on_side_stream(
+                                q, latent_cache, k_nope, forward_batch
+                            )
+                        )
+                    )
+
                 # Hoist these above the DSA indexer split op so the indexer
                 # and the composite bmm+attention split op are adjacent in FX.
                 if fuse_bmm_attention:
@@ -698,6 +744,37 @@ class DeepseekMLAForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
+                if qprep_side is not None:
+                    from sglang.kernels.ops.attention.dsa.gvr_decode_topk import (
+                        run_deferred,
+                    )
+
+                    where = "gvr-window" if "r" in qprep_side else "fallback"
+                    run_deferred()
+                    _log_verify_qprep_once(
+                        f"active ({where})", f"layer={self.layer_id}"
+                    )
+                    side, q_fp8, k_fp8, k_rope_fp8 = qprep_side["r"]
+                    torch.cuda.current_stream().wait_stream(side)
+                    # KV is stored; attention takes the prepared FP8 Q/K (q_rope=None).
+                    self._qprep_side_stored = True
+                    return (
+                        None,
+                        k_rope_fp8,
+                        q_fp8,
+                        k_fp8,
+                        forward_batch,
+                        zero_allocator,
+                        positions,
+                        topk_indices,
+                        llama_4_scaling,
+                        None,
+                        *(
+                            (attention_output_gate,)
+                            if hasattr(self, "prepare_attention_output_gate")
+                            else ()
+                        ),
+                    )
         else:
             q, latent_cache, k_nope, topk_indices = (
                 self.prepare_q_latent_without_q_lora(
@@ -947,6 +1024,9 @@ class DeepseekMLAForwardMixin:
         attention_output_gate: Optional[torch.Tensor] = None,
     ):
         save_kv_cache = self.save_kv_cache and not self._kv_cache_saved_early
+        if self._qprep_side_stored:
+            self._qprep_side_stored = False
+            save_kv_cache = False
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             extra_args = {}
@@ -1255,6 +1335,96 @@ class DeepseekMLAForwardMixin:
                 ).transpose(0, 1),
             )
         return attn_bmm_output
+
+    def _verify_qprep_side_ok(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        cp_overlap,
+        q_replicate_active: bool,
+        fuse_bmm_attention: bool,
+        llama_4_scaling: Optional[torch.Tensor],
+    ) -> bool:
+        from sglang.srt.layers.attention.dsa_backend import dsa_use_prefill_cp
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        if not (
+            _ENABLE_VERIFY_QPREP_SIDE_STREAM
+            and get_is_capture_mode()
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            return False
+        # Evaluated in order, first failure wins (later checks may assume earlier ones).
+        for name, ok in (
+            ("use_dsa", lambda: self.use_dsa),
+            (
+                "attention_backend",
+                lambda: self.current_attention_backend in ("dsa", "nsa"),
+            ),
+            (
+                "dsa_decode_backend",
+                lambda: get_exec().kernel.dsa_decode_backend == "trtllm",
+            ),
+            ("fused_rope_fp8", lambda: self._fuse_rope_for_trtllm_mla(forward_batch)),
+            ("cp_overlap", lambda: cp_overlap is None),
+            ("prefill_cp", lambda: not dsa_use_prefill_cp(forward_batch)),
+            ("q_replicate", lambda: not q_replicate_active),
+            ("fuse_bmm_attention", lambda: not fuse_bmm_attention),
+            ("dcp", lambda: self.dcp_size == 1),
+            ("llama_4_scaling", lambda: llama_4_scaling is None),
+            ("deep_gemm_bmm", lambda: not self.use_deep_gemm_bmm),
+            ("w_kc_bf16", lambda: self.w_kc.dtype == torch.bfloat16),
+            ("unfused_mla_qkv", lambda: not self.needs_unfused_mla_qkv),
+            ("born_fp8_q", lambda: not _ENABLE_DSA_Q8KV8_BORN_FP8_Q),
+            ("lora_opti", lambda: not _SGLANG_EXPERIMENTAL_LORA_OPTI),
+            ("kv_b_lora", lambda: not is_kv_b_lora_active(self)),
+            ("kimi_gguf", lambda: not getattr(self, "_kimi_split_gguf_kv_b", False)),
+            (
+                "learnable_sink",
+                lambda: getattr(self, "learnable_sink_param", None) is None,
+            ),
+        ):
+            if not ok():
+                _log_verify_qprep_once(
+                    "inactive", f"gate={name} layer={self.layer_id}"
+                )
+                return False
+        return True
+
+    def _verify_qprep_on_side_stream(
+        self: DeepseekV2AttentionMLA,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        k_nope: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ):
+        """The main path's absorbed bmm, then the DSA trtllm backend's FP8 RoPE/quantize
+        and KV store, with the same calls and arguments, on a side stream."""
+        from sglang.kernels.ops.attention.utils import mla_quantize_and_rope_for_fp8
+
+        backend = get_attn_backend()
+        side = _qprep_side_stream(q.device)
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc).transpose(0, 1)
+            q_fp8, k_fp8, k_rope_fp8 = mla_quantize_and_rope_for_fp8(
+                q_nope_out,
+                q_pe,
+                k_nope.squeeze(1),
+                k_pe.squeeze(1),
+                forward_batch.positions,
+                self.rotary_emb.cos_sin_cache,
+                self.rotary_emb.is_neox_style,
+                backend.kv_lora_rank,
+                backend.qk_rope_head_dim,
+            )
+            backend.kv_layers.layer(self.attn_mqa.layer_id).store_mla(
+                self.attn_mqa,
+                KVWriteLoc.for_layer(forward_batch, self.attn_mqa),
+                k_fp8,
+                k_rope_fp8,
+            )
+        return side, q_fp8, k_fp8, k_rope_fp8
 
     def _fuse_rope_for_trtllm_mla(
         self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
