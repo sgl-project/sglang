@@ -1,9 +1,9 @@
 import unittest
-from argparse import Namespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from sglang.benchmark import server_traffic
-from sglang.benchmark.server_traffic import RequestFuncInput, RequestFuncOutput
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import RequestFuncInput, RequestFuncOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -32,11 +32,9 @@ class TestMultiTurnFailure(unittest.IsolatedAsyncioTestCase):
             lora_name=None,
             image_data=None,
             extra_request_body={},
+            args=TrafficArgs(disable_stream=True),
         )
-        with patch.object(
-            server_traffic, "args", Namespace(disable_stream=True), create=True
-        ):
-            outputs = await run(request_input, pbar=progress)
+        outputs = await run(request_input, pbar=progress)
 
         first = {"role": "user", "content": "first"}
         reply = {"role": "assistant", "content": "reply"}

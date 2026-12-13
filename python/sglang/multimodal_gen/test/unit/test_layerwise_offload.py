@@ -283,6 +283,39 @@ def test_layerwise_offload_preserves_non_contiguous_stride(monkeypatch):
     assert torch.equal(reloaded_weight, original_weight)
 
 
+def test_layerwise_reload_keeps_size_one_dim_strides(monkeypatch):
+    """A contiguous weight's size-one-dim strides survive a reload; they decide
+    the memory format convolutions run in (a 1x1x1 conv in channels_last_3d)."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+
+    model = _DummyModel()
+    weight = torch.arange(12, dtype=torch.float32).reshape(4, 3, 1, 1, 1)
+    model.blocks[0].weight = torch.nn.Parameter(
+        weight.to(memory_format=torch.channels_last_3d)
+    )
+    original_stride = model.blocks[0].weight.stride()
+    assert model.blocks[0].weight.is_contiguous()
+    assert original_stride != weight.stride()
+
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=1,
+        enabled=True,
+        pin_cpu_memory=False,
+        prefetch_size=1,
+    )
+    manager.release_layer(0)
+    manager.prefetch_layer(0, non_blocking=False)
+
+    reloaded_weight = model.blocks[0].weight.data
+    assert reloaded_weight.stride() == original_stride
+    assert torch.equal(reloaded_weight, weight)
+
+
 def test_layerwise_offload_uses_normal_tensors_under_inference_mode(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
@@ -878,6 +911,36 @@ def test_layerwise_configuration_filters_by_component_name(monkeypatch):
     assert is_layerwise_offloaded_module(text_encoder)
     assert not is_layerwise_offloaded_module(transformer)
     assert not is_layerwise_offloaded_module(vae)
+
+
+def test_layerwise_configuration_casts_to_declared_use_dtype(monkeypatch):
+    """A layerwise component runs in the dtype its uses declare, as a resident one
+    does; a mixed-dtype component keeps its per-parameter dtypes."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+    vae = _NestedEncoderDummyModel()
+    mixed = _NestedEncoderDummyModel()
+    mixed.encoder.blocks[0].bias.data = mixed.encoder.blocks[0].bias.data.bfloat16()
+
+    configure_layerwise_offload_modules(
+        {"vae": vae, "mixed": mixed},
+        _server_args(),
+        component_names=["vae", "mixed"],
+        use_dtypes={"vae": torch.bfloat16, "mixed": torch.bfloat16},
+    )
+
+    def stored_dtypes(module):
+        return {
+            meta["dtype"]
+            for manager in module.layerwise_offload_managers
+            for metadata in manager._weight_metadata.values()
+            for meta in metadata.values()
+        }
+
+    assert stored_dtypes(vae) == {torch.bfloat16}
+    assert stored_dtypes(mixed) == {torch.float32, torch.bfloat16}
 
 
 def test_layerwise_configuration_default_group_selects_non_dit_defaults(monkeypatch):
