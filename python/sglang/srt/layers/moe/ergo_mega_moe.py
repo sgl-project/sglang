@@ -272,6 +272,93 @@ def forward_ergo_mega_moe(
     return out[:num_tokens]
 
 
+_ROUTE_SIDE_STREAMS: dict = {}
+
+
+class ErgoMegaMoeSideRoute:
+    """This layer's routing front on a side stream
+    (SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM).
+
+    ``start`` forks a side stream from the current one at the MoE input and runs
+    ``_route_into_buffer`` (router, top-k, pre-dispatch quant into the symmetric
+    buffer) there, while the caller runs the shared expert on the current stream.
+    ``launch`` joins the side stream into the current one and launches MegaMoE on
+    the buffer: the same kernels on the same rows as ``forward_ergo_mega_moe``, so
+    the routes and the output are bit-identical; only the stream the routing front
+    runs on changes.
+
+    Hazards: the buffer's inputs (x, x_sf, topk_idx, topk_weights) are written on
+    the side stream only after the fork, which follows the previous layer's MegaMoE
+    in the current stream's order, and MegaMoE reads them only after the join. The
+    input rows are recorded on the side stream; the router's temporaries are
+    allocated, used and freed on the side stream. Successive layers' side branches
+    never overlap (each fork follows the previous join).
+    """
+
+    def __init__(self, main, side, buf, num_tokens, num_ranks, rows_per_rank):
+        self._main, self._side, self._buf = main, side, buf
+        self._num_tokens, self._num_ranks = num_tokens, num_ranks
+        self._rows_per_rank = rows_per_rank
+        self._launched = False
+
+    @classmethod
+    @torch.no_grad()
+    def start(
+        cls, module: ErgoMoEFeedForward, hidden_states: torch.Tensor
+    ) -> ErgoMegaMoeSideRoute | None:
+        """Fork and run the routing front on the side stream; None (nothing run)
+        where ``forward_ergo_mega_moe`` would not make exactly one launch, or off
+        CUDA."""
+        if not hidden_states.is_cuda:
+            return None
+        if not getattr(module.experts, "_mega_moe_weights_built", False):
+            return None
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            is_symmetric_memory_enabled,
+        )
+
+        # TopK allocates its outputs from the NCCL symmetric pool when that is on;
+        # keep the routing front on the current stream there (untested off it).
+        if is_symmetric_memory_enabled():
+            return None
+        num_tokens = hidden_states.shape[0]
+        if num_tokens == 0:
+            return None
+        group = _ep_group()
+        num_ranks, rank = group.size(), group.rank()
+        buf = get_ergo_mega_moe_buffer(module)
+        rows_per_rank = -(-num_tokens // num_ranks)
+        if rows_per_rank > buf.num_max_tokens_per_rank:
+            # Several launches: the chunked path stays on the current stream.
+            return None
+        device = hidden_states.device
+        main = torch.cuda.current_stream(device)
+        side = _ROUTE_SIDE_STREAMS.get(device)
+        if side is None:
+            side = torch.cuda.Stream(device=device)
+            _ROUTE_SIDE_STREAMS[device] = side
+        first = rank * rows_per_rank
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            rows = hidden_states[first : min(first + rows_per_rank, num_tokens)]
+            _route_into_buffer(module, buf, rows)
+        # Only the side stream reads the rows: keep their memory until it has.
+        hidden_states.record_stream(side)
+        return cls(main, side, buf, num_tokens, num_ranks, rows_per_rank)
+
+    @torch.no_grad()
+    def launch(self, module: ErgoMoEFeedForward) -> torch.Tensor:
+        """Join the side stream and launch MegaMoE; the routed experts' output for
+        all rows, [num_tokens, hidden] BF16, as ``forward_ergo_mega_moe`` returns
+        it."""
+        assert not self._launched, "ErgoMegaMoeSideRoute.launch called twice"
+        self._launched = True
+        self._main.wait_stream(self._side)
+        y = self._buf.gathered_y[: self._num_ranks * self._rows_per_rank]
+        _launch(module, self._buf, y)
+        return y[: self._num_tokens]
+
+
 def _route_into_buffer(
     module: ErgoMoEFeedForward, buf: SymmBuffer, rows: torch.Tensor
 ) -> None:

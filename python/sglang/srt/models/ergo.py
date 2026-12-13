@@ -35,6 +35,7 @@ from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ergo_mega_moe import (
+    ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
     forward_ergo_mega_moe,
     get_ergo_mega_moe_buffer,
@@ -774,8 +775,15 @@ class ErgoMoEFeedForward(nn.Module):
     def _mega_moe_forward(self, x: torch.Tensor, fb) -> torch.Tensor:
         # MegaMoE returns every rank's routed rows already gathered, so the
         # shared expert reduces on its own.
+        mode = fb.forward_mode
+        side = None
+        if envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM.get() and (
+            mode.is_decode_or_idle() or mode.is_target_verify()
+        ):
+            # The routing front runs beside the shared expert.
+            side = ErgoMegaMoeSideRoute.start(self, x)
         sh, _ = self.shared_down_proj(_up_relu2(self.shared_up_proj, x))
-        routed = forward_ergo_mega_moe(self, x)
+        routed = forward_ergo_mega_moe(self, x) if side is None else side.launch(self)
         sh_sc = self.shared_expert_output_norm.scale
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)

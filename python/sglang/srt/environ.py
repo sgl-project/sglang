@@ -1883,6 +1883,12 @@ class Envs:
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank (dg-0.2.9 README).
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
+    # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
+    # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
+    # quant into the symmetric buffer) on a side stream forked at the MoE input,
+    # concurrent with the shared expert, joined right before the MegaMoE launch.
+    # Same kernels and inputs, so bit-identical routes and outputs.
+    SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
