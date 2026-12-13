@@ -2240,8 +2240,6 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
     if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
         return False
-    # Plain MLA/DSA pools back their buffers after capture; the layouts below
-    # still allocate eagerly.
     if (
         mla_enabled
         and not cfg.enable_unified_memory
