@@ -473,6 +473,11 @@ def _front_mla_args(
     assert mla_kv_buffer is not None and set_mla_kv_buffer_fp8_ds_mla_covered(
         mla_kv_buffer, k_nope, k_rope
     )
+    if {mla_kv_buffer.device, k_nope.device, k_rope.device} != {key.device}:
+        raise ValueError(
+            f"MLA KV buffer on {mla_kv_buffer.device}, k_nope on {k_nope.device}, "
+            f"k_rope on {k_rope.device} must all be on the indexer device {key.device}"
+        )
     if (
         k_nope.ndim != 2
         or k_rope.ndim != 2

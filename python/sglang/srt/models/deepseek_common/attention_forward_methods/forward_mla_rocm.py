@@ -528,9 +528,14 @@ def _indexer_front_mla_rows(
     pack_q8_for_asm: bool,
 ) -> Optional[Fp8DsMlaRows]:
     """Offer unmodified KV rows only when DSA would write at the indexer's loc."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
     mode = forward_batch.forward_mode
+    indexer = attn.indexer
     if not (
         _use_aiter_gfx95
+        and isinstance(indexer, Indexer)
+        and indexer.fp4_index_k
         and attn.save_kv_cache
         and attn.rotary_emb is None
         and attn.current_attention_backend == "dsa"

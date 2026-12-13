@@ -70,8 +70,13 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 raise ReachedDcpAttention(save_kv_cache)
 
         layer = DcpLayer()
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        fp4_indexer = object.__new__(Indexer)
+        fp4_indexer.fp4_index_k = True
         attn = SimpleNamespace(
             attn_mqa_for_dcp_decode=layer,
+            indexer=fp4_indexer,
             kv_lora_rank=512,
             rotary_emb=None,
             save_kv_cache=True,
@@ -242,16 +247,29 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 dcp_world_size=1,
                 dcp_rank=0,
             )
-        with self.assertRaises(ValueError):
-            fp4_index_hip._front_mla_args(
-                torch.zeros(2, 128, dtype=torch.bfloat16),
-                2,
-                fp4_index_hip.Fp8DsMlaRows(
-                    k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
-                    k_rope=torch.zeros(1, 64, dtype=torch.bfloat16),
-                ),
-                kv_buf,
-            )
+        with patch.object(
+            fp4_index_hip, "set_mla_kv_buffer_fp8_ds_mla_covered", return_value=True
+        ):
+            with self.assertRaisesRegex(ValueError, "equal row counts"):
+                fp4_index_hip._front_mla_args(
+                    torch.zeros(2, 128, dtype=torch.bfloat16),
+                    2,
+                    fp4_index_hip.Fp8DsMlaRows(
+                        k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
+                        k_rope=torch.zeros(1, 64, dtype=torch.bfloat16),
+                    ),
+                    kv_buf,
+                )
+            with self.assertRaisesRegex(ValueError, "indexer device"):
+                fp4_index_hip._front_mla_args(
+                    torch.zeros(2, 128, dtype=torch.bfloat16),
+                    2,
+                    fp4_index_hip.Fp8DsMlaRows(
+                        k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
+                        k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
+                    ),
+                    torch.zeros(4, 656, dtype=torch.uint8, device="meta"),
+                )
 
         class _NoExternalWritePool(DSATokenToKVPool):
             supports_external_mla_kv_write = False
@@ -308,6 +326,31 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 torch.zeros(1, 256, dtype=torch.uint8),
                 torch.zeros(1, 64, 128, dtype=torch.bfloat16),
                 torch.zeros(1, 64, dtype=torch.bfloat16),
+            )
+
+
+class TestIndexerFrontMlaRowsGate(CustomTestCase):
+    def test_declines_rows_unless_indexer_is_fp4_index_k(self):
+        """IndexerKPool.forward_cuda takes no mla_rows, so only the FP4 Indexer may be offered rows."""
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm as rocm,
+        )
+
+        forward_batch = SimpleNamespace(forward_mode=SimpleNamespace())
+        args = (torch.zeros(1, 512), torch.zeros(1, 576), False)
+        with patch.object(rocm, "_use_aiter_gfx95", True):
+            kpool_attn = SimpleNamespace(indexer=object())
+            self.assertIsNone(
+                rocm._indexer_front_mla_rows(kpool_attn, forward_batch, *args)
+            )
+            plain_attn = SimpleNamespace(
+                indexer=object.__new__(Indexer), save_kv_cache=True
+            )
+            self.assertIsNone(
+                rocm._indexer_front_mla_rows(plain_attn, forward_batch, *args)
             )
 
 
