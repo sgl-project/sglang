@@ -1027,28 +1027,27 @@ def filter_duplicate_safetensors_files(
 
     listed_files = {norm(f) for f in hf_weights_files}
     sorted_files_to_validate = sorted(files_to_validate)
-    missing_files = [
-        f
-        for f in sorted_files_to_validate
-        if (norm(f) not in listed_files if is_uri else not os.path.isfile(f))
+    unlisted_files = [
+        f for f in sorted_files_to_validate if norm(f) not in listed_files
     ]
+    missing_files = (
+        unlisted_files
+        if is_uri
+        else [f for f in sorted_files_to_validate if not os.path.isfile(f)]
+    )
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
-    if not is_uri:
-        unlisted_files = [
-            f for f in sorted_files_to_validate if norm(f) not in listed_files
-        ]
-        if unlisted_files:
-            raise RuntimeError(
-                f"{index_file} references {len(unlisted_files)} shard file(s) that "
-                f"pass os.path.isfile() but are missing from the directory listing of "
-                f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
-                f"{[os.path.basename(f) for f in unlisted_files]}"
-            )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
     indexed_files = {norm(f) for f in weight_files_in_index}
     hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
