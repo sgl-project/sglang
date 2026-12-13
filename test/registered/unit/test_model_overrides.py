@@ -2549,6 +2549,34 @@ class TestErgoServingBundle(CustomTestCase):
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
+    def test_trtllm_kv_split_floors_follow_the_gpu(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+
+        names = (
+            "SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS",
+            "SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS",
+            "SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS",
+        )
+
+        def applied(capability, preset=None):
+            with patch.dict(os.environ):
+                for name in names:
+                    os.environ.pop(name, None)
+                for name, value in (preset or {}).items():
+                    os.environ[name] = value
+                with patch.object(
+                    ergo_module, "get_device_capability", return_value=capability
+                ):
+                    ergo_module._apply_ergo_env_defaults()
+                return tuple(os.environ.get(name) for name in names)
+
+        self.assertEqual(applied((10, 7)), ("16", "1", "16"))  # Rubin
+        self.assertEqual(applied((10, 3)), (None, None, None))  # other GPUs
+        # An explicit value wins, 0 disables.
+        self.assertEqual(
+            applied((10, 7), {names[2]: "0", names[0]: "64"}), ("64", "1", "0")
+        )
+
     def test_explicit_moe_a2a_none_keeps_allreduce_ep(self):
         from sglang.srt.server_args import ServerArgs
 

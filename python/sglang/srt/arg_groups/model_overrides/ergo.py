@@ -1,4 +1,5 @@
 import importlib.util
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -8,15 +9,58 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import get_device_capability
+
+logger = logging.getLogger(__name__)
 
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
+
+# Ergo has one KV head per attention-TP rank, so FlashInfer gives each request
+# only max(1, sm_count // (rows * kv_heads)) KV-split CTAs in the trtllm-gen
+# target-verify and DSpark draft (ENCODER_ONLY) verify calls, and the longest
+# request's KV ends up on one CTA. These floors only ever raise the split count;
+# FlashInfer's own choice stays where it is higher. An explicitly set env var
+# (0 disables) wins. Floors by compute capability, (SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS,
+# ..._FULL_ATTN_KV_SPLITS_MIN_BS, SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS):
+#   (10, 7) Vera Rubin, 212 SMs: 16 / 1 / 16 (VR AgentX, c46-c64 +3 to +10% x).
+# Other GPUs keep FlashInfer's own choice.
+ERGO_TRTLLM_MHA_KV_SPLIT_FLOORS = {
+    (10, 7): (16, 1, 16),
+}
+
+
+def _device_capability():
+    try:
+        return tuple(get_device_capability())
+    except Exception:
+        return None
+
+
+def _apply_ergo_env_defaults() -> None:
+    floors = ERGO_TRTLLM_MHA_KV_SPLIT_FLOORS.get(_device_capability())
+    if floors is None:
+        return
+    fields = (
+        envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS,
+        envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS,
+        envs.SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS,
+    )
+    applied = []
+    for field, value in zip(fields, floors):
+        if not field.is_set():
+            field.set(value)
+            applied.append(f"{field.name}={value}")
+    if applied:
+        logger.info(f"ErgoForCausalLM environment defaults: {' '.join(applied)}")
 
 
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg, overrides = resolving_view(server_args), {}
+    _apply_ergo_env_defaults()
     for k in ("reasoning_parser", "tool_call_parser"):
         if getattr(cfg, k) is None:
             overrides[k] = "ergo"
