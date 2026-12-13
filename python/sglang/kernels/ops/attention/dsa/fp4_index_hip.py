@@ -233,19 +233,29 @@ def indexer_q_fp4_head_gate(
 
 
 @triton.jit
-def _store_fp4_index_k_kernel(K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr):
+def _store_fp4_index_k_kernel(
+    K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr, SKIP_RESERVED: tl.constexpr
+):
     t = tl.program_id(0)
     loc = tl.load(LOC + t).to(tl.int64)
     if loc < 0:
         return
+    if SKIP_RESERVED:
+        if loc == 0:
+            return
     values = tl.load(K + t * K_STRIDE + tl.arange(0, 128)).to(tl.float32)
     _quant_store_fp4_index_k_row(values, loc, PAYLOAD, SCALE)
 
 
 def store_fp4_index_k(
-    key: torch.Tensor, payload: torch.Tensor, scale: torch.Tensor, loc: torch.Tensor
+    key: torch.Tensor,
+    payload: torch.Tensor,
+    scale: torch.Tensor,
+    loc: torch.Tensor,
+    skip_reserved: bool = False,
 ) -> None:
-    """Quantize [T, 128] keys into their pages at row ``loc``; a negative loc skips the key."""
+    """Quantize [T, 128] keys into their pages at row ``loc``; a negative loc, and
+    with ``skip_reserved`` the reserved padding row 0, skips the key."""
     assert key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
     assert payload.dtype == scale.dtype == torch.uint8
     assert payload.shape[1:] == (PAYLOAD_PAGE_BYTES,) and scale.shape[1:] == (
@@ -253,7 +263,9 @@ def store_fp4_index_k(
     )
     tokens = min(key.shape[0], loc.shape[0])
     if tokens:
-        _store_fp4_index_k_kernel[(tokens,)](key, loc, payload, scale, key.stride(0))
+        _store_fp4_index_k_kernel[(tokens,)](
+            key, loc, payload, scale, key.stride(0), SKIP_RESERVED=skip_reserved
+        )
 
 
 @triton.jit

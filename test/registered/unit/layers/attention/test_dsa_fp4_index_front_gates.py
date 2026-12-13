@@ -136,8 +136,9 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 self.assertEqual(caught.exception.args, (expect_backend_store,))
 
     def test_unfused_index_k_store_never_localizes_the_reserved_padding_slot(self):
-        """Global slot 0 is padding on every DCP rank; localized, it must not become row 0.
-        Without DCP the loc reaches the store unchanged, as on main, with no extra launch."""
+        """Global slot 0 is padding on every DCP rank: without DCP the store kernel skips
+        it (no extra launch), and a DCP rank's localization drops it, so it never
+        becomes the rank's real row 0."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
@@ -146,9 +147,9 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             out_cache_loc=torch.tensor([0, 0, 5, 8, 4], dtype=torch.int64)
         )
         for dcp_size, dcp_rank, expected in (
-            (1, 0, [0, 0, 5, 8, 4]),
-            (4, 0, [-1, -1, -1, 2, 1]),
-            (4, 1, [-1, -1, 1, -1, -1]),
+            (1, 0, ([0, 0, 5, 8, 4], True)),
+            (4, 0, ([-1, -1, -1, 2, 1], False)),
+            (4, 1, ([-1, -1, 1, -1, -1], False)),
         ):
             stored = []
             with (
@@ -162,7 +163,9 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 patch.object(
                     fp4_index_hip,
                     "store_fp4_index_k",
-                    lambda key, payload, scale, loc: stored.append(loc.tolist()),
+                    lambda key, payload, scale, loc, skip_reserved: stored.append(
+                        (loc.tolist(), skip_reserved)
+                    ),
                 ),
             ):
                 dsa_indexer_hip.store_fp4_index_k(

@@ -758,6 +758,44 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
         self.assertTrue(torch.equal(w_cap, w_ref))
 
+    def test_unfused_index_k_store_skips_repeated_padding_slots(self):
+        """The unfused FP4 index-K store leaves the reserved padding slot alone when
+        many rows name it, without DCP and on a DCP rank; every other row holds what
+        a store of only the real rows writes."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+        torch.manual_seed(9)
+        device = torch.device("cuda")
+        for world, rank, global_loc in (
+            (1, 0, [0, 0, 0, 3, 5, 0, 70]),
+            (2, 0, [0, 0, 2, 4, 0, 9, 130]),
+        ):
+            loc = torch.tensor(global_loc, dtype=torch.int64, device=device)
+            key = torch.randn(loc.numel(), 128, device=device).bfloat16()
+            got_p = torch.full((4, 4096), 0x5A, dtype=torch.uint8, device=device)
+            got_s = torch.full((4, 256), 0x3C, dtype=torch.uint8, device=device)
+            ref_p, ref_s = got_p.clone(), got_s.clone()
+            pool = SimpleNamespace(
+                get_index_k_fp4_buffers=lambda layer_id: (got_p, got_s)
+            )
+            batch = SimpleNamespace(out_cache_loc=loc)
+            with patch.object(
+                dsa_indexer_hip,
+                "dcp_local_store_loc",
+                lambda fb, lid, out_loc, n, r, skip_reserved=False: (
+                    dsa_indexer_hip._localize_store_loc(out_loc, n, r, skip_reserved)
+                ),
+            ):
+                dsa_indexer_hip.store_fp4_index_k(batch, pool, 0, key, world, rank)
+            owned = (loc > 0) & (loc % world == rank)
+            fp4_index_hip.store_fp4_index_k(
+                key, ref_p, ref_s, torch.where(owned, loc // world, -1)
+            )
+            torch.cuda.synchronize()
+            case = f"world={world}"
+            self.assertTrue(torch.equal(got_p, ref_p), case)
+            self.assertTrue(torch.equal(got_s, ref_s), case)
+
     def test_indexer_forward_hands_mla_rows_to_the_fused_front(self):
         """Indexer.forward_cuda forwards the model's MLA rows through the NoPE
         prologue to the fused front: both caches hold the unfused writes and the
@@ -795,8 +833,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             rows = Fp8DsMlaRows(
                 k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
             )
-            loc = torch.randperm(4 * tokens, device=device)[:tokens]
-            loc[loc == 0] = 1
+            loc = torch.randperm(4 * tokens - 1, device=device)[:tokens] + 1
             pages = 4 * tokens // world // 64 + 1
             p_got = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
             s_got = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)

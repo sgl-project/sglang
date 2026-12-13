@@ -92,13 +92,18 @@ def store_fp4_index_k(
     """The MXFP4 index-K store: this DCP rank's rows of the batch's keys."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
+    # Global slot 0 is padding that many rows may name at once; a localized row 0
+    # on a DCP rank is a real row, so the localization drops slot 0 instead.
     out_loc = forward_batch.out_cache_loc
     if dcp_size > 1:
         out_loc = dcp_local_store_loc(
             forward_batch, layer_id, out_loc, dcp_size, dcp_rank, skip_reserved=True
         )
     fp4_index_hip.store_fp4_index_k(
-        key, *pool.get_index_k_fp4_buffers(layer_id), out_loc.contiguous()
+        key,
+        *pool.get_index_k_fp4_buffers(layer_id),
+        out_loc.contiguous(),
+        skip_reserved=dcp_size == 1,
     )
 
 

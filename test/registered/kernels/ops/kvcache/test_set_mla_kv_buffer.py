@@ -479,6 +479,20 @@ def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
     assert set_mla_kv_buffer_fp8_ds_mla_covered(
         kv, k_nope.unsqueeze(1), k_rope.unsqueeze(1)
     )
+    # A [S, 2, W] pool would be indexed with a W-byte row stride: half its rows.
+    wide_kv = torch.zeros((8, 2, 656), dtype=torch.uint8, device="cuda")
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(wide_kv, k_nope, k_rope)
+    assert set_mla_kv_buffer_fp8_ds_mla_covered(wide_kv.view(16, 656), k_nope, k_rope)
+    with pytest.raises(ValueError, match="not covered"):
+        set_mla_kv_buffer_fp8_ds_mla_triton(
+            wide_kv,
+            torch.arange(1, 5, dtype=torch.int64, device="cuda"),
+            k_nope,
+            k_rope,
+            scale_ue8m0=False,
+            dcp_world_size=1,
+            dcp_rank=0,
+        )
     wide_nope = torch.randn((4, 2, 512), dtype=torch.bfloat16, device="cuda")
     wide_rope = torch.randn((4, 2, 64), dtype=torch.bfloat16, device="cuda")
     assert not set_mla_kv_buffer_fp8_ds_mla_covered(kv, wide_nope, wide_rope)

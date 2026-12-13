@@ -160,8 +160,8 @@ def main():
                     flush=True,
                 )
 
-    for world in (1, 8):
-        rank = 3 if world > 1 else 0
+    for world in (1, 2, 4, 8):
+        rank = world - 1
         for rows in (1, 8, 32, 128, 512, 2048, 4096, 8192, 16384):
 
             def build():
