@@ -39,3 +39,82 @@ def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
     args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
     _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
     return r_out, n_in
+
+
+# The MoE output (bf16 round of routed + fused_rmsnorm(shared, sw, eps), as
+# ErgoMoEFeedForward forms it) and the kernel above in one program per row. Each
+# part is op for op the kernel it replaces, with the same BLOCK_SIZE / num_warps,
+# so the reduction trees and every rounding (bf16 norm output, bf16 MoE output)
+# match.
+@triton.jit
+def _ergo_moe_out_norm_residual_norm_kernel(
+    ro,
+    no,
+    shp,
+    rtp,
+    rp,
+    sw,
+    bw,
+    bc,
+    rc,
+    nw,
+    eps: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+):
+    row, o = tl.program_id(0).to(tl.int64) * H, tl.arange(0, B)
+    m = o < H
+    sh_ = tl.load(shp + row + o, mask=m, other=0.0)
+    sh = sh_.to(tl.float32)
+    rms = tl.sqrt(tl.sum(sh * sh, axis=0) / H + eps)
+    swv = tl.load(sw + o, mask=m, other=0.0).to(tl.float32)
+    sh = (sh / rms * swv).to(sh_.dtype).to(tl.float32)
+    rt = tl.load(rtp + row + o, mask=m, other=0.0).to(tl.float32)
+    br = (rt + sh).to(sh_.dtype).to(tl.float32)
+    bwv = tl.load(bw + o, mask=m, other=0.0)
+    bn = br * tl.rsqrt(tl.sum(br * br, axis=0) / H + eps) * bwv
+    bcv = tl.load(bc + o, mask=m, other=0.0)
+    rcv = tl.load(rc + o, mask=m, other=0.0)
+    res = bcv * bn + rcv * tl.load(rp + row + o, mask=m, other=0.0)
+    tl.store(ro + row + o, res, mask=m)
+    nwv = tl.load(nw + o, mask=m, other=0.0)
+    nxt = res * tl.rsqrt(tl.sum(res * res, axis=0) / H + eps) * nwv
+    tl.store(no + row + o, nxt, mask=m)
+
+
+def ergo_moe_out_norm_residual_norm(
+    shared: torch.Tensor,
+    routed: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`ergo_norm_residual_norm(moe_out, residual, ...)` with moe_out the bf16 round
+    of `routed + fused_rmsnorm(shared, shared_norm_weight, eps)`, in one launch,
+    bit-identical to the three. shared and routed: [num_rows, hidden] in the
+    compute dtype, at least one row; residual fp32."""
+    if routed.shape != shared.shape or residual.shape != shared.shape:
+        raise ValueError(
+            f"shared/routed/residual shapes: {shared.shape}/{routed.shape}/"
+            f"{residual.shape}"
+        )
+    nr, h = shared.shape
+    r_out, n_in = torch.empty_like(residual), torch.empty_like(shared)
+    bh = triton.next_power_of_2(h)
+    nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
+    w = (
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+    )
+    args = (r_out, n_in, shared.contiguous(), routed.contiguous())
+    args += (residual.contiguous(), *w)
+    _ergo_moe_out_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
+    return r_out, n_in

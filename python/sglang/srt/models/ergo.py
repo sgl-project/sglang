@@ -13,7 +13,10 @@ from torch import nn
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
+from sglang.kernels.ops.layernorm.ergo_norm_residual import (
+    ergo_moe_out_norm_residual_norm,
+    ergo_norm_residual_norm,
+)
 from sglang.kernels.ops.layernorm.fused_rmsnorm import (
     fused_qk_rmsnorm_from_qkv,
     fused_qk_rmsnorm_rope_kv_from_qkv,
@@ -108,6 +111,9 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
     if _FUSED_MOE_FINALIZE
     else 0
 )
+# The MoE output norm and the post-FFN norm-blend-norm in one launch on each
+# rank's rows of a sequence-parallel extend (bit-identical).
+_PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
 
 
 class ErgoModel(nn.Module):
@@ -332,7 +338,31 @@ class ErgoBlock(nn.Module):
         an, ar = self.post_attention_norm, self.post_attention_residual
         res, ffn_in = _blend(self.attention(x, pos, fb, sp), res, an, ar, self.ffn_norm)
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
+        moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
+        if sp is not None and moe and _PREFILL_FUSE_FFN_OUT_NORMS:
+            return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         return _blend(self.feed_forward(ffn_in, fb, sp), res, fn, fr, next_norm)
+
+    def _seq_parallel_moe_blend(self, ffn_in, res, next_norm, sp):
+        """SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS: on this rank's rows of a
+        sequence-parallel extend, the MoE output norm and the post-FFN
+        norm-blend-norm in one launch (bit-identical to the two)."""
+        ff, fn, fr = self.feed_forward, self.post_ffn_norm, self.post_ffn_residual
+        sh, routed = ff.seq_parallel_parts(ffn_in, sp)
+        if sh.dtype == routed.dtype == ffn_in.dtype and sh.shape == res.shape:
+            return ergo_moe_out_norm_residual_norm(
+                sh,
+                routed,
+                res,
+                shared_norm_weight=ff.shared_expert_output_norm.scale,
+                branch_norm_weight=fn.weight,
+                branch_coefficient=fr.branch_coefficient,
+                residual_coefficient=fr.residual_coefficient,
+                next_norm_weight=next_norm.weight,
+                eps=fn.eps,
+            )
+        out = ff.moe_output(sh, routed, ffn_in.dtype)
+        return _blend(out, res, fn, fr, next_norm)
 
 
 # SGLANG_ERGO_FUSE_QK_NORM: the q and k head norms read the strided QKV output in
@@ -957,10 +987,14 @@ class ErgoMoEFeedForward(nn.Module):
 
     def _seq_parallel_forward(self, x: torch.Tensor, sp) -> torch.Tensor:
         """`forward` of this rank's rows of a sequence-parallel extend pass."""
-        sh, routed = self.seq_parallel_parts(x, sp)
+        return self.moe_output(*self.seq_parallel_parts(x, sp), x.dtype)
+
+    def moe_output(self, sh: torch.Tensor, routed: torch.Tensor, dtype):
+        """The layer's output from `seq_parallel_parts`: the shared expert's
+        norm (in place) plus the routed sum, rounded to `dtype`."""
         sh_sc = self.shared_expert_output_norm.scale
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+        return (routed.float() + sh_n.float()).to(dtype)
 
     def seq_parallel_parts(self, x: torch.Tensor, sp):
         """The shared expert's output before its norm and the routed experts'

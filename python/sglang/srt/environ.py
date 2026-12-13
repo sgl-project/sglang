@@ -3162,6 +3162,11 @@ class Envs:
     # shards move into a symmetric allocation after loading; no collective per
     # pass; bit-identical). 0 = off.
     SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER = EnvInt(0)
+    # In sequence-parallel extends: the MoE output norm (shared-expert norm plus
+    # the routed sum) and the post-FFN norm-blend-norm in one launch on each
+    # rank's rows (two today); bit-identical (same per-row reductions and
+    # roundings).
+    SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory
