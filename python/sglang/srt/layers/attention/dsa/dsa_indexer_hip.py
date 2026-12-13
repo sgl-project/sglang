@@ -482,8 +482,12 @@ def _fp4_request_tables(
     )
 
 
-# Rows the gfx950 FP4 decode top-k takes: up to four 8-row verify requests (c1/c4).
+# Rows the gfx950 FP4 decode top-k takes: up to four 8-row verify requests.
 _FP4_TOPK_MAX_ROWS = 32
+# Narrowest logits the gfx950 FP4 decode top-k takes. On MI355X it beats FlyDSL's
+# logits + the legacy fused top-k at every row length from 65536 columns and loses
+# on short rows of 32768-column and narrower tables.
+_FP4_TOPK_MIN_COLS = 65536
 _FP4_TOPK_MAX_EXTRA_STREAMS = 4
 
 
@@ -614,7 +618,7 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
         return None
     if not _fp4_topk_selector_reachable():
         return None
-    if loader.topk_module_or_none() is None:
+    if loader.topk_select_module_or_none() is None:
         return None
     device = torch.cuda.current_device()
     # the req_to_token row width, then 4 more pages of slack
@@ -629,7 +633,7 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
     lanes = lanes_by_key.get(key)
     if lanes is None:
         if scored:
-            print_info_once("DSA indexer: gfx950 FP4 scorer for 8-row verify")
+            print_info_once("DSA indexer: gfx950 FP4 scorer for one request")
         lanes = Fp4TopkLanes(
             device=device,
             max_cols=max_cols,
@@ -669,7 +673,9 @@ def _fp4_topk_page_table_1(
         return None
     if not 1 <= rows <= _FP4_TOPK_MAX_ROWS:
         return None
-    if width > lanes.max_cols:
+    if not _FP4_TOPK_MIN_COLS <= width <= lanes.max_cols:
+        return None
+    if page_table_1.shape[1] < _FP4_TOPK_MIN_COLS:
         return None
     return page_table_1
 
@@ -684,8 +690,7 @@ def fp4_decode_topk(
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """metadata.topk_transform's slots for a DCP1 decode / verify batch from the
-    gfx950 histogram and selection launches instead of the legacy fused kernel's
-    memset and four, or None where that kernel runs."""
+    gfx950 selector (topk_from_logits), or None where the legacy fused kernel runs."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import topk as hip_topk
 
     rows, width = logits.shape
@@ -724,7 +729,7 @@ def fp4_decode_scored_topk(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Top-k slots for 1/2/4-request decode or 8-row verify batches, from the gfx950
+    """Top-k slots for one request's decode row or 8 verify rows, from the gfx950
     FP4 scorer's histogram; None where FlyDSL logits and fp4_decode_topk run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
 
@@ -735,7 +740,9 @@ def fp4_decode_scored_topk(
     if indexer.num_init_tokens or indexer.num_local_tokens:
         return None
     rows, seqs = query.shape[0], request_tables.shape[0]
-    if seqs not in (1, 2, 4) or rows not in (seqs, hip_logits.MAX_ROWS_PER_SEQ * seqs):
+    # The scorer gives every request the same share of its blocks, so a batch of
+    # uneven contexts loses to FlyDSL's logits (MI355X); one request cannot be uneven.
+    if seqs != 1 or rows not in (1, hip_logits.MAX_ROWS_PER_SEQ):
         return None
     if not hip_logits.takes(query, weights):
         return None

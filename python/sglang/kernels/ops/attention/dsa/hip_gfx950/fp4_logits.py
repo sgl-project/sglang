@@ -1,6 +1,6 @@
 """Top-2048 + page-table transform of the FP4 DSA indexer's paged MQA logits
 (gfx950), in three launches (or one mapping launch when row_cap <= 2048):
-fp4_mqa_logits.cuh scores the keys and bins the scores, then topk_transform.cuh
+fp4_mqa_logits.cuh scores the keys and bins the scores, then topk_select.cuh
 runs k_scatter and k_refine (splitting crowded bins pre-scan with no spin wait).
 
 The logits are bit-identical to AITER FlyDSL's pa_mqa_logits_fp4_rowgroup, and
@@ -156,7 +156,7 @@ def fp4_paged_mqa_topk(
             f"invalid page_table_1 or selection scratch for {rows} rows (need cap >= {min_cap})"
         )
     fp4_mod = loader.fp4_logits_module()
-    tk_mod = loader.topk_module(loader.FP4_LOGITS_HIST_BITS)
+    tk_mod = loader.topk_select_module(loader.FP4_LOGITS_HIST_BITS)
     logits = torch.empty(
         (rows, max_seq_len), dtype=torch.float32, device=payload.device
     )
@@ -196,4 +196,7 @@ def fp4_paged_mqa_topk(
 
 def hist_stride() -> int:
     """The ghist row stride: HIST_COPIES histograms of the compiled width."""
-    return HIST_COPIES * loader.topk_module(loader.FP4_LOGITS_HIST_BITS).hist_stride()
+    return (
+        HIST_COPIES
+        * loader.topk_select_module(loader.FP4_LOGITS_HIST_BITS).hist_stride()
+    )

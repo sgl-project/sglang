@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 LOGITS_HIST_BITS = 12  # must match logits_hist_m<8, 12> and topk_transform.cuh
 LOGITS_BLOCKS_PER_ROW = 48
 TOPK_G = 64
-# fp4_mqa_logits.cuh's histogram, and the topk_transform.cuh build that reads it
+# fp4_mqa_logits.cuh's histogram, and the topk_select.cuh build that reads it
 FP4_LOGITS_HIST_BITS = 10
 
 
@@ -39,15 +39,16 @@ def require_gfx950() -> None:
 
 
 @cache_once
-def topk_module(hist_bits: int = LOGITS_HIST_BITS) -> Module:
-    """topk_transform.cuh alone, which the FP4 indexer uses without the rest."""
+def topk_select_module(hist_bits: int = LOGITS_HIST_BITS) -> Module:
+    """topk_select.cuh: the FP4 indexer's selector. The FP8 indexer keeps
+    topk_transform.cuh, which is faster on its shapes (MI355X)."""
     # The width is a module argument as well as a -D. The -D already keys the
     # cache; the argument keeps two widths in separate modules, so their exports
     # cannot collide in one process.
     return load_jit(
-        "dsa_gfx950_topk",
+        "dsa_gfx950_topk_select",
         f"hist_bits{hist_bits}",
-        cuda_files=["dsa_gfx950/topk_transform.cuh"],
+        cuda_files=["dsa_gfx950/topk_select.cuh"],
         cuda_wrappers=[
             ("topk_transform", "TopKTransformKernel::run"),
             ("topk_from_logits", "TopKFromLogitsKernel::run"),
@@ -110,7 +111,20 @@ def modules() -> Tuple[Module, Module, Module, Module]:
             "-Wno-unused-result",
         ],
     )
-    return gemv, qk, logits, topk_module()
+    # The width is a module argument as well as a -D. The -D already keys the
+    # cache; the argument keeps two widths in separate modules, so their exports
+    # cannot collide in one process.
+    topk = load_jit(
+        "dsa_gfx950_topk",
+        f"hist_bits{LOGITS_HIST_BITS}",
+        cuda_files=["dsa_gfx950/topk_transform.cuh"],
+        cuda_wrappers=[
+            ("topk_transform", "TopKTransformKernel::run"),
+            ("hist_stride", "TopKHistStride::run"),
+        ],
+        extra_cuda_cflags=["-O3", f"-DDSA_TOPK_HIST_BITS={LOGITS_HIST_BITS}"],
+    )
+    return gemv, qk, logits, topk
 
 
 @cache_once
@@ -125,10 +139,10 @@ def modules_or_none() -> Optional[Tuple[Module, ...]]:
 
 
 @cache_once
-def topk_module_or_none() -> Optional[Module]:
-    """topk_module, or None after logging a build failure (as modules_or_none)."""
+def topk_select_module_or_none() -> Optional[Module]:
+    """topk_select_module, or None after logging a build failure (as modules_or_none)."""
     try:
-        return topk_module()
+        return topk_select_module()
     except Exception as e:  # noqa: BLE001 - a build failure must never be fatal
         logger.warning("gfx950 DSA top-k unavailable, build failed: %s", e)
         return None
@@ -139,7 +153,7 @@ def fp4_logits_modules_or_none() -> Optional[Tuple[Module, Module]]:
     """(fp4_logits_module, the top-k build that reads its histogram), or None
     after logging a build failure."""
     try:
-        return fp4_logits_module(), topk_module(FP4_LOGITS_HIST_BITS)
+        return fp4_logits_module(), topk_select_module(FP4_LOGITS_HIST_BITS)
     except Exception as e:  # noqa: BLE001 - a build failure must never be fatal
         logger.warning("gfx950 FP4 DSA logits unavailable, build failed: %s", e)
         return None

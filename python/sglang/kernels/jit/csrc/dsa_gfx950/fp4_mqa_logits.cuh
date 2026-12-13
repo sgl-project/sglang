@@ -1,10 +1,10 @@
 /// Kimi-K3.1 DSA indexer, the FP4 decode logits kernel: paged MQA logits of
 /// e2m1 queries over the page-64 e2m1 index-K cache, plus the fine histogram and
-/// coarse summary topk_transform.cuh selects from.  The logits are bit-identical
+/// coarse summary topk_select.cuh selects from.  The logits are bit-identical
 /// to AITER FlyDSL's pa_mqa_logits_fp4_rowgroup: the same scaled MFMA operands,
 /// the same per-lane fold over heads and the same cross-lane sums.
 ///
-/// Built with the -DDSA_TOPK_HIST_BITS of the topk_transform.cuh module that
+/// Built with the -DDSA_TOPK_HIST_BITS of the topk_select.cuh module that
 /// reads the histogram.
 
 #pragma once
@@ -28,7 +28,7 @@
 #include <limits>
 
 #ifndef DSA_TOPK_HIST_BITS
-#error "build with the -DDSA_TOPK_HIST_BITS of the topk_transform.cuh module that reads the histogram"
+#error "build with the -DDSA_TOPK_HIST_BITS of the topk_select.cuh module that reads the histogram"
 #endif
 
 namespace sglang {
@@ -43,7 +43,7 @@ typedef __attribute__((__vector_size__(4 * sizeof(float)))) float f32x4;
 constexpr int PAGE = 64;
 constexpr int HEADS = 32;
 constexpr int HEAD_BYTES = 64;  // 128 e2m1
-// topk_transform.cuh's TOPK: both kernels must agree on which rows get binned.
+// topk_select.cuh's TOPK: both kernels must agree on which rows get binned.
 constexpr int TOPK = 2048;
 // [4 K chunks][64 keys][16 bytes]: chunk c holds head dims [32 c, 32 c + 32).
 constexpr int KV_PAGE_BYTES = 4 * PAGE * 16;
@@ -94,7 +94,7 @@ __device__ __forceinline__ float swap16_sum(float x, float y) {
   return __int_as_float(r[0]) + __int_as_float(r[1]);
 }
 
-// topk_transform.cuh's order_key16(x) >> LOWB, bit-identical for every finite x
+// topk_select.cuh's order_key16(x) >> LOWB, bit-identical for every finite x
 // and for +/-0 (as paged_mqa_logits.cuh's order_bin_fast).
 template <int LOWB>
 __device__ __forceinline__ uint32_t order_bin(float x) {
@@ -286,7 +286,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
 
 struct Fp4LogitsHistKernel {
   /// For each row with n = min(row_ends[r], row_cap) > TOPK, the only rows that
-  /// topk_transform.cuh reads: logits[r, k] for k < n, and the row's histogram
+  /// topk_select.cuh reads: logits[r, k] for k < n, and the row's histogram
   /// added into ghist, whose rows are k histograms of 2^DSA_TOPK_HIST_BITS + 64
   /// bins.  Other rows are left as they were.  A sequence's rows are
   /// query_start_loc's, at most rows_per_seq <= 8 of them.
@@ -345,27 +345,24 @@ struct Fp4LogitsHistKernel {
     TensorMatcher({rows_, -1}).with_dtype<fp32_t>().with_device(device_).with_strides({-1, 1}).verify(out);
     auto hist_cols_ = SymbolicSize{"hist_cols"};
     TensorMatcher({rows_, hist_cols_}).with_dtype<int32_t>().with_device(device_).verify(ghist);
-    RuntimeCheck(
-        hist_cols_.unwrap() >= GHS && hist_cols_.unwrap() % GHS == 0,
-        "ghist rows must be positive whole histograms of ",
-        GHS);
+    CHECK_HOST(hist_cols_.unwrap() >= GHS && hist_cols_.unwrap() % GHS == 0)
+        << "ghist rows must be positive whole histograms of " << GHS;
     const int64_t seqs = seqs_.unwrap();
     const int64_t rows = rows_.unwrap();
-    RuntimeCheck(seqs >= 1 && seqs <= 65535, "seqs must be in [1, 65535], got ", seqs);
-    RuntimeCheck(rows == seqs * rows_per_seq, "rows (", rows, ") must equal seqs * rows_per_seq");
-    RuntimeCheck(query_start_loc.size(0) >= seqs + 1, "query_start_loc needs num_seqs + 1 entries");
-    RuntimeCheck(row_ends.size(0) >= rows, "row_ends needs one entry per row");
+    CHECK_HOST(seqs >= 1 && seqs <= 65535) << "seqs must be in [1, 65535], got " << seqs;
+    CHECK_HOST(rows == seqs * rows_per_seq) << "rows (" << rows << ") must equal seqs * rows_per_seq";
+    CHECK_HOST(query_start_loc.size(0) >= seqs + 1) << "query_start_loc needs num_seqs + 1 entries";
+    CHECK_HOST(row_ends.size(0) >= rows) << "row_ends needs one entry per row";
     // Rows past the bound would be scored by no block.
-    RuntimeCheck(rows_per_seq >= 1 && rows_per_seq <= impl::MAX_ROWS, "1..8 rows a sequence, got ", rows_per_seq);
-    RuntimeCheck(
-        row_cap >= 0 && row_cap <= out.size(1) && row_cap <= tables.size(1) * impl::PAGE,
-        "row_cap must fit the logits row and the block table");
-    RuntimeCheck(
+    CHECK_HOST(rows_per_seq >= 1 && rows_per_seq <= impl::MAX_ROWS) << "1..8 rows a sequence, got " << rows_per_seq;
+    CHECK_HOST(row_cap >= 0 && row_cap <= out.size(1) && row_cap <= tables.size(1) * impl::PAGE)
+        << "row_cap must fit the logits row and the block table";
+    CHECK_HOST(
         row_cap <= std::numeric_limits<int>::max() && tables.stride(0) >= 0 &&
-            tables.stride(0) <= std::numeric_limits<int>::max() && out.stride(0) >= 0 &&
-            out.stride(0) <= std::numeric_limits<int>::max(),
-        "strides and row_cap must fit in int32");
-    RuntimeCheck(blocks_per_seq >= 1 && blocks_per_seq <= 65535, "blocks_per_seq must be in [1, 65535]");
+        tables.stride(0) <= std::numeric_limits<int>::max() && out.stride(0) >= 0 &&
+        out.stride(0) <= std::numeric_limits<int>::max())
+        << "strides and row_cap must fit in int32";
+    CHECK_HOST(blocks_per_seq >= 1 && blocks_per_seq <= 65535) << "blocks_per_seq must be in [1, 65535]";
 
     if (row_cap <= impl::TOPK) {
       return;

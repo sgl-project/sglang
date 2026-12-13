@@ -93,6 +93,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         decode = batch(ForwardMode.DECODE)
         with (
             envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch.object(dsa_indexer_hip, "_FP4_TOPK_MIN_COLS", width),
             patch(
                 "sglang.kernels.ops.attention.dsa.hip_gfx950.topk.topk_from_logits",
                 side_effect=fake_topk,
@@ -151,11 +152,73 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 )
         self.assertEqual(len(calls), 2)
 
-    def test_fp4_decode_scored_topk_takes_only_8_row_verify_requests(self):
+    def test_fp4_decode_topk_row_and_width_limits(self):
+        """fp4_decode_topk takes 1.._FP4_TOPK_MAX_ROWS rows (decode batches and
+        1, 2 or 4 verify requests of 8 rows) of logits and page tables at least
+        _FP4_TOPK_MIN_COLS wide, the widths it was measured faster on."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        max_rows = dsa_indexer_hip._FP4_TOPK_MAX_ROWS
+        min_cols = dsa_indexer_hip._FP4_TOPK_MIN_COLS
+        self.assertEqual((max_rows, min_cols), (32, 65536))
+        scratch = torch.zeros(1, 1, dtype=torch.int32)
+        workspace = dsa_indexer_hip.Fp4TopkWorkspace(
+            ghist=scratch, cursor=scratch, cand_idx=scratch, cand_val=scratch
+        )
+        lanes = SimpleNamespace(
+            max_cols=2 * min_cols, scored=False, workspace=lambda: workspace
+        )
+        indexer = SimpleNamespace(_fp4_topk=lanes)
+        # one element a row: the gate reads shapes only
+        table = torch.zeros(1, 1, dtype=torch.int32)
+
+        def run(rows, width, table_width=None, mode=ForwardMode.DECODE):
+            page_table_1 = table.expand(max_rows + 1, table_width or width)
+            metadata = SimpleNamespace(
+                force_unfused_topk=False,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.SGL_KERNEL,
+                get_page_table_1=lambda: page_table_1,
+            )
+            return dsa_indexer_hip.fp4_decode_topk(
+                indexer,
+                SimpleNamespace(forward_mode=mode),
+                metadata,
+                torch.zeros(1, 1).expand(rows, width),
+                torch.zeros(rows, dtype=torch.int32),
+            )
+
+        verify = ForwardMode.TARGET_VERIFY
+        with (
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch(
+                "sglang.kernels.ops.attention.dsa.hip_gfx950.topk.topk_from_logits",
+                return_value="slots",
+            ) as topk,
+        ):
+            for rows in (1, 2, 4, 16, max_rows):
+                self.assertEqual(run(rows, min_cols), "slots", rows)
+            for rows in (8, 16, max_rows):
+                self.assertEqual(run(rows, min_cols, mode=verify), "slots", rows)
+            self.assertEqual(run(8, 2 * min_cols), "slots")
+            self.assertEqual(topk.call_count, 9)
+            self.assertIsNone(run(max_rows + 1, min_cols))
+            self.assertIsNone(run(8, min_cols - 64))
+            self.assertIsNone(run(8, min_cols, table_width=min_cols - 64))
+            self.assertIsNone(run(8, 2 * min_cols + 64))
+            self.assertEqual(topk.call_count, 9)
+
+    def test_fp4_decode_scored_topk_takes_only_one_request(self):
         """The gfx950 FP4 scorer stands in for FlyDSL's logits and the gfx950
-        top-k for one or two 8-row verify requests of 32 heads on fp32 weights,
-        where nothing rewrites the logits after scoring (its histogram counts
-        them as scored)."""
+        top-k for one request's decode row or 8 verify rows of 32 heads on fp32
+        weights, where nothing rewrites the logits after scoring (its histogram
+        counts them as scored)."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.srt.environ import envs
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
@@ -173,7 +236,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             cand_val=torch.zeros(16, 512),
             scored_ghist=torch.zeros(16, 1, dtype=torch.int32),
         )
-        page_table_1 = torch.zeros(16, width, dtype=torch.int32)
+        page_table_1 = torch.zeros(32, width, dtype=torch.int32)
         buffers = (torch.zeros(1), torch.zeros(1))
 
         def indexer(**changes):
@@ -217,7 +280,8 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 query,
                 torch.zeros(rows, weight_heads or heads, dtype=dtype),
                 buffers,
-                torch.zeros(seqs, 4, dtype=torch.int32),
+                # a request's first row of the per-row table, as fp4_topk_paged passes it
+                torch.zeros(rows, 4, dtype=torch.int32)[::rows_per_seq],
                 torch.arange(0, rows + 1, rows_per_seq, dtype=torch.int32),
                 torch.full((rows,), width, dtype=torch.int32),
                 width,
@@ -238,13 +302,16 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         )
         with (
             envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch.object(dsa_indexer_hip, "_FP4_TOPK_MIN_COLS", width),
             patch(
                 "sglang.kernels.ops.attention.dsa.hip_gfx950.fp4_logits.fp4_paged_mqa_topk",
                 side_effect=fake_topk,
             ),
         ):
-            for seqs in (1, 2):
-                self.assertEqual(run(indexer(), verify, seqs), "slots")
+            self.assertEqual(
+                run(indexer(), ForwardMode.DECODE, 1, rows_per_seq=1), "slots"
+            )
+            self.assertEqual(run(indexer(), verify, 1), "slots")
             # FlyDSL's scorer inputs, then the top-k's page_table_1 and scratch
             args = calls[-1]
             self.assertIs(args[2], buffers[0])
@@ -264,14 +331,16 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 ),
                 dict(idx=indexer(num_init_tokens=1), mode=verify, seqs=1),
                 dict(idx=indexer(num_local_tokens=1), mode=verify, seqs=1),
-                # decode's one row a request, and verify batches it was not measured on
-                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=8, rows_per_seq=1),
+                # more than one request: uneven contexts lose to FlyDSL's logits
+                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=2, rows_per_seq=1),
+                dict(idx=indexer(), mode=ForwardMode.DECODE, seqs=4, rows_per_seq=1),
+                dict(idx=indexer(), mode=verify, seqs=2),
+                dict(idx=indexer(), mode=verify, seqs=4),
                 dict(idx=indexer(), mode=verify, seqs=1, rows_per_seq=4),
-                dict(idx=indexer(), mode=verify, seqs=3),
                 dict(idx=indexer(), mode=verify, seqs=1, dtype=torch.bfloat16),
                 # head counts the 32-head scorer rejects go to FlyDSL
                 dict(idx=indexer(), mode=verify, seqs=1, heads=16),
-                dict(idx=indexer(), mode=verify, seqs=2, heads=48),
+                dict(idx=indexer(), mode=verify, seqs=1, heads=48),
                 dict(idx=indexer(), mode=verify, seqs=1, heads=64),
                 dict(idx=indexer(), mode=verify, seqs=1, weight_heads=64),
                 dict(idx=indexer(), mode=ForwardMode.DRAFT_EXTEND_V2, seqs=1),
@@ -298,7 +367,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 patch.object(
                     loader, "current_arch", return_value=SimpleNamespace(hip=hip)
                 ),
-                patch.object(loader, "topk_module") as topk_module,
+                patch.object(loader, "topk_select_module") as topk_module,
                 patch.object(loader, "fp4_logits_module") as fp4_logits_module,
             ):
                 with self.assertRaisesRegex(RuntimeError, "gfx950-only"):
@@ -502,7 +571,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 "sglang.srt.layers.attention.dsa.gfx950_fused_indexer.supported_hardware",
                 return_value=True,
             ),
-            patch.object(loader, "topk_module_or_none", return_value=object()),
+            patch.object(loader, "topk_select_module_or_none", return_value=object()),
             patch.object(loader, "fp4_logits_modules_or_none", return_value=object()),
             patch.object(torch.cuda, "current_device", return_value=0),
             patch.object(
@@ -571,7 +640,7 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                     return_value=True,
                 ),
                 patch(
-                    "sglang.kernels.ops.attention.dsa.hip_gfx950.loader.topk_module_or_none",
+                    "sglang.kernels.ops.attention.dsa.hip_gfx950.loader.topk_select_module_or_none",
                     return_value=object(),
                 ),
                 patch(

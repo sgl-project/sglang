@@ -106,7 +106,7 @@ def _slot_table(rows, width, seed):
 
 
 def _order_bins(x, hist_bits):
-    """topk_transform.cuh's order_key16(x) >> (16 - hist_bits)."""
+    """topk_select.cuh's order_key16(x) >> (16 - hist_bits)."""
     h = x.half().view(torch.int16).int() & 0xFFFF
     key = torch.where(h & 0x8000 != 0, ~h & 0xFFFF, h | 0x8000)
     return key >> (16 - hist_bits)
@@ -120,7 +120,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
 
         # on gfx950 a build failure fails the suite rather than skipping it
         loader.fp4_logits_module()
-        loader.topk_module(loader.FP4_LOGITS_HIST_BITS)
+        loader.topk_select_module(loader.FP4_LOGITS_HIST_BITS)
         cls.fp4_logits, cls.loader, cls.topk = fp4_logits, loader, topk
         rows = 16
         cls.ghist = torch.zeros(
@@ -364,7 +364,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 if summary:
                     hist[r, 0, bins:] = cnt.view(64, -1).sum(1).int()
             out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
-            self.loader.topk_module(hist_bits).topk_transform(
+            self.loader.topk_select_module(hist_bits).topk_transform(
                 logits,
                 lengths,
                 page_table_1,

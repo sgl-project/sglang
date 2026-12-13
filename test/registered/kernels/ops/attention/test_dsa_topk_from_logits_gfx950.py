@@ -40,7 +40,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader, topk
 
         # on gfx950 a build failure fails the suite rather than skipping it
-        loader.topk_module()
+        loader.topk_select_module()
         cls.topk = topk
         rows = 16
         cls.ghist = torch.zeros(

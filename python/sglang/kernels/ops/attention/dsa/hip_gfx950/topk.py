@@ -57,7 +57,7 @@ def topk_from_logits(
             )
     if rows == 0:
         return out
-    loader.topk_module().topk_from_logits(
+    loader.topk_select_module().topk_from_logits(
         logits,
         lengths,
         page_table,
@@ -74,4 +74,4 @@ def topk_from_logits(
 
 def hist_stride() -> int:
     """The ghist row stride the kernel was compiled for."""
-    return loader.topk_module().hist_stride()
+    return loader.topk_select_module().hist_stride()
