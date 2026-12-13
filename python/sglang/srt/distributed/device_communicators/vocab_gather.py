@@ -78,13 +78,27 @@ def _alloc_symm(
     return buf.view(shape), mc_ptr
 
 
+def _in_graph_capture() -> bool:
+    """Inside a CUDA-graph runner's capture, warm-up passes included
+    (model_capture_mode)."""
+    try:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+    except ImportError:
+        return False
+    return get_is_capture_mode()
+
+
 class NVLinkVocabGather(VocabGather):
     """The NVLink collectives on the group's multicast symmetric workspace.
 
     A slice that fits one slot of the push plane takes the push kernel into a
-    fresh tensor; a larger one that fits ``pull_out`` takes the pull kernel into
-    that symmetric-memory output, which is reused every call; anything else goes
-    to ``fallback``, the NCCL ring. Both kernels gather along the row axis, so
+    fresh tensor; a larger one that fits ``cols_out`` (``cols_rows`` > 0,
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS) takes the column-placed multicast gather
+    into that symmetric-memory output, already in the final layout; one that fits
+    ``pull_out`` takes the pull kernel into that symmetric-memory output, which is
+    reused every call; anything else goes to ``fallback``, the NCCL ring. Both kernels gather along the row axis, so
     the ranks come back stacked and are transposed into place. ``pull_out`` is
     allocated here: the allocation is collective and captured graphs keep its
     address.
@@ -99,12 +113,43 @@ class NVLinkVocabGather(VocabGather):
         dtype: torch.dtype,
         symm_rows: int,
         fallback: VocabGather,
+        cols_rows: int = 0,
+        cols_graph_alias: bool = False,
     ) -> None:
         self._lease = lease
         self.world_size = int(group.world_size)
         self.fallback = fallback
         self.pull_out: Optional[torch.Tensor] = None
         self.pull_mc_ptr = 0
+        self.cols_out: Optional[torch.Tensor] = None
+        self.cols_mc_ptr = 0
+        self._cols_overflow_logged = False
+        # Under CUDA-graph capture return the output in place: a graph's outputs
+        # already live only until its next replay. Eager calls copy it out.
+        self.cols_graph_alias = cols_graph_alias
+        if cols_rows > 0:
+            if (local_width * torch.finfo(dtype).bits // 8) % _COLS_CHUNK_BYTES:
+                logger.warning(
+                    "NVLink vocab gather: local width %d is not a multiple of the "
+                    "%d-byte chunk; column gather off",
+                    local_width,
+                    _COLS_CHUNK_BYTES,
+                )
+            else:
+                out, mc_ptr = _alloc_symm(
+                    group, (cols_rows, self.world_size * local_width), dtype
+                )
+                if mc_ptr != 0:
+                    self.cols_out, self.cols_mc_ptr = out, mc_ptr
+                    logger.info(
+                        "NVLink vocab gather: column-placed output %s (%d MB)",
+                        tuple(out.shape),
+                        out.numel() * out.element_size() >> 20,
+                    )
+                else:
+                    logger.warning(
+                        "NVLink vocab gather: no multicast alias, column gather off"
+                    )
         if symm_rows > 0:
             out, mc_ptr = _alloc_symm(
                 group, (self.world_size * symm_rows, local_width), dtype
@@ -134,10 +179,48 @@ class NVLinkVocabGather(VocabGather):
     def slot_bytes(self) -> int:
         return self._lease.request.push_slot_bytes
 
+    def cols_fits(self, local: torch.Tensor) -> bool:
+        return (
+            self.cols_out is not None
+            and local.dim() == 2
+            and local.is_contiguous()
+            and local.dtype == self.cols_out.dtype
+            and 0 < local.shape[0] <= self.cols_out.shape[0]
+            and local.shape[1] * self.world_size == self.cols_out.shape[1]
+        )
+
+    def fits(self, local: torch.Tensor) -> bool:
+        """Whether a call on ``local`` stays on NVLink (push or column gather)."""
+        if local.nbytes <= self.slot_bytes or self.cols_fits(local):
+            return True
+        if (
+            self.cols_out is not None
+            and not self._cols_overflow_logged
+            and local.dim() == 2
+            and local.shape[0] > self.cols_out.shape[0]
+            and not torch.cuda.is_current_stream_capturing()
+            and not _in_graph_capture()
+        ):
+            # Graphs captured for batches above the running-request cap fall back
+            # silently, and so do the eager warm-ups before each capture; a replayed
+            # or eager serving call past the capacity is worth one line, since the
+            # whole NCCL ring + transpose copy comes back.
+            self._cols_overflow_logged = True
+            logger.warning(
+                "NVLink vocab gather: %d rows exceed the column gather's %d; "
+                "NCCL ring for those calls (size SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS "
+                "to max running requests x verify tokens)",
+                local.shape[0],
+                self.cols_out.shape[0],
+            )
+        return False
+
     def __call__(self, local: torch.Tensor) -> torch.Tensor:
         rows = local.shape[0]
         if local.nbytes <= self.slot_bytes:
             return self._push(local)
+        if self.cols_fits(local):
+            return self._cols(local)
         total_rows = self.world_size * rows
         if self.pull_out is not None and total_rows <= self.pull_out.shape[0]:
             return self._pull(local, self.pull_out[:total_rows])
@@ -204,6 +287,23 @@ class NVLinkVocabGather(VocabGather):
         nvlink_comm.all_gather_push(self.comm, self._kernel_input(local), gathered)
         return gathered
 
+    def _cols(self, local: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.communication import nvlink_comm
+
+        nvlink_comm.all_gather_cols(
+            self.comm,
+            self._kernel_input(local),
+            self.cols_mc_ptr,
+            num_blocks=_COLS_BLOCKS,
+            num_unroll=_COLS_UNROLL,
+        )
+        full = self.cols_out[: local.shape[0]]
+        # In place, the result aliases the shared output that this object's next
+        # call overwrites (after every rank's earlier readers, in stream order).
+        if self.cols_graph_alias and torch.cuda.is_current_stream_capturing():
+            return full
+        return full.clone()
+
     def _pull(self, local: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication import nvlink_comm
 
@@ -225,6 +325,14 @@ class NVLinkVocabGather(VocabGather):
             .transpose(0, 1)
             .reshape(rows, self.world_size * width)
         )
+
+
+# SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: the column gather moves chunks of 4 x 32
+# 16-byte vectors (one warp's unrolled loads), so the shard's row must be whole
+# chunks; 128 CTAs (Rhea L0: 64-212 CTAs and unroll 2-8 within noise).
+_COLS_UNROLL = 4
+_COLS_CHUNK_BYTES = _COLS_UNROLL * 32 * 16
+_COLS_BLOCKS = 128
 
 
 def _nvlink_lease(
@@ -283,13 +391,17 @@ def make_vocab_gather(
     prefer_nvlink: bool = True,
     symm_rows: Optional[int] = None,
     push_slot_bytes: Optional[int] = None,
+    cols_rows: int = 0,
+    cols_graph_alias: bool = False,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
     the NCCL ring otherwise. ``symm_rows`` is the row capacity of the NVLink
     gather's symmetric-memory output for slices past the push slot; None sizes
     it for the server's largest batch, 0 leaves those slices to NCCL.
-    ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce."""
+    ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce.
+    ``cols_rows`` > 0 adds the column-placed multicast gather for slices of up
+    to that many rows past the push slot (checked before the pull path)."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
@@ -301,7 +413,8 @@ def make_vocab_gather(
         group,
         local_width=local_width,
         dtype=dtype,
-        symm_rows=symm_rows,
+        # the column gather runs on the pull plane's semaphores
+        symm_rows=max(symm_rows, cols_rows),
         push_slot_bytes=push_slot_bytes,
     )
     if lease is None:
@@ -313,4 +426,6 @@ def make_vocab_gather(
         dtype=dtype,
         symm_rows=symm_rows,
         fallback=nccl,
+        cols_rows=cols_rows,
+        cols_graph_alias=cols_graph_alias,
     )

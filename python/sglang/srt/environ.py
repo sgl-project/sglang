@@ -2191,6 +2191,22 @@ class Envs:
     # for logits that fit one push slot (the target model's processors, set up before graph capture). Same values;
     # the push protocol may flip the sign of an exactly-zero logit.
     SGLANG_OPT_LOGITS_NVLINK_GATHER = EnvBool(False)
+    # With SGLANG_OPT_LOGITS_NVLINK_GATHER: logits past the push slot (VR c56 verify: 8 rows a request, fp32
+    # [rows, 32768] a rank, 1 MB a row) of up to this many rows take a column-placed multicast gather instead of
+    # the NCCL ring: every rank multimem-stores its shard into its columns of a symmetric [rows, world * w]
+    # output (vocab_gather_cols.cuh), so no [world, rows, w] -> [rows, world * w] transpose copy follows. The ring
+    # plus that copy cost 158 / 281 us a target step at 80 / 128 rows (Rhea 228348 nsys). 0 = off; set it to the
+    # largest verify row count (max running requests x verify rows; the symmetric output is rows x 1 MB on Ergo).
+    # Same values as the ring (a copy); the output is collective and allocated before graph capture.
+    # Rhea L0 (job 232513, 2 nodes x 4 GPUs, CUDA graph, max over ranks, bitwise equal to NCCL): ring + copy
+    # 145 / 178 / 205 / 302 us at 64 / 80 / 96 / 128 rows, this gather 96 / 115 / 135 / 171 (in place 86 / 109 /
+    # 117 / 148).
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS = EnvInt(0)
+    # With _COLS: calls captured into a CUDA graph (the verify / decode graphs) return the symmetric output in
+    # place; eager calls (extend, prefill) still copy. A graph's outputs live only until its next replay, and the next
+    # write to this output is the next target forward's gather (stream-ordered after this step's readers). Rhea L0
+    # (job 232513, 8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

@@ -806,6 +806,9 @@ class LogitsProcessor(nn.Module):
             dtype=dtype,
             prefer_nvlink=True,
             symm_rows=0,
+            # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: verify logits past the push slot.
+            cols_rows=max(0, envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS.get()),
+            cols_graph_alias=envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS.get(),
         )
         if not isinstance(gather, NVLinkVocabGather):
             return False
@@ -821,7 +824,7 @@ class LogitsProcessor(nn.Module):
             and logits.dim() == 2
             and logits.is_contiguous()
             and logits.shape[0] > 0
-            and logits.nbytes <= gather.slot_bytes
+            and gather.fits(logits)
         )
 
     @property
