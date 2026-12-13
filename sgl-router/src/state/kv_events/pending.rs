@@ -87,14 +87,17 @@ impl State {
         self.by_hash.get(&hash)?.iter().find(|o| &*o.url == url)
     }
 
-    /// Drop expired records, then the oldest until under the cap.
-    fn trim(&mut self, now_ms: u64) {
+    /// Drop expired records, then the oldest until under `cap`. A record a
+    /// route refreshed since it was queued goes back in the queue instead,
+    /// also over the cap: a live conversation's first blocks, refreshed by
+    /// every turn, must not be the first records the cap drops.
+    fn trim(&mut self, now_ms: u64, cap: usize) {
         while let Some(&(deadline, ..)) = self.fifo.front() {
-            let over = self.fifo.len() > MAX_RECORDS;
+            let over = self.fifo.len() > cap;
             if deadline > now_ms && !over {
                 break;
             }
-            let Some((_, hash, url)) = self.fifo.pop_front() else {
+            let Some((queued, hash, url)) = self.fifo.pop_front() else {
                 break;
             };
             let Some(owners) = self.by_hash.get_mut(&hash) else {
@@ -104,8 +107,9 @@ impl State {
                 continue;
             };
             let expiry = owners[i].expiry_ms.load(Ordering::Relaxed);
-            if expiry > now_ms && !over {
-                // Refreshed since it was queued.
+            if expiry > queued.max(now_ms) {
+                // Live and refreshed since it was queued. The new entry holds
+                // its current expiry, so one trim requeues a record at most once.
                 self.fifo.push_back((expiry, hash, url));
                 continue;
             }
@@ -241,7 +245,7 @@ impl PendingPrefixes {
                 }
             }
         }
-        state.trim(now_ms);
+        state.trim(now_ms, MAX_RECORDS);
     }
 
     /// Drop everything credited to `url`, whose cache is gone.
@@ -485,6 +489,30 @@ mod tests {
             sorted(pending.depths_at(&[1, 2, 3], at(140))),
             [("a".into(), 3)]
         );
+    }
+
+    #[test]
+    fn over_the_cap_refreshed_records_outlive_untouched_ones() {
+        let pending = PendingPrefixes::default();
+        pending.enable(Duration::from_secs(60));
+        let t0 = pending.epoch;
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let trim = |cap| pending.state.write().trim(pending.millis(at(30)), cap);
+        let depth = || sorted(pending.depths_at(&[1, 2, 3, 4], at(30)));
+        // Turn 1 of a conversation on "a", a one-off prompt on "b", then
+        // turn 2, which refreshes blocks 1 and 2 and stakes 3 and 4.
+        pending.record_at("a", &[1, 2], at(0));
+        pending.record_at("b", &[7], at(10));
+        pending.record_at("a", &[1, 2, 3, 4], at(20));
+        // One record over the cap: "b" goes, not the conversation's block 1.
+        trim(4);
+        assert!(pending.depths_at(&[7], at(30)).is_empty());
+        assert_eq!(depth(), [("a".into(), 4)]);
+        // With every record refreshed, the cap still drops the overflow, from
+        // the conversation's end, so what survives is a walkable prefix.
+        pending.record_at("a", &[1, 2, 3, 4], at(25));
+        trim(2);
+        assert_eq!(depth(), [("a".into(), 2)]);
     }
 
     #[test]
