@@ -1863,6 +1863,12 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Ergo under --moe-a2a-backend megamoe: rows per rank of its symmetric buffer
+    # (DeepGEMM rounds up to a multiple of 1920). Larger attention-TP slices, e.g.
+    # a 16K prefill chunk over 8 ranks, run as several launches.
+    SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
+        1920, deprecated_name="SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK"
+    )
 
     # ===================================================================
     # Top-k kernels

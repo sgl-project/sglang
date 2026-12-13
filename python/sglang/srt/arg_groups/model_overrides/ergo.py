@@ -53,14 +53,24 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         )
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    if cfg.moe_a2a_backend == "megamoe":
+        # DeepGEMM MegaMoE (layers/moe/ergo_mega_moe.py): the patched DeepGEMM's
+        # FP8 x FP4 kernel with ReLU2 and per-expert norm gains.
+        if not get_platform().is_sm100:
+            msg = "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
+            raise ValueError(msg)
+        if quant != "mxfp4":
+            msg = "Ergo with --moe-a2a-backend megamoe requires mxfp4 experts"
+            raise ValueError(f"{msg}; got {quant!r}.")
     if cfg.ep_size > 1:
         # An explicit --moe-a2a-backend none keeps all-reduce EP: every rank holds
         # all tokens and one attention-TP all-reduce sums the ranks' partials.
         if cfg.moe_a2a_backend == "none":
             if not cfg._moe_a2a_backend_explicitly_set:
                 overrides["moe_a2a_backend"] = "deepep_v2"
-        elif cfg.moe_a2a_backend != "deepep_v2":
-            msg = "Ergo EP>1 requires deepep_v2 (default) or none (all-reduce EP)"
+        elif cfg.moe_a2a_backend not in ("deepep_v2", "megamoe"):
+            msg = "Ergo EP>1 requires deepep_v2 (default), megamoe or none"
+            msg += " (all-reduce EP)"
             raise ValueError(f"{msg}; got {cfg.moe_a2a_backend!r}.")
         if cfg.moe_runner_backend == "flashinfer_prims_ts" and not allreduce_ep:
             msg = "Ergo with --moe-runner-backend flashinfer_prims_ts and EP>1"

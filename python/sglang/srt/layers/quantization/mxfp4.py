@@ -903,15 +903,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
 
                 mma_type = _mega_moe_mma_type(layer)
+                # Non-gated ReLU2 experts (Ergo) keep their L1 rows: no gate/up
+                # interleave, and the patched DeepGEMM's activation="relu2".
+                cfg = layer.moe_runner_config
+                relu2 = not cfg.is_gated and cfg.activation == "relu2"
                 check_mega_moe_shapes(
                     hidden=layer.w13_weight.shape[2] * 2,
-                    intermediate=layer.w13_weight.shape[1] // 2,
+                    intermediate=layer.w13_weight.shape[1] // (1 if relu2 else 2),
                     mma_type=mma_type,
                 )
+                kw = {"activation": "relu2"} if relu2 else {}
                 l1_pair, l2_pair = transform_weights_for_mega_moe(
                     (layer.w13_weight.data, layer.w13_weight_scale.data),
                     (layer.w2_weight.data, layer.w2_weight_scale.data),
                     mma_type=mma_type,
+                    **kw,
                 )
                 layer.mega_l1_weights = l1_pair
                 layer.mega_l2_weights = l2_pair

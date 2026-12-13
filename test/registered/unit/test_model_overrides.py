@@ -2623,6 +2623,38 @@ class TestErgoServingBundle(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "requires --moe-a2a-backend none"):
             runner(ep_size=8, **explicit)
 
+    def test_megamoe_backend_validation(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=None)
+        mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+
+        def resolved(is_sm100=True, hf_config=mxfp4, **kw):
+            with (
+                patch.object(ergo_module, "get_tokenizer", return_value=tok),
+                override_platform(is_sm100=is_sm100, device_sm=107),
+            ):
+                sa = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_config
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                keys = ("moe_a2a_backend", "moe_runner_backend")
+                return tuple(resolution_result(sa, k) for k in keys)
+
+        self.assertEqual(resolved(ep_size=8), ("megamoe", "deep_gemm"))
+        self.assertEqual(
+            resolved(ep_size=8, moe_runner_backend="deep_gemm"),
+            ("megamoe", "deep_gemm"),
+        )
+        with self.assertRaisesRegex(ValueError, "megamoe requires mxfp4"):
+            resolved(ep_size=8, hf_config=None)
+        with self.assertRaisesRegex(ValueError, "requires --moe-a2a-backend none"):
+            resolved(ep_size=8, moe_runner_backend="flashinfer_prims_ts")
+
 
 if __name__ == "__main__":
     unittest.main()

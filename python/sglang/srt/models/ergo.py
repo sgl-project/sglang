@@ -34,6 +34,11 @@ from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    get_ergo_mega_moe_buffer,
+)
 from sglang.srt.layers.moe.ergo_persistent_experts import (
     ErgoPersistentExpertsWeights,
     ergo_persistent_experts_supported,
@@ -602,6 +607,11 @@ class ErgoMoEFeedForward(nn.Module):
         if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
             msg = "Ergo all-reduce EP (--moe-a2a-backend none) needs attention TP"
             raise ValueError(f"{msg} over the whole EP group (no attention DP).")
+        # --moe-a2a-backend megamoe: DeepGEMM MegaMoE runs dispatch, the experts,
+        # their norms and the combine in one kernel (layers/moe/ergo_mega_moe.py).
+        self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
@@ -664,6 +674,8 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
     def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+        if self.use_mega_moe:
+            return self._mega_moe_forward(x, fb)
         if self.allreduce_ep:
             return self._allreduce_ep_forward(x, fb)
         sh, _ = self.shared_down_proj(_up_relu2(self.shared_up_proj, x))
@@ -759,8 +771,22 @@ class ErgoMoEFeedForward(nn.Module):
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)
 
+    def _mega_moe_forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+        # MegaMoE returns every rank's routed rows already gathered, so the
+        # shared expert reduces on its own.
+        sh, _ = self.shared_down_proj(_up_relu2(self.shared_up_proj, x))
+        routed = forward_ergo_mega_moe(self, x)
+        sh_sc = self.shared_expert_output_norm.scale
+        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
+        return (routed.float() + sh_n.float()).to(x.dtype)
+
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
+
+    def mega_moe_buffer(self):
+        """The MegaMoE symmetric buffer; `allocate_mega_moe_buffers` creates it
+        before the KV cache is sized."""
+        return get_ergo_mega_moe_buffer(self)
 
     def _run_routed_experts(self, x: torch.Tensor, out=None, side=None) -> torch.Tensor:
         # out: [num_tokens, hidden] storage for the result, when given. side: the
