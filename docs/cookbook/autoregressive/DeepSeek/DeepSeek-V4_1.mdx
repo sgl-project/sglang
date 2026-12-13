@@ -3,6 +3,7 @@ title: DeepSeek-V4.1
 description: "Deploy DeepSeek-V4.1 Flash with SGLang — launch recipes, feature compatibility, and tuning notes for Vera Rubin, GB300, H200, B200, B300, MI355X, RTX PRO 6000, Ascend A3 Series, and Ascend A5 Series."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 ## Deployment

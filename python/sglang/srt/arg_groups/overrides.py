@@ -177,6 +177,10 @@ def record_foreign_defaults(
     return result
 
 
+def caller_supplied(server_args: Any, field: str) -> bool:
+    return server_args._raw_input[field] is not None
+
+
 def resolution_result(server_args: Any, field: str, default: Any = None) -> Any:
     """Read the last declaration, then raw input, then the declared fallback.
 
@@ -1162,6 +1166,8 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1190,7 +1196,11 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     )
     if (
         view.flashinfer_allreduce_fusion_backend is None
-        and (is_mimo or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS)
+        and (
+            is_mimo
+            or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS
+            or is_mistral_large_4(hf_config)
+        )
         and not prefer_custom_dsv41
         # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
         # was as fast or faster for the MoE models measured; opt in via the flag.
@@ -1262,6 +1272,7 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
             "DeepseekV3ForCausalLM",
             "DeepseekV32ForCausalLM",
             "MistralLarge3ForCausalLM",
+            "MistralLarge4ForCausalLM",
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "Glm4MoeLiteForCausalLM",
@@ -2202,6 +2213,22 @@ def should_report_expert_balancedness(server_args: Any) -> bool:
     return cfg.expert_balancedness_report_mode != "off"
 
 
+def record_post_capture_kv_sizing_plan(server_args: Any, planned: bool) -> None:
+    server_args._post_capture_kv_sizing_plan = planned
+
+
+def post_capture_kv_sizing_plan(server_args: Any) -> bool:
+    planned = server_args._post_capture_kv_sizing_plan
+    current = post_capture_kv_sizing_planned(server_args)
+    if planned != current:
+        raise RuntimeError(
+            "Post-capture KV sizing decision changed after mem_fraction_static "
+            f"was derived from it (decided {planned}, now {current}); a hook "
+            "after handle_mem_fraction_static changed its inputs."
+        )
+    return planned
+
+
 def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     """Whether the mem_fraction heuristic may skip the graph reserve; must be
     False for any config the runtime won't post-capture-size, else it gets an
@@ -2220,7 +2247,15 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
     if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
         return False
-    if mla_enabled and not cfg.enable_unified_memory:
+    if (
+        mla_enabled
+        and not cfg.enable_unified_memory
+        and (
+            cfg.enable_hisparse
+            or cfg.enable_dsa_cache_layer_split
+            or cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16")
+        )
+    ):
         return False
     if cfg.prefill_only_disable_kv_cache:
         return False
@@ -2246,11 +2281,25 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
 
     model_config = model_config_of(server_args)
 
-    if (
-        cfg.disaggregation_mode != "prefill"
-        and cfg.cuda_graph_config.decode.backend == Backend.DISABLED
-    ):
-        return False
+    if cfg.disaggregation_mode != "prefill":
+        # The headroom measures one speculative step through the worker, which
+        # needs the scheduler relay (PP), a live pool before finalization (not
+        # the unified arena) and idle batches on every DP rank (not UNO).
+        if cfg.speculative_algorithm is not None and (
+            cfg.pp_size > 1
+            or cfg.enable_unified_memory
+            or (cfg.speculative_algorithm == "UNO" and cfg.attn_dp_size > 1)
+        ):
+            return False
+        decode_cfg = cfg.cuda_graph_config.decode
+        if decode_cfg.backend == Backend.DISABLED:
+            return False
+        # Decode batches above the captured sizes run eagerly, outside the measured
+        # headroom; an unset running limit is capped at the captured sizes instead.
+        if cfg.max_running_requests is not None and (
+            cfg.max_running_requests // max(cfg.attn_dp_size, 1) > decode_cfg.max_bs
+        ):
+            return False
 
     if cfg.disaggregation_mode != "decode":
         prefill_cfg = cfg.cuda_graph_config.prefill
