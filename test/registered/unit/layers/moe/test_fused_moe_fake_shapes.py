@@ -73,6 +73,24 @@ class TestFusedMoeFakeShapes(CustomTestCase):
             (NUM_TOKENS, TOPK, HIDDEN),
         )
 
+    def test_fake_impls_take_the_real_signatures(self):
+        """A fake must take the same parameters as its op, or a new argument
+        breaks tracing (positional calls shift, keyword calls fail)."""
+        import inspect
+
+        from sglang.srt.layers.moe.fused_moe_triton import fused_marlin_moe as marlin
+        from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
+
+        for real, fake in (
+            (marlin.fused_marlin_moe, marlin._fused_marlin_moe_fake),
+            (fused_moe.outplace_fused_experts, fused_moe._outplace_fused_experts_fake),
+        ):
+            with self.subTest(op=real.__name__):
+                self.assertEqual(
+                    list(inspect.signature(real).parameters),
+                    list(inspect.signature(fake).parameters),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

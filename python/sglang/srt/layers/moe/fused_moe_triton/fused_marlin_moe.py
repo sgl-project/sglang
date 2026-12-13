@@ -312,6 +312,7 @@ def _fused_marlin_moe_fake(
     w2_bias: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     num_bits: int = 8,
+    quant_type_id: Optional[int] = None,
     is_k_full: bool = True,
     inplace: bool = False,
     routed_scaling_factor: Optional[float] = None,
@@ -320,6 +321,8 @@ def _fused_marlin_moe_fake(
     activation: str = "silu",
     is_gated: bool = True,
     no_combine: bool = False,
+    no_combine_keep_router_weight: bool = True,
+    apply_router_weight_on_input: bool = False,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
