@@ -767,7 +767,8 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
-        # the Kimi-K3.1 draft has 448 groups; its normed output is within one BF16 ulp of aiter's
+        # the Kimi-K3.1 draft has 448 groups; the normed output can differ from the unfused conv + aiter
+        # add-RMSNorm by a few BF16 ulps in rare elements
         self.fused_any_num_groups = envs.SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
@@ -982,6 +983,7 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    _embed_cast_dtype: Optional[torch.dtype] = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1179,6 +1181,13 @@ class DFlashDraftModel(nn.Module):
     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
         return self.embed_tokens
 
+    def configure_embed_dtype(self, embed_module: Optional[nn.Module]) -> None:
+        ew = getattr(embed_module, "weight", None)
+        ln = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
+        nw = getattr(ln, "weight", None)
+        ok = ew is not None and nw is not None and ew.dtype != nw.dtype
+        self._embed_cast_dtype = nw.dtype if ok else None
+
     def prepare_context_hidden_for_kv(
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
@@ -1299,7 +1308,8 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        dt = self._embed_cast_dtype
+        hidden_states = input_embeds if dt is None else input_embeds.to(dt)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1466,6 +1476,8 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        if self.corrector is not None:
+            self.corrector.refresh_derived_weights()
 
 
 class DFlashLagunaAttention(DFlashAttention):

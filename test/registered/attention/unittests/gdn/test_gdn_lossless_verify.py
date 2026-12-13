@@ -157,13 +157,14 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
         get_speculative_mamba2_params_all_layers=lambda: pool.mamba_cache,
         replayssm_is_kda=False,
         replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
     )
     # No PLE side-state parts are bound.
     layer_router = types.SimpleNamespace(part_view=lambda part: None)
     linear = types.SimpleNamespace(
         state_pool=state_pool,
         token_to_kv_pool=types.SimpleNamespace(layer_router=layer_router),
-        accept_lens_pool=None,
+        accept_count=None,
         verify_intermediate_state_indices=torch.arange(
             N + 1, dtype=torch.int32, device=DEVICE
         ),

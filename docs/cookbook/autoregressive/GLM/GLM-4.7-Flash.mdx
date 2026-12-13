@@ -407,7 +407,7 @@ python -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -461,7 +461,7 @@ Max ITL (ms):                            18.50
 - Medium Concurrency (Balanced)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -515,7 +515,7 @@ Max ITL (ms):                            763.13
 - High Concurrency (Throughput-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -571,7 +571,7 @@ Max ITL (ms):                            1369.20
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -624,7 +624,7 @@ Max ITL (ms):                            19.96
 - Medium Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -677,7 +677,7 @@ Max ITL (ms):                            90.48
 - High Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -732,7 +732,7 @@ Max ITL (ms):                            117.72
 - Low Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -785,7 +785,7 @@ Max ITL (ms):                            19.84
 - Medium Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \
@@ -838,7 +838,7 @@ Max ITL (ms):                            4282.01
 - High Concurrency
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-4.7-Flash \
   --dataset-name random \

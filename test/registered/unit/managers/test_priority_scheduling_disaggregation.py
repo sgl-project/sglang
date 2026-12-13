@@ -921,7 +921,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.draft_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
-        scheduler.policy = MagicMock()
+        scheduler.schedule_planner = MagicMock()
         scheduler.schedule_stream = MagicMock()
         scheduler.forward_stream = MagicMock()
         scheduler.ngram_embedding_manager = MagicMock()
