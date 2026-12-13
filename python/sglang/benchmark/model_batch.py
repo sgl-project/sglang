@@ -284,7 +284,13 @@ class ModelBatchArgs(BatchRunArgs):
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser):
         super().add_cli_args(parser)
-        parser.add_argument("--prompt-filename", type=str, default=cls.prompt_filename)
+        parser.add_argument(
+            "--prompt-filename",
+            type=str,
+            default=cls.prompt_filename,
+            help="Read one prompt per line. Latency results report the mean token "
+            "length of the prompts in each batch as input_len.",
+        )
         parser.add_argument("--correctness-test", action="store_true")
         parser.add_argument("--cut-len", type=int, default=cls.cut_len)
         parser.add_argument(
@@ -813,10 +819,19 @@ def latency_test_run_once(
 
     model_runner.clear()
 
+    total_input_tokens = sum(len(req.origin_input_ids) for req in reqs)
+    # Keep exact means as integers to preserve synthetic JSONL output.
+    if not reqs:
+        mean_input_len = input_len
+    elif total_input_tokens % len(reqs):
+        mean_input_len = total_input_tokens / len(reqs)
+    else:
+        mean_input_len = total_input_tokens // len(reqs)
+
     measurement_results = {
         "run_name": bench_args.run_name,
         "batch_size": batch_size,
-        "input_len": input_len,
+        "input_len": mean_input_len,
         "output_len": output_len,
     }
 
@@ -852,7 +867,7 @@ def latency_test_run_once(
         )
 
     tot_latency += prefill_latency
-    throughput = input_len * batch_size / prefill_latency
+    throughput = total_input_tokens / prefill_latency
     rank_print(
         f"Prefill. latency: {prefill_latency:6.5f} s, throughput: {throughput:9.2f} token/s"
     )
@@ -932,7 +947,7 @@ def latency_test_run_once(
         measurement_results["median_decode_latency"] = med_decode_latency
         measurement_results["median_decode_throughput"] = med_decode_throughput
 
-    throughput = (input_len + output_len) * batch_size / tot_latency
+    throughput = (total_input_tokens + output_len * batch_size) / tot_latency
     rank_print(
         f"Total. latency: {tot_latency:6.3f} s, throughput: {throughput:9.2f} token/s"
     )
