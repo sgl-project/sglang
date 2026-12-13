@@ -47,17 +47,10 @@ mark_step_done() {
 # ---------------------------------------------------------------------------
 
 configure_environment() {
-    local default_cu=cu134 venv_parent=/tmp
-    # pull_request_target uses the base workflow with the PR checkout. An old
-    # runner image can still export cu130, where there is no torch 2.15 wheel.
-    # Keep the upgraded stack out of its shared venv. RUNNER_TEMP is cleaned
-    # by Actions even when the base workflow has no per-job cleanup step.
-    if [[ "${GITHUB_EVENT_NAME:-}" == pull_request_target && "${CU_VERSION:-cu130}" == cu130 ]]; then
-        CU_VERSION="$default_cu"
-        USE_VENV=1
-        venv_parent="${RUNNER_TEMP:?missing Actions runner temp directory}"
-    fi
-    CU_VERSION="${CU_VERSION:-$default_cu}"
+    # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
+    # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
+    # its CUDA 13.4 wheels on the cu134 index and none on cu130.
+    CU_VERSION="${CU_VERSION:-cu134}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -105,7 +98,7 @@ configure_environment() {
 
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
-        UV_VENV="$venv_parent/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
+        UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
         uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
     else
         # Kept across jobs so installs stay incremental and path-keyed JIT caches hit.
@@ -842,7 +835,24 @@ stabilize_flashinfer_jit_paths() {
     TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
 
     FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
+    STABLE_CACHE_OK=1
     if [ ! -d "$STABLE_FI_DIR/flashinfer-data" ] || [ "$(cat "$STABLE_FI_DIR/.version" 2>/dev/null)" != "$FI_VERSION" ]; then
+        STABLE_CACHE_OK=0
+    else
+        # A same-version cache can still be incomplete (e.g. a runner lost a
+        # packaged file); accepting it would delete the freshly installed
+        # tree below and replace it with the broken cache. Require every
+        # file of the fresh install to exist in the cache, otherwise fall
+        # through and rebuild the cache from the fresh install.
+        while IFS= read -r rel_file; do
+            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
+                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
+                STABLE_CACHE_OK=0
+                break
+            fi
+        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
+    fi
+    if [ "$STABLE_CACHE_OK" != "1" ]; then
         rm -rf "$STABLE_FI_DIR"
         mkdir -p "$STABLE_FI_DIR"
         cp -a "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data"
@@ -863,21 +873,9 @@ stabilize_flashinfer_jit_paths() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
-preinstall_diffusion_unit_qvg() {
-    [[ "$OPTIONAL_DEPS" == diffusion && "${GITHUB_EVENT_NAME:-}" == pull_request_target &&
-       "${SUITE:-}" == base-b-diffusion-unit-test-1-gpu-large ]] || return 0
-    # The base workflow will request QVG 0.1.0 from PyPI. Satisfy that pin
-    # with the corrected build in this job's venv, never in a shared install.
-    [[ "$USE_VENV" == 1 && "$VIRTUAL_ENV" == "$UV_VENV" ]] || {
-        echo "QVG preinstall requires the isolated CI venv" >&2
-        return 1
-    }
-    UV_NO_CACHE=1 "$UV_VENV/bin/python3" "$REPO_ROOT/scripts/install_quant_videogen.py"
-}
-
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
-    NIXL_VERSION="1.5.0"
+    NIXL_VERSION="1.5.2"
     MOONCAKE_PKG="mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
     MOONCAKE_STALE_PKG="mooncake-transfer-engine"
     NIXL_BIN_NAME="nixl-cu13"
@@ -909,7 +907,6 @@ install_extra_deps() {
     fi
 
     if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
-        preinstall_diffusion_unit_qvg
         # The media client uses httpcore's sni_hostname when dialing a validated IP.
         # Resolve both packages for runners that retained the older evaluation stack.
         $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
@@ -933,16 +930,16 @@ install_msa() {
         return
     fi
     # MiniMax MSA sparse-attention kernels: MiniMax-M3.1 imports them at startup on
-    # Blackwell. Same commit and layout as docker/Dockerfile.cu134; editable because
+    # Blackwell. Same commit and layout as docker/Dockerfile; editable because
     # prefill JIT-compiles against its CUTLASS submodule.
     if [ "$IS_BLACKWELL" != "1" ]; then
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
     local msa_commit msa_dir
-    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile.cu134")
+    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
     if [ -z "$msa_commit" ]; then
-        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile.cu134"
+        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile"
         exit 1
     fi
     msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}"
@@ -991,6 +988,25 @@ setup_ld_library_path() {
         echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV" || echo "WARNING: GITHUB_ENV write failed; LD_LIBRARY_PATH will be set via BASH_ENV instead"
     fi
     echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+
+    mark_step_done "${FUNCNAME[0]}"
+}
+
+set_diffusion_cache_root() {
+    # The diffusion cache (materialized overlay models alone are ~44 GB each) defaults
+    # to ~/.cache/sgl_diffusion, which lives on the runner's root disk and is not
+    # shared between runners on a host. Keep it under ~/.cache/sglang, which runners
+    # mount from the host's data disk next to the other model caches.
+    if [ -n "${SGLANG_DIFFUSION_CACHE_ROOT:-}" ]; then
+        echo "SGLANG_DIFFUSION_CACHE_ROOT already set: $SGLANG_DIFFUSION_CACHE_ROOT"
+    else
+        export SGLANG_DIFFUSION_CACHE_ROOT="${HOME}/.cache/sglang/sgl_diffusion"
+        echo "export SGLANG_DIFFUSION_CACHE_ROOT=\"$SGLANG_DIFFUSION_CACHE_ROOT\"" >> "$UV_VENV/env.sh"
+        if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT" >> "$GITHUB_ENV" || true
+        fi
+        echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT"
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -1095,6 +1111,7 @@ main() {
     install_nccl
     prepare_runner
     setup_ld_library_path
+    set_diffusion_cache_root
     verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
         touch "$UV_VENV_COMPLETE_MARKER"

@@ -130,7 +130,7 @@ sglang serve \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 0.0.0.0 \
   --port 30000 \
@@ -200,7 +200,7 @@ sglang serve \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 0.0.0.0 \
   --port 30000 \

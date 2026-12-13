@@ -574,7 +574,7 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_retiree_lifecycle",
     "elastic_ep_reuse_cuda_graph",
     "enable_dsa_fp4_indexer",
-    "kda_dwdp_size",
+    "dense_dwdp_size",
     "weight_cache_transport",
     "uniboost_gamma",
     "enable_uniboost_gamma_ada",
@@ -608,6 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "shared_experts_dwdp_size",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
 )
