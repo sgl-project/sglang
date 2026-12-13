@@ -1698,6 +1698,37 @@ def test_late_instruction_and_user_message_keep_their_boundary():
         }
     ]
 
+    # An image first in the user's content stays under its label, not the instruction.
+    leading_image = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "http://x/y.png"},
+                        {"type": "input_text", "text": "What is this?"},
+                    ],
+                },
+            ],
+        )
+    )
+    assert leading_image[-1]["content"] == [
+        {
+            "type": "text",
+            "text": "Developer instructions:\nPrefer short answers\n\nUser message:",
+        },
+        {
+            "type": "image_url",
+            "image_url": {"url": "http://x/y.png", "detail": "auto"},
+        },
+        {"type": "text", "text": "What is this?"},
+    ]
+
 
 def test_late_instruction_between_user_messages_keeps_one_user_turn():
     """A developer update that lands between two user messages folds into one user

@@ -236,11 +236,13 @@ def label_instruction_content(
     if isinstance(content, str):
         return f"{label}\n{content}"
     if isinstance(content, list):
-        for index, part in enumerate(content):
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                labelled = dict(part)
-                labelled["text"] = f"{label}\n{part['text']}"
-                return [*content[:index], labelled, *content[index + 1 :]]
+        head = content[0] if content else None
+        # Only a leading text part can carry the label: labelling one behind an
+        # image would read that image as part of the labelled block.
+        if isinstance(head, dict) and isinstance(head.get("text"), str):
+            labelled = dict(head)
+            labelled["text"] = f"{label}\n{head['text']}"
+            return [labelled, *content[1:]]
         return [{"type": part_type, "text": label}, *content]
     return content
 
