@@ -10,10 +10,13 @@ constexpr uint64_t kCanaryChainAnchor = 0xC0FFEE1234567890ULL;
 constexpr uint64_t kU64Mask = 0xFFFFFFFFFFFFFFFFULL;
 
 // Mirrors SGLang's TokenToKVPoolAllocator contract: token-to-KV slot 0 is reserved for padded-token dummy
-// writes. Since req_to_token stores token-to-KV slot ids and is zero-initialized, canary slot 0 is skipped
-// instead of treating unfilled entries as real KV slots.
+// writes. No id resolves to it; as a predecessor row it marks a chain link left unchecked.
 constexpr int64_t kTokenToKvSlotPadding = 0;
 constexpr int64_t kReqPoolIdxPadding = 0;
+
+// A required row the plan could not resolve to a label row: an id outside its band's table, a table
+// entry <= 0, or a row outside the band. Kernels report it and never dereference it.
+constexpr int64_t kUnboundRow = -2;
 
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
@@ -40,6 +43,8 @@ enum class FailReason : int64_t {
   kWriteTokenMismatch = 1LL << 3,
   kWritePositionMismatch = 1LL << 4,
   kVerifyTokenMismatch = 1LL << 5,
+  kVerifyRowUnbound = 1LL << 6,
+  kWriteRowUnbound = 1LL << 7,
 };
 
 constexpr FailReason operator|(FailReason a, FailReason b) {

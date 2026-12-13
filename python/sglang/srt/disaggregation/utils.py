@@ -508,6 +508,22 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     ]
 
 
+def canary_label_entries(
+    wire: Optional[List[List[Optional[str]]]],
+) -> List[List[Optional[str]]]:
+    """The KV canary label entries of a state wire, as [state type, wire key];
+    none for a peer without a wire."""
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES
+
+    return [entry[:2] for entry in wire or [] if entry[0] in KV_CANARY_STATE_TYPES]
+
+
+class IncompatiblePrefillError(RuntimeError):
+    """A prefill this decode cannot pair with, as its bootstrap answer shows: a
+    deployment whose servers are configured apart, not a fault of either. The
+    decode turns that prefill away, so only the requests routed to it fail."""
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -520,7 +536,7 @@ def check_state_wire(
         prefill_kinds = {entry[1] is None for entry in prefill_wire}
         decode_kinds = {entry[1] is None for entry in decode_wire}
         if prefill_wire and prefill_kinds != decode_kinds:
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: prefill server registers {prefill_wire}, "
                 f"but decode server registers {decode_wire}. A server with unified "
                 "memory cannot pair with one without it: mixed pool kinds are not "
@@ -537,7 +553,7 @@ def check_state_wire(
         ):
             if not shorter:
                 return
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 "PD state entry mismatch: the prefill server keeps a shorter "
                 "window tail than the decode server needs, as (sub-pool, prefill "
                 f"tail, decode tail): {shorter}. Both servers need the same "
@@ -545,19 +561,28 @@ def check_state_wire(
             )
     from sglang.srt.disaggregation.base.conn import StateType
 
+    prefill_labels = canary_label_entries(prefill_wire)
+    decode_labels = canary_label_entries(decode_wire)
+    if prefill_labels != decode_labels:
+        raise IncompatiblePrefillError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"labels {prefill_labels}, the decode server {decode_labels} (state "
+            "type, label format). Run both servers with --kv-canary, the same "
+            "--kv-canary-real-data and the same SGLANG_KV_CANARY_ENABLE_MHA_V."
+        )
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
         ("prefill", prefill_wire, decode_wire),
         ("decode", decode_wire, prefill_wire),
     ):
         if wire[:-2] == other and [entry[0] for entry in wire[-2:]] == ring_entries:
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
                 f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
                 f"{role} server, or align the flags that turn the ring on."
             )
-    raise RuntimeError(
+    raise IncompatiblePrefillError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
         f"decode server registers {decode_wire} (state type, sub-pool, window "
         "tail). Both servers must hold the same attention and state sub-pools "
@@ -584,30 +609,76 @@ def check_stage_state_wires(
     if stage_wires and all(wire is not None for wire in stage_wires):
         covered = max(len(wire) for wire in stage_wires)
         if covered < len(decode_wire):
-            raise RuntimeError(
+            raise IncompatiblePrefillError(
                 f"PD state entry mismatch: the prefill's pipeline stages register "
                 f"{stage_wires}, but no stage registers the decode server's "
                 f"entries past the first {covered}: {decode_wire[covered:]}."
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+class WindowTailRefusal(RuntimeError):
+    """A prefill cannot supply the decode's window pages (`window_tail_refusal`):
+    its request fails, and the transfer worker goes on to the next room."""
+
+
+def _window_entry_pairs(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """(index, state type, prefill pages, decode pages) of each window entry
+    both sides list."""
+    from sglang.srt.disaggregation.base.conn import WINDOW_PAGED_STATE_TYPES
+
+    state_types = getattr(kv_args, "state_types", None) or []
+    for i, state_type in enumerate(state_types):
+        if state_type not in WINDOW_PAGED_STATE_TYPES:
+            continue
+        if i >= len(prefill_state_indices) or i >= len(dst_state_indices):
+            continue
+        src, dst = prefill_state_indices[i], dst_state_indices[i]
+        if src is not None and dst is not None:
+            yield i, state_type, src, dst
+
+
+def window_tail_refusal(
+    kv_args: KVArgs, prefill_state_indices, dst_state_indices
+) -> Optional[str]:
+    """Why the prefill cannot supply the decode's window pages, or None. Both
+    sides list their window range's pages up to the request's last page, so a
+    prefill that lists fewer retains a shorter window than the decode reads.
+    Each transfer worker asks before its room's last chunk sends anything, and
+    fails the room alone; `align_window_tails` raises if one gets past it."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
-    state_types = getattr(kv_args, "state_types", None) or []
+    for _, state_type, src, dst in _window_entry_pairs(
+        kv_args, prefill_state_indices, dst_state_indices
+    ):
+        if len(src) < len(dst):
+            return (
+                f"PD window entry mismatch: the prefill server sends "
+                f"{len(src)} pages of its {StateType(state_type).value} window, "
+                f"the decode server needs {len(dst)}. Both end at the request's "
+                "last page, so the prefill retains a shorter window than the "
+                "decode reads; both servers need the same sliding window."
+            )
+    return None
+
+
+def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """Pair each window entry's pages by logical page, on a static pool's window
+    as on a named sub-pool's. Each side lists the pages of its own window range,
+    from the later of the decode's prefix and the request's end less the window
+    it retains, to the request's last page: the lists end at the same page and
+    differ only where the two servers retain different windows. A prefill that
+    retains more sends its newest pages, as many as the decode keeps; one that
+    retains less cannot supply the decode's oldest window pages
+    (`window_tail_refusal`)."""
+    refusal = window_tail_refusal(kv_args, prefill_state_indices, dst_state_indices)
+    if refusal is not None:
+        raise WindowTailRefusal(refusal)
     aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
-            continue
-        if i >= len(aligned) or i >= len(dst_state_indices):
-            continue
-        src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
-            continue
-        aligned[i] = src[len(src) - len(dst) :]
+    for i, _, src, dst in _window_entry_pairs(
+        kv_args, prefill_state_indices, dst_state_indices
+    ):
+        if len(src) > len(dst):
+            aligned[i] = src[len(src) - len(dst) :]
     return aligned
 
 

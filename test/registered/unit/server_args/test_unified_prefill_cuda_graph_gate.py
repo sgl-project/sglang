@@ -20,15 +20,17 @@ and the read tables are refilled out-of-graph from the live v2p. So BREAKABLE
 disabled every prefill backend outright, which cost every unified run its
 prefill graph.
 
-The FULL backend is the exception, and for a reason that is not about unified
-memory: its metadata path (`_init_full_cg_prefill_metadata`) is implemented
-only by the fa3/fa4 family. Anything else lands in the decode-shaped
-`_apply_cuda_graph_metadata`, which has no EXTEND branch.
+The FULL backend is the exception. A backend replays it only if it builds its
+own prefill metadata (`_init_full_cg_prefill_metadata`); anything else lands in
+the decode-shaped `_apply_cuda_graph_metadata`, which has no EXTEND branch.
+fa3/fa4 build it and are qualified with the unified pool. trtllm_mha builds it
+too, but is qualified on static pools only: its unified branch has never run
+under a capture.
 
 Pinned here: FULL survives on fa3/fa4, FULL is disabled with a warning on any
-other backend (Inkling declares FULL as a MODEL default, so refusing to boot
-would fail on a flag the user never typed), and decode capture is never
-touched.
+other backend, trtllm_mha included (Inkling declares FULL as a MODEL default,
+so refusing to boot would fail on a flag the user never typed), and decode
+capture is never touched.
 
     python -m pytest test/registered/unit/server_args/test_unified_prefill_cuda_graph_gate.py -v
 """
@@ -104,8 +106,14 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
 
     def test_full_prefill_is_disabled_on_other_backends(self):
         """Warn and fall back rather than raise: Inkling declares FULL as a
-        model default, indistinguishable at this point from a user flag."""
-        for attn in (("triton", "triton"), ("flashinfer", "flashinfer")):
+        model default, indistinguishable at this point from a user flag.
+        trtllm_mha builds the FULL metadata, but is not qualified with the
+        unified pool, so it falls back as well."""
+        for attn in (
+            ("triton", "triton"),
+            ("flashinfer", "flashinfer"),
+            ("trtllm_mha", "trtllm_mha"),
+        ):
             with self.subTest(attn=attn):
                 cg = _run_handler(prefill_backend=Backend.FULL, attention_backends=attn)
                 self.assertEqual(cg.prefill.backend, Backend.DISABLED)

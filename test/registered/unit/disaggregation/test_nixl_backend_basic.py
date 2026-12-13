@@ -479,6 +479,130 @@ class TestNixlTransferWorker(CustomTestCase):
         )
         self.assertEqual(mgr._staging_outstanding.get(21, 0), 0)
 
+    def test_a_short_window_fails_its_room_before_transfer_and_worker_continues(self):
+        """A room whose prefill lists fewer window pages than its decode reads
+        fails before it posts anything, and the decode is told; the next room on
+        the same worker transfers whole."""
+        mgr = self._make_manager(23)
+        healthy = self._make_manager(24)
+        mgr.transfer_infos[24] = healthy.transfer_infos[24]
+        mgr.req_to_decode_prefix_len[24] = 4
+        mgr.request_status[24] = KVPoll.WaitingForInput
+        mgr.kv_args.state_types = [StateType.SWA]
+        mgr.transfer_infos[23]["agent"].dst_state_indices = [[7, 8, 9]]
+        mgr.transfer_infos[24]["agent"].dst_state_indices = [[8, 9]]
+        peer = mgr.decode_kv_args_table["agent"]
+        peer.dst_state_data_ptrs = [[0]]
+        peer.dst_state_item_lens = [[64]]
+        peer.dst_state_dim_per_tensor = [[]]
+        peer.dst_state_layer_ids = [[]]
+        mgr.transport.status = MagicMock(return_value=DONE)
+        mgr.send_kv_status_message = MagicMock()
+        mgr.send_kvcache = MagicMock(return_value=["kv_handle"])
+        mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
+        mgr.send_aux = MagicMock(return_value=["aux_handle"])
+        chunks = [self._make_chunk(room, [1], True) for room in (23, 24)]
+        for chunk in chunks:
+            chunk.state_indices = [np.array([3, 4], dtype=np.int32)]
+        queue = SimpleNamespace(get=MagicMock(side_effect=[*chunks, SystemExit()]))
+
+        with self.assertRaises(SystemExit):
+            mgr.transfer_worker(queue)
+
+        self.assertEqual(mgr.request_status[23], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", mgr.failure_records[23])
+        self.assertEqual(mgr.request_status[24], KVPoll.Success)
+        self.assertNotIn(24, mgr.failure_records)
+        # Only the second room posted its KV, window and aux.
+        mgr.send_kvcache.assert_called_once()
+        mgr.maybe_send_extra.assert_called_once()
+        mgr.send_aux.assert_called_once()
+        self.assertEqual(
+            [
+                (call.kwargs["bootstrap_room"], call.kwargs["status"])
+                for call in mgr.send_kv_status_message.call_args_list
+            ],
+            [(23, KVPoll.Failed), (24, KVPoll.Success)],
+        )
+        self.assertEqual(mgr._staging_outstanding.get(23, 0), 0)
+
+    def test_a_short_window_at_a_second_destination_posts_nothing_for_the_room(self):
+        """A room with two destinations, the second short: no handle is posted to
+        either (no KV, window or aux), so nothing is left to settle when the room
+        fails, and both destinations are told. A compatible room then posts to
+        both. Each destination was once checked just before its own posts, so
+        the first's handles went out, and were drained, before the room failed."""
+        mgr = self._make_manager(23)
+        mgr.kv_args.state_types = [StateType.SWA]
+        peer = mgr.decode_kv_args_table["agent"]
+        peer.dst_state_data_ptrs = [[0]]
+        peer.dst_state_item_lens = [[64]]
+        peer.dst_state_dim_per_tensor = [[]]
+        peer.dst_state_layer_ids = [[]]
+        mgr.decode_kv_args_table["short"] = SimpleNamespace(**vars(peer))
+        mgr.transport.status = MagicMock(return_value=DONE)
+        mgr.send_kv_status_message = MagicMock()
+        mgr.send_kvcache = MagicMock(return_value=["kv_handle"])
+        mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
+        mgr.send_aux = MagicMock(return_value=["aux_handle"])
+
+        def run(room, short_pages):
+            mgr.request_status[room] = KVPoll.WaitingForInput
+            mgr.req_to_decode_prefix_len[room] = 4
+            mgr.transfer_infos[room] = {
+                name: TransferInfo(
+                    room=room,
+                    endpoint="127.0.0.1",
+                    dst_port=port,
+                    agent_name=name,
+                    dst_kv_indices=np.array([2], dtype=np.int32),
+                    dst_aux_index=0,
+                    required_dst_info_num=2,
+                    dst_state_indices=[pages],
+                )
+                for name, port, pages in (
+                    ("agent", 5555, [8, 9]),
+                    ("short", 5556, short_pages),
+                )
+            }
+            chunk = self._make_chunk(room, [1], True)
+            chunk.state_indices = [np.array([3, 4], dtype=np.int32)]
+            self._run_worker_once(mgr, chunk)
+
+        def told(room):
+            return [
+                (c.kwargs["status"], sorted(c.kwargs["targets"]))
+                for c in mgr.send_kv_status_message.call_args_list
+                if c.kwargs["bootstrap_room"] == room
+            ]
+
+        run(23, [7, 8, 9])
+        # Bytes: nothing of the last chunk was posted to either destination.
+        mgr.send_kvcache.assert_not_called()
+        mgr.maybe_send_extra.assert_not_called()
+        mgr.send_aux.assert_not_called()
+        # Release: no handle was left running when the room failed.
+        mgr.transport.status.assert_not_called()
+        self.assertEqual(mgr._staging_outstanding.get(23, 0), 0)
+        # Status: the room failed, and both destinations heard only that.
+        self.assertEqual(mgr.request_status[23], KVPoll.Failed)
+        self.assertIn("PD window entry mismatch", mgr.failure_records[23])
+        self.assertEqual(
+            told(23), [(KVPoll.Failed, [("127.0.0.1", 5555), ("127.0.0.1", 5556)])]
+        )
+
+        run(24, [8, 9])
+        self.assertEqual(mgr.request_status[24], KVPoll.Success)
+        self.assertEqual(
+            sorted(c.args[0] for c in mgr.send_kvcache.call_args_list),
+            ["agent", "short"],
+        )
+        self.assertEqual(mgr.maybe_send_extra.call_count, 2)
+        self.assertEqual(mgr.send_aux.call_count, 2)
+        self.assertEqual(
+            told(24), [(KVPoll.Success, [("127.0.0.1", 5555), ("127.0.0.1", 5556)])]
+        )
+
     def test_given_last_chunk_aborts_mid_transfer_when_worker_finishes_then_failed_status_is_preserved(
         self,
     ):

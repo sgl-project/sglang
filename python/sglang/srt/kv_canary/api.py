@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    role_switch_refusal,
+)
+from sglang.srt.kv_canary.pd_labels import label_state_entries, label_wire_key
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
-from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -47,6 +54,23 @@ def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
     )
 
 
+def refuse_role_switch(
+    *, model_runners: Iterable[ModelRunner], new_role: str
+) -> Optional[str]:
+    """Why the canary cannot keep checking these runners' pools after a live
+    PD role switch to ``new_role``, or None. Asked before the switch tears
+    anything down, so a refusal leaves the old role serving."""
+    for runner in model_runners:
+        if (manager := runner.canary_manager) is None:
+            continue
+        refusal = role_switch_refusal(
+            pool=runner.token_to_kv_pool, canary=manager.config, new_role=new_role
+        )
+        if refusal is not None:
+            return refusal
+    return None
+
+
 def install_canary(
     *,
     model_runner: ModelRunner,
@@ -56,6 +80,10 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
+    refuse_unsupported_at_install(
+        pool=model_runner.token_to_kv_pool,
+        config=CanaryGateConfig.from_runtime(canary=config),
+    )
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
         "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "
@@ -73,13 +101,23 @@ def install_canary(
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
     # target pools have no such shift. Threaded into the plan-side expected-token gather kernel.
     kv_token_id_vs_position_offset = 1 if model_runner.is_draft_worker else 0
-    buffer_groups = attach_canary_buffers(
+    storage = StaticCanaryStorage.attach(
         pool=model_runner.token_to_kv_pool,
         config=config,
         device=device,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
+    bands = storage.bands()
     allocator = model_runner.token_to_kv_pool_allocator
+    # A draft's labels never travel: the gate refuses speculative decoding under PD.
+    if storage.carriage().pd and not model_runner.is_draft_worker:
+        kv_storage_of(model_runner.req_to_token_pool, allocator).bind_label_entries(
+            label_state_entries(
+                bands,
+                page_size=model_runner.page_size,
+                wire_key=label_wire_key(config),
+            )
+        )
     swa_allocator = allocator if allocator.has_window_pool else None
     launch_capacities = CanaryLaunchCapacities.from_args(
         req_to_token_pool_size=model_runner.req_to_token_pool.size,
@@ -91,7 +129,7 @@ def install_canary(
     manager = CanaryManager(
         config=config,
         perturb_config=perturb_config,
-        buffer_groups=buffer_groups,
+        bands=bands,
         device=device,
         req_to_token_pool=model_runner.req_to_token_pool,
         launch_capacities=launch_capacities,
@@ -102,24 +140,33 @@ def install_canary(
         is_eagle_draft_decode=model_runner.is_draft_worker,
     )
 
-    _patch_model_forward(model_runner=model_runner, manager=manager)
+    _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.
     # Disaggregation mode is included so PD logs are unambiguous about which side this is.
     logger.info(
         "install_canary: disaggregation_mode=%s config=%s perturb_config=%s "
-        "launch_capacities=%s n_buffer_groups=%d buffer_group_kinds=%s "
+        "launch_capacities=%s n_bands=%d band_kinds=%s "
         "swa_window_size=%d speculative_num_steps=%d",
         get_disagg().disaggregation_mode,
         config,
         perturb_config,
         launch_capacities,
-        len(buffer_groups),
-        [g.kind.name for g in buffer_groups],
+        len(bands),
+        [band.kind.name for band in bands],
         swa_window_size,
         speculative_num_steps,
     )
     return manager
+
+
+def _attach_to_model_runner(
+    *, model_runner: ModelRunner, manager: CanaryManager
+) -> None:
+    _patch_model_forward(model_runner=model_runner, manager=manager)
+    # A decode graph runs its capture-head hooks ahead of its in-graph read-done
+    # marker; the patched forward's head then finds the forward resolved.
+    model_runner.capture_head_hooks.insert(0, manager.capture_head_hook)
 
 
 def _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -> None:

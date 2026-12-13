@@ -85,3 +85,18 @@ def make_row_source(
             read_bytes=clipped,
         ),
     )
+
+
+def make_kv_row_sources(
+    *,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    read_bytes: int,
+    fold_v: bool,
+) -> Tuple[RealKvSource, ...]:
+    """A band's fingerprint sources: its first layer's K rows, then its V rows
+    when ``fold_v``; one fingerprint covers them all."""
+    sources = make_row_source(layer_buffer=k_buffer, read_bytes=read_bytes)
+    if fold_v:
+        sources += make_row_source(layer_buffer=v_buffer, read_bytes=read_bytes)
+    return sources

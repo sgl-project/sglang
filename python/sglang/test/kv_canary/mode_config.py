@@ -26,6 +26,15 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
     "dsv4": _ModeConfig(
         model_path="deepseek-ai/DeepSeek-V4-Flash",
     ),
+    # Hybrid linear pools: labels cover the full-attention layers' KV, MHA here.
+    "hybrid_linear": _ModeConfig(
+        model_path="yujiepan/qwen3.5-tiny-random",
+    ),
+    # ... and MLA latent rows here.
+    "hybrid_linear_mla": _ModeConfig(
+        model_path="yujiepan/kimi-linear-tiny-random",
+        server_args=("--trust-remote-code",),
+    ),
     "eagle": _ModeConfig(
         model_path=DEFAULT_TARGET_MODEL_EAGLE,
         server_args=(
