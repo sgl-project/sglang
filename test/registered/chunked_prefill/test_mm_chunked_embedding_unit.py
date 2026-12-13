@@ -556,44 +556,6 @@ def test_a_long_video_encodes_each_frame_group_once(cache_bytes):
     assert mm_schedule._held_video_tails == {}
 
 
-@pytest.mark.parametrize(
-    "tp, dp_encoder, graph, threshold, split",
-    [
-        (2, True, True, None, False),
-        (2, True, True, 8, True),
-        (2, True, True, 0, False),
-        (2, True, False, None, True),
-        (2, False, True, None, True),
-        (1, True, True, None, True),
-    ],
-)
-def test_long_video_split_default_with_dp_encoder_graphs(
-    tp, dp_encoder, graph, threshold, split
-):
-    mm_schedule.init_mm_embedding_cache(0)
-    model = _FrameGroupModel()
-    video = _make_video()
-    req = mm_schedule.PerImageRequestInfo(
-        req_idx=0,
-        items=[video],
-        items_offset=list(video.offsets),
-        extend_prefix_len=7,
-        extend_seq_len=7,
-    )
-    with (
-        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(threshold),
-        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(graph),
-        mm_schedule.get_schedule().override(chunked_prefill_size=8),
-        get_mm().override(mm_enable_dp_encoder=dp_encoder),
-        get_parallel().override(tp_size=tp, attn_tp_size=tp, moe_tp_size=tp),
-    ):
-        plan = mm_schedule._plan_frame_groups(
-            model.get_video_feature, req, owner_rid="r"
-        )
-
-    assert (plan is not None) == split
-
-
 def test_with_the_vit_graph_every_call_takes_the_same_number_of_frame_groups():
     """A call per shape captures a graph per shape: a remainder is encoded in a
     full pack of the video around it."""

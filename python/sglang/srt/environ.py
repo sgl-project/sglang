@@ -2116,9 +2116,7 @@ class Envs:
     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
     # A request whose videos exceed this many tokens, and whose combined video embedding the
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
-    # declare it. A nonpositive value disables splitting. If unset, use the chunk
-    # size except with two DP encoder shards and ViT graphs, which require an
-    # explicit positive threshold to split long videos.
+    # declare it. Unset is the chunk size; <= 0 turns it off.
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
     # Vision patches one encoder call takes when a video is encoded by frame group, in
     # whole groups. Unset is one call per request and chunk, or four groups per call
