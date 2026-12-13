@@ -224,6 +224,24 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
         self.assertEqual(sorted(result), sorted([first, second]))
 
+    def test_local_index_raises_on_dangling_symlink_in_listing(self):
+        """A dangling shard symlink appears in glob.glob but fails os.path.isfile()."""
+        import glob
+
+        _write_index(
+            self.folder,
+            {"w1": "first.safetensors", "w2": "broken.safetensors"},
+        )
+        _touch(self.folder, "first.safetensors")
+        broken = os.path.join(self.folder, "broken.safetensors")
+        os.symlink(os.path.join(self.folder, "missing_blob.safetensors"), broken)
+
+        listed = glob.glob(os.path.join(self.folder, "*.safetensors"))
+        self.assertIn(broken, listed)
+
+        with self.assertRaisesRegex(RuntimeError, r"missing from.*broken\.safetensors"):
+            filter_duplicate_safetensors_files(listed, self.folder, INDEX_NAME)
+
 
 class TestDownloadSafetensorsIndexFile(CustomTestCase):
     def test_gated_repo_without_token_is_skipped(self):
