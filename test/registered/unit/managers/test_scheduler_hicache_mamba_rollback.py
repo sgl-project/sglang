@@ -13,8 +13,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req import ReqKvInfo
-from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     MatchPrefixParams,
@@ -178,10 +178,10 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        sched.policy = SimpleNamespace(
+        sched.schedule_planner = SimpleNamespace(
             calc_priority=Mock(return_value=None),
             poll_storage_prefetches=Mock(),
-            _bounded_active=False,
+            bounded_lpm_active=False,
             mark_admission_skipped=Mock(),
         )
         sched.req_to_token_pool = req_to_token_pool
