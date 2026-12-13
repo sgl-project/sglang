@@ -383,6 +383,22 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 )
         self.assertTrue(snapshot_download.call_args.kwargs["local_files_only"])
 
+    def test_cached_partition_is_sized_without_requiring_other_partitions(self):
+        # sglang downloads only FL2VA/** for MiniMax-H3 fl2va; Ref2VA is absent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_pipeline(Path(tmpdir) / "FL2VA")
+            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot_download:
+                self.assertEqual(
+                    checkpoint_component_sizes(
+                        "org/model", subfolder="FL2VA", revision="abc"
+                    ),
+                    self.SIZES,
+                )
+        self.assertEqual(
+            snapshot_download.call_args.kwargs["allow_patterns"],
+            ["FL2VA/model_index.json"],
+        )
+
     def test_partial_download_other_formats_or_quantized_weights_are_unsized(self):
         cases = {
             # only model_index.json fetched so far, as before the worker downloads
@@ -406,6 +422,36 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 self.assertIsNone(
                     checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
                 )
+
+    def test_shard_index_without_shards_is_unsized_not_zero(self):
+        # `hf download --include "*.json"` fetches a model's index but not its
+        # shards; such a folder is not a weightless tokenizer or scheduler
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            for shard in (root / "transformer").glob("*.safetensors"):
+                shard.unlink()
+            for shard in (root / "text_encoder").glob("*.safetensors"):
+                shard.unlink()
+            (root / "text_encoder" / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"e": "model.safetensors"}}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_checkpoint_without_any_sized_component_is_unsized(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for weightless in ("tokenizer", "scheduler"):
+                (root / weightless).mkdir()
+                (root / weightless / "config.json").write_text("{}")
+            (root / "model_index.json").write_text(
+                '{"tokenizer": ["transformers", "K"], "scheduler": ["diffusers", "S"]}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
 
     def test_uncached_repo_is_unsized(self):
         with patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")):
