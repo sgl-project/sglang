@@ -109,7 +109,7 @@ def flash_attn_gqa_512(
             pack_gqa=pack_gqa,
             qhead_per_kvhead=q.shape[-2] // k.shape[-2],
             nheads_kv=k.shape[-2],
-            is_varlen_q=cu_seqlens_q is not None,
+            has_cu_seqlens_q=cu_seqlens_q is not None,
             has_qk=False,
         )
         cache[key] = cute.compile(

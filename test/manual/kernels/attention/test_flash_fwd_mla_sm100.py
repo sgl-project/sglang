@@ -200,7 +200,7 @@ def test_mla_kernel(
                 pack_gqa=pack_gqa,
                 qhead_per_kvhead=qhead_per_kvhead,
                 nheads_kv=nheads_kv,
-                is_varlen_q=varlen_q,
+                has_cu_seqlens_q=varlen_q,
                 disable_bitmask=disable_bitmask,
                 has_qk=has_qk,
             ),

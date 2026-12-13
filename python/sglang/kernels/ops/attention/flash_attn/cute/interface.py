@@ -1643,6 +1643,8 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                # Only the 2CTA kernel has mValue.
+                **({} if mla_1cta else {"mValue": None}),
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1737,6 +1739,9 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                # Only the 2CTA kernel has mValue; a kernel loaded from the persistent JIT cache
+                # takes every parameter, so the default cannot be left out there.
+                *(() if mla_1cta else (None,)),
             )
         else:
             call_args = [
