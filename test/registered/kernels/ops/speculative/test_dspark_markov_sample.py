@@ -397,13 +397,10 @@ class TestMarkovSampleStep(CustomTestCase):
 
         slots = torch.tensor([0, 2, 4, 6, 7], dtype=torch.int64, device=DEVICE)
         bs = slots.numel()
-        for fg_val in (False, True):
-            fg = torch.tensor([fg_val], dtype=torch.bool, device=DEVICE)
-            ref_t = torch.clamp(temps_in[slots], min=1e-5).masked_fill(fg, 1.0)
-            ref_g = (topks_in[slots] <= 1) | fg
-            ref_st = torch.where(ref_g, torch.zeros_like(ref_t), ref_t)
+        fg = torch.zeros(1, dtype=torch.bool, device=DEVICE)
 
-            out = DraftParams(
+        def guarded_outputs():
+            return DraftParams(
                 temperatures=torch.full(
                     (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
                 ),
@@ -412,22 +409,47 @@ class TestMarkovSampleStep(CustomTestCase):
                     (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
                 ),
             )
-            resolve_draft_params_by_slot(table, slots, force_greedy=fg, out=out)
-            self.assertTrue(torch.equal(out.temperatures[:bs], ref_t))
-            self.assertTrue(torch.equal(out.greedy_mask[:bs], ref_g))
-            self.assertTrue(torch.equal(out.step_temperatures[:bs], ref_st))
 
-            got_t = torch.full((bs,), -1.0, dtype=torch.float32, device=DEVICE)
-            got_g = torch.zeros((bs,), dtype=torch.bool, device=DEVICE)
+        storage = guarded_outputs()
+        out = DraftParams(*(buf[1:] for buf in storage))
+        got_t = torch.full_like(storage.temperatures, -1.0)
+        got_g = torch.zeros_like(storage.greedy_mask)
+
+        def resolve():
+            resolve_draft_params_by_slot(table, slots, force_greedy=fg, out=out)
             resolve_greedy_rows_by_slot(
                 table,
                 slots,
                 force_greedy=fg,
-                temperatures=got_t,
-                greedy_mask=got_g,
+                temperatures=got_t[1:-1],
+                greedy_mask=got_g[1:-1],
             )
-            self.assertTrue(torch.equal(got_t, ref_t))
-            self.assertTrue(torch.equal(got_g, ref_g))
+
+        resolve()  # Warm both kernel variants before capture.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            resolve()
+
+        for fg_val in (False, True, False):
+            # Update the contents at the captured addresses between replays.
+            slots.add_(1).remainder_(temps_in.numel())
+            temps_in.add_(0.25)
+            topks_in.copy_(topks_in.roll(-1))
+            table.values[table.TEMPERATURE].copy_(temps_in.view(torch.int32))
+            table.values[table.TOP_K].copy_(topks_in)
+            fg.fill_(fg_val)
+            graph.replay()
+
+            ref_t = temps_in[slots].clamp_min(1e-5).masked_fill(fg, 1.0)
+            ref_g = (topks_in[slots] <= 1) | fg
+            expected = guarded_outputs()
+            expected.temperatures[1:-1].copy_(ref_t)
+            expected.greedy_mask[1:-1].copy_(ref_g)
+            expected.step_temperatures[1:-1].copy_(ref_t.masked_fill(ref_g, 0.0))
+            for actual, reference in zip(storage, expected):
+                self.assertTrue(torch.equal(actual, reference))
+            self.assertTrue(torch.equal(got_t, expected.temperatures))
+            self.assertTrue(torch.equal(got_g, expected.greedy_mask))
 
 
 if __name__ == "__main__":
