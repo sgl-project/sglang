@@ -37,12 +37,31 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
+    kv_cache_dtype = cfg.kv_cache_dtype
+    if kv_cache_dtype == "auto" and _checkpoint_kv_cache_is_nvfp4(
+        model_config.hf_quant_config
+    ):
+        kv_cache_dtype = defaults["kv_cache_dtype"] = "nvfp4"
     if cfg.speculative_algorithm is not None:
         defaults.update(_mtp_defaults(cfg, model_config.hf_text_config))
+        # The checkpoint has no KV-cache scales for the MTP head.
+        if kv_cache_dtype == "nvfp4" and cfg.speculative_draft_kv_cache_dtype is None:
+            defaults["speculative_draft_kv_cache_dtype"] = "bf16"
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
     _default_per_token_activation(moe_runner_backend, quantization)
+
+
+def _checkpoint_kv_cache_is_nvfp4(quant_config: dict) -> bool:
+    """Whether the ModelOpt checkpoint calibrated an NVFP4 KV cache: its
+    `kv_cache_scheme` ("NVFP4", or a 4-bit float scheme) or `kv_cache_quant_algo`."""
+    scheme = quant_config.get("kv_cache_scheme") or quant_config.get(
+        "kv_cache_quant_algo"
+    )
+    if isinstance(scheme, dict):
+        return scheme.get("type") == "float" and scheme.get("num_bits") == 4
+    return isinstance(scheme, str) and scheme.upper() == "NVFP4"
 
 
 def _mtp_defaults(cfg: Any, text_config: Any) -> dict:
