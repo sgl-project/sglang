@@ -701,6 +701,14 @@ def _video_frame_group_temporal_patches(
 def _video_split_min_tokens() -> Optional[int]:
     min_tokens = envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.get()
     if min_tokens is None:
+        # With two DP encoder shards and ViT graphs, splitting long videos
+        # reduces decode batching at high concurrency. Allow explicit opt-in.
+        if (
+            envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+            and get_mm().mm_enable_dp_encoder
+            and get_parallel().attn_tp_size == 2
+        ):
+            return None
         min_tokens = get_schedule().chunked_prefill_size
     return min_tokens if min_tokens is not None and min_tokens > 0 else None
 
