@@ -15,7 +15,7 @@ from typing import ClassVar, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU")
+PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "ROCPROF", "XPU", "MLU")
 
 GSP_ARGUMENT_GROUP = "generated-shared-prefix dataset arguments"
 
@@ -101,7 +101,7 @@ class ServerProfileArgs(OptionGroup):
             default=list(cls.profile_activities),
             # MEM is a server-side memory snapshot, not a profiler activity.
             choices=[*PROFILE_ACTIVITIES, "MEM"],
-            help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
+            help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, ROCPROF, MEM "
             "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
         )
         parser.add_argument(

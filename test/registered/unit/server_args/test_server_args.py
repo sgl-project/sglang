@@ -4368,6 +4368,35 @@ class TestPrefillTokenBudget(CustomTestCase):
         self.assertEqual(len(args._resolved_overrides), decisions)
 
 
+class TestMlaPrefillCudaGraphDefault(CustomTestCase):
+    def _resolve_prefill_max_bs(self, post_capture):
+        args = ServerArgs(
+            model_path="dummy",
+            mem_fraction_static=0.8,
+            chunked_prefill_size=16384,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=180 * 1024,
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+        ):
+            handle_gpu_memory_settings(args)
+        return resolution_result(args, "cuda_graph_config").prefill.max_bs
+
+    def test_mla_prefill_graph_caps_at_8192(self):
+        self.assertEqual(self._resolve_prefill_max_bs(False), 8192)
+
+    def test_post_capture_sizing_graphs_the_whole_chunk(self):
+        self.assertEqual(self._resolve_prefill_max_bs(True), 16384)
+
+
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
     def _resolve_decode(self, gpu_mem_mb, tp_size, max_bs=None, **overrides):
         args = ServerArgs(

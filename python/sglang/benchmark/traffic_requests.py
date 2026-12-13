@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import aiohttp
-import orjson
+import meteorjson
 import requests
 from tqdm.asyncio import tqdm
 
@@ -720,8 +720,8 @@ async def async_request_sglang_generate(
                         if payload_bytes == b"[DONE]":
                             continue
                         # Cumulative chunks make parsing O(n^2) per request on this
-                        # single asyncio thread; orjson on raw bytes is ~2.2x cheaper.
-                        data = orjson.loads(payload_bytes)
+                        # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
+                        data = meteorjson.loads(payload_bytes)
 
                         _meta_info = data.get("meta_info") or {}
                         if _meta_info.get("spec_accept_length") is not None:
