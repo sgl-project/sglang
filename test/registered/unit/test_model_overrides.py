@@ -1951,6 +1951,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                         ),
                     ),
                 )
+                args._raw_input = {"mem_fraction_static": None}
                 args._model_config = SimpleNamespace(
                     hf_config=PretrainedConfig(
                         architectures=[architecture],
