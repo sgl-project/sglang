@@ -6,16 +6,18 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
+from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -241,7 +243,7 @@ class OpenAIServingBase(ABC):
         header = get_observability().tokenizer_metrics_custom_labels_header
         try:
             raw_labels = (
-                orjson.loads(raw_request.headers.get(header))
+                meteorjson.loads(raw_request.headers.get(header))
                 if raw_request and raw_request.headers.get(header)
                 else None
             )
@@ -260,7 +262,7 @@ class OpenAIServingBase(ABC):
     def extract_routing_key(self, raw_request):
         if raw_request is None:
             return None
-        return raw_request.headers.get("x-smg-routing-key")
+        return raw_request.headers.get(ROUTING_KEY_HEADER)
 
     def extract_routed_dp_rank_from_header(
         self, raw_request: Request, body_routed_dp_rank: Optional[int] = None
