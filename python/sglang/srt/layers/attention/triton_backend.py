@@ -315,6 +315,7 @@ class TritonAttnBackend(AttentionBackend):
             _is_hip
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash()
+            and not self.use_mla
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
