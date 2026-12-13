@@ -167,5 +167,46 @@ class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
         self.assertLess(rel_error, 0.5)
 
 
+class TestNVFP4KVQuantizeUtilSM90Dequantize(CustomTestCase):
+    """The SM90 dequantize fallback is pure PyTorch, so it runs on CPU."""
+
+    _SM90 = SimpleNamespace(is_sm90=True, is_sm100=False, is_sm120=False)
+
+    def test_dequantize_matches_reference_for_every_shape(self):
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            E2M1_VALUES,
+            NVFP4KVQuantizeUtil,
+        )
+        from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+        global_scale = torch.tensor([0.5])
+        # [tokens, heads, head_dim], as the KV cache stores it
+        for b, m, n in [(1, 1, 32), (1, 4, 32), (3, 1, 64), (5, 8, 128)]:
+            x = torch.randn(b * m, n, dtype=torch.bfloat16)
+            packed, scales = nvfp4_kv_quantize(x, global_scale)
+
+            codes = torch.stack([packed & 0x0F, packed >> 4], dim=-1).view(b * m, n)
+            block_scales = scales.view(torch.float8_e4m3fn).float()
+            expected = (
+                torch.tensor(E2M1_VALUES)[codes.long()].view(b * m, n // 16, 16)
+                * block_scales.unsqueeze(-1)
+                * global_scale
+            ).view(b, m, n)
+
+            with patch(
+                "sglang.srt.layers.quantization.kvfp4_tensor.get_platform",
+                return_value=self._SM90,
+            ):
+                out = NVFP4KVQuantizeUtil.dequantize(
+                    packed.view(b, m, n // 2),
+                    scales.view(torch.float8_e4m3fn).view(b, m, n // 16),
+                    global_scale,
+                    dtype=torch.float32,
+                )
+
+            self.assertEqual(out.shape, (b, m, n))
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     unittest.main()
