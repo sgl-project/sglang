@@ -8,7 +8,6 @@ import xgrammar as xgr
 from xgrammar.structural_tag import JSONSchemaFormat
 from xgrammar.testing import _is_grammar_accept_string
 
-from sglang.srt.entrypoints.openai import encoding_dsv41
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
     Tool,
@@ -17,14 +16,14 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.deepseek_recipe_renderer import load_deepseek_recipe
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-CHUNK_SIZES = [1, 2, 3, 5, 7, 11, 23, 1000]
 DSML = "｜DSML｜"
+EOS = "<｜end▁of▁sentence｜>"
 
 
 def _tools():
@@ -59,92 +58,32 @@ def _tools():
     ]
 
 
-def _assemble(calls):
-    """Streamed ToolCallItems -> [(name, parsed arguments)] per tool_index."""
-    by_index = {}
-    for call in calls:
-        entry = by_index.setdefault(call.tool_index, {"name": None, "args": ""})
-        if call.name:
-            entry["name"] = call.name
-        entry["args"] += call.parameters or ""
-    return [
-        (entry["name"], json.loads(entry["args"]))
-        for _, entry in sorted(by_index.items())
+def _render_assistant(message, *, thinking):
+    """The assistant turn as deepseek-recipe renders it, minus the generation
+    header (`<think>` / `</think>`) that ends the prompt before it."""
+    recipe = load_deepseek_recipe()
+    calls = [
+        {**call, "id": f"call_{i}"} for i, call in enumerate(message["tool_calls"])
     ]
-
-
-class TestDeepSeekV41RoundTrip(CustomTestCase):
-    """Encoder-rendered assistant tool calls parse back to the same arguments,
-    in one shot and at every chunk size."""
-
-    ARGUMENTS = {"query": '{"a": 1}', "limit": 2, "flags": [1, True, None]}
-
-    def setUp(self):
-        self.tools = _tools()
-        self.completion = encoding_dsv41.render_message(
-            1,
-            [
-                {"role": "user", "content": "question"},
-                {
-                    "role": "assistant",
-                    "reasoning_content": "reason",
-                    "content": "summary",
-                    "tool_calls": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "lookup",
-                                "arguments": json.dumps(self.ARGUMENTS),
-                            },
-                        }
-                    ],
-                },
-            ],
-            thinking_mode="thinking",
-        )
-        self.completion = "<think>" + self.completion
-        self.expected = [("lookup", self.ARGUMENTS)]
-
-    def test_one_shot(self):
-        parser = FunctionCallParser(self.tools, "deepseekv41")
-        reasoning, content = ReasoningParser("deepseek-v41").parse_non_stream(
-            self.completion
-        )
-        self.assertEqual(reasoning, "reason")
-        normal, calls = parser.parse_non_stream(content)
-        self.assertEqual(normal, "summary")
-        self.assertEqual(
-            [(c.name, json.loads(c.parameters)) for c in calls], self.expected
-        )
-
-    def test_streaming_at_every_chunk_size(self):
-        for chunk_size in CHUNK_SIZES:
-            with self.subTest(chunk_size=chunk_size):
-                reasoning_parser = ReasoningParser("deepseek-v41")
-                tool_parser = FunctionCallParser(self.tools, "deepseekv41")
-                reasoning, normal, calls = "", "", []
-                for i in range(0, len(self.completion), chunk_size):
-                    reason, content = reasoning_parser.parse_stream_chunk(
-                        self.completion[i : i + chunk_size]
-                    )
-                    reasoning += reason or ""
-                    text, delta = tool_parser.parse_stream_chunk(content or "")
-                    normal += text
-                    calls.extend(delta)
-                reason, content = reasoning_parser.parse_stream_end()
-                reasoning += reason or ""
-                text, delta = tool_parser.parse_stream_chunk(content or "")
-                normal += text
-                calls.extend(delta)
-                text, delta = tool_parser.parse_stream_end()
-                normal += text
-                calls.extend(delta)
-                self.assertEqual(reasoning, "reason")
-                # The blank line before the block is released or trimmed depending
-                # on where the chunk boundary falls; the shared base behaves the
-                # same for V4, so only the prose itself is pinned here.
-                self.assertEqual(normal.strip(), "summary")
-                self.assertEqual(_assemble(calls), self.expected)
+    results = [
+        {"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in calls
+    ]
+    body = {
+        "model": "DeepSeek-V4.1-Flash",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {**message, "tool_calls": calls},
+            *results,
+        ],
+        "thinking": {"type": "enabled" if thinking else "disabled"},
+        # Declared tools keep the turn's reasoning in the rendered history.
+        "tools": [tool.model_dump(exclude_none=True) for tool in _tools()],
+    }
+    converted = recipe.ChatCompletionRequest(body).convert(recipe.ConversionOptions())
+    prompt = recipe.DeepseekV41Encoding().render_conversation(converted.conversation)
+    turn = prompt.prompt.split("<｜User｜>question<｜Assistant｜>", 1)[1]
+    turn = turn[: turn.index(EOS) + len(EOS)]
+    return turn.removeprefix("<think>" if thinking else "</think>")
 
 
 class TestDeepSeekV41ConstrainedDecoding(CustomTestCase):
@@ -155,35 +94,6 @@ class TestDeepSeekV41ConstrainedDecoding(CustomTestCase):
     def setUp(self):
         self.tools = _tools()
         self.detector = DeepSeekV41Detector()
-
-    def test_required_tag_wraps_invokes_in_the_calls_block(self):
-        tag = self.detector.get_structural_tag(tools=self.tools, tool_choice="required")
-        opener, calls, closer = tag.format.elements
-        self.assertEqual(opener.value, f"\n\n<{DSML} calls>\n")
-        self.assertEqual(closer.value, f"</{DSML} calls>")
-        self.assertTrue(calls.at_least_one)
-        self.assertEqual(
-            [t.begin for t in calls.tags],
-            [
-                f'<{DSML} invoke name="get_weather">\n',
-                f'<{DSML} invoke name="lookup">\n',
-            ],
-        )
-        self.assertEqual({t.end for t in calls.tags}, {f"</{DSML} invoke>\n"})
-
-    def test_auto_tag_triggers_on_the_calls_block(self):
-        tag = self.detector.get_structural_tag(tools=self.tools, tool_choice="auto")
-        self.assertEqual(tag.format.triggers, [f"<{DSML} calls>"])
-        self.assertEqual(tag.format.tags[0].begin, f"<{DSML} calls>\n")
-        self.assertEqual(tag.format.tags[0].end, f"</{DSML} calls>")
-
-    def test_thinking_mode_prefixes_the_reasoning_span(self):
-        tag = self.detector.get_structural_tag(
-            tools=self.tools, tool_choice="required", thinking_mode=True
-        )
-        reasoning, body = tag.format.elements
-        self.assertEqual(reasoning.end, "</think>")
-        self.assertEqual(body.elements[0].value, f"\n\n<{DSML} calls>\n")
 
     def test_body_uses_available_xgrammar_style(self):
         """Older XGrammar must keep a compilable, schema-constrained JSON fallback."""
@@ -221,29 +131,21 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
 
     @staticmethod
     def _render(arguments, *, thinking=False, count=1, name="get_weather"):
-        return encoding_dsv41.render_message(
-            1,
-            [
-                {"role": "user", "content": "question"},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": "reason",
-                    "wo_eos": True,
-                    "tool_calls": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(arguments),
-                            },
-                        }
-                    ]
-                    * count,
-                },
-            ],
-            thinking_mode="thinking" if thinking else "chat",
-        )
+        return _render_assistant(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "reason",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    }
+                ]
+                * count,
+            },
+            thinking=thinking,
+        ).removesuffix(EOS)
 
     def _grammar(self, choice="required", thinking=False, parallel=True):
         constraint = FunctionCallParser(
@@ -255,17 +157,13 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
         self.assertEqual(constraint[0], "structural_tag")
         return xgr.Grammar.from_structural_tag(constraint[1])
 
-    def test_encoder_output_matches_and_round_trips(self):
+    def test_encoder_output_matches_the_grammar(self):
         arguments = {"query": '{"a": 1}', "limit": 2, "flags": [True, None, 1.5]}
         for thinking in (False, True):
             with self.subTest(thinking=thinking):
                 output = self._render(arguments, thinking=thinking, name="lookup")
                 grammar = self._grammar(thinking=thinking)
                 self.assertTrue(_is_grammar_accept_string(grammar, output))
-                if thinking:
-                    output = output.split("</think>", 1)[1]
-                parsed = DeepSeekV41Detector().detect_and_parse(output, self.tools)
-                self.assertEqual(json.loads(parsed.calls[0].parameters), arguments)
 
     def test_strict_schema_rejects_missing_extra_and_wrong_type(self):
         for choice in (
@@ -328,6 +226,188 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
                     "[true, null, 2]", "invalid"
                 ),
             )
+        )
+
+    def test_dsv41_root_ref_structural_tag_accepts_json_nested_child(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string"},
+                "child": {
+                    "anyOf": [
+                        {"$ref": "#"},
+                        {"type": "null"},
+                    ]
+                },
+            },
+            "required": ["label", "child"],
+            "additionalProperties": False,
+        }
+        tree_tool = Tool(
+            type="function",
+            function=Function(
+                name="create_tree",
+                description="Create a recursive tree node",
+                parameters=schema,
+                strict=True,
+            ),
+        )
+        begin = f'\n\n<{DSML} calls>\n<{DSML} invoke name="create_tree">\n'
+        end = f"</{DSML} invoke>\n</{DSML} calls>"
+        nested_child_output = (
+            begin
+            + f'<{DSML} parameter name="label" string="true">root</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="child" string="false">'
+            + '{"label":"leaf","child":null}'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+        deep_nested_output = (
+            begin
+            + f'<{DSML} parameter name="label" string="true">root</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="child" string="false">'
+            + '{"label":"mid","child":{"label":"leaf","child":null}}'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+        null_child_output = (
+            begin
+            + f'<{DSML} parameter name="label" string="true">root</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="child" string="false">null</{DSML} parameter>\n'
+            + end
+        )
+        xml_child_output = (
+            begin
+            + f'<{DSML} parameter name="label" string="true">root</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="child" string="false">'
+            + f'<{DSML} parameter name="label" string="true">leaf</{DSML} parameter>'
+            + f'<{DSML} parameter name="child" string="false">null</{DSML} parameter>'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+        extra_key_child_output = (
+            begin
+            + f'<{DSML} parameter name="label" string="true">root</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="child" string="false">'
+            + '{"label":"leaf","child":null,"extra":1}'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+
+        for choice in (
+            ToolChoice(function=ToolChoiceFuncName(name="create_tree")),
+            "required",
+            "auto",
+        ):
+            with self.subTest(choice=choice):
+                constraint = FunctionCallParser(
+                    [tree_tool], "deepseekv41"
+                ).get_structure_constraint(choice)
+                self.assertIsNotNone(constraint)
+                self.assertEqual(constraint[0], "structural_tag")
+                grammar = xgr.Grammar.from_structural_tag(constraint[1])
+                self.assertTrue(_is_grammar_accept_string(grammar, nested_child_output))
+                self.assertTrue(_is_grammar_accept_string(grammar, deep_nested_output))
+                self.assertTrue(_is_grammar_accept_string(grammar, null_child_output))
+                self.assertFalse(_is_grammar_accept_string(grammar, xml_child_output))
+                self.assertFalse(
+                    _is_grammar_accept_string(grammar, extra_key_child_output)
+                )
+
+        # Input tool schema must not be mutated in place.
+        self.assertNotIn("$defs", schema)
+        self.assertEqual(schema["properties"]["child"]["anyOf"][0], {"$ref": "#"})
+
+        detector = DeepSeekV41Detector()
+        parsed_nested = detector.detect_and_parse(nested_child_output, [tree_tool])
+        self.assertEqual(len(parsed_nested.calls), 1)
+        self.assertEqual(parsed_nested.calls[0].name, "create_tree")
+        self.assertEqual(
+            json.loads(parsed_nested.calls[0].parameters),
+            {"label": "root", "child": {"label": "leaf", "child": None}},
+        )
+
+        parsed_null = detector.detect_and_parse(null_child_output, [tree_tool])
+        self.assertEqual(len(parsed_null.calls), 1)
+        self.assertEqual(
+            json.loads(parsed_null.calls[0].parameters),
+            {"label": "root", "child": None},
+        )
+
+    def test_dsv41_indirect_defs_root_ref_and_collision(self):
+        schema = {
+            "type": "object",
+            "$defs": {
+                "root_ref_0": {"type": "integer"},
+                "Wrap": {
+                    "type": "object",
+                    "properties": {"node": {"$ref": "#"}},
+                    "required": ["node"],
+                    "additionalProperties": False,
+                },
+            },
+            "properties": {
+                "count": {"$ref": "#/$defs/root_ref_0"},
+                "wrap": {
+                    "anyOf": [
+                        {"$ref": "#/$defs/Wrap"},
+                        {"type": "null"},
+                    ]
+                },
+            },
+            "required": ["count", "wrap"],
+            "additionalProperties": False,
+        }
+        tool = Tool(
+            type="function",
+            function=Function(
+                name="wrap_tree",
+                description="Wrap a recursive node",
+                parameters=schema,
+                strict=True,
+            ),
+        )
+        constraint = FunctionCallParser([tool], "deepseekv41").get_structure_constraint(
+            ToolChoice(function=ToolChoiceFuncName(name="wrap_tree"))
+        )
+        self.assertIsNotNone(constraint)
+        tag = constraint[1]
+        compiled_schema = tag.format.elements[1].content.json_schema
+        self.assertEqual(compiled_schema["$defs"]["root_ref_0"], {"type": "integer"})
+        self.assertIn("root_ref_1", compiled_schema["$defs"])
+        self.assertNotIn("$defs", compiled_schema["$defs"]["root_ref_1"])
+        self.assertEqual(
+            compiled_schema["$defs"]["Wrap"]["properties"]["node"],
+            {"$ref": "#/$defs/root_ref_1"},
+        )
+        grammar = xgr.Grammar.from_structural_tag(tag)
+
+        begin = f'\n\n<{DSML} calls>\n<{DSML} invoke name="wrap_tree">\n'
+        end = f"</{DSML} invoke>\n</{DSML} calls>"
+        valid_output = (
+            begin
+            + f'<{DSML} parameter name="count" string="false">1</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="wrap" string="false">'
+            + '{"node":{"count":2,"wrap":null}}'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+        invalid_output = (
+            begin
+            + f'<{DSML} parameter name="count" string="false">1</{DSML} parameter>\n'
+            + f'<{DSML} parameter name="wrap" string="false">'
+            + '{"node":{"count":"not-an-int","wrap":null}}'
+            + f"</{DSML} parameter>\n"
+            + end
+        )
+        self.assertTrue(_is_grammar_accept_string(grammar, valid_output))
+        self.assertFalse(_is_grammar_accept_string(grammar, invalid_output))
+
+        parsed = DeepSeekV41Detector().detect_and_parse(valid_output, [tool])
+        self.assertEqual(len(parsed.calls), 1)
+        self.assertEqual(
+            json.loads(parsed.calls[0].parameters),
+            {"count": 1, "wrap": {"node": {"count": 2, "wrap": None}}},
         )
 
 

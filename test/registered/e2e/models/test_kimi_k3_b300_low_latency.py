@@ -1,4 +1,4 @@
-"""B300 per-commit CI coverage for the Kimi-K3 Low Latency recipe.
+"""B300 nightly CI coverage for the Kimi-K3 Low Latency recipe.
 
 Runs the TP8 DSPARK recipe on eight B300 GPUs and checks MMMU-Pro quality,
 speculative acceptance, and single-request decode performance.
@@ -17,7 +17,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=1472, stage="extra-b", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=1819, stage="nightly", runner_config="8-gpu-b300")
 
 MODEL_PATH = "moonshotai/Kimi-K3"
 DSPARK_DRAFT_MODEL = "RadixArk/Kimi-K3-DSpark"

@@ -822,6 +822,43 @@ class SanaWMDenoisingStage(DenoisingStage):
             partial = torch.zeros_like(noise_pred)
         return cfg_model_parallel_all_reduce(partial)
 
+    def _stage1_model(self, transformer, server_args, batch, latents, model_kwargs):
+        if (
+            not server_args.enable_breakable_cuda_graph
+            or server_args.num_gpus != 1
+            or server_args.enable_torch_compile
+            or not batch.do_classifier_free_guidance
+            or batch.enable_teacache
+            or batch.enable_spectrum
+            or batch.enable_cache_dit
+            or self._cache_dit_enabled
+            or server_args.dit_layerwise_offload
+            or server_args.dit_cpu_offload
+            or server_args.quantization
+            or server_args.component_quantizations
+            or getattr(batch.sampling_params, "quality", "lossless") != "lossless"
+            or latents.device.type != "cuda"
+            or latents.size(0) != 1
+            or latents.dtype != torch.bfloat16
+            or model_kwargs["camera_conditions"] is None
+            or model_kwargs["chunk_plucker"] is None
+        ):
+            return transformer, model_kwargs
+
+        runner = self._maybe_get_bcg_runner(transformer)
+        if runner is None:
+            return transformer, model_kwargs
+
+        # The eager camera caches key on input storage. Compute the new
+        # request's camera projections before copying into static graph inputs.
+        kwargs = model_kwargs.copy()
+        kwargs["prepared_camera"] = transformer.prepare_graph_camera(
+            latents.shape[-3:],
+            kwargs.pop("camera_conditions"),
+            kwargs.pop("chunk_plucker"),
+        )
+        return runner, kwargs
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if batch.latents is None:
@@ -966,6 +1003,10 @@ class SanaWMDenoisingStage(DenoisingStage):
             assert transformer is not None
             self.transformer = transformer
 
+            model, model_kwargs = self._stage1_model(
+                transformer, server_args, batch, latents, model_kwargs
+            )
+
             for step_idx, t in enumerate(self.progress_bar(timesteps, batch=batch)):
                 if cfg_parallel:
                     latent_model_input = latents
@@ -983,7 +1024,7 @@ class SanaWMDenoisingStage(DenoisingStage):
                     attn_metadata=None,
                     forward_batch=batch,
                 ):
-                    noise_pred = transformer(
+                    noise_pred = model(
                         hidden_states=latent_model_input.to(target_dtype),
                         timestep=model_timestep,
                         **model_kwargs,
@@ -1023,6 +1064,7 @@ class SanaWMDenoisingStage(DenoisingStage):
                 if latents.dtype != latents_dtype:
                     latents = latents.to(latents_dtype)
 
+                self.check_cancelled(batch)
                 if sana_wm_diagnostics_enabled() and (
                     step_idx == 0 or step_idx == len(timesteps) - 1
                 ):
@@ -2224,9 +2266,7 @@ class SanaWMBeforeDenoisingStage(PipelineStage):
         num_frames = self.pipeline_config.adjust_num_frames(num_frames)
         batch.num_frames = num_frames
         self.log_info(
-            "SANA-WM prepare: seed=%s, size=%dx%d, frames=%d, "
-            "vae_stride=%s, diagnostics=%s",
-            getattr(batch, "seed", None),
+            "SANA-WM prepare: size=%dx%d, frames=%d, vae_stride=%s, diagnostics=%s",
             batch.width,
             batch.height,
             num_frames,

@@ -18,57 +18,52 @@ for transformers v5 bugs, fixes for remote-model-code (trust_remote_code)
 that hasn't been updated for v5 yet, and CI-only patches (e.g. neutralize
 HF API calls to avoid rate limits).
 
-Import this module early (before any ``from_pretrained`` call) to activate
-all patches.  It is safe to import multiple times -- patches are idempotent.
+Call ``apply_all_hf_patches()`` before any ``from_pretrained`` call; it is
+idempotent.
 """
 
+import errno
+import importlib.abc
+import importlib.util
 import inspect
 import logging
+import os
+import shutil
+import sys
+import uuid
+from pathlib import Path
 
-# Plain logger: importing sglang.srt.utils here pulls torch/transformers/triton
-# into every `import sglang` (this module runs from sglang/__init__.py).
+# Plain logger: importing sglang.srt.utils here would pull torch and triton
+# into every importer of this module.
 logger = logging.getLogger(__name__)
 
 _applied = False
 
 
 # ---------------------------------------------------------------------------
-# Public API: apply_all() -- import-time patches (idempotent)
+# Public API: apply_all_hf_patches() -- import-time patches (idempotent)
 # ---------------------------------------------------------------------------
 
 
-def apply_all():
-    """Apply all transformers compatibility patches (idempotent).
-
-    Call this once at import time.  It is safe to call multiple times.
-
-    No-op when the ``transformers`` package is not installed -- frontend-only
-    sglang users should not be forced to install transformers just to import
-    the top-level ``sglang`` package.
-    """
+def apply_all_hf_patches():
+    """Apply all transformers compatibility patches (idempotent)."""
     global _applied
     if _applied:
-        return
-    try:
-        import transformers  # noqa: F401
-    except ImportError:
-        _applied = True
         return
     _applied = True
 
     _mute_diffusers_torchao_probe()
 
     # v5.4 patches
-    _patch_flash_attn_availability()
     _patch_rope_parameters_validation()
     _patch_layer_types_validation()
-    _patch_nested_rope_validation()
     _patch_removed_symbols()
     _patch_image_processor_kwargs()
     _patch_image_process_cuda_tensor()
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
+    _patch_dynamic_module_atomic_copy()
 
     # CI-only: neutralize HF API calls inside tokenizer from_pretrained
     patch_is_base_mistral_in_ci()
@@ -183,28 +178,6 @@ def _patch_rope_parameters_validation():
         PretrainedConfig.standardize_rope_params = _safe_standardize
 
 
-def _patch_flash_attn_availability():
-    """Prevent flash-attn-4 from masquerading as flash-attn-2.
-
-    flash-attn-4 registers a bare ``flash_attn`` namespace that makes
-    ``is_flash_attn_2_available()`` return True, but lacks the v2 API.
-    Remote model code (e.g. Kimi-VL) guarded by that check will crash.
-
-    TODO(upstream): model authors should check for specific API symbols.
-    """
-    try:
-        import flash_attn as _fa
-
-        if not hasattr(_fa, "flash_attn_func"):
-            import transformers.utils as _u
-            import transformers.utils.import_utils as _ui
-
-            _ui.is_flash_attn_2_available = lambda: False
-            _u.is_flash_attn_2_available = lambda: False
-    except ImportError:
-        pass
-
-
 def _patch_layer_types_validation():
     from transformers import PretrainedConfig
 
@@ -237,75 +210,66 @@ def _patch_layer_types_validation():
         break
 
 
-def _patch_nested_rope_validation():
-    from transformers import PretrainedConfig
-
-    validators = PretrainedConfig.__class_validators__
-    for index, validator in enumerate(validators):
-        if validator.__name__ != "validate_rope":
-            continue
-
-        def validate_rope(self, _orig=validator):
-            try:
-                return _orig(self)
-            except AttributeError:
-                # Backport of huggingface/transformers#48798; drop once transformers >= 5.18.
-                rope_parameters = getattr(self, "rope_parameters", None)
-                layer_types = getattr(self, "layer_types", None) or ()
-                if not isinstance(rope_parameters, dict):
-                    raise
-                nested = {k: v for k, v in rope_parameters.items() if k in layer_types}
-                if not nested or len(nested) == len(rope_parameters):
-                    raise
-                self.rope_parameters = nested
-                try:
-                    return _orig(self)
-                finally:
-                    self.rope_parameters = rope_parameters
-
-        validators[index] = validate_rope
-        break
-
-
 def _patch_removed_symbols():
     """Re-export ``LlamaFlashAttention2``, removed in transformers v5.4.0.
 
     Remote model code (e.g. DeepSeek-OCR) still imports it.
     ``check_imports`` in ``dynamic_module_utils.py`` validates imports at
     config-load time, so it must exist before any ``from_pretrained``.
+    The patch lands when ``modeling_llama`` is imported rather than importing
+    it here: its chain (modeling_utils, quantizers, generation) costs seconds.
 
     TODO(upstream): DeepSeek-OCR / deepseek_vl_v2 remote code needs update.
     """
-    try:
-        import logging
+    module = sys.modules.get(_LLAMA_MODELING)
+    if module is not None:
+        _add_llama_flash_attention_2(module)
+    else:
+        sys.meta_path.insert(0, _PatchLlamaModelingOnImport())
 
-        # Importing modeling_llama triggers a deep import chain:
-        #   modeling_llama -> modeling_utils -> quantizers -> torchao
-        # torchao emits a noisy warning about incompatible torch versions, and
-        # its register_as_pytree_constant() calls on Enum types make
-        # torch.utils._pytree log a deprecation warning once per Enum and per
-        # rank. Neither is actionable here — suppress both during this import.
-        _muted = [
-            logging.getLogger("torchao"),
-            logging.getLogger("torch.utils._pytree"),
-        ]
-        _prev_levels = [lg.level for lg in _muted]
-        for lg in _muted:
-            lg.setLevel(logging.ERROR)
-        try:
-            from transformers.models.llama import modeling_llama
-        finally:
-            for lg, level in zip(_muted, _prev_levels):
-                lg.setLevel(level)
 
-        if not hasattr(modeling_llama, "LlamaFlashAttention2"):
-            if hasattr(modeling_llama, "LlamaAttention"):
-                modeling_llama.LlamaFlashAttention2 = modeling_llama.LlamaAttention
-    except ImportError:
-        logger.warning(
-            "Could not import transformers.models.llama.modeling_llama; "
-            "LlamaFlashAttention2 compat patch not applied."
-        )
+_LLAMA_MODELING = "transformers.models.llama.modeling_llama"
+
+
+def _add_llama_flash_attention_2(modeling_llama):
+    if not hasattr(modeling_llama, "LlamaFlashAttention2"):
+        if hasattr(modeling_llama, "LlamaAttention"):
+            modeling_llama.LlamaFlashAttention2 = modeling_llama.LlamaAttention
+
+
+class _PatchLlamaModelingOnImport(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname != _LLAMA_MODELING:
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            logger.warning(
+                f"Could not import {_LLAMA_MODELING}; "
+                "LlamaFlashAttention2 compat patch not applied."
+            )
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def exec_and_patch(module):
+            # This import reaches torchao, whose torch-version warning and per-Enum
+            # pytree deprecation logs (once per rank) are not actionable; mute both.
+            muted = [
+                logging.getLogger("torchao"),
+                logging.getLogger("torch.utils._pytree"),
+            ]
+            prev_levels = [lg.level for lg in muted]
+            for lg in muted:
+                lg.setLevel(logging.ERROR)
+            try:
+                exec_module(module)
+            finally:
+                for lg, level in zip(muted, prev_levels):
+                    lg.setLevel(level)
+            _add_llama_flash_attention_2(module)
+
+        spec.loader.exec_module = exec_and_patch
+        return spec
 
 
 def _patch_image_processor_kwargs():
@@ -370,11 +334,14 @@ def _patch_image_processor_kwargs():
 
 
 def _patch_image_process_cuda_tensor():
-    """Fix ``process_image()`` crashing on CUDA tensors.
+    """Handle CUDA/NPU tensors and grayscale RGB conversion in PIL processing.
 
     Transformers v5.4's PIL image processing backend calls
-    ``image.numpy()`` on torch tensors, which fails for CUDA tensors.
-    Patch to call ``.cpu().numpy()`` instead.
+    ``image.numpy()`` on torch tensors, which fails for CUDA/NPU tensors.
+    Move them to CPU before processing. Its RGB conversion handles PIL images
+    but leaves tensors unchanged: a grayscale JPEG decoded as a [1, H, W]
+    tensor stays single-channel even when ``do_convert_rgb`` is requested.
+    Processors that normalize with three RGB means then fail on that channel.
 
     TODO(upstream): report to HF transformers.
     """
@@ -382,7 +349,7 @@ def _patch_image_process_cuda_tensor():
         import torch
         import transformers.image_processing_backends as ipb
 
-        for cls_name in ("PilBackend", "PilImageProcessingMixin"):
+        for cls_name in ("PilBackend",):
             cls = getattr(ipb, cls_name, None)
             if cls is None or not hasattr(cls, "process_image"):
                 continue
@@ -391,9 +358,21 @@ def _patch_image_process_cuda_tensor():
             def patched_process_image(
                 self, image, *args, _orig=original, _Tensor=torch.Tensor, **kwargs
             ):
-                if isinstance(image, _Tensor) and image.is_cuda:
+                if isinstance(image, _Tensor) and image.device.type in ("cuda", "npu"):
                     image = image.cpu()
-                return _orig(self, image, *args, **kwargs)
+                result = _orig(self, image, *args, **kwargs)
+                # Check channels after process_image converts the layout to CHW.
+                do_convert_rgb = kwargs.get(
+                    "do_convert_rgb", args[0] if args else False
+                )
+                if (
+                    do_convert_rgb
+                    and isinstance(image, _Tensor)
+                    and result.ndim == 3
+                    and result.shape[0] == 1
+                ):
+                    result = result.repeat(3, axis=0)
+                return result
 
             cls.process_image = patched_process_image
     except ImportError:
@@ -423,11 +402,109 @@ def _ensure_is_torch_fx_available_compat() -> None:
     _import_utils.is_torch_fx_available = lambda: True
 
 
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "EROFS", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _atomic_copyfile(src, dst, *, follow_symlinks=True):
+    """Copy ``src`` to ``dst`` atomically via a same-directory temp file and ``os.replace``.
+
+    Backport of ``huggingface/transformers#51412`` (fixes ``transformers#50843``):
+    ``transformers.dynamic_module_utils.get_cached_module_file`` copies remote
+    module files into ``HF_MODULES_CACHE`` with ``shutil.copyfile``, which opens
+    the destination in-place and truncates it before writing. Concurrent worker
+    processes importing or comparing that module can observe an empty or
+    half-written file.
+    """
+    if not follow_symlinks and os.path.islink(src):
+        return shutil.copyfile(src, dst, follow_symlinks=False)
+    try:
+        same_file = os.path.exists(dst) and os.path.samefile(src, dst)
+    except OSError:
+        same_file = False
+    if same_file:
+        raise shutil.SameFileError(f"{src!r} and {dst!r} are the same file")
+
+    dst_path = Path(dst)
+    with open(src, "rb") as src_file:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        # Create the temp file directly with mode 0o666 so the OS applies the
+        # process umask without mutating umask process-wide (thread-unsafe).
+        while True:
+            tmp_name = str(
+                dst_path.parent
+                / f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                break
+            except FileExistsError:
+                continue
+        try:
+            with os.fdopen(fd, "wb") as tmp_file:
+                fd = None
+                shutil.copyfileobj(src_file, tmp_file)
+                tmp_file.flush()
+                try:
+                    os.fsync(tmp_file.fileno())
+                except OSError as exc:
+                    # Only ignore errors indicating fsync is unsupported on the
+                    # filesystem; let writeback errors (e.g. ENOSPC, EIO) abort
+                    # before os.replace so the previous cache file stays intact.
+                    if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                        raise
+            os.replace(tmp_name, dst_path)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return dst
+
+
+class _AtomicCopyfileShutil:
+    """Module-local ``shutil`` proxy for ``transformers.dynamic_module_utils``."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def copyfile(self, src, dst, *, follow_symlinks=True):
+        return _atomic_copyfile(src, dst, follow_symlinks=follow_symlinks)
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _patch_dynamic_module_atomic_copy() -> None:
+    """Make ``transformers.dynamic_module_utils`` publish copied modules atomically.
+
+    TODO(upstream): remove once ``huggingface/transformers#51412`` is merged and
+    included in the minimum supported ``transformers`` version.
+    """
+    try:
+        import transformers.dynamic_module_utils as dynamic_module_utils
+    except ImportError:
+        logger.debug(
+            "_patch_dynamic_module_atomic_copy: dynamic_module_utils not importable, patch skipped"
+        )
+        return
+
+    if hasattr(dynamic_module_utils, "_copy_file_to_cache"):
+        return
+    if isinstance(dynamic_module_utils.shutil, _AtomicCopyfileShutil):
+        return
+    dynamic_module_utils.shutil = _AtomicCopyfileShutil(dynamic_module_utils.shutil)
+
+
 # ---------------------------------------------------------------------------
 # CI-only patches
 # ---------------------------------------------------------------------------
-
-_is_base_mistral_patched = False
 
 
 def patch_is_base_mistral_in_ci():
@@ -443,10 +520,6 @@ def patch_is_base_mistral_in_ci():
     TODO(upstream): remove once transformers stops calling model_info()
     inside _patch_mistral_regex (or removes the method entirely).
     """
-    global _is_base_mistral_patched
-    if _is_base_mistral_patched:
-        return
-
     from sglang.srt.environ import envs
 
     if not envs.SGLANG_IS_IN_CI.get():
@@ -462,5 +535,3 @@ def patch_is_base_mistral_in_ci():
 
         PreTrainedTokenizerFast._patch_mistral_regex = _noop_patch_mistral_regex
         logger.info("CI: patched _patch_mistral_regex to skip HF API calls")
-
-    _is_base_mistral_patched = True
