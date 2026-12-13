@@ -466,16 +466,19 @@ class EncoderPreprocessor:
         temporal_patch_size = (
             getattr(self.video_processor, "temporal_patch_size", 2) or 2
         )
-        n_units = len(global_indices) // temporal_patch_size
+        pad = -len(global_indices) % temporal_patch_size if global_indices else 0
+        padded_frame_count = len(global_indices) + pad
+        n_units = padded_frame_count // temporal_patch_size
         base, remainder = divmod(n_units, tp_size)
         gpu_sample_counts = [
             base + (1 if rank < remainder else 0) for rank in range(tp_size)
         ]
         start = sum(gpu_sample_counts[:tp_rank])
         count = gpu_sample_counts[tp_rank]
-        local_indices = global_indices[
-            temporal_patch_size * start : temporal_patch_size * (start + count)
-        ]
+        frame_start = temporal_patch_size * start
+        frame_end = temporal_patch_size * (start + count)
+        local_indices = global_indices[frame_start:frame_end]
+        tail_pad = (frame_end - frame_start) - len(local_indices)
 
         local_error = None
         frames = None
@@ -515,17 +518,26 @@ class EncoderPreprocessor:
         if frames is None:
             height, width = vr.frame_shape
             frames = np.zeros((0, height, width, 3), dtype=np.uint8)
+        elif tail_pad > 0 and len(frames) > 0:
+            # Mirror HF Glm4v/Glm5Next video_processor.patchify() by repeating
+            # the last frame so tail frames reach the encoder as a full patch.
+            if isinstance(frames, torch.Tensor):
+                pad_frames = frames[-1:].expand(tail_pad, *frames.shape[1:])
+                frames = torch.cat((frames, pad_frames), dim=0)
+            else:
+                pad_frames = np.repeat(frames[-1:], tail_pad, axis=0)
+                frames = np.concatenate((frames, pad_frames), axis=0)
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
         # Preserve the same per-frame spatial budget as the unsharded request.
-        if global_indices and local_indices:
+        if padded_frame_count and len(frames):
             budget = video_config.get("max_image_tokens")
             if budget is None:
                 budget = getattr(self.video_processor, "max_image_tokens", None)
             if budget is not None:
                 video_processor_kwargs["max_image_tokens"] = max(
-                    1, int(int(budget) * len(local_indices) / len(global_indices))
+                    1, int(int(budget) * len(frames) / padded_frame_count)
                 )
         video_processor_kwargs["_dp_meta"] = {
             "global_indices": list(global_indices),
@@ -610,11 +622,14 @@ class EncoderPreprocessor:
                             target_fps=config.get("fps"),
                             max_frame_count=config.get("max_frames"),
                         )
+                    temporal_patch_size = (
+                        getattr(self.video_processor, "temporal_patch_size", 2) or 2
+                    )
                     if (
                         self.server_args.mm_enable_dp_encoder
                         and tp_size > 1
                         and sampled is not None
-                        and len(sampled) >= max(32, tp_size * 2)
+                        and len(sampled) >= max(32, tp_size * temporal_patch_size)
                     ):
                         result = await self._dp_sharded_decode_single_video(
                             video_items[0],

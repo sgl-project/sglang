@@ -641,7 +641,17 @@ class TestMooncakeRegistration(CustomTestCase):
 
 class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
     @staticmethod
-    def _run_rank_preprocess(tp_rank: int, tp_size: int, num_sampled_frames: int):
+    def _run_rank_preprocess(
+        tp_rank: int,
+        tp_size: int,
+        num_sampled_frames: int,
+        temporal_patch_size: int = 2,
+        return_tensor: bool = False,
+    ):
+        decoded_indices_log: list[list[int]] = []
+        processor_frame_batches: list = []
+        processor_kwargs_log: list[dict] = []
+
         class _FakeVideoReader:
             avg_fps = 24.0
             frame_shape = (8, 8)
@@ -653,12 +663,17 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
                 pass
 
         class _FakeVideoProcessor:
-            temporal_patch_size = 2
             max_image_tokens = 16384
+
+            def __init__(self, t_patch: int):
+                self.temporal_patch_size = t_patch
 
             def __call__(self, videos, **kwargs):
                 assert "_dp_meta" not in kwargs
                 frames = videos[0]
+                processor_frame_batches.append(frames)
+                processor_kwargs_log.append(dict(kwargs))
+                assert int(frames.shape[0]) % self.temporal_patch_size == 0
                 local_t = int(frames.shape[0]) // self.temporal_patch_size
                 return {
                     "pixel_values_videos": torch.arange(
@@ -673,12 +688,20 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
                 fut.set_result(fn(*args, **kwargs))
                 return fut
 
+        def _fake_decode(vr, indices, cfg, **kw):
+            decoded_indices_log.append(list(indices))
+            # Encode each frame index in pixel[0, 0, 0] so tail padding is observable.
+            arr = np.zeros((len(indices), 8, 8, 3), dtype=np.uint8)
+            for pos, frame_idx in enumerate(indices):
+                arr[pos, 0, 0, 0] = frame_idx % 256
+            return torch.from_numpy(arr) if return_tensor else arr
+
         async def _run():
             preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
             preprocessor.model_type = "glm5_next"
             preprocessor.server_args = SimpleNamespace(mm_enable_dp_encoder=True)
             preprocessor.vision_config = {"video": {}}
-            preprocessor.video_processor = _FakeVideoProcessor()
+            preprocessor.video_processor = _FakeVideoProcessor(temporal_patch_size)
             preprocessor.image_processor = SimpleNamespace(merge_size=2)
             preprocessor._model_preprocessor = None
             preprocessor.io_executor = _ImmediateExecutor()
@@ -703,16 +726,18 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
                 ),
                 patch(
                     "sglang.srt.disaggregation.encoder.preprocessor.glm_decode_frames_at",
-                    side_effect=lambda vr, indices, cfg, **kw: np.zeros(
-                        (len(indices), 8, 8, 3), dtype=np.uint8
-                    ),
+                    side_effect=_fake_decode,
                 ),
                 patch("torch.distributed.all_reduce"),
             ):
                 preprocessor._load_single_item = lambda data, modality, **kw: (
                     _FakeVideoReader()
                 )
-                return await preprocessor.process_mm_items(["clip.mp4"], Modality.VIDEO)
+                res = await preprocessor.process_mm_items(["clip.mp4"], Modality.VIDEO)
+                res._test_decoded_indices = decoded_indices_log
+                res._test_processor_frames = processor_frame_batches
+                res._test_processor_kwargs = processor_kwargs_log
+                return res
 
         return asyncio.run(_run())
 
@@ -815,6 +840,85 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             encoder_server._preprocess_layout_digest(ctx0),
             encoder_server._preprocess_layout_digest(ctx1),
         )
+
+    def test_dp_sharded_video_pads_tail_patch_when_not_divisible_by_temporal_patch_size(
+        self,
+    ):
+        # 34 sampled frames with temporal_patch_size=4 -> ceil(34 / 4) = 9 patches
+        # (rank 0: 5 patches / frames 0..19, rank 1: 4 patches / frames 20..33 + 2 repeats of frame 33).
+        for return_tensor in (False, True):
+            rank0 = self._run_rank_preprocess(
+                tp_rank=0,
+                tp_size=2,
+                num_sampled_frames=34,
+                temporal_patch_size=4,
+                return_tensor=return_tensor,
+            )
+            rank1 = self._run_rank_preprocess(
+                tp_rank=1,
+                tp_size=2,
+                num_sampled_frames=34,
+                temporal_patch_size=4,
+                return_tensor=return_tensor,
+            )
+
+            # Rank 0 decodes frames 0..19; rank 1 decodes frames 20..33 (including 32 and 33).
+            self.assertEqual(rank0._test_decoded_indices, [[i * 12 for i in range(20)]])
+            self.assertEqual(
+                rank1._test_decoded_indices, [[i * 12 for i in range(20, 34)]]
+            )
+
+            # Rank 1's video tensor/array is padded to 16 frames by repeating frame 33 twice.
+            r1_frames = rank1._test_processor_frames[0]
+            self.assertEqual(r1_frames.shape[0], 16)
+            last_marker = (33 * 12) % 256
+            self.assertEqual(int(r1_frames[12, 0, 0, 0]), (32 * 12) % 256)
+            self.assertEqual(int(r1_frames[13, 0, 0, 0]), last_marker)
+            self.assertEqual(int(r1_frames[14, 0, 0, 0]), last_marker)
+            self.assertEqual(int(r1_frames[15, 0, 0, 0]), last_marker)
+
+            # Spatial token budget scales against the padded 36-frame / 9-patch layout.
+            self.assertEqual(
+                rank0._test_processor_kwargs[0]["max_image_tokens"],
+                int(16384 * 20 / 36),
+            )
+            self.assertEqual(
+                rank1._test_processor_kwargs[0]["max_image_tokens"],
+                int(16384 * 16 / 36),
+            )
+
+            # Shard offsets, local timestamps, gathered timestamps, and global grid all cover all 9 patches.
+            self.assertEqual(rank0.mm_inputs["dp_meta"]["shard_offset"], 0)
+            self.assertEqual(rank1.mm_inputs["dp_meta"]["shard_offset"], 5)
+            self.assertEqual(
+                rank0.mm_inputs["dp_meta"]["local_timestamps"],
+                [float(i * 2) for i in range(5)],
+            )
+            self.assertEqual(
+                rank1.mm_inputs["dp_meta"]["local_timestamps"],
+                [float(i * 2) for i in range(5, 9)],
+            )
+            expected_ts = [[float(i * 2) for i in range(9)]]
+            self.assertEqual(rank0.mm_inputs["video_timestamps"], expected_ts)
+            self.assertEqual(rank1.mm_inputs["video_timestamps"], expected_ts)
+            self.assertTrue(
+                torch.equal(rank0.grid_thw, torch.tensor([[9, 4, 4]], dtype=torch.long))
+            )
+            self.assertTrue(
+                torch.equal(rank1.grid_thw, torch.tensor([[9, 4, 4]], dtype=torch.long))
+            )
+            self.assertTrue(
+                torch.equal(
+                    rank0.mm_inputs["local_video_grid_thw"],
+                    torch.tensor([[5, 4, 4]], dtype=torch.long),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    rank1.mm_inputs["local_video_grid_thw"],
+                    torch.tensor([[4, 4, 4]], dtype=torch.long),
+                )
+            )
 
     def test_single_image_dp_encoder_broadcasts_on_vision_device_not_cpu_input_device(
         self,
