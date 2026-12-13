@@ -246,6 +246,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             published_topology(),
             patch.object(dsa_indexer_hip, "_is_gfx95", True),
             patch.object(dsa_indexer_hip, "_prefill_mqa_logits_fn", return_value=None),
+            patch.object(dsa_indexer_hip, "fp4_topk_lanes", return_value=None),
             get_exec().kernel.override(enable_dsa_fp4_indexer=True),
         ):
             with self.assertRaisesRegex(ValueError, "NoPE DSA indexer"):

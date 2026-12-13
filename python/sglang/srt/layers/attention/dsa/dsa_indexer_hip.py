@@ -525,7 +525,7 @@ class Fp4TopkLanes(msgspec.Struct):
         if workspace is None:
             if self.reserved:
                 workspace = self.reserved.pop(0)
-                ready_event = getattr(workspace, "ready_event", None)
+                ready_event = workspace.ready_event
                 if ready_event is not None and not capturing:
                     torch.cuda.current_stream(self.device).wait_event(ready_event)
             elif capturing:
@@ -602,9 +602,7 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
         return None
     if not envs.SGLANG_DSA_FUSE_TOPK.get():
         return None
-    if not (
-        supported_hardware() and getattr(indexer, "index_topk", None) == hip_topk.TOPK
-    ):
+    if not (supported_hardware() and indexer.index_topk == hip_topk.TOPK):
         return None
     if loader.topk_module_or_none() is None:
         return None

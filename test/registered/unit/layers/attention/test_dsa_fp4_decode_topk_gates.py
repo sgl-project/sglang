@@ -12,6 +12,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _workspace():
+    return SimpleNamespace(ready_event=None)
+
+
 def _lanes(workspace, scored=False):
     """Fp4TopkLanes whose current stream has ``workspace`` (None: capturing on a
     stream that has none yet)."""
@@ -312,11 +316,11 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         stream capturing without one gets none, so it takes the legacy top-k."""
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
-        eager, graphs, made = object(), object(), []
+        eager, graphs, made = _workspace(), _workspace(), []
 
         def new_workspace(device, max_cols, scored):
             made.append((device, max_cols, scored))
-            return object()
+            return _workspace()
 
         lanes = dsa_indexer_hip.Fp4TopkLanes(
             device=3, max_cols=512, scored=True, reserved=[eager, graphs]
