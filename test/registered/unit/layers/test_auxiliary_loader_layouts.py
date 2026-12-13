@@ -3,13 +3,15 @@
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
+from transformers import CohereConfig
 
 from sglang.srt.layers.activation import ScaledActivation
 from sglang.srt.models.bailing_moe_linear import BailingGroupRMSNormGate
-from sglang.srt.models.commandr import LayerNorm
+from sglang.srt.models.commandr import CohereAttention, LayerNorm
 from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
 from sglang.srt.models.minimax_m3 import MultiHeadRMSNorm
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, reset_context
@@ -153,6 +155,37 @@ class TestAuxiliaryLoaderLayouts(CustomTestCase):
                             load_layer(
                                 kind, changed=changed, old_kimi=True, offset=offset
                             )
+
+    def test_command_qk_norm_matches_head_partition(self):
+        for rank in range(4):
+            reset_context()
+            publish(
+                ServerArgs(model_path="dummy", device="cpu", tp_size=4),
+                role="test",
+                ranks=SpawnRanks(world_rank=rank),
+            )
+            for kv_heads in (2, 8):
+                with self.subTest(rank=rank, kv_heads=kv_heads):
+                    config = CohereConfig(
+                        hidden_size=128,
+                        num_attention_heads=8,
+                        num_key_value_heads=kv_heads,
+                        max_position_embeddings=32,
+                        use_qk_norm=True,
+                    )
+                    with patch(
+                        "sglang.srt.models.commandr.get_rope", return_value=None
+                    ):
+                        attn = CohereAttention(config)
+                    for norm, heads in ((attn.q_norm, 8), (attn.k_norm, kv_heads)):
+                        param = norm.weight
+                        full = values((heads, 16), param)
+                        with loading_scope(True):
+                            param.weight_loader(param, full)
+                        start = rank * heads // 4
+                        torch.testing.assert_close(
+                            param, full[start : start + len(param)]
+                        )
 
     def test_loaders_after_scope_exit(self):
         self.check_loads(True)

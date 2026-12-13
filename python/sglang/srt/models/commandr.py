@@ -82,10 +82,13 @@ def layer_norm_func(hidden_states, weight, variance_epsilon):
 
 
 class LayerNorm(nn.Module):
-    def __init__(self, param_shape=None, eps=1e-5):
+    def __init__(self, param_shape=None, eps=1e-5, num_head_replicas: int = 1):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(param_shape))
-        self.tp_rank = get_parallel().tp_rank if self.weight.dim() != 1 else 0
+        # Replicated K heads share the same checkpoint row as their K projection.
+        self.shard_id = (
+            get_parallel().tp_rank // num_head_replicas if self.weight.dim() != 1 else 0
+        )
         self.variance_epsilon = eps
         set_weight_attrs(self.weight, {"weight_loader": self.weight_loader})
 
@@ -100,7 +103,7 @@ class LayerNorm(nn.Module):
         param_data = param.data
         if shard_dim is not None:
             shard_size = param_data.shape[shard_dim]
-            start_idx = self.tp_rank * shard_size
+            start_idx = self.shard_id * shard_size
             loaded_weight = loaded_weight.narrow(shard_dim, start_idx, shard_size)
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
@@ -226,6 +229,7 @@ class CohereAttention(nn.Module):
             )
             self.k_norm = LayerNorm(
                 param_shape=(self.num_kv_heads, self.head_dim),
+                num_head_replicas=self.qkv_proj.num_kv_head_replicas,
                 eps=config.layer_norm_eps,
             )
 
