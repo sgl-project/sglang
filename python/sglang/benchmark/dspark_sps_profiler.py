@@ -31,8 +31,8 @@ def _load_module_by_path(name: str, path: Path):
 
 
 try:
+    from sglang.benchmark.endpoint import DEFAULT_TIMEOUT
     from sglang.benchmark.server_batch import (
-        DEFAULT_TIMEOUT,
         should_skip_due_to_max_running_requests,
         should_skip_due_to_token_capacity,
     )
