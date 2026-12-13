@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
@@ -606,6 +607,9 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
     # carry the attribute do.
     conv_slice_axis: Optional[int] = None
     fused_draft: Optional[FusedDraftPlacement] = None
+    # Draft tokens a verify step checks; set, state sub-pools keep their verify
+    # scratch in request entries.
+    speculative_num_draft_tokens: Optional[int] = None
     full_tokens: int = 64
     swa_tokens: int = 64
     state_slots: int = 8
@@ -825,6 +829,7 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         head_dim=g.head_dim,
         max_num_reqs=g.max_num_reqs,
         state_cache_params=cache_params,
+        speculative_num_draft_tokens=g.speculative_num_draft_tokens,
     )
     return storage_parts(
         build_unified_pools(
@@ -894,7 +899,10 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
         "kind": type(spec).__name__,
         "layer_num": spec.layer_num,
         "entry_bytes": spec.entry_bytes(),
-        "host_entry_bytes": spec.host_entry_bytes(),
+        # A request sub-pool's payload never goes to the host.
+        "host_entry_bytes": (
+            None if isinstance(spec, RequestSubPoolSpec) else spec.host_entry_bytes()
+        ),
         "draft_offset": (
             None if spec.draft_region is None else spec.draft_offset_in_entry()
         ),
@@ -918,6 +926,32 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             d_conv, d_temporal = spec.draft_views(arena)
             out["views"]["draft_conv"] = tuple(_view_summary(v) for v in d_conv)
             out["views"]["draft_temporal"] = _view_summary(d_temporal)
+        return out
+    if isinstance(spec, RequestSubPoolSpec):
+        layout = spec.entry_layout()
+        out["alignment"] = {
+            "base": layout.base_alignment,
+            "offset": layout.alignment,
+            "pitch_multiple": spec.pitch_multiple,
+            "rows": tuple(spec.row_alignments),
+            "offsets": tuple(spec.offset_alignments),
+        }
+        out["parts"] = tuple(
+            (
+                p.name,
+                layout.offsets[p.name],
+                layout.layer_strides[p.name],
+                len(p.layer_ids),
+                tuple(p.shape),
+                str(p.dtype),
+            )
+            for p in spec.parts
+        )
+        layered = {p.name for p in spec.parts if p.layer_ids}
+        out["views"] = {
+            name: _ends_summary(view) if name in layered else _view_summary(view)
+            for name, view in spec.part_views(arena).items()
+        }
         return out
     out["parts"] = tuple(
         (
