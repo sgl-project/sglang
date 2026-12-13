@@ -121,7 +121,11 @@ class TestQwen4Router(CustomTestCase):
         mixed = SimpleNamespace(get_name=lambda: "modelopt_mixed")
         fp8 = SimpleNamespace(get_name=lambda: "fp8")
         use_reference = qwen2_moe._requires_reference_router
-        self.assertTrue(use_reference(config, mixed))
+        with patch.object(qwen2_moe, "get_mm") as get_mm:
+            get_mm.return_value.disable_multimodal = False
+            self.assertTrue(use_reference(config, mixed))
+            get_mm.return_value.disable_multimodal = True
+            self.assertFalse(use_reference(config, mixed))
         self.assertFalse(use_reference(config, fp8))
         self.assertFalse(use_reference(config, None))
         config.hidden_size = 2560

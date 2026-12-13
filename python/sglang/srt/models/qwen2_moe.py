@@ -121,6 +121,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_lora,
+    get_mm,
     get_parallel,
     get_platform,
     get_stream,
@@ -342,6 +343,7 @@ def _requires_reference_router(config, quant_config) -> bool:
         and config.num_experts == 256
         and quant_config is not None
         and quant_config.get_name() == "modelopt_mixed"
+        and not get_mm().disable_multimodal
     )
 
 
