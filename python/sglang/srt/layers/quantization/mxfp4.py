@@ -317,8 +317,8 @@ def _amx_packs_weight(weight: torch.Tensor) -> bool:
 def _dequantize_moe_weights_to_bf16(layer: torch.nn.Module) -> None:
     """Run the whole MXFP4 expert block on the native ``F.linear`` path.
 
-    The block runs in bf16, which holds every legal MXFP4 weight: E2M1 tops out
-    at 6 and the E8M0 scale reaches 2**127, so a narrower dtype would store Inf.
+    Keeps the decoder's saturating bf16 result, not a narrower dtype (Inf there);
+    the fp16 input failure is CPU-native (CUDA's last ``else`` runs Triton).
     """
     dtype = getattr(layer, "params_dtype", torch.bfloat16)
     if dtype != torch.bfloat16:
