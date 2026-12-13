@@ -78,8 +78,8 @@ class MediaArtifact(Protocol):
     @property
     def has_feature(self) -> bool: ...
 
-    def cache_value(self) -> MediaArtifact:
-        """Return the cache-safe representation, possibly without a feature."""
+    def cache_value(self) -> Optional[MediaArtifact]:
+        """Return a cache-safe representation, or None for a transient result."""
         ...
 
     def cache_size_items(self) -> Sequence[Any]:
@@ -651,6 +651,15 @@ class MediaArtifactCacheMixin:
             ):
                 failing_key = missed.key
                 self.validate_artifact(artifact, entry)
+                cache_value = artifact.cache_value()
+                if cache_value is None:
+                    # A fallback used different preprocessing. Share this result
+                    # only with current waiters, never under the normal cache key.
+                    self.mm_preprocess_cache.complete_miss(
+                        missed, artifact, retain=False
+                    )
+                    resolved_by_key[missed.key] = artifact
+                    continue
                 previous = previous_metadata.get(missed.key)
                 if (
                     previous is not None
@@ -660,7 +669,6 @@ class MediaArtifactCacheMixin:
                         "Cached media artifact feature hash changed for identical "
                         f"identity {missed.key}"
                     )
-                cache_value = artifact.cache_value()
                 self.validate_artifact(cache_value, entry)
                 owned_value = await self._own_feature_storage(cache_value)
                 if cache_value is artifact:

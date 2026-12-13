@@ -253,7 +253,7 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
-        sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        sh_tp = (p.shared_experts_tp_size or 1) > 1
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.shared_up_proj = _lin.ColumnParallelLinear(

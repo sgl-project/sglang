@@ -249,5 +249,72 @@ class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
             self.assertTrue(torch.equal(bonus, torch.full((bs,), 4)))
 
 
+class _Taken(Exception):
+    pass
+
+
+class TestAcceptRoutesTopPRows(CustomTestCase):
+    """On CUDA a top-p-only batch reaches the one-call kernel when it can take the
+    logits; otherwise it keeps the Triton softmax and renorm. Stops at the target
+    probabilities, so no sampling kernel runs."""
+
+    def _route(self, *, one_call: bool, top_k: bool = False) -> str:
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        bs, rows, vocab = 2, 3, 5
+
+        def taken(name):
+            def raise_(**kwargs):
+                if name == "build":
+                    self.assertIs(kwargs["one_call_top_p"], one_call)
+                raise _Taken(name)
+
+            return raise_
+
+        with (
+            mock.patch.object(dspark_accept, "is_hip", return_value=False),
+            mock.patch.object(dspark_accept, "_one_call_takes", return_value=one_call),
+            mock.patch.object(dspark_accept, "top_p_one_call", return_value=one_call),
+            mock.patch.object(
+                dspark_accept.SoftmaxTemp, "execute", side_effect=taken("softmax")
+            ),
+            mock.patch.object(
+                dspark_accept,
+                "build_speculative_verify_target_probs",
+                side_effect=taken("build"),
+            ),
+        ):
+            with self.assertRaises(_Taken) as ctx:
+                dspark_accept._accept_sampling_core(
+                    candidates=torch.zeros(bs, rows, dtype=torch.int64),
+                    target_logits=torch.zeros(bs * rows, vocab),
+                    draft_probs=torch.zeros(bs, rows - 1, vocab),
+                    sampling_info=SimpleNamespace(
+                        temperatures=torch.ones(bs, 1),
+                        top_ps=torch.full((bs,), 0.9),
+                        facts=SamplingFacts(need_top_p=True, need_top_k=top_k),
+                    ),
+                    draft_input=SimpleNamespace(
+                        max_top_k=None, uniform_top_k_value=None
+                    ),
+                    gamma=rows - 1,
+                    verify_num_draft_tokens=rows,
+                    cutoff_verify_lens=None,
+                    block_verification=False,
+                    uniform_samples=None,
+                    uniform_samples_final=None,
+                )
+        return str(ctx.exception)
+
+    def test_one_call_takes_top_p_rows(self):
+        self.assertEqual(self._route(one_call=True), "build")
+
+    def test_triton_softmax_without_one_call(self):
+        self.assertEqual(self._route(one_call=False), "softmax")
+
+    def test_top_k_rows_keep_the_stock_build(self):
+        self.assertEqual(self._route(one_call=False, top_k=True), "build")
+
+
 if __name__ == "__main__":
     unittest.main()
