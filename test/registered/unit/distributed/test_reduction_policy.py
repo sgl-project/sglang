@@ -266,6 +266,12 @@ class TestChunkedCustomAllReduce(_EnvCase):
             cap_bytes=1024 * 64 * 2
         )  # 1024 rows of 64 bf16
         x = torch.randn(2500, 64).to(torch.bfloat16)
+        # Eager (not capturing); patched so the test needs no CUDA device.
+        no_capture = patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        )
+        no_capture.start()
+        self.addCleanup(no_capture.stop)
         out = coord._maybe_chunked_custom_all_reduce(x)
         self.assertEqual(calls, [1024, 1024, 452])
         self.assertTrue(torch.equal(out, x * 4))
