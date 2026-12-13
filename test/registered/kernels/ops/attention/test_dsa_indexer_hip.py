@@ -462,7 +462,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
 
     def test_fp4_front_prenorm_matches_unfused_bit_exact(self):
         """Fused k_norm + FP4 key store + Q/gate pack matches unfused bit-for-bit,
-        including canceling large values, negative-loc skips, k_tokens > q_tokens,
+        including canceling large values, negative and slot-0 skips, k_tokens > q_tokens,
         and rejecting non-contiguous page buffers."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
@@ -515,7 +515,9 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             s_ref = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
             p_got, s_got = p_ref.clone(), s_ref.clone()
 
-            fp4_index_hip.store_fp4_index_k(kn(key), p_ref, s_ref, loc)
+            fp4_index_hip.store_fp4_index_k(
+                kn(key), p_ref, s_ref, torch.where(loc > 0, loc, -1)
+            )
             q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, 128**-0.5)
             q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
                 key=key,
@@ -563,7 +565,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             )
 
     def test_fp4_front_stores_mla_rows_as_the_pool_write(self):
-        """Index and MLA stores independently honor ownership; only MLA skips loc 0."""
+        """Index and MLA stores independently honor ownership; both skip reserved slot 0."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.kernels.ops.kvcache.mla_buffer import (
             Fp8DsMlaRows,
@@ -611,7 +613,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             index_rank = rank % index_world
             mla_rank = rank % mla_world
             local_loc = torch.where(
-                (loc >= 0) & (loc % index_world == index_rank), loc // index_world, -1
+                (loc > 0) & (loc % index_world == index_rank), loc // index_world, -1
             )
             fp4_index_hip.store_fp4_index_k(kn(key), p_ref, s_ref, local_loc)
             q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
@@ -818,6 +820,40 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 )
             )
 
+
+    def test_fp4_front_padding_slot_zero_is_never_written(self):
+        """Repeated zero padding locs leave the reserved slot 0 untouched and the valid rows exact."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import Fp32LayerNormHip
+
+        kn = Fp32LayerNormHip(128).cuda()
+        tokens, heads = 288, 32
+        key = torch.randn((tokens, 128), dtype=torch.bfloat16, device="cuda")
+        query = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, device="cuda")
+        gate = torch.randn((tokens, heads), dtype=torch.bfloat16, device="cuda")
+        loc = torch.zeros(tokens, dtype=torch.int64, device="cuda")
+        loc[:11] = torch.arange(1, 12, device="cuda")
+        k_pay = torch.full((4, 4096), 0xAB, dtype=torch.uint8, device="cuda")
+        k_scl = torch.full((4, 256), 0xCD, dtype=torch.uint8, device="cuda")
+        fp4_index_hip.indexer_fp4_front_prenorm(
+            key=key,
+            norm_weight=kn.weight,
+            norm_bias=kn.bias,
+            norm_eps=kn.variance_epsilon,
+            k_payload=k_pay,
+            k_scale=k_scl,
+            loc=loc,
+            query=query,
+            gate=gate,
+            softmax_scale=128**-0.5,
+        )
+        k_pay_ref = torch.full_like(k_pay, 0xAB)
+        k_scl_ref = torch.full_like(k_scl, 0xCD)
+        local_loc = torch.where(loc > 0, loc, -1)
+        fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, local_loc)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(k_pay, k_pay_ref))
+        self.assertTrue(torch.equal(k_scl, k_scl_ref))
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

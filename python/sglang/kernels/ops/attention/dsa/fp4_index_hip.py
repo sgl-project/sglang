@@ -330,7 +330,8 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
         if t >= K_TOKENS:
             return
         loc = tl.load(LOC + t * LOC_STRIDE).to(tl.int64)
-        if loc < 0:
+        # slot 0 is the reserved padding row; padding programs must not write it concurrently
+        if loc <= 0:
             return
         if K_DCP_WORLD_SIZE > 1:
             if loc % K_DCP_WORLD_SIZE != K_DCP_RANK:
@@ -470,14 +471,14 @@ def _front_mla_args(
     if mla_rows is None:
         return _FrontMlaArgs(tensors=(key,) * 5 + (0, 0))
     k_nope, k_rope = mla_rows.k_nope, mla_rows.k_rope
-    assert mla_kv_buffer is not None and set_mla_kv_buffer_fp8_ds_mla_covered(
-        mla_kv_buffer, k_nope, k_rope
-    )
+    if mla_kv_buffer is None:
+        raise ValueError("mla_rows requires mla_kv_buffer")
     if {mla_kv_buffer.device, k_nope.device, k_rope.device} != {key.device}:
         raise ValueError(
             f"MLA KV buffer on {mla_kv_buffer.device}, k_nope on {k_nope.device}, "
             f"k_rope on {k_rope.device} must all be on the indexer device {key.device}"
         )
+    assert set_mla_kv_buffer_fp8_ds_mla_covered(mla_kv_buffer, k_nope, k_rope)
     if (
         k_nope.ndim != 2
         or k_rope.ndim != 2

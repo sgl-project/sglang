@@ -247,6 +247,16 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 dcp_world_size=1,
                 dcp_rank=0,
             )
+        with self.assertRaisesRegex(ValueError, "indexer device"):
+            fp4_index_hip._front_mla_args(
+                torch.zeros(2, 128, dtype=torch.bfloat16),
+                2,
+                fp4_index_hip.Fp8DsMlaRows(
+                    k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
+                    k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
+                ),
+                torch.zeros(4, 656, dtype=torch.uint8, device="meta"),
+            )
         with patch.object(
             fp4_index_hip, "set_mla_kv_buffer_fp8_ds_mla_covered", return_value=True
         ):
@@ -259,16 +269,6 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                         k_rope=torch.zeros(1, 64, dtype=torch.bfloat16),
                     ),
                     kv_buf,
-                )
-            with self.assertRaisesRegex(ValueError, "indexer device"):
-                fp4_index_hip._front_mla_args(
-                    torch.zeros(2, 128, dtype=torch.bfloat16),
-                    2,
-                    fp4_index_hip.Fp8DsMlaRows(
-                        k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
-                        k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
-                    ),
-                    torch.zeros(4, 656, dtype=torch.uint8, device="meta"),
                 )
 
         class _NoExternalWritePool(DSATokenToKVPool):

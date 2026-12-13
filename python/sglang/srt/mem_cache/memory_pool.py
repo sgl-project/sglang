@@ -5626,7 +5626,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             )
         elif self.dsa_kv_cache_store_fp8:
             if (
-                _is_hip
+                _is_gfx95_supported
                 and cache_k_rope is not None
                 and set_mla_kv_buffer_fp8_ds_mla_covered(
                     dst_buffer, cache_k_nope, cache_k_rope
