@@ -609,5 +609,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "unified_memory_page_layout",
 )
 # fmt: on

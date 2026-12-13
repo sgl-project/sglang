@@ -14,8 +14,8 @@
 """Block table / kv_indices for the paged MLA backends under the unified
 memory pool (Kimi-Linear).
 
-`req_to_token` holds VIRTUAL token ids, while the per-layer MLA views are
-token-major (`build_dense_views`), indexed by the physical token id. The paged
+`req_to_token` holds VIRTUAL token ids, while the per-layer MLA views read
+token-major units (`MLAView`), indexed by the physical token id. The paged
 MLA backends therefore need their page-level block table filled with physical
 page ids:
 

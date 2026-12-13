@@ -551,6 +551,7 @@ def run_dense_spec_verify_case(
         actual = run_dense_forward(fixture, fixture.forward_batch, inputs)
 
     torch.testing.assert_close(actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL)
+    return actual
 
 
 def run_dense_eagle_verify_case(

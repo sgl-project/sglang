@@ -281,7 +281,9 @@ class TestGetDcpLens(CustomTestCase):
             qo_indptr=torch.tensor([0, 1], dtype=torch.int64),
         )
         layer_kv = SimpleNamespace(
-            key=lambda: torch.empty(0), value=lambda: torch.empty(0)
+            key=lambda: torch.empty(0),
+            value=lambda: torch.empty(0),
+            kv_rows=lambda: (torch.empty(0), torch.empty(0)),
         )
         backend.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(read=lambda _layer_id: layer_kv)

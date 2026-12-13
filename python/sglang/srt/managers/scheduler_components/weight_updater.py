@@ -141,6 +141,10 @@ class SchedulerWeightUpdaterManager:
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
+    # An update that may rewrite the weights behind a fused draft's pages, the
+    # target's or the draft's, was admitted; HiCache storage attached afterwards
+    # would file the new weights' pages under the weights the server loaded.
+    fused_page_weights_changed: bool = False
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
@@ -235,6 +239,9 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
+        """Why ``op`` may not update ``selector``'s runners, or None, checked
+        before the first restore or write. Admitting an update of the weights
+        behind a fused draft's pages is recorded (`fused_page_weights_changed`)."""
         if "draft" in _parse_runner_selector(selector):
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
@@ -245,7 +252,46 @@ class SchedulerWeightUpdaterManager:
             error = runner.weight_updater.load_rejection(op)
             if error is not None:
                 return error
+        return self._fused_page_update_error(selector)
+
+    def _fused_page_update_error(self, selector: str) -> Optional[str]:
+        """Why an update of ``selector``'s runners may not change the weights
+        behind a fused draft's pages, or None. Such a draft keeps its KV pages
+        in the target's pool and writes them from the target forward's hidden
+        states, so both models' weights produce them, and HiCache storage (L3)
+        files the pool's pages under the weights the server loaded
+        (`KVStoragePlan.storage_format_tag`, the served model name). With
+        storage attached, an update of either model would leave the old pages
+        addressable and write new ones under their name. Admitted with no
+        storage attached, the update refuses later attaches instead. A plan
+        without a fused draft keeps its updates as they were."""
+        if not self._select_runners(selector):
+            return None
+        storage = self.scheduler.token_to_kv_pool_allocator.storage
+        placement = None if storage is None else storage.plan.fused_draft
+        if placement is None or not placement.hosts():
+            return None
+        if self.scheduler.enable_hicache_storage:
+            return (
+                "Refusing to update the model's weights: its draft keeps its KV "
+                "pages in the target's pool and writes them from the target's "
+                "hidden states, and HiCache storage files the pool's pages under "
+                "the weights this server loaded. Detach the storage backend "
+                "first, or restart the server with the new weights."
+            )
+        self.fused_page_weights_changed = True
         return None
+
+    def storage_attach_error(self) -> Optional[str]:
+        """Why HiCache storage may not be attached now, or None."""
+        if not self.fused_page_weights_changed:
+            return None
+        return (
+            "Refusing to attach HiCache storage: the weights behind this pool's "
+            "fused draft pages may have changed in place since startup, and the "
+            "pages would be filed under the weights this server loaded. Restart "
+            "the server to persist them."
+        )
 
     def update_weights_from_distributed(
         self,
@@ -448,6 +494,8 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection("plugin_weight_update")
             if rejection is not None:
                 return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if rejection := self._fused_page_update_error(recv_req.selector):
+            return PluginWeightUpdateReqOutput(success=False, message=rejection)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,

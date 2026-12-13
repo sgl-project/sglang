@@ -14,7 +14,7 @@ from sglang.srt.layers.attention.linear.inkling_sconv_backend import (
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
@@ -22,7 +22,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.inkling_common.sconv import ShortConvolution
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -62,17 +62,17 @@ class TestInklingCheckpointIndices(CustomTestCase):
             temporal_state_shape=(0,),
             temporal_dtype=torch.float32,
         )
-        full = MHASubPoolSpec(
-            name="full",
+        full = token_sub_pool(
+            "full",
+            "down",
+            geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+            ),
             layer_num=1,
-            head_num=1,
-            head_dim=8,
-            store_dtype=torch.bfloat16,
-            grow_direction="down",
         )
         shared = arena_of(
+            [mamba, full],
             total_bytes=64 * mamba.entry_bytes(),
-            sub_pool_specs=[mamba, full],
             device="cuda",
             enable_memory_saver=False,
         )
