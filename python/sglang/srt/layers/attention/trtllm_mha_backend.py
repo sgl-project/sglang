@@ -15,7 +15,7 @@ Sliding window and attention sink features are supported.
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -53,6 +53,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv_cache_dtype import pool_layer_kv_dtype
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -168,6 +169,18 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
         k_scale,
         v_scale,
     )
+
+
+class FusedKVWriteTarget(NamedTuple):
+    """`TRTLLMHAAttnBackend.fused_kv_write_target`: a layer's [num_slots, kv_dim]
+    K/V cache views (FP8 E4M3, or BF16 for a BF16 window sub-pool), its write ids,
+    and the float32 [1] scales FP8 K/V are divided by (unused for BF16)."""
+
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
+    k_scale: torch.Tensor
+    v_scale: torch.Tensor
 
 
 @dataclass
@@ -1296,6 +1309,43 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v_scale=(
                 layer.v_scale if layer.v_scale is not None else self._default_kv_scale
             ),
+        )
+
+    def fused_kv_write_target(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[FusedKVWriteTarget]:
+        """Where decode / target verify stores ``layer``'s K/V, for a producer that
+        fuses that store into its own kernel (Ergo's q/k norm,
+        SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV) and then calls the layer with
+        ``save_kv_cache=False``. The cache dtype is the layer's sub-pool's (FP8, or
+        a BF16 window sub-pool next to an FP8 full one). None when the store would
+        not be a plain per-token write of that cache."""
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        if is_cp_active(forward_batch) or self.is_nvfp4_kvcache:
+            return None
+        kv_dtype = pool_layer_kv_dtype(self.token_to_kv_pool, layer.layer_id)
+        bf16_ok = (
+            kv_dtype == torch.bfloat16
+            and self.q_data_type == torch.bfloat16
+            and not self.is_xqa_impl
+            and not self.is_draft_runner
+        )
+        if kv_dtype != torch.float8_e4m3fn and not bf16_ok:
+            return None
+        kv_dim = layer.tp_k_head_num * layer.head_dim
+        if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
+            return None
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        k_scale = layer.k_scale if layer.k_scale is not None else self._default_kv_scale
+        v_scale = layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+        return FusedKVWriteTarget(
+            k_cache=k_cache.view(-1, kv_dim),
+            v_cache=v_cache.view(-1, kv_dim),
+            cache_loc=self._get_layer_cache_loc(layer, forward_batch),
+            k_scale=k_scale.to(torch.float32).reshape(1),
+            v_scale=v_scale.to(torch.float32).reshape(1),
         )
 
     def init_forward_metadata_out_graph(

@@ -15,6 +15,7 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import (
     fused_qk_rmsnorm_from_qkv,
+    fused_qk_rmsnorm_rope_kv_from_qkv,
     fused_rmsnorm,
 )
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
@@ -49,8 +50,9 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -233,6 +235,11 @@ class ErgoBlock(nn.Module):
 # SGLANG_ERGO_FUSE_QK_NORM: the q and k head norms read the strided QKV output in
 # one launch (bit-identical to the contiguous copies + per-head norm launches).
 _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
+# SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV: decode and target verify on a backend with a
+# fused K/V store target (trtllm_mha): the q/k norm also applies RoPE
+# (sliding-window layers) and stores K/V into the layer's cache (FP8, or a BF16
+# window sub-pool); the attention call then skips its own store. Bit-identical.
+_FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
 
 
 class ErgoAttention(nn.Module):
@@ -264,6 +271,11 @@ class ErgoAttention(nn.Module):
             return hidden_states
         qkv, _ = self.wqkv(hidden_states)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if _FUSE_QK_NORM_ROPE_KV:
+            q = self._norm_rope_store_kv(qkv, positions, forward_batch)
+            if q is not None:
+                out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
+                return self.wo(out)[0]
         if _FUSE_QK_NORM:
             qn, kn = self.q_norm, self.k_norm
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -282,6 +294,47 @@ class ErgoAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         return self.wo(self.attn(q, k, v, forward_batch))[0]
+
+    def _fused_kv_write_target(self, forward_batch):
+        """The backend's fused K/V store target for this layer, or None when it has
+        none for this pass or the layer's RoPE is not the fused kernels' (GPT-J
+        pairs, full-width rotation, fp32 table)."""
+        rope = self.rotary_emb
+        if rope is not None and not (
+            type(rope) is RotaryEmbedding
+            and not rope.is_neox_style
+            and not rope.use_fallback_kernel
+            and rope.rotary_dim == self.head_dim
+            and rope.cos_sin_cache.dtype == torch.float32
+            and not rope._force_native
+        ):
+            return None
+        target_fn = getattr(get_attn_backend(), "fused_kv_write_target", None)
+        return None if target_fn is None else target_fn(self.attn, forward_batch)
+
+    def _norm_rope_store_kv(self, qkv, positions, forward_batch):
+        """BF16 Q normed and rotated, with K/V already in the layer's cache (FP8 or
+        BF16); None when the backend would not take its fused store."""
+        target = self._fused_kv_write_target(forward_batch)
+        if target is None or qkv.dtype != torch.bfloat16:
+            return None
+        rope, qn = self.rotary_emb, self.q_norm
+        return fused_qk_rmsnorm_rope_kv_from_qkv(
+            qkv,
+            qn.weight,
+            self.k_norm.weight,
+            qn.eps,
+            q_size=self.wqkv.q_proj_shard_size,
+            k_size=self.wqkv.kv_proj_shard_size,
+            head_dim=self.head_dim,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+        )
 
     def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
         rows = heads.contiguous().view(-1, self.head_dim)

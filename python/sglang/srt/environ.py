@@ -3071,6 +3071,10 @@ class Envs:
     # in one launch (replaces two contiguous copies and two norm launches per
     # attention layer). Bit-identical to the unfused path.
     SGLANG_ERGO_FUSE_QK_NORM = EnvBool(False)
+    # Decode and target verify on trtllm_mha: the q/k RMSNorm, RoPE (sliding-window
+    # layers) and the K/V cache store (FP8, or the BF16 window sub-pool's BF16) in
+    # one launch; Q stays BF16. Bit-identical to the unfused path.
+    SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon
