@@ -3047,7 +3047,7 @@ class TestCollectResidencyTargets:
             1.0,
             0.0,
             policy,
-            lifetime,
+            "stage" if lifetime == "forward" else lifetime,
         )
 
     def _modes(self, mapping):
