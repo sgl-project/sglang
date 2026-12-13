@@ -8,19 +8,22 @@ from urllib.parse import unquote, urlparse
 import pybase64
 import torch
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.moss_vl import MossVLForConditionalGeneration
+from sglang.srt.multimodal.media_io import (
+    download_remote_media,
+    get_video_bytes,
+    is_local_media_path,
+    local_media_decoder_source,
+    media_url_timeout,
+)
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils.common import download_remote_media
 
 
 class MossVLImageProcessor(SGLangBaseProcessor):
@@ -425,14 +428,20 @@ class MossVLImageProcessor(SGLangBaseProcessor):
             raise
 
     def _normalize_video_string(self, value: str) -> Tuple[str, Optional[str]]:
-        if value.startswith("file://"):
-            return self._resolve_file_url(value), None
-
-        if os.path.isfile(value):
-            return value, None
+        if value.startswith("file://") or is_local_media_path(value):
+            path = (
+                self._resolve_file_url(value) if value.startswith("file://") else value
+            )
+            source = local_media_decoder_source(path)
+            if isinstance(source, bytes):
+                temp_path = self._write_video_bytes_to_tempfile(
+                    source, suffix=os.path.splitext(path)[1] or ".mp4"
+                )
+                return temp_path, temp_path
+            return source, None
 
         if value.startswith(("http://", "https://")):
-            timeout = int(os.getenv("REQUEST_TIMEOUT", "10"))
+            timeout = media_url_timeout(10)
             content = download_remote_media(value, timeout=timeout)
             suffix = os.path.splitext(urlparse(value).path)[1] or ".mp4"
             temp_path = self._write_video_bytes_to_tempfile(content, suffix=suffix)
@@ -452,9 +461,8 @@ class MossVLImageProcessor(SGLangBaseProcessor):
             )
             return temp_path, temp_path
 
-        temp_path = self._write_video_bytes_to_tempfile(
-            pybase64.b64decode(value, validate=True)
-        )
+        # Bare base64; a missing local path gets the loaders' not-found error.
+        temp_path = self._write_video_bytes_to_tempfile(get_video_bytes(value))
         return temp_path, temp_path
 
     def _normalize_single_video_input(
@@ -598,6 +606,8 @@ class MossVLImageProcessor(SGLangBaseProcessor):
                     else None
                 ),
                 visible_frame_counts=visible_frame_counts,
+                # Cross-attention reads one request-wide vision prefix and mask.
+                has_causal_image_positions=False,
             )
         finally:
             self._remove_temp_video_paths(temp_video_paths)
