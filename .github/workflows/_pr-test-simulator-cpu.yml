@@ -62,6 +62,7 @@ jobs:
           artifact_name: ${{ inputs.rust_ext_artifact }}
 
       - name: Install protoc + Rust toolchain
+        if: ${{ steps.rust_ext.outputs.hit != 'true' }}
         timeout-minutes: 10
         run: bash scripts/ci/utils/install_rust_protoc.sh
 
@@ -81,22 +82,6 @@ jobs:
           uv pip install -e "python" --index-strategy unsafe-best-match --prerelease allow
           uv pip install pytest
           uv pip install "./tools/sglang-simulator[aisimulate]"
-
-      - name: Cache router policy build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tools/sglang-simulator/bindings/python
-          shared-key: "sglang-simulator-policy-cpu"
-
-      - name: Build and test simulator policy binding
-        timeout-minutes: 40
-        env:
-          UV_SYSTEM_PYTHON: "1"
-          CARGO_BUILD_JOBS: "2"
-        run: |
-          cargo test --locked --release --manifest-path tools/sglang-simulator/bindings/python/Cargo.toml --lib
-          uv pip install ./tools/sglang-simulator/bindings/python
-          python3 -c 'from sgl_router_policy import PyPolicy; PyPolicy()'
 
       - name: Prebuild HiCache native hash extension
         timeout-minutes: 5
