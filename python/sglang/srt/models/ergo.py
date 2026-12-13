@@ -814,6 +814,14 @@ class ErgoMoEFeedForward(nn.Module):
             return out.copy_(routed)
         return routed
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """The routes' expert ids on this rank as int32, -1 for another rank's."""
+        if not self.global_topk_ids:
+            return topk_ids.to(torch.int32)
+        local = topk_ids.to(torch.int32) - self.first_local_expert_id
+        num_local = self.end_local_expert_id - self.first_local_expert_id
+        return torch.where((local >= 0) & (local < num_local), local, -1)
+
     def _finalize_routes(
         self, d_out: _td.DispatchOutput, routes: _td.CombineInput, out=None
     ):
@@ -851,7 +859,7 @@ class ErgoMoEFeedForward(nn.Module):
         if is_std and routes.route_index is not None:
             # Expert-sorted rows + each route's row: only local routes are read.
             tk = d_out.topk_output
-            ids, w = tk.topk_ids.to(torch.int32), tk.topk_weights.float()
+            ids, w = self._local_expert_ids(tk.topk_ids), tk.topk_weights.float()
             out = _ep.expert_rmsnorm_weighted_sum_indexed(
                 hs, routes.route_index, ids, w, sc, eps
             )

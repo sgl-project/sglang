@@ -75,6 +75,11 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.moe_runner_backend == "flashinfer_prims_ts" and not allreduce_ep:
             msg = "Ergo with --moe-runner-backend flashinfer_prims_ts and EP>1"
             raise ValueError(f"{msg} requires --moe-a2a-backend none.")
+        # flashinfer_mxfp4 (trtllm-gen) returns its routes through the standard
+        # dispatcher only.
+        if cfg.moe_runner_backend == "flashinfer_mxfp4" and not allreduce_ep:
+            msg = "Ergo with --moe-runner-backend flashinfer_mxfp4 and EP>1"
+            raise ValueError(f"{msg} requires --moe-a2a-backend none.")
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.

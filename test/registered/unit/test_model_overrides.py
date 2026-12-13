@@ -2655,6 +2655,42 @@ class TestErgoServingBundle(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "requires --moe-a2a-backend none"):
             resolved(ep_size=8, moe_runner_backend="flashinfer_prims_ts")
 
+    def test_flashinfer_mxfp4_needs_allreduce_ep(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=None)
+        mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+
+        def resolved(**kw):
+            with (
+                patch.object(ergo_module, "get_tokenizer", return_value=tok),
+                override_platform(is_sm100=True, device_sm=107),
+            ):
+                kw |= {"moe_runner_backend": "flashinfer_mxfp4", "ep_size": 4}
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, mxfp4
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                keys = ("moe_a2a_backend", "moe_runner_backend")
+                return tuple(resolution_result(sa, k) for k in keys)
+
+        none = {"moe_a2a_backend": "none", "_moe_a2a_backend_explicitly_set": True}
+        self.assertEqual(resolved(**none), ("none", "flashinfer_mxfp4"))
+        for kw in (
+            {},
+            {"moe_a2a_backend": "deepep_v2"},
+            {"moe_a2a_backend": "megamoe"},
+        ):
+            with (
+                self.subTest(**kw),
+                self.assertRaisesRegex(ValueError, "flashinfer_mxfp4 and EP>1"),
+            ):
+                resolved(**kw)
+
 
 if __name__ == "__main__":
     unittest.main()
