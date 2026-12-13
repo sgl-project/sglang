@@ -18,9 +18,9 @@ import triton
 import triton.language as tl
 
 MAX_TOKENS = 64
-# Rows the merged reduce serves: the Triton split-K plan's decode / verify batches. On
-# MI355X it beats reduce + absorb up to 20 rows and loses from 24 (30 live splits), so
-# the limit stays at the 16-row HIP split plan's boundary.
+# Rows the merged reduce serves: the Triton split-K plan's decode / verify batches.
+# On MI355X it beats reduce + absorb at 1..16 rows; at 24 and 32 rows of 30 live
+# splits it loses.
 REDUCE_MAX_TOKENS = 16
 
 
@@ -255,7 +255,7 @@ def _reduce_v_absorb_mt_kernel(
 
 def weight_covered(w_vc: torch.Tensor, heads: int, k: int) -> bool:
     """Whether both kernels' tiles, 64 deep and 32 wide, cover a bf16 w_vc
-    [heads, k, N] (any strides)."""
+    [heads, k, N] (any strides whose offsets fit int32)."""
     return (
         w_vc.dtype == torch.bfloat16
         and w_vc.dim() == 3
@@ -265,6 +265,7 @@ def weight_covered(w_vc: torch.Tensor, heads: int, k: int) -> bool:
         and k % 64 == 0
         and w_vc.shape[2] > 0
         and w_vc.shape[2] % 32 == 0
+        and _offsets_fit_i32(w_vc)
     )
 
 
@@ -300,8 +301,8 @@ def mla_v_absorb(
     gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """attn_output [T, H, K] bf16 (last dim contiguous), w_vc [H, K, N] bf16 (K or N
-    unit-stride), out [T, H, N] bf16 (last dim contiguous), optional gate
-    [T, H * N] bf16."""
+    unit-stride), out [T, H, N] bf16 contiguous and overlapping no input, optional
+    gate [T, H * N] bf16."""
     if not covered(attn_output, w_vc):
         raise ValueError("attn_output/w_vc not covered by mla_v_absorb")
     T, H, K = attn_output.shape
@@ -321,9 +322,9 @@ def mla_v_absorb(
         if not gate_covered(gate, T, H, N) or gate.device != dev:
             raise ValueError(f"gate must be bf16 ({T}, {H * N}) on {dev}")
     if (
-        _shares_storage(out, attn_output)
-        or _shares_storage(out, w_vc)
-        or (has_gate and _shares_storage(out, gate))
+        _overlaps(out, attn_output)
+        or _overlaps(out, w_vc)
+        or (has_gate and _overlaps(out, gate))
     ):
         raise ValueError("out must not share storage with its inputs")
     block_t = max(16, triton.next_power_of_2(T))
@@ -353,8 +354,26 @@ def mla_v_absorb(
     return out
 
 
-def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+def _byte_span(t: torch.Tensor) -> tuple[int, int]:
+    """[first, past-the-last) byte addresses a view with non-negative strides reads."""
+    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+    start = t.data_ptr()
+    return start, start + (last + 1) * t.element_size()
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two views address a common byte. Address ranges, not storage
+    identity: a DLPack import of an offset view has its own storage base."""
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a0, a1 = _byte_span(a)
+    b0, b1 = _byte_span(b)
+    return a0 < b1 and b0 < a1
+
+
+def _offsets_fit_i32(t: torch.Tensor) -> bool:
+    """Whether every element offset of a view fits the kernels' int32 index math."""
+    return sum((n - 1) * st for n, st in zip(t.shape, t.stride())) < 2**31
 
 
 def reduce_covered(
@@ -367,8 +386,8 @@ def reduce_covered(
 ) -> bool:
     """Coverage of mla_reduce_v_absorb: contiguous bf16 [T, splits, H_padded, K]
     partials of 1..REDUCE_MAX_TOKENS rows and ``heads`` <= H_padded query heads,
-    bf16 w_vc [heads, K, N] (any strides, N % 32 == 0), and a bf16 [T, heads, N]
-    contiguous out."""
+    bf16 w_vc [heads, K, N] (weight_covered), and a bf16 [T, heads, N] contiguous
+    out overlapping none of them."""
     if acc_partial.dim() != 4 or w_vc.dim() != 3 or out.dim() != 3:
         return False
     T, kv_splits, h_padded, K = acc_partial.shape
@@ -395,9 +414,9 @@ def reduce_covered(
         and weight_covered(w_vc, heads, K)
         and out.shape == (T, heads, w_vc.shape[2])
         and out.is_contiguous()
-        and not _shares_storage(out, acc_partial)
-        and not _shares_storage(out, w_vc)
-        and (lse_partial is None or not _shares_storage(out, lse_partial))
+        and not _overlaps(out, acc_partial)
+        and not _overlaps(out, w_vc)
+        and (lse_partial is None or not _overlaps(out, lse_partial))
     )
 
 
@@ -431,7 +450,7 @@ def mla_reduce_v_absorb(
     H = w_vc.shape[0] if w_vc.dim() == 3 else -1
     if not out.is_contiguous():
         raise ValueError("out must be contiguous for mla_reduce_v_absorb")
-    if gate is not None and _shares_storage(out, gate):
+    if gate is not None and _overlaps(out, gate):
         raise ValueError("out must not share storage with its gate")
     if not reduce_covered(
         acc_partial,

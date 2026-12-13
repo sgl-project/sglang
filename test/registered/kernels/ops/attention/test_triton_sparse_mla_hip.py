@@ -945,8 +945,10 @@ def test_reduce_v_absorb_rejects_overlapping_output_views():
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
-def test_absorb_outputs_are_contiguous_and_own_their_storage():
-    """Coverage refuses an expanded out and any out on the inputs' storage, for both entry points."""
+def test_absorb_outputs_are_contiguous_and_overlap_no_input():
+    """Both entry points refuse an expanded out and an out whose bytes overlap an
+    input, also through a DLPack import (its own storage base), and take an out
+    in another part of an input's storage."""
     from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
         mla_reduce_v_absorb,
         mla_v_absorb,
@@ -954,31 +956,72 @@ def test_absorb_outputs_are_contiguous_and_own_their_storage():
     )
 
     H, K, N, T = 12, 512, 128, 4
+    n_out = T * H * N
     w_vc = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
     lse = torch.zeros((T, 8, 16), dtype=torch.float32, device="cuda")
     acc = torch.zeros((T, 8, 16, K), dtype=torch.bfloat16, device="cuda")
     expanded = torch.empty((1, H, N), dtype=torch.bfloat16, device="cuda").expand(
         T, H, N
     )
-    shares_acc = acc.reshape(-1)[: T * H * N].view(T, H, N)
     assert not reduce_covered(acc, H, w_vc, expanded, lse_partial=lse, active_splits=8)
-    assert not reduce_covered(
-        acc, H, w_vc, shares_acc, lse_partial=lse, active_splits=8
+    imported = torch.from_dlpack(acc.reshape(-1)[1 : 1 + n_out]).view(T, H, N)
+    assert imported.untyped_storage().data_ptr() != acc.untyped_storage().data_ptr(), (
+        "the import must not share acc's storage base"
     )
-    with pytest.raises(ValueError, match="not covered"):
-        mla_reduce_v_absorb(lse, acc, 8, w_vc, shares_acc)
-
-    buf = torch.zeros(2 * T * H * K, dtype=torch.bfloat16, device="cuda")
-    attn = buf[: T * H * K].view(T, H, K)
-    out_same_storage = buf[T * H * K : T * H * K + T * H * N].view(T, H, N)
-    with pytest.raises(ValueError, match="share storage"):
-        mla_v_absorb(attn, w_vc, out_same_storage)
-
-    shares_w = w_vc.reshape(-1)[: T * H * N].view(T, H, N)
-    assert not reduce_covered(acc, H, w_vc, shares_w, lse_partial=lse, active_splits=8)
+    for on_acc in (acc.reshape(-1)[:n_out].view(T, H, N), imported):
+        assert not reduce_covered(
+            acc, H, w_vc, on_acc, lse_partial=lse, active_splits=8
+        )
+        with pytest.raises(ValueError, match="not covered"):
+            mla_reduce_v_absorb(lse, acc, 8, w_vc, on_acc)
+    on_w = w_vc.reshape(-1)[:n_out].view(T, H, N)
+    assert not reduce_covered(acc, H, w_vc, on_w, lse_partial=lse, active_splits=8)
+    pool = torch.zeros(lse.numel() + n_out, dtype=torch.float32, device="cuda")
+    pooled_lse = pool[: lse.numel()].view_as(lse)
+    halves = pool.view(torch.bfloat16)
+    for start, covered in ((2 * lse.numel() - 2, False), (2 * lse.numel(), True)):
+        out = halves[start : start + n_out].view(T, H, N)
+        assert covered == reduce_covered(
+            acc, H, w_vc, out, lse_partial=pooled_lse, active_splits=8
+        )
     fresh = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="share storage with its gate"):
         mla_reduce_v_absorb(lse, acc, 8, w_vc, fresh, gate=fresh.view(T, H * N))
+
+    n_in = T * H * K
+    buf = torch.zeros(n_in + 2 * n_out, dtype=torch.bfloat16, device="cuda")
+    attn = buf[:n_in].view(T, H, K)
+    last = buf[n_in - 1 : n_in - 1 + n_out].view(T, H, N)
+    for on_attn in (last, torch.from_dlpack(last)):
+        with pytest.raises(ValueError, match="share storage"):
+            mla_v_absorb(attn, w_vc, on_attn)
+    gate = buf[n_in : n_in + n_out].view(T, H * N)
+    with pytest.raises(ValueError, match="share storage"):
+        mla_v_absorb(attn, w_vc, gate.view(T, H, N), gate)
+    beside = buf[n_in + n_out :].view(T, H, N)
+    assert mla_v_absorb(attn, w_vc, beside, gate) is beside
+
+
+def test_weight_offsets_must_fit_the_kernels_int32_index_math():
+    """The kernels index w_vc with int32 products of its strides, so a view whose
+    farthest element is 2**31 or more elements away is not covered."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        _offsets_fit_i32,
+        weight_covered,
+    )
+
+    def view(head_stride):
+        return SimpleNamespace(shape=(3, 64, 32), stride=lambda: (head_stride, 32, 1))
+
+    # (64 - 1) * 32 + (32 - 1) elements within a head
+    within = 63 * 32 + 31
+    assert _offsets_fit_i32(view((2**31 - 1 - within) // 2))
+    assert not _offsets_fit_i32(view((2**31 - 1 - within) // 2 + 1))
+    assert not _offsets_fit_i32(view(2**30))
+    w_vc = torch.zeros((3, 32, 64), dtype=torch.bfloat16, device="cuda")
+    assert weight_covered(w_vc.transpose(1, 2), 3, 64)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
