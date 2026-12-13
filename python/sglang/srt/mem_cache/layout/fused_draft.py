@@ -836,9 +836,10 @@ def place_fused_draft(
     store_dtype: torch.dtype,
     kv_dtype: Optional[torch.dtype] = None,
 ) -> FusedDraftDecision:
-    """Assign every draft layer of every runner to a host sub-pool through the
-    registry: equal lifetimes share an entry; an unmatched lifetime gets
-    its own planned band. Dense parts reserve padding between row payloads."""
+    """Declare every runner's draft layers as parts by lifetime and geometry:
+    a part whose lifetime a target sub-pool retains alike shares that entry;
+    an unmatched lifetime gets its own planned band. Dense parts reserve
+    padding between row payloads."""
     runner_layers, reason = _runner_layers(profile, num_runners)
     if runner_layers is None:
         return FusedDraftDecision(declined=reason)

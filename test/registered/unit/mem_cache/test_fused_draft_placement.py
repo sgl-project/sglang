@@ -455,14 +455,18 @@ class TestFusedDraftPlacement(CustomTestCase):
         region = DenseDraftRegion(
             lane_num=2, head_num=1, head_dim=8, store_dtype=_DTYPE
         )
-        with self.assertRaises(AssertionError):
+        tiled = FusedDraftPlacement.from_counts(
+            counts={"full": [2]}, regions={"full": region}
+        )
+        with self.assertRaisesRegex(AssertionError, "must tile"):
             FusedDraftPlacement(
                 runners=(RunnerLanes(ranges={"full": (0, 1)}),),
-                regions={"full": region},
+                parts=tiled.parts,
+                regions=tiled.regions,
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "has draft lanes but no region"):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "has layer counts but no region"):
             FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
 
 
