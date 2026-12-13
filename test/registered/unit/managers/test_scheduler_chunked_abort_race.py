@@ -1,7 +1,6 @@
 """Tests for deferred chunked-prefill aborts."""
 
 import unittest
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,6 +29,9 @@ from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components import (  # noqa: E402
     request_retirer as retirer_mod,
+)
+from sglang.srt.managers.scheduler_components.inflight_steps import (  # noqa: E402
+    InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
@@ -78,7 +80,7 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.enable_unified_cache_external_linker = False
     empty_request_lists(sched)
     sched.enable_continuous_input_polling = False
-    sched.result_queue = deque()
+    sched.inflight_steps = InflightSteps()
     if chunked_req is not None:
         move([chunked_req], sched.chunked_reqs)
     sched._pending_chunked_abort_req = pending_req
@@ -258,6 +260,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
         sched.pp_loop_size = 1
+        sched.launch_event = None
         sched.pause_state = PauseState()
         sched.pp_group = SimpleNamespace(
             is_first_rank=False, is_last_rank=True, cpu_group=object()
