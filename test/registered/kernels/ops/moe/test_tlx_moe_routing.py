@@ -37,6 +37,9 @@ def _inputs(rows: int, seed: int):
     return x, weight, bias
 
 
+# Skipped until the CI image's uTLX is updated: it is built at triton-ext #185, older than the 3.9.0.post6 the routing
+# kernel needs, and the kernel does not compile there. Remove this skip once the image has uTLX 3.9.0.post6 or later.
+@unittest.skip("disabled until the CI image's uTLX is updated to 3.9.0.post6 or later")
 @unittest.skipUnless(
     torch.cuda.is_available() and is_gfx95_supported() and _has_tlx(),
     "gfx950 and Triton with TLX",
