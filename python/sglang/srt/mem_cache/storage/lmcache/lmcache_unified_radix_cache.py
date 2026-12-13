@@ -493,24 +493,15 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if swa_tail_tokens
             else None
         )
+        demand = KVDemand(
+            full_tokens=num_tokens,
+            window_tokens={window: swa_tail_tokens} if window else {},
+        )
         if shares_memory(allocator):
-            # Sub-pools share one memory: reclaim the load's whole demand.
-            reclaim_for_load_back(
-                self,
-                allocator,
-                KVDemand(
-                    full_tokens=num_tokens,
-                    window_tokens={window: swa_tail_tokens} if window else {},
-                ),
-            )
-        elif not self.is_swa_enabled:
-            if allocator.available_size() < num_tokens:
-                self.evict(EvictParams(num_tokens=num_tokens))
+            reclaim_for_load_back(self, allocator, demand)
         else:
-            if allocator.full_attn_allocator.available_size() < num_tokens:
-                self.evict(EvictParams(num_tokens=num_tokens))
-            if allocator.swa_attn_allocator.available_size() < swa_tail_tokens:
-                self.evict(EvictParams(window_num_tokens={window: swa_tail_tokens}))
+            # Fixed pools need only the shortfall, not the entire retrieved span.
+            self.evict_for_alloc(demand)
         if not self.is_swa_enabled:
             return allocator.alloc(num_tokens)
 
