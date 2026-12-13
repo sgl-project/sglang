@@ -277,6 +277,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         ):
             self._processor = with_exact_gpu_image_preprocess(_processor)
 
+        # Qwen4VLProcessor expands the media placeholders of the ids it is given.
+        self._hf_processor_takes_input_ids = (
+            type(_processor).__name__ == "Qwen4VLProcessor"
+        )
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -1109,6 +1113,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 video_metadata=video_metadata,
                 do_sample_frames=False,
             )
+
+        if self._hf_processor_takes_input_ids and isinstance(
+            base_output.input_ids, list
+        ):
+            # Re-encoding the decoded prompt would turn control-token text in the
+            # messages into control ids; the processor prefers ids over the text.
+            processor_kwargs["input_ids"] = base_output.input_ids
 
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens, **processor_kwargs
