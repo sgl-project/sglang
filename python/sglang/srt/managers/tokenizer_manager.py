@@ -140,9 +140,12 @@ from sglang.srt.managers.io_struct import (
     ShutdownReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    TokenizerWorkerDeregistrationReq,
     TokenizerWorkerRegistrationReq,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
+    WeightDivergenceAckReq,
+    WeightDivergenceBroadcastReq,
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
@@ -370,6 +373,7 @@ class ReqState:
     # Held at generate_request's pause gate; an abort_all leaves it to run
     # after the pause.
     waiting_at_pause_gate: bool = False
+    cancel_undispatched: Optional[Callable[[], None]] = None
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
@@ -681,6 +685,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    tokenizer_ipc_name: Optional[str] = None
+    _weight_divergence_error: Optional[str] = None
+    _weight_divergence_epoch: int = 0
+    _paused_by_weight_divergence: bool = False
+    _unhealthy_by_weight_divergence: bool = False
+    _disk_weight_update_lock: Optional[asyncio.Lock] = None
+    _WEIGHT_DIVERGENCE_WAIT_TIMEOUT_S: float = 10.0
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -713,6 +724,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     @server_status.setter
     def server_status(self, value) -> None:
+        self._unhealthy_by_weight_divergence = False
         self._set_engine_state_field("_server_status", value)
 
     @property
@@ -1010,7 +1022,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def is_healthy(self) -> bool:
         """Return whether startup completed and the server is neither unhealthy nor shutting down."""
-        return not self.gracefully_exit and self.server_status == ServerStatus.Up
+        return (
+            not self.gracefully_exit
+            and self.server_status == ServerStatus.Up
+            and self._weight_divergence_error is None
+        )
 
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
@@ -1053,6 +1069,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Weight updates
         # The event to notify the weight sync is finished.
         self.model_update_lock = RWLock()
+        self._disk_weight_update_lock = asyncio.Lock()
         self.model_update_result: Optional[Awaitable[UpdateWeightFromDiskReqOutput]] = (
             None
         )
@@ -1183,6 +1200,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
         self._dispatch_to_scheduler(reg)
 
+    def deregister_from_router(self) -> None:
+        if self.tokenizer_ipc_name is None:
+            return
+        self._dispatch_to_scheduler(
+            TokenizerWorkerDeregistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
+        )
+
     def init_request_dispatcher(self):
         self._result_dispatcher = TypeBasedDispatcher(
             [
@@ -1200,6 +1224,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
+                (
+                    WeightDivergenceBroadcastReq,
+                    self._handle_weight_divergence_broadcast,
+                ),
             ]
         )
         self.init_communicators()
@@ -1289,6 +1317,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_routed_dp_rank(obj)
 
             async with self.model_update_lock.reader_lock:
+                if self._weight_divergence_error is not None:
+                    raise RuntimeError(self._weight_divergence_error)
                 await self._validate_and_resolve_lora(obj)
 
                 # Tokenize the request and send it to the scheduler
@@ -2706,8 +2736,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_embeds = []
         pending_handles = []
         dispatched = False
+        transports_cancelled = False
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
+
+        def cancel_transports():
+            nonlocal transports_cancelled
+            if transports_cancelled:
+                return
+            transports_cancelled = True
+            for pointer in pending_handles:
+                pointer.close_and_unlink()
+            self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
+            self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
+            self._cancel_cuda_ipc_features((tokenized_obj,))
 
         def mark_dispatched():
             nonlocal dispatched
@@ -2735,7 +2777,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
+            if self._weight_divergence_error is not None:
+                raise RuntimeError(self._weight_divergence_error)
             if state is not None:
+                if self.tokenizer_ipc_name is not None and (
+                    pending_handles
+                    or prepared_mm_items
+                    or prepared_embeds
+                    or tokenized_obj.mm_inputs is not None
+                ):
+                    state.cancel_undispatched = cancel_transports
                 # Counted as sent from here (``_dispatch_to_scheduler``).
                 self._release_unsent(state)
             send_future = self._dispatch_to_scheduler(tokenized_obj)
@@ -2752,11 +2803,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         finally:
             if not dispatched:
-                for pointer in pending_handles:
-                    pointer.close_and_unlink()
-                self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
-                self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
-                self._cancel_cuda_ipc_features((tokenized_obj,))
+                if state is not None:
+                    state.cancel_undispatched = None
+                cancel_transports()
 
     def _drop_aborted_before_dispatch(self, tokenized_objs):
         """Return *tokenized_objs* without the requests aborted before dispatch.
@@ -2915,10 +2964,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_mm_items = []
         prepared_embeds = []
         dispatched = False
+        transports_cancelled = False
         states = {
             tokenized_obj.rid: self.rid_to_state.get(tokenized_obj.rid)
             for tokenized_obj in tokenized_objs
         }
+
+        def cancel_transports():
+            nonlocal transports_cancelled
+            if transports_cancelled:
+                return
+            transports_cancelled = True
+            self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
+            self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
+            self._cancel_cuda_ipc_features(tokenized_objs)
 
         def mark_dispatched():
             nonlocal dispatched
@@ -2956,6 +3015,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
+            if self._weight_divergence_error is not None:
+                raise RuntimeError(self._weight_divergence_error)
+            if self.tokenizer_ipc_name is not None and (
+                prepared_mm_items
+                or prepared_embeds
+                or any(o.mm_inputs is not None for o in tokenized_objs)
+            ):
+                for tokenized_obj in tokenized_objs:
+                    state = states[tokenized_obj.rid]
+                    if state is not None:
+                        state.cancel_undispatched = cancel_transports
             # Counted as sent from here (``_dispatch_to_scheduler``).
             for state in states.values():
                 if state is not None:
@@ -2975,9 +3045,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         finally:
             if not dispatched:
-                self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
-                self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
-                self._cancel_cuda_ipc_features(tokenized_objs)
+                for state in states.values():
+                    if state is not None:
+                        state.cancel_undispatched = None
+                cancel_transports()
 
     def _coalesce_streaming_chunks(
         self,
@@ -3487,6 +3558,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         async with self.is_pause_cond:
+            self._paused_by_weight_divergence = False
             self.is_pause = True
             if obj.mode != "abort":
                 await self._async_dispatch_to_scheduler(obj)
@@ -3504,9 +3576,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        if self._weight_divergence_error is not None:
+            raise RuntimeError(self._weight_divergence_error)
         await self._refuse_continue_during_checkpoint()
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
+            if self._weight_divergence_error is not None:
+                raise RuntimeError(self._weight_divergence_error)
             return
 
         async with self.is_pause_cond:
@@ -3515,7 +3591,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.is_pause_cond.notify_all()
 
     async def _pause_continue_through_router(
-        self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
+        self,
+        obj: Union[
+            PauseGenerationReqInput,
+            ContinueGenerationReqInput,
+            WeightDivergenceBroadcastReq,
+        ],
+        timeout: Optional[float] = None,
     ):
         # A control request can reach a worker that has never served generation.
         # Its receive loop must consume the router's broadcast acknowledgement.
@@ -3530,7 +3612,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._pause_continue_waiters[control_id] = future
         try:
             self._dispatch_to_scheduler(dispatch_obj)
-            await future
+            if timeout is not None:
+                await asyncio.wait_for(future, timeout=timeout)
+            else:
+                await future
         finally:
             self._pause_continue_waiters.pop(control_id, None)
 
@@ -3543,8 +3628,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Apply pause/continue state under the condition lock."""
         async with self.is_pause_cond:
             if obj.is_pause:
+                self._paused_by_weight_divergence = False
                 self.is_pause = True
-            else:
+            elif self._weight_divergence_error is None:
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
@@ -3553,6 +3639,96 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             future = self._pause_continue_waiters.pop(obj.control_id, None)
             if future is not None and not future.done():
                 future.set_result(True)
+
+    def _apply_weight_divergence_local(
+        self,
+        error: Optional[str],
+        epoch: Optional[int] = None,
+        *,
+        bump_epoch: bool = True,
+    ) -> bool:
+        if epoch is not None:
+            if epoch < self._weight_divergence_epoch:
+                return False
+            self._weight_divergence_epoch = epoch
+        elif bump_epoch:
+            self._weight_divergence_epoch += 1
+        if error is not None:
+            self._weight_divergence_error = error
+            was_up = self.server_status == ServerStatus.Up
+            self._set_engine_state_field("_server_status", ServerStatus.UnHealthy)
+            if was_up:
+                self._unhealthy_by_weight_divergence = True
+            if not self.is_pause:
+                self._paused_by_weight_divergence = True
+                self.is_pause = True
+            return False
+        self._weight_divergence_error = None
+        if self._unhealthy_by_weight_divergence:
+            self._unhealthy_by_weight_divergence = False
+            if self.server_status == ServerStatus.UnHealthy:
+                self._set_engine_state_field("_server_status", ServerStatus.Up)
+        if self._paused_by_weight_divergence:
+            self._paused_by_weight_divergence = False
+            self.is_pause = False
+            return True
+        return False
+
+    async def _set_weight_divergence_state(
+        self,
+        error: Optional[str],
+        *,
+        update_id: Optional[str] = None,
+        expected_epoch: Optional[int] = None,
+    ) -> bool:
+        if self.tokenizer_ipc_name is None:
+            if (
+                error is None
+                and expected_epoch is not None
+                and self._weight_divergence_epoch != expected_epoch
+            ):
+                return False
+            return self._apply_weight_divergence_local(error)
+        if error is not None:
+            self._apply_weight_divergence_local(error, bump_epoch=False)
+        was_paused = self._paused_by_weight_divergence
+        try:
+            await self._pause_continue_through_router(
+                WeightDivergenceBroadcastReq(
+                    error=error,
+                    update_id=update_id,
+                    expected_epoch=expected_epoch,
+                ),
+                timeout=self._WEIGHT_DIVERGENCE_WAIT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out waiting for router weight divergence synchronization."
+            )
+        return was_paused and not self._paused_by_weight_divergence
+
+    def _handle_weight_divergence_broadcast(self, obj: WeightDivergenceBroadcastReq):
+        if obj.completed:
+            if obj.control_id is not None:
+                future = self._pause_continue_waiters.pop(obj.control_id, None)
+                if future is not None and not future.done():
+                    future.set_result(True)
+            return
+        unpaused = self._apply_weight_divergence_local(obj.error, epoch=obj.epoch)
+        if obj.control_id is not None and self.tokenizer_ipc_name is not None:
+            self._dispatch_to_scheduler(
+                WeightDivergenceAckReq(
+                    control_id=obj.control_id,
+                    worker_ipc_name=self.tokenizer_ipc_name,
+                )
+            )
+        if unpaused:
+            loop = asyncio.get_event_loop()
+            loop.create_task(self._notify_pause_waiters())
+
+    async def _notify_pause_waiters(self) -> None:
+        async with self.is_pause_cond:
+            self.is_pause_cond.notify_all()
 
     async def update_weights_from_disk(
         self,
@@ -3568,21 +3744,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if obj.abort_all_requests:
             self.abort_request(abort_all=True)
 
-        # Immediately update the weights if the engine is in paused state
-        async with self.is_pause_cond:
-            is_paused = self.is_pause
+        if self._disk_weight_update_lock is None:
+            self._disk_weight_update_lock = asyncio.Lock()
 
-        lock_context = (
-            self.model_update_lock.writer_lock if not is_paused else nullcontext()
-        )
-        async with lock_context:
-            (
-                success,
-                message,
-                num_paused_requests,
-            ) = await self._wait_for_model_update_from_disk(obj)
+        async with self._disk_weight_update_lock:
+            # Immediately update the weights if the engine is in paused state
+            async with self.is_pause_cond:
+                is_paused = self.is_pause
 
-        if success and obj.flush_cache and self.mm_processor is not None:
+            lock_context = (
+                self.model_update_lock.writer_lock if not is_paused else nullcontext()
+            )
+            async with lock_context:
+                (
+                    success,
+                    message,
+                    num_paused_requests,
+                    weights_changed,
+                    need_unpause_notify,
+                ) = await self._wait_for_model_update_from_disk(obj)
+
+            if need_unpause_notify:
+                await self._notify_pause_waiters()
+
+        if (
+            (success or weights_changed)
+            and obj.flush_cache
+            and self.mm_processor is not None
+        ):
             self.mm_processor.clear_preprocess_cache()
         if success and obj.weight_version is not None:
             self._update_weight_version_if_provided(obj.weight_version)
@@ -3645,27 +3834,85 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def _wait_for_model_update_from_disk(
         self, obj: UpdateWeightFromDiskReqInput
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[bool, str, Any, bool, bool]:
+        need_unpause_notify = False
+        observed_epoch = self._weight_divergence_epoch
+        update_id = uuid.uuid4().hex
+        dispatch_obj = copy.copy(obj)
+        dispatch_obj.rid = update_id
         expected_workers = self.elastic_worker_count
         self.model_update_expected_workers = expected_workers
         self.model_update_tmp = []
         self.model_update_result = asyncio.Future()
-        self._dispatch_to_scheduler(obj)
+        self._dispatch_to_scheduler(dispatch_obj)
         if expected_workers == 1:
             result = await self.model_update_result
-            if result.success:
-                self._update_model_path_info(obj.model_path, obj.load_format)
-            return result.success, result.message, result.num_paused_requests
+            all_success = result.success
+            all_message = result.message
+            all_paused_requests = result.num_paused_requests
+            weights_changed = result.weights_changed
+            agreed_state = (
+                result.model_path,
+                result.load_format,
+                result.weight_version,
+            )
         else:
             result = await self.model_update_result
-
-            all_success = all([r.success for r in result])
-            if all_success is True:
-                self._update_model_path_info(obj.model_path, obj.load_format)
-            all_message = [r.message for r in result]
-            all_message = " | ".join(all_message)
+            all_success = all(r.success for r in result)
+            all_message = " | ".join(r.message for r in result)
             all_paused_requests = [r.num_paused_requests for r in result]
-            return all_success, all_message, all_paused_requests
+            weights_changed = any(r.weights_changed for r in result)
+            states = {
+                (r.model_path, r.load_format, r.weight_version, r.weights_changed)
+                for r in result
+            }
+            if len(states) == 1:
+                model_path, load_format, weight_version, _ = next(iter(states))
+                agreed_state = (model_path, load_format, weight_version)
+            else:
+                agreed_state = None
+                all_success = False
+                weights_changed = True
+                all_message += (
+                    " | Workers diverged in served checkpoint or weight version "
+                    "after disk update; reload weights or restart before serving."
+                )
+                await self._set_weight_divergence_state(
+                    all_message, update_id=update_id
+                )
+
+        if agreed_state is not None:
+            if all_success and (
+                self._weight_divergence_error is not None
+                or self.tokenizer_ipc_name is not None
+            ):
+                need_unpause_notify = await self._set_weight_divergence_state(
+                    None,
+                    update_id=update_id,
+                    expected_epoch=observed_epoch,
+                )
+            model_path, load_format, weight_version = agreed_state
+            if model_path is not None and load_format is not None:
+                if (
+                    all_success
+                    or model_path != self.model_path
+                    or load_format != self.config_value("load_format")
+                ):
+                    self._update_model_path_info(model_path, load_format)
+            elif all_success:
+                self._update_model_path_info(obj.model_path, obj.load_format)
+            if weight_version is not None and not (
+                all_success and obj.weight_version is not None
+            ):
+                if weight_version != self.config_value("weight_version"):
+                    self._update_weight_version_if_provided(weight_version)
+        return (
+            all_success,
+            all_message,
+            all_paused_requests,
+            weights_changed,
+            need_unpause_notify,
+        )
 
     def configure_logging(self, obj: ConfigureLoggingReq):
         self.request_logger.configure(
@@ -3781,6 +4028,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # A late row of an aborted request whose rid was reused.
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
+            state.cancel_undispatched = None
 
             if (hook := self.canary_info_hook) is not None and isinstance(
                 recv_obj, (BatchStrOutput, BatchTokenIDOutput)
@@ -4782,6 +5030,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._dispatch_to_scheduler(ShutdownReq())
             wait_for_schedulers_to_exit()
         else:
+            self.deregister_from_router()
             logger.info(
                 "Drained. The process that launched the schedulers shuts them down."
             )
@@ -4819,6 +5068,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 recv_obj.rid,
             )
             return
+        cancel_undispatched = state.cancel_undispatched
+        state.cancel_undispatched = None
+        if recv_obj.undispatched and cancel_undispatched is not None:
+            cancel_undispatched()
         state.finished = True
         state.time_stats.set_finished_time()
 

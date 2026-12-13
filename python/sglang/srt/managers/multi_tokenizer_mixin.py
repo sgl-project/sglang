@@ -53,7 +53,11 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    TokenizerWorkerDeregistrationReq,
     TokenizerWorkerRegistrationReq,
+    UpdateWeightFromDiskReqInput,
+    WeightDivergenceAckReq,
+    WeightDivergenceBroadcastReq,
     async_sock_recv,
     async_sock_send,
     flatten_output_ids,
@@ -102,6 +106,11 @@ class SocketMapping:
         for socket in self._mapping.values():
             socket.close()
         self._mapping.clear()
+
+    def remove_socket(self, ipc_name: str) -> None:
+        socket = self._mapping.pop(ipc_name, None)
+        if socket is not None:
+            socket.close(linger=0)
 
     def _register_ipc_mapping(self, ipc_name: str, is_tokenizer: bool):
         type_str = "tokenizer" if is_tokenizer else "detokenizer"
@@ -410,6 +419,12 @@ class MultiTokenizerRouter:
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
 
+    _weight_divergence_error: Optional[str] = None
+    _weight_divergence_epoch: int = 0
+    _weight_divergence_seq: int = 0
+    _weight_update_seq: int = 0
+    _WEIGHT_DIVERGENCE_ACK_TIMEOUT_S: float = 5.0
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -477,6 +492,14 @@ class MultiTokenizerRouter:
 
         # Worker IPC names for pause/continue broadcasting
         self.all_worker_ipcs: set[str] = set()
+        self._weight_divergence_error: Optional[str] = None
+        self._weight_divergence_epoch: int = 0
+        self._weight_divergence_seq: int = 0
+        self._weight_update_seq: int = 0
+        self._weight_update_id_to_seq: Dict[str, int] = {}
+        self._weight_divergence_acks: Dict[
+            str, Tuple[Optional[str], set[str], Optional[asyncio.TimerHandle]]
+        ] = {}
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
@@ -510,6 +533,65 @@ class MultiTokenizerRouter:
         # Drain anything already queued before the fd was registered.
         self.load_snapshot_reader.poll()
 
+    def _send_to_worker(self, ipc_name: Optional[str], output: Any) -> bool:
+        if ipc_name is None:
+            return False
+        try:
+            self.socket_mapping.send_output(ipc_name, output)
+            return True
+        except (zmq.ZMQError, OSError):
+            logger.warning(f"Failed sending to tokenizer worker {ipc_name}; pruning.")
+            self._prune_worker_ipc(ipc_name)
+            return False
+
+    def _complete_weight_divergence_ack(self, control_id: str) -> None:
+        pending = self._weight_divergence_acks.pop(control_id, None)
+        if pending is None:
+            return
+        originator_ipc, _remaining, timer = pending
+        if timer is not None:
+            timer.cancel()
+        if originator_ipc is not None:
+            self._send_to_worker(
+                originator_ipc,
+                WeightDivergenceBroadcastReq(
+                    error=self._weight_divergence_error,
+                    control_id=control_id,
+                    completed=True,
+                    epoch=self._weight_divergence_epoch,
+                ),
+            )
+
+    def _prune_worker_ipc(self, ipc_name: str) -> None:
+        self.all_worker_ipcs.discard(ipc_name)
+        self.socket_mapping.remove_socket(ipc_name)
+        completed_ids = []
+        for control_id, (originator_ipc, remaining, timer) in list(
+            self._weight_divergence_acks.items()
+        ):
+            if originator_ipc == ipc_name:
+                self._weight_divergence_acks.pop(control_id, None)
+                if timer is not None:
+                    timer.cancel()
+                continue
+            remaining.discard(ipc_name)
+            if not remaining:
+                completed_ids.append(control_id)
+        for control_id in completed_ids:
+            self._complete_weight_divergence_ack(control_id)
+
+    def _expire_weight_divergence_ack(self, control_id: str) -> None:
+        pending = self._weight_divergence_acks.get(control_id)
+        if pending is None:
+            return
+        originator_ipc, remaining, _timer = pending
+        unresponsive = sorted(ipc for ipc in remaining if ipc != originator_ipc)
+        if unresponsive:
+            logger.warning(
+                f"Timed out waiting for weight divergence ack from workers {unresponsive}; releasing waiter."
+            )
+        self._complete_weight_divergence_ack(control_id)
+
     async def router_worker_obj(self):
         """Forward path: workers → scheduler, with pause/continue broadcast."""
         while True:
@@ -522,6 +604,144 @@ class MultiTokenizerRouter:
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
                     )
+                if self._weight_divergence_error is not None:
+                    self._send_to_worker(
+                        recv_obj.worker_ipc_name,
+                        WeightDivergenceBroadcastReq(
+                            error=self._weight_divergence_error,
+                            epoch=self._weight_divergence_epoch,
+                        ),
+                    )
+                continue
+
+            if isinstance(recv_obj, TokenizerWorkerDeregistrationReq):
+                self._prune_worker_ipc(recv_obj.worker_ipc_name)
+                continue
+
+            if isinstance(recv_obj, UpdateWeightFromDiskReqInput):
+                self._weight_update_seq += 1
+                if recv_obj.rid:
+                    self._weight_update_id_to_seq[recv_obj.rid] = (
+                        self._weight_update_seq
+                    )
+                    if len(self._weight_update_id_to_seq) > 1024:
+                        oldest_key = next(iter(self._weight_update_id_to_seq))
+                        self._weight_update_id_to_seq.pop(oldest_key, None)
+
+            if isinstance(recv_obj, WeightDivergenceBroadcastReq):
+                originator_ipc = recv_obj.http_worker_ipc
+                if originator_ipc is not None:
+                    self.all_worker_ipcs.add(originator_ipc)
+                update_seq = (
+                    self._weight_update_id_to_seq.pop(recv_obj.update_id, None)
+                    if recv_obj.update_id is not None
+                    else None
+                )
+                if recv_obj.error is None:
+                    if self._weight_divergence_error is None:
+                        if recv_obj.control_id is not None:
+                            self._send_to_worker(
+                                originator_ipc,
+                                WeightDivergenceBroadcastReq(
+                                    error=None,
+                                    control_id=recv_obj.control_id,
+                                    completed=True,
+                                    epoch=self._weight_divergence_epoch,
+                                ),
+                            )
+                        continue
+                    if update_seq is not None:
+                        stale = (
+                            update_seq <= self._weight_divergence_seq
+                            or update_seq < self._weight_update_seq
+                        )
+                    else:
+                        stale = (
+                            recv_obj.expected_epoch is not None
+                            and recv_obj.expected_epoch != self._weight_divergence_epoch
+                        )
+                    if stale:
+                        self._send_to_worker(
+                            originator_ipc,
+                            WeightDivergenceBroadcastReq(
+                                error=self._weight_divergence_error,
+                                epoch=self._weight_divergence_epoch,
+                            ),
+                        )
+                        if recv_obj.control_id is not None:
+                            self._send_to_worker(
+                                originator_ipc,
+                                WeightDivergenceBroadcastReq(
+                                    error=self._weight_divergence_error,
+                                    control_id=recv_obj.control_id,
+                                    completed=True,
+                                    epoch=self._weight_divergence_epoch,
+                                ),
+                            )
+                        continue
+                    self._weight_divergence_error = None
+                    self._weight_divergence_epoch += 1
+                else:
+                    seq = (
+                        update_seq
+                        if update_seq is not None
+                        else self._weight_update_seq
+                    )
+                    self._weight_divergence_seq = max(self._weight_divergence_seq, seq)
+                    self._weight_divergence_error = recv_obj.error
+                    self._weight_divergence_epoch += 1
+
+                targets = set(self.all_worker_ipcs)
+                if recv_obj.control_id is not None and targets:
+                    timer = asyncio.get_running_loop().call_later(
+                        self._WEIGHT_DIVERGENCE_ACK_TIMEOUT_S,
+                        self._expire_weight_divergence_ack,
+                        recv_obj.control_id,
+                    )
+                    self._weight_divergence_acks[recv_obj.control_id] = (
+                        originator_ipc,
+                        set(targets),
+                        timer,
+                    )
+                broadcast = WeightDivergenceBroadcastReq(
+                    error=self._weight_divergence_error,
+                    control_id=recv_obj.control_id,
+                    epoch=self._weight_divergence_epoch,
+                )
+                for ipc_name in list(targets):
+                    self._send_to_worker(ipc_name, broadcast)
+                continue
+
+            if isinstance(recv_obj, WeightDivergenceAckReq):
+                pending = self._weight_divergence_acks.get(recv_obj.control_id)
+                if pending is not None:
+                    _originator_ipc, remaining, _timer = pending
+                    remaining.discard(recv_obj.worker_ipc_name)
+                    if not remaining:
+                        self._complete_weight_divergence_ack(recv_obj.control_id)
+                continue
+
+            if (
+                isinstance(recv_obj, ContinueGenerationReqInput)
+                and self._weight_divergence_error is not None
+            ):
+                if recv_obj.http_worker_ipc is not None:
+                    self._send_to_worker(
+                        recv_obj.http_worker_ipc,
+                        WeightDivergenceBroadcastReq(
+                            error=self._weight_divergence_error,
+                            epoch=self._weight_divergence_epoch,
+                        ),
+                    )
+                    self._send_to_worker(
+                        recv_obj.http_worker_ipc,
+                        WeightDivergenceBroadcastReq(
+                            error=self._weight_divergence_error,
+                            control_id=recv_obj.control_id,
+                            completed=True,
+                            epoch=self._weight_divergence_epoch,
+                        ),
+                    )
                 continue
 
             if isinstance(
@@ -533,8 +753,8 @@ class MultiTokenizerRouter:
                     is_pause=is_pause,
                     control_id=recv_obj.control_id,
                 )
-                for ipc_name in self.all_worker_ipcs:
-                    self.socket_mapping.send_output(ipc_name, broadcast)
+                for ipc_name in list(self.all_worker_ipcs):
+                    self._send_to_worker(ipc_name, broadcast)
                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
                 # ranks internally). Skip for abort mode which drains via polling.
                 if not (
@@ -542,6 +762,29 @@ class MultiTokenizerRouter:
                     and recv_obj.mode == "abort"
                 ):
                     await async_sock_send(self.send_to_scheduler, recv_obj)
+                continue
+
+            if self._weight_divergence_error is not None and (
+                reqs := tokenized_requests(recv_obj)
+            ):
+                finished_reason = {
+                    "type": "abort",
+                    "message": self._weight_divergence_error,
+                    "status_code": 503,
+                }
+                for req in reqs:
+                    sent = self._send_to_worker(
+                        req.http_worker_ipc,
+                        AbortReq(
+                            rid=req.rid,
+                            abort_message=self._weight_divergence_error,
+                            finished_reason=finished_reason,
+                            http_worker_ipc=req.http_worker_ipc,
+                            undispatched=True,
+                        ),
+                    )
+                    if not sent:
+                        discard_shm_features(req)
                 continue
 
             if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
