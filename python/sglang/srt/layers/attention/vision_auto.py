@@ -54,6 +54,7 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionBackend,
     VisionAttentionMetadata,
     VisionFlashInferAttention,
+    VisionSdpaAttention,
     _get_cu_seqlens_for_shape,
     prepare_flashinfer_cudnn_vision_attention_metadata,
     resolve_precomputed_max_seqlen,
@@ -311,6 +312,11 @@ class VisionAutoAttention(nn.Module):
                 logger.debug("vision attention auto: %s unavailable (%s)", name, exc)
         # Layers with different successful constructors cannot share decisions.
         self._backend_names = tuple(sorted(self._backends))
+        # A flatten_batch SDPA asserts bsz == 1, so its callers send one image at a time.
+        self._one_image_per_call = (
+            isinstance(self._backends[incumbent], VisionSdpaAttention)
+            and self._flatten_batch
+        )
 
     def forward(
         self,
@@ -512,7 +518,8 @@ class VisionAutoAttention(nn.Module):
                 equal=equal,
             )
             if lengths is None or (
-                _physical_batch(call, self._flatten_batch) and not equal
+                _physical_batch(call, self._flatten_batch)
+                and not (equal and (len(lengths) == 1 or not self._one_image_per_call))
             ):
                 continue
             if not _fits(
@@ -775,13 +782,13 @@ def _note_lengths(call: dict, state: _LayerShapeState) -> None:
 
 
 def _physical_batch(call: dict, flatten_batch: bool) -> bool:
+    # Uniform offsets, implicit or cached, are bsz segments of seq_len in any layer.
     # An Idefics2 image can supply fresh offsets even for a batch of one.
     # Only cached offsets may use the dense FA2 path.
-    cu = call["cu_seqlens"]
-    return (
+    return _dense_batch(call) or (
         call["seq_len"] > 1
         and not flatten_batch
-        and (cu is None or cu.numel() == call["bsz"] + 1)
+        and call["cu_seqlens"].numel() == call["bsz"] + 1
     )
 
 
@@ -998,7 +1005,7 @@ def _software_stack() -> dict[str, str]:
     _, driver = cuda_driver.cuDriverGetVersion()
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     stack = {
-        "layout_version": "4",
+        "layout_version": "5",
         "gpu": properties.name,
         "sm": f"{properties.major}.{properties.minor}",
         "sms": str(properties.multi_processor_count),

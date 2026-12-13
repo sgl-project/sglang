@@ -551,6 +551,46 @@ def test_packed_video_only_budgets_a_mask_when_sdpa_needs_one(stubbed):
     )
 
 
+class _OneImageSdpa(vision.VisionSdpaAttention):
+    timing = _Stub.timing
+    first_ms = _Stub.first_ms
+    cost = staticmethod(_Stub.cost)
+    compile_ms = 0.0
+
+    def forward(self, q, k, v, bsz, **kwargs):
+        assert bsz == 1, "flatten_batch is True, bsz must be 1"
+        return q * 1.0
+
+
+@pytest.mark.parametrize("incumbent", ["default", "sdpa"])
+def test_implicit_offsets_probe_the_segments_kernels_resolve(
+    stubbed, monkeypatch, incumbent
+):
+    """Gemma 3 sends SigLIP one image at a time without offsets, so kernels split
+    a probe by bsz and seq_len. A 256x64 probe sent as one 16384-row sequence
+    with max_seqlen 64 left most of Triton's output unwritten. A flatten_batch
+    SDPA default takes one image per call, and its warmup must not batch them."""
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _OneImageSdpa)
+    monkeypatch.setattr(vision_auto, "_WARMUP_LAYOUTS", ((64, 256), (4096, 1)))
+    layer = vision_auto.VisionAutoAttention(
+        incumbent=incumbent,
+        head_dim=HEAD_DIM,
+        num_heads=HEADS,
+        num_kv_heads=HEADS,
+        flatten_batch=True,
+    )
+    call = _call([4096], bsz=1, seq_len=4096, cu_seqlens=None, forward_metadata=None)
+    layer.forward(**call, max_seqlen=None)
+    probes = [keywords for _, keywords in stubbed]
+    for probe in probes:
+        offsets = vision.resolve_seqlens(
+            probe["cu_seqlens"], probe["bsz"], probe["seq_len"], device="cpu"
+        )
+        assert int(offsets[-1]) == probe["q"].shape[0]
+        assert int(offsets.diff().max()) == probe["max_seqlen"]
+    assert any(probe["bsz"] > 1 for probe in probes) == (incumbent == "default")
+
+
 def test_physical_batches_keep_their_layout(stubbed):
     layer = _auto()
     call = _call([20, 20], bsz=2, seq_len=20)
