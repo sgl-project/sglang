@@ -18,9 +18,10 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 def _head_offsets(row_mask, DIM: tl.constexpr, BLOCK_DIM: tl.constexpr):
     # Only tl.arange needs padding. Keep the logical width for addressing K and V.
     cols = tl.arange(0, BLOCK_DIM)
-    if DIM == BLOCK_DIM:
-        return cols, row_mask[:, None]
-    return cols, row_mask[:, None] & (cols[None, :] < DIM)
+    mask = row_mask[:, None]
+    if DIM != BLOCK_DIM:
+        mask = mask & (cols[None, :] < DIM)
+    return cols, mask
 
 
 @triton.jit
