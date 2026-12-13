@@ -1096,6 +1096,48 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
         self.assertEqual(demand, 256)
 
 
+class TestWindowDemandOfAStreamingTurn(CustomTestCase):
+    def test_only_the_records_rows_past_its_cursor_count_as_held(self):
+        """REGRESSION: a streaming turn that shares no history leaves the
+        session's tree lock on the first turn's prompt, whose window stays
+        locked while the turn builds its own. Replayed on the real storage and
+        tree (page 1, window 31, a 300-token first turn decoding 5 tokens,
+        then a 600-token turn in 64-token chunks under overlap), the turn makes
+        154 window rows unavailable from its admission on: its 31-row window
+        beside the in-flight and the retiring chunk, less the 5 rows its record
+        held past its cursor. Credited with a whole window, admission
+        committed 130."""
+        demand = request_demand(
+            600,
+            5,
+            windows={"swa": 31},
+            page_size=1,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+            decode_retire_lag=1,
+            chunk_size=64,
+            cached_tokens=305,
+            credited_window_tokens={"swa": 5},
+        ).window_tokens["swa"]
+        self.assertGreaterEqual(demand, 154)
+        # Without a credit limit the cached prefix holds the whole window.
+        whole = dict(
+            windows={"swa": 31},
+            page_size=1,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+            decode_retire_lag=1,
+            chunk_size=64,
+            cached_tokens=305,
+        )
+        self.assertEqual(
+            request_demand(600, 5, **whole).window_tokens["swa"],
+            request_demand(
+                600, 5, credited_window_tokens={"swa": 305}, **whole
+            ).window_tokens["swa"],
+        )
+
+
 class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
     def test_no_prompt_lock_without_a_tree(self):
         """REGRESSION: a cache that shares no prefixes locks no prompt rows in
