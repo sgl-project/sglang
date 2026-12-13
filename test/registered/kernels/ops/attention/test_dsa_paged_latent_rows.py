@@ -60,7 +60,6 @@ def _sub_pool_decls(layers=LAYERS):
             qk_rope_head_dim=64,
             kv_cache_dtype=torch.float8_e4m3fn,
             row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656, scale_ue8m0=True),
-            layer_major=True,
         ),
         full_layer_parts=(
             FullLayerParts(
@@ -71,20 +70,22 @@ def _sub_pool_decls(layers=LAYERS):
     )
 
 
+def _plan(layers=LAYERS):
+    """The unified plan of ``layers`` sparse-attention layers: their full
+    sub-pool laid out layer by layer."""
+    return plan_kv_storage(
+        _sub_pool_decls(layers), page_size=PAGE, layer_major={"full"}
+    )
+
+
 def _sub_pool(layers=LAYERS):
-    return plan_kv_storage(_sub_pool_decls(layers), page_size=PAGE).owner()
+    return _plan(layers).owner()
 
 
-def _spec(layers=LAYERS):
-    return _sub_pool(layers).spec
-
-
-def _rows_views(spec, arena):
+def _rows_views(sub_pool, arena):
     """Per layer, the paged latent rows a layer-major view reads off the
     sub-pool's unit layout, over ``arena``."""
-    layout = plan_kv_storage(
-        _sub_pool_decls(spec.layer_num), page_size=PAGE
-    ).unit_layout(spec.name)
+    layout = sub_pool.layout
     rows = layout.rows(part=KV_PART, family="kv")
     return [
         rows_view(
@@ -92,15 +93,17 @@ def _rows_views(spec, arena):
             layout=layout,
             rows=rows,
             layer=layer,
-            pages=arena.extent_entries(spec.name) // PAGE,
+            pages=arena.extent_entries(sub_pool.name) // PAGE,
             dtype=torch.uint8,
         )
         for layer in rows.layer_ids
     ]
 
 
-def _arena(spec, pages=PAGES):
-    raw = torch.zeros(pages * spec.page_bytes(), dtype=torch.uint8, device="cuda")
+def _arena(sub_pool, pages=PAGES):
+    raw = torch.zeros(
+        pages * sub_pool.layout.page_bytes, dtype=torch.uint8, device="cuda"
+    )
     return SimpleNamespace(
         raw=raw,
         device=raw.device,
@@ -130,9 +133,9 @@ def _rows(paged, ids):
 
 class TestPagedWrites(CustomTestCase):
     def _check_paged_write(self, write):
-        spec = _spec()
-        arena = _arena(spec)
-        paged = _rows_views(spec, arena)[2]
+        sub_pool = _sub_pool()
+        arena = _arena(sub_pool)
+        paged = _rows_views(sub_pool, arena)[2]
         flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, with_sink=True)
         nope, rope = _packed_latents(300)
@@ -148,7 +151,7 @@ class TestPagedWrites(CustomTestCase):
         # ... and nothing else of the arena changed.
         rest = arena.raw.clone()
         rest_arena = SimpleNamespace(**{**vars(arena), "raw": rest})
-        rest_view = _rows_views(spec, rest_arena)[2]
+        rest_view = _rows_views(sub_pool, rest_arena)[2]
         rest_view[ids // PAGE, ids % PAGE, 0] = 0
         self.assertEqual(int(rest.count_nonzero()), 0)
 
@@ -187,8 +190,8 @@ class TestPagedWrites(CustomTestCase):
 
 class TestPagedGathers(CustomTestCase):
     def setUp(self):
-        spec = _spec()
-        self.paged = _rows_views(spec, _arena(spec))[1]
+        sub_pool = _sub_pool()
+        self.paged = _rows_views(sub_pool, _arena(sub_pool))[1]
         self.flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, seed=2)
         nope, rope = _packed_latents(300, seed=2)
@@ -266,8 +269,8 @@ def _decode_inputs(ids, rows=4, seed=3):
 @unittest.skipUnless(_FLASHMLA, "FlashMLA sparse decode needs SM90 or SM100")
 class TestFlashMLAPagedDecode(CustomTestCase):
     def test_paged_rows_match_static_rows(self):
-        spec = _spec()
-        paged = _rows_views(spec, _arena(spec))[3]
+        sub_pool = _sub_pool()
+        paged = _rows_views(sub_pool, _arena(sub_pool))[3]
         flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, seed=4)
         nope, rope = _packed_latents(300, seed=4)
@@ -417,7 +420,7 @@ class TestDecodeLaunchCounts(CustomTestCase):
         # the arena, views and router; layers reach their rows and keys
         # through the routed pool.
         setup_allocator_context()
-        plan = plan_kv_storage(_sub_pool_decls(), page_size=PAGE)
+        plan = _plan()
         sized = size_plan(
             plan,
             KVSizingInputs(

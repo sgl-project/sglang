@@ -5,11 +5,11 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     FlashInferGDNKernel,
 )
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
 
@@ -30,13 +30,13 @@ class TestFlashInferPostCaptureState(CustomTestCase):
             temporal_state_shape=(1, 128, 128),
             temporal_dtype=torch.float32,
         )
-        full_spec = MHASubPoolSpec(
-            name="full",
+        full_spec = token_sub_pool(
+            "full",
+            "down",
+            geometry=MHAGeometry(
+                head_num=1, head_dim=128, v_head_dim=128, kv_cache_dtype=torch.bfloat16
+            ),
             layer_num=1,
-            head_num=1,
-            head_dim=128,
-            store_dtype=torch.bfloat16,
-            grow_direction="down",
         )
         arena = arena_of(
             [state_spec, full_spec],

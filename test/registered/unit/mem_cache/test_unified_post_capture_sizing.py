@@ -24,6 +24,7 @@ must hand out exactly the capacity it would have had if it had been built at
 that size, without moving the tensor the graphs captured.
 """
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -31,7 +32,12 @@ from unittest.mock import patch
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime, WindowLifetime
+from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    FullLifetime,
+    StateLifetime,
+    WindowLifetime,
+)
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -514,9 +520,11 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     table[1] = live.int()
                     view = DraftMLAView(
                         arena=bundle.arena,
-                        host_spec=bundle.storage.plan.owner().spec,
+                        sub_pool="full",
                         layout=bundle.storage.plan.unit_layout("full"),
-                        owner=draft_owner(0),
+                        part=bundle.storage.plan.owner().part(
+                            KV_PART, owner=draft_owner(0)
+                        ),
                         layer_lanes={0: 0},
                     )
                     runner = RunnerIds(
@@ -887,9 +895,11 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     table[1:] = live.reshape(2, -1).int()
                     view = DraftMLAView(
                         arena=bundle.arena,
-                        host_spec=bundle.storage.plan.owner().spec,
+                        sub_pool="full",
                         layout=bundle.storage.plan.unit_layout("full"),
-                        owner=draft_owner(0),
+                        part=bundle.storage.plan.owner().part(
+                            KV_PART, owner=draft_owner(0)
+                        ),
                         layer_lanes={0: 0},
                     )
                     reader = RunnerIds(
@@ -1204,12 +1214,12 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         with torch.cuda.graph(graph):
             a.arena.raw[:1].fill_(7)
         # Only five state slots plus their minimum token demand fit now.
-        state_bytes = plan.sub_pool("mamba").spec.entry_bytes()
+        state_bytes = plan.sub_pool("mamba").layout.entry_bytes
         budget = (
             captured.fixed_bytes
             + plan.sink_bytes()
             + 5 * state_bytes
-            + 16 * plan.owner().spec.entry_bytes()
+            + 16 * plan.owner().layout.entry_bytes
         )
         final = size_plan(
             plan,
@@ -1514,12 +1524,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     ),
                 )
                 arena = bundle.arena
-                spec = bundle.storage.plan.owner().spec
+                layout = bundle.storage.plan.unit_layout("full")
                 view = DraftMHAView(
                     arena=arena,
-                    host_spec=spec,
-                    layout=bundle.storage.plan.unit_layout("full"),
-                    owner=draft_owner(0),
+                    sub_pool="full",
+                    layout=layout,
+                    part=bundle.storage.plan.owner().part(
+                        KV_PART, owner=draft_owner(0)
+                    ),
                     layer_lanes={0: 0, 1: 1},
                 )
                 arena.raw.fill_(11)
@@ -1547,10 +1559,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 torch.testing.assert_close(view.k_buffer[1][loc], k)
                 torch.testing.assert_close(view.v_buffer[1][loc], v)
                 changed = torch.zeros_like(arena.raw, dtype=torch.bool)
-                for part in region.parts(spec.draft_offset_in_entry()):
+                for family in ("k", "v"):
+                    rows = layout.rows(
+                        part=KV_PART, family=family, owner=draft_owner(0)
+                    )
+                    row_bytes = math.prod(rows.row_shape) * rows.dtype.itemsize
                     for row in (8, 13):
-                        lo = row * spec.entry_bytes() + part.layer_offset_bytes(1)
-                        changed[lo : lo + part.row_bytes()] = True
+                        lo = row * layout.entry_bytes + rows.layer_offsets[1]
+                        changed[lo : lo + row_bytes] = True
                 self.assertTrue(torch.equal(arena.raw[~changed], before[~changed]))
 
     def test_replicated_draft_graph_refreshes_after_owner_compaction(self):
@@ -1584,9 +1600,11 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 space = coords.space("full")
                 view = DraftMHAView(
                     arena=bundle.arena,
-                    host_spec=bundle.storage.plan.owner().spec,
+                    sub_pool="full",
                     layout=bundle.storage.plan.unit_layout("full"),
-                    owner=draft_owner(0),
+                    part=bundle.storage.plan.owner().part(
+                        KV_PART, owner=draft_owner(0)
+                    ),
                     layer_lanes={0: 0},
                 )
                 k = torch.arange(

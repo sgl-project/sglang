@@ -29,7 +29,8 @@ import torch
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
     unwrap_write_loc,
@@ -41,6 +42,7 @@ from sglang.test.unified_allocator_fixtures import (
     arena_of,
     build_test_unified_pools,
     setup_allocator_context,
+    token_sub_pool,
 )
 
 register_cpu_ci(est_time=24, suite="base-a-test-cpu")
@@ -84,34 +86,35 @@ def _batch(loc, physical=False):
 
 
 def _unified_mha_pool(ps=1):
-    full = MHASubPoolSpec(
-        name="full",
+    full = token_sub_pool(
+        "full",
+        "down",
+        geometry=MHAGeometry(
+            head_num=_H, head_dim=_D, v_head_dim=_D, kv_cache_dtype=_DTYPE
+        ),
         layer_num=_L,
-        head_num=_H,
-        head_dim=_D,
-        store_dtype=_DTYPE,
-        grow_direction="down",
     )
-    swa = MHASubPoolSpec(
-        name="swa",
+    swa = token_sub_pool(
+        "swa",
+        "up",
+        geometry=MHAGeometry(
+            head_num=_H, head_dim=_D, v_head_dim=_D, kv_cache_dtype=_DTYPE
+        ),
         layer_num=_L,
-        head_num=_H,
-        head_dim=_D,
-        store_dtype=_DTYPE,
-        grow_direction="up",
     )
     kv = arena_of(
-        total_bytes=full.entry_bytes() * 32 + swa.entry_bytes() * 16,
-        sub_pool_specs=[full, swa],
+        [full, swa],
+        total_bytes=full.layout.entry_bytes * 32 + swa.layout.entry_bytes * 16,
         device=_DEV,
         enable_memory_saver=False,
         page_size=ps,
     )
     return MHAView(
         arena=kv,
-        spec=kv.spec("full"),
+        sub_pool="full",
+        geometry=kv.sub_pool("full").parts[0].geometry,
         layout=kv.unit_layout("full"),
-        model_layer_ids=tuple(range(full.layer_num)),
+        model_layer_ids=tuple(range(len(full.layer_ids))),
         enable_alt_stream=False,
     )
 

@@ -408,7 +408,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
             eagle_draft_num_layers = kvc.spec_aux_config.eagle_draft_num_layers
-            fused_full_entry = kvc.planned_entry_bytes("full")
+            fused_full_entry = kvc.planned_entry_bytes().get("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
             elif (
@@ -503,7 +503,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
-            fused_full_entry = kvc.planned_entry_bytes("full")
+            fused_full_entry = kvc.planned_entry_bytes().get("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
             elif (
@@ -1128,11 +1128,11 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
-        self._fused_full_entry = kvc.planned_entry_bytes("full")
+        # The full and window entries come from one plan.
+        planned = kvc.planned_entry_bytes()
+        self._fused_full_entry = planned.get("full")
         window = kvc.target_window_sub_pool()
-        self._fused_swa_entry = (
-            None if window is None else kvc.planned_entry_bytes(window)
-        )
+        self._fused_swa_entry = None if window is None else planned.get(window)
         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
             self._draft_full_layers_num = 0
             self._draft_swa_layers_num = 0

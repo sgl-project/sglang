@@ -32,13 +32,14 @@ import torch
 
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec, MLAView
+from sglang.srt.mem_cache.kv.decl import MLAGeometry
+from sglang.srt.mem_cache.kv.layout.mla import MLAView
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.unit import flat_rows
-from sglang.srt.mem_cache.kv.plan import bind_rows
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 from sglang.srt.runtime_context import get_parallel
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 _DEV = "cpu"
 
@@ -56,14 +57,14 @@ _ENTRY = -(-(_L * _ROW) // ENTRY_ALIGN_BYTES) * ENTRY_ALIGN_BYTES
 _E_ELEMS = _ENTRY // _ITEM
 
 
-def _mla_spec(grow="down", layer_num=_L):
-    return MLASubPoolSpec(
-        name="full",
-        layer_num=layer_num,
-        kv_lora_rank=_LORA,
-        qk_rope_head_dim=_ROPE,
-        store_dtype=_DTYPE,
-        grow_direction=grow,
+_GEOMETRY = MLAGeometry(
+    kv_lora_rank=_LORA, qk_rope_head_dim=_ROPE, kv_cache_dtype=_DTYPE
+)
+
+
+def _mla(grow="down", layer_num=_L, page_size=1):
+    return token_sub_pool(
+        "full", grow, geometry=_GEOMETRY, layer_num=layer_num, page_size=page_size
     )
 
 
@@ -80,12 +81,14 @@ def _mamba_spec(grow="up", layer_num=2):
 
 
 def _make_unified(page_size=1, n_full_tokens=64, n_mamba_slots=8):
-    full = _mla_spec()
+    full = _mla()
     mamba = _mamba_spec()
-    total = full.entry_bytes() * n_full_tokens + mamba.entry_bytes() * n_mamba_slots
+    total = (
+        full.layout.entry_bytes * n_full_tokens + mamba.entry_bytes() * n_mamba_slots
+    )
     pool = arena_of(
+        [full, mamba],
         total_bytes=total,
-        sub_pool_specs=[full, mamba],
         device=_DEV,
         enable_memory_saver=False,
         page_size=page_size,
@@ -94,13 +97,9 @@ def _make_unified(page_size=1, n_full_tokens=64, n_mamba_slots=8):
 
 
 def _build_views(raw, ps, num_pages):
-    """Per layer, the latent rows a view reads off the spec's unit layout."""
-    layout = bind_rows(
-        _mla_spec().unit_layout(page_size=ps),
-        sub_pool="full",
-        target_layer_ids=lambda rows: tuple(range(_L)),
-        fused_draft=None,
-    )
+    """Per layer, the latent rows a view reads off the sub-pool's unit
+    layout."""
+    layout = _mla(page_size=ps).layout
     rows = layout.rows(part="kv", family="kv")
     return [
         flat_rows(raw=raw, layout=layout, rows=rows, layer=layer, pages=num_pages)
@@ -166,13 +165,10 @@ class TestUnifiedKVPoolMLA(unittest.TestCase):
     def test_reserved_floor_covers_page0_envelope(self):
         ps = 4
         pool, full, mamba = _make_unified(page_size=ps)
-        floor = max(
-            max(full.entry_bytes(), mamba.entry_bytes()), ps * full.entry_bytes()
-        )
-        for spec in (full, mamba):
-            self.assertGreaterEqual(
-                pool.first_entry(spec.name) * spec.entry_bytes(), floor
-            )
+        entries = {"full": full.layout.entry_bytes, "mamba": mamba.entry_bytes()}
+        floor = max(*entries.values(), ps * entries["full"])
+        for name, entry in entries.items():
+            self.assertGreaterEqual(pool.first_entry(name) * entry, floor)
 
 
 class TestMLAView(unittest.TestCase):
@@ -180,9 +176,10 @@ class TestMLAView(unittest.TestCase):
         pool, full, mamba = _make_unified(page_size=ps)
         kv_pool = MLAView(
             arena=pool,
-            spec=pool.spec("full"),
+            sub_pool="full",
             layout=pool.unit_layout("full"),
-            kv_cache_dtype=_DTYPE,
+            geometry=_GEOMETRY,
+            model_layer_ids=tuple(range(_L)),
         )
         return pool, kv_pool
 
@@ -192,7 +189,7 @@ class TestMLAView(unittest.TestCase):
         for ps in (1, 4):
             pool, kv_pool = self._make(ps=ps)
             num_pages = pool.num_entries("full") // ps
-            page_bytes = ps * pool.spec("full").entry_bytes()
+            page_bytes = ps * pool.unit_layout("full").entry_bytes
             env = pool.raw[: num_pages * page_bytes].view(num_pages, page_bytes)
             src_pages = torch.tensor([num_pages - 2, num_pages - 4, num_pages - 3])
             dst_pages = torch.tensor([2, 3, 5])

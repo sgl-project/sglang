@@ -1,21 +1,14 @@
-"""Token-major cache views over one raw byte buffer.
+"""Token-major alignment, and the Mamba state entry views of the static pool.
 
-Each token slot owns one ENTRY holding every layer's state at fixed offsets,
-and a page is ``page_size`` entries back to back:
-
-    entry bytes = [ K_0 | V_0 | K_1 | V_1 | ... ]  (MHA)
-                  [ lat_0 | lat_1 | ... ]           (MLA)
-    byte(t, part, l) = anchor + t * entry_bytes + part offset + l * layer stride
-
-so every per-layer view is ``(num_slots, *row_shape)`` with slot stride
-``entry_bytes``, indexed by the physical token id. The Mamba state
-(``build_mamba_entry_views``) uses the same per-slot entry. ``anchor_bytes``
-is the pool region's offset inside the raw buffer.
+A token-major unified entry holds every layer's rows of one token at fixed
+offsets, each row padded to ``ROW_ALIGN_BYTES`` and the entry to
+``ENTRY_ALIGN_BYTES`` (`kv/layout/unit.py`, `token_major`). The Mamba state
+(``build_mamba_entry_views``) lays one slot's layers out the same way;
+``anchor_bytes`` is the pool region's offset inside the raw buffer.
 """
 
 from typing import List, Optional, Sequence, Tuple
 
-import msgspec
 import torch
 
 ENTRY_ALIGN_BYTES = 32
@@ -57,116 +50,6 @@ def align_entry_bytes(num_bytes: int) -> int:
 def align_part_offset(num_bytes: int) -> int:
     """Round a part's byte offset inside the entry up to the row alignment."""
     return -(-num_bytes // ROW_ALIGN_BYTES) * ROW_ALIGN_BYTES
-
-
-class DensePart(msgspec.Struct, frozen=True, kw_only=True):
-    """One row family inside the entry: ``layer_num`` rows of ``row_shape``,
-    layer ``l`` at ``offset_bytes + l * layer_stride_bytes``."""
-
-    name: str
-    offset_bytes: int
-    layer_stride_bytes: int
-    layer_num: int
-    row_shape: Tuple[int, ...]
-    dtype: torch.dtype
-    layer_offsets: Optional[Tuple[int, ...]] = None
-
-    def row_bytes(self) -> int:
-        return _prod(self.row_shape) * self.dtype.itemsize
-
-    def layer_offset_bytes(self, layer: int) -> int:
-        if self.layer_offsets is not None:
-            return self.layer_offsets[layer]
-        return self.offset_bytes + layer * self.layer_stride_bytes
-
-
-class DenseEntryLayout(msgspec.Struct, frozen=True, kw_only=True):
-    """Byte layout of one slot's entry; ``entry_bytes`` is the slot stride of
-    every view built over it."""
-
-    entry_bytes: int
-    parts: Tuple[DensePart, ...]
-
-    def __post_init__(self):
-        self.validate()
-
-    def part(self, name: str) -> DensePart:
-        for p in self.parts:
-            if p.name == name:
-                return p
-        raise KeyError(f"no part {name!r} in {[p.name for p in self.parts]}")
-
-    def validate(self) -> None:
-        assert self.entry_bytes % ENTRY_ALIGN_BYTES == 0, (
-            f"entry_bytes={self.entry_bytes} is not a multiple of {ENTRY_ALIGN_BYTES}"
-        )
-        spans = []
-        for p in self.parts:
-            row = p.row_bytes()
-            assert (
-                p.offset_bytes % ROW_ALIGN_BYTES == 0
-                and p.layer_stride_bytes % ROW_ALIGN_BYTES == 0
-                and row % p.dtype.itemsize == 0
-            ), (
-                f"part {p.name!r}: offset {p.offset_bytes}, layer stride "
-                f"{p.layer_stride_bytes} must be {ROW_ALIGN_BYTES}-byte aligned; "
-                f"the {row}-byte payload must fit its dtype"
-            )
-            assert p.layer_offsets is None or len(p.layer_offsets) == p.layer_num
-            for l in range(p.layer_num):
-                lo = p.layer_offset_bytes(l)
-                assert lo % ROW_ALIGN_BYTES == 0
-                assert 0 <= lo and lo + row <= self.entry_bytes, (
-                    f"part {p.name!r} layer {l} spans [{lo}, {lo + row}) outside "
-                    f"the {self.entry_bytes}-byte entry"
-                )
-                spans.append((lo, lo + row, p.name, l))
-        spans.sort()
-        for a, b in zip(spans, spans[1:]):
-            assert a[1] <= b[0], (
-                f"parts overlap: {a[2]}[{a[3]}] [{a[0]}, {a[1]}) and "
-                f"{b[2]}[{b[3]}] [{b[0]}, {b[1]})"
-            )
-
-
-def build_dense_views(
-    raw: torch.Tensor,
-    *,
-    layout: DenseEntryLayout,
-    part_name: str,
-    num_slots: int,
-    anchor_bytes: int = 0,
-) -> List[torch.Tensor]:
-    """Per-layer views of one part: ``(num_slots, *row_shape)`` with slot
-    stride ``layout.entry_bytes``, indexed by the physical token id
-    (``paged_view`` regroups them by page).
-    """
-    part = layout.part(part_name)
-    itemsize = part.dtype.itemsize
-    assert layout.entry_bytes % itemsize == 0 and anchor_bytes % itemsize == 0, (
-        f"build_dense_views: entry {layout.entry_bytes} B and anchor "
-        f"{anchor_bytes} B must be multiples of the {part.dtype} itemsize"
-    )
-    end = anchor_bytes + num_slots * layout.entry_bytes
-    assert end <= raw.numel() * raw.itemsize, (
-        f"build_dense_views: {num_slots} slots of {layout.entry_bytes} B end at byte "
-        f"{end} but the raw buffer holds only {raw.numel() * raw.itemsize} bytes"
-    )
-    as_dtype_view = raw[: raw.numel() // itemsize * itemsize].view(part.dtype)
-    stride = (layout.entry_bytes // itemsize, *_contiguous_strides(part.row_shape))
-    views: List[torch.Tensor] = []
-    for layer in range(part.layer_num):
-        # Part offsets and layer strides are ROW_ALIGN_BYTES-aligned (validate()).
-        base_bytes = anchor_bytes + part.layer_offset_bytes(layer)
-        views.append(
-            torch.as_strided(
-                as_dtype_view,
-                size=(num_slots, *part.row_shape),
-                stride=stride,
-                storage_offset=base_bytes // itemsize,
-            )
-        )
-    return views
 
 
 def mamba_entry_bytes(

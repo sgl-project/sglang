@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
     FullLifetime,
     MHAGeometry,
     StateGeometry,
@@ -270,9 +271,12 @@ class TestDeclaredParts(CustomTestCase):
                     config = controller._generate_storage_config("ranked-model")
                 page = storage.host_layout("full").get_page_envelope_buffer()[1]
                 page.fill_(23)
-                entry = plan.owner().spec
-                rows = page.view(4, entry.entry_bytes())
-                rows[:, entry.draft_offset_in_entry() :] = 101 + rank
+                layout = plan.owner().layout
+                draft = min(
+                    t.layer_offsets[0] for t in layout.types if t.owner != "target"
+                )
+                rows = page.view(4, layout.entry_bytes)
+                rows[:, draft:] = 101 + rank
                 backend = HiCacheFile(config, file_path=directory)
                 if config.is_storage_writer:
                     self.assertTrue(backend.set("prefix-page", page))
@@ -763,8 +767,8 @@ class TestDeclaredParts(CustomTestCase):
         )
         self.assertGreaterEqual(
             sized.total_bytes,
-            cap * owner.spec.entry_bytes()
-            + sized.window_tokens * window.spec.entry_bytes(),
+            cap * owner.layout.entry_bytes
+            + sized.window_tokens * window.layout.entry_bytes,
         )
         self.assertGreater(sized.window_tokens, 0)
 
@@ -792,12 +796,13 @@ class TestDeclaredParts(CustomTestCase):
             ),
             page_size=4,
         )
-        spec = plan.owner().spec
+        owner = plan.owner()
         mla = MLAView(
             arena=storage.allocator.arena,
-            spec=spec,
-            layout=plan.unit_layout(spec.name),
-            kv_cache_dtype=torch.bfloat16,
+            sub_pool=owner.name,
+            layout=owner.layout,
+            geometry=owner.parts[0].geometry,
+            model_layer_ids=owner.layer_ids,
         )
         arena = storage.allocator.arena
         prefix = arena.raw.numel() // 2
@@ -1033,7 +1038,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized.fixed[0].bytes, expected_table)
         self.assertEqual(
             sized.units("mamba"),
-            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").spec.entry_bytes(),
+            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").layout.entry_bytes,
         )
         smaller = size_plan(
             plan, msgspec.structs.replace(inp, budget_bytes=700000), frozen=sized
@@ -1705,7 +1710,7 @@ class TestDeclaredParts(CustomTestCase):
         for part, tensor in zip(parts, info.extra_checkpoint_buffers):
             self.assertEqual(
                 tensor.stride(0) * tensor.itemsize,
-                plan.sub_pool("mamba").spec.entry_bytes(),
+                plan.sub_pool("mamba").layout.entry_bytes,
             )
 
     def test_draft_windows_allocate_and_retire_independently(self):
@@ -2863,11 +2868,11 @@ class TestDeclaredParts(CustomTestCase):
             floors = dict(sized.bs1_floor_terms)
             self.assertEqual(
                 floors["window_16_window_kv"],
-                20 * plan.sub_pool("window_16").spec.entry_bytes(),
+                20 * plan.sub_pool("window_16").layout.entry_bytes,
             )
             self.assertEqual(
                 floors["draft_swa_window_kv"],
-                (window + 4) * plan.sub_pool("draft_swa").spec.entry_bytes(),
+                (window + 4) * plan.sub_pool("draft_swa").layout.entry_bytes,
             )
 
     def test_storage_namespace_distinguishes_draft_weights_and_layout(self):
@@ -3183,14 +3188,18 @@ class TestDeclaredParts(CustomTestCase):
         host = alloc.views["full"]
         host.k_buffer[0].fill_(17)
         host.v_buffer[0].fill_(19)
+        owner = plan.owner()
         view = DraftMLAView(
             arena=alloc.arena,
-            host_spec=plan.owner().spec,
-            layout=plan.unit_layout(plan.owner().name),
-            owner=draft_owner(0),
+            sub_pool=owner.name,
+            layout=owner.layout,
+            part=owner.part(KV_PART, owner=draft_owner(0)),
             layer_lanes={0: 0, 1: 1},
         )
-        self.assertEqual(len(plan.owner().spec.draft_region.parts(0)), 1)
+        self.assertEqual(
+            [t.family for t in owner.layout.types if t.owner == draft_owner(0)],
+            ["kv"],
+        )
         for layer in (0, 1):
             data = torch.arange(64, dtype=torch.bfloat16).reshape(8, 1, 8) + layer
             view.set_kv_buffer(
@@ -3283,9 +3292,9 @@ class TestDeclaredParts(CustomTestCase):
                     )
                     draft_pool = DraftMHAView(
                         arena=alloc.arena,
-                        host_spec=plan.owner().spec,
-                        layout=plan.unit_layout(plan.owner().name),
-                        owner=draft_owner(0),
+                        sub_pool=plan.owner().name,
+                        layout=plan.owner().layout,
+                        part=plan.owner().part(KV_PART, owner=draft_owner(0)),
                         layer_lanes={0: 0},
                     )
                     draft = RunnerIds(
@@ -3445,14 +3454,14 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 captured = size_plan(plan, inp)
                 self.assertEqual(captured.max_running_requests, 10)
-                state_bytes = plan.sub_pool("mamba").spec.entry_bytes()
+                state_bytes = plan.sub_pool("mamba").layout.entry_bytes
                 budget = (
                     captured.fixed_bytes
                     + plan.sink_bytes()
                     + 5 * state_bytes
                     # Each running request's verify scratch entry.
                     + 5 * sum(r.spec.entry_bytes() for r in plan.requests())
-                    + 16 * plan.owner().spec.entry_bytes()
+                    + 16 * plan.owner().layout.entry_bytes
                 )
                 smaller = msgspec.structs.replace(inp, budget_bytes=budget)
                 sized = size_plan(plan, smaller, frozen=captured)
@@ -3604,7 +3613,7 @@ class TestDeclaredParts(CustomTestCase):
                 self.assertEqual(sized.max_running_requests, min(8, 10 // slots))
                 self.assertEqual(
                     dict(sized.bs1_floor_terms)["mamba_bs1_state_slots"],
-                    slots * plan.sub_pool("mamba").spec.entry_bytes(),
+                    slots * plan.sub_pool("mamba").layout.entry_bytes,
                 )
                 storage = build_kv_storage(
                     plan,

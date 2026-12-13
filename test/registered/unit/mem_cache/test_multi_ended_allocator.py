@@ -65,7 +65,7 @@ from sglang.srt.mem_cache.kv.alloc.band import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW, TreeSlot
 from sglang.srt.mem_cache.prefill_budget import estimate_swa_kv_tokens
@@ -82,18 +82,22 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.token_demand import demand_windows, token_demand
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 _DEV = "cpu"
 
 
-def _make_mha_spec(name, grow, layer_num=2, head_num=2, head_dim=4):
-    return MHASubPoolSpec(
-        name=name,
+def _make_mha_sub_pool(name, grow, layer_num=2, head_num=2, head_dim=4):
+    return token_sub_pool(
+        name,
+        grow,
+        geometry=MHAGeometry(
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            kv_cache_dtype=torch.float16,
+        ),
         layer_num=layer_num,
-        head_num=head_num,
-        head_dim=head_dim,
-        store_dtype=torch.float16,
-        grow_direction=grow,
     )
 
 
@@ -135,31 +139,25 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
     def test_min_slot_index_and_disjoint_bytes(self):
-        full = _make_mha_spec("full", "up", layer_num=4)
+        full = _make_mha_sub_pool("full", "up", layer_num=4)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        entry_max = max(full.entry_bytes(), mamba.entry_bytes())
-        total = full.entry_bytes() * 64 + mamba.entry_bytes() * 16
+        entry_max = max(full.layout.entry_bytes, mamba.entry_bytes())
+        total = full.layout.entry_bytes * 64 + mamba.entry_bytes() * 16
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, mamba], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
-        for s in (full, mamba):
-            min_idx = pool.first_entry(s.name)
+        for name in ("full", "mamba"):
+            min_idx = pool.first_entry(name)
             # real data of every pool begins at bytes >= entry_max
-            self.assertGreaterEqual(min_idx * s.entry_bytes(), entry_max)
-            self.assertGreater(pool.num_entries(s.name), min_idx)
+            self.assertGreaterEqual(min_idx * pool.band(name).entry_bytes, entry_max)
+            self.assertGreater(pool.num_entries(name), min_idx)
 
     def test_mha_view_roundtrip(self):
-        full = _make_mha_spec("full", "up", layer_num=3, head_num=2, head_dim=4)
-        swa = _make_mha_spec("swa", "down", layer_num=2, head_num=2, head_dim=4)
-        total = full.entry_bytes() * 32 + swa.entry_bytes() * 32
+        full = _make_mha_sub_pool("full", "up", layer_num=3, head_num=2, head_dim=4)
+        swa = _make_mha_sub_pool("swa", "down", layer_num=2, head_num=2, head_dim=4)
+        total = full.layout.entry_bytes * 32 + swa.layout.entry_bytes * 32
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, swa],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, swa], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
         k_full, v_full = (pool.view_rows("full", family) for family in ("k", "v"))
         k_swa, v_swa = (pool.view_rows("swa", family) for family in ("k", "v"))
@@ -182,14 +180,11 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
         self.assertFalse(torch.all(k_full[0][6] == float(1)))
 
     def test_mamba_view_shapes(self):
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=3)
-        total = full.entry_bytes() * 16 + mamba.entry_bytes() * 8
+        total = full.layout.entry_bytes * 16 + mamba.entry_bytes() * 8
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, mamba], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
         conv_views, temporal_view = pool.spec("mamba").views(pool)
         max_slots = pool.num_entries("mamba")
@@ -211,14 +206,13 @@ class TestBand(unittest.TestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
     def _build_pair(self, n_full_slots=64, n_mamba_slots=16):
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        total = (
+            full.layout.entry_bytes * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        )
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, mamba], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
         full_kv = FakeKVCache(pool, "full")
         mamba_kv = FakeKVCache(pool, "mamba")
@@ -357,14 +351,13 @@ class TestBand(unittest.TestCase):
     def _build_lazy_full(self, n_full_slots=64, n_mamba_slots=16, move_cap=2):
         """A lazy-compaction 'full' (grow-up) allocator + its peer, with a
         small per-call move cap so every flush is partial."""
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        total = (
+            full.layout.entry_bytes * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        )
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, mamba], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
         full_kv = FakeKVCache(pool, "full")
         mamba_kv = FakeKVCache(pool, "mamba")
@@ -1440,30 +1433,30 @@ class TestPagedBand(unittest.TestCase):
     def test_paged_swa_joint_byte_budget(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 
-        full_spec = MHASubPoolSpec(
-            name="full",
+        full_spec = token_sub_pool(
+            "full",
+            "up",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
         )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
+        swa_spec = token_sub_pool(
+            "swa",
+            "down",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
         )
         n_full_pages, n_swa_pages = 8, 8
         total = (
-            n_full_pages * self.PAGE_SIZE * full_spec.entry_bytes()
-            + n_swa_pages * self.PAGE_SIZE * swa_spec.entry_bytes()
+            n_full_pages * self.PAGE_SIZE * full_spec.layout.entry_bytes
+            + n_swa_pages * self.PAGE_SIZE * swa_spec.layout.entry_bytes
         )
         pool = arena_of(
+            [full_spec, swa_spec],
             total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PAGE_SIZE,
@@ -1654,31 +1647,31 @@ class TestPagedBand(unittest.TestCase):
     def test_paged_pool_translate_helper_returns_physical_tokens(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 
-        full_spec = MHASubPoolSpec(
-            name="full",
+        full_spec = token_sub_pool(
+            "full",
+            "up",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
         )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
+        swa_spec = token_sub_pool(
+            "swa",
+            "down",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
         )
         PS = self.PAGE_SIZE
         n_pages = 8
         total = (
-            n_pages * PS * full_spec.entry_bytes()
-            + n_pages * PS * swa_spec.entry_bytes()
+            n_pages * PS * full_spec.layout.entry_bytes
+            + n_pages * PS * swa_spec.layout.entry_bytes
         )
         pool = arena_of(
+            [full_spec, swa_spec],
             total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
             device=_DEV,
             enable_memory_saver=False,
             page_size=PS,
@@ -1746,14 +1739,13 @@ class TestLazyCompaction(unittest.TestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
     def _make_full(self, *, lazy: bool, n_full_slots=64, n_mamba_slots=16):
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        total = (
+            full.layout.entry_bytes * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        )
         pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+            [full, mamba], total_bytes=total, device=_DEV, enable_memory_saver=False
         )
         full_kv = FakeKVCache(pool, "full")
         mamba_kv = FakeKVCache(pool, "mamba")
@@ -1931,12 +1923,14 @@ class TestO3FusedAllocBind(unittest.TestCase):
         n_mamba_slots: int = 16,
         page_size: int = 1,
     ):
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        total = (
+            full.layout.entry_bytes * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+        )
         pool = arena_of(
+            [full, mamba],
             total_bytes=total,
-            sub_pool_specs=[full, mamba],
             device="cuda",
             enable_memory_saver=False,
             page_size=page_size,
@@ -2024,27 +2018,29 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
     SWA_L = 2
 
     def _build(self):
-        full_spec = MHASubPoolSpec(
-            name="full",
+        full_spec = token_sub_pool(
+            "full",
+            "up",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=self.FULL_L,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="up",
         )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
+        swa_spec = token_sub_pool(
+            "swa",
+            "down",
+            geometry=MHAGeometry(
+                head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+            ),
             layer_num=self.SWA_L,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.float16,
-            grow_direction="down",
         )
         n_full, n_swa = 64, 32  # tokens = 16 / 8 pages at PS=4
-        total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
+        total = (
+            n_full * full_spec.layout.entry_bytes + n_swa * swa_spec.layout.entry_bytes
+        )
         pool = arena_of(
+            [full_spec, swa_spec],
             total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
             device=_DEV,
             enable_memory_saver=False,
             page_size=self.PS,
@@ -2136,16 +2132,16 @@ class TestFloatBand(CustomTestCase):
 
     def _build_tri(self, n_state=8, n_float=32, n_full=32, device=_DEV):
         state = _make_mamba_spec("state", "up", layer_num=2)
-        fl = _make_mha_spec("swa", "float", layer_num=2)
-        full = _make_mha_spec("full", "down", layer_num=2)
+        fl = _make_mha_sub_pool("swa", "float", layer_num=2)
+        full = _make_mha_sub_pool("full", "down", layer_num=2)
         total = (
             state.entry_bytes() * n_state
-            + fl.entry_bytes() * n_float
-            + full.entry_bytes() * n_full
+            + fl.layout.entry_bytes * n_float
+            + full.layout.entry_bytes * n_full
         )
         pool = arena_of(
+            [full, fl, state],
             total_bytes=total,
-            sub_pool_specs=[full, fl, state],
             device=device,
             enable_memory_saver=False,
         )
@@ -2404,11 +2400,12 @@ class TestDcpWidening(unittest.TestCase):
 
     def _build_pair(self, *, page_size, n_full_slots=64):
         """(full, mamba) as the composite wires them: only full shards."""
-        full = _make_mha_spec("full", "up", layer_num=2)
+        full = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba = _make_mamba_spec("mamba", "down", layer_num=2)
         pool = arena_of(
-            total_bytes=full.entry_bytes() * n_full_slots + mamba.entry_bytes() * 16,
-            sub_pool_specs=[full, mamba],
+            [full, mamba],
+            total_bytes=full.layout.entry_bytes * n_full_slots
+            + mamba.entry_bytes() * 16,
             device=_DEV,
             enable_memory_saver=False,
             page_size=page_size,
@@ -2504,12 +2501,12 @@ class TestDcpWidening(unittest.TestCase):
     def _build_composite(self, *, page_size, lazy_compaction=True):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 
-        full_spec = _make_mha_spec("full", "up", layer_num=2)
+        full_spec = _make_mha_sub_pool("full", "up", layer_num=2)
         mamba_spec = _make_mamba_spec("mamba", "down", layer_num=2)
         pool = arena_of(
-            total_bytes=16 * page_size * full_spec.entry_bytes()
+            [full_spec, mamba_spec],
+            total_bytes=16 * page_size * full_spec.layout.entry_bytes
             + 8 * mamba_spec.entry_bytes(),
-            sub_pool_specs=[full_spec, mamba_spec],
             device=_DEV,
             enable_memory_saver=False,
             page_size=page_size,

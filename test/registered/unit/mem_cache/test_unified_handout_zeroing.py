@@ -16,8 +16,9 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec, MLAView
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.kv.layout.mla import MLAView
 from sglang.srt.mem_cache.kv.layout.state import (
     DraftStateView,
     MambaSubPoolSpec,
@@ -31,7 +32,10 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import build_test_unified_pools
+from sglang.test.unified_allocator_fixtures import (
+    build_test_unified_pools,
+    token_sub_pool,
+)
 
 BF16_NAN = 0x7FC1  # LE bf16 NaN bit pattern, as SGLANG_DEBUG_POISON_POOL fills
 
@@ -42,13 +46,13 @@ def _build(device, page_size=1):
     Mirrors the unified pool builder's full + state stack just enough for the
     allocator hand-out path (the piece under test)."""
     layer_num = 2
-    full_spec = MLASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "up",
+        geometry=MLAGeometry(
+            kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=layer_num,
-        grow_direction="up",
-        kv_lora_rank=16,
-        qk_rope_head_dim=8,
-        store_dtype=torch.bfloat16,
     )
     mamba_spec = MambaSubPoolSpec(
         name="mamba",
@@ -59,19 +63,20 @@ def _build(device, page_size=1):
         temporal_state_shape=(2, 4, 4),
         temporal_dtype=torch.float32,
     )
-    total_bytes = 4096 * full_spec.entry_bytes()
+    total_bytes = 4096 * full_spec.layout.entry_bytes
     buf = arena_of(
+        [full_spec, mamba_spec],
         total_bytes=total_bytes,
-        sub_pool_specs=[full_spec, mamba_spec],
         device=device,
         enable_memory_saver=False,
         page_size=page_size,
     )
     kvcache = MLAView(
         arena=buf,
-        spec=buf.spec("full"),
+        sub_pool="full",
+        geometry=buf.sub_pool("full").parts[0].geometry,
         layout=buf.unit_layout("full"),
-        kv_cache_dtype=torch.bfloat16,
+        model_layer_ids=buf.sub_pool("full").layer_ids,
     )
     allocator = Band(
         arena=buf,
@@ -86,13 +91,13 @@ def _build(device, page_size=1):
 def _build_mha(device, page_size=8):
     """The same pool with an MHA full side, as a GDN hybrid (Qwen3.5) builds it:
     its mamba neighbour's fp32 state shares the bytes the KV pages reuse."""
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "up",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        grow_direction="up",
-        head_num=2,
-        head_dim=8,
-        store_dtype=torch.bfloat16,
     )
     mamba_spec = MambaSubPoolSpec(
         name="mamba",
@@ -104,17 +109,18 @@ def _build_mha(device, page_size=8):
         temporal_dtype=torch.float32,
     )
     buf = arena_of(
-        total_bytes=4096 * full_spec.entry_bytes(),
-        sub_pool_specs=[full_spec, mamba_spec],
+        [full_spec, mamba_spec],
+        total_bytes=4096 * full_spec.layout.entry_bytes,
         device=device,
         enable_memory_saver=False,
         page_size=page_size,
     )
     kvcache = MHAView(
         arena=buf,
-        spec=buf.spec("full"),
+        sub_pool="full",
+        geometry=buf.sub_pool("full").parts[0].geometry,
         layout=buf.unit_layout("full"),
-        model_layer_ids=tuple(range(buf.spec("full").layer_num)),
+        model_layer_ids=buf.sub_pool("full").layer_ids,
     )
     allocator = Band(
         arena=buf,
@@ -129,21 +135,21 @@ def _build_mha(device, page_size=8):
 def _build_tri(device, page_size=4):
     """A tri-pool, [mamba (up) | swa (float) | full (down)], with MHA pools on
     both KV sides, as a mamba + sliding-window hybrid builds it."""
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "down",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        grow_direction="down",
-        head_num=2,
-        head_dim=8,
-        store_dtype=torch.bfloat16,
     )
-    swa_spec = MHASubPoolSpec(
-        name="swa",
+    swa_spec = token_sub_pool(
+        "swa",
+        "float",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        grow_direction="float",
-        head_num=2,
-        head_dim=8,
-        store_dtype=torch.bfloat16,
     )
     mamba_spec = MambaSubPoolSpec(
         name="mamba",
@@ -156,10 +162,10 @@ def _build_tri(device, page_size=4):
     )
     n_full, n_swa = 256, 128
     buf = arena_of(
-        total_bytes=n_full * full_spec.entry_bytes()
-        + n_swa * swa_spec.entry_bytes()
+        [full_spec, swa_spec, mamba_spec],
+        total_bytes=n_full * full_spec.layout.entry_bytes
+        + n_swa * swa_spec.layout.entry_bytes
         + 16 * mamba_spec.entry_bytes(),
-        sub_pool_specs=[full_spec, swa_spec, mamba_spec],
         device=device,
         enable_memory_saver=False,
         page_size=page_size,
@@ -167,15 +173,17 @@ def _build_tri(device, page_size=4):
     kvcache = SimpleNamespace(
         full_kv_pool=MHAView(
             arena=buf,
-            spec=buf.spec("full"),
+            sub_pool="full",
+            geometry=buf.sub_pool("full").parts[0].geometry,
             layout=buf.unit_layout("full"),
-            model_layer_ids=tuple(range(buf.spec("full").layer_num)),
+            model_layer_ids=buf.sub_pool("full").layer_ids,
         ),
         swa_kv_pool=MHAView(
             arena=buf,
-            spec=buf.spec("swa"),
+            sub_pool="swa",
+            geometry=buf.sub_pool("swa").parts[0].geometry,
             layout=buf.unit_layout("swa"),
-            model_layer_ids=tuple(range(buf.spec("swa").layer_num)),
+            model_layer_ids=buf.sub_pool("swa").layer_ids,
         ),
         attach_allocators=lambda **_: None,
     )
@@ -392,13 +400,13 @@ def _build_state_attn(device):
     """[mamba (up) | full (down)]: an FP32 state band beside a BF16 MHA band
     that zeroes its pages on hand-out, so the attention band can grow into
     bytes a state slot held."""
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "down",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        grow_direction="down",
-        head_num=2,
-        head_dim=8,
-        store_dtype=torch.bfloat16,
     )
     mamba_spec = MambaSubPoolSpec(
         name="mamba",
@@ -411,8 +419,8 @@ def _build_state_attn(device):
     )
     roles = ChainRoles(owner="full", state="mamba")
     buf = arena_of(
-        total_bytes=16 * full_spec.entry_bytes() + 4 * mamba_spec.entry_bytes(),
-        sub_pool_specs=[full_spec, mamba_spec],
+        [full_spec, mamba_spec],
+        total_bytes=16 * full_spec.layout.entry_bytes + 4 * mamba_spec.entry_bytes(),
         device=device,
         enable_memory_saver=False,
         page_size=1,
@@ -420,9 +428,10 @@ def _build_state_attn(device):
     kvcache = SimpleNamespace(
         full_kv_pool=MHAView(
             arena=buf,
-            spec=buf.spec("full"),
+            sub_pool="full",
+            geometry=buf.sub_pool("full").parts[0].geometry,
             layout=buf.unit_layout("full"),
-            model_layer_ids=tuple(range(full_spec.layer_num)),
+            model_layer_ids=tuple(range(len(full_spec.layer_ids))),
         ),
         attach_allocators=lambda **_: None,
     )
@@ -641,13 +650,13 @@ def _build_fused_state(device):
             temporal_dtype=torch.float32,
         ),
     )
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "down",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        head_num=2,
-        head_dim=4,
-        store_dtype=torch.bfloat16,
-        grow_direction="down",
     )
     mamba_spec = MambaSubPoolSpec(
         name="mamba",
@@ -661,7 +670,7 @@ def _build_fused_state(device):
     )
     arena = arena_of(
         [full_spec, mamba_spec],
-        total_bytes=4 * full_spec.entry_bytes() + 8 * mamba_spec.entry_bytes(),
+        total_bytes=4 * full_spec.layout.entry_bytes + 8 * mamba_spec.entry_bytes(),
         device=device,
         fused_draft=FusedDraftPlacement.from_counts(
             counts={"mamba": [1]}, regions={"mamba": region}

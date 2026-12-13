@@ -34,7 +34,12 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    MHAGeometry,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -667,16 +672,18 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
                     arena=bundle.arena,
-                    host_spec=bundle.storage.plan.sub_pool(host).spec,
+                    sub_pool=host,
                     layout=bundle.storage.plan.unit_layout(host),
-                    owner=draft_owner(0),
+                    part=bundle.storage.plan.sub_pool(host).part(
+                        KV_PART, owner=draft_owner(0)
+                    ),
                     layer_lanes={0: 0},
                 )
                 validate_fused_hicache_draft(draft_device_pools=(draft,))
                 layout = bundle.storage.host_layout(host)
                 self.assertEqual(
                     layout.get_page_envelope_buffer().shape[1],
-                    bundle.storage.plan.sub_pool(host).spec.entry_bytes()
+                    bundle.storage.plan.sub_pool(host).layout.entry_bytes
                     * bundle.token_to_kv_pool.page_size,
                 )
 
@@ -854,9 +861,11 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         bundle = _build_unified_swa_pool(fused_draft=placement)
         draft = DraftMHAView(
             arena=bundle.arena,
-            host_spec=bundle.storage.plan.sub_pool("full").spec,
+            sub_pool="full",
             layout=bundle.storage.plan.unit_layout("full"),
-            owner=draft_owner(0),
+            part=bundle.storage.plan.sub_pool("full").part(
+                KV_PART, owner=draft_owner(0)
+            ),
             layer_lanes={0: 0},
         )
         (info,) = draft.get_device_pool_infos()

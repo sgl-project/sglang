@@ -117,6 +117,10 @@ class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     is_mxfp8: bool = False
     part_name: ClassVar[str] = KV_PART
 
+    def __post_init__(self):
+        if min(self.head_num, self.head_dim, self.v_head_dim) <= 0:
+            raise ValueError(f"K/V rows need positive heads and widths; got {self}")
+
     def families(self) -> Tuple[RowFamily, ...]:
         """K and V rows, whose readers take regions starting on 16 B; MXFP8
         adds a block scale row each, one exponent byte per 32 values."""
@@ -166,17 +170,21 @@ class MLARowFormat(msgspec.Struct, frozen=True, kw_only=True):
 
 class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     """One latent row per token per layer. ``row_format`` stores rows in another
-    format than the cache dtype's (None: plain rows). ``layer_major`` lays each
-    page out layer by layer -- a layer's rows of the page contiguous, a row
-    apart -- for readers that want a row-sized token stride within a page and
-    address pages by the page's stride; otherwise rows are token-major."""
+    format than the cache dtype's (None: plain rows). The RoPE part may be
+    empty; which widths and formats a view reads is `latent_rows_refusal`."""
 
     kv_lora_rank: int
     qk_rope_head_dim: int
     kv_cache_dtype: torch.dtype
     row_format: Optional[MLARowFormat] = None
-    layer_major: bool = False
     part_name: ClassVar[str] = KV_PART
+
+    def __post_init__(self):
+        if self.kv_lora_rank <= 0 or self.qk_rope_head_dim < 0:
+            raise ValueError(
+                "latent rows need a positive latent width and a nonnegative "
+                f"RoPE width; got {self}"
+            )
 
     def row_bytes(self) -> int:
         if self.row_format is not None:
@@ -202,6 +210,76 @@ class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
                 start_align=16,
             ),
         )
+
+
+def latent_rows_refusal(geometry: MLAGeometry, *, layer_major: bool) -> Optional[str]:
+    """Why no view reads ``geometry``'s latent rows from a layer-major page
+    (``layer_major``) or from token entries, or None: the one check of the
+    planner and the views. A layer-major page's view (`LayerMajorMLAView`)
+    reads rows stored in the `fp8_ds_mla` format, with or without a RoPE part
+    (FlashMLA reads a zero width as `V32_NO_ROPE`). The views of token
+    entries (`MLAView`, `DraftMLAView`) read plain rows and write and read
+    their RoPE part apart, so it must hold values."""
+    row_format = geometry.row_format
+    if layer_major:
+        if row_format is None or row_format.name != FP8_DS_MLA:
+            got = "plain rows" if row_format is None else repr(row_format.name)
+            return (
+                "layer-major latent rows are stored only in the "
+                f"{FP8_DS_MLA!r} row format; got {got}"
+            )
+        return None
+    if row_format is not None:
+        return (
+            f"latent rows stored in the {row_format.name!r} row format are read "
+            "only from a layer-major page"
+        )
+    if geometry.qk_rope_head_dim <= 0:
+        return (
+            "plain latent rows need a positive RoPE width; got "
+            f"qk_rope_head_dim={geometry.qk_rope_head_dim}"
+        )
+    return None
+
+
+def latent_rows_writer_refusal(geometry: MLAGeometry) -> Optional[str]:
+    """Why the writer of ``geometry``'s stored latent rows cannot fill them,
+    or None: what a plan that runs must hold beyond what a view reads
+    (`latent_rows_refusal`). `fp8_ds_mla` rows are written by
+    `quantize_k_cache_separate` (`LayerMajorMLAView.set_mla_kv_buffer`), which
+    encodes FP8 latent values in whole 128-value tiles and a RoPE part of 0
+    or 64 values, into rows of `fp8_ds_mla_row_width` bytes. Plain rows have
+    no stored format to fill."""
+    from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+        fp8_ds_mla_row_width,
+    )
+
+    row_format = geometry.row_format
+    if row_format is None or row_format.name != FP8_DS_MLA:
+        return None
+    latent, rope = geometry.kv_lora_rank, geometry.qk_rope_head_dim
+    if geometry.kv_cache_dtype != torch.float8_e4m3fn:
+        return (
+            f"{FP8_DS_MLA!r} rows encode float8_e4m3fn latent values; got "
+            f"{geometry.kv_cache_dtype}"
+        )
+    if latent % 128:
+        return (
+            f"{FP8_DS_MLA!r} rows encode latent values in whole 128-value "
+            f"tiles; got kv_lora_rank={latent}"
+        )
+    if rope not in (0, 64):
+        return (
+            f"{FP8_DS_MLA!r} rows encode a RoPE part of 0 or 64 values; got "
+            f"qk_rope_head_dim={rope}"
+        )
+    width = fp8_ds_mla_row_width(latent, rope)
+    if row_format.row_bytes != width:
+        return (
+            f"{FP8_DS_MLA!r} rows of {latent} latent and {rope} RoPE values are "
+            f"{width} B; the format declares {row_format.row_bytes} B"
+        )
+    return None
 
 
 class IndexKeyGeometry(msgspec.Struct, frozen=True, kw_only=True):

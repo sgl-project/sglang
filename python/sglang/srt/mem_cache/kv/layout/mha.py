@@ -1,7 +1,6 @@
-"""The MHA layout: per-layer K and V rows in one token-major entry, and the
-typed view that reads and stores them over a band of a `KVArena`."""
+"""The MHA view: per-layer K and V rows of a token sub-pool's units, read from
+its unit layout over a band of a `KVArena`, and the store paths into them."""
 
-from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -13,27 +12,15 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.mem_cache.device_pool_info import MHABufferInfo
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry, PartDecl
 from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
-    SubPoolSpec,
-    dense_unit_layout,
     layer_rows,
 )
-from sglang.srt.mem_cache.kv.layout.unit import (
-    UnitLayout,
-    _check_row_alignment,
-    replicated_token_layout,
-)
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
-from sglang.srt.mem_cache.layout.fused_draft import DenseDraftRegion, MLADraftRegion
-from sglang.srt.mem_cache.layout.token_major import (
-    DenseEntryLayout,
-    DensePart,
-    align_entry_bytes,
-    align_part_offset,
-    store_dtype_for,
-)
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
     _set_kv_buffer_impl,
@@ -53,164 +40,6 @@ if TYPE_CHECKING:
         PageEnvelopeBufferInfo,
     )
     from sglang.srt.mem_cache.kv.memory.arena import KVArena
-
-
-@dataclass(frozen=True, kw_only=True)
-class MHASubPoolSpec(SubPoolSpec):
-    """Per-slot layout of one MHA-shaped sub-pool. `v_head_dim` defaults to `head_dim`.
-
-    With `draft_region` set, the draft model's K and V rows are two more
-    parts of every slot's entry, after the host parts:
-
-        [ K_0 | V_0 | ... | K_{Lh-1} | V_{Lh-1} | dK_0 | dV_0 | ... | pad ]
-
-    The slot stride stays the one entry, so host and draft views are indexed
-    by the same physical token id; only their offsets differ.
-    """
-
-    head_num: int
-    head_dim: int
-    store_dtype: torch.dtype
-    kv_cache_dtype: Optional[torch.dtype] = None
-    v_head_dim: Optional[int] = None
-    is_mxfp8: bool = False
-
-    def __post_init__(self):
-        super().__post_init__()
-        assert self.head_num > 0, f"head_num must be positive; got {self.head_num}"
-        assert self.head_dim > 0, f"head_dim must be positive; got {self.head_dim}"
-        if self.kv_cache_dtype is None:
-            object.__setattr__(self, "kv_cache_dtype", self.store_dtype)
-        expected_store_dtype = store_dtype_for(self.kv_cache_dtype)
-        assert self.store_dtype == expected_store_dtype, (
-            "MHASubPoolSpec.store_dtype must match the storage dtype required by "
-            f"kv_cache_dtype; got kv_cache_dtype={self.kv_cache_dtype}, "
-            f"store_dtype={self.store_dtype}, expected={expected_store_dtype}"
-        )
-        if self.v_head_dim is None:
-            object.__setattr__(self, "v_head_dim", self.head_dim)
-        assert self.v_head_dim > 0, (
-            f"v_head_dim must be positive; got {self.v_head_dim}"
-        )
-        if self.is_mxfp8 and (
-            self.kv_cache_dtype != torch.float8_e4m3fn
-            or self.head_dim != 128
-            or self.v_head_dim != 128
-        ):
-            raise ValueError("Unified MXFP8 requires E4M3 K/V with head_dim=128.")
-        if self.draft_region is not None:
-            assert isinstance(self.draft_region, (DenseDraftRegion, MLADraftRegion)), (
-                "dense entries carry dense draft K/V rows, never a state region"
-            )
-            self.draft_region.validate()
-
-    def k_row_bytes(self) -> int:
-        return self.head_num * self.head_dim * self.store_dtype.itemsize
-
-    def v_row_bytes(self) -> int:
-        return self.head_num * self.v_head_dim * self.store_dtype.itemsize
-
-    def host_entry_bytes(self) -> int:
-        """Host (target-only) bytes for one slot, before any draft parts."""
-        return self.layer_num * self.layer_entry_bytes()
-
-    def scale_row_bytes(self) -> int:
-        return self.head_num * (self.head_dim // 32)
-
-    def layer_entry_bytes(self) -> int:
-        payload = self.k_row_bytes() + self.v_row_bytes()
-        if self.is_mxfp8:
-            payload += 2 * align_part_offset(self.scale_row_bytes())
-        return payload
-
-    def draft_offset_in_entry(self) -> int:
-        """Byte offset of the fused draft parts inside one slot's entry."""
-        assert self.draft_region is not None
-        return align_part_offset(self.host_entry_bytes())
-
-    def entry_bytes(self) -> int:
-        if self.draft_region is not None and self.draft_region.token_replicas > 1:
-            return replicated_token_layout(self._target_parts(), self.draft_region)[
-                0
-            ].entry_bytes
-        if self.draft_region is None:
-            return align_entry_bytes(self.host_entry_bytes())
-        return align_entry_bytes(
-            self.draft_offset_in_entry() + self.draft_region.entry_bytes()
-        )
-
-    def page_bytes(self, page_size: int) -> int:
-        return page_size * self.entry_bytes()
-
-    def _target_parts(self):
-        """Token-major entry ``[K_0 | V_0 | K_1 | V_1 | ...]`` per slot; a page
-        is ``page_size`` such entries back to back."""
-        if self.layer_num:
-            _check_row_alignment(self.name, K=self.k_row_bytes(), V=self.v_row_bytes())
-        layer_stride = self.layer_entry_bytes()
-        parts = (
-            DensePart(
-                name="k",
-                offset_bytes=0,
-                layer_stride_bytes=layer_stride,
-                layer_num=self.layer_num,
-                row_shape=(self.head_num, self.head_dim),
-                dtype=self.store_dtype,
-            ),
-            DensePart(
-                name="v",
-                offset_bytes=self.k_row_bytes(),
-                layer_stride_bytes=layer_stride,
-                layer_num=self.layer_num,
-                row_shape=(self.head_num, self.v_head_dim),
-                dtype=self.store_dtype,
-            ),
-        )
-        if self.is_mxfp8:
-            scale_offset = self.k_row_bytes() + self.v_row_bytes()
-            parts += tuple(
-                DensePart(
-                    name=name,
-                    offset_bytes=scale_offset
-                    + i * align_part_offset(self.scale_row_bytes()),
-                    layer_stride_bytes=layer_stride,
-                    layer_num=self.layer_num,
-                    row_shape=(self.head_num, self.head_dim // 32),
-                    dtype=torch.uint8,
-                )
-                for i, name in enumerate(("k_scale", "v_scale"))
-            )
-        if not self.layer_num:
-            parts = ()
-        return parts
-
-    def layout(self) -> DenseEntryLayout:
-        """The entry as dense parts. Only tests read it: the views take their
-        rows from the unit layout."""
-        parts = self._target_parts()
-        if self.draft_region is not None:
-            if self.draft_region.token_replicas > 1:
-                return replicated_token_layout(parts, self.draft_region)[0]
-            parts += self.draft_region.parts(self.draft_offset_in_entry())
-        return DenseEntryLayout(entry_bytes=self.entry_bytes(), parts=parts)
-
-    def unit_layout(self, *, page_size: int) -> UnitLayout:
-        dtypes = {"k": self.kv_cache_dtype, "v": self.kv_cache_dtype}
-        if self.is_mxfp8:
-            dtypes.update(k_scale=torch.float8_e8m0fnu, v_scale=torch.float8_e8m0fnu)
-        return dense_unit_layout(
-            page_size=page_size,
-            entry_bytes=self.entry_bytes(),
-            target=self._target_parts(),
-            dtypes=dtypes,
-            region=self.draft_region,
-            draft_offset=(
-                0 if self.draft_region is None else self.draft_offset_in_entry()
-            ),
-        )
-
-    def get_dtype(self) -> torch.dtype:
-        return self.store_dtype
 
 
 class MHAView(MHAKVView):
@@ -249,41 +78,43 @@ class MHAView(MHAKVView):
         self,
         *,
         arena: "KVArena",
-        spec: MHASubPoolSpec,
+        sub_pool: str,
         layout: UnitLayout,
+        geometry: MHAGeometry,
         model_layer_ids: Tuple[int, ...],
         start_layer: int = 0,
         end_layer: Optional[int] = None,
         enable_alt_stream: bool = True,
     ):
-        families = ("k", "v", "k_scale", "v_scale") if spec.is_mxfp8 else ("k", "v")
         k_buffer, v_buffer, *scales = (
             layer_rows(
                 arena,
-                sub_pool=spec.name,
+                sub_pool=sub_pool,
                 layout=layout,
-                family=family,
+                family=family.name,
                 layer_ids=model_layer_ids,
             )
-            for family in families
+            for family in geometry.families()
         )
-        self.is_mxfp8 = spec.is_mxfp8
+        self.is_mxfp8 = geometry.is_mxfp8
         if self.is_mxfp8:
             self.k_scale_buffer, self.v_scale_buffer = scales
         self._bind(
             arena=arena,
-            sub_pool=spec.name,
+            sub_pool=sub_pool,
             k_buffer=k_buffer,
             v_buffer=v_buffer,
-            head_num=spec.head_num,
-            head_dim=spec.head_dim,
-            v_head_dim=spec.v_head_dim,
-            dtype=spec.kv_cache_dtype,
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
+            dtype=geometry.kv_cache_dtype,
             page_size=layout.page_size,
             entry_bytes=layout.entry_bytes,
             model_layer_ids=model_layer_ids,
             start_layer=start_layer,
-            end_layer=end_layer if end_layer is not None else spec.layer_num - 1,
+            end_layer=(
+                end_layer if end_layer is not None else len(model_layer_ids) - 1
+            ),
             enable_alt_stream=enable_alt_stream,
         )
 
@@ -688,27 +519,25 @@ class MHAView(MHAKVView):
 
 
 class DraftMHAView(MHAView):
-    """A fused draft runner's K and V: views of the draft parts inside every
-    slot entry of its host sub-pool, one region lane per draft layer, read
-    from the rows its runner (``owner``) writes in the host's unit layout.
-    Ids are the target's physical token ids in the host sub-pool's space; the
-    host's unit moves carry the draft bytes, so the draft has no transfer or
-    copy of its own. Its methods take the draft's model layer ids."""
+    """A fused draft runner's K and V: views of the rows its draft part
+    (``part``: its runner's ``owner``, its lanes, its K/V geometry and its
+    replicas over DCP ranks) holds in every unit of its host sub-pool, one
+    lane per draft layer. Ids are the target's physical token ids in the host
+    sub-pool's space; the host's unit moves carry the draft bytes, so the
+    draft has no transfer or copy of its own. Its methods take the draft's
+    model layer ids."""
 
     def __init__(
         self,
         *,
         arena: "KVArena",
-        host_spec: SubPoolSpec,
+        sub_pool: str,
         layout: UnitLayout,
-        owner: str,
+        part: PartDecl,
         layer_lanes: "dict[int, int]",
     ):
-        region = host_spec.draft_region
-        assert region is not None, (
-            f"sub-pool {host_spec.name!r} carries no fused draft region"
-        )
-        self.token_replicas = region.token_replicas
+        geometry = part.geometry
+        self.token_replicas = part.token_replicas
         layer_ids = sorted(layer_lanes)
         assert layer_ids, "a fused draft view binds at least one layer"
         start_layer = layer_ids[0]
@@ -720,28 +549,30 @@ class DraftMHAView(MHAView):
         k_buffer, v_buffer = (
             layer_rows(
                 arena,
-                sub_pool=host_spec.name,
+                sub_pool=sub_pool,
                 layout=layout,
                 family=family,
                 layer_ids=lanes,
-                owner=owner,
+                owner=part.owner,
             )
             for family in ("k", "v")
         )
         self.layer_lanes = dict(layer_lanes)
         self._bind(
             arena=arena,
-            sub_pool=host_spec.name,
+            sub_pool=sub_pool,
             k_buffer=k_buffer,
             v_buffer=v_buffer,
-            head_num=region.head_num,
-            head_dim=region.head_dim,
-            v_head_dim=region.resolved_v_head_dim(),
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
             # The KV dtype, not its storage: stores cast to it and view the
             # result as the storage dtype (bytes for FP8).
-            dtype=region.resolved_kv_dtype(),
+            dtype=geometry.kv_cache_dtype,
             page_size=layout.page_size,
-            entry_bytes=host_spec.entry_bytes() // region.token_replicas,
+            entry_bytes=layout.rows(
+                part=KV_PART, family="k", owner=part.owner
+            ).row_stride,
             model_layer_ids=tuple(layer_ids),
             start_layer=start_layer,
             end_layer=start_layer + len(layer_ids) - 1,

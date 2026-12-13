@@ -1,6 +1,6 @@
-"""A sparse-attention indexer's keys as a part of a composite unit: one blob per
-page per layer (the page's key rows, then their scale rows), addressed by
-physical page, read and written by the paged index kernels."""
+"""A sparse-attention indexer's keys in a layer-major page: one blob per page per
+layer (the page's key rows, then their scale rows), addressed by physical page,
+read and written by the paged index kernels."""
 
 import math
 from typing import Tuple
@@ -48,7 +48,7 @@ def _page_blobs(arena, *, sub_pool: str, layout: UnitLayout, layer: int):
 
 
 class IndexKeyView:
-    """Per layer, the index-key blobs of a composite sub-pool, ``(pages,
+    """Per layer, the index-key blobs of a layer-major sub-pool, ``(pages,
     page_size * bytes_per_token)`` bytes whose pages lie a unit apart, read
     from the sub-pool's unit layout. Its per-layer methods take the layer's
     index among the part's layers."""

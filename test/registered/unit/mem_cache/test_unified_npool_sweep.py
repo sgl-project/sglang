@@ -26,11 +26,11 @@ import unittest
 
 import torch
 
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.plan import PlannedSubPool
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 # Hermetic convention of this directory's pool tests: plain unittest.TestCase,
 # only ci_register imported (no heavy sglang.test.test_utils chain).
@@ -46,25 +46,28 @@ def _mha(
     layer_num: int = 2,
     head_num: int = 2,
     head_dim: int = 8,
-) -> MHASubPoolSpec:
-    return MHASubPoolSpec(
-        name=name,
+) -> PlannedSubPool:
+    return token_sub_pool(
+        name,
+        grow_direction,
+        geometry=MHAGeometry(
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            kv_cache_dtype=torch.bfloat16,
+        ),
         layer_num=layer_num,
-        grow_direction=grow_direction,
-        head_num=head_num,
-        head_dim=head_dim,
-        store_dtype=torch.bfloat16,
     )
 
 
-def _mla(name: str, grow_direction: str, *, layer_num: int = 2) -> MLASubPoolSpec:
-    return MLASubPoolSpec(
-        name=name,
+def _mla(name: str, grow_direction: str, *, layer_num: int = 2) -> PlannedSubPool:
+    return token_sub_pool(
+        name,
+        grow_direction,
+        geometry=MLAGeometry(
+            kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=layer_num,
-        grow_direction=grow_direction,
-        kv_lora_rank=16,
-        qk_rope_head_dim=8,
-        store_dtype=torch.bfloat16,
     )
 
 
@@ -82,8 +85,8 @@ def _mamba(name: str, grow_direction: str, *, layer_num: int = 2) -> MambaSubPoo
 
 def _make_pool(specs, *, total_bytes: int = 1 << 20, page_size: int = 1):
     return arena_of(
+        specs,
         total_bytes=total_bytes,
-        sub_pool_specs=specs,
         device=_DEV,
         enable_memory_saver=False,
         page_size=page_size,
@@ -144,7 +147,7 @@ class TestNPoolCanonicalOrder(unittest.TestCase):
         for name in ("full", "mamba"):
             self.assertEqual(
                 two.num_entries(name),
-                two.total_bytes // two.spec(name).entry_bytes(),
+                two.total_bytes // two.band(name).entry_bytes,
             )
             self.assertEqual(two.num_entries(name), three.num_entries(name))
 
@@ -178,14 +181,14 @@ class TestReservedFloorWithFloats(unittest.TestCase):
         big_float = _mha("swa", "float", layer_num=8, head_num=4, head_dim=32)
         specs = [_mamba("state", "up"), big_float, _mha("full", "down")]
         pool = _make_pool(specs, total_bytes=1 << 22, page_size=page_size)
+        entries = {s.name: pool.band(s.name).entry_bytes for s in specs}
         floor = max(
-            max(s.entry_bytes() for s in specs),
-            page_size * big_float.entry_bytes(),
-            page_size * specs[2].entry_bytes(),
+            *entries.values(),
+            page_size * entries["swa"],
+            page_size * entries["full"],
         )
-        for s in specs:
-            e = s.entry_bytes()
-            self.assertEqual(pool.first_entry(s.name), (floor + e - 1) // e)
+        for name, e in entries.items():
+            self.assertEqual(pool.first_entry(name), (floor + e - 1) // e)
 
     def test_too_small_buffer_fails_loud(self):
         # 2048 B with page_size=16 and 128 B/entry MHA specs: the page-0 sink

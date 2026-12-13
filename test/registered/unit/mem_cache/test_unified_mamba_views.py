@@ -30,8 +30,9 @@ import unittest
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
@@ -50,7 +51,6 @@ def _make_pool(
 ):
     """Minimal 2-band arena sized to hold >= ``want_slots``
     Mamba slots; returns ``(pool, mamba_spec)``."""
-    from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
     from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 
     mamba_spec = MambaSubPoolSpec(
@@ -63,24 +63,24 @@ def _make_pool(
         temporal_dtype=temporal_dtype,
     )
     # Tiny full-attention peer (required: exactly one grow-up + one grow-down).
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "down" if grow_direction == "up" else "up",
+        geometry=MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=1,
-        head_num=1,
-        head_dim=8,
-        store_dtype=torch.bfloat16,
-        grow_direction="down" if grow_direction == "up" else "up",
     )
     entry_mamba = mamba_spec.entry_bytes()
-    entry_full = full_spec.entry_bytes()
+    entry_full = full_spec.layout.entry_bytes
     entry_max = max(entry_mamba, entry_full)
     # Headroom so BOTH pools clear their min_slot_index, then round up to a
     # multiple of 8 so bf16/fp32 ``.view()`` stays legal.
     total_bytes = want_slots * entry_mamba + 8 * entry_max
     total_bytes = ((total_bytes + 7) // 8) * 8
     pool = arena_of(
+        [full_spec, mamba_spec],
         total_bytes=total_bytes,
-        sub_pool_specs=[full_spec, mamba_spec],
         device=device,
         enable_memory_saver=False,
     )

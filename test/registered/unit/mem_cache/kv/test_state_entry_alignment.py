@@ -92,14 +92,14 @@ class TestStateEntryAlignment(CustomTestCase):
                     ),
                 )
                 expected = (
-                    32 * plan.owner().spec.entry_bytes()
+                    32 * plan.owner().layout.entry_bytes
                     + 8 * spec.entry_bytes()
                     + plan.sink_bytes()
                 )
                 self.assertEqual(sized.total_bytes, expected)
                 arena = arena_of(
+                    plan.owner_first(),
                     total_bytes=sized.total_bytes,
-                    sub_pool_specs=plan.specs(),
                     device="cpu",
                     enable_memory_saver=False,
                 )
@@ -149,10 +149,10 @@ class TestStateEntryAlignment(CustomTestCase):
                     ),
                     draft_region=draft,
                 )
-                full = replay_plan().owner().spec
+                full = replay_plan().owner()
                 arena = arena_of(
-                    total_bytes=8 * spec.entry_bytes() + 8 * full.entry_bytes(),
-                    sub_pool_specs=[full, spec],
+                    [full, spec],
+                    total_bytes=8 * spec.entry_bytes() + 8 * full.layout.entry_bytes,
                     device="cpu",
                     enable_memory_saver=False,
                     fused_draft=FusedDraftPlacement.from_counts(

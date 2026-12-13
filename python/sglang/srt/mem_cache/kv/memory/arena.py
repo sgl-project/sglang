@@ -71,9 +71,9 @@ def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
     return tuple(
         ArenaBand(
             name=s.name,
-            entry_bytes=s.spec.entry_bytes(),
+            entry_bytes=s.layout.entry_bytes,
             unit_entries=s.unit,
-            grow_direction=s.spec.grow_direction,
+            grow_direction=s.grow_direction,
             zero_on_handout=not isinstance(s.lifetime, StateLifetime),
             copies_whole_units=plan.unit_layout(s.name).whole_pages,
         )

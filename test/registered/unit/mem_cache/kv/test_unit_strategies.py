@@ -375,7 +375,6 @@ class TestLatentRows(CustomTestCase):
             qk_rope_head_dim=8,
             kv_cache_dtype=torch.float8_e4m3fn,
             row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=160),
-            layer_major=True,
         )
         for geometry, place, width in (
             (plain, token_major, 16),

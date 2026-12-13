@@ -10,6 +10,7 @@ from a layout (`rows_view`); PD peers and L3 namespaces compare its canonical
 encoding (`identity`).
 """
 
+import functools
 import hashlib
 import math
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -20,7 +21,6 @@ import torch
 from sglang.srt.mem_cache.kv.decl import PartDecl, RowFamily, sub_pool_name
 from sglang.srt.mem_cache.layout.token_major import (
     ROW_ALIGN_BYTES,
-    DenseEntryLayout,
     align_entry_bytes,
     align_part_offset,
 )
@@ -196,6 +196,21 @@ class UnitLayout(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
                 )
 
 
+@functools.lru_cache(maxsize=256)
+def checked(
+    layout: UnitLayout,
+    *,
+    start_align: Tuple[Tuple[Tuple[str, str, str], int], ...] = (),
+    replicas: Tuple[Tuple[Tuple[str, str, str], int], ...] = (),
+) -> UnitLayout:
+    """``layout`` once `UnitLayout.validate` accepts it with the start
+    alignments ``start_align`` and the DCP replicas ``replicas`` list,
+    checked once per distinct layout: the plans sizing builds again find
+    theirs already checked."""
+    layout.validate(start_align=dict(start_align), replicas=dict(replicas))
+    return layout
+
+
 def draft_owner(runner: int) -> str:
     """The owner of the rows fused draft runner ``runner`` writes."""
     return f"draft.{runner}"
@@ -317,49 +332,6 @@ def _check_row_alignment(sub_pool: str, **row_bytes: int) -> None:
                 f"{nbytes}-byte {part} row. Run this model without "
                 "--enable-unified-memory."
             )
-
-
-def replicated_token_layout(parts, region):
-    """Keep target rows intact across equal-width replicated draft entries.
-
-    Target rows are greedily balanced across the replicas' padding prefixes
-    (`_balance`). A target token strides over every replica; draft tokens
-    stride over one.
-    """
-    replicas = region.token_replicas
-    slots, prefix = _balance(
-        [
-            (p.row_bytes(), p.name, layer, (p.name, layer))
-            for p in parts
-            for layer in range(p.layer_num)
-        ],
-        replicas=replicas,
-    )
-    stride = align_entry_bytes(prefix + region.entry_bytes())
-    target = tuple(
-        msgspec.structs.replace(
-            p,
-            layer_offsets=tuple(
-                replica * stride + offset
-                for replica, offset in (
-                    slots[p.name, layer] for layer in range(p.layer_num)
-                )
-            ),
-        )
-        for p in parts
-    )
-    draft = region.parts(prefix)
-    all_draft = tuple(
-        msgspec.structs.replace(
-            p, name=f"{p.name}.{r}", offset_bytes=p.offset_bytes + r * stride
-        )
-        for r in range(replicas)
-        for p in draft
-    )
-    return (
-        DenseEntryLayout(entry_bytes=stride * replicas, parts=target + all_draft),
-        DenseEntryLayout(entry_bytes=stride, parts=draft),
-    )
 
 
 def _balance(rows, *, replicas: int):
@@ -529,6 +501,15 @@ def layer_major(parts: Sequence[PartDecl], *, page_size: int) -> UnitLayout:
     )
 
 
+def place(parts: Sequence[PartDecl], *, page_size: int, strategy: str) -> UnitLayout:
+    """``parts`` laid out by the placement strategy ``strategy`` names."""
+    return {
+        TOKEN_MAJOR: token_major,
+        REPLICATED: replicated,
+        LAYER_MAJOR: layer_major,
+    }[strategy](parts, page_size=page_size)
+
+
 def _admitted(parts: Sequence[PartDecl], *, strategy: str) -> Tuple[PartDecl, ...]:
     """``parts`` in the order ``strategy`` places them, the target's before
     the drafts', each in declaration order, once it admits each of them:
@@ -596,7 +577,7 @@ def _layout(
     parts: Sequence[PartDecl],
     types: Sequence[TypeRows],
 ) -> UnitLayout:
-    """``parts``' placed row ``types`` as a checked unit layout (`validate`),
+    """``parts``' placed row ``types`` as a checked unit layout (`checked`),
     the target's part by part, then the drafts' part by part and within a
     part family by family over the runners writing it: the order a draft's
     rows were bound in, which identities encode."""
@@ -610,16 +591,20 @@ def _layout(
         for p, part in enumerate(parts)
         for f, family in enumerate(part.geometry.families())
     }
-    layout = UnitLayout(
-        strategy=strategy,
-        page_size=page_size,
-        page_bytes=page_bytes,
-        types=tuple(
-            sorted(types, key=lambda rows: order[rows.owner, rows.part, rows.family])
+    return checked(
+        UnitLayout(
+            strategy=strategy,
+            page_size=page_size,
+            page_bytes=page_bytes,
+            types=tuple(
+                sorted(
+                    types, key=lambda rows: order[rows.owner, rows.part, rows.family]
+                )
+            ),
         ),
+        start_align=tuple(sorted(start_aligns(parts).items())),
+        replicas=tuple(sorted(token_replicas(parts).items())),
     )
-    layout.validate(start_align=start_aligns(parts), replicas=token_replicas(parts))
-    return layout
 
 
 def _rows(

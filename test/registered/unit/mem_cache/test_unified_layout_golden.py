@@ -10,8 +10,8 @@ storage outside the arena; capacity literals include that accounting. Nothing is
 the literals were produced once and are compared as data.
 """
 
-import dataclasses
 import json
+import math
 import re
 import unittest
 from pathlib import Path
@@ -55,11 +55,9 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     encode_dtype,
     flat_rows,
     identity,
-    layer_major,
-    replicated,
+    place,
     rows_view,
     start_aligns,
-    token_major,
     token_replicas,
 )
 from sglang.srt.mem_cache.kv.memory.arena import plan_bands
@@ -364,6 +362,11 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
     page_size: int = 16
     # A speculative target's draft tokens per verify: its state's verify scratch.
     speculative_num_draft_tokens: Optional[int] = None
+    # The sub-pools the plan lays out layer by layer.
+    layer_major: Tuple[str, ...] = ()
+    # Rows of an arithmetic shape no writer fills: the pool is built for its
+    # placement and carriage alone, its writers unchecked (`check_writers`).
+    layout_only: bool = False
 
     def windows(self) -> Tuple[int, ...]:
         """Every window length the target's layers attend through."""
@@ -425,7 +428,9 @@ _TRI = _Target(
     state_geometry=_state(),
 )
 # A sparse-attention trunk: layer-major FP8 latent rows with block scales and
-# the indexer keys beside them, in one composite unit, beside KDA state.
+# the indexer keys beside them, in one composite unit, beside KDA state. Its
+# 160 B rows of 128 latent and 8 RoPE values are arithmetic, no writer's: a
+# packing oracle, built `layout_only`.
 _DSA = _Target(
     full=(1, 3),
     full_geometry=MLAGeometry(
@@ -433,13 +438,14 @@ _DSA = _Target(
         qk_rope_head_dim=8,
         kv_cache_dtype=_FP8,
         row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=160, scale_ue8m0=True),
-        layer_major=True,
     ),
     full_parts=(
         FullLayerParts(layer_ids=(1, 3), geometry=IndexKeyGeometry(index_head_dim=128)),
     ),
     state=(0, 2),
     state_geometry=_state(conv=((3, 16), (3, 16), (3, 16)), temporal=(2, 8, 8)),
+    layer_major=("full",),
+    layout_only=True,
 )
 # DSA's FP4 index keys: 64 B of key pairs and 4 exponent bytes a token.
 _DSA_FP4 = msgspec.structs.replace(
@@ -863,6 +869,8 @@ def build_fused_case(name: str, *, source=None):
         state_cache_params=_state_params(target.state) if target.state else None,
         fused_draft=placement,
         speculative_num_draft_tokens=target.speculative_num_draft_tokens,
+        layer_major=frozenset(target.layer_major),
+        layout_only=target.layout_only,
     )
     bindings = []
     if draft is not None:
@@ -1068,12 +1076,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         its identity; a draft replicated over DCP ranks takes the replicated
         strategy, and only it. Every sub-pool's normalized parts name each part
         and writer its pinned layout holds. The oracle is the JSON, not the
-        specs that laid the cases out."""
-        place = {
-            TOKEN_MAJOR: token_major,
-            REPLICATED: replicated,
-            LAYER_MAJOR: layer_major,
-        }
+        code that placed the cases."""
         cases = [
             ("layouts", n, lambda g=g: build_unified_bundle(g))
             for n, g in _CONFIGS.items()
@@ -1096,7 +1099,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 pinned = self.golden[section][name]["unit_layouts"]
                 self.assertEqual(sorted(pinned), sorted(s.name for s in plan.sub_pools))
                 for sub_pool, layout in pinned.items():
-                    parts = plan.part_decls(sub_pool)
+                    parts = plan.sub_pool(sub_pool).parts
                     self.assertEqual(
                         {
                             (t["part"], t.get("owner", "target"))
@@ -1112,8 +1115,10 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                         any(part.token_replicas > 1 for part in parts),
                         sub_pool,
                     )
-                    placed = place[layout["strategy"]](
-                        parts, page_size=layout["page_size"]
+                    placed = place(
+                        parts,
+                        page_size=layout["page_size"],
+                        strategy=layout["strategy"],
                     )
                     self.assertEqual(
                         msgspec.json.decode(
@@ -1278,6 +1283,33 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             with self.subTest(why), self.assertRaisesRegex(ValueError, reason):
                 layout.validate()
 
+    def test_the_synthetic_dsa_trunk_builds_as_an_arithmetic_shape(self):
+        """The DSA trunk's 160 B rows of 128 latent and 8 RoPE values are a
+        packing oracle no writer fills: its 9,440 B page builds because the
+        case says so (`_Target.layout_only`), and the same declarations built
+        as serving builds them are refused before any `KVArena`."""
+        from unittest.mock import patch
+
+        from sglang.srt.mem_cache.kv import build
+
+        setup_allocator_context()
+        bundle, _, _ = build_fused_case("plain_dsa")
+        self.assertEqual(bundle.storage.plan.unit_layout("full").page_bytes, 9440)
+        setup_allocator_context()
+        with patch.object(build, "KVArena") as arena:
+            with self.assertRaisesRegex(
+                ValueError, "a RoPE part of 0 or 64 values; got qk_rope_head_dim=8"
+            ):
+                build_declared_bundle(
+                    _DSA.decls(),
+                    page_size=_DSA.page_size,
+                    full_tokens=8 * _DSA.page_size,
+                    state_slots=4,
+                    state_cache_params=_state_params(_DSA.state),
+                    layer_major=frozenset(_DSA.layer_major),
+                )
+            arena.assert_not_called()
+
     def test_an_invalid_layout_stops_the_pool_build(self):
         """The pool's build (`build_unified_pools`) plans before it builds any
         view, and planning validates each sub-pool's unit layout however the
@@ -1439,7 +1471,7 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             [(rows.owner, rows.rows_per_page) for rows in layout.types],
             [("target", 16), ("draft.0", 64), ("draft.0", 64)],
         )
-        layout.validate(replicas=token_replicas(plan.part_decls("full")))
+        layout.validate(replicas=token_replicas(plan.sub_pool("full").parts))
         with self.assertRaisesRegex(ValueError, "draft.0 kv.k rows are 64"):
             layout.validate()
 
@@ -1579,10 +1611,10 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                     qk_rope_head_dim=64,
                     kv_cache_dtype=_FP8,
                     row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656),
-                    layer_major=True,
                 ),
             ),
             page_size=64,
+            layer_major={"full"},
         )
         layout = plan.unit_layout("full")
         (rows,) = layout.types
@@ -1623,10 +1655,24 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 windows=[WindowLayers(layer_ids=window, geometry=kv, window=32)],
             )
 
-        def unbound(plan):
-            """Each sub-pool's bytes, with nothing said of who reads them."""
+        def spans(plan):
+            """Each sub-pool's rows in its unit, with nothing said of who reads
+            them: where each starts, its bytes and their dtype."""
             return [
-                (s.name, s.spec.unit_layout(page_size=s.unit)) for s in plan.sub_pools
+                (
+                    s.name,
+                    sorted(
+                        (
+                            offset + r * rows.row_stride,
+                            math.prod(rows.row_shape) * rows.dtype.itemsize,
+                            str(rows.dtype),
+                        )
+                        for rows in s.layout.types
+                        for offset in rows.layer_offsets
+                        for r in range(rows.rows_per_page)
+                    ),
+                )
+                for s in plan.sub_pools
             ]
 
         def mla(rank, rope):
@@ -1638,22 +1684,9 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 page_size=16,
             )
 
-        def row_bytes(plan):
-            """The bytes alone, without a value prefix either."""
-            return [
-                (
-                    name,
-                    [
-                        msgspec.structs.replace(t, value_width=None)
-                        for t in layout.types
-                    ],
-                )
-                for name, layout in unbound(plan)
-            ]
-
         plan = plan_kv_storage(decls((0,), (1,)), page_size=16)
         swapped = plan_kv_storage(decls((1,), (0,)), page_size=16)
-        self.assertEqual(unbound(swapped), unbound(plan))
+        self.assertEqual(spans(swapped), spans(plan))
         self.assertNotEqual(swapped.layout_identity(), plan.layout_identity())
 
         region = DenseDraftRegion(
@@ -1669,20 +1702,18 @@ class TestUnifiedLayoutGolden(CustomTestCase):
             )
             for counts in ([2], [1, 1])
         )
-        self.assertEqual(unbound(two), unbound(one))
+        self.assertEqual(spans(two), spans(one))
         self.assertNotEqual(two.layout_identity(), one.layout_identity())
 
         latent, other_split = mla(512, 64), mla(448, 128)
-        self.assertEqual(row_bytes(other_split), row_bytes(latent))
+        self.assertEqual(spans(other_split), spans(latent))
         self.assertNotEqual(other_split.layout_identity(), latent.layout_identity())
         self.assertEqual(mla(512, 64).layout_identity(), latent.layout_identity())
 
         floated = msgspec.structs.replace(
             plan,
             sub_pools=tuple(
-                msgspec.structs.replace(
-                    s, spec=dataclasses.replace(s.spec, grow_direction="float")
-                )
+                msgspec.structs.replace(s, grow_direction="float")
                 for s in plan.sub_pools
             ),
         )

@@ -31,6 +31,7 @@ import torch
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
     FullLifetime,
     MHAGeometry,
     StateLifetime,
@@ -40,7 +41,8 @@ from sglang.srt.mem_cache.kv.decl import (
     shared_lifetime,
     target_lifetimes,
 )
-from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner, token_major
+from sglang.srt.mem_cache.kv.plan import draft_parts, plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -268,11 +270,18 @@ class TestPlaceFusedDraft(CustomTestCase):
             kcc.KVCacheConfigurator._fused_draft_for_pool_factory(None, decision)
 
     def test_short_rows_reserve_padding_between_parts(self):
-        region = _place(_profile(head_dim=5, v_head_dim=5)).placement.region("full")
-        self.assertEqual(region.entry_bytes(), 96)
-        k, v = region.parts(64)
-        self.assertEqual((k.row_bytes(), v.row_bytes()), (40, 40))
-        self.assertEqual((k.offset_bytes, v.offset_bytes), (64, 112))
+        """40 B K and V rows (4 heads of 5 BF16 values) each take 48 B."""
+        placement = _place(_profile(head_dim=5, v_head_dim=5)).placement
+        self.assertEqual(placement.region("full").entry_bytes(), 96)
+        layout = token_major(
+            draft_parts(placement, name="full", lifetime=FullLifetime()), page_size=1
+        )
+        k, v = (
+            layout.rows(part=KV_PART, family=family, owner=draft_owner(0))
+            for family in ("k", "v")
+        )
+        self.assertEqual((k.row_shape, v.row_shape), ((4, 5), (4, 5)))
+        self.assertEqual((k.layer_offsets, v.layer_offsets), ((0,), (48,)))
 
     def test_asymmetric_rows_fuse_with_their_v_width(self):
         placement = _place(_profile(head_dim=64, v_head_dim=32)).placement
@@ -470,9 +479,24 @@ class TestFusedDraftPlacement(CustomTestCase):
             FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
 
 
+def _draft_geometry(sub_pool):
+    """The geometry of the rows the fused draft's runner writes in a sub-pool."""
+    return sub_pool.part(KV_PART, owner=draft_owner(0)).geometry
+
+
+def _region_geometry(region):
+    """A dense draft region's rows, as one lane of them."""
+    return MHAGeometry(
+        head_num=region.head_num,
+        head_dim=region.head_dim,
+        v_head_dim=region.resolved_v_head_dim(),
+        kv_cache_dtype=region.resolved_kv_dtype(),
+    )
+
+
 def _fused_plan(cfg, placement, host):
-    """``host``'s spec in the plan the pool is built from, and the fused entry
-    the configurator prices for it."""
+    """``host`` in the plan the pool is built from, and the fused entry the
+    configurator prices for it."""
     from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 
     # A slotted dataclass: the decision is patched on the class.
@@ -481,11 +505,11 @@ def _fused_plan(cfg, placement, host):
         "_fused_draft_decision",
         return_value=FusedDraftDecision(placement=placement),
     ):
-        entry_bytes = cfg.planned_entry_bytes(host)
+        entry_bytes = cfg.planned_entry_bytes().get(host)
     plan = plan_kv_storage(
         cfg._kv_layer_decls(), page_size=cfg.page_size, fused_draft=placement
     )
-    return plan.sub_pool(host).spec, entry_bytes
+    return plan.sub_pool(host), entry_bytes
 
 
 class TestMambaHostPricing(CustomTestCase):
@@ -533,10 +557,10 @@ class TestMambaHostPricing(CustomTestCase):
             counts={"mamba": [1]}, regions={"mamba": state}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
-            spec, entry_bytes = _fused_plan(cfg, placement, "mamba")
-        self.assertEqual(spec.layer_num, 2)
+            sub_pool, entry_bytes = _fused_plan(cfg, placement, "mamba")
+        self.assertEqual(len(sub_pool.layer_ids), 2)
         self.assertEqual(placement.region("mamba"), state)
-        self.assertIs(spec.draft_region, placement.region("mamba"))
+        self.assertIs(sub_pool.spec.draft_region, placement.region("mamba"))
         # Two layers' state and the draft's block; all four layers would be more.
         self.assertEqual(entry_bytes, 160)
 
@@ -596,11 +620,12 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             counts={"full": [1]}, regions={"full": region}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
-            spec, entry_bytes = _fused_plan(self._configurator(), placement, "full")
+            sub_pool, entry_bytes = _fused_plan(self._configurator(), placement, "full")
+        kv = sub_pool.parts[0].geometry
         self.assertEqual(
-            (spec.layer_num, spec.head_dim, spec.v_head_dim), (2, 192, 128)
+            (len(sub_pool.layer_ids), kv.head_dim, kv.v_head_dim), (2, 192, 128)
         )
-        self.assertIs(spec.draft_region, placement.region("full"))
+        self.assertEqual(_draft_geometry(sub_pool), _region_geometry(region))
         # Two layers of 4 x 192 K and 4 x 128 V values, then the draft's
         # 4 x 64 K and V, all BF16.
         self.assertEqual(entry_bytes, 2 * (1536 + 1024) + 1024)
@@ -614,14 +639,15 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             regions={"window_128": region},
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
-            spec, entry_bytes = _fused_plan(
+            sub_pool, entry_bytes = _fused_plan(
                 self._configurator(), placement, "window_128"
             )
+        kv = sub_pool.parts[0].geometry
         self.assertEqual(
-            (spec.layer_num, spec.head_num, spec.head_dim, spec.v_head_dim),
+            (len(sub_pool.layer_ids), kv.head_num, kv.head_dim, kv.v_head_dim),
             (2, 8, 192, 128),
         )
-        self.assertIs(spec.draft_region, placement.region("window_128"))
+        self.assertEqual(_draft_geometry(sub_pool), _region_geometry(region))
         # Two layers of 8 x 192 K and 8 x 128 V values, then the draft's.
         self.assertEqual(entry_bytes, 2 * (3072 + 2048) + 1024)
 
@@ -648,6 +674,43 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
                 _fused_plan(cfg, placement, name)[1] for name in ("full", "window_128")
             ]
         self.assertEqual(entries, [None, 2 * (2 * 1024 + 2 * 32) + 1024])
+
+    def test_a_placement_planned_again_checks_no_layout_twice(self):
+        """Sizing plans a fused placement more than once (each band's price,
+        then the pool's build); each distinct layout is validated once, so a
+        plan built again for the same placement checks none of its layouts
+        again. Validating every plan's layouts turns this red."""
+        from sglang.srt.mem_cache.kv.layout import unit
+
+        region = DenseDraftRegion(
+            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_128": [1]},
+            regions={"full": region, "window_128": region},
+        )
+        cfg = self._configurator()
+        unit.checked.cache_clear()
+        with (
+            get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+            patch.object(
+                kcc.KVCacheConfigurator,
+                "_fused_draft_decision",
+                return_value=FusedDraftDecision(placement=placement),
+            ),
+            patch.object(
+                unit.UnitLayout,
+                "validate",
+                autospec=True,
+                side_effect=unit.UnitLayout.validate,
+            ) as validate,
+        ):
+            entries = cfg.planned_entry_bytes()
+            checked = validate.call_count
+            self.assertEqual(cfg.planned_entry_bytes(), entries)
+        self.assertEqual(sorted(entries), ["full", "window_128"])
+        self.assertEqual(checked, 2)
+        self.assertEqual(validate.call_count, checked)
 
 
 class _RawWindowDraft:

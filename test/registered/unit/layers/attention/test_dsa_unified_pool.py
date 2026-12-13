@@ -90,7 +90,6 @@ def _k31_plan(layers=24):
             qk_rope_head_dim=64,
             kv_cache_dtype=torch.float8_e4m3fn,
             row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656, scale_ue8m0=True),
-            layer_major=True,
         ),
         full_layer_parts=(
             FullLayerParts(
@@ -99,7 +98,7 @@ def _k31_plan(layers=24):
             ),
         ),
     )
-    return plan_kv_storage(decls, page_size=64)
+    return plan_kv_storage(decls, page_size=64, layer_major={"full"})
 
 
 def _k31_layer_rows(pages=3):

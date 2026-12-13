@@ -49,11 +49,7 @@ from sglang.srt.mem_cache.kv.decl import (
     sub_pool_name,
     window_sub_pool_name,
 )
-from sglang.srt.mem_cache.layout.token_major import (
-    DensePart,
-    align_part_offset,
-    store_dtype_for,
-)
+from sglang.srt.mem_cache.layout.token_major import align_part_offset, store_dtype_for
 
 LAYER_FULL = "full"
 LAYER_WINDOW = "window"
@@ -109,31 +105,6 @@ class DenseDraftRegion(msgspec.Struct, frozen=True, kw_only=True):
             + align_part_offset(self.v_row_bytes())
         )
 
-    def parts(self, offset_bytes: int) -> Tuple[DensePart, DensePart]:
-        """The draft's K and V parts, laid out from ``offset_bytes`` inside
-        the host entry."""
-        layer_stride = align_part_offset(self.k_row_bytes()) + align_part_offset(
-            self.v_row_bytes()
-        )
-        return (
-            DensePart(
-                name="draft_k",
-                offset_bytes=offset_bytes,
-                layer_stride_bytes=layer_stride,
-                layer_num=self.lane_num,
-                row_shape=(self.head_num, self.head_dim),
-                dtype=self.store_dtype,
-            ),
-            DensePart(
-                name="draft_v",
-                offset_bytes=offset_bytes + align_part_offset(self.k_row_bytes()),
-                layer_stride_bytes=layer_stride,
-                layer_num=self.lane_num,
-                row_shape=(self.head_num, self.resolved_v_head_dim()),
-                dtype=self.store_dtype,
-            ),
-        )
-
 
 class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
     """A draft latent row, including its RoPE suffix, in each token entry."""
@@ -155,19 +126,6 @@ class MLADraftRegion(msgspec.Struct, frozen=True, kw_only=True):
     def entry_bytes(self):
         return self.lane_num * align_part_offset(
             (self.kv_lora_rank + self.qk_rope_head_dim) * self.store_dtype.itemsize
-        )
-
-    def parts(self, offset_bytes):
-        width = self.kv_lora_rank + self.qk_rope_head_dim
-        return (
-            DensePart(
-                name="draft_kv",
-                offset_bytes=offset_bytes,
-                layer_stride_bytes=align_part_offset(width * self.store_dtype.itemsize),
-                layer_num=self.lane_num,
-                row_shape=(1, width),
-                dtype=self.store_dtype,
-            ),
         )
 
 
@@ -430,7 +388,9 @@ def _region_for(part: DraftPartDecl) -> DraftRegion:
             token_replicas=part.token_replicas,
         )
     if isinstance(geometry, MLAGeometry):
-        assert geometry.row_format is None and not geometry.layer_major, (
+        # Plain latent rows; a layer-major page holds no draft's rows, which
+        # the placement strategy refuses (`kv/layout/unit.py`).
+        assert geometry.row_format is None, (
             f"{part.name}: a draft region stores plain token-major latent rows"
         )
         return MLADraftRegion(

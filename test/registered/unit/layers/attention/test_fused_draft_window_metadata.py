@@ -29,7 +29,7 @@ from sglang.srt.mem_cache.kv.decl import (
     WindowLifetime,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -65,7 +65,11 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
     TinyModelConfig,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of, plan_stand_in
+from sglang.test.unified_allocator_fixtures import (
+    arena_of,
+    plan_stand_in,
+    token_sub_pool,
+)
 
 # The kit enters a process-wide single-rank parallel override when imported;
 # keep it to the tests that build a backend from its runner.
@@ -873,21 +877,22 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             store_dtype=torch.bfloat16,
         ).placement
         self.assertEqual(placement.hosts(), ("full",))
-        specs = [
-            MHASubPoolSpec(
-                name=name,
-                layer_num=1,
-                head_num=1,
-                head_dim=8,
-                store_dtype=torch.bfloat16,
-                grow_direction=direction,
-                draft_region=placement.region(name),
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        sub_pools = [
+            token_sub_pool(
+                name,
+                direction,
+                geometry=geometry,
+                layer_ids=(layer_id,),
+                fused_draft=placement,
             )
-            for name, direction in (("full", "up"), ("swa", "down"))
+            for name, direction, layer_id in (("full", "up", 0), ("swa", "down", 1))
         ]
         buffer = arena_of(
-            total_bytes=1024 * sum(spec.entry_bytes() for spec in specs),
-            sub_pool_specs=specs,
+            sub_pools,
+            total_bytes=1024 * sum(s.layout.entry_bytes for s in sub_pools),
             device="cuda",
             enable_memory_saver=False,
             page_size=1,
@@ -896,8 +901,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         views = {
             name: MHAView(
                 arena=buffer,
-                spec=buffer.spec(name),
-                layout=buffer.unit_layout(name, (layer_id,)),
+                sub_pool=name,
+                layout=buffer.unit_layout(name),
+                geometry=geometry,
                 model_layer_ids=(layer_id,),
             )
             for name, layer_id in (("full", 0), ("swa", 1))

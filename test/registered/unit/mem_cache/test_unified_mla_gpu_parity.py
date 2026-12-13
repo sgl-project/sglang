@@ -26,10 +26,11 @@ import unittest
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import MLAGeometry
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, token_sub_pool
 
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
@@ -56,17 +57,17 @@ def _marked(loc: torch.Tensor):
 
 
 def _make_pools(ps: int, n_tokens: int = 4096):
-    from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec, MLAView
+    from sglang.srt.mem_cache.kv.layout.mla import MLAView
     from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 
-    full = MLASubPoolSpec(
-        name="full",
+    full = token_sub_pool(
+        "full",
+        "down",
+        geometry=MLAGeometry(
+            kv_lora_rank=_LORA, qk_rope_head_dim=_ROPE, kv_cache_dtype=_DTYPE
+        ),
         layer_num=_L,
-        kv_lora_rank=_LORA,
-        qk_rope_head_dim=_ROPE,
-        store_dtype=_DTYPE,
-        grow_direction="down",
     )
     mamba = MambaSubPoolSpec(
         name="mamba",
@@ -77,19 +78,20 @@ def _make_pools(ps: int, n_tokens: int = 4096):
         temporal_dtype=torch.float32,
         grow_direction="up",
     )
-    total = full.entry_bytes() * n_tokens + mamba.entry_bytes() * 16
+    total = full.layout.entry_bytes * n_tokens + mamba.entry_bytes() * 16
     pool = arena_of(
+        [full, mamba],
         total_bytes=total,
-        sub_pool_specs=[full, mamba],
         device=_DEV,
         enable_memory_saver=False,
         page_size=ps,
     )
     unified = MLAView(
         arena=pool,
-        spec=pool.spec("full"),
+        sub_pool="full",
+        geometry=pool.sub_pool("full").parts[0].geometry,
         layout=pool.unit_layout("full"),
-        kv_cache_dtype=_DTYPE,
+        model_layer_ids=pool.sub_pool("full").layer_ids,
     )
     max_tokens = pool.num_entries("full")
     ref = MLATokenToKVPool(
