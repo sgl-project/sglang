@@ -566,6 +566,21 @@ class TestPuzzleExpertLocation(CustomTestCase):
             ep_num_redundant_experts=2,
         )
 
+    def test_lora_on_a_heterogeneous_layout_is_not_refused(self):
+        """The adapter's own targets decide; startup only has the path or a name."""
+        # The adapter config is read after this point, so the path need not exist.
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            lora_paths=["/nonexistent/attention-only-adapter"],
+        )
+        # A name-level down_proj may be the shared expert's, not the routed one.
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=True,
+            max_lora_rank=16,
+            lora_target_modules=["down_proj"],
+        )
+
     def test_a_puzzle_config_under_another_arch_name_is_gated(self):
         """An overridden architectures list still builds the per-block top-k."""
         config = puzzle_config(block_configs())
