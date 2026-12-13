@@ -9,7 +9,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import (
@@ -20,6 +19,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
 )
+from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -130,7 +130,10 @@ def _context_attention(
 def _fused_rollout(
     hidden_query: torch.Tensor, token_inputs: torch.Tensor, head_dim: int
 ) -> bool:
-    """Whether a slot's blocks run as domino_rollout_fused's launches."""
+    """Fuse the dense steps for small BF16 rollouts on ROCm."""
+    if not is_hip():
+        return False
+
     from sglang.kernels.ops.speculative.domino_rollout_fused import (
         MAX_ROWS,
         MIN_WIDTH,
@@ -141,6 +144,7 @@ def _fused_rollout(
     return (
         _fused_attention(hidden_query, head_dim)
         and hidden_query.dtype == token_inputs.dtype == torch.bfloat16
+        and token_inputs.device == hidden_query.device
         and token_inputs.is_contiguous()
         and 0 < 2 * bs <= MAX_ROWS
         and MIN_WIDTH <= width <= max_width(hidden_query.device.index)
@@ -250,7 +254,6 @@ class TransformerCorrector(nn.Module):
         )
         self.output_norm = nn.RMSNorm(width, eps)
         self.mlp_act = SiluAndMul()
-        self.fused_rollout = envs.SGLANG_DOMINO_FUSED_ROLLOUT.get()
         self._rollout_plans: dict = {}
         # corrector_rollout's stacked weights, and whether it serves a rollout shape
         self._kernel_weight_cache: dict = {}
@@ -446,9 +449,7 @@ class TransformerCorrector(nn.Module):
         ]
         previous = anchors
         picks, q_rows = [], []
-        fused = self.fused_rollout and _fused_rollout(
-            hidden_query, token_inputs, head_dim
-        )
+        fused = _fused_rollout(hidden_query, token_inputs, head_dim)
         fused_head = fused and _fused_head(embed_proj, state_t)
         for i in range(num_slots):
             if fused:
@@ -793,6 +794,9 @@ def _rollout_kernel_decides(
     reason = None
     if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
         reason = f"activations {hidden.dtype} on {hidden.device.type}"
+    elif not is_cuda():
+        # ROCm tensors also report is_cuda, but this kernel uses CUDA clusters.
+        reason = "thread-block clusters require CUDA"
     elif torch.cuda.get_device_capability(hidden.device)[0] < 9:
         reason = "no thread-block clusters (SM < 90)"
     elif corrector.head_dim % 8:

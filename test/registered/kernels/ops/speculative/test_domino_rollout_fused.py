@@ -16,8 +16,8 @@ from sglang.kernels.ops.speculative.domino_rollout_fused import (
     corrector_residual,
     max_width,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.speculative import domino_corrector
 from sglang.srt.speculative.domino_corrector import TransformerCorrector, _rms_norm
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
@@ -220,12 +220,11 @@ ROLLOUT_ATOL_OF_MAX = 0.04
     "bs,width,layers,emb",
     [(1, MIN_WIDTH, 1, 64), (3, 256, 2, 256), (MAX_ROWS // 2, MAX_WIDTH, 2, 96)],
 )
-def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
+def test_automatic_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     """The rollout's wiring: which streams, weights and slot each launch reads."""
-    with envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(False):
+    with patch.object(domino_corrector, "_fused_rollout", return_value=False):
         ref, _, slots = _propose(bs, width, layers, emb=emb)
     with (
-        envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(True),
         patch.object(
             domino_rollout_fused,
             "corrector_norm_gemm",
@@ -238,6 +237,11 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         ) as head_correction,
     ):
         out, _, _ = _propose(bs, width, layers, emb=emb)
+    if torch.version.hip is None:
+        norm_gemm.assert_not_called()
+        head_correction.assert_not_called()
+        assert torch.equal(out, ref)
+        return
     assert norm_gemm.call_count == 3 * layers * slots
     # An emb that is neither a multiple of 64 nor a power of two keeps the unfused head.
     assert head_correction.call_count == (emb != 96)
@@ -264,11 +268,10 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
 )
 def test_rollout_outside_the_fused_coverage_stays_unfused(propose_kwargs):
     """A shape a launch cannot hold must run unfused, not as a truncated or misread launch."""
-    with envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(False):
+    with patch.object(domino_corrector, "_fused_rollout", return_value=False):
         ref, ref_picks, _ = _propose(layers=1, **propose_kwargs)
     outside = AssertionError("fused launch outside its coverage")
     with (
-        envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(True),
         patch.object(domino_rollout_fused, "corrector_norm_gemm", side_effect=outside),
         patch.object(domino_rollout_fused, "corrector_residual", side_effect=outside),
         patch.object(
