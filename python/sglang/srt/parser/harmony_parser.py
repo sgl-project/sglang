@@ -232,7 +232,10 @@ class CanonicalStrategy:
         channel_header = text[channel_start:channel_end]
 
         channel_type = self._extract_channel_type(channel_header)
-        if channel_type != "analysis":
+        # A recipient (analysis to=browser.search) marks a built-in tool
+        # call even on the analysis channel; streaming its arguments as
+        # reasoning would drop them before <|call|> arrives.
+        if channel_type != "analysis" or re.search(r"\bto=\S+", channel_header):
             return None  # Only stream analysis content - tool calls wait for completion
 
         # Extract partial content after <|message|>
