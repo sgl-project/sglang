@@ -329,6 +329,14 @@ impl Worker {
         self.openai.as_ref()
     }
 
+    pub(crate) fn all_support_mistral_common_thinking(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|w| {
+                w.openai_settings()
+                    .is_some_and(|s| s.supports_mistral_common_thinking)
+            })
+    }
+
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
     }
