@@ -703,10 +703,6 @@ class OpenAIServingChat(OpenAIServingBase):
             cls.__name__.startswith("Qwen4Tokenizer")
             for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
         )
-        self._normalize_mm_messages = None
-        if self.is_qwen4_tokenizer:
-            processor = getattr(tokenizer_manager, "processor", None)
-            self._normalize_mm_messages = getattr(processor, "normalize_messages", None)
         # The checkpoint's tokenizer-compat/ Jinja template takes the same thinking
         # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer.
         self.uses_qwen4_thinking_kwargs = (
@@ -2670,12 +2666,16 @@ class OpenAIServingChat(OpenAIServingBase):
             # These templates pair tool results by position.
             sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
             template_kwargs = request.chat_template_kwargs or {}
-            if is_multimodal and callable(self._normalize_mm_messages):
-                # Use the processor's message order for both media and prompt placeholders.
-                messages = self._normalize_mm_messages(
-                    messages,
-                    preserve_thinking=template_kwargs.get("preserve_thinking", True),
-                )
+            mm_processor = (
+                self.tokenizer_manager.mm_processor if is_multimodal else None
+            )
+            normalized = (
+                mm_processor.normalize_chat_messages(messages, template_kwargs)
+                if mm_processor is not None
+                else None
+            )
+            if normalized is not None:
+                messages = normalized
             elif (
                 self.template_manager.jinja_template_may_reorder_tool_results
                 or sort_text_runs

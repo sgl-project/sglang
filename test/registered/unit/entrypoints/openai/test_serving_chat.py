@@ -181,6 +181,7 @@ class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
+        self.mm_processor = None
         self.model_config = Mock(is_multimodal=False, vocab_size=32000)
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
@@ -594,7 +595,21 @@ class ServingChatTestCase(CustomTestCase):
             ["call-a", "call-b", "call-c", "call-d"],
         )
 
-    def _qwen4_media_chat(self, processor):
+    def _install_qwen4_processor(self, normalize):
+        from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+        class Qwen4VLProcessor:
+            chat_template = None
+
+        processor = Qwen4VLProcessor()
+        processor.tokenizer = self.tm.tokenizer
+        if normalize is not None:
+            processor.normalize_messages = normalize
+        self.tm.processor = processor
+        self.tm.mm_processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        self.tm.mm_processor._processor = processor
+
+    def _qwen4_media_chat(self, normalize):
         # Render in call order independently of the processor's normalization.
         render = self._render_tool_results_in_call_order
 
@@ -608,7 +623,7 @@ class ServingChatTestCase(CustomTestCase):
                 return bytes(ids).decode()
 
         self.tm.tokenizer = Qwen4Tokenizer()
-        self.tm.processor = processor
+        self._install_qwen4_processor(normalize)
         self.tm.model_config.hf_config.model_type = "qwen4_exp"
         template = TemplateManager()
         template.load_chat_template(self.tm, None, "dummy")
@@ -620,9 +635,8 @@ class ServingChatTestCase(CustomTestCase):
         def normalize(messages, *, preserve_thinking):
             return [messages[i] for i in (0, 2, 1, 3, 5, 4)]
 
-        processor = Mock(chat_template=None)
-        processor.normalize_messages.side_effect = normalize
-        chat = self._qwen4_media_chat(processor)
+        normalizer = Mock(side_effect=normalize)
+        chat = self._qwen4_media_chat(normalizer)
         first = self._tool_round(["a", "b"], ["b", "a"])
         second = self._tool_round(["b", "a"], ["a", "b"], "video_url")
         for tool in first[1:] + second[1:]:
@@ -644,7 +658,7 @@ class ServingChatTestCase(CustomTestCase):
                 result = chat._apply_jinja_template(request, None, is_multimodal=True)
 
                 self.assertEqual(
-                    processor.normalize_messages.call_args.kwargs,
+                    normalizer.call_args.kwargs,
                     request.chat_template_kwargs,
                 )
                 self.assertEqual(
@@ -662,21 +676,16 @@ class ServingChatTestCase(CustomTestCase):
         request = ChatCompletionRequest(
             model="x", messages=self._tool_round(["a"], ["a"])
         )
-        for processor in (
-            None,
-            object(),
-            Mock(chat_template=None, normalize_messages=False),
-        ):
-            with self.subTest(processor=processor):
-                chat = self._qwen4_media_chat(processor)
-                result = chat._apply_jinja_template(request, None, is_multimodal=True)
-                self.assertEqual(result.prompt, "<image>")
-                self.assertEqual(result.image_data[0].url, "a")
+        chat = self._qwen4_media_chat(None)
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(result.prompt, "<image>")
+        self.assertEqual(result.image_data[0].url, "a")
 
     def test_qwen4_compat_jinja_uses_detected_tool_order(self):
         self.tm.server_args.reasoning_parser = "qwen4"
         self.tm.model_config.hf_config.model_type = "qwen4_moe"
-        self.tm.processor = Mock(chat_template=None)
+        normalizer = Mock()
+        self._install_qwen4_processor(normalizer)
         tokenizer = self.tm.tokenizer
         tokenizer.get_vocab.return_value = {}
         tokenizer.encode.side_effect = lambda text: list(text.encode())
@@ -707,7 +716,7 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(
                     [image.url for image in result.image_data], list(order)
                 )
-                self.tm.processor.normalize_messages.assert_not_called()
+                normalizer.assert_not_called()
 
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
