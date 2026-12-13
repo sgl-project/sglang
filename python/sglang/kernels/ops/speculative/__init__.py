@@ -90,6 +90,13 @@ register_kernel(
         target="sglang.kernels.ops.speculative.pack_verify_mask:pack_verify_mask_into",
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.top_p_for_top_k_support",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.top_p_mass:top_p_for_top_k_support",
+    )
+)
 
 for _fn in (
     "corrector_history_attention",
