@@ -40,6 +40,15 @@ repos:
           python/sglang/kernels/aot/.*|
           python/sglang/(api|encoder|json)/v1/.*\.pyi?$|
           )$
+      - id: ruff
+        alias: forbid-orjson
+        name: reject orjson and FastAPI's ORJSONResponse (use meteorjson)
+        args:
+          - --select=TID251
+          - >-
+            --config=lint.flake8-tidy-imports.banned-api = {
+            "orjson" = {msg = "orjson has unpatched code-execution bugs: import meteorjson"},
+            "fastapi.responses.ORJSONResponse" = {msg = "it renders with orjson: use sglang.srt.utils.json_response.ORJSONResponse"}}
       - id: ruff-format
         exclude: '^python/sglang/(api|encoder|json)/v1/.*\.pyi?$'
   - repo: https://github.com/codespell-project/codespell
