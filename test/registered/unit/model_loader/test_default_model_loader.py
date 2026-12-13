@@ -715,5 +715,104 @@ class TestGGUFConfigIsolation(CustomTestCase):
             )
 
 
+class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
+    def test_draft_auto_drops_enable_gds_from_fastsafetensors_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="fastsafetensors",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false, "num_threads": 4}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config("auto")
+            target_cfg = load_model_utils.build_model_selection_load_config(None)
+
+        self.assertEqual(draft_cfg.load_format, "auto")
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 4})
+        # Draft config passes DefaultModelLoader validation cleanly.
+        DefaultModelLoader(draft_cfg)
+        self.assertEqual(target_cfg.load_format, "fastsafetensors")
+        self.assertEqual(
+            target_cfg.model_loader_extra_config,
+            {"enable_gds": False, "num_threads": 4},
+        )
+        DefaultModelLoader(target_cfg)
+
+    def test_draft_fastsafetensors_drops_max_inflight_bytes_from_auto_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config(
+                "fastsafetensors"
+            )
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 2})
+        DefaultModelLoader(draft_cfg)
+
+    def test_unknown_keys_still_rejected_on_draft_and_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="fastsafetensors",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false, "bogus_key": 1}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config("auto")
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"bogus_key": 1})
+        with self.assertRaisesRegex(ValueError, "Unexpected extra config keys"):
+            DefaultModelLoader(draft_cfg)
+
+    def test_same_format_keeps_strict_validation_for_mismatched_key(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            target_cfg = load_model_utils.build_model_selection_load_config(None)
+        with self.assertRaisesRegex(ValueError, "Unexpected extra config keys"):
+            DefaultModelLoader(target_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()
