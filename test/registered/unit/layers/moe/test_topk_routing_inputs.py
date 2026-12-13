@@ -421,8 +421,9 @@ class TestTopKRoutingInputs(CustomTestCase):
                         self.assertIs(actual_weights, weights)
 
     def test_fp8_padding_bound_still_runs_select_experts_hooks(self):
-        """With a padding bound and no placement remap, routed-expert capture,
-        distribution recording and routing simulation must still see the routes."""
+        """A padding bound without a placement remap keeps the in-kernel router, since
+        materializing costs a TopK and a mask per layer each decode step; routed-expert
+        capture, distribution recording and routing simulation still see the routes."""
         from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
         from sglang.srt.layers.moe.token_dispatcher.standard import (
@@ -505,6 +506,10 @@ class TestTopKRoutingInputs(CustomTestCase):
                     quant_info,
                     MoeRunnerConfig(activation="silu"),
                 )
+
+        with self.subTest(hook=None):
+            run_layer()
+            self.assertEqual(kernels, ["logits"])
 
         with self.subTest(hook="capture"):
             hook = Hook()
