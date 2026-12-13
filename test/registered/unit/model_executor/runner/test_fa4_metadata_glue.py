@@ -183,6 +183,37 @@ class TestFlashAttentionGluedSwaRefillParity(CustomTestCase):
                 [0, 0, 0, 0],
             )
 
+    def test_eager_and_non_verify_keep_iteration_plan_write_ids_when_glued(self):
+        glued = _make_fa_backend(_metadata_glued=True)
+        plan_locs = torch.tensor([90, 91, 92, 93], dtype=torch.int64)
+        glued.runner_ids.write_ids.return_value = plan_locs
+
+        # Eager metadata calls _get_swa_write_locations directly (use_static_slot=False).
+        eager_fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            spec_info=None,
+            out_cache_loc=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+        )
+        got = glued._get_swa_write_locations(eager_fb)
+        self.assertIs(got, plan_locs)
+        glued.runner_ids.write_ids.assert_called_once()
+
+        # Non-verify graph refill (DECODE) also stays on the iteration plan's write IDs.
+        glued.runner_ids.write_ids.reset_mock()
+        decode_fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=4,
+            spec_info=None,
+            out_cache_loc=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+        )
+        glued._refill_swa_write_locations(decode_fb, in_capture=False)
+        glued.runner_ids.write_ids.assert_called_once()
+        self.assertEqual(
+            glued.cuda_graph_swa_out_cache_loc[:4].tolist(),
+            plan_locs.tolist(),
+        )
+
 
 class TestEarlyVerifyMetadataVariantGating(CustomTestCase):
     def _make_runner(self, attention_graph_variants=None):

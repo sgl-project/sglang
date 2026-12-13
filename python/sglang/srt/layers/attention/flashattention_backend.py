@@ -865,11 +865,13 @@ class FlashAttentionBackend(AttentionBackend):
         self._metadata_glued = True
         return ""
 
-    def _get_swa_write_locations(self, forward_batch: ForwardBatch):
+    def _get_swa_write_locations(
+        self, forward_batch: ForwardBatch, *, use_static_slot: bool = False
+    ):
         """This step's sliding-window write ids: the plan's, sliced per
         draft step the way `out_cache_loc` is."""
         if (
-            self._metadata_glued
+            use_static_slot
             and not self.runner_ids.is_translating
             and forward_batch.out_cache_loc is not None
         ):
@@ -899,7 +901,12 @@ class FlashAttentionBackend(AttentionBackend):
     ) -> None:
         """Refill the SWA write-target buffer (bound as a metadata view in
         _bind_metadata_buffers) from the live out_cache_loc before replay."""
-        swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
+        swa_out_cache_loc = self._get_swa_write_locations(
+            forward_batch,
+            use_static_slot=(
+                self._metadata_glued and forward_batch.forward_mode.is_target_verify()
+            ),
+        )
         n = swa_out_cache_loc.shape[0]
         assert_buffer_fits(
             n,
