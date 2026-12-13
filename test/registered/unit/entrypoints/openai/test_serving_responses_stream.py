@@ -435,6 +435,24 @@ class WhitespaceBeforeToolCallTestCase(CustomTestCase):
         self.assertEqual(deltas, ["\n\n", "Hi"])
         self.assertEqual(streamed[-1]["content"][0]["text"], "\n\nHi")
 
+    def test_whitespace_streams_at_once_when_no_call_can_reach_the_client(self):
+        """A request rendered in its own wire form keeps the tool parser on under
+        `none`, only to drop forbidden calls; no call can follow, so leading
+        whitespace still streams as it arrives."""
+        from sglang.srt.entrypoints.openai.protocol import ResponseToolState
+
+        self.request.tool_choice = "none"
+        self.request._tool_state = ResponseToolState(
+            chat_tools=self.serving._response_tools_to_chat_tools(self.request)
+        )
+        events, streamed, _ = self._run(["Think.\n", "</think>", "\n\n", "Hi"])
+        deltas = [
+            p["delta"]
+            for p in event_payloads(events)
+            if p["type"] == "response.output_text.delta"
+        ]
+        self.assertEqual(deltas, ["\n\n", "Hi"])
+
     def test_unstripped_detector_drops_whitespace_before_call(self):
         """qwen3_coder keeps the text before a call as-is, so the full response
         path must skip a whitespace-only message the same way streaming does."""

@@ -2858,10 +2858,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         }
         tool_call_states: dict[int, dict[str, Any]] = {}
         # Whitespace-only text not yet given a message item; only held when
-        # the request can produce a tool call that would make it a separator.
+        # a call can reach the client and make it a separator. Under `none`
+        # the parser still runs, but only to drop forbidden calls.
         held_whitespace = ""
-        hold_leading_whitespace = required_json or self._tool_call_parsing_enabled(
-            request, chat_tools
+        hold_leading_whitespace = required_json or (
+            self._tool_call_parsing_enabled(request, chat_tools)
+            and request.effective_tool_choice() != "none"
         )
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
@@ -3076,21 +3078,22 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                     )
                 )
+            events.append(_message_text_delta(text))
+            return events
+
+        def _message_text_delta(text: str) -> str:
             message_state["text"] += text
-            events.append(
-                _send_event(
-                    openai_responses_types.ResponseTextDeltaEvent(
-                        type="response.output_text.delta",
-                        sequence_number=-1,
-                        content_index=0,
-                        output_index=message_state["output_index"],
-                        item_id=message_state["item_id"],
-                        delta=text,
-                        logprobs=[],
-                    )
+            return _send_event(
+                openai_responses_types.ResponseTextDeltaEvent(
+                    type="response.output_text.delta",
+                    sequence_number=-1,
+                    content_index=0,
+                    output_index=message_state["output_index"],
+                    item_id=message_state["item_id"],
+                    delta=text,
+                    logprobs=[],
                 )
             )
-            return events
 
         def _namespace_field(state: dict) -> dict:
             return {"namespace": state["namespace"]} if state["namespace"] else {}
@@ -3488,7 +3491,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         # Whitespace before any visible text may only separate
                         # </think> from a call; hold it until text follows.
                         if message_state["open"]:
-                            yield from _emit_message_text(normal_text)
+                            yield _message_text_delta(normal_text)
                             return
                         if hold_leading_whitespace and not normal_text.strip():
                             held_whitespace += normal_text
