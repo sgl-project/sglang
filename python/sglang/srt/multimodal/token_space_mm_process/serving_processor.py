@@ -11,6 +11,9 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -141,6 +144,12 @@ class TokenSpaceSGLangProcessor:
         self.mm_tokens = self._serving_spec.build_mm_tokens(_processor)
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where the serving spec opts in."""
+        if self._serving_spec.pixel_values_in_model_dtype:
+            # The core casts each item before its host copy, as legacy does.
+            self._core._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
 
     @property
     def cudaipc_mmfeature_pool(self):
