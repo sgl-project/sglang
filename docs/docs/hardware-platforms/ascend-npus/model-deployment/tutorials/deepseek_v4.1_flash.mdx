@@ -51,7 +51,7 @@ backend. Keep the same SGLang revision and model checkpoint available at the sam
 
 ### Model weights
 
-Select the checkpoint for your hardware: [DeepSeek-V4.1-Flash-1017-W8A8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8)
+Select the checkpoint for your hardware: [DeepSeek-V4.1-Flash-1017-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
 for A3, or the [DeepSeek-V4.1-Flash-1017 checkpoint](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 for A5 (950PR/DT Series). Set `MODEL_PATH` to the directory containing the selected checkpoint. Replace the placeholder
 path in the script with the checkpoint directory available in your environment. For multi-node deployments, make the
@@ -125,7 +125,7 @@ docker exec -it "$NAME" bash
 
 <Note>
 DSpark Compact requires an SGLang build that includes NPU V4.1 ragged verification and
-`sglang.benchmark.dspark_sps_profiler`, together with `sgl_kernel_npu >= 2026.12.0.post2` and matching CANN, TorchNPU,
+`sglang.benchmark.dspark_sps_profiler`, together with `sgl_kernel_npu >= 2026.12.0.post3` and matching CANN, TorchNPU,
 and Triton-Ascend dependencies. Compact also needs confidence estimates, supplied by trained Confidence Head weights
 or an online acceptance estimator supported by the runtime.
 </Note>
@@ -222,7 +222,7 @@ export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 export SGLANG_OPT_FP8_WO_A_GEMM=False
 
 # Model and distributed deployment settings
-export MODEL_PATH="${MODEL_PATH:-/path/to/DeepSeek-V4.1-Flash-1017-w8a8}"
+export MODEL_PATH="${MODEL_PATH:-/path/to/DeepSeek-V4.1-Flash-1017-w4a8}"
 SERVED_MODEL_NAME="dsv41"
 NUM_NPUS_PER_NODE=16
 PORT=30000
@@ -430,7 +430,7 @@ Keep NPU decode graphs enabled, pipeline parallelism at one, and attention conte
   <Tab title="A3 Series">
 
 ```bash
-MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w8a8 \
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
 ENABLE_DSPARK=1 \
 SGLANG_RAGGED_VERIFY_MODE=static \
 SGLANG_DSPARK_ENABLE_SPS_RECORD=1 \
@@ -502,7 +502,7 @@ unset SGLANG_DSPARK_DEBUG_DUMP
   <Tab title="A3 Series">
 
 ```bash
-MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w8a8 \
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
 ENABLE_DSPARK=1 \
 SGLANG_RAGGED_VERIFY_MODE=compact \
 bash launch_dsv41_a3.sh \
