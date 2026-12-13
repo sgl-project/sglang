@@ -33,7 +33,10 @@ from sglang.srt.multimodal.mm_utils import (
     process_anyres_image,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultimodalProcessor,
+    MultimodalSpecialTokens,
+)
 from sglang.srt.utils import logger
 
 
@@ -45,9 +48,26 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
         LlavaMistralForCausalLM,
     ]
     gpu_image_decode = False  # Llava processes loaded image as PIL image explicitly
+    _DEFAULT_IMAGE_TOKEN_IDS = {
+        "LlavaMistralForCausalLM": 32000,
+        "LlavaQwenForCausalLM": 151646,
+    }
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        image_token_id = getattr(hf_config, "image_token_index", None)
+        if image_token_id is None:
+            image_token_id = getattr(hf_config, "image_token_id", None)
+        if image_token_id is None:
+            for arch in getattr(hf_config, "architectures", None) or ():
+                if arch in self._DEFAULT_IMAGE_TOKEN_IDS:
+                    image_token_id = self._DEFAULT_IMAGE_TOKEN_IDS[arch]
+                    break
+        if image_token_id is not None:
+            self.mm_tokens = MultimodalSpecialTokens(
+                image_token_id=image_token_id,
+                video_token_id=image_token_id,
+            )
 
     @staticmethod
     def _preprocess_image_task(
