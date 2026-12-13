@@ -1,6 +1,7 @@
 ---
 title: PPLX-Decider-v1-27B
 description: "Deploy PPLX-Decider-v1-27B with SGLang. Perplexity's decision model, fine-tuned from Qwen3.8-27B, returns calibrated probabilities for choice, yes or no, and score questions on /v1/systemone, on one NVIDIA H200 or GB300 in BF16."
+modalities: [text]
 ---
 
 ## Deployment
