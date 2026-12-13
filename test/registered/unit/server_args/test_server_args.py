@@ -3364,6 +3364,46 @@ class TestHiCacheArgs(CustomTestCase):
             with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override(backend):
                 handle_hicache(args)
 
+    def test_hicache_load_block_quota_needs_the_mha_kernel_load_back(self):
+        """The quota reaches only the MHA host pool's per-layer load-back
+        kernel on the layer_first / page_first layouts; anything else would
+        ignore it, so the launch is refused."""
+        base = dict(
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="buffer_only",
+            hicache_storage_backend="file",
+        )
+        for quota in (0, -1):
+            with self.subTest(quota=quota):
+                args = self._make_args(**base, hicache_load_block_quota=quota)
+                with self.assertRaisesRegex(ValueError, "must be > 0"):
+                    handle_hicache(args)
+        for layout, io_backend in (
+            ("page_first_direct", "direct"),
+            ("page_head", "kernel"),
+        ):
+            with self.subTest(layout=layout, io_backend=io_backend):
+                args = self._make_args(
+                    **base,
+                    hicache_load_block_quota=4,
+                    hicache_mem_layout=layout,
+                    hicache_io_backend=io_backend,
+                )
+                with self.assertRaisesRegex(ValueError, "layer_first or page_first"):
+                    handle_hicache(args)
+        for mla in (True, False):
+            with self.subTest(mla=mla):
+                args = self._make_args(**base, hicache_load_block_quota=4)
+                with patch(
+                    "sglang.srt.arg_groups.hicache_hook.use_mla_backend",
+                    return_value=mla,
+                ):
+                    if mla:
+                        with self.assertRaisesRegex(ValueError, "MHA host pool only"):
+                            handle_hicache(args)
+                    else:
+                        handle_hicache(args)
+
     def test_dcp_storage_rejects_buffer_only(self):
         for dcp_size in (2, 8):
             for backend in ("file", "mooncake"):

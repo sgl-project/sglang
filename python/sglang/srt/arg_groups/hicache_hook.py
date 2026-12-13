@@ -25,6 +25,9 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    quota = cfg.hicache_load_block_quota
+    if quota is not None and quota <= 0:
+        raise ValueError(f"--hicache-load-block-quota must be > 0, got {quota}.")
     from sglang.srt.mem_cache.unified_cache.linker_config import (
         UnifiedCacheLinkerConfig,
         parse_linker_load_options,
@@ -143,6 +146,29 @@ def handle_hicache(server_args: Any):
 
     # Step 3: DCP compatibility for the L2 (device<->host) path.
     resolve_hicache_dcp_compatibility(server_args)
+    validate_hicache_load_block_quota(server_args)
+
+
+def validate_hicache_load_block_quota(server_args: Any):
+    """--hicache-load-block-quota reaches only the MHA host pool's per-layer
+    load-back kernel, on the layer_first and page_first layouts."""
+    cfg = resolving_view(server_args)
+    if cfg.hicache_load_block_quota is None:
+        return
+    if cfg.hicache_io_backend != "kernel" or cfg.hicache_mem_layout not in (
+        "layer_first",
+        "page_first",
+    ):
+        raise ValueError(
+            "--hicache-load-block-quota requires --hicache-io-backend kernel "
+            "with the layer_first or page_first layout; resolved "
+            f"{cfg.hicache_io_backend!r} with {cfg.hicache_mem_layout!r}."
+        )
+    if use_mla_backend(server_args):
+        raise ValueError(
+            "--hicache-load-block-quota applies to the MHA host pool only; "
+            "the MLA host pool does not read it."
+        )
 
 
 def handle_hicache_ratio_default(server_args: Any):

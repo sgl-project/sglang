@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
 from sglang.srt.mem_cache.pool_host import mamba as mamba_pool_host
+from sglang.srt.mem_cache.pool_host import mha as mha_pool_host
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
 )
@@ -53,6 +54,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 class TestHostKVCache(CustomTestCase):
     def setUp(self):
+        # The MHA host pool reads its HiCache config at construction.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
         self.page_size = 2
         # Small device pool is enough to construct the host pool.
         self.device_pool = MHATokenToKVPool(
@@ -1721,6 +1726,77 @@ class TestMambaXpuBackupDispatch(CustomTestCase):
         draft = _mamba_state(layers=1, slots=self.SLOTS)
         _, sources = self._backup((draft,), chunk_bytes=1)
         self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 1)] * 6)
+
+
+class TestHiCacheLoadBlockQuota(CustomTestCase):
+    """The per-layer load-back kernel gets --hicache-load-block-quota; unset,
+    it gets None, which keeps the kernel's own default."""
+
+    def _load_layer(self, layout, quota):
+        override = get_context().override_server_args(hicache_load_block_quota=quota)
+        override.install()
+        self.addCleanup(override.restore)
+        device = MHATokenToKVPool(
+            size=15,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=4,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        host = MHATokenToKVPoolHost(
+            buffer_info=device.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            page_size=2,
+            layout=layout,
+            pin_memory=False,
+            device="cpu",
+            allocator_type="default",
+            device_capacity_tokens=device.size,
+            start_layer=device.start_layer,
+            end_layer=device.end_layer,
+            write_back_staging=device.hicache_write_back_staging,
+        )
+        # The JIT kernel is CUDA-only; its stand-in below does the same copy.
+        host.can_use_jit = True
+        for buffer in host.kv_buffer:
+            buffer.copy_(torch.randn_like(buffer, dtype=torch.float32))
+        host_indices = torch.tensor([2, 3, 6, 7])
+        device_indices = torch.tensor([4, 5, 8, 9])
+        quotas = []
+
+        def kernel(*, k_cache_dst, v_cache_dst, k_cache_src, v_cache_src, **kw):
+            quotas.append(kw["block_quota"])
+            dst, src = kw["indices_dst"], kw["indices_src"]
+            k_cache_dst[dst] = k_cache_src[src].to(k_cache_dst.dtype)
+            v_cache_dst[dst] = v_cache_src[src].to(v_cache_dst.dtype)
+
+        with unittest.mock.patch.object(
+            mha_pool_host, "jit_transfer_hicache_one_layer", kernel
+        ):
+            host.load_to_device_per_layer(
+                device, host_indices, device_indices, layer_id=1, io_backend="kernel"
+            )
+        for device_buffer, host_buffer in zip(
+            (device.k_buffer[1], device.v_buffer[1]), host.kv_buffer
+        ):
+            # layer_first is [layer, slot, ...], page_first [slot, layer, ...].
+            rows = (
+                host_buffer[1, host_indices]
+                if layout == "layer_first"
+                else host_buffer[host_indices, 1]
+            )
+            torch.testing.assert_close(device_buffer[device_indices], rows)
+        return quotas
+
+    def test_load_back_passes_the_quota(self):
+        for layout in ("layer_first", "page_first"):
+            for quota in (None, 4):
+                with self.subTest(layout=layout, quota=quota):
+                    self.assertEqual(self._load_layer(layout, quota), [quota])
 
 
 if __name__ == "__main__":
