@@ -18,14 +18,17 @@ plain runs of token entries, so such a composition is refused.
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, Dict, List, Protocol, Tuple, runtime_checkable
+from typing import ClassVar, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 import torch
 
-from sglang.srt.mem_cache.kv.layout.base import (
-    SubPoolSpec,
-    check_physical_id_bound,
-    dense_rows,
+from sglang.srt.mem_cache.kv.decl import RowFamily
+from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
 )
 from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
 
@@ -38,8 +41,6 @@ class UnitPart(ABC):
     """One part of a composite unit, ``layer_num`` layers of it."""
 
     placement: ClassVar[str]
-    # Whether the part's readers want its unit zeroed when handed out.
-    zero_on_handout: ClassVar[bool] = False
 
     name: str
     layer_num: int
@@ -59,16 +60,10 @@ class UnitPart(ABC):
         return ROW_ALIGN_BYTES
 
     @abstractmethod
-    def views(
-        self,
-        raw: torch.Tensor,
-        *,
-        offset: int,
-        spec: "CompositeSubPoolSpec",
-        pages: int,
-    ) -> List[torch.Tensor]:
-        """Per layer, the part's data in every page, starting at byte
-        ``offset`` of page 0 (page ``p`` at ``p * spec.page_bytes()``)."""
+    def unit_types(
+        self, *, offset: int, spec: "CompositeSubPoolSpec"
+    ) -> Tuple[TypeRows, ...]:
+        """The part's rows from byte ``offset`` of page 0 (`kv/layout/unit.py`)."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,9 +73,12 @@ class LayerMajorRows(UnitPart):
     a row-sized token stride inside a page."""
 
     placement: ClassVar[str] = PER_PAGE
-    zero_on_handout: ClassVar[bool] = True
 
     row_bytes: int
+    # What a row holds: row_bytes // itemsize elements of it.
+    dtype: torch.dtype = torch.uint8
+    # The elements at a row's start a value read takes (`TypeRows.value_width`).
+    value_width: Optional[int] = None
 
     @property
     def page_addressable(self) -> bool:
@@ -93,27 +91,36 @@ class LayerMajorRows(UnitPart):
         # Readers take the page stride as a whole number of rows.
         return math.lcm(ROW_ALIGN_BYTES, self.row_bytes)
 
-    def views(self, raw, *, offset, spec, pages):
+    def unit_types(self, *, offset, spec):
         p, row = spec.page_size, self.row_bytes
-        return [
-            torch.as_strided(
-                raw,
-                (pages, p, 1, row),
-                (spec.page_bytes(), row, row, 1),
-                offset + l * p * row,
-            )
-            for l in range(self.layer_num)
-        ]
+        return (
+            TypeRows(
+                part=self.name,
+                family=self.name,
+                layer_offsets=tuple(
+                    offset + l * p * row for l in range(self.layer_num)
+                ),
+                row_stride=row,
+                rows_per_page=p,
+                row_shape=(1, row // self.dtype.itemsize),
+                value_width=self.value_width,
+                dtype=self.dtype,
+            ),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
 class PageBlobs(UnitPart):
     """One blob per page per layer, ``bytes_per_token`` per token of the page:
-    layer ``l``'s view is ``(pages, page_size * bytes_per_token)``."""
+    layer ``l``'s view is ``(pages, page_size * bytes_per_token)``. ``rows``
+    names the row families a blob holds, as (family, bytes per token, dtype) in
+    blob order, each one region of the page's rows; none: one byte row per
+    token, named after the part."""
 
     placement: ClassVar[str] = PER_PAGE
 
     bytes_per_token: int
+    rows: Tuple[Tuple[str, int, torch.dtype], ...] = ()
 
     @property
     def page_addressable(self) -> bool:
@@ -122,14 +129,26 @@ class PageBlobs(UnitPart):
     def nbytes(self, page_size: int) -> int:
         return self.layer_num * page_size * self.bytes_per_token
 
-    def views(self, raw, *, offset, spec, pages):
-        blob = spec.page_size * self.bytes_per_token
-        return [
-            torch.as_strided(
-                raw, (pages, blob), (spec.page_bytes(), 1), offset + l * blob
+    def unit_types(self, *, offset, spec):
+        p, blob = spec.page_size, spec.page_size * self.bytes_per_token
+        rows = self.rows or ((self.name, self.bytes_per_token, torch.uint8),)
+        types, start = [], 0
+        for family, row, dtype in rows:
+            types.append(
+                TypeRows(
+                    part=self.name,
+                    family=family,
+                    layer_offsets=tuple(
+                        offset + l * blob + start for l in range(self.layer_num)
+                    ),
+                    row_stride=row,
+                    rows_per_page=p,
+                    row_shape=(row // dtype.itemsize,),
+                    dtype=dtype,
+                )
             )
-            for l in range(self.layer_num)
-        ]
+            start += p * row
+        return tuple(types)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -152,17 +171,20 @@ class TokenRows(UnitPart):
     def nbytes(self, page_size: int) -> int:
         return self.layer_num * self.row_bytes
 
-    def views(self, raw, *, offset, spec, pages):
-        p, entry, row = spec.page_size, spec.token_bytes(), self.row_bytes
-        return [
-            torch.as_strided(
-                raw,
-                (pages, p, 1, row),
-                (spec.page_bytes(), entry, row, 1),
-                offset + l * row,
-            )
-            for l in range(self.layer_num)
-        ]
+    def unit_types(self, *, offset, spec):
+        return (
+            TypeRows(
+                part=self.name,
+                family=self.name,
+                layer_offsets=tuple(
+                    offset + l * self.row_bytes for l in range(self.layer_num)
+                ),
+                row_stride=spec.token_bytes(),
+                rows_per_page=spec.page_size,
+                row_shape=(1, self.row_bytes),
+                dtype=torch.uint8,
+            ),
+        )
 
 
 @runtime_checkable
@@ -174,9 +196,13 @@ class UnitPartGeometry(Protocol):
 
     def requires_unit_layout(self) -> bool: ...
 
+    def families(self) -> Tuple[RowFamily, ...]:
+        """The row families whose readers ask its regions a start alignment
+        (`RowFamily.start_align`); none asks of a part that declares none."""
+
     def unit_part(self, *, name: str, layer_num: int) -> UnitPart: ...
 
-    def unit_view(self, *, arena, spec, part, page_size): ...
+    def unit_view(self, *, arena, sub_pool, layout, part): ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -229,15 +255,6 @@ class CompositeSubPoolSpec(SubPoolSpec):
         part reads at one token stride across pages."""
         return self.page_bytes() == self.page_size * self.token_bytes()
 
-    @property
-    def zero_units_on_handout(self) -> bool:
-        return any(p.zero_on_handout for p in self.parts)
-
-    @property
-    def copies_whole_units(self) -> bool:
-        # Per-page bytes past the token entries move only with their page.
-        return not self.uniform()
-
     def offsets(self) -> Dict[str, int]:
         """Each part's byte offset in page 0: per-token parts within the first
         token entry, per-page parts after the token entries."""
@@ -255,13 +272,19 @@ class CompositeSubPoolSpec(SubPoolSpec):
                 return part
         raise KeyError(f"sub-pool {self.name!r} holds no part {name!r}")
 
-    def part_views(self, arena, name: str) -> List[torch.Tensor]:
-        """Per layer, part ``name``'s data over this sub-pool's band of
-        ``arena``, indexed by physical page."""
-        pages = dense_rows(arena, self.name) // self.page_size
-        check_physical_id_bound(sub_pool=self.name, n_rows=pages * self.page_size)
-        return self.part(name).views(
-            arena.raw, offset=self.offsets()[name], spec=self, pages=pages
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        assert page_size == self.page_size, (page_size, self.page_size)
+        offsets = self.offsets()
+        return UnitLayout(
+            # Only parts inside each token entry: plain token entries.
+            strategy=TOKEN_MAJOR if self.uniform() else LAYER_MAJOR,
+            page_size=page_size,
+            page_bytes=self.page_bytes(),
+            types=tuple(
+                rows
+                for part in self.parts
+                for rows in part.unit_types(offset=offsets[part.name], spec=self)
+            ),
         )
 
     def get_dtype(self) -> torch.dtype:

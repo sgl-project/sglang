@@ -66,12 +66,87 @@ def declares_lifetime_beside_full(model_config) -> bool:
     return model_config.is_hybrid_swa or mambaish_config(model_config) is not None
 
 
+# The part every token KV view holds; other parts get their own names.
+KV_PART = "kv"
+# A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool,
+# and the row family of their scales, which follow a page's keys.
+INDEX_K_PART = "index_k"
+INDEX_K_SCALE = "index_k_scale"
+# A request's recurrent state, one slot per request, in the state sub-pool.
+STATE_PART = "state"
+
+
+class RowFamily(msgspec.Struct, frozen=True, kw_only=True):
+    """One row per token (per layer of the part holding it): its name, its
+    shape in elements of ``dtype`` (the logical dtype: FP8 rows are FP8), the
+    elements at its start a value read takes when the row holds the value
+    inside the key (`TypeRows.value_width`), the byte grid a page laid out
+    layer by layer keeps its stride on, and the multiple of bytes, beyond the
+    element size, its readers need a region of these rows to start at."""
+
+    name: str
+    row_shape: Tuple[int, ...]
+    dtype: torch.dtype
+    value_width: Optional[int] = None
+    page_grid: int = 16
+    start_align: int = 1
+
+    @property
+    def row_bytes(self) -> int:
+        return math.prod(self.row_shape) * self.dtype.itemsize
+
+
+class RowGeometry(msgspec.Struct, frozen=True, kw_only=True):
+    """A part of one row family, which no view class reads (a label)."""
+
+    family: RowFamily
+
+    @property
+    def part_name(self) -> str:
+        return self.family.name
+
+    def families(self) -> Tuple[RowFamily, ...]:
+        return (self.family,)
+
+
 class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     head_num: int  # per rank
     head_dim: int
     v_head_dim: int
     kv_cache_dtype: torch.dtype
     is_mxfp8: bool = False
+    part_name: ClassVar[str] = KV_PART
+
+    def families(self) -> Tuple[RowFamily, ...]:
+        """K and V rows, whose readers take regions starting on 16 B; MXFP8
+        adds a block scale row each, one exponent byte per 32 values."""
+        families = (
+            RowFamily(
+                name="k",
+                row_shape=(self.head_num, self.head_dim),
+                dtype=self.kv_cache_dtype,
+                start_align=16,
+            ),
+            RowFamily(
+                name="v",
+                row_shape=(self.head_num, self.v_head_dim),
+                dtype=self.kv_cache_dtype,
+                start_align=16,
+            ),
+        )
+        if self.is_mxfp8:
+            families += tuple(
+                RowFamily(
+                    name=name,
+                    row_shape=(self.head_num, dim // 32),
+                    dtype=torch.float8_e8m0fnu,
+                )
+                for name, dim in (
+                    ("k_scale", self.head_dim),
+                    ("v_scale", self.v_head_dim),
+                )
+            )
+        return families
 
 
 # The stored latent row format of FP8 MLA with per-block scales: the FP8 NoPE
@@ -89,7 +164,7 @@ class MLARowFormat(msgspec.Struct, frozen=True, kw_only=True):
     scale_ue8m0: bool = False
 
 
-class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True):
+class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     """One latent row per token per layer. ``row_format`` stores rows in another
     format than the cache dtype's (None: plain rows). ``layer_major`` lays each
     page out layer by layer -- a layer's rows of the page contiguous, a row
@@ -101,6 +176,7 @@ class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=
     kv_cache_dtype: torch.dtype
     row_format: Optional[MLARowFormat] = None
     layer_major: bool = False
+    part_name: ClassVar[str] = KV_PART
 
     def row_bytes(self) -> int:
         if self.row_format is not None:
@@ -108,6 +184,24 @@ class MLAGeometry(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=
         return (
             self.kv_lora_rank + self.qk_rope_head_dim
         ) * self.kv_cache_dtype.itemsize
+
+    def families(self) -> Tuple[RowFamily, ...]:
+        """The latent row, whose readers take regions starting on 16 B and,
+        laid out layer by layer, a page's rows by the page stride, which must
+        then be whole rows. A value read takes its first ``kv_lora_rank``
+        elements; a stored row format holds the value quantized, its scales
+        after it, so no prefix is the value and it names no value width."""
+        row_bytes = self.row_bytes()
+        return (
+            RowFamily(
+                name="kv",
+                row_shape=(1, row_bytes // self.kv_cache_dtype.itemsize),
+                dtype=self.kv_cache_dtype,
+                value_width=self.kv_lora_rank if self.row_format is None else None,
+                page_grid=math.lcm(16, row_bytes),
+                start_align=16,
+            ),
+        )
 
 
 class IndexKeyGeometry(msgspec.Struct, frozen=True, kw_only=True):
@@ -119,6 +213,29 @@ class IndexKeyGeometry(msgspec.Struct, frozen=True, kw_only=True):
     index_head_dim: int
     use_fp4: bool = False
     quant_block_size: ClassVar[int] = 128
+    part_name: ClassVar[str] = INDEX_K_PART
+
+    def families(self) -> Tuple[RowFamily, ...]:
+        """A page's key rows, then their scale rows."""
+        if self.use_fp4:
+            key_shape, key_dtype = (self.index_head_dim // 2,), torch.float4_e2m1fn_x2
+            scale_shape, scale_dtype = (
+                (self.index_head_dim // 32,),
+                torch.float8_e8m0fnu,
+            )
+        else:
+            key_shape, key_dtype = (self.index_head_dim,), torch.float8_e4m3fn
+            scale_shape = (self.index_head_dim // self.quant_block_size,)
+            scale_dtype = torch.float32
+        # The paged index kernels load keys and scales through TMA, whose
+        # global addresses must be 16 B aligned.
+        return tuple(
+            RowFamily(name=name, row_shape=shape, dtype=dtype, start_align=16)
+            for name, shape, dtype in (
+                (INDEX_K_PART, key_shape, key_dtype),
+                (INDEX_K_SCALE, scale_shape, scale_dtype),
+            )
+        )
 
     @property
     def key_bytes_per_token(self) -> int:
@@ -151,6 +268,7 @@ class StateGeometry(msgspec.Struct, frozen=True, kw_only=True):
     request_parts: Tuple["TensorPartDecl", ...] = ()
     scratch_parts: Tuple["TensorPartDecl", ...] = ()
     replay: Optional[StateReplay] = None
+    part_name: ClassVar[str] = STATE_PART
 
     @classmethod
     def of(cls, cache_params) -> "StateGeometry":
@@ -168,16 +286,23 @@ class StateGeometry(msgspec.Struct, frozen=True, kw_only=True):
 
 class RequestGeometry(msgspec.Struct, frozen=True, kw_only=True):
     """One request row's entry: the parts, each over its layers, with the
-    alignments their consumers need (see ``TensorEntryLayout``)."""
+    alignments their consumers need (see ``TensorEntryLayout``). They are the
+    state's request parts, so they go by the state's part name."""
 
     parts: Tuple["TensorPartDecl", ...]
     row_alignments: Tuple[Tuple[str, int], ...] = ()
     offset_alignments: Tuple[Tuple[str, int], ...] = ()
     pitch_multiple: int = 1
+    part_name: ClassVar[str] = STATE_PART
 
 
 PartGeometry = Union[
-    MHAGeometry, MLAGeometry, IndexKeyGeometry, StateGeometry, RequestGeometry
+    MHAGeometry,
+    MLAGeometry,
+    IndexKeyGeometry,
+    StateGeometry,
+    RequestGeometry,
+    RowGeometry,
 ]
 
 
@@ -345,6 +470,35 @@ def kv_layer_decls(
     return tuple(
         KVLayerDecl(layer_id=layer_id, parts=tuple(parts[layer_id]))
         for layer_id in sorted(parts)
+    )
+
+
+class PartDecl(msgspec.Struct, frozen=True, kw_only=True):
+    """One part a sub-pool holds, as the planner normalizes every part: its
+    name and lifetime, its rows' geometry, the layers that read it (model
+    layers for the target's parts, lanes for a draft runner's; none for a part
+    with one row per token), who writes it (``"target"``, or ``"draft.<n>"``
+    for fused draft runner n), and for a draft replicated over DCP ranks, the
+    rows each of the owner's tokens repeats over."""
+
+    name: str
+    lifetime: KVLifetime
+    geometry: PartGeometry
+    layer_ids: Tuple[int, ...] = ()
+    owner: str = "target"
+    token_replicas: int = 1
+
+
+def token_parts(
+    decls: Iterable[KVLayerDecl], *, name: str, geometry: RowGeometry
+) -> Tuple[PartDecl, ...]:
+    """Part ``name``, one ``geometry`` row per token, in every full and window
+    lifetime the target's layers declare: a row beside each token the target
+    keeps (a label). A draft's parts come from its placement instead."""
+    return tuple(
+        PartDecl(name=name, lifetime=lifetime, geometry=geometry)
+        for lifetime in target_lifetimes(decls)
+        if isinstance(lifetime, (FullLifetime, WindowLifetime))
     )
 
 
@@ -545,14 +699,6 @@ def with_state_ple(
         extra_parts=(*geometry.extra_parts, *parts),
         scratch_parts=(*geometry.scratch_parts, *scratch),
     )
-
-
-# The part every token KV view holds; other parts get their own names.
-KV_PART = "kv"
-# A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
-INDEX_K_PART = "index_k"
-# A request's recurrent state, one slot per request, in the state sub-pool.
-STATE_PART = "state"
 
 
 class Region(msgspec.Struct, frozen=True, kw_only=True):

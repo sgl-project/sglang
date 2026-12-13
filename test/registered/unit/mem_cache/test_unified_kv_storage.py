@@ -12,10 +12,23 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as hpa
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, kv_layer_decls, target_lifetimes
 from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
 from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
 from sglang.srt.mem_cache.kv.layout.state import StateHostLayout
+from sglang.srt.mem_cache.kv.memory.host import page_envelope_pair
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted, StateStorage
+from sglang.srt.mem_cache.layout.fused_draft import (
+    LAYER_FULL,
+    LAYER_WINDOW,
+    DraftKVGeometry,
+    DraftKVProfile,
+    DraftLayerSet,
+    DraftMLAGeometry,
+    PlacementContext,
+    place_fused_draft,
+)
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import (
@@ -85,6 +98,53 @@ class TestPlanNames(CustomTestCase):
                 second.fill_(29)
                 route = bundle.token_to_kv_pool.layer_router.layer(6)
                 self.assertTrue(torch.all(route.key() == 29))
+
+    def test_window_ends_pair_their_envelopes_only_when_both_are_mha(self):
+        """A chain's two ends share one page-envelope host only when each holds
+        native MHA page envelopes, the only kind that host captures. A draft
+        whose window outlives the target's gets a band of its own at the far
+        end: of MHA rows it pairs with the owner, of MLA latents it does not."""
+        mha = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0, 1),
+            full_geometry=mha,
+            window_layer_ids=(2, 3),
+            window_geometry=mha,
+            window=32,
+        )
+
+        def ends(draft_geometry):
+            placement = None
+            if draft_geometry is not None:
+                placement = place_fused_draft(
+                    profile=DraftKVProfile(
+                        num_layers=2,
+                        num_depths=1,
+                        kinds={
+                            LAYER_FULL: DraftLayerSet(
+                                layer_ids=(0,), geometry=draft_geometry
+                            ),
+                            LAYER_WINDOW: DraftLayerSet(
+                                layer_ids=(1,), geometry=draft_geometry, window=64
+                            ),
+                        },
+                    ),
+                    num_runners=1,
+                    ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
+                    store_dtype=torch.bfloat16,
+                    kv_dtype=torch.bfloat16,
+                ).placement
+            plan = plan_kv_storage(decls, page_size=16, fused_draft=placement)
+            return [s.name for s in plan.sub_pools], page_envelope_pair(plan)
+
+        chain = ["window_64", "window_32", "full"]
+        self.assertEqual(ends(None), (chain[1:], ("full", "window_32")))
+        kv = DraftKVGeometry(head_num=1, head_dim=8, v_head_dim=8)
+        self.assertEqual(ends(kv), (chain, ("full", "window_64")))
+        latent = DraftMLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8)
+        self.assertEqual(ends(latent), (chain, None))
 
     def test_sub_pools_and_wire_entries_per_chain(self):
         expected = {

@@ -91,14 +91,14 @@ class TestPageArithmetic(CustomTestCase):
             kv_cache_dtype=torch.bfloat16,
             layer_major=True,
         )
-        spec = plan_kv_storage(_decls(), page_size=_PAGE).owner().spec
+        plan = plan_kv_storage(_decls(), page_size=_PAGE)
         refused = "stored only in the 'fp8_ds_mla' row format"
         with self.assertRaisesRegex(ValueError, refused):
             LayerMajorMLAView(
                 arena=None,
-                spec=spec,
+                sub_pool="full",
+                layout=plan.unit_layout("full"),
                 geometry=plain,
-                page_size=_PAGE,
                 model_layer_ids=(0, 2, 4),
             )
 

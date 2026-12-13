@@ -70,8 +70,8 @@ def _build(device, page_size=1):
     kvcache = MLAView(
         arena=buf,
         spec=buf.spec("full"),
+        layout=buf.unit_layout("full"),
         kv_cache_dtype=torch.bfloat16,
-        page_size=page_size,
     )
     allocator = Band(
         arena=buf,
@@ -113,7 +113,7 @@ def _build_mha(device, page_size=8):
     kvcache = MHAView(
         arena=buf,
         spec=buf.spec("full"),
-        page_size=page_size,
+        layout=buf.unit_layout("full"),
         model_layer_ids=tuple(range(buf.spec("full").layer_num)),
     )
     allocator = Band(
@@ -168,13 +168,13 @@ def _build_tri(device, page_size=4):
         full_kv_pool=MHAView(
             arena=buf,
             spec=buf.spec("full"),
-            page_size=page_size,
+            layout=buf.unit_layout("full"),
             model_layer_ids=tuple(range(buf.spec("full").layer_num)),
         ),
         swa_kv_pool=MHAView(
             arena=buf,
             spec=buf.spec("swa"),
-            page_size=page_size,
+            layout=buf.unit_layout("swa"),
             model_layer_ids=tuple(range(buf.spec("swa").layer_num)),
         ),
         attach_allocators=lambda **_: None,
@@ -421,7 +421,7 @@ def _build_state_attn(device):
         full_kv_pool=MHAView(
             arena=buf,
             spec=buf.spec("full"),
-            page_size=1,
+            layout=buf.unit_layout("full"),
             model_layer_ids=tuple(range(full_spec.layer_num)),
         ),
         attach_allocators=lambda **_: None,

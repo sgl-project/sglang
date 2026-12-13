@@ -24,12 +24,14 @@ from sglang.srt.mem_cache.kv.decl import (
     WindowLifetime,
     kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.base import band_units
 from sglang.srt.mem_cache.kv.layout.composite import (
     CompositeSubPoolSpec,
     LayerMajorRows,
     PageBlobs,
     TokenRows,
 )
+from sglang.srt.mem_cache.kv.layout.unit import rows_view
 from sglang.srt.mem_cache.kv.memory.arena import KVArena, plan_bands
 from sglang.srt.mem_cache.kv.memory.snapshot import _band_ids
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
@@ -44,12 +46,23 @@ _PAGE = 4
 
 
 class _PartView:
-    """What a test part's readers take: its per-layer buffers over the unit."""
+    """What a test part's readers take: per layer, the rows of its one row
+    family, read off its sub-pool's unit layout."""
 
     dtype = store_dtype = torch.uint8
 
-    def __init__(self, *, arena, spec, part):
-        self.buffers = spec.part_views(arena, part.name)
+    def __init__(self, *, arena, sub_pool, layout, part):
+        (rows,) = [t for t in layout.types if t.part == part.name]
+        self.buffers = [
+            rows_view(
+                raw=arena.raw,
+                layout=layout,
+                rows=rows,
+                layer=layer,
+                pages=band_units(arena, name=sub_pool),
+            )
+            for layer in part.layer_ids
+        ]
         self.layer_ids = part.layer_ids
 
 
@@ -62,11 +75,14 @@ class _PagedRows(msgspec.Struct, frozen=True, kw_only=True):
     def requires_unit_layout(self) -> bool:
         return True
 
+    def families(self):
+        return ()
+
     def unit_part(self, *, name, layer_num):
         return LayerMajorRows(name=name, layer_num=layer_num, row_bytes=self.row_bytes)
 
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
+    def unit_view(self, *, arena, sub_pool, layout, part):
+        return _PartView(arena=arena, sub_pool=sub_pool, layout=layout, part=part)
 
 
 class _TokenRows(msgspec.Struct, frozen=True, kw_only=True):
@@ -80,6 +96,9 @@ class _TokenRows(msgspec.Struct, frozen=True, kw_only=True):
     def requires_unit_layout(self) -> bool:
         return True
 
+    def families(self):
+        return ()
+
     def unit_part(self, *, name, layer_num):
         return TokenRows(
             name=name,
@@ -88,8 +107,8 @@ class _TokenRows(msgspec.Struct, frozen=True, kw_only=True):
             readers_page_address=self.page_address,
         )
 
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
+    def unit_view(self, *, arena, sub_pool, layout, part):
+        return _PartView(arena=arena, sub_pool=sub_pool, layout=layout, part=part)
 
 
 class _Blobs(msgspec.Struct, frozen=True, kw_only=True):
@@ -101,13 +120,16 @@ class _Blobs(msgspec.Struct, frozen=True, kw_only=True):
     def requires_unit_layout(self) -> bool:
         return True
 
+    def families(self):
+        return ()
+
     def unit_part(self, *, name, layer_num):
         return PageBlobs(
             name=name, layer_num=layer_num, bytes_per_token=self.bytes_per_token
         )
 
-    def unit_view(self, *, arena, spec, part, page_size):
-        return _PartView(arena=arena, spec=spec, part=part)
+    def unit_view(self, *, arena, sub_pool, layout, part):
+        return _PartView(arena=arena, sub_pool=sub_pool, layout=layout, part=part)
 
 
 def _state():
@@ -202,12 +224,12 @@ class TestComposition(CustomTestCase):
         self.assertEqual(paged.offsets(), {KV_PART: 0, "draft": 32, "blobs": 256})
         self.assertEqual(paged.page_bytes(), 272)
         self.assertFalse(paged.uniform())
-        self.assertTrue(paged.copies_whole_units)
+        self.assertTrue(paged.unit_layout(page_size=_PAGE).whole_pages)
 
         uniform = spec(*token_parts)
         self.assertTrue(uniform.uniform())
         self.assertEqual(uniform.page_bytes(), _PAGE * uniform.token_bytes())
-        self.assertFalse(uniform.copies_whole_units)
+        self.assertFalse(uniform.unit_layout(page_size=_PAGE).whole_pages)
 
     def test_a_part_name_names_one_part_in_the_plan(self):
         """Two sub-pools keeping a part of one name are refused at planning."""
@@ -258,12 +280,19 @@ class TestViewsOverTheArena(CustomTestCase):
         of blobs: a 480 B unit with the blobs at 384. Every layer's rows of a
         page and every blob of it sit there, and no two share a byte."""
         plan = plan_kv_storage(_composite_decls(), page_size=_PAGE)
-        spec = plan.owner().spec
-        self.assertEqual(spec.entry_bytes(), 120)
-        self.assertTrue(spec.zero_units_on_handout)
+        owner = plan.owner()
+        self.assertEqual(owner.spec.entry_bytes(), 120)
         arena = _arena(plan)
-        rows = spec.part_views(arena, KV_PART)
-        blobs = spec.part_views(arena, "blobs")
+        self.assertTrue(arena.band(owner.name).zero_on_handout)
+        rows, blobs = (
+            _PartView(
+                arena=arena,
+                sub_pool=owner.name,
+                layout=plan.unit_layout(owner.name),
+                part=owner.part(name),
+            ).buffers
+            for name in (KV_PART, "blobs")
+        )
         self.assertEqual(len(rows), 3)
         self.assertEqual(len(blobs), 2)
         arena.raw.zero_()

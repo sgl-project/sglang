@@ -73,6 +73,7 @@ from sglang.srt.disaggregation.nixl.wire.v1 import (
     encode_register,
 )
 from sglang.srt.disaggregation.utils import (
+    IncompatiblePrefillError,
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
@@ -1163,7 +1164,9 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
 
     def test_unequal_tp_sizes_are_rejected(self):
         # The GDN head shard pairs prefill rank r with decode rank r.
-        with self.assertRaisesRegex(AssertionError, "equal prefill/decode attn TP"):
+        with self.assertRaisesRegex(
+            IncompatiblePrefillError, "equal prefill/decode attn TP"
+        ):
             self._resolve(prefill_tp=4, decode_tp=2, dst_rank=0)
 
     @staticmethod
