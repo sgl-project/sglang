@@ -88,6 +88,28 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
             f"</invoke>{TOOL_CALL_END} Done."
         )
 
+    def test_nullable_schema_keeps_non_null_value(self):
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="f",
+                    parameters={
+                        "type": "object",
+                        "properties": {"x": {"type": ["integer", "null"]}},
+                        "required": ["x"],
+                    },
+                ),
+            )
+        ]
+        for value, expected in [("7", 7), ("null", None)]:
+            result = MinimaxM2Detector().detect_and_parse(
+                f'{TOOL_CALL_START}<invoke name="f">'
+                f'<parameter name="x">{value}</parameter></invoke>{TOOL_CALL_END}',
+                tools,
+            )
+            self.assertEqual(json.loads(result.calls[0].parameters), {"x": expected})
+
     def test_unknown_tool_is_dropped_not_leaked(self):
         self.assert_stream_matches_final(
             f'{TOOL_CALL_START}<invoke name="not_registered"></invoke>'
