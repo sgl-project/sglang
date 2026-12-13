@@ -991,6 +991,14 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
+    # Seconds; > 0 touches (refreshes the retention of, e.g. a Mooncake lease)
+    # the stored pages on the path of a device-tier prefix hit, each tree node at
+    # most once per interval. Needs a storage backend that can touch pages.
+    SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL = EnvFloat(0.0)
+    # Buffer mode on an SWA model: > 0 keeps only the newest this-many SWA
+    # windows of each root-to-node path in the storage backend and removes the
+    # older ones. Needs a storage backend that can remove pages.
+    SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH = EnvInt(0)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
     # active; "auto" lets NIXL pick by priority and availability.

@@ -8,6 +8,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    validate_hicache_storage_retention(server_args)
     quota = cfg.hicache_load_block_quota
     if quota is not None and quota <= 0:
         raise ValueError(f"--hicache-load-block-quota must be > 0, got {quota}.")
@@ -119,6 +121,14 @@ def handle_hicache(server_args: Any):
 
     resolve_hicache_host_memory_mode(server_args)
     validate_hicache_host_memory_mode(server_args)
+    if (
+        envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get() > 0
+        and cfg.hicache_host_memory_mode != "buffer_only"
+    ):
+        raise ValueError(
+            "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH requires "
+            "--hicache-host-memory-mode buffer_only."
+        )
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -169,6 +179,26 @@ def validate_hicache_load_block_quota(server_args: Any):
             "--hicache-load-block-quota applies to the MHA host pool only; "
             "the MLA host pool does not read it."
         )
+
+
+def validate_hicache_storage_retention(server_args: Any):
+    """SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL and
+    SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH act on the storage tier: they
+    need HiCache with a storage backend."""
+    cfg = resolving_view(server_args)
+    touch = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL
+    windows = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH
+    for env in (touch, windows):
+        value = env.get()
+        if value < 0:
+            raise ValueError(f"{env.name} must be >= 0, got {value}.")
+        if value > 0 and (
+            not cfg.enable_hierarchical_cache or cfg.hicache_storage_backend is None
+        ):
+            raise ValueError(
+                f"{env.name} requires --enable-hierarchical-cache and "
+                "--hicache-storage-backend."
+            )
 
 
 def handle_hicache_ratio_default(server_args: Any):

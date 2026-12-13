@@ -594,6 +594,43 @@ class HiCacheStorage(ABC):
         """
         pass
 
+    def supports_batch_remove(self) -> bool:
+        """Whether batch_remove_v2 drops stored pages."""
+        return False
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> int:
+        """Remove the pages ``keys``: their KV objects (unless ``include_kv`` is
+        False) and every component of each pool in ``pool_transfers``, as
+        batch_set_v1 / batch_set_v2 stored them. Returns how many stored objects
+        could not be removed; an object that is already gone counts as one. A
+        backend that supports this also returns True from supports_batch_remove."""
+        raise NotImplementedError(f"{type(self).__name__} cannot remove pages")
+
+    def supports_batch_touch(self) -> bool:
+        """Whether batch_touch_v2 refreshes the retention of stored pages."""
+        return False
+
+    def batch_touch_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> int:
+        """Refresh the backend's retention (lease, LRU age) of the pages ``keys``
+        without moving bytes; which objects are named follows batch_remove_v2.
+        Returns how many of those objects were not found. A backend that
+        supports this also returns True from supports_batch_touch."""
+        raise NotImplementedError(f"{type(self).__name__} cannot touch pages")
+
     # TODO: Deprecate
     @abstractmethod
     def batch_get(
@@ -870,6 +907,44 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         if self._inject_failure(func_name):
             return [False] * len(keys)
         return self._backend.batch_set_v1(keys, host_indices, extra_info)
+
+    def supports_batch_remove(self) -> bool:
+        return self._backend.supports_batch_remove()
+
+    def batch_remove_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> int:
+        func_name = "batch_remove_v2"
+        self._inject_delay(func_name)
+        if self._inject_failure(func_name):
+            return len(keys)
+        return self._backend.batch_remove_v2(
+            keys, pool_transfers, extra_info, include_kv=include_kv
+        )
+
+    def supports_batch_touch(self) -> bool:
+        return self._backend.supports_batch_touch()
+
+    def batch_touch_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> int:
+        func_name = "batch_touch_v2"
+        self._inject_delay(func_name)
+        if self._inject_failure(func_name):
+            return len(keys)
+        return self._backend.batch_touch_v2(
+            keys, pool_transfers, extra_info, include_kv=include_kv
+        )
 
     def get(
         self,
