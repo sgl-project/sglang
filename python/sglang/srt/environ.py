@@ -1788,6 +1788,14 @@ class Envs:
     # BF16 Q x BF16-widened K, P E4M3 x V E4M3 (tcgen05 kind::f8f6f4), FP32 accumulation
     # and split partials, Q never converted. Any call it does not cover runs as before.
     SGLANG_OPT_BQV_VERIFY = EnvBool(False)
+    # xk: trtllm_mha global-layer EXTEND (prefill) with BF16 Q over the FP8 K/V pool on the
+    # bqv kernel's extend mode (bf16q_fp8kv_verify/extend_attention.py): 16-token query
+    # chunks (128 rows) per work item, k_only semantics (Q BF16 end to end, K widened
+    # exactly to BF16 for QK^T kind::f16, P E4M3 x V E4M3 kind::f8f6f4, FP32 softmax,
+    # accumulation, partials and merge). Target runner, SM100/103/107, 64-token pages,
+    # 128-dim heads, 8 q heads / 1 KV head per rank, batches with >= 256 new tokens;
+    # anything else runs as before.
+    SGLANG_OPT_XK_EXTEND = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page

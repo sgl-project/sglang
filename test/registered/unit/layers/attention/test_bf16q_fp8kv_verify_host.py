@@ -92,5 +92,44 @@ class TestBqvVerifyHost(CustomTestCase):
             self.assertTrue(va._merge_rows(va.MERGE_ROWS_MIN_ITEMS))
 
 
+class TestXkExtendPlan(CustomTestCase):
+    """build_plan: every new token's chunk row sees exactly its causal keys."""
+
+    def check(self, prefix_lens, extend_lens):
+        with kernel_module("extend_attention") as xa:
+            chunk = xa.CHUNK
+            reqs = len(prefix_lens)
+            page_table = torch.arange(reqs * 40, dtype=torch.int32).view(reqs, 40)
+            plan = xa.build_plan(prefix_lens, extend_lens, page_table, "cpu")
+            chunks = sum(-(-n // chunk) for n in extend_lens)
+            self.assertEqual((plan.chunks, plan.rows), (chunks, chunks * chunk))
+            self.assertEqual(plan.identity, all(n % chunk == 0 for n in extend_lens))
+            self.assertEqual(tuple(plan.q_src.shape), (plan.rows,))
+            self.assertEqual(plan.seq_lens.dtype, torch.int32)
+            self.assertEqual(tuple(plan.block_table.shape), (chunks, 40))
+            row0 = 0
+            for b, (p, n) in enumerate(zip(prefix_lens, extend_lens)):
+                for t in range(n):
+                    r = row0 + t
+                    cr = r if plan.identity else int(plan.keep_src[r])
+                    c, j = divmod(cr, chunk)
+                    # chunk row j holds token r and sees keys < seq_len - CHUNK + j + 1
+                    self.assertEqual(int(plan.q_src[cr]), r)
+                    self.assertEqual(int(plan.seq_lens[c]) - chunk + j, p + t)
+                    self.assertTrue(torch.equal(plan.block_table[c], page_table[b]))
+                row0 += n
+            # pad rows of a short request repeat its tokens (their outputs are dropped)
+            self.assertTrue(bool((plan.q_src >= 0).all() and (plan.q_src < row0).all()))
+
+    def test_whole_chunks(self):
+        self.check([0, 4096], [256, 32])
+
+    def test_ragged_tails_and_short_requests(self):
+        self.check([1000, 0, 70, 5], [300, 7, 16, 17])
+
+    def test_requests_without_new_tokens_are_skipped(self):
+        self.check([128, 64, 0], [40, 0, 3])
+
+
 if __name__ == "__main__":
     unittest.main()

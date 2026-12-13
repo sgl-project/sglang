@@ -162,6 +162,9 @@ def _native_fp4_prefill_output_capacity(
     return max(max_context_len, max_prefill_tokens)
 
 
+# SGLANG_OPT_XK_EXTEND serves only extends with at least this many new tokens in the batch.
+_XK_EXTEND_MIN_TOKENS = 256
+
 # Query rows per CTA (upper bound) whose partial O (FP32) and (max, sum) float2 a
 # trtllm-gen multi-CTA KV split keeps in the workspace.
 _KV_SPLIT_SCRATCH_ROWS_PER_CTA = 128
@@ -276,6 +279,9 @@ class TRTLLMMHAMetadata:
     # Per-forward decision for the global context layers (None = not decided yet;
     # True = trtllm-gen generation kernels; False = the context kernel).
     ctx_use_gen_kernel: Optional[bool] = None
+    # SGLANG_OPT_XK_EXTEND: this forward's EXTEND chunk plan (None = not built yet;
+    # False = this forward is not served).
+    xk_extend_plan: Optional[object] = None
 
 
 class TRTLLMHAAttnBackend(FlashInferAttnBackend):
@@ -308,6 +314,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # SGLANG_OPT_BQV_VERIFY: (kernel module, KV heads per rank) when on (_init_bqv).
     _bqv: Optional[tuple] = None
     _bqv_served: bool = False
+    # SGLANG_OPT_XK_EXTEND: the extend kernel module when on (_init_xk_extend).
+    _xk: Optional[object] = None
+    _xk_served: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -612,6 +621,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         self._prims_ts = self._init_prims_ts(model_runner)
         self._bqv = self._init_bqv(model_runner)
+        self._xk = self._init_xk_extend(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
         """KV cache dtype of ``layer``'s sub-pool: the window sub-pool's
@@ -1131,6 +1141,132 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             1.0,
             bmm2_scale,
         )
+
+    def _init_xk_extend(self, model_runner: ModelRunner):
+        """SGLANG_OPT_XK_EXTEND: the extend kernel module for the target runner's
+        global-layer EXTEND, or None (off / not applicable)."""
+        if not envs.SGLANG_OPT_XK_EXTEND.get() or self.is_draft_runner:
+            return None
+        cc = tuple(torch.cuda.get_device_capability(self.device))
+        config = model_runner.model_config
+        attn_tp_size = get_parallel().attn_tp_size
+        kv_heads = config.get_num_kv_heads(attn_tp_size)
+        why = None
+        if cc not in ((10, 0), (10, 3), (10, 7)):
+            why = f"compute capability {cc}"
+        elif self.data_type != torch.float8_e4m3fn:
+            why = f"global-layer KV cache {self.data_type}"
+        elif self.q_data_type != torch.bfloat16:
+            why = "attention query is not BF16"
+        elif not self._bf16q_fp8kv_k_only():
+            why = "SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM is not k_only (the kernel's P is E4M3)"
+        elif self.page_size != 64 or config.head_dim != 128 or kv_heads != 1:
+            why = f"page {self.page_size}, head dim {config.head_dim}, {kv_heads} KV heads"
+        elif config.num_attention_heads // attn_tp_size != 8:
+            why = "the kernel needs 8 q heads per KV head"
+        if why is not None:
+            logger.warning("SGLANG_OPT_XK_EXTEND ignored: %s.", why)
+            return None
+        from sglang.srt.layers.attention.bf16q_fp8kv_verify import extend_attention
+
+        extend_attention.compile_extend()
+        logger.info(
+            "SGLANG_OPT_XK_EXTEND: global-layer EXTEND on the xk BF16-Q x FP8-KV kernel "
+            "(k_only: P E4M3 x V E4M3, 16-token chunks, >= %d new tokens per batch).",
+            _XK_EXTEND_MIN_TOKENS,
+        )
+        return extend_attention
+
+    def _xk_extend_plan(self, forward_batch: ForwardBatch, page_table: torch.Tensor):
+        """The forward's xk chunk plan (built at its first global layer from the host
+        lengths, no device sync, and shared by every global layer), or None."""
+        md = self.forward_metadata
+        if md.xk_extend_plan is not None:
+            return md.xk_extend_plan or None
+        q_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        plan = False
+        if (
+            forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and q_lens is not None
+            and prefix_lens is not None
+            and len(q_lens) == len(prefix_lens) == forward_batch.batch_size
+            and page_table.shape[0] == forward_batch.batch_size
+            and sum(int(n) for n in q_lens) >= _XK_EXTEND_MIN_TOKENS
+            and (
+                forward_batch.seq_lens_cpu is None
+                or [int(x) for x in forward_batch.seq_lens_cpu.tolist()]
+                == [int(p) + int(n) for p, n in zip(prefix_lens, q_lens)]
+            )
+        ):
+            plan = self._xk.build_plan(
+                prefix_lens, q_lens, page_table, page_table.device
+            )
+        md.xk_extend_plan = plan
+        return plan or None
+
+    def _run_xk_extend(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        bmm1_scale,
+        bmm2_scale,
+        out: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_OPT_XK_EXTEND: a global layer's EXTEND with BF16 Q over FP8 K/V on the
+        xk kernel, [tokens, q heads, dim] BF16. None: not covered (the caller's context
+        attention runs)."""
+        if (
+            layer.attn_type != AttentionType.DECODER
+            or layer.sliding_window_size >= 0
+            or q.dtype != torch.bfloat16
+            or k_cache.dtype != torch.float8_e4m3fn
+            or not isinstance(bmm1_scale, float)
+            or not isinstance(bmm2_scale, float)
+        ):
+            return None
+        mod = self._xk
+        plan = self._xk_extend_plan(forward_batch, page_table)
+        if plan is None:
+            return None
+        va = mod.VA
+        q2 = q.reshape(-1, layer.tp_q_head_num * layer.head_dim)
+        try:
+            k4 = va.paged_view(k_cache, layer.tp_k_head_num)
+            v4 = va.paged_view(v_cache, layer.tp_v_head_num)
+            why = mod.unsupported(k4, v4, layer.tp_q_head_num)
+        except ValueError as e:
+            why = str(e)
+        new_tokens = sum(int(n) for n in forward_batch.extend_seq_lens_cpu)
+        if why is None and q2.shape[0] != new_tokens:
+            why = f"{q2.shape[0]} Q rows for {new_tokens} new tokens"
+        if why is not None:
+            logger.warning_once("SGLANG_OPT_XK_EXTEND: call not covered (%s).", why)
+            return None
+        if not q2.is_contiguous() or q2.data_ptr() % 32:
+            q2 = q2.clone(memory_format=torch.contiguous_format)
+        if out is None or not out.is_contiguous() or out.data_ptr() % 16:
+            o2 = torch.empty_like(q2)
+        else:
+            o2 = out.view(q2.shape)
+        if not self._xk_served:
+            self._xk_served = True
+            logger.info(
+                "SGLANG_OPT_XK_EXTEND: serving global-layer EXTEND (first call: %d "
+                "requests, %d new tokens, %d chunks, k_only).",
+                forward_batch.batch_size,
+                q2.shape[0],
+                plan.chunks,
+            )
+        # Scale = q * k descale * layer scaling (bmm1), output scale = v descale (bmm2).
+        mod.xk_extend_attn(q2, k4, v4, plan, o2, bmm1_scale, 1.0, bmm2_scale)
+        return o2.view(q.shape)
 
     def _init_full_attn_kv_splits(self, *, v_head_dim: int) -> None:
         self._full_attn_kv_split_min_bs = max(
@@ -3328,6 +3464,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     # Hook point: a global-layer extend kernel (SGLANG_OPT_XK_EXTEND)
                     # sets ``o`` here, ahead of the generation / context kernels.
                     o = None
+                    if (
+                        self._xk is not None
+                        and not uses_native_fp4
+                        and attention_sink is None
+                    ):
+                        # SGLANG_OPT_XK_EXTEND: BF16-Q global-layer EXTEND on the xk
+                        # kernel (L0 VR 12-13: 1.3-1.9x the generation kernels at 1-3K
+                        # new tokens, 1.55x the gathered BF16 context kernel at 4-8K).
+                        o = self._run_xk_extend(
+                            q,
+                            k_cache,
+                            v_cache,
+                            page_table,
+                            layer,
+                            forward_batch,
+                            bmm1_scale,
+                            bmm2_scale,
+                            out,
+                        )
                     # Global-layer EXTEND: few Q tiles over a long cached prefix run on
                     # the generation kernels (GB300 L0 12-11 with BF16 Q over FP8 K/V:
                     # 1K on 200K 0.90 vs 2.40 ms, 256 on 400K 0.43 vs 4.48 ms); larger

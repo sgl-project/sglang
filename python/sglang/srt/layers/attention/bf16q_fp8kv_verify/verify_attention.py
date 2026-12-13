@@ -12,6 +12,7 @@
 # schedule; V5 k_only variant (P E4M3 x V E4M3, kind::f8f6f4, FP32 accumulation), per-row merge
 # kernel, zeroed padding Q lanes. Q stays BF16 end to end; no FP8/FP16 copy of Q.
 # SGLang release copy: the k_only variant only (the BF16 P x BF16 V variant is dropped).
+# xk (code vx, 12-13): EXTEND mode, 16-token query chunks as work items (extend_attention.py).
 """Ergo BF16-Q FP8-KV global verify attention for SGLang (code vs), SM100/103/107 tcgen05.
 
 Requests each verifying q_tokens <= 10 tokens, 8 query heads sharing one KV head
@@ -171,6 +172,8 @@ def mma_ts_f8f6f4(
 HEADS = 8
 HEAD_DIM = 128
 MAX_QT = 10
+# xk (code vx): EXTEND mode runs 16-token query chunks (128 rows = one full M = 128 MMA tile).
+MAX_QT_EXTEND = 16
 # bqv V2: work items (request, KV head) <= one per thread of the in-kernel schedule scan.
 MAX_ITEMS = 512
 MAX_REQS = 256
@@ -244,8 +247,13 @@ class ErgoGlobalAttnKernel:
         kv_heads: int = 1,
         multi: bool = True,
         merge_rows: bool = False,
+        extend: bool = False,
     ):
-        self.max_qt = MAX_QT
+        # xk (code vx): extend=True serves an EXTEND as 16-token query chunks (rows <= 128); the
+        # main kernel then launches without PDL, because its K/V include keys the previous
+        # kernels of the same forward wrote.
+        self.extend = extend
+        self.max_qt = MAX_QT_EXTEND if extend else MAX_QT
         assert num_ctas >= 1 and 1 <= q_tokens <= self.max_qt and kv_heads in (1, 2)
         self.num_ctas = num_ctas
         self.q_tokens = q_tokens
@@ -314,7 +322,7 @@ class ErgoGlobalAttnKernel:
             grid=(self.num_ctas, 1, 1),
             block=(THREADS, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=not self.extend,
             min_blocks_per_mp=1,
         )
         if const_expr(self.multi and self.merge_rows):
@@ -1502,6 +1510,16 @@ def _workspace(device: int, num_ctas: int) -> torch.Tensor:
     return torch.zeros(nbytes, dtype=torch.uint8, device=device)
 
 
+@cache
+def _workspace_extend(device: int, num_ctas: int) -> torch.Tensor:
+    """xk (code vx): the EXTEND kernels' partials + table, sized for MAX_QT_EXTEND tokens; separate
+    from the verify workspace (EXTEND and verify launches never run concurrently either)."""
+    nbytes = (
+        num_ctas + MAX_ITEMS
+    ) * MAX_QT_EXTEND * HEADS * SLOT_BYTES + 2 * MAX_ITEMS * 4
+    return torch.zeros(nbytes, dtype=torch.uint8, device=device)
+
+
 def paged_view(cache_: torch.Tensor, kv_heads: int) -> torch.Tensor:
     """[pages, PAGE, kv_heads, HEAD_DIM] view of an SGLang FP8 KV pool layer: per-slot rows
     [slots, kv_heads, HEAD_DIM] (NHD) or [pages, kv_heads, PAGE, HEAD_DIM] (HND)."""
@@ -1544,9 +1562,11 @@ def _compile(
     num_ctas: int,
     device: int,
     merge_rows: bool,
+    extend: bool = False,
 ):
     """One variant per (q_tokens, KV heads, more than one work item): the request count is a
-    runtime value (bqv V2 in-kernel schedule); one work item compiles without the schedule scan."""
+    runtime value (bqv V2 in-kernel schedule); one work item compiles without the schedule scan.
+    extend: the xk EXTEND mode (16-token chunks, no PDL on the main kernel)."""
     assert_not_capturing("bqv vs verify attention")
     width = HEADS * kv_heads * HEAD_DIM
     rows = make_fake_tensor(
@@ -1554,11 +1574,13 @@ def _compile(
     )
     reqs = cute.sym_int32()
     cache_bytes = make_fake_tensor(Uint8, (cute.sym_int64(),), (1,), assumed_align=32)
-    _workspace(device, num_ctas)
+    (_workspace_extend if extend else _workspace)(device, num_ctas)
     # SM103+ loads the S row and its max in one tcgen05.ld.red.
     ld_red = torch.cuda.get_device_capability(device) >= (10, 3)
     return cute.compile(
-        ErgoGlobalAttnKernel(num_ctas, q_tokens, ld_red, kv_heads, multi, merge_rows),
+        ErgoGlobalAttnKernel(
+            num_ctas, q_tokens, ld_red, kv_heads, multi, merge_rows, extend
+        ),
         rows,
         cache_bytes,
         cache_bytes,
