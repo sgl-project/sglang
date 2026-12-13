@@ -110,9 +110,9 @@ def run_simulator_data_parallel_controller_process(*args, **kwargs):
 
 
 def run_simulator_scheduler_with_init_pipe(callback, pipe):
-    # The native pipe target imports Scheduler when unpickled. Install hooks
-    # first, then delegate the entire rank handshake and pipe lifecycle.
-    install_simulator_hooks()
+    # The native pipe target imports Scheduler, whose bootstrap binds the Mooncake
+    # engine init; install the transport hooks before that import.
+    install_simulator_runtime_hooks()
     from sglang.srt.managers.data_parallel_controller import (
         run_scheduler_process_with_init_pipe,
     )

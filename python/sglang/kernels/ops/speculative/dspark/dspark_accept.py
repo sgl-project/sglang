@@ -16,6 +16,7 @@ from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
+    _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
@@ -183,8 +184,8 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
-    uniform_samples: Optional[torch.Tensor] = None,
-    uniform_samples_final: Optional[torch.Tensor] = None,
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -238,12 +239,26 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if plain:
+    # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
+    # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
+    if plain or (
+        not is_hip()
+        and not sampling_info.facts.need_top_k
+        and not sampling_info.facts.need_min_p
+    ):
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
             rows_per_request=verify_num_draft_tokens,
-        ).view(bs, verify_num_draft_tokens, -1)
+        )
+        if sampling_info.facts.need_top_p:
+            target_probs = _dflash_top_p_renorm_prob(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.top_ps, verify_num_draft_tokens, dim=0
+                ),
+            )
+        target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
     else:
         target_probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits,
@@ -613,12 +628,31 @@ except ImportError:
 # Not sampling.softmax: the FlashInfer and Triton paths are not bitwise torch.softmax(x / t).
 class SoftmaxTemp:
     @classmethod
-    def execute(cls, *args, **kwargs) -> torch.Tensor:
-        if not inputs_on_cuda(*args, **kwargs):
-            return cls.torch(*args, **kwargs)
-        if _flashinfer_softmax is not None:
-            return cls.flashinfer(*args, **kwargs)
-        return cls.triton(*args, **kwargs)
+    def execute(
+        cls,
+        *,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        rows_per_request: int,
+    ) -> torch.Tensor:
+        if not inputs_on_cuda(logits=logits, temperatures=temperatures):
+            return cls.torch(
+                logits=logits,
+                temperatures=temperatures,
+                rows_per_request=rows_per_request,
+            )
+        # FlashInfer takes float32 only.
+        if _flashinfer_softmax is not None and logits.dtype == torch.float32:
+            return cls.flashinfer(
+                logits=logits,
+                temperatures=temperatures,
+                rows_per_request=rows_per_request,
+            )
+        return cls.triton(
+            logits=logits,
+            temperatures=temperatures,
+            rows_per_request=rows_per_request,
+        )
 
     @classmethod
     def torch(
@@ -811,6 +845,8 @@ def softmax_temp_triton(
     assert bs * rows_per_request == num_rows, (
         f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     )
+    if logits.stride(-1) != 1:
+        logits = logits.contiguous()
     temperatures = temperatures.reshape(bs).to(torch.float32).contiguous()
     out = torch.empty((num_rows, vocab), dtype=torch.float32, device=logits.device)
     if num_rows == 0:
