@@ -51,14 +51,14 @@ def _qwen3_5_hybrid_overrides(server_args: Any, hf_config: Any) -> dict:
     sm100_default_attn_backend = "triton"
     # trtllm_mha requires speculative_eagle_topk == 1 and page_size > 1.
     # get_default_attn_backend handles the eagle_topk check.
-    # There is only one case where page_size=1 is required,
-    # which is when radix cache is enabled and both extra_buffer
-    # and spec decoding are disabled.
+    # Without spec decoding, page_size=1 is required when radix cache is
+    # enabled and either extra_buffer is disabled, or extra_buffer tracks
+    # Mamba state at an interval that is not a whole number of 64-token pages.
     # The active Mamba radix-cache strategy has already been resolved.
     if default_attn_backend == "trtllm_mha" and not (
-        not mamba_extra_buffer_of(cfg)
-        and not cfg.disable_radix_cache
+        not cfg.disable_radix_cache
         and cfg.speculative_algorithm is None
+        and (not mamba_extra_buffer_of(cfg) or cfg.mamba_track_interval % 64 != 0)
     ):
         sm100_default_attn_backend = "trtllm_mha"
     return {
