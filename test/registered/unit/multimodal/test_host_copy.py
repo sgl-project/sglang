@@ -393,6 +393,7 @@ class TestCopyToDevice(CustomTestCase):
             mark_read.assert_not_called()
             buffers.assert_not_called()
 
+    @_nvidia_only
     def test_tracking_ends_with_the_mapping(self):
         """A freed mapping's address may be reused by memory that is resident."""
         tensor = self._tracked(torch.randn(64))
