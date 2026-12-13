@@ -335,5 +335,88 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
         self.assertIs(quant_info.expert_mask, layer.dispatcher.expert_mask_gpu)
 
 
+class TestBlockFp8MoeMarlinBeforeSm89(CustomTestCase):
+    """Block-FP8 MoE experts on CUDA GPUs before SM89 run on Marlin W8A16: the
+    Triton FP8 MoE kernels need fp8e4nv, so an SM80 server used to load the
+    checkpoint and then fail to compile them during CUDA-graph capture."""
+
+    def setUp(self):
+        moe = get_flags().moe
+        self._saved_runner_backend = moe.runner_backend
+        moe.runner_backend = MoeRunnerBackend.AUTO
+        for name, value in (
+            ("_is_cuda", True),
+            ("_is_hip", False),
+            ("_use_aiter", False),
+        ):
+            patcher = patch.object(fp8_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        deepgemm = patch.object(
+            Fp8MoEMethod, "is_deepgemm_moe_runner_backend_enabled", return_value=False
+        )
+        deepgemm.start()
+        self.addCleanup(deepgemm.stop)
+
+    def tearDown(self):
+        get_flags().moe.runner_backend = self._saved_runner_backend
+
+    @staticmethod
+    def _method(**attrs) -> Fp8MoEMethod:
+        method = Fp8MoEMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        )
+        for name, value in attrs.items():
+            setattr(method, name, value)
+        return method
+
+    def _resolve(self, capability, **attrs) -> MoeRunnerBackend:
+        with patch.object(fp8_module, "get_device_capability", return_value=capability):
+            return self._method(**attrs)._resolve_moe_runner_backend()
+
+    def test_sm80_and_sm86_resolve_to_marlin(self):
+        for capability in ((8, 0), (8, 6), (8, 7)):
+            self.assertEqual(self._resolve(capability), MoeRunnerBackend.MARLIN)
+
+    def test_fp8_tensor_core_gpus_keep_triton(self):
+        for capability in ((8, 9), (9, 0), (10, 0), (12, 0)):
+            self.assertEqual(self._resolve(capability), MoeRunnerBackend.TRITON)
+
+    def test_unknown_capability_keeps_triton(self):
+        self.assertEqual(self._resolve((None, None)), MoeRunnerBackend.TRITON)
+
+    def test_other_expert_formats_keep_triton(self):
+        # Marlin here serves block-scaled E4M3 experts only.
+        for attrs in (
+            {"block_quant": False},
+            {"is_fp4_expert": True},
+            {"use_mxfp8": True},
+        ):
+            self.assertEqual(self._resolve((8, 0), **attrs), MoeRunnerBackend.TRITON)
+
+    def test_explicit_runner_backend_is_kept(self):
+        get_flags().moe.runner_backend = MoeRunnerBackend.TRITON
+        self.assertEqual(self._resolve((8, 0)), MoeRunnerBackend.TRITON)
+
+    def test_marlin_method_owns_runner_and_repacks_for_marlin(self):
+        """Weights must be repacked for Marlin exactly when the owned runner is
+        Marlin; Triton-layout weights on the Marlin runner give wrong outputs."""
+        method = self._method(weight_block_size=[128, 128])
+        layer = SimpleNamespace()
+        with (
+            patch.object(fp8_module, "get_device_capability", return_value=(8, 0)),
+            patch.object(fp8_module, "MoeRunner") as runner,
+            patch.object(fp8_module, "prepare_moe_fp8_layer_for_marlin") as repack,
+        ):
+            method.create_moe_runner(layer=layer, moe_runner_config=MoeRunnerConfig())
+            method.process_weights_after_loading_block_quant(layer)
+
+        self.assertTrue(method._owns_moe_runner)
+        self.assertEqual(runner.call_args.args[0], MoeRunnerBackend.MARLIN)
+        repack.assert_called_once_with(
+            layer, weight_block_size=[128, 128], scale_dtype=torch.bfloat16
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
