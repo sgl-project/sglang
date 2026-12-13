@@ -1239,12 +1239,13 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
-    expanded_temperature = torch.repeat_interleave(
-        sampling_info.temperatures, draft_token_num, dim=0
-    )
+    expanded_temperature = None
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures, draft_token_num, dim=0
+        )
         repeated_top_ks = torch.repeat_interleave(
             sampling_info.top_ks, draft_token_num, dim=0
         ).to(dtype=torch.int64)
@@ -1320,6 +1321,10 @@ def build_speculative_verify_target_probs(
                 )
             min_p_applied = need_min_p
         else:
+            if expanded_temperature is None:
+                expanded_temperature = torch.repeat_interleave(
+                    sampling_info.temperatures, draft_token_num, dim=0
+                )
             target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
             if need_top_p:
                 target_probs = _dflash_top_p_renorm_prob(

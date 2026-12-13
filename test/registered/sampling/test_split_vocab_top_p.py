@@ -1,6 +1,7 @@
 """GPU parity, determinism, JIT stability, and CUDA Graph tests for split-vocab top-p/min-p."""
 
 import sys
+import time
 
 import pytest
 import torch
@@ -9,7 +10,10 @@ from sglang.kernels import KernelBackend, select_kernel
 from sglang.kernels.ops.sampling import split_vocab_top_p as sv
 from sglang.kernels.ops.sampling.split_vocab_top_p import (
     softmax_top_p_min_p_renorm,
+    softmax_top_p_min_p_sample,
     top_p_min_p_renorm_probs,
+    top_p_min_p_sample_from_probs,
+    warmup_split_vocab_top_p,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -159,6 +163,18 @@ def test_kernel_spec_registration():
             "sampling.softmax_top_p_min_p_renorm", KernelBackend.TRITON
         ).load()
         is softmax_top_p_min_p_renorm
+    )
+    assert (
+        select_kernel(
+            "sampling.top_p_min_p_sample_from_probs", KernelBackend.TRITON
+        ).load()
+        is top_p_min_p_sample_from_probs
+    )
+    assert (
+        select_kernel(
+            "sampling.softmax_top_p_min_p_sample", KernelBackend.TRITON
+        ).load()
+        is softmax_top_p_min_p_sample
     )
 
 
@@ -585,8 +601,10 @@ def test_memory_saver_cuda_graph_pause_resume_parity():
     top_p_buf = torch.full((num_rows,), 0.95, device="cuda", dtype=torch.float32)
     min_p_buf = torch.full((num_rows,), 0.05, device="cuda", dtype=torch.float32)
     out_buf = torch.empty_like(logits_buf)
+    tok_buf = torch.empty((num_rows,), device="cuda", dtype=torch.int32)
 
     softmax_top_p_min_p_renorm(logits_buf, temps_buf, top_p_buf, min_p_buf, out=out_buf)
+    softmax_top_p_min_p_sample(logits_buf, temps_buf, top_p_buf, min_p_buf, out=tok_buf)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
@@ -594,6 +612,9 @@ def test_memory_saver_cuda_graph_pause_resume_parity():
         with torch.cuda.graph(graph):
             softmax_top_p_min_p_renorm(
                 logits_buf, temps_buf, top_p_buf, min_p_buf, out=out_buf
+            )
+            softmax_top_p_min_p_sample(
+                logits_buf, temps_buf, top_p_buf, min_p_buf, out=tok_buf
             )
 
     saver.pause()
@@ -604,6 +625,8 @@ def test_memory_saver_cuda_graph_pause_resume_parity():
     torch.cuda.synchronize()
     expected = softmax_top_p_min_p_renorm(logits_buf, temps_buf, top_p_buf, min_p_buf)
     assert torch.equal(out_buf, expected)
+    chosen_probs = expected.gather(1, tok_buf.long().unsqueeze(1)).squeeze(1)
+    assert bool((chosen_probs > 0).all().item())
 
 
 def test_runtime_dispatch_crossover_policy():
@@ -787,38 +810,65 @@ def test_sampler_min_p_and_return_logprob_safety():
                 ),
             )
 
-        # 1. return_logprob=False: fused split-vocab path executes and draws in-support tokens.
-        called = {"fused": 0}
-        orig_fused = sampler_module.softmax_top_p_min_p_renorm
+        # 1. return_logprob=False, return_sampling_mask=False: fused Gumbel-max
+        #    sample path executes with zero [B, V] renorm materialization.
+        called = {"sample": 0, "renorm": 0}
+        orig_sample = sampler_module.softmax_top_p_min_p_sample
+        orig_renorm = sampler_module.softmax_top_p_min_p_renorm
 
-        def _spy_fused(*args, **kwargs):
-            called["fused"] += 1
-            return orig_fused(*args, **kwargs)
+        def _spy_sample(*args, **kwargs):
+            called["sample"] += 1
+            return orig_sample(*args, **kwargs)
+
+        def _spy_renorm(*args, **kwargs):
+            called["renorm"] += 1
+            return orig_renorm(*args, **kwargs)
+
+        expected_probs = softmax_top_p_min_p_renorm(base_logits, temps, top_ps, min_ps)
 
         with (
             envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(True),
             patch.object(
-                sampler_module, "softmax_top_p_min_p_renorm", side_effect=_spy_fused
+                sampler_module, "softmax_top_p_min_p_sample", side_effect=_spy_sample
+            ),
+            patch.object(
+                sampler_module, "softmax_top_p_min_p_renorm", side_effect=_spy_renorm
             ),
         ):
             logits_out = LogitsProcessorOutput(next_token_logits=base_logits.clone())
             tokens = sampler(
                 logits_out,
+                _make_info(mask_rows=None),
+                return_logprob=False,
+                top_logprobs_nums=[0] * bs,
+                token_ids_logprobs=[None] * bs,
+                positions=positions,
+            )
+            assert called["sample"] == 1
+            assert called["renorm"] == 0
+            chosen_probs = expected_probs.gather(1, tokens.long().unsqueeze(1)).squeeze(
+                1
+            )
+            assert bool((chosen_probs > 0).all().item())
+
+            # With return_sampling_mask=True, renorm path is used to capture weights.
+            logits_out_mask = LogitsProcessorOutput(
+                next_token_logits=base_logits.clone()
+            )
+            tokens_mask = sampler(
+                logits_out_mask,
                 _make_info(mask_rows=torch.arange(4, device="cuda")),
                 return_logprob=False,
                 top_logprobs_nums=[0] * bs,
                 token_ids_logprobs=[None] * bs,
                 positions=positions,
             )
-            assert called["fused"] == 1
-            expected_probs = softmax_top_p_min_p_renorm(
-                base_logits, temps, top_ps, min_ps
-            )
-            chosen_probs = expected_probs.gather(1, tokens.long().unsqueeze(1)).squeeze(
-                1
-            )
-            assert bool((chosen_probs > 0).all().item())
-            assert logits_out.sampling_mask_output is not None
+            assert called["renorm"] == 1
+            chosen_mask_probs = expected_probs.gather(
+                1, tokens_mask.long().unsqueeze(1)
+            ).squeeze(1)
+            assert bool((chosen_mask_probs > 0).all().item())
+            assert logits_out_mask.sampling_mask_output is not None
 
         # 2. return_logprob=True: unfiltered logprobs must NOT be overwritten.
         ref_logprobs = torch.log_softmax(base_logits / temps, dim=-1)
@@ -981,6 +1031,422 @@ def test_eagle_and_dflash_verify_env_parity(need_top_p, need_top_k, need_min_p):
         torch.testing.assert_close(
             eagle_probs[True], eagle_probs[False], rtol=1e-3, atol=1e-4
         )
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize("vocab", [256, 32000])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["top_p_only", "min_p_only", "both", "none"])
+def test_gumbel_sample_support_and_edge_cases(vocab, dtype, mode):
+    """Fused Gumbel-max sampling draws exclusively from exact support and handles edge cases."""
+    num_rows = 8
+    logits = _make_mixed_logits(num_rows, vocab, dtype, seed=77)
+    # Row 4: single surviving token via greedy top_p = 0.0 / peaked logit
+    logits[4].fill_(-10.0)
+    logits[4, 17] = 15.0
+    # Row 5: all -inf row (must deterministically emit token 0, never NaN/OOB)
+    logits[5].fill_(float("-inf"))
+    # Row 6: +inf entry
+    logits[6].fill_(0.0)
+    logits[6, 9] = float("inf")
+    # Row 7: NaN mixed with finite logits
+    logits[7, 0] = float("nan")
+    logits[7, 1:] = -10.0
+    logits[7, 23] = 10.0
+
+    temps = torch.full((num_rows, 1), 0.9, device="cuda", dtype=torch.float32)
+    top_p = (
+        torch.tensor(
+            [0.9, 0.95, 0.5, 0.85, 0.0, 0.9, 0.9, 0.9],
+            device="cuda",
+            dtype=torch.float32,
+        )
+        if mode in ("top_p_only", "both")
+        else None
+    )
+    min_p = (
+        torch.tensor(
+            [0.05, 0.0, 0.1, 0.02, 0.0, 0.05, 0.0, 0.05],
+            device="cuda",
+            dtype=torch.float32,
+        )
+        if mode in ("min_p_only", "both")
+        else None
+    )
+
+    ref_probs = _ref_softmax_renorm(logits, temps, top_p, min_p)
+    gen = torch.Generator(device="cuda").manual_seed(1234)
+    toks_logits = softmax_top_p_min_p_sample(logits, temps, top_p, min_p, generator=gen)
+    assert toks_logits.shape == (num_rows,)
+    assert toks_logits.dtype == torch.int32
+    assert bool(((toks_logits >= 0) & (toks_logits < vocab)).all().item())
+
+    # All non-empty rows must land strictly in the positive reference support.
+    for r in range(num_rows):
+        if r == 5:
+            assert toks_logits[r].item() == 0
+        elif r == 4:
+            assert toks_logits[r].item() == 17
+        elif r == 6:
+            assert toks_logits[r].item() == 9
+        elif r == 7:
+            assert toks_logits[r].item() == 23
+        else:
+            assert ref_probs[r, toks_logits[r].item()].item() > 0.0
+
+    # Also test top_p_min_p_sample_from_probs with int64 pre-allocated out tensor.
+    probs = _ref_softmax_renorm(logits, temps).to(dtype)
+    ref_p = _ref_renorm_probs(probs, top_p, min_p)
+    out_i64 = torch.empty((num_rows,), device="cuda", dtype=torch.int64)
+    toks_probs = top_p_min_p_sample_from_probs(
+        probs, top_p, min_p, out=out_i64, generator=gen
+    )
+    assert toks_probs is out_i64
+    for r in range(num_rows):
+        if r == 5:
+            assert toks_probs[r].item() == 0
+        else:
+            assert ref_p[r, toks_probs[r].item()].item() > 0.0
+
+    # Empty shapes
+    empty_r = torch.empty((0, vocab), device="cuda", dtype=dtype)
+    assert softmax_top_p_min_p_sample(empty_r, top_p=0.9).shape == (0,)
+    assert top_p_min_p_sample_from_probs(empty_r, top_p=0.9).shape == (0,)
+    empty_v = torch.empty((3, 0), device="cuda", dtype=dtype)
+    assert torch.equal(
+        softmax_top_p_min_p_sample(empty_v, top_p=0.9),
+        torch.zeros((3,), device="cuda", dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("vocab", [256, 32000])
+def test_gumbel_sample_statistical_distribution_parity(vocab):
+    """Monte Carlo empirical frequencies match exact reference top_p + min_p probabilities."""
+    # Construct a row with 8 non-trivial probabilities spanning [0.02, 0.35] plus
+    # tail tokens that get filtered out by top_p=0.90 / min_p=0.08.
+    logits_1 = torch.full((1, vocab), -12.0, device="cuda", dtype=torch.float32)
+    active_ids = torch.tensor(
+        [3, 17, 42, 105, 199, vocab - 50, vocab - 11, vocab - 1], device="cuda"
+    )
+    logits_1[0, active_ids] = torch.tensor(
+        [3.1, 2.7, 2.3, 1.9, 1.5, 1.0, 0.3, -0.5], device="cuda"
+    )
+    ref_p = _ref_softmax_renorm(logits_1, temperatures=0.9, top_p=0.90, min_p=0.08)[0]
+    probs_1 = _ref_softmax_renorm(logits_1, temperatures=0.9)
+
+    num_draws = 16384
+    batch = 512
+    iters = num_draws // batch
+    logits_b = logits_1.expand(batch, vocab).contiguous()
+    probs_b = probs_1.expand(batch, vocab).contiguous()
+
+    for label, fn in (
+        (
+            "softmax_sample",
+            lambda g: softmax_top_p_min_p_sample(
+                logits_b, temperatures=0.9, top_p=0.90, min_p=0.08, generator=g
+            ),
+        ),
+        (
+            "probs_sample",
+            lambda g: top_p_min_p_sample_from_probs(
+                probs_b, top_p=0.90, min_p=0.08, generator=g
+            ),
+        ),
+    ):
+        gen = torch.Generator(device="cuda").manual_seed(2026)
+        counts = torch.zeros((vocab,), device="cuda", dtype=torch.int64)
+        for _ in range(iters):
+            toks = fn(gen).long()
+            counts.scatter_add_(0, toks, torch.ones_like(toks))
+        emp = counts.float() / float(num_draws)
+        # Zero mass outside exact reference support.
+        assert bool((counts[ref_p == 0.0] == 0).all().item()), (
+            f"{label}: drew out-of-support token"
+        )
+        # Total variation distance over 16k draws should be well below 0.02.
+        tvd = 0.5 * (emp - ref_p).abs().sum().item()
+        assert tvd < 0.02, f"{label} vocab={vocab}: TVD={tvd:.4f} >= 0.02"
+        # Per-token z-score check on surviving tokens.
+        support = ref_p > 0.0
+        std = torch.sqrt(ref_p[support] * (1.0 - ref_p[support]) / float(num_draws))
+        max_z = (
+            ((emp[support] - ref_p[support]).abs() / std.clamp_min(1e-6)).max().item()
+        )
+        assert max_z < 4.5, f"{label} vocab={vocab}: max_z={max_z:.2f} >= 4.5"
+
+
+def test_gumbel_sample_tp_determinism_and_cuda_graph_replay_diversity():
+    """Identical RNG state yields bit-identical tokens; CUDA Graph replays advance RNG."""
+    vocab = 32000
+    num_rows = 16
+    # High-entropy flat logits so every replay has near-100% chance of fresh tokens.
+    logits_buf = torch.zeros((num_rows, vocab), device="cuda", dtype=torch.float32)
+    temps_buf = torch.ones((num_rows, 1), device="cuda", dtype=torch.float32)
+    top_p_buf = torch.full((num_rows,), 0.95, device="cuda", dtype=torch.float32)
+    min_p_buf = torch.full((num_rows,), 0.0, device="cuda", dtype=torch.float32)
+
+    # 1. Eager TP-rank determinism: identical generator seeds -> bit-identical tokens.
+    g1 = torch.Generator(device="cuda").manual_seed(987654)
+    g2 = torch.Generator(device="cuda").manual_seed(987654)
+    for _ in range(5):
+        t1 = softmax_top_p_min_p_sample(
+            logits_buf, temps_buf, top_p_buf, min_p_buf, generator=g1
+        )
+        t2 = softmax_top_p_min_p_sample(
+            logits_buf, temps_buf, top_p_buf, min_p_buf, generator=g2
+        )
+        assert torch.equal(t1, t2)
+
+    # 2. CUDA Graph replay diversity + cross-rank determinism on default CUDA RNG.
+    out_a = torch.empty((num_rows,), device="cuda", dtype=torch.int32)
+    out_b = torch.empty((num_rows,), device="cuda", dtype=torch.int32)
+    softmax_top_p_min_p_sample(logits_buf, temps_buf, top_p_buf, min_p_buf, out=out_a)
+    torch.cuda.synchronize()
+
+    def _capture_and_replay(out_tensor, seed):
+        torch.cuda.manual_seed(seed)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            softmax_top_p_min_p_sample(
+                logits_buf, temps_buf, top_p_buf, min_p_buf, out=out_tensor
+            )
+        torch.cuda.current_stream().wait_stream(stream)
+        draws = []
+        for _ in range(4):
+            graph.replay()
+            torch.cuda.synchronize()
+            draws.append(out_tensor.clone())
+        return draws
+
+    draws_a = _capture_and_replay(out_a, seed=424242)
+    draws_b = _capture_and_replay(out_b, seed=424242)
+    # Two identically-seeded ranks produce bit-identical draws on every replay.
+    for da, db in zip(draws_a, draws_b):
+        assert torch.equal(da, db)
+    # Consecutive replays of the SAME graph must NOT be frozen to one static seed.
+    assert not torch.equal(draws_a[0], draws_a[1])
+    assert not torch.equal(draws_a[1], draws_a[2])
+
+
+def test_gumbel_sample_mode2_adversarial_fallback():
+    """Adversarial >MAX_CAND fine-bin cluster hits Mode-2 fallback and samples in exact support."""
+    vocab = 32000
+    base_val = torch.tensor(1.0 / 4096.0, dtype=torch.float32, device="cuda")
+    base_bits = base_val.view(torch.int32).item()
+    p0 = torch.tensor(base_bits, dtype=torch.int32, device="cuda").view(torch.float32)
+    p1 = torch.tensor(base_bits + 1, dtype=torch.int32, device="cuda").view(
+        torch.float32
+    )
+    p2 = torch.tensor(base_bits + 2, dtype=torch.int32, device="cuda").view(
+        torch.float32
+    )
+    p_anchor = torch.tensor(base_bits + 16384, dtype=torch.int32, device="cuda").view(
+        torch.float32
+    )
+    probs = torch.zeros((2, vocab), dtype=torch.float32, device="cuda")
+    probs[0, 0] = p_anchor
+    probs[0, 1:1025] = p2
+    probs[0, 1025:2049] = p1
+    probs[0, 2049:3073] = p0
+    probs[0, 3073:] = (1.0 - probs[0, :3073].sum()) / (vocab - 3073)
+    probs[1, 0] = 0.6
+    probs[1, 1] = 0.4
+    top_ps = torch.tensor([0.35, 0.5], device="cuda", dtype=torch.float32)
+    gen = torch.Generator(device="cuda").manual_seed(55)
+    for _ in range(16):
+        toks = top_p_min_p_sample_from_probs(probs, top_p=top_ps, generator=gen)
+        assert 0 <= toks[0].item() < 2049
+        assert toks[1].item() == 0
+
+
+def test_warmup_eliminates_serving_time_jit_compilations():
+    """After warmup_split_vocab_top_p, dynamic shapes/vocabs/Mode-2/graph add 0 JIT compiles."""
+    device = torch.cuda.current_device()
+    warmup_split_vocab_top_p(
+        device, vocab_size=248320, dtypes=(torch.float32, torch.bfloat16)
+    )
+    torch.cuda.synchronize()
+
+    all_kernels = (
+        sv._softmax_stats_split_kernel,
+        sv._softmax_write_chist_split_kernel,
+        sv._probs_coarse_hist_split_kernel,
+        sv._top_p_bracket1_kernel,
+        sv._top_p_fine_chist_split_kernel,
+        sv._top_p_bracket2_kernel,
+        sv._top_p_collect_split_kernel,
+        sv._top_p_exact_cut_kernel,
+        sv._top_p_apply_renorm_split_kernel,
+        sv._top_p_fallback_from_probs_kernel,
+        sv._top_p_gumbel_sample_split_kernel,
+        sv._gumbel_reduce_splits_kernel,
+        sv._top_p_fallback_sample_kernel,
+    )
+
+    def _snapshot():
+        return tuple(
+            (
+                frozenset(k.device_caches[device][0])
+                if device in k.device_caches
+                else frozenset()
+            )
+            for k in all_kernels
+        )
+
+    baseline = _snapshot()
+
+    # Measure first serving-time call at bs=64, vocab=248320 (must have zero >1s compile stall).
+    big_logits = _make_mixed_logits(64, 248320, torch.float32, seed=88)
+    big_probs = torch.softmax(big_logits, dim=-1)
+    # Force an adversarial Mode-2 row on row 1.
+    big_probs[1, 0] = 3.0
+    big_t = torch.ones((64, 1), device="cuda", dtype=torch.float32)
+    big_tp = torch.full((64,), 0.90, device="cuda", dtype=torch.float32)
+    big_mp = torch.full((64,), 0.05, device="cuda", dtype=torch.float32)
+
+    t0 = time.perf_counter()
+    softmax_top_p_min_p_renorm(big_logits, big_t, big_tp, big_mp)
+    softmax_top_p_min_p_sample(big_logits, big_t, big_tp, big_mp)
+    top_p_min_p_renorm_probs(big_probs, big_tp, big_mp)
+    top_p_min_p_sample_from_probs(big_probs, big_tp, big_mp)
+    torch.cuda.synchronize()
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 0.5, f"Serving-time call took {elapsed_s:.2f}s (JIT stall?)"
+    assert _snapshot() == baseline
+
+    # Sweep dynamic row counts, vocabs, dtypes, and CUDA Graph capture.
+    for vocab in (32000, 128256, 154880, 248320):
+        for dt in (torch.float32, torch.bfloat16):
+            for num_rows in (1, 8, 32, 64, 128, 512):
+                x = torch.randn((num_rows, vocab), device="cuda", dtype=dt)
+                p = torch.softmax(x.float(), dim=-1).to(dt)
+                t = torch.ones((num_rows, 1), device="cuda", dtype=torch.float32)
+                tp = torch.full((num_rows,), 0.95, device="cuda", dtype=torch.float32)
+                mp = torch.full((num_rows,), 0.05, device="cuda", dtype=torch.float32)
+                softmax_top_p_min_p_renorm(x, t, tp, None)
+                softmax_top_p_min_p_renorm(x, t, tp, mp)
+                softmax_top_p_min_p_sample(x, t, tp, mp)
+                softmax_top_p_min_p_sample(x, t, None, mp)
+                top_p_min_p_renorm_probs(p, tp, None)
+                top_p_min_p_sample_from_probs(p, tp, mp)
+                assert _snapshot() == baseline, (
+                    f"New JIT specialization at vocab={vocab}, dt={dt}, rows={num_rows}"
+                )
+
+    # CUDA Graph capture must also trigger 0 new compilations.
+    g_x = _make_mixed_logits(16, 128256, torch.bfloat16, seed=91)
+    g_t = torch.ones((16, 1), device="cuda", dtype=torch.float32)
+    g_tp = torch.full((16,), 0.90, device="cuda", dtype=torch.float32)
+    g_mp = torch.full((16,), 0.05, device="cuda", dtype=torch.float32)
+    g_out = torch.empty((16,), device="cuda", dtype=torch.int32)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        softmax_top_p_min_p_sample(g_x, g_t, g_tp, g_mp, out=g_out)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _snapshot() == baseline
+
+
+@pytest.mark.parametrize(
+    "need_top_p,need_min_p",
+    [(True, False), (True, True), (False, True)],
+)
+def test_dspark_accept_sampling_env_parity(need_top_p, need_min_p):
+    """DSPARK truncated verify routes through build_speculative_verify_target_probs -> split_vocab."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.speculative.dspark import dspark_accept
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative import dflash_utils
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        bs, verify_w, vocab = 16, 4, 32000
+        gamma = verify_w - 1
+        target_logits = _make_mixed_logits(
+            bs * verify_w, vocab, torch.bfloat16, seed=61
+        )
+        draft_probs = torch.softmax(
+            _make_mixed_logits(bs * gamma, vocab, torch.float32, seed=62), dim=-1
+        ).view(bs, gamma, vocab)
+        candidates = torch.randint(0, vocab, (bs, verify_w), device="cuda")
+        temps = torch.full((bs, 1), 0.9, device="cuda", dtype=torch.float32)
+        top_ps = torch.full(
+            (bs,), 0.9 if need_top_p else 1.0, device="cuda", dtype=torch.float32
+        )
+        top_ks = torch.full((bs,), vocab, device="cuda", dtype=torch.int32)
+        min_ps = torch.full(
+            (bs,), 0.05 if need_min_p else 0.0, device="cuda", dtype=torch.float32
+        )
+        sampling_info = SimpleNamespace(
+            temperatures=temps,
+            top_ps=top_ps,
+            top_ks=top_ks,
+            min_ps=min_ps,
+            sampling_seeds=None,
+            facts=SamplingFacts(
+                all_greedy=False,
+                need_top_k=False,
+                need_top_p=need_top_p,
+                need_min_p=need_min_p,
+                max_top_k=vocab,
+            ),
+        )
+        draft_input = SimpleNamespace(max_top_k=vocab, uniform_top_k_value=vocab)
+
+        captured_probs = {}
+        called_split = {"count": 0}
+        orig_split = dflash_utils.softmax_top_p_min_p_renorm
+        orig_chain = dspark_accept.chain_speculative_sampling_triton
+
+        def _spy_split(*args, **kwargs):
+            called_split["count"] += 1
+            return orig_split(*args, **kwargs)
+
+        def _spy_chain(**kwargs):
+            captured_probs["target_probs"] = kwargs["target_probs"].clone()
+            return orig_chain(**kwargs)
+
+        outputs = {}
+        for enabled in (False, True):
+            torch.cuda.manual_seed(2026)
+            captured_probs.clear()
+            with (
+                envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.override(enabled),
+                patch.object(
+                    dflash_utils, "softmax_top_p_min_p_renorm", side_effect=_spy_split
+                ),
+                patch.object(
+                    dspark_accept,
+                    "chain_speculative_sampling_triton",
+                    side_effect=_spy_chain,
+                ),
+            ):
+                cl, bonus, trim = dspark_accept.AcceptSampling.execute(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    draft_probs=draft_probs,
+                    sampling_info=sampling_info,
+                    draft_input=draft_input,
+                    gamma=gamma,
+                    verify_num_draft_tokens=verify_w,
+                )
+            outputs[enabled] = (captured_probs["target_probs"], cl, bonus, trim)
+
+        assert called_split["count"] == 1
+        torch.testing.assert_close(
+            outputs[True][0], outputs[False][0], rtol=1e-3, atol=1e-4
+        )
+        assert outputs[True][1].shape == (bs,)
+        assert outputs[True][2].shape == (bs,)
     finally:
         reset_context()
 

@@ -1,9 +1,11 @@
-"""Zero-float-atomic split-vocab 2-stage histogram top-p / min-p renormalization kernels.
+"""Zero-float-atomic split-vocab 2-stage histogram top-p / min-p kernels.
 
 Implements exact, tie-preserving top-p and min-p probability renormalization
-directly over dense ``(num_rows, vocab_size)`` tensors, both from already
-computed probabilities (`top_p_min_p_renorm_probs`) and fused with temperature
-softmax (`softmax_top_p_min_p_renorm`).
+and fused Gumbel-max categorical sampling directly over dense
+``(num_rows, vocab_size)`` tensors:
+- ``top_p_min_p_renorm_probs`` / ``softmax_top_p_min_p_renorm`` (renorm probs)
+- ``top_p_min_p_sample_from_probs`` / ``softmax_top_p_min_p_sample`` (zero
+  ``[B, V]`` renorm/random-tensor materialization fused Gumbel-max sampling)
 
 Algorithm overview (for ``vocab_size > 1024``):
 1. Split each row across ``splits`` CTAs so small/medium batches still saturate
@@ -11,14 +13,17 @@ Algorithm overview (for ``vocab_size > 1024``):
    and fixed-order cross-split reductions for bitwise determinism across calls
    and TP ranks.
 2. Stage 1 computes a 256-bin coarse IEEE-754 fp32 exponent/mantissa histogram
-   per split via ``tl.histogram`` (fused with softmax write in the logits path),
+   per split via ``tl.histogram`` (fused with softmax in the logits path),
    then brackets the cutoff using complement mass bounds.
 3. Stage 2 refines within ``[lo_b, hi_b]`` with a second 256-bin ``tl.histogram``
    and exact per-split ``above`` / ``below`` mass and ``min`` / ``max`` bits.
 4. Narrow-band collection gathers at most ``MAX_CAND`` (512) candidate bit
    patterns in ``[lo2, hi2]`` and resolves the exact cutoff via ``tl.sort``.
-5. Any adversarial row (e.g. >512 distinct values inside a single fine bin)
-   cleanly falls back to an exact 10-pass 8-way bit-level binary search
+5. Stage 5 either writes renormalized probabilities (renorm path) or evaluates
+   in-register Philox Gumbel-max scores per split followed by a fixed-order
+   1-CTA fold over ``splits`` (sample path, zero ``[B, V]`` writes).
+6. Any adversarial row (e.g. >512 distinct values inside a single fine bin)
+   cleanly falls back to an exact 11-pass 8-way bit-level binary search
    covering ``[0, max_bits + 1]`` to 0-ULP precision.
 
 For ``vocab_size <= 1024``, a single-CTA exact register sort handles the row in
@@ -27,7 +32,7 @@ one kernel launch with zero scratch allocations.
 Coverage:
 - Devices: CUDA (Triton)
 - Input dtypes: float32, bfloat16, float16 (last-dim contiguous, ``stride(-1) == 1``)
-- Output dtype: float32
+- Output dtype: float32 (renorm) or int32/int64 (sample)
 - Shapes: arbitrary 2D ``(num_rows, vocab_size)`` with optional
   ``rows_per_request >= 1`` parameter broadcasting (no ``repeat_interleave``).
 """
@@ -46,6 +51,8 @@ _SPLITS_PAD = 64
 _SPLIT_BLOCK = 2048
 _ALIGN_ELEMS = 16
 _SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_SAMPLE_OUT_DTYPES = (torch.int32, torch.int64)
+_WARMED_WARMUP_KEYS: set[tuple[int, bool, torch.dtype]] = set()
 
 
 def _align(n: int) -> int:
@@ -112,6 +119,40 @@ def _prepare_out(inp: torch.Tensor, out: Optional[torch.Tensor]) -> torch.Tensor
     return out
 
 
+def _prepare_sample_out(inp: torch.Tensor, out: Optional[torch.Tensor]) -> torch.Tensor:
+    num_rows = inp.shape[0]
+    if out is None:
+        return torch.empty((num_rows,), dtype=torch.int32, device=inp.device)
+    if out.shape != (num_rows,):
+        raise ValueError(f"out shape {tuple(out.shape)} must be ({num_rows},)")
+    if out.device != inp.device:
+        raise ValueError(
+            f"out device {out.device} must match input device {inp.device}"
+        )
+    if out.dtype not in _SAMPLE_OUT_DTYPES:
+        raise ValueError(
+            f"out dtype must be one of {_SAMPLE_OUT_DTYPES}, got {out.dtype}"
+        )
+    if not out.is_contiguous():
+        raise ValueError(f"out must be contiguous, got strides={out.stride()}")
+    return out
+
+
+def _draw_seed_buf(
+    device: torch.device, generator: Optional[torch.Generator] = None
+) -> torch.Tensor:
+    # A 1-element CUDA randint advances PyTorch's Philox state per replay inside
+    # CUDA Graphs and stays synchronized across TP ranks on the default RNG.
+    return torch.randint(
+        0,
+        1 << 62,
+        (1,),
+        dtype=torch.int64,
+        device=device,
+        generator=generator,
+    )
+
+
 def _prepare_param(
     param: Union[torch.Tensor, float, None],
     *,
@@ -154,12 +195,82 @@ def _prepare_param(
     return dummy_tensor, float(param), False
 
 
+@triton.jit
+def _row_philox_seed(SeedPtr, row):
+    seed64 = tl.load(SeedPtr).to(tl.uint64, bitcast=True)
+    s0 = (seed64 & 0xFFFFFFFF).to(tl.uint32)
+    s1 = ((seed64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    row_u = row.to(tl.uint32)
+    k0 = s0 + row_u * tl.full((), 0x9E3779B1, tl.uint32)
+    k1 = s1 ^ (row_u * tl.full((), 0x85EBCA6B, tl.uint32))
+    return ((k1.to(tl.uint64) << 32) | k0.to(tl.uint64)).to(tl.int64, bitcast=True)
+
+
+@triton.jit
+def _gumbel_packed_key(row_seed, offs, p, keep):
+    # Full 32-bit uniform resolution near 0 via E = -ln(1 - v) prevents
+    # fp32 quantization clumping at large vocab sizes (>200k).
+    r_u32 = tl.randint(row_seed, offs.to(tl.int32)).to(tl.uint32, bitcast=True)
+    v = (r_u32.to(tl.float32) + 0.5) * 2.3283064365386963e-10
+    v = tl.minimum(v, 0.9999999403953552)
+    e = tl.where(
+        v < 1e-3,
+        v * (1.0 + v * (0.5 + v * 0.33333334)),
+        -tl.log(1.0 - v),
+    )
+    score = tl.where(keep, p / e, 0.0)
+    s_bits = score.to(tl.uint32, bitcast=True)
+    # High 32 bits: (s_bits + 1) in [1, 0x7f800001] (bit 63 is 0 -> non-negative int64).
+    # Low 32 bits: (0xFFFFFFFF - offs) so exact ties deterministically pick the lowest index.
+    hi = (s_bits + tl.full((), 1, tl.uint32)).to(tl.uint64) << 32
+    lo = (tl.full((), 0xFFFFFFFF, tl.uint32) - offs.to(tl.uint32)).to(tl.uint64)
+    packed = (hi | lo).to(tl.int64, bitcast=True)
+    return tl.where(keep, packed, tl.full((), 0, tl.int64))
+
+
+@triton.jit
+def _unpack_gumbel_token(best_key):
+    return tl.where(
+        best_key > 0,
+        (0xFFFFFFFF - (best_key & 0xFFFFFFFF)).to(tl.int64),
+        tl.full((), 0, tl.int64),
+    )
+
+
+@triton.jit
+def _probs_from_source(
+    SrcPtr,
+    base,
+    offs,
+    mask,
+    t,
+    safe_gm,
+    inv_gs,
+    FROM_LOGITS: tl.constexpr,
+):
+    if FROM_LOGITS:
+        x = (
+            tl.load(SrcPtr + base + offs, mask=mask, other=-float("inf")).to(tl.float32)
+            / t
+        )
+        if safe_gm == float("inf"):
+            p = tl.where(mask & (x == float("inf")), inv_gs, 0.0)
+        else:
+            valid_x = mask & (x == x) & (x > -float("inf")) & (inv_gs > 0.0)
+            p = tl.where(valid_x, tl.exp(x - safe_gm) * inv_gs, 0.0)
+        return tl.where((p == p) & (p > 0.0), p, 0.0)
+    raw = tl.load(SrcPtr + base + offs, mask=mask, other=0.0).to(tl.float32)
+    return tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+
+
 # ---------------------------------------------------------------------------
-# Small-vocab (<= 1024) single-CTA exact register sort kernel
+# Small-vocab (<= 1024) single-CTA exact register sort kernels
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["rows_per_request"])
+@triton.jit(
+    do_not_specialize=["src_row_stride", "out_row_stride", "vocab", "rows_per_request"]
+)
 def _small_vocab_renorm_kernel(
     SrcPtr,
     TempsPtr,
@@ -255,12 +366,108 @@ def _small_vocab_renorm_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["src_row_stride", "vocab", "rows_per_request"])
+def _small_vocab_sample_kernel(
+    SrcPtr,
+    TempsPtr,
+    TopPsPtr,
+    MinPsPtr,
+    SeedPtr,
+    OutTokensPtr,
+    temp_scalar,
+    top_p_scalar,
+    min_p_scalar,
+    src_row_stride,
+    vocab,
+    rows_per_request,
+    FROM_LOGITS: tl.constexpr,
+    HAS_TEMP_TENSOR: tl.constexpr,
+    APPLY_TOP_P: tl.constexpr,
+    HAS_TOP_P_TENSOR: tl.constexpr,
+    APPLY_MIN_P: tl.constexpr,
+    HAS_MIN_P_TENSOR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // rows_per_request
+    offs = tl.arange(0, BLOCK)
+    mask = offs < vocab
+
+    if FROM_LOGITS:
+        t = tl.load(TempsPtr + req).to(tl.float32) if HAS_TEMP_TENSOR else temp_scalar
+        raw = tl.load(
+            SrcPtr + row * src_row_stride + offs, mask=mask, other=-float("inf")
+        ).to(tl.float32)
+        x = raw / t
+        is_pos_inf = mask & (x == float("inf"))
+        has_pos_inf = tl.max(is_pos_inf.to(tl.int32), 0) > 0
+        if has_pos_inf:
+            cnt_inf = tl.sum(tl.where(is_pos_inf, 1.0, 0.0), 0)
+            p = tl.where(is_pos_inf, 1.0 / cnt_inf, 0.0)
+        else:
+            valid_x = mask & (x == x) & (x > -float("inf"))
+            m = tl.max(tl.where(valid_x, x, -float("inf")), 0)
+            safe_m = tl.where(m == -float("inf"), 0.0, m)
+            ex = tl.where(valid_x, tl.exp(x - safe_m), 0.0)
+            s = tl.sum(ex, 0)
+            inv_s = tl.where(s > 0.0, 1.0 / s, 0.0)
+            p = ex * inv_s
+    else:
+        raw = tl.load(SrcPtr + row * src_row_stride + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+
+    max_p = tl.max(p, 0)
+    if max_p <= 0.0:
+        tl.store(
+            OutTokensPtr + row,
+            tl.full((), 0, tl.int64).to(OutTokensPtr.dtype.element_ty),
+        )
+        return
+
+    top_p = (
+        tl.load(TopPsPtr + req).to(tl.float32)
+        if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
+        else top_p_scalar
+    )
+    min_p = (
+        tl.load(MinPsPtr + req).to(tl.float32)
+        if (APPLY_MIN_P and HAS_MIN_P_TENSOR)
+        else min_p_scalar
+    )
+    min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
+    min_thresh = max_p * min_p if APPLY_MIN_P else 0.0
+
+    if APPLY_TOP_P:
+        if top_p >= 1.0:
+            cutoff = 0.0
+        elif top_p <= 0.0:
+            cutoff = max_p
+        else:
+            bits = tl.where(mask & (p > 0.0), p.to(tl.int32, bitcast=True), -1)
+            sb = tl.sort(bits, descending=True)
+            sv = tl.where(sb >= 0, sb.to(tl.float32, bitcast=True), 0.0)
+            cs = tl.cumsum(sv, 0)
+            pre_keep = (sb >= 0) & (((cs - sv) < top_p) | (offs == 0))
+            cutoff = tl.min(tl.where(pre_keep, sv, float("inf")), 0)
+    else:
+        cutoff = 0.0
+
+    thresh = tl.maximum(cutoff, min_thresh)
+    keep = mask & (p > 0.0) & (p >= thresh)
+    row_seed = _row_philox_seed(SeedPtr, row)
+    key = _gumbel_packed_key(row_seed, offs, p, keep)
+    tok = _unpack_gumbel_token(tl.max(key, 0))
+    tl.store(OutTokensPtr + row, tok.to(OutTokensPtr.dtype.element_ty))
+
+
 # ---------------------------------------------------------------------------
 # Split-vocab Stage 1 kernels (logits path & probs path)
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["splits", "split_size_16", "rows_per_request"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16", "rows_per_request"])
 def _softmax_stats_split_kernel(
     Logits,
     Temps,
@@ -311,7 +518,7 @@ def _softmax_stats_split_kernel(
     tl.store(PSum + row * splits + split, s)
 
 
-@triton.jit(do_not_specialize=["splits", "split_size_16", "rows_per_request"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16", "rows_per_request"])
 def _softmax_write_chist_split_kernel(
     Logits,
     Temps,
@@ -321,6 +528,8 @@ def _softmax_write_chist_split_kernel(
     PHist,
     MaxPBitsOut,
     TotMassOut,
+    RowSafeGMOut,
+    RowInvGSOut,
     temp_scalar,
     row_stride,
     out_row_stride,
@@ -330,6 +539,7 @@ def _softmax_write_chist_split_kernel(
     split_size_16,
     HAS_TEMP_TENSOR: tl.constexpr,
     COMPUTE_HIST: tl.constexpr,
+    WRITE_PROBS: tl.constexpr,
     SPLITS_PAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -357,6 +567,8 @@ def _softmax_write_chist_split_kernel(
         max_p = tl.where(gs > 0.0, inv_gs, 0.0)
         tl.store(MaxPBitsOut + row, max_p.to(tl.int32, bitcast=True))
         tl.store(TotMassOut + row, tl.where(gs > 0.0, 1.0, 0.0))
+        tl.store(RowSafeGMOut + row, tl.where(gm_is_inf, float("inf"), safe_gm))
+        tl.store(RowInvGSOut + row, inv_gs)
 
     base = row * row_stride
     out_base = row * out_row_stride
@@ -379,7 +591,8 @@ def _softmax_write_chist_split_kernel(
             valid_x = mask & (x == x) & (x > -float("inf")) & (gs > 0.0)
             p = tl.where(valid_x, tl.exp(x - safe_gm) * inv_gs, 0.0)
         p = tl.where((p == p) & (p > 0.0), p, 0.0)
-        tl.store(OutProbs + out_base + offs, p, mask=mask)
+        if WRITE_PROBS:
+            tl.store(OutProbs + out_base + offs, p, mask=mask)
         if COMPUTE_HIST:
             bits = p.to(tl.int32, bitcast=True)
             b = tl.where(
@@ -397,7 +610,7 @@ def _softmax_write_chist_split_kernel(
         tl.store(PHist + (row * splits + split) * 256 + b_offs, hist)
 
 
-@triton.jit(do_not_specialize=["splits", "split_size_16"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16"])
 def _probs_coarse_hist_split_kernel(
     SrcProbs,
     PMax,
@@ -461,6 +674,8 @@ def _top_p_bracket1_kernel(
     MinPs,
     MaxPBitsIO,
     TotMassIO,
+    RowSafeGMOut,
+    RowInvGSOut,
     LoBits,
     HiBits,
     ShiftOut,
@@ -470,18 +685,18 @@ def _top_p_bracket1_kernel(
     min_p_scalar,
     rows_per_request,
     splits,
-    REDUCE_PROBS_STATS: tl.constexpr,
+    STATS_MODE: tl.constexpr,
     APPLY_TOP_P: tl.constexpr,
     HAS_TOP_P_TENSOR: tl.constexpr,
-    APPLY_MIN_P: tl.constexpr,
     HAS_MIN_P_TENSOR: tl.constexpr,
     SPLITS_PAD: tl.constexpr,
 ):
+    # STATS_MODE: 0 = precomputed, 1 = reduce probs stats, 2 = reduce logits stats
     # ModeOut: 0 = refine, 1 = thresh_known_need_sum (ThreshBitsOut set), 2 = fallback
     row = tl.program_id(0).to(tl.int64)
     req = row // rows_per_request
 
-    if REDUCE_PROBS_STATS:
+    if STATS_MODE == 1:
         s_offs = tl.arange(0, SPLITS_PAD)
         s_mask = s_offs < splits
         pm = tl.load(PMax + row * splits + s_offs, mask=s_mask, other=0.0)
@@ -491,6 +706,30 @@ def _top_p_bracket1_kernel(
         max_b = max_p.to(tl.int32, bitcast=True)
         tl.store(MaxPBitsIO + row, max_b)
         tl.store(TotMassIO + row, tot_mass)
+    elif STATS_MODE == 2:
+        s_offs = tl.arange(0, SPLITS_PAD)
+        s_mask = s_offs < splits
+        pm = tl.load(PMax + row * splits + s_offs, mask=s_mask, other=-float("inf"))
+        ps = tl.load(PSum + row * splits + s_offs, mask=s_mask, other=0.0)
+        gm = tl.max(pm, 0)
+        gm_is_inf = gm == float("inf")
+        if gm_is_inf:
+            gs = tl.sum(tl.where(s_mask & (pm == float("inf")), ps, 0.0), 0)
+            safe_gm = 0.0
+        else:
+            safe_gm = tl.where(gm == -float("inf"), 0.0, gm)
+            gs = tl.sum(
+                tl.where(s_mask & (pm > -float("inf")), ps * tl.exp(pm - safe_gm), 0.0),
+                0,
+            )
+        inv_gs = tl.where(gs > 0.0, 1.0 / gs, 0.0)
+        max_p = tl.where(gs > 0.0, inv_gs, 0.0)
+        tot_mass = tl.where(gs > 0.0, 1.0, 0.0)
+        max_b = max_p.to(tl.int32, bitcast=True)
+        tl.store(MaxPBitsIO + row, max_b)
+        tl.store(TotMassIO + row, tot_mass)
+        tl.store(RowSafeGMOut + row, tl.where(gm_is_inf, float("inf"), safe_gm))
+        tl.store(RowInvGSOut + row, inv_gs)
     else:
         max_b = tl.load(MaxPBitsIO + row)
         max_p = max_b.to(tl.float32, bitcast=True)
@@ -506,22 +745,13 @@ def _top_p_bracket1_kernel(
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
         else top_p_scalar
     )
-    min_p = (
-        tl.load(MinPs + req).to(tl.float32)
-        if (APPLY_MIN_P and HAS_MIN_P_TENSOR)
-        else min_p_scalar
-    )
+    min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
-    mp_b = (
-        tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
-        if APPLY_MIN_P
-        else tl.full((), 0, tl.int32)
-    )
+    mp_b = tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
 
     if (not APPLY_TOP_P) or (top_p >= 1.0) or (top_p <= 0.0) or (tot_mass <= top_p):
         tau_b = max_b if (APPLY_TOP_P and top_p <= 0.0) else tl.full((), 0, tl.int32)
-        if APPLY_MIN_P:
-            tau_b = tl.maximum(tau_b, mp_b)
+        tau_b = tl.maximum(tau_b, mp_b)
         tl.store(ThreshBitsOut + row, tau_b)
         tl.store(ModeOut + row, 1)
         return
@@ -562,8 +792,7 @@ def _top_p_bracket1_kernel(
     )
     has_hi = tl.max(((above_hi >= top_p) & (cnt > 0)).to(tl.int32), 0) > 0
     if not has_hi:
-        tau_b = mp_b if APPLY_MIN_P else tl.full((), 0, tl.int32)
-        tl.store(ThreshBitsOut + row, tau_b)
+        tl.store(ThreshBitsOut + row, mp_b)
         tl.store(ModeOut + row, 1)
         return
     b_upper = tl.max(tl.where((above_hi >= top_p) & (cnt > 0), b_offs, 0), 0)
@@ -571,7 +800,7 @@ def _top_p_bracket1_kernel(
 
     lo_b = tl.where(b_lower <= 1, 0, b_lower << 22)
     hi_b = tl.minimum(((b_upper + 1) << 22) - 1, max_b)
-    if APPLY_MIN_P and mp_b > hi_b:
+    if mp_b > hi_b:
         tl.store(ThreshBitsOut + row, mp_b)
         tl.store(ModeOut + row, 1)
         return
@@ -607,9 +836,12 @@ def _top_p_bracket1_kernel(
     tl.store(ModeOut + row, 0)
 
 
-@triton.jit(do_not_specialize=["splits", "split_size_16"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16", "rows_per_request"])
 def _top_p_fine_chist_split_kernel(
-    SrcProbs,
+    SrcPtr,
+    Temps,
+    RowSafeGM,
+    RowInvGS,
     LoBits,
     HiBits,
     BinShift,
@@ -619,16 +851,28 @@ def _top_p_fine_chist_split_kernel(
     PBelow,
     PMinB,
     PMaxB,
+    temp_scalar,
     src_row_stride,
     vocab,
+    rows_per_request,
     splits,
     split_size_16,
+    FROM_LOGITS: tl.constexpr,
+    HAS_TEMP_TENSOR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
     if tl.load(ModeIn + row) != 0:
         return
+    req = row // rows_per_request
+    t = (
+        tl.load(Temps + req).to(tl.float32)
+        if (FROM_LOGITS and HAS_TEMP_TENSOR)
+        else temp_scalar
+    )
+    safe_gm = tl.load(RowSafeGM + row) if FROM_LOGITS else 0.0
+    inv_gs = tl.load(RowInvGS + row) if FROM_LOGITS else 0.0
     lo_b = tl.load(LoBits + row)
     hi_b = tl.load(HiBits + row)
     shift = tl.load(BinShift + row)
@@ -645,8 +889,9 @@ def _top_p_fine_chist_split_kernel(
     offs = start + tl.arange(0, BLOCK)
     while start < end:
         mask = offs < end
-        raw = tl.load(SrcProbs + base + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+        p = _probs_from_source(
+            SrcPtr, base, offs, mask, t, safe_gm, inv_gs, FROM_LOGITS
+        )
         bits = p.to(tl.int32, bitcast=True)
         above_acc += tl.sum(tl.where(mask & (bits > hi_b), p, 0.0), 0)
         below_acc += tl.sum(tl.where(mask & (bits < lo_b), p, 0.0), 0)
@@ -691,7 +936,6 @@ def _top_p_bracket2_kernel(
     rows_per_request,
     splits,
     HAS_TOP_P_TENSOR: tl.constexpr,
-    APPLY_MIN_P: tl.constexpr,
     HAS_MIN_P_TENSOR: tl.constexpr,
     MAX_CAND: tl.constexpr,
 ):
@@ -700,20 +944,12 @@ def _top_p_bracket2_kernel(
         return
     req = row // rows_per_request
     top_p = tl.load(TopPs + req).to(tl.float32) if HAS_TOP_P_TENSOR else top_p_scalar
-    min_p = (
-        tl.load(MinPs + req).to(tl.float32)
-        if (APPLY_MIN_P and HAS_MIN_P_TENSOR)
-        else min_p_scalar
-    )
+    min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
     max_p = max_b.to(tl.float32, bitcast=True)
     tot_mass = tl.load(TotMassIn + row)
-    mp_b = (
-        tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
-        if APPLY_MIN_P
-        else tl.full((), 0, tl.int32)
-    )
+    mp_b = tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
     lo_b = tl.load(LoBits + row)
     hi_b = tl.load(HiBits + row)
     shift = tl.load(BinShift + row)
@@ -742,7 +978,7 @@ def _top_p_bracket2_kernel(
         if (lo_b > 0) and (above0 + in_mass < top_p):
             tl.store(ModeIO + row, 2)
             return
-        tau_b = tl.maximum(g_min, mp_b) if APPLY_MIN_P else g_min
+        tau_b = tl.maximum(g_min, mp_b)
         tl.store(ThreshBitsOut + row, tau_b)
         tl.store(ModeIO + row, 1)
         return
@@ -782,10 +1018,10 @@ def _top_p_bracket2_kernel(
     if lo2 > hi2:
         tl.store(ModeIO + row, 2)
     elif lo2 == hi2:
-        tau_b = tl.maximum(lo2, mp_b) if APPLY_MIN_P else lo2
+        tau_b = tl.maximum(lo2, mp_b)
         tl.store(ThreshBitsOut + row, tau_b)
         tl.store(ModeIO + row, 1)
-    elif APPLY_MIN_P and mp_b > hi2:
+    elif mp_b > hi2:
         tl.store(ThreshBitsOut + row, mp_b)
         tl.store(ModeIO + row, 1)
     elif cand_n <= MAX_CAND:
@@ -794,9 +1030,12 @@ def _top_p_bracket2_kernel(
         tl.store(ModeIO + row, 2)
 
 
-@triton.jit(do_not_specialize=["splits", "split_size_16"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16", "rows_per_request"])
 def _top_p_collect_split_kernel(
-    SrcProbs,
+    SrcPtr,
+    Temps,
+    RowSafeGM,
+    RowInvGS,
     LoBits,
     HiBits,
     ModeIn,
@@ -804,10 +1043,15 @@ def _top_p_collect_split_kernel(
     PAbove,
     RowCnt,
     CandBuf,
+    temp_scalar,
     src_row_stride,
     vocab,
+    rows_per_request,
     splits,
     split_size_16,
+    FROM_LOGITS: tl.constexpr,
+    HAS_TEMP_TENSOR: tl.constexpr,
+    SKIP_MODE1_SUM: tl.constexpr,
     MAX_CAND: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -816,6 +1060,16 @@ def _top_p_collect_split_kernel(
     mode = tl.load(ModeIn + row)
     if mode == 2:
         return
+    if SKIP_MODE1_SUM and mode == 1:
+        return
+    req = row // rows_per_request
+    t = (
+        tl.load(Temps + req).to(tl.float32)
+        if (FROM_LOGITS and HAS_TEMP_TENSOR)
+        else temp_scalar
+    )
+    safe_gm = tl.load(RowSafeGM + row) if FROM_LOGITS else 0.0
+    inv_gs = tl.load(RowInvGS + row) if FROM_LOGITS else 0.0
     base = row * src_row_stride
     start = split * (split_size_16 << 4)
     end = tl.minimum(start + (split_size_16 << 4), vocab)
@@ -825,8 +1079,9 @@ def _top_p_collect_split_kernel(
         tb = tl.load(ThreshBitsIn + row)
         while start < end:
             mask = offs < end
-            raw = tl.load(SrcProbs + base + offs, mask=mask, other=0.0).to(tl.float32)
-            p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+            p = _probs_from_source(
+                SrcPtr, base, offs, mask, t, safe_gm, inv_gs, FROM_LOGITS
+            )
             bits = p.to(tl.int32, bitcast=True)
             acc += tl.sum(tl.where(mask & (p > 0.0) & (bits >= tb), p, 0.0), 0)
             start += BLOCK
@@ -837,8 +1092,9 @@ def _top_p_collect_split_kernel(
         hi2 = tl.load(HiBits + row)
         while start < end:
             mask = offs < end
-            raw = tl.load(SrcProbs + base + offs, mask=mask, other=0.0).to(tl.float32)
-            p = tl.where(mask & (raw == raw) & (raw > 0.0), raw, 0.0)
+            p = _probs_from_source(
+                SrcPtr, base, offs, mask, t, safe_gm, inv_gs, FROM_LOGITS
+            )
             bits = p.to(tl.int32, bitcast=True)
             acc += tl.sum(tl.where(mask & (bits > hi2), p, 0.0), 0)
             in_rng = mask & (bits >= lo2) & (bits <= hi2)
@@ -867,7 +1123,7 @@ def _top_p_exact_cut_kernel(
     MinPs,
     MaxPBitsIn,
     ModeIO,
-    ThreshBitsIn,
+    ThreshBitsIO,
     ThreshOut,
     KeptSumOut,
     top_p_scalar,
@@ -875,37 +1131,33 @@ def _top_p_exact_cut_kernel(
     rows_per_request,
     splits,
     HAS_TOP_P_TENSOR: tl.constexpr,
-    APPLY_MIN_P: tl.constexpr,
     HAS_MIN_P_TENSOR: tl.constexpr,
+    FOR_SAMPLE: tl.constexpr,
     MAX_CAND: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     mode = tl.load(ModeIO + row)
     if mode == 2:
         return
+    if FOR_SAMPLE and mode == 1:
+        # ThreshBitsIO is already populated by bracket1 / bracket2; sampling does
+        # not need KeptSum because Gumbel-max is scale-invariant.
+        return
     above = 0.0
     for s in range(splits):
         above += tl.load(PAbove + row * splits + s)
     if mode == 1:
-        tb = tl.load(ThreshBitsIn + row)
+        tb = tl.load(ThreshBitsIO + row)
         tl.store(ThreshOut + row, tb.to(tl.float32, bitcast=True))
         tl.store(KeptSumOut + row, above)
         return
     req = row // rows_per_request
     top_p = tl.load(TopPs + req).to(tl.float32) if HAS_TOP_P_TENSOR else top_p_scalar
-    min_p = (
-        tl.load(MinPs + req).to(tl.float32)
-        if (APPLY_MIN_P and HAS_MIN_P_TENSOR)
-        else min_p_scalar
-    )
+    min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
     max_p = max_b.to(tl.float32, bitcast=True)
-    mp_b = (
-        tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
-        if APPLY_MIN_P
-        else tl.full((), 0, tl.int32)
-    )
+    mp_b = tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
     min_thresh = mp_b.to(tl.float32, bitcast=True)
     lo2 = tl.load(LoBits + row)
 
@@ -930,12 +1182,15 @@ def _top_p_exact_cut_kernel(
         return
     cutoff = tl.min(tl.where(pre_keep, sv, float("inf")), 0)
     thresh = tl.maximum(cutoff, min_thresh)
-    kept = above + tl.sum(tl.where(c_mask & (sv >= thresh), sv, 0.0), 0)
-    tl.store(ThreshOut + row, thresh)
-    tl.store(KeptSumOut + row, kept)
+    if FOR_SAMPLE:
+        tl.store(ThreshBitsIO + row, thresh.to(tl.int32, bitcast=True))
+    else:
+        kept = above + tl.sum(tl.where(c_mask & (sv >= thresh), sv, 0.0), 0)
+        tl.store(ThreshOut + row, thresh)
+        tl.store(KeptSumOut + row, kept)
 
 
-@triton.jit(do_not_specialize=["split_size_16"])
+@triton.jit(do_not_specialize=["vocab", "split_size_16"])
 def _top_p_apply_renorm_split_kernel(
     SrcProbs,
     OutProbs,
@@ -973,7 +1228,79 @@ def _top_p_apply_renorm_split_kernel(
         offs += BLOCK
 
 
-@triton.jit(do_not_specialize=["rows_per_request"])
+@triton.jit(do_not_specialize=["vocab", "splits", "split_size_16", "rows_per_request"])
+def _top_p_gumbel_sample_split_kernel(
+    SrcPtr,
+    Temps,
+    RowSafeGM,
+    RowInvGS,
+    ModeIn,
+    ThreshBitsIn,
+    SeedPtr,
+    SplitBestOut,
+    temp_scalar,
+    src_row_stride,
+    vocab,
+    rows_per_request,
+    splits,
+    split_size_16,
+    FROM_LOGITS: tl.constexpr,
+    HAS_TEMP_TENSOR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    if tl.load(ModeIn + row) == 2:
+        return
+    req = row // rows_per_request
+    t = (
+        tl.load(Temps + req).to(tl.float32)
+        if (FROM_LOGITS and HAS_TEMP_TENSOR)
+        else temp_scalar
+    )
+    safe_gm = tl.load(RowSafeGM + row) if FROM_LOGITS else 0.0
+    inv_gs = tl.load(RowInvGS + row) if FROM_LOGITS else 0.0
+    thresh = tl.load(ThreshBitsIn + row).to(tl.float32, bitcast=True)
+    row_seed = _row_philox_seed(SeedPtr, row)
+
+    src_base = row * src_row_stride
+    start = split * (split_size_16 << 4)
+    end = tl.minimum(start + (split_size_16 << 4), vocab)
+    offs = start + tl.arange(0, BLOCK)
+    best_key = tl.full((), 0, tl.int64)
+    while start < end:
+        mask = offs < end
+        p = _probs_from_source(
+            SrcPtr, src_base, offs, mask, t, safe_gm, inv_gs, FROM_LOGITS
+        )
+        keep = mask & (p > 0.0) & (p >= thresh)
+        key = _gumbel_packed_key(row_seed, offs, p, keep)
+        best_key = tl.maximum(best_key, tl.max(key, 0))
+        start += BLOCK
+        offs += BLOCK
+    tl.store(SplitBestOut + row * splits + split, best_key)
+
+
+@triton.jit(do_not_specialize=["splits"])
+def _gumbel_reduce_splits_kernel(
+    SplitBestIn,
+    ModeIn,
+    OutTokens,
+    splits,
+    SPLITS_PAD: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(ModeIn + row) == 2:
+        return
+    s_offs = tl.arange(0, SPLITS_PAD)
+    s_mask = s_offs < splits
+    keys = tl.load(SplitBestIn + row * splits + s_offs, mask=s_mask, other=0)
+    best = tl.max(keys, 0)
+    tok = _unpack_gumbel_token(best)
+    tl.store(OutTokens + row, tok.to(OutTokens.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["vocab", "rows_per_request"])
 def _top_p_fallback_from_probs_kernel(
     SrcProbs,
     OutProbs,
@@ -989,7 +1316,6 @@ def _top_p_fallback_from_probs_kernel(
     rows_per_request,
     APPLY_TOP_P: tl.constexpr,
     HAS_TOP_P_TENSOR: tl.constexpr,
-    APPLY_MIN_P: tl.constexpr,
     HAS_MIN_P_TENSOR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -1002,34 +1328,28 @@ def _top_p_fallback_from_probs_kernel(
         if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
         else top_p_scalar
     )
-    min_p = (
-        tl.load(MinPs + req).to(tl.float32)
-        if (APPLY_MIN_P and HAS_MIN_P_TENSOR)
-        else min_p_scalar
-    )
+    min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
     min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
     max_b = tl.load(MaxPBitsIn + row)
     max_p = max_b.to(tl.float32, bitcast=True)
-    mp_b = (
-        tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
-        if APPLY_MIN_P
-        else tl.full((), 0, tl.int32)
-    )
+    mp_b = tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
     min_thresh = mp_b.to(tl.float32, bitcast=True)
     src_base = row * src_row_stride
     out_base = row * out_row_stride
 
     # Invariant: sum(p >= lo_bits) >= top_p > sum(p >= hi_bits).
-    # hi_bits starts at max_b + 1 (exclusive upper bound), so 10 iterations of
-    # ceil(span / 8) cover 8^10 = 1,073,741,824 > 0x3F800001 and converge to
-    # hi_bits == lo_bits + 1 (0-ULP exact) for every valid probability in [0, 1].
+    # hi_bits starts at max_b + 1 (exclusive upper bound), so 11 iterations of
+    # ceil(span / 8) cover 8^11 > 2^31 and converge to hi_bits == lo_bits + 1
+    # (0-ULP exact) for every valid probability in [0, 1].
+    # Use a runtime range(11) rather than tl.static_range(11) to avoid 11x LLVM
+    # IR unrolling bloat during JIT compilation.
     lo_bits = tl.full((), 0, tl.int32)
     hi_bits = max_b + 1
     if APPLY_TOP_P and top_p < 1.0:
         if top_p <= 0.0:
             lo_bits = max_b
         else:
-            for _ in tl.static_range(11):
+            for _ in range(11):
                 if hi_bits > lo_bits + 1:
                     step = (hi_bits - lo_bits + 7) // 8
                     q1 = tl.minimum(lo_bits + step * 1, hi_bits)
@@ -1097,19 +1417,153 @@ def _top_p_fallback_from_probs_kernel(
         )
 
 
+@triton.jit(do_not_specialize=["vocab", "rows_per_request"])
+def _top_p_fallback_sample_kernel(
+    SrcPtr,
+    Temps,
+    RowSafeGM,
+    RowInvGS,
+    TopPs,
+    MinPs,
+    MaxPBitsIn,
+    ModeIn,
+    SeedPtr,
+    OutTokens,
+    temp_scalar,
+    top_p_scalar,
+    min_p_scalar,
+    src_row_stride,
+    vocab,
+    rows_per_request,
+    FROM_LOGITS: tl.constexpr,
+    HAS_TEMP_TENSOR: tl.constexpr,
+    APPLY_TOP_P: tl.constexpr,
+    HAS_TOP_P_TENSOR: tl.constexpr,
+    HAS_MIN_P_TENSOR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(ModeIn + row) != 2:
+        return
+    req = row // rows_per_request
+    t = (
+        tl.load(Temps + req).to(tl.float32)
+        if (FROM_LOGITS and HAS_TEMP_TENSOR)
+        else temp_scalar
+    )
+    safe_gm = tl.load(RowSafeGM + row) if FROM_LOGITS else 0.0
+    inv_gs = tl.load(RowInvGS + row) if FROM_LOGITS else 0.0
+    top_p = (
+        tl.load(TopPs + req).to(tl.float32)
+        if (APPLY_TOP_P and HAS_TOP_P_TENSOR)
+        else top_p_scalar
+    )
+    min_p = tl.load(MinPs + req).to(tl.float32) if HAS_MIN_P_TENSOR else min_p_scalar
+    min_p = tl.minimum(tl.maximum(min_p, 0.0), 1.0)
+    max_b = tl.load(MaxPBitsIn + row)
+    max_p = max_b.to(tl.float32, bitcast=True)
+    mp_b = tl.minimum((max_p * min_p).to(tl.int32, bitcast=True), max_b)
+    min_thresh = mp_b.to(tl.float32, bitcast=True)
+    src_base = row * src_row_stride
+
+    lo_bits = tl.full((), 0, tl.int32)
+    hi_bits = max_b + 1
+    if APPLY_TOP_P and top_p < 1.0:
+        if top_p <= 0.0:
+            lo_bits = max_b
+        else:
+            for _ in range(11):
+                if hi_bits > lo_bits + 1:
+                    step = (hi_bits - lo_bits + 7) // 8
+                    q1 = tl.minimum(lo_bits + step * 1, hi_bits)
+                    q2 = tl.minimum(lo_bits + step * 2, hi_bits)
+                    q3 = tl.minimum(lo_bits + step * 3, hi_bits)
+                    q4 = tl.minimum(lo_bits + step * 4, hi_bits)
+                    q5 = tl.minimum(lo_bits + step * 5, hi_bits)
+                    q6 = tl.minimum(lo_bits + step * 6, hi_bits)
+                    q7 = tl.minimum(lo_bits + step * 7, hi_bits)
+                    s1 = 0.0
+                    s2 = 0.0
+                    s3 = 0.0
+                    s4 = 0.0
+                    s5 = 0.0
+                    s6 = 0.0
+                    s7 = 0.0
+                    for start in range(0, vocab, BLOCK):
+                        offs = start + tl.arange(0, BLOCK)
+                        mask = offs < vocab
+                        p = _probs_from_source(
+                            SrcPtr,
+                            src_base,
+                            offs,
+                            mask,
+                            t,
+                            safe_gm,
+                            inv_gs,
+                            FROM_LOGITS,
+                        )
+                        bits = p.to(tl.int32, bitcast=True)
+                        s1 += tl.sum(tl.where(bits >= q1, p, 0.0), 0)
+                        s2 += tl.sum(tl.where(bits >= q2, p, 0.0), 0)
+                        s3 += tl.sum(tl.where(bits >= q3, p, 0.0), 0)
+                        s4 += tl.sum(tl.where(bits >= q4, p, 0.0), 0)
+                        s5 += tl.sum(tl.where(bits >= q5, p, 0.0), 0)
+                        s6 += tl.sum(tl.where(bits >= q6, p, 0.0), 0)
+                        s7 += tl.sum(tl.where(bits >= q7, p, 0.0), 0)
+                    best = tl.full((), 0, tl.int32)
+                    best = tl.where(s1 >= top_p, 1, best)
+                    best = tl.where(s2 >= top_p, 2, best)
+                    best = tl.where(s3 >= top_p, 3, best)
+                    best = tl.where(s4 >= top_p, 4, best)
+                    best = tl.where(s5 >= top_p, 5, best)
+                    best = tl.where(s6 >= top_p, 6, best)
+                    best = tl.where(s7 >= top_p, 7, best)
+                    new_lo = tl.minimum(lo_bits + best * step, hi_bits)
+                    new_hi = tl.where(
+                        best == 7, hi_bits, tl.minimum(new_lo + step, hi_bits)
+                    )
+                    lo_bits = new_lo
+                    hi_bits = new_hi
+
+    thresh = tl.maximum(lo_bits.to(tl.float32, bitcast=True), min_thresh)
+    row_seed = _row_philox_seed(SeedPtr, row)
+    best_key = tl.full((), 0, tl.int64)
+    for start in range(0, vocab, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < vocab
+        p = _probs_from_source(
+            SrcPtr, src_base, offs, mask, t, safe_gm, inv_gs, FROM_LOGITS
+        )
+        keep = mask & (p > 0.0) & (p >= thresh)
+        key = _gumbel_packed_key(row_seed, offs, p, keep)
+        best_key = tl.maximum(best_key, tl.max(key, 0))
+    tok = _unpack_gumbel_token(best_key)
+    tl.store(OutTokens + row, tok.to(OutTokens.dtype.element_ty))
+
+
 # ---------------------------------------------------------------------------
 # Packed scratch allocator (2 allocations total, 64-byte aligned views)
 # ---------------------------------------------------------------------------
 
 
 def _alloc_split_scratch(
-    num_rows: int, splits: int, *, need_top_p: bool, device: torch.device
+    num_rows: int,
+    splits: int,
+    *,
+    need_top_p: bool,
+    device: torch.device,
+    for_sample: bool = False,
 ):
     rs = _align(num_rows * splits)
     r = _align(num_rows)
+    split_best = (
+        torch.empty((num_rows, splits), dtype=torch.int64, device=device)
+        if for_sample
+        else None
+    )
     if need_top_p:
-        # float32: pmax, psum, pabove, pbelow, tot_mass, thresh, ksum
-        f32_total = 4 * rs + 3 * r
+        # float32: pmax, psum, pabove, pbelow, tot_mass, thresh, ksum, row_safe_gm, row_inv_gs
+        f32_total = 4 * rs + 5 * r
         f32 = torch.empty((f32_total,), dtype=torch.float32, device=device)
         off = 0
         pmax = f32[off : off + num_rows * splits].view(num_rows, splits)
@@ -1125,6 +1579,10 @@ def _alloc_split_scratch(
         thresh = f32[off : off + num_rows]
         off += r
         ksum = f32[off : off + num_rows]
+        off += r
+        row_safe_gm = f32[off : off + num_rows]
+        off += r
+        row_inv_gs = f32[off : off + num_rows]
 
         # int32: phist, pminb, pmaxb, cbuf, maxpb, lo_b, hi_b, shift, mode, tb_out, rcnt
         rsh = _align(num_rows * splits * 256)
@@ -1172,10 +1630,13 @@ def _alloc_split_scratch(
             mode,
             tb_out,
             rcnt,
+            row_safe_gm,
+            row_inv_gs,
+            split_best,
         )
 
-    # min_p-only path: skips fine histogram, bracket2, and fallback.
-    f32_total = 3 * rs + 3 * r
+    # min_p-only / no-top_p path: skips fine histogram, bracket2, and fallback.
+    f32_total = 3 * rs + 5 * r
     f32 = torch.empty((f32_total,), dtype=torch.float32, device=device)
     off = 0
     pmax = f32[off : off + num_rows * splits].view(num_rows, splits)
@@ -1189,6 +1650,10 @@ def _alloc_split_scratch(
     thresh = f32[off : off + num_rows]
     off += r
     ksum = f32[off : off + num_rows]
+    off += r
+    row_safe_gm = f32[off : off + num_rows]
+    off += r
+    row_inv_gs = f32[off : off + num_rows]
 
     i32_total = 3 * r
     i32 = torch.empty((i32_total,), dtype=torch.int32, device=device)
@@ -1217,6 +1682,9 @@ def _alloc_split_scratch(
         mode,
         tb_out,
         maxpb,
+        row_safe_gm,
+        row_inv_gs,
+        split_best,
     )
 
 
@@ -1258,6 +1726,9 @@ def _run_shared_stages(
         mode,
         tb_out,
         rcnt,
+        row_safe_gm,
+        row_inv_gs,
+        _,
     ) = scratch
     src_stride = src_probs.stride(0)
     out_stride = out_probs.stride(0)
@@ -1270,6 +1741,8 @@ def _run_shared_stages(
         min_ps_t,
         maxpb,
         tot_mass,
+        row_safe_gm,
+        row_inv_gs,
         lo_b,
         hi_b,
         shift,
@@ -1279,10 +1752,9 @@ def _run_shared_stages(
         min_p_s,
         rows_per_request,
         splits,
-        REDUCE_PROBS_STATS=reduce_probs_stats,
+        STATS_MODE=1 if reduce_probs_stats else 0,
         APPLY_TOP_P=apply_top_p,
         HAS_TOP_P_TENSOR=has_top_p_t,
-        APPLY_MIN_P=apply_min_p,
         HAS_MIN_P_TENSOR=has_min_p_t,
         SPLITS_PAD=_SPLITS_PAD,
         num_warps=4,
@@ -1290,6 +1762,9 @@ def _run_shared_stages(
     if apply_top_p:
         _top_p_fine_chist_split_kernel[(num_rows, splits)](
             src_probs,
+            tot_mass,
+            row_safe_gm,
+            row_inv_gs,
             lo_b,
             hi_b,
             shift,
@@ -1299,10 +1774,14 @@ def _run_shared_stages(
             pbelow,
             pminb,
             pmaxb,
+            1.0,
             src_stride,
             vocab,
+            rows_per_request,
             splits,
             split_size_16,
+            FROM_LOGITS=False,
+            HAS_TEMP_TENSOR=False,
             BLOCK=_SPLIT_BLOCK,
             num_warps=8,
         )
@@ -1327,13 +1806,15 @@ def _run_shared_stages(
             rows_per_request,
             splits,
             HAS_TOP_P_TENSOR=has_top_p_t,
-            APPLY_MIN_P=apply_min_p,
             HAS_MIN_P_TENSOR=has_min_p_t,
             MAX_CAND=_MAX_CAND,
             num_warps=4,
         )
     _top_p_collect_split_kernel[(num_rows, splits)](
         src_probs,
+        tot_mass,
+        row_safe_gm,
+        row_inv_gs,
         lo_b,
         hi_b,
         mode,
@@ -1341,10 +1822,15 @@ def _run_shared_stages(
         pabove,
         rcnt,
         cbuf,
+        1.0,
         src_stride,
         vocab,
+        rows_per_request,
         splits,
         split_size_16,
+        FROM_LOGITS=False,
+        HAS_TEMP_TENSOR=False,
+        SKIP_MODE1_SUM=False,
         MAX_CAND=_MAX_CAND,
         BLOCK=_SPLIT_BLOCK,
         num_warps=8,
@@ -1366,8 +1852,8 @@ def _run_shared_stages(
         rows_per_request,
         splits,
         HAS_TOP_P_TENSOR=has_top_p_t,
-        APPLY_MIN_P=apply_min_p,
         HAS_MIN_P_TENSOR=has_min_p_t,
+        FOR_SAMPLE=False,
         MAX_CAND=_MAX_CAND,
         num_warps=4,
     )
@@ -1400,7 +1886,235 @@ def _run_shared_stages(
             rows_per_request,
             APPLY_TOP_P=apply_top_p,
             HAS_TOP_P_TENSOR=has_top_p_t,
-            APPLY_MIN_P=apply_min_p,
+            HAS_MIN_P_TENSOR=has_min_p_t,
+            BLOCK=4096,
+            num_warps=8,
+        )
+
+
+def _run_shared_sample_stages(
+    *,
+    src: torch.Tensor,
+    out_tokens: torch.Tensor,
+    temps_t: torch.Tensor,
+    temp_s: float,
+    has_temp_t: bool,
+    top_ps_t: torch.Tensor,
+    top_p_s: float,
+    has_top_p_t: bool,
+    min_ps_t: torch.Tensor,
+    min_p_s: float,
+    has_min_p_t: bool,
+    seed_buf: torch.Tensor,
+    from_logits: bool,
+    apply_top_p: bool,
+    apply_min_p: bool,
+    stats_mode: int,
+    rows_per_request: int,
+    splits: int,
+    split_size_16: int,
+    scratch,
+) -> None:
+    num_rows, vocab = src.shape
+    (
+        pmax,
+        psum,
+        pabove,
+        pbelow,
+        tot_mass,
+        thresh,
+        ksum,
+        phist,
+        pminb,
+        pmaxb,
+        cbuf,
+        maxpb,
+        lo_b,
+        hi_b,
+        shift,
+        mode,
+        tb_out,
+        rcnt,
+        row_safe_gm,
+        row_inv_gs,
+        split_best,
+    ) = scratch
+    src_stride = src.stride(0)
+
+    _top_p_bracket1_kernel[(num_rows,)](
+        phist,
+        pmax,
+        psum,
+        top_ps_t,
+        min_ps_t,
+        maxpb,
+        tot_mass,
+        row_safe_gm,
+        row_inv_gs,
+        lo_b,
+        hi_b,
+        shift,
+        mode,
+        tb_out,
+        top_p_s,
+        min_p_s,
+        rows_per_request,
+        splits,
+        STATS_MODE=stats_mode,
+        APPLY_TOP_P=apply_top_p,
+        HAS_TOP_P_TENSOR=has_top_p_t,
+        HAS_MIN_P_TENSOR=has_min_p_t,
+        SPLITS_PAD=_SPLITS_PAD,
+        num_warps=4,
+    )
+    if apply_top_p:
+        _top_p_fine_chist_split_kernel[(num_rows, splits)](
+            src,
+            temps_t,
+            row_safe_gm,
+            row_inv_gs,
+            lo_b,
+            hi_b,
+            shift,
+            mode,
+            phist,
+            pabove,
+            pbelow,
+            pminb,
+            pmaxb,
+            temp_s,
+            src_stride,
+            vocab,
+            rows_per_request,
+            splits,
+            split_size_16,
+            FROM_LOGITS=from_logits,
+            HAS_TEMP_TENSOR=has_temp_t,
+            BLOCK=_SPLIT_BLOCK,
+            num_warps=8,
+        )
+        _top_p_bracket2_kernel[(num_rows,)](
+            phist,
+            pabove,
+            pbelow,
+            pminb,
+            pmaxb,
+            top_ps_t,
+            min_ps_t,
+            maxpb,
+            tot_mass,
+            lo_b,
+            hi_b,
+            shift,
+            mode,
+            tb_out,
+            rcnt,
+            top_p_s,
+            min_p_s,
+            rows_per_request,
+            splits,
+            HAS_TOP_P_TENSOR=has_top_p_t,
+            HAS_MIN_P_TENSOR=has_min_p_t,
+            MAX_CAND=_MAX_CAND,
+            num_warps=4,
+        )
+        _top_p_collect_split_kernel[(num_rows, splits)](
+            src,
+            temps_t,
+            row_safe_gm,
+            row_inv_gs,
+            lo_b,
+            hi_b,
+            mode,
+            tb_out,
+            pabove,
+            rcnt,
+            cbuf,
+            temp_s,
+            src_stride,
+            vocab,
+            rows_per_request,
+            splits,
+            split_size_16,
+            FROM_LOGITS=from_logits,
+            HAS_TEMP_TENSOR=has_temp_t,
+            SKIP_MODE1_SUM=True,
+            MAX_CAND=_MAX_CAND,
+            BLOCK=_SPLIT_BLOCK,
+            num_warps=8,
+        )
+        _top_p_exact_cut_kernel[(num_rows,)](
+            cbuf,
+            rcnt,
+            pabove,
+            lo_b,
+            top_ps_t,
+            min_ps_t,
+            maxpb,
+            mode,
+            tb_out,
+            thresh,
+            ksum,
+            top_p_s,
+            min_p_s,
+            rows_per_request,
+            splits,
+            HAS_TOP_P_TENSOR=has_top_p_t,
+            HAS_MIN_P_TENSOR=has_min_p_t,
+            FOR_SAMPLE=True,
+            MAX_CAND=_MAX_CAND,
+            num_warps=4,
+        )
+    _top_p_gumbel_sample_split_kernel[(num_rows, splits)](
+        src,
+        temps_t,
+        row_safe_gm,
+        row_inv_gs,
+        mode,
+        tb_out,
+        seed_buf,
+        split_best,
+        temp_s,
+        src_stride,
+        vocab,
+        rows_per_request,
+        splits,
+        split_size_16,
+        FROM_LOGITS=from_logits,
+        HAS_TEMP_TENSOR=has_temp_t,
+        BLOCK=_SPLIT_BLOCK,
+        num_warps=8,
+    )
+    _gumbel_reduce_splits_kernel[(num_rows,)](
+        split_best,
+        mode,
+        out_tokens,
+        splits,
+        SPLITS_PAD=_SPLITS_PAD,
+        num_warps=2,
+    )
+    if apply_top_p:
+        _top_p_fallback_sample_kernel[(num_rows,)](
+            src,
+            temps_t,
+            row_safe_gm,
+            row_inv_gs,
+            top_ps_t,
+            min_ps_t,
+            maxpb,
+            mode,
+            seed_buf,
+            out_tokens,
+            temp_s,
+            top_p_s,
+            min_p_s,
+            src_stride,
+            vocab,
+            rows_per_request,
+            FROM_LOGITS=from_logits,
+            HAS_TEMP_TENSOR=has_temp_t,
+            APPLY_TOP_P=apply_top_p,
+            HAS_TOP_P_TENSOR=has_top_p_t,
             HAS_MIN_P_TENSOR=has_min_p_t,
             BLOCK=4096,
             num_warps=8,
@@ -1633,6 +2347,8 @@ def softmax_top_p_min_p_renorm(
     )
     pmax, psum, _, _, tot_mass, _, _, phist = scratch[:8]
     maxpb = scratch[11]
+    row_safe_gm = scratch[18]
+    row_inv_gs = scratch[19]
 
     _softmax_stats_split_kernel[(num_rows, splits)](
         logits,
@@ -1658,6 +2374,8 @@ def softmax_top_p_min_p_renorm(
         phist,
         maxpb,
         tot_mass,
+        row_safe_gm,
+        row_inv_gs,
         temp_s,
         logits.stride(0),
         out_probs.stride(0),
@@ -1667,6 +2385,7 @@ def softmax_top_p_min_p_renorm(
         split_size_16,
         HAS_TEMP_TENSOR=has_temp_t,
         COMPUTE_HIST=apply_top_p,
+        WRITE_PROBS=True,
         SPLITS_PAD=_SPLITS_PAD,
         BLOCK=_SPLIT_BLOCK,
         num_warps=8,
@@ -1694,7 +2413,441 @@ def softmax_top_p_min_p_renorm(
     return out_probs
 
 
+def top_p_min_p_sample_from_probs(
+    probs: torch.Tensor,
+    top_p: Union[torch.Tensor, float, None] = None,
+    min_p: Union[torch.Tensor, float, None] = None,
+    *,
+    out: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Fused exact top-p / min-p filtering and Gumbel-max categorical sampling from probs.
+
+    Performs in-register Philox Gumbel-max sampling per vocab split followed by a
+    1-CTA fixed-order reduction, eliminating ``[B, V]`` renormalized-probability
+    and random-tensor allocations.
+
+    Args:
+        probs: 2D CUDA probability tensor of shape ``(num_rows, vocab_size)``
+            with dtype ``float32``, ``bfloat16``, or ``float16`` and
+            ``stride(-1) == 1``.
+        top_p: Optional scalar float or per-request 1D/2D CUDA tensor in ``[0, 1]``.
+        min_p: Optional scalar float or per-request 1D/2D CUDA tensor in ``[0, 1]``.
+        out: Optional pre-allocated ``int32`` or ``int64`` output tensor of shape
+            ``(num_rows,)``.
+        rows_per_request: Consecutive rows sharing one request parameter entry.
+        generator: Optional CUDA ``torch.Generator`` (defaults to PyTorch's
+            current CUDA generator, which is TP-rank synchronized and CUDA Graph
+            capture/replay safe).
+
+    Returns:
+        1D CUDA tensor of shape ``(num_rows,)`` with sampled token IDs
+        (default ``torch.int32``).
+    """
+    _validate_2d_input(probs, "probs")
+    num_rows, vocab = probs.shape
+    num_reqs = _validate_rows_per_request(num_rows, rows_per_request)
+    out_tokens = _prepare_sample_out(probs, out)
+    if num_rows == 0:
+        return out_tokens
+    if vocab == 0:
+        out_tokens.zero_()
+        return out_tokens
+
+    apply_top_p = top_p is not None
+    apply_min_p = min_p is not None
+    seed_buf = _draw_seed_buf(probs.device, generator=generator)
+
+    if vocab <= _SMALL_VOCAB_LIMIT:
+        dummy_f32 = (
+            probs
+            if probs.dtype == torch.float32
+            else torch.empty((1,), dtype=torch.float32, device=probs.device)
+        )
+        top_ps_t, top_p_s, has_top_p_t = _prepare_param(
+            top_p,
+            name="top_p",
+            num_reqs=num_reqs,
+            device=probs.device,
+            default_scalar=1.0,
+            dummy_tensor=dummy_f32,
+        )
+        min_ps_t, min_p_s, has_min_p_t = _prepare_param(
+            min_p,
+            name="min_p",
+            num_reqs=num_reqs,
+            device=probs.device,
+            default_scalar=0.0,
+            dummy_tensor=dummy_f32,
+        )
+        block = triton.next_power_of_2(max(vocab, 16))
+        _small_vocab_sample_kernel[(num_rows,)](
+            probs,
+            dummy_f32,
+            top_ps_t,
+            min_ps_t,
+            seed_buf,
+            out_tokens,
+            1.0,
+            top_p_s,
+            min_p_s,
+            probs.stride(0),
+            vocab,
+            rows_per_request,
+            FROM_LOGITS=False,
+            HAS_TEMP_TENSOR=False,
+            APPLY_TOP_P=apply_top_p,
+            HAS_TOP_P_TENSOR=has_top_p_t,
+            APPLY_MIN_P=apply_min_p,
+            HAS_MIN_P_TENSOR=has_min_p_t,
+            BLOCK=block,
+            num_warps=4 if block <= 512 else 8,
+        )
+        return out_tokens
+
+    splits = _choose_splits(num_rows, vocab)
+    split_size_16 = triton.cdiv(triton.cdiv(vocab, splits), 16)
+    scratch = _alloc_split_scratch(
+        num_rows, splits, need_top_p=apply_top_p, device=probs.device, for_sample=True
+    )
+    pmax, psum, _, _, tot_mass, _, _, phist = scratch[:8]
+    top_ps_t, top_p_s, has_top_p_t = _prepare_param(
+        top_p,
+        name="top_p",
+        num_reqs=num_reqs,
+        device=probs.device,
+        default_scalar=1.0,
+        dummy_tensor=tot_mass,
+    )
+    min_ps_t, min_p_s, has_min_p_t = _prepare_param(
+        min_p,
+        name="min_p",
+        num_reqs=num_reqs,
+        device=probs.device,
+        default_scalar=0.0,
+        dummy_tensor=tot_mass,
+    )
+    _probs_coarse_hist_split_kernel[(num_rows, splits)](
+        probs,
+        pmax,
+        psum,
+        phist,
+        probs.stride(0),
+        vocab,
+        splits,
+        split_size_16,
+        COMPUTE_HIST=apply_top_p,
+        BLOCK=_SPLIT_BLOCK,
+        num_warps=8,
+    )
+    _run_shared_sample_stages(
+        src=probs,
+        out_tokens=out_tokens,
+        temps_t=tot_mass,
+        temp_s=1.0,
+        has_temp_t=False,
+        top_ps_t=top_ps_t,
+        top_p_s=top_p_s,
+        has_top_p_t=has_top_p_t,
+        min_ps_t=min_ps_t,
+        min_p_s=min_p_s,
+        has_min_p_t=has_min_p_t,
+        seed_buf=seed_buf,
+        from_logits=False,
+        apply_top_p=apply_top_p,
+        apply_min_p=apply_min_p,
+        stats_mode=1,
+        rows_per_request=rows_per_request,
+        splits=splits,
+        split_size_16=split_size_16,
+        scratch=scratch,
+    )
+    return out_tokens
+
+
+def softmax_top_p_min_p_sample(
+    logits: torch.Tensor,
+    temperatures: Union[torch.Tensor, float, None] = None,
+    top_p: Union[torch.Tensor, float, None] = None,
+    min_p: Union[torch.Tensor, float, None] = None,
+    *,
+    out: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Fused temperature softmax + exact top-p/min-p filtering + Gumbel-max sampling.
+
+    Reads ``logits`` directly across every split-vocab stage without allocating or
+    writing any ``[B, V]`` probability or random tensor, and returns sampled token
+    IDs ``(num_rows,)``.
+
+    Args:
+        logits: 2D CUDA tensor of shape ``(num_rows, vocab_size)`` with dtype
+            ``float32``, ``bfloat16``, or ``float16`` and ``stride(-1) == 1``.
+        temperatures: Optional scalar float or per-request 1D/2D CUDA tensor
+            (defaults to ``1.0``).
+        top_p: Optional scalar float or per-request 1D/2D CUDA tensor in ``[0, 1]``.
+        min_p: Optional scalar float or per-request 1D/2D CUDA tensor in ``[0, 1]``.
+        out: Optional pre-allocated ``int32`` or ``int64`` output tensor of shape
+            ``(num_rows,)``.
+        rows_per_request: Consecutive rows sharing one request parameter entry.
+        generator: Optional CUDA ``torch.Generator`` (defaults to PyTorch's
+            current CUDA generator, which is TP-rank synchronized and CUDA Graph
+            capture/replay safe).
+
+    Returns:
+        1D CUDA tensor of shape ``(num_rows,)`` with sampled token IDs
+        (default ``torch.int32``).
+    """
+    _validate_2d_input(logits, "logits")
+    num_rows, vocab = logits.shape
+    num_reqs = _validate_rows_per_request(num_rows, rows_per_request)
+    out_tokens = _prepare_sample_out(logits, out)
+    if num_rows == 0:
+        return out_tokens
+    if vocab == 0:
+        out_tokens.zero_()
+        return out_tokens
+
+    apply_top_p = top_p is not None
+    apply_min_p = min_p is not None
+    seed_buf = _draw_seed_buf(logits.device, generator=generator)
+
+    if vocab <= _SMALL_VOCAB_LIMIT:
+        dummy_f32 = (
+            logits
+            if logits.dtype == torch.float32
+            else torch.empty((1,), dtype=torch.float32, device=logits.device)
+        )
+        temps_t, temp_s, has_temp_t = _prepare_param(
+            temperatures,
+            name="temperatures",
+            num_reqs=num_reqs,
+            device=logits.device,
+            default_scalar=1.0,
+            dummy_tensor=dummy_f32,
+        )
+        top_ps_t, top_p_s, has_top_p_t = _prepare_param(
+            top_p,
+            name="top_p",
+            num_reqs=num_reqs,
+            device=logits.device,
+            default_scalar=1.0,
+            dummy_tensor=dummy_f32,
+        )
+        min_ps_t, min_p_s, has_min_p_t = _prepare_param(
+            min_p,
+            name="min_p",
+            num_reqs=num_reqs,
+            device=logits.device,
+            default_scalar=0.0,
+            dummy_tensor=dummy_f32,
+        )
+        block = triton.next_power_of_2(max(vocab, 16))
+        _small_vocab_sample_kernel[(num_rows,)](
+            logits,
+            temps_t,
+            top_ps_t,
+            min_ps_t,
+            seed_buf,
+            out_tokens,
+            temp_s,
+            top_p_s,
+            min_p_s,
+            logits.stride(0),
+            vocab,
+            rows_per_request,
+            FROM_LOGITS=True,
+            HAS_TEMP_TENSOR=has_temp_t,
+            APPLY_TOP_P=apply_top_p,
+            HAS_TOP_P_TENSOR=has_top_p_t,
+            APPLY_MIN_P=apply_min_p,
+            HAS_MIN_P_TENSOR=has_min_p_t,
+            BLOCK=block,
+            num_warps=4 if block <= 512 else 8,
+        )
+        return out_tokens
+
+    splits = _choose_splits(num_rows, vocab)
+    split_size_16 = triton.cdiv(triton.cdiv(vocab, splits), 16)
+    scratch = _alloc_split_scratch(
+        num_rows, splits, need_top_p=apply_top_p, device=logits.device, for_sample=True
+    )
+    pmax, psum, _, _, tot_mass, _, _, phist = scratch[:8]
+    maxpb = scratch[11]
+    row_safe_gm = scratch[18]
+    row_inv_gs = scratch[19]
+
+    temps_t, temp_s, has_temp_t = _prepare_param(
+        temperatures,
+        name="temperatures",
+        num_reqs=num_reqs,
+        device=logits.device,
+        default_scalar=1.0,
+        dummy_tensor=tot_mass,
+    )
+    top_ps_t, top_p_s, has_top_p_t = _prepare_param(
+        top_p,
+        name="top_p",
+        num_reqs=num_reqs,
+        device=logits.device,
+        default_scalar=1.0,
+        dummy_tensor=tot_mass,
+    )
+    min_ps_t, min_p_s, has_min_p_t = _prepare_param(
+        min_p,
+        name="min_p",
+        num_reqs=num_reqs,
+        device=logits.device,
+        default_scalar=0.0,
+        dummy_tensor=tot_mass,
+    )
+
+    _softmax_stats_split_kernel[(num_rows, splits)](
+        logits,
+        temps_t,
+        pmax,
+        psum,
+        temp_s,
+        logits.stride(0),
+        vocab,
+        rows_per_request,
+        splits,
+        split_size_16,
+        HAS_TEMP_TENSOR=has_temp_t,
+        BLOCK=_SPLIT_BLOCK,
+        num_warps=8,
+    )
+    if apply_top_p:
+        _softmax_write_chist_split_kernel[(num_rows, splits)](
+            logits,
+            temps_t,
+            pmax,
+            psum,
+            tot_mass,
+            phist,
+            maxpb,
+            tot_mass,
+            row_safe_gm,
+            row_inv_gs,
+            temp_s,
+            logits.stride(0),
+            0,
+            vocab,
+            rows_per_request,
+            splits,
+            split_size_16,
+            HAS_TEMP_TENSOR=has_temp_t,
+            COMPUTE_HIST=True,
+            WRITE_PROBS=False,
+            SPLITS_PAD=_SPLITS_PAD,
+            BLOCK=_SPLIT_BLOCK,
+            num_warps=8,
+        )
+        stats_mode = 0
+    else:
+        # min_p-only or pure softmax sampling skips Stage 1b entirely: bracket1
+        # reduces (pmax, psum) into (row_safe_gm, row_inv_gs, thresh) directly.
+        stats_mode = 2
+
+    _run_shared_sample_stages(
+        src=logits,
+        out_tokens=out_tokens,
+        temps_t=temps_t,
+        temp_s=temp_s,
+        has_temp_t=has_temp_t,
+        top_ps_t=top_ps_t,
+        top_p_s=top_p_s,
+        has_top_p_t=has_top_p_t,
+        min_ps_t=min_ps_t,
+        min_p_s=min_p_s,
+        has_min_p_t=has_min_p_t,
+        seed_buf=seed_buf,
+        from_logits=True,
+        apply_top_p=apply_top_p,
+        apply_min_p=apply_min_p,
+        stats_mode=stats_mode,
+        rows_per_request=rows_per_request,
+        splits=splits,
+        split_size_16=split_size_16,
+        scratch=scratch,
+    )
+    return out_tokens
+
+
+def warmup_split_vocab_top_p(
+    device: Union[torch.device, str, int],
+    vocab_size: int,
+    dtypes: Tuple[torch.dtype, ...] = (torch.float32, torch.bfloat16),
+) -> None:
+    """Pre-compile all split-vocab Triton kernels on tiny synthetic inputs.
+
+    Idempotent per ``(device_index, vocab_size % 16 == 0, dtype)``. Exercises
+    normal rows and an adversarial Mode-2 cluster row across renorm and fused
+    Gumbel-max sample entry points so serving and CUDA Graph capture incur zero
+    cold Triton JIT compilations.
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    dev = torch.device("cuda", dev_idx)
+    if vocab_size <= _SMALL_VOCAB_LIMIT:
+        return
+
+    stride_mod16 = vocab_size % 16 == 0
+    dummy_vocab = 4096 if stride_mod16 else 4097
+    pending_dtypes = [
+        dt for dt in dtypes if (dev_idx, stride_mod16, dt) not in _WARMED_WARMUP_KEYS
+    ]
+    if not pending_dtypes:
+        return
+
+    temps = torch.ones((2, 1), dtype=torch.float32, device=dev)
+    top_ps = torch.tensor([0.95, 0.5], dtype=torch.float32, device=dev)
+    min_ps = torch.tensor([0.05, 0.05], dtype=torch.float32, device=dev)
+    out_probs = torch.empty((2, dummy_vocab), dtype=torch.float32, device=dev)
+    out_tokens = torch.empty((2,), dtype=torch.int32, device=dev)
+
+    # Row 0: peaked normal distribution.
+    # Row 1: dense near-tie cluster (> _MAX_CAND entries in one fine bin) to
+    # exercise the Mode-2 fallback kernels at warmup time.
+    base_logits = torch.full((2, dummy_vocab), -20.0, dtype=torch.float32, device=dev)
+    base_logits[0, :32] = torch.linspace(8.0, 0.5, 32, device=dev)
+    base_logits[1, 0] = 0.05
+    base_logits[1, 1:701] = 0.0
+    base_logits[1, 701:1401] = -1e-4
+    base_logits[1, 1401:2101] = -2e-4
+
+    base_probs = torch.softmax(base_logits, dim=-1)
+    # Force Row 1 into Mode-2 fallback on probs path via max_b >= 0x40000000 as well.
+    base_probs[1, 0] = 3.0
+
+    for dt in pending_dtypes:
+        logits = base_logits.to(dt)
+        probs = base_probs.to(dt)
+        # Renorm kernels (logits & probs, top_p / min_p / both)
+        softmax_top_p_min_p_renorm(logits, temps, top_ps, None, out=out_probs)
+        softmax_top_p_min_p_renorm(logits, temps, top_ps, min_ps, out=out_probs)
+        softmax_top_p_min_p_renorm(logits, temps, None, min_ps, out=out_probs)
+        top_p_min_p_renorm_probs(probs, top_ps, None, out=out_probs)
+        top_p_min_p_renorm_probs(probs, top_ps, min_ps, out=out_probs)
+        top_p_min_p_renorm_probs(probs, None, min_ps, out=out_probs)
+        # Fused Gumbel-max sample kernels (logits & probs, top_p / min_p / both)
+        softmax_top_p_min_p_sample(logits, temps, top_ps, None, out=out_tokens)
+        softmax_top_p_min_p_sample(logits, temps, top_ps, min_ps, out=out_tokens)
+        softmax_top_p_min_p_sample(logits, temps, None, min_ps, out=out_tokens)
+        top_p_min_p_sample_from_probs(probs, top_ps, None, out=out_tokens)
+        top_p_min_p_sample_from_probs(probs, top_ps, min_ps, out=out_tokens)
+        top_p_min_p_sample_from_probs(probs, None, min_ps, out=out_tokens)
+        _WARMED_WARMUP_KEYS.add((dev_idx, stride_mod16, dt))
+
+
 __all__ = [
     "softmax_top_p_min_p_renorm",
+    "softmax_top_p_min_p_sample",
     "top_p_min_p_renorm_probs",
+    "top_p_min_p_sample_from_probs",
+    "warmup_split_vocab_top_p",
 ]

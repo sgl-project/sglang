@@ -41,6 +41,7 @@ if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
         should_use_split_vocab_top_p,
         softmax_top_p_min_p_renorm,
+        softmax_top_p_min_p_sample,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -275,25 +276,34 @@ class Sampler(nn.Module):
                     has_min_p=True,
                     from_logits=True,
                     has_top_p=sampling_info.facts.need_top_p,
+                    for_sample=not return_sampling_mask,
                 )
             ):
-                # Fuse softmax + top-p + min-p in place when logprobs do not
-                # need the unfiltered probability tensor.
-                filtered_probs = softmax_top_p_min_p_renorm(
-                    logits,
-                    temperatures=sampling_info.temperatures,
-                    top_p=(
-                        sampling_info.top_ps if sampling_info.facts.need_top_p else None
-                    ),
-                    min_p=sampling_info.min_ps,
-                    out=logits if logits.dtype == torch.float32 else None,
+                top_p_arg = (
+                    sampling_info.top_ps if sampling_info.facts.need_top_p else None
                 )
-                batch_next_token_ids = sampling_from_probs_torch(
-                    filtered_probs,
-                    sampling_seeds=None,
-                    positions=positions,
-                )
-                if return_sampling_mask:
+                if not return_sampling_mask:
+                    # Zero [B, V] renorm/random-tensor materialization: fuse
+                    # softmax + top-p + min-p + Gumbel-max sampling end-to-end.
+                    batch_next_token_ids = softmax_top_p_min_p_sample(
+                        logits,
+                        temperatures=sampling_info.temperatures,
+                        top_p=top_p_arg,
+                        min_p=sampling_info.min_ps,
+                    )
+                else:
+                    filtered_probs = softmax_top_p_min_p_renorm(
+                        logits,
+                        temperatures=sampling_info.temperatures,
+                        top_p=top_p_arg,
+                        min_p=sampling_info.min_ps,
+                        out=logits if logits.dtype == torch.float32 else None,
+                    )
+                    batch_next_token_ids = sampling_from_probs_torch(
+                        filtered_probs,
+                        sampling_seeds=None,
+                        positions=positions,
+                    )
                     capture_probs = _select_sampling_mask_rows(
                         filtered_probs, sampling_mask_batch_indices
                     )
@@ -309,7 +319,7 @@ class Sampler(nn.Module):
                         selected_weight=selected_weight,
                         batch_rows=sampling_mask_batch_indices,
                     )
-                del filtered_probs
+                    del filtered_probs
             else:
                 # Standard path: do softmax and sample from probs.
                 if self.enable_deterministic:

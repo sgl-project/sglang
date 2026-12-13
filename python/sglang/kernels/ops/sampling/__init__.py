@@ -312,3 +312,19 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+register_kernel(
+    KernelSpec(
+        op="sampling.top_p_min_p_sample_from_probs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.split_vocab_top_p:top_p_min_p_sample_from_probs",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.softmax_top_p_min_p_sample",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.split_vocab_top_p:softmax_top_p_min_p_sample",
+        capabilities=CUDA_ONLY,
+    )
+)

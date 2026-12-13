@@ -44,6 +44,14 @@ _split_vocab_softmax_top_p_min_p_renorm = LazyImport(
     "sglang.kernels.ops.sampling.split_vocab_top_p",
     "softmax_top_p_min_p_renorm",
 )
+_split_vocab_softmax_top_p_min_p_sample = LazyImport(
+    "sglang.kernels.ops.sampling.split_vocab_top_p",
+    "softmax_top_p_min_p_sample",
+)
+_split_vocab_warmup = LazyImport(
+    "sglang.kernels.ops.sampling.split_vocab_top_p",
+    "warmup_split_vocab_top_p",
+)
 
 _SPLIT_VOCAB_MIN_VOCAB = 4096
 _SPLIT_VOCAB_GRAPH_DET_MAX_ROWS = 128
@@ -107,11 +115,11 @@ def _split_vocab_key(
     has_top_p_tensor: bool,
     has_min_p: bool,
     has_min_p_tensor: bool,
+    for_sample: bool = False,
 ) -> tuple:
     return (
         x.device.index,
         x.dtype,
-        x.shape[1] % 16 == 0,
         x.stride(0) % 16 == 0,
         from_logits,
         has_temp_tensor if from_logits else False,
@@ -119,7 +127,52 @@ def _split_vocab_key(
         has_top_p_tensor if has_top_p else False,
         has_min_p,
         has_min_p_tensor if has_min_p else False,
+        for_sample,
     )
+
+
+def warmup_split_vocab_top_p(
+    device: Union[torch.device, str, int],
+    vocab_size: int,
+    dtypes: tuple[torch.dtype, ...] = (torch.float32, torch.bfloat16),
+) -> None:
+    """Pre-compile split-vocab Triton kernels during engine init when enabled.
+
+    Strictly gated on ``SGLANG_ENABLE_SPLIT_VOCAB_TOP_P`` so the default path
+    adds zero startup overhead.
+    """
+    if not envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.get() or not is_cuda():
+        return
+    if vocab_size < _SPLIT_VOCAB_MIN_VOCAB:
+        return
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    _split_vocab_warmup(dev, vocab_size, dtypes=dtypes)
+    stride_mod16 = vocab_size % 16 == 0
+    for dt in dtypes:
+        for for_sample in (False, True):
+            for from_logits in (False, True):
+                for has_top_p, has_min_p in (
+                    (True, False),
+                    (True, True),
+                    (False, True),
+                ):
+                    _WARMED_SPLIT_VOCAB_KEYS.add(
+                        (
+                            dev_idx,
+                            dt,
+                            stride_mod16,
+                            from_logits,
+                            from_logits,
+                            has_top_p,
+                            has_top_p,
+                            has_min_p,
+                            has_min_p,
+                            for_sample,
+                        )
+                    )
 
 
 def _warmup_split_vocab(x: torch.Tensor, key: tuple) -> None:
@@ -127,7 +180,6 @@ def _warmup_split_vocab(x: torch.Tensor, key: tuple) -> None:
     (
         _,
         dtype,
-        vocab_mod16,
         stride_mod16,
         from_logits,
         has_temp_tensor,
@@ -135,17 +187,10 @@ def _warmup_split_vocab(x: torch.Tensor, key: tuple) -> None:
         has_top_p_tensor,
         has_min_p,
         has_min_p_tensor,
+        for_sample,
     ) = key
-    dummy_vocab = _SPLIT_VOCAB_MIN_VOCAB if vocab_mod16 else _SPLIT_VOCAB_MIN_VOCAB + 1
-    if stride_mod16 == vocab_mod16:
-        dummy = torch.zeros((1, dummy_vocab), dtype=dtype, device=x.device)
-    else:
-        pad_cols = (
-            _SPLIT_VOCAB_MIN_VOCAB + 16 if stride_mod16 else _SPLIT_VOCAB_MIN_VOCAB + 17
-        )
-        dummy = torch.zeros((1, pad_cols), dtype=dtype, device=x.device)[
-            :, :dummy_vocab
-        ]
+    dummy_vocab = _SPLIT_VOCAB_MIN_VOCAB if stride_mod16 else _SPLIT_VOCAB_MIN_VOCAB + 1
+    dummy = torch.zeros((1, dummy_vocab), dtype=dtype, device=x.device)
     temp_arg = (
         torch.ones((1,), dtype=torch.float32, device=x.device)
         if has_temp_tensor
@@ -161,7 +206,14 @@ def _warmup_split_vocab(x: torch.Tensor, key: tuple) -> None:
         if (has_min_p and has_min_p_tensor)
         else (0.05 if has_min_p else None)
     )
-    if from_logits:
+    if for_sample and from_logits:
+        _split_vocab_softmax_top_p_min_p_sample(
+            dummy,
+            temperatures=temp_arg,
+            top_p=top_p_arg,
+            min_p=min_p_arg,
+        )
+    elif from_logits:
         _split_vocab_softmax_top_p_min_p_renorm(
             dummy,
             temperatures=temp_arg,
@@ -187,6 +239,7 @@ def should_use_split_vocab_top_p(
     has_temp_tensor: bool = True,
     has_top_p_tensor: bool = True,
     has_min_p_tensor: bool = True,
+    for_sample: bool = False,
 ) -> bool:
     """Return True when the split-vocab Triton kernel beats the platform default."""
     if not _can_use_split_vocab_tensor(x):
@@ -202,6 +255,7 @@ def should_use_split_vocab_top_p(
         has_top_p_tensor=has_top_p_tensor,
         has_min_p=has_min_p,
         has_min_p_tensor=has_min_p_tensor,
+        for_sample=for_sample,
     )
     num_rows = x.shape[0]
     is_capturing = torch.cuda.is_current_stream_capturing()
@@ -442,6 +496,72 @@ def softmax_top_p_min_p_renorm(
     )
 
 
+def softmax_top_p_min_p_sample(
+    logits: torch.Tensor,
+    temperatures: Union[torch.Tensor, float, None] = None,
+    top_p: Union[torch.Tensor, float, None] = None,
+    min_p: Union[torch.Tensor, float, None] = None,
+    *,
+    deterministic: Optional[bool] = None,
+    out: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Fused temperature softmax + top-p/min-p filtering + Gumbel-max sampling."""
+    has_top_p = top_p is not None
+    has_min_p = min_p is not None
+    has_temp_tensor = isinstance(temperatures, torch.Tensor)
+    has_top_p_tensor = isinstance(top_p, torch.Tensor)
+    has_min_p_tensor = isinstance(min_p, torch.Tensor)
+    if should_use_split_vocab_top_p(
+        logits,
+        has_min_p=has_min_p,
+        deterministic=deterministic,
+        from_logits=True,
+        has_top_p=has_top_p,
+        has_temp_tensor=has_temp_tensor,
+        has_top_p_tensor=has_top_p_tensor,
+        has_min_p_tensor=has_min_p_tensor,
+        for_sample=True,
+    ):
+        res = _split_vocab_softmax_top_p_min_p_sample(
+            logits,
+            temperatures=temperatures,
+            top_p=top_p,
+            min_p=min_p,
+            out=out,
+            rows_per_request=rows_per_request,
+            generator=generator,
+        )
+        _WARMED_SPLIT_VOCAB_KEYS.add(
+            _split_vocab_key(
+                logits,
+                from_logits=True,
+                has_temp_tensor=has_temp_tensor,
+                has_top_p=has_top_p,
+                has_top_p_tensor=has_top_p_tensor,
+                has_min_p=has_min_p,
+                has_min_p_tensor=has_min_p_tensor,
+                for_sample=True,
+            )
+        )
+        return res
+
+    probs = softmax_top_p_min_p_renorm(
+        logits,
+        temperatures=temperatures,
+        top_p=top_p,
+        min_p=min_p,
+        deterministic=deterministic,
+        rows_per_request=rows_per_request,
+    )
+    sampled = torch.multinomial(probs, num_samples=1, generator=generator).view(-1)
+    if out is not None:
+        out.copy_(sampled)
+        return out
+    return sampled.to(torch.int32)
+
+
 top_p_renorm_prob = (
     _top_p_renorm_prob if _platform.top_p_renorm_prob is not None else None
 )
@@ -454,7 +574,9 @@ __all__ = [
     "renorm_deterministic",
     "should_use_split_vocab_top_p",
     "softmax_top_p_min_p_renorm",
+    "softmax_top_p_min_p_sample",
     "top_k_renorm_prob",
     "top_p_min_p_renorm_prob",
     "top_p_renorm_prob",
+    "warmup_split_vocab_top_p",
 ]

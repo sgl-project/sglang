@@ -30,6 +30,7 @@ from sglang.kernels.ops.sampling import softmax as sglang_softmax
 from sglang.kernels.ops.sampling.renorm_triton import top_p_renorm_probs_triton
 from sglang.kernels.ops.sampling.split_vocab_top_p import (
     softmax_top_p_min_p_renorm,
+    softmax_top_p_min_p_sample,
     top_p_min_p_renorm_probs,
 )
 
@@ -306,14 +307,17 @@ def _run_setting(
         print("\n[Logits -> Sampled Token (Decode Path Comparison)]")
         if min_p is None:
             print(
-                "| vocab | rows(note) | fused_split+gumbel_us | sgl_sm+fi_topk_topp_sample_us | ratio |"
+                "| vocab | rows(note) | fused_gumbel_us | old_renorm+pt_gumbel_us "
+                "| vs_old_gumbel | sgl_sm+fi_topk_topp_sample_us | vs_fi_sample |"
             )
-            print("| --- | --- | --- | --- | --- |")
+            print("| --- | --- | --- | --- | --- | --- | --- |")
         else:
             print(
-                "| vocab | rows(note) | fused_split+gumbel_us | sgl_sm+fi_topp_renorm+minp_sample_us | ratio |"
+                "| vocab | rows(note) | fused_gumbel_us | old_renorm+pt_gumbel_us "
+                "| vs_old_gumbel | sgl_sm+fi_air+minp_us | vs_fi_air+minp "
+                "| sgl_sm+fi_fast+minp_us | vs_fi_fast+minp |"
             )
-            print("| --- | --- | --- | --- | --- |")
+            print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for vocab in vocabs:
             for num_rows in rows_list:
                 logits = _make_logits(num_rows, vocab, dist, logits_dtype)
@@ -334,13 +338,22 @@ def _run_setting(
                 out_buf = torch.empty(
                     (num_rows, vocab), device="cuda", dtype=torch.float32
                 )
+                tok_buf = torch.empty((num_rows,), device="cuda", dtype=torch.int32)
 
-                def _split_sample():
+                def _fused_sample():
+                    return softmax_top_p_min_p_sample(
+                        logits, temps, top_ps, min_ps, out=tok_buf
+                    )
+
+                def _old_split_sample():
                     p = softmax_top_p_min_p_renorm(
                         logits, temps, top_ps, min_ps, out=out_buf
                     )
                     q = torch.empty_like(p).exponential_(1.0)
                     return (p / q.clamp_min_(1e-38)).argmax(dim=-1)
+
+                fused_us = _bench_us(_fused_sample, mode, warmup, rep)
+                old_us = _bench_us(_old_split_sample, mode, warmup, rep)
 
                 if min_p is None:
 
@@ -350,19 +363,38 @@ def _run_setting(
                             p, top_ks, top_ps, filter_apply_order="joint"
                         )
 
+                    fi_s_us = _bench_us(_fi_sample, mode, warmup, rep)
+                    print(
+                        f"| {vocab} | {num_rows} ({_fmt_spec_note(num_rows)}) "
+                        f"| {fused_us:.1f} | {old_us:.1f} | {old_us / fused_us:.2f}x "
+                        f"| {fi_s_us:.1f} | {fi_s_us / fused_us:.2f}x |"
+                    )
                 else:
 
-                    def _fi_sample():
+                    def _fi_fast_sample():
                         p = sglang_softmax(logits.float(), temps)
                         p = fi_sampling.top_p_renorm_probs(p, top_ps)
                         return fi_sampling.min_p_sampling_from_probs(p, min_ps)
 
-                sv_s_us = _bench_us(_split_sample, mode, warmup, rep)
-                fi_s_us = _bench_us(_fi_sample, mode, warmup, rep)
-                print(
-                    f"| {vocab} | {num_rows} ({_fmt_spec_note(num_rows)}) "
-                    f"| {sv_s_us:.1f} | {fi_s_us:.1f} | {fi_s_us / sv_s_us:.2f}x |"
-                )
+                    def _fi_det_sample():
+                        p = sglang_softmax(logits.float(), temps)
+                        p = fi_sampling.top_p_renorm_probs(
+                            p, top_ps, is_deterministic=True
+                        )
+                        return fi_sampling.min_p_sampling_from_probs(p, min_ps)
+
+                    fi_fast_us = _bench_us(_fi_fast_sample, mode, warmup, rep)
+                    fi_det_us = (
+                        _bench_us(_fi_det_sample, mode, warmup, rep)
+                        if has_fi_det
+                        else float("nan")
+                    )
+                    print(
+                        f"| {vocab} | {num_rows} ({_fmt_spec_note(num_rows)}) "
+                        f"| {fused_us:.1f} | {old_us:.1f} | {old_us / fused_us:.2f}x "
+                        f"| {fi_det_us:.1f} | {fi_det_us / fused_us:.2f}x "
+                        f"| {fi_fast_us:.1f} | {fi_fast_us / fused_us:.2f}x |"
+                    )
 
 
 def parse_args():
@@ -371,7 +403,7 @@ def parse_args():
         "--vocabs",
         type=int,
         nargs="+",
-        default=[32000, 128256, 152064, 200064],
+        default=[32000, 128256, 154880, 200064, 248320],
     )
     parser.add_argument(
         "--rows",
