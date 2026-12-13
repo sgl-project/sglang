@@ -61,6 +61,13 @@ class TestMambaStaleCowSource(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
                 f"slot back in free list={src_freed}",
             )
 
+        # A successful host restore overwrites the kept slot. The first
+        # forward must not zero that checkpoint or copy a stale source.
+        self.assertGreater(second.mamba_host_hit_length, 0)
+        self._load_back_node(cache, second.best_match_node, req=req)
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertFalse(req.kv.mamba_needs_clear)
+
     def test_rematch_without_a_source_clears_the_kept_slot(self):
         cache, req_to_token_pool, seq_a = self._build_internal_mamba_fixture(
             "write_through"

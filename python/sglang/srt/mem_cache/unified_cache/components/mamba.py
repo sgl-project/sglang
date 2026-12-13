@@ -1318,7 +1318,13 @@ class MambaComponent(TreeComponent):
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
-        if success or req is None:
+        if req is None:
+            return
+        if success:
+            # A host checkpoint may have filled a slot kept from an earlier
+            # match. A KV-only load must preserve a pending device copy.
+            if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:
+                self._adopt_loaded_state(req)
             return
         # A refused load-back leaves req at its device anchor (req.last_node), which
         # holds a device state unless it is the root (init_load_back retries a
