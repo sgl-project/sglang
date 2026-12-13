@@ -322,6 +322,32 @@ def produce_block_sparse_loads(
     mask_empty = curr_mask_block_cnt == 0
     full_empty = curr_full_block_cnt == 0
 
+    # Mask-only block lists: CuTe traces both runtime branches below and the full-list side
+    # would index None, so specialize at compile time.
+    if const_expr(blocksparse_tensors.full_block_cnt is None):
+        kv_producer_state = load_block_list(
+            curr_mask_block_idx,
+            curr_mask_block_cnt,
+            first_block_preloaded=False,
+            kv_producer_state=kv_producer_state,
+            load_K=load_K,
+            load_V=load_V,
+            pipeline_k=pipeline_k,
+            pipeline_v=pipeline_v,
+            intra_wg_overlap=intra_wg_overlap,
+            kv_subtile_factor=kv_subtile_factor,
+        )
+        if const_expr(intra_wg_overlap) and not mask_empty:
+            kv_producer_state = finish_overlap_v_load(
+                curr_mask_block_idx,
+                curr_mask_block_cnt,
+                load_V,
+                pipeline_v,
+                kv_producer_state,
+                kv_subtile_factor=kv_subtile_factor,
+            )
+        return kv_producer_state
+
     if mask_empty:
         # No masked blocks: the full list owns the initial K load.
         kv_producer_state = load_block_list(
@@ -504,7 +530,10 @@ def consume_block_sparse_loads(
             if curr_full_block_cnt == 0:
                 warp_scheduler_barrier_arrive()
 
-        if curr_full_block_cnt > 0:
+        if (
+            const_expr(blocksparse_tensors.full_block_cnt is not None)
+            and curr_full_block_cnt > 0
+        ):
             full_n_block = curr_full_block_idx[curr_full_block_cnt - 1]
             if curr_mask_block_cnt == 0:
                 warp_scheduler_barrier_sync()
@@ -572,7 +601,10 @@ def consume_block_sparse_loads(
                 )
                 O_should_accumulate = True
 
-        if curr_full_block_cnt > 0:
+        if (
+            const_expr(blocksparse_tensors.full_block_cnt is not None)
+            and curr_full_block_cnt > 0
+        ):
             full_n_block = curr_full_block_idx[curr_full_block_cnt - 1]
             if curr_mask_block_cnt == 0:
                 kv_consumer_state = process_first_half_block(
