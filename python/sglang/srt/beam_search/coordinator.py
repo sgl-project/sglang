@@ -525,15 +525,16 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
-        shard = logits_output.next_token_logits_vocab_shard
+        layout = logits_output.next_token_logits_layout
         candidates = None
-        if shard is not None:
+        if layout is not None and layout.kind == "vocab":
+            assert layout.vocab is not None
             candidates = _select_vocab_shards(
                 capture.leader_logits,
                 capture.tail_logits,
                 tail.entries[0].group.beam_width,
-                shard.vocab_size,
-                get_parallel().tp_group,
+                layout.vocab.vocab_size,
+                layout.process_group(),
                 workspace=logits_output.beam_selection_workspace,
                 use_row_logsumexp_kernel=self._use_fast_vocab_selection,
             )
