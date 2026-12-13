@@ -161,6 +161,7 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
         sp_degree=1,
         enable_cfg_parallel=False,
         tp_size=1,
+        pp_size=1,
     )
     try:
         before = Req(sampling_params=SamplingParams(prompt="before"))
@@ -201,6 +202,10 @@ def test_server_warmup_reaches_every_replica_without_skewing_round_robin(
     )
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_image",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_audio",
         lambda *args, **kwargs: False,
     )
     server_args = SimpleNamespace(

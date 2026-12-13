@@ -39,16 +39,6 @@ def dense_rows(arena, name: str) -> int:
     return arena.extent_entries(name) // unit * unit
 
 
-def _store_dtype_for(kv_cache_dtype: torch.dtype) -> torch.dtype:
-    if kv_cache_dtype in (
-        torch.float8_e5m2,
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-    ):
-        return torch.uint8
-    return kv_cache_dtype
-
-
 @dataclass(frozen=True, kw_only=True)
 class SubPoolSpec(ABC):
     """Abstract per-slot layout of one sub-pool's band in a `KVArena`.
@@ -67,6 +57,9 @@ class SubPoolSpec(ABC):
     # whole pages give rows past the sequence a zero weight, so a NaN left there
     # by another band's bytes would still reach the output.
     zero_units_on_handout: ClassVar[bool] = False
+    # Whether a unit's bytes are laid out per unit rather than as one entry per
+    # token, so that copying a request's tokens must take their whole units.
+    copies_whole_units: ClassVar[bool] = False
 
     name: str
     layer_num: int
@@ -108,3 +101,4 @@ class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
     dcp_size: int = 1
     dcp_rank: int = 0
     pin_memory: bool = True
+    io_backend: str = "kernel"

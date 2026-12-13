@@ -59,6 +59,7 @@ class _RecordingEngine:
         )
         self.model_config = SimpleNamespace(
             is_multimodal=False,
+            vocab_size=self.tokenizer.vocab_size,
             hf_config=SimpleNamespace(
                 model_type="llama",
                 architectures=["LlamaForCausalLM"],
