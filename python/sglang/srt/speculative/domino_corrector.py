@@ -142,11 +142,11 @@ def _fused_rollout(
 
     bs, _, width = hidden_query.shape
     return (
-        _fused_attention(hidden_query, head_dim)
+        0 < 2 * bs <= MAX_ROWS
+        and _fused_attention(hidden_query, head_dim)
         and hidden_query.dtype == token_inputs.dtype == torch.bfloat16
         and token_inputs.device == hidden_query.device
         and token_inputs.is_contiguous()
-        and 0 < 2 * bs <= MAX_ROWS
         and MIN_WIDTH <= width <= max_width(hidden_query.device.index)
         and width & (width - 1) == 0
     )
