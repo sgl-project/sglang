@@ -42,11 +42,12 @@ from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.state_capturer.base import BaseTopkCapturer
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 _DEV = "cpu"
 _FULL_L = 2
@@ -54,27 +55,27 @@ _SWA_L = 3
 
 
 def _build_composite(ps, n_full_pages=16, n_swa_pages=8):
-    full_spec = MHASubPoolSpec(
-        name="full",
+    full_spec = token_sub_pool(
+        "full",
+        "up",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+        ),
         layer_num=_FULL_L,
-        head_num=2,
-        head_dim=4,
-        store_dtype=torch.float16,
-        grow_direction="up",
     )
-    swa_spec = MHASubPoolSpec(
-        name="swa",
+    swa_spec = token_sub_pool(
+        "swa",
+        "down",
+        geometry=MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+        ),
         layer_num=_SWA_L,
-        head_num=2,
-        head_dim=4,
-        store_dtype=torch.float16,
-        grow_direction="down",
     )
     n_full, n_swa = n_full_pages * ps, n_swa_pages * ps
-    total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
+    total = n_full * full_spec.layout.entry_bytes + n_swa * swa_spec.layout.entry_bytes
     pool = arena_of(
+        [full_spec, swa_spec],
         total_bytes=total,
-        sub_pool_specs=[full_spec, swa_spec],
         device=_DEV,
         enable_memory_saver=False,
         page_size=ps,
@@ -484,15 +485,17 @@ class TestWriteIds(CustomTestCase):
                 get_parallel().override(attn_dcp_size=dcp_size),
             ):
                 pool = arena_of(
-                    total_bytes=2048,
-                    sub_pool_specs=[
-                        MHASubPoolSpec(
-                            name="full",
+                    [
+                        token_sub_pool(
+                            "full",
+                            "up",
+                            geometry=MHAGeometry(
+                                head_num=1,
+                                head_dim=8,
+                                v_head_dim=8,
+                                kv_cache_dtype=torch.float16,
+                            ),
                             layer_num=1,
-                            head_num=1,
-                            head_dim=8,
-                            store_dtype=torch.float16,
-                            grow_direction="up",
                         ),
                         MambaSubPoolSpec(
                             name="mamba",
@@ -504,6 +507,7 @@ class TestWriteIds(CustomTestCase):
                             grow_direction="down",
                         ),
                     ],
+                    total_bytes=2048,
                     device="cpu",
                     enable_memory_saver=False,
                     page_size=4,

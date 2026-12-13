@@ -51,6 +51,8 @@ def _manager(manager_class=CommonKVManager):
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}
     manager.addr_to_rooms_tracker = defaultdict(set)
+    # Guards the room tracker, as on a real decode.
+    manager.connection_lock = threading.Lock()
     manager._staging_outstanding = {}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()

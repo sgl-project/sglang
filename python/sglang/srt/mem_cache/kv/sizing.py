@@ -88,7 +88,7 @@ def _request_estimate(plan, inp):
     if inp.full_tokens is not None:
         tokens = inp.full_tokens
     else:
-        tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
+        tokens = inp.budget_bytes // plan.owner().layout.entry_bytes
     return max(
         1,
         min(
@@ -149,17 +149,17 @@ def _bs1_floor_terms(plan, context_len, floor_window, strategy):
             )
             tokens = -(-tokens // sub_pool.unit) * sub_pool.unit
             terms.append(
-                (f"{sub_pool.name}_window_kv", tokens * sub_pool.spec.entry_bytes())
+                (f"{sub_pool.name}_window_kv", tokens * sub_pool.layout.entry_bytes)
             )
         elif isinstance(sub_pool.lifetime, StateLifetime):
             terms.append(
                 (
                     f"{sub_pool.name}_bs1_state_slots",
-                    strategy.slots_per_request() * sub_pool.spec.entry_bytes(),
+                    strategy.slots_per_request() * sub_pool.layout.entry_bytes,
                 )
             )
         elif isinstance(sub_pool.lifetime, RequestLifetime):
-            terms.append((f"{sub_pool.name}_bs1_unit", sub_pool.spec.entry_bytes()))
+            terms.append((f"{sub_pool.name}_bs1_unit", sub_pool.layout.entry_bytes))
     terms.append(("sink", plan.sink_bytes()))
     return tuple(terms)
 
@@ -173,14 +173,14 @@ def _state_targets(plan, inp, chain, running, states, frozen, strategy):
             count = (
                 running * strategy.slots_per_request()
                 if not inp.radix_cache
-                else state_budget // sub_pool.spec.entry_bytes()
+                else state_budget // sub_pool.layout.entry_bytes
             )
             if not inp.radix_cache and inp.max_running_requests is None:
                 # Without a radix cache state serves running requests only,
                 # but an estimated concurrency gets no more than the state
                 # share, as a cache's slots do: the rest of the arena is
                 # FULL's, not traded for more requests than FULL can hold.
-                count = min(count, state_budget // sub_pool.spec.entry_bytes())
+                count = min(count, state_budget // sub_pool.layout.entry_bytes)
         if frozen is not None:
             count = min(count, frozen.units(sub_pool.name))
         units[sub_pool.name] = count
@@ -197,16 +197,16 @@ def _token_targets(plan, inp, chain, running, states, windows, units, frozen):
     tokens_budget = (
         chain
         - plan.sink_bytes()
-        - sum(units[s.name] * s.spec.entry_bytes() for s in (*states, *plan.requests()))
+        - sum(units[s.name] * s.layout.entry_bytes for s in (*states, *plan.requests()))
     )
     owner = plan.owner()
     page = plan.page_size
-    low, high = 0, max(0, tokens_budget) // (page * owner.spec.entry_bytes())
+    low, high = 0, max(0, tokens_budget) // (page * owner.layout.entry_bytes)
     while low < high:
         mid = (low + high + 1) // 2
         full = mid * page
-        cost = full * owner.spec.entry_bytes() + sum(
-            _window_units(s, full, inp, running, page) * s.spec.entry_bytes()
+        cost = full * owner.layout.entry_bytes + sum(
+            _window_units(s, full, inp, running, page) * s.layout.entry_bytes
             for s in windows
         )
         if cost <= tokens_budget:
@@ -277,10 +277,10 @@ def size_plan(
     if budget is None:
         if inp.full_tokens is None:
             raise ValueError("sizing needs the total byte budget")
-        chain = inp.full_tokens * plan.owner().spec.entry_bytes() + plan.sink_bytes()
-        chain += sum((inp.window_tokens or 0) * s.spec.entry_bytes() for s in windows)
-        chain += sum((inp.state_slots or 0) * s.spec.entry_bytes() for s in states)
-        chain += sum(running * s.spec.entry_bytes() for s in plan.requests())
+        chain = inp.full_tokens * plan.owner().layout.entry_bytes + plan.sink_bytes()
+        chain += sum((inp.window_tokens or 0) * s.layout.entry_bytes for s in windows)
+        chain += sum((inp.state_slots or 0) * s.layout.entry_bytes for s in states)
+        chain += sum(running * s.layout.entry_bytes for s in plan.requests())
         explicit_chain = chain // inp.alignment * inp.alignment
         budget = chain + sum(t.bytes for t in fixed)
     terms = (
