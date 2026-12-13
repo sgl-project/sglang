@@ -113,16 +113,16 @@ class DualGemm:
             if self._quack_prefill_eligible(gate_up_proj)
             else None
         )
+        # False: select() can only return None.
+        self.enabled = (
+            self.mode is not None or self.quack_prefill_min_tokens is not None
+        )
 
     def disable(self) -> None:
         """Turn every path off, for MLPs whose gate_up layout or activation differs."""
         self.mode = None
         self.quack_prefill_min_tokens = None
-
-    @property
-    def enabled(self) -> bool:
-        # False: select() can only return None.
-        return self.mode is not None or self.quack_prefill_min_tokens is not None
+        self.enabled = False
 
     @staticmethod
     def _use_quack_swiglu_gemm(gate_up_proj: "MergedColumnParallelLinear") -> bool:
