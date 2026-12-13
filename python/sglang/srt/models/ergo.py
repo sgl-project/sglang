@@ -60,7 +60,11 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -253,6 +257,15 @@ _FUSE_QK_NORM = envs.SGLANG_ERGO_FUSE_QK_NORM.get()
 # (sliding-window layers) and stores K/V into the layer's cache (FP8, or a BF16
 # window sub-pool); the attention call then skips its own store. Bit-identical.
 _FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
+# SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5: EXTEND passes on trtllm_mha, the same norm +
+# RoPE + K/V store as one token-major launch (fused_qk_rope_kv_rows, ROWS tokens a
+# program); FP8 or BF16 K/V per the layer's pool. Bit-identical.
+_PREFILL_QK_ROPE_KV = envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV.get()
+if _PREFILL_QK_ROPE_KV not in (0, 5):
+    raise ValueError(
+        f"SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV={_PREFILL_QK_ROPE_KV}: expected 0 or 5"
+    )
+_PREFILL_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS.get())
 
 
 class ErgoAttention(nn.Module):
@@ -289,6 +302,19 @@ class ErgoAttention(nn.Module):
                 return self.wo(out)[0]
         qkv, _ = self.wqkv(hidden_states)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            _PREFILL_QK_ROPE_KV
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            # A breakable prefill graph runs attention (and its K/V store of the
+            # real rows) eagerly between captured segments; the fused store would
+            # run in the captured segment over the bucket's padded rows, so graph
+            # passes keep the stock chain.
+            and not is_in_breakable_cuda_graph()
+        ):
+            q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
+            if q is not None:
+                out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
+                return self.wo(out)[0]
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
@@ -313,10 +339,11 @@ class ErgoAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         return self.wo(self.attn(q, k, v, forward_batch))[0]
 
-    def _fused_kv_write_target(self, forward_batch):
+    def _fused_kv_write_target(self, forward_batch, extend: bool = False):
         """The backend's fused K/V store target for this layer, or None when it has
         none for this pass or the layer's RoPE is not the fused kernels' (GPT-J
-        pairs, full-width rotation, fp32 table)."""
+        pairs, full-width rotation, fp32 table). `extend`: for an EXTEND pass
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         rope = self.rotary_emb
         if rope is not None and not (
             type(rope) is RotaryEmbedding
@@ -328,7 +355,15 @@ class ErgoAttention(nn.Module):
         ):
             return None
         target_fn = getattr(get_attn_backend(), "fused_kv_write_target", None)
-        return None if target_fn is None else target_fn(self.attn, forward_batch)
+        if target_fn is None:
+            return None
+        if extend:
+            try:
+                return target_fn(self.attn, forward_batch, extend=True)
+            except TypeError:
+                # A backend whose fused store target has no extend form.
+                return None
+        return target_fn(self.attn, forward_batch)
 
     def _norm_rope_store_kv(self, qkv, positions, forward_batch):
         """BF16 Q normed and rotated, with K/V already in the layer's cache (FP8 or
@@ -352,6 +387,49 @@ class ErgoAttention(nn.Module):
             v_scale=target.v_scale,
             positions=positions if rope is not None else None,
             cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+        )
+
+    def _prefill_norm_rope_store_kv(self, qkv, positions, forward_batch):
+        """`_norm_rope_store_kv` for an EXTEND pass, as one token-major launch
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV): bf16 Q with K/V already in the cache,
+        or None when the backend would not take its fused store path."""
+        target = self._fused_kv_write_target(forward_batch, extend=True)
+        qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            target is None
+            or qkv.dtype != torch.bfloat16
+            or self.head_dim != 128
+            or kvs != self.head_dim
+            or (qs // self.head_dim) & (qs // self.head_dim - 1)
+            or target.cache_loc.shape != (qkv.shape[0],)
+            or target.k_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+        ):
+            return None
+        rope = self.rotary_emb
+        if rope is not None and not (
+            positions.shape == (qkv.shape[0],) and positions.stride(0) == 1
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+            fused_qk_rope_kv_rows,
+        )
+
+        return fused_qk_rope_kv_rows(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.q_norm.eps,
+            q_size=qs,
+            k_size=kvs,
+            head_dim=self.head_dim,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc.contiguous(),
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+            rows=_PREFILL_QK_ROPE_KV_ROWS,
         )
 
     def _qkv_norm_rope_store_kv(self, hidden_states, positions, forward_batch):

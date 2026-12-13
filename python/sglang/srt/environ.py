@@ -3084,6 +3084,14 @@ class Envs:
     # the DSpark draft's qkv shares wqkv's shape), tactics measured there instead of
     # the TGV / cuBLAS routes. Same math, different fp32 summation order. Needs the
     # cutedsl BF16 GEMM backend (the default on SM10x).
+    # EXTEND passes on trtllm_mha (Ergo): the q/k head norm, RoPE (sliding-window
+    # layers) and K/V cache store (FP8, or the BF16 SWA window sub-pool) in one
+    # token-major launch instead of the norm, RoPE and K/V store launches. 5 (the
+    # only build ported): tiles of tokens with the replaced kernels' sum tree written
+    # out, bit-identical on VR and ~3x the three-launch chain at 16K tokens; 0 off.
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
+    # Tokens per program of that launch (2 is best on VR).
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(2)
     SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
     # Ergo-1 TP8 on VR (sm_107), wqkv (and the DSpark draft's qkv, same shape) at 33
     # to SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M decode / verify rows: the cluster

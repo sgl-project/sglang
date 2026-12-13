@@ -6,6 +6,8 @@ store), RoPE (sliding) and no-RoPE (global) layers.
 * fused_qk_rmsnorm_from_qkv against the per-head fused_rmsnorm path
   (SGLANG_ERGO_FUSE_QK_NORM);
 * Triton per-row kernel (SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV);
+* token-major kernel fused_qk_rope_kv_rows (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV=5,
+  rows 2; SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS, rows 1);
 * CuTe QKV GEMM epilogue (SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE) against the plain warp
   split-K GEMM with the same tactic plus the unfused chain (sm_107 tactics only).
 
@@ -167,6 +169,40 @@ def test_triton_per_row(env, m, rope, kvdt):
     k1, v1, k2, v2 = bk.clone(), bv.clone(), bk.clone(), bv.clone()
     q1 = _per_row(env, qkv, pos, loc, k1, v1, rope)
     q2 = _unfused(env, qkv, pos, loc, k2, v2, rope)
+    _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)
+
+
+@pytest.mark.parametrize("m", [1, 7, 144, 1000])
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("rope", [True, False])
+@pytest.mark.parametrize("kvdt", KV_DTYPES)
+def test_token_rows(env, m, rows, rope, kvdt):
+    from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+        fused_qk_rope_kv_rows,
+    )
+
+    slots = 4096
+    qkv, pos, loc = _inputs(env, m, slots)
+    bk, bv = _caches(env, slots, kvdt)
+    k1, v1, k2, v2 = bk.clone(), bv.clone(), bk.clone(), bv.clone()
+    q1 = fused_qk_rope_kv_rows(
+        qkv,
+        env["qw"],
+        env["kw"],
+        EPS,
+        q_size=QS,
+        k_size=KS,
+        head_dim=HD,
+        k_cache=k1,
+        v_cache=v1,
+        cache_loc=loc,
+        k_scale=env["ks"],
+        v_scale=env["vs"],
+        positions=pos if rope else None,
+        cos_sin_cache=env["cs"] if rope else None,
+        rows=rows,
+    )
+    q2 = _per_row(env, qkv, pos, loc, k2, v2, rope)
     _assert_same(q1, q2, k1, v1, k2, v2, bk, bv, loc)
 
 

@@ -1312,16 +1312,29 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
     def fused_kv_write_target(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        extend: bool = False,
     ) -> Optional[FusedKVWriteTarget]:
         """Where decode / target verify stores ``layer``'s K/V, for a producer that
         fuses that store into its own kernel (Ergo's q/k norm,
         SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV) and then calls the layer with
         ``save_kv_cache=False``. The cache dtype is the layer's sub-pool's (FP8, or
         a BF16 window sub-pool next to an FP8 full one). None when the store would
-        not be a plain per-token write of that cache."""
+        not be a plain per-token write of that cache. With ``extend``, a plain
+        EXTEND pass on the trtllm-gen context kernel instead
+        (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV)."""
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if extend:
+            if (
+                mode != ForwardMode.EXTEND
+                or self.use_fmha_v2
+                or self._forward_extend_uses_native_fp4(forward_batch)
+            ):
+                return None
+        elif not (mode.is_decode() or mode.is_target_verify()):
             return None
         if is_cp_active(forward_batch) or self.is_nvfp4_kvcache:
             return None
