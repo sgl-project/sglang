@@ -69,6 +69,7 @@ def _make_kvc(
     req_to_token_pool=None,
     is_draft_worker: bool = False,
     attn_dp_size: int = 1,
+    post_capture_kv_active: bool = False,
 ) -> kcc.KVCacheConfigurator:
     cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     cfg.is_draft_worker = is_draft_worker
@@ -78,6 +79,7 @@ def _make_kvc(
     cfg.attn_dp_size = attn_dp_size
     cfg.model_config = SimpleNamespace(context_len=context_len, hf_config=None)
     cfg._unified_sized = None
+    cfg.post_capture_kv_active = post_capture_kv_active
     return cfg
 
 
@@ -682,6 +684,55 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
             (config.max_running_requests + 1) * row_width * 4 + placeholder_bytes,
             available_bytes,
         )
+
+    def test_post_capture_decode_graph_cap_sizes_req_table_without_log_spam(self):
+        # Post-capture sizing caps unset max_running_requests to decode CUDA
+        # graph max_bs: req_to_token reservation should only price those rows,
+        # and the info message should be logged once (not during bisection).
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+
+        context_len = 1_048_576
+        decode_ahead = 16
+        row_width = context_len + decode_ahead
+        cell_size = 56 * 1024
+        available_bytes = 5 * (1 << 30)  # 5 GiB (< 8 GiB 2048-row table)
+        decode_max_bs = 256
+        expected_req_bytes = (decode_max_bs + 1) * row_width * 4  # ~1.0 GiB
+
+        cfg = _make_kvc(context_len=context_len, post_capture_kv_active=True)
+        pool_cfg = _StubPoolConfigurator(cell_size=cell_size)
+        exec_cfg = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=decode_max_bs)
+                )
+            )
+        )
+        with (
+            patch.object(kcc, "get_exec", return_value=exec_cfg),
+            self.assertLogs(kcc.logger, "INFO") as logs,
+        ):
+            config, _ = _run_resolve(
+                cfg,
+                available_bytes=available_bytes,
+                pool_cfg=pool_cfg,
+                decode_ahead=decode_ahead,
+            )
+
+        self.assertEqual(config.max_running_requests, decode_max_bs)
+        self.assertEqual(
+            pool_cfg.budgets_seen[-1], available_bytes - expected_req_bytes
+        )
+        cap_logs = [
+            line
+            for line in logs.output
+            if "Post-capture KV sizing: capping max_running_requests" in line
+        ]
+        self.assertEqual(len(cap_logs), 1)
 
 
 if __name__ == "__main__":
