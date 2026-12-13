@@ -1145,6 +1145,13 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # --moe-runner-backend flashinfer_prims_ts on Rubin (SM107): split every MoE
+    # layer's MXFP4 experts two ways (TP-N/TP-N) over the GPU's locality domains,
+    # each half in its domain's memory and run on its green context (bitwise
+    # equal). Non-gated (ReLU2) experts are sharded in sglang; FlashInfer 0.7.7's
+    # runner checks are adapted (flashinfer_prims_ts_partition.py). Off Rubin or
+    # on another FlashInfer it logs once and runs unpartitioned.
+    SGLANG_PRIMS_TS_PARTITIONED = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 

@@ -28,6 +28,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_partition import (
+    PARTITION_STRATEGY,
+    PrimsTsPartitionShards,
+    get_prims_ts_partition,
+)
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import get_activation_type
 from sglang.srt.layers.moe.token_dispatcher.base import PermutedRoutes
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
@@ -65,7 +70,10 @@ class FlashInferPrimsTsMoeQuantInfo(MoeQuantInfo):
         num_local_experts: int,
         intermediate_size: int,
         output_scales: torch.Tensor,
+        partition_shards: PrimsTsPartitionShards | None = None,
     ) -> None:
+        # With partition_shards (SGLANG_PRIMS_TS_PARTITIONED) the experts live only
+        # there (w13/w2 are empty).
         self.w13_weight = w13_weight
         self.w13_scale = w13_scale
         self.w2_weight = w2_weight
@@ -76,6 +84,7 @@ class FlashInferPrimsTsMoeQuantInfo(MoeQuantInfo):
         # FlashInfer's per-expert FC1 / FC2 output scales, all ones
         # ([num_local_experts] fp32; the block scales carry the magnitudes).
         self.output_scales = output_scales
+        self.partition_shards = partition_shards
 
 
 @register_fused_func("none", "flashinfer_prims_ts")
@@ -223,6 +232,36 @@ def _run_prims_ts(
     # The MXFP4 x MXFP8 ops take the UE8M0 activation scales as float8_e4m3fn.
     hidden_states_scale = hidden_states_scale.view(torch.float8_e4m3fn)
     scales = quant_info.output_scales
+    kwargs = _call_kwargs(
+        quant_info, top_k=packed_ids.shape[1], activation_type=activation_type
+    )
+    shards = quant_info.partition_shards
+    if shards is not None:
+        # The two locality-domain halves: the same rows, bitwise.
+        from flashinfer.fused_moe import prims_ts_fp4_block_scale_moe_partitioned
+
+        partition = get_prims_ts_partition(hidden_states.device.index)
+        assert partition is not None, "partition shards without a partition"
+        rows, _, route_rows = prims_ts_fp4_block_scale_moe_partitioned(
+            routing_logits=None,
+            routing_bias=None,
+            topk_ids=packed_ids,
+            topk_weights=None,
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale,
+            gemm1_weights=list(shards.fc1),
+            gemm1_weights_scale=list(shards.fc1_scale),
+            gemm2_weights=list(shards.fc2),
+            gemm2_weights_scale=list(shards.fc2_scale),
+            output1_scale_scalar=scales,
+            output1_scale_gate_scalar=scales,
+            output2_scale_scalar=scales,
+            partition_resources=partition.resources,
+            partition_strategy=PARTITION_STRATEGY,
+            tune_max_num_tokens=tune_max_num_tokens,
+            **kwargs,
+        )
+        return rows, route_rows
     rows, _, route_rows = prims_ts_fp4_block_scale_routed_moe(
         packed_ids,
         None,
@@ -241,9 +280,7 @@ def _run_prims_ts(
         scales,
         scales,
         tune_max_num_tokens=tune_max_num_tokens,
-        **_call_kwargs(
-            quant_info, top_k=packed_ids.shape[1], activation_type=activation_type
-        ),
+        **kwargs,
     )
     return rows, route_rows
 

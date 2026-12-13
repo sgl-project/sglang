@@ -851,8 +851,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
                 shuffle_mxfp4_moe_weights_for_prims_ts,
             )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_partition import (
+                shard_mxfp4_moe_weights_for_prims_ts,
+            )
 
             shuffle_mxfp4_moe_weights_for_prims_ts(layer)
+            # SGLANG_PRIMS_TS_PARTITIONED on Rubin: the two locality-domain halves
+            # (None otherwise).
+            layer.prims_ts_partition_shards = shard_mxfp4_moe_weights_for_prims_ts(
+                layer
+            )
             # FlashInfer's per-expert FC1 / FC2 output scales: the UE8M0 block
             # scales carry the magnitudes.
             layer.prims_ts_output_scales = torch.ones(
@@ -1912,6 +1920,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 num_local_experts=layer.num_local_experts,
                 intermediate_size=layer.intermediate_size_per_partition,
                 output_scales=layer.prims_ts_output_scales,
+                partition_shards=layer.prims_ts_partition_shards,
             )
             return self.runner.run(dispatch_output, quant_info)
 
