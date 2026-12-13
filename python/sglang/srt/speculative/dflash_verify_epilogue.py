@@ -1,21 +1,7 @@
-"""The greedy accept and the linear-attention state commit of a DFLASH decode
-round, recorded at the tail of the target verify CUDA graph.
-
-The target decode graph runner calls ``capture_hook`` after the verify forward of
-each captured batch size, so the round's argmax, chain accept and state commit
-replay with the verify instead of launching eagerly after it. The aux append
-graph is untouched: it still reads ``accept_lens`` and replays on its side stream.
-
-Every replay runs the epilogue. Before the verify, ``begin_step`` arms it for a
-round whose accept is the plain target argmax; otherwise the commit sees the -1
-padding slot on every row, commits nothing, and the round runs its eager accept
-and commit. Padded rows of a replayed bucket already carry that slot.
-"""
-
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import torch
 
@@ -24,11 +10,9 @@ from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
     _prepare_dflash_mamba_commit,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.verify_accept import BlockAccept
-
-if TYPE_CHECKING:
-    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 
 logger = logging.getLogger(__name__)
 
@@ -127,25 +111,31 @@ class DFlashVerifyEpilogue:
             track_ids is not None,
         )
         backend = self._commit_backend
+        slots = backend.forward_state_slots(bs, track_ids)
+        # A row commits only when armed: every commit kernel skips the -1 padding
+        # slot, and fused accept writes skipped rows to the padding sink, row 0.
+        live = self.gate.bool() & (slots.working >= 0)
         backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_steps,
             mamba_track_indices=track_ids,
             mamba_steps_to_track=track_steps if track_ids is not None else None,
             model=self._model,
-            req_pool_indices=forward_batch.req_pool_indices[:bs],
-            state_slots=self._gated_slots(backend.forward_state_slots(bs, track_ids)),
+            req_pool_indices=torch.where(live, forward_batch.req_pool_indices[:bs], 0),
+            state_slots=self._gated_slots(slots, live),
         )
 
-    def _gated_slots(self, slots: ForwardStateSlots) -> ForwardStateSlots:
-        """Copies of the verify's slots in which a row commits only when armed:
-        every commit kernel skips the -1 padding slot, as it does a padded row."""
-        working = torch.where(self.gate.bool(), slots.working, -1)
-        if slots.track is None:
-            return slots._replace(working=working)
-        # The checkpoint slots of a round that tracks nothing are stale.
-        tracks = (working >= 0) & self.track_gate.bool()
-        return slots._replace(
-            working=working, track=torch.where(tracks, slots.track, -1)
+    def _gated_slots(
+        self, slots: ForwardStateSlots, live: torch.Tensor
+    ) -> ForwardStateSlots:
+        units = slots.request_units
+        track = slots.track
+        if track is not None:
+            # The checkpoint slots of a round that tracks nothing are stale.
+            track = torch.where(live & self.track_gate.bool(), track, -1)
+        return ForwardStateSlots(
+            torch.where(live, slots.working, -1),
+            track,
+            None if units is None else torch.where(live, units, 0),
         )
 
     def begin_step(self, *, armed: bool, tracks: bool) -> None:

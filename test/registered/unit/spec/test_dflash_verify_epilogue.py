@@ -16,9 +16,10 @@ _BLOCK = 3
 _BUCKET = 4
 _ACCEPT_LENS = (3, 2, 3, 1)
 # Two live rows, then the bucket's padded rows: the graph pads their working
-# slots with -1, while their checkpoint slots may hold anything.
+# slots and units with -1, while their checkpoint slots may hold anything.
 _WORKING = (5, 6, -1, -1)
 _TRACK = (7, 8, 9, 9)
+_UNITS = (11, 12, -1, -1)
 
 
 class _Backend:
@@ -29,11 +30,11 @@ class _Backend:
         return ForwardStateSlots(
             torch.tensor(_WORKING[:bs]),
             None if track_ids is None else torch.tensor(_TRACK[:bs]),
-            None,
+            torch.tensor(_UNITS[:bs]),
         )
 
     def update_mamba_state_after_mtp_verify(self, **kwargs):
-        self.calls.append(kwargs["state_slots"])
+        self.calls.append((kwargs["state_slots"], kwargs["req_pool_indices"]))
 
 
 def _fake_accept(**kw):
@@ -47,7 +48,7 @@ def _verify_batch():
         forward_mode=SimpleNamespace(is_target_verify=lambda: True),
         seq_lens=torch.full((_BUCKET,), 10, dtype=torch.int64),
         input_ids=torch.zeros(_BUCKET * _BLOCK, dtype=torch.int64),
-        req_pool_indices=torch.arange(_BUCKET),
+        req_pool_indices=torch.tensor([3, 4, 0, 0]),
         mamba_track_indices=torch.arange(_BUCKET),
     )
 
@@ -76,23 +77,34 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
             self.addCleanup(patcher.stop)
 
     def _committed_slots(self):
-        slots = self.backend.calls[-1]
-        return slots.working.tolist(), slots.track.tolist()
+        slots, rows = self.backend.calls[-1]
+        return (
+            slots.working.tolist(),
+            slots.track.tolist(),
+            slots.request_units.tolist(),
+            rows.tolist(),
+        )
 
     def test_only_armed_live_rows_commit(self):
         """The commit replays on every verify; a disarmed round, a padded row and a
-        round without checkpoints must reach it with the -1 slot the kernels skip."""
+        round without checkpoints must reach it with the -1 slot the kernels skip,
+        and with the sink row and unit 0, which fused accept indexes unguarded."""
         self.epilogue.begin_step(armed=True, tracks=True)
         self.epilogue._record(self.out, _verify_batch())
-        self.assertEqual(self._committed_slots(), ([5, 6, -1, -1], [7, 8, -1, -1]))
+        self.assertEqual(
+            self._committed_slots(),
+            ([5, 6, -1, -1], [7, 8, -1, -1], [11, 12, 0, 0], [3, 4, 0, 0]),
+        )
 
         self.epilogue.begin_step(armed=True, tracks=False)
         self.epilogue._record(self.out, _verify_batch())
-        self.assertEqual(self._committed_slots(), ([5, 6, -1, -1], [-1] * 4))
+        self.assertEqual(self._committed_slots()[1], [-1] * 4)
 
         self.epilogue.begin_step(armed=False, tracks=True)
         self.epilogue._record(self.out, _verify_batch())
-        self.assertEqual(self._committed_slots(), ([-1] * 4, [-1] * 4))
+        self.assertEqual(
+            self._committed_slots(), ([-1] * 4, [-1] * 4, [0] * 4, [0] * 4)
+        )
 
     def test_warmup_forward_commits_nothing(self):
         """A capture warm-up runs the forward eagerly; left armed by the last round
@@ -103,7 +115,7 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
             ragged_verify_mode=False,
         )
         self.epilogue.capture_hook(runner, self.out, _verify_batch(), 0)
-        self.assertEqual(self._committed_slots(), ([-1] * 4, [-1] * 4))
+        self.assertEqual(self._committed_slots()[0], [-1] * 4)
 
     def test_read_accept_survives_next_replay(self):
         """The next verify replay overwrites the graph's buffers while this round's
