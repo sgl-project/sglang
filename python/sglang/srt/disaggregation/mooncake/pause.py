@@ -57,6 +57,7 @@ class PauseAttempt:
     resume_requested: bool = False
     resumed: bool = False
     cancelled: bool = False
+    reply_deadline: Optional[float] = None
 
 
 def _messages(manager):
@@ -87,7 +88,7 @@ class PrefillRetractPause:
         self.draining = IndexedReqList(ListKind.PD_PAUSE_DRAINING, abort=self.abort)
         self.held = IndexedReqList(ListKind.PD_PAUSE_HELD, abort=self.abort)
         self.attempts: dict[int, PauseAttempt] = {}
-        self.cancelled: dict[int, tuple[PauseRooms, float, float]] = {}
+        self.cancelled: dict[int, tuple[PauseRooms, float, float, bool]] = {}
 
     def request_lists(self):
         return {self.draining.kind: self.draining, self.held.kind: self.held}
@@ -152,19 +153,24 @@ class PrefillRetractPause:
                 attempt.parked = True
             elif msg.step == PauseStep.PARKED:
                 attempt.parked = True
+                attempt.reply_deadline = None
             elif msg.step == PauseStep.RESUMED and attempt.resume_requested:
                 attempt.resumed = True
         now = time.monotonic()
         for attempt in list(self.attempts.values()):
             self._advance(attempt, now)
-        for room, (rooms, next_send, expiry) in list(self.cancelled.items()):
+        for room, (rooms, next_send, expiry, drain) in list(self.cancelled.items()):
             if now >= expiry:
                 del self.cancelled[room]
             elif now >= next_send:
                 self.manager.send_pause_message(
                     rooms.target, PauseStep.CANCEL, room, rooms.new_room
                 )
-                self.cancelled[room] = rooms, now + RETRY_INTERVAL, expiry
+                if drain:
+                    self.manager.send_pause_message(
+                        rooms.target, PauseStep.DRAINED, room, rooms.new_room
+                    )
+                self.cancelled[room] = rooms, now + RETRY_INTERVAL, expiry, drain
 
     def _advance(self, attempt: PauseAttempt, now: float) -> None:
         req, room = attempt.req, attempt.rooms.old_room
@@ -181,8 +187,16 @@ class PrefillRetractPause:
                 )
                 if drained:
                     self._send(attempt, PauseStep.DRAINED)
-            if not (drained and attempt.parked):
+            # A timeout cannot prove the sender stopped reading KV. Only
+            # bound the wait for the peer once local completion is certain.
+            if not drained:
                 return
+            if not attempt.parked:
+                if attempt.reply_deadline is None:
+                    attempt.reply_deadline = now + self.manager.bootstrap_timeout
+                if now < attempt.reply_deadline:
+                    return
+                attempt.cancelled = True
             req.disagg_kv_sender.clear()
             self.manager.retire_pause_fence(room)
             self.scheduler.release_prefill_sender(req, abort_sender=False)
@@ -204,18 +218,27 @@ class PrefillRetractPause:
                 req.bootstrap_room = attempt.rooms.new_room
                 del self.attempts[room]
                 self.scheduler._add_request_to_queue(req, is_retracted=True)
+            elif attempt.reply_deadline is not None and now >= attempt.reply_deadline:
+                self._cancel(attempt)
             elif due:
+                if attempt.reply_deadline is None:
+                    attempt.reply_deadline = now + self.manager.bootstrap_timeout
                 attempt.resume_requested = True
                 self._send(attempt, PauseStep.RESUME)
+        else:
+            attempt.reply_deadline = None
 
     def _cancel(self, attempt: PauseAttempt) -> None:
         self._send(attempt, PauseStep.CANCEL)
+        if not attempt.parked:
+            self._send(attempt, PauseStep.DRAINED)
         rooms = attempt.rooms
         now = time.monotonic()
         self.cancelled[rooms.old_room] = (
             rooms,
             now + RETRY_INTERVAL,
             now + self.manager.bootstrap_timeout,
+            not attempt.parked,
         )
         del self.attempts[rooms.old_room]
         self.scheduler.request_retirer.abort(attempt.req)
@@ -253,21 +276,21 @@ class DecodeRetractPause:
             rooms.target, step, rooms.old_room, rooms.new_room
         )
 
-    def _cancel_resumed(self, room: int) -> None:
+    def _resumed_receiver(self, room: int):
         prealloc = self.scheduler.disagg_decode_prealloc_queue
         for queue in (prealloc.queue, self.transfer.queue):
             for entry in queue.items():
                 if entry.req.bootstrap_room == room:
-                    entry.kv_receiver.abort()
-                    return
+                    return entry.kv_receiver
+        return None
 
-    def _remember_reply(self, attempt: PauseAttempt, step: PauseStep) -> None:
-        self.replies[attempt.rooms.old_room] = (
-            attempt.rooms,
+    def _remember_reply(self, rooms: PauseRooms, step: PauseStep) -> None:
+        self.replies[rooms.old_room] = (
+            rooms,
             step,
             time.monotonic() + self.manager.waiting_timeout,
         )
-        self._send(attempt, step)
+        self._reply(rooms, step)
 
     def _take_receive(self, msg: PauseMessage) -> Optional[PauseAttempt]:
         for entry in self.transfer.queue.items():
@@ -322,7 +345,7 @@ class DecodeRetractPause:
                 req, reason=FINISH_ABORT("Disaggregated prefill restart was cancelled.")
             )
         del self.attempts[attempt.rooms.old_room]
-        self._remember_reply(attempt, PauseStep.CANCELLED)
+        self._remember_reply(attempt.rooms, PauseStep.CANCELLED)
 
     def _receive(self, msg: PauseMessage) -> None:
         room = msg.old_room
@@ -332,8 +355,10 @@ class DecodeRetractPause:
             if reply is not None and reply[0].matches(msg):
                 rooms, step, _ = reply
                 if msg.step == PauseStep.CANCEL and step == PauseStep.RESUMED:
-                    self._cancel_resumed(rooms.new_room)
-                    self._reply(rooms, PauseStep.CANCELLED)
+                    receiver = self._resumed_receiver(rooms.new_room)
+                    if receiver is not None:
+                        receiver.abort()
+                    self._remember_reply(rooms, PauseStep.CANCELLED)
                 else:
                     self._reply(rooms, step)
                 return
@@ -363,11 +388,22 @@ class DecodeRetractPause:
                 self._release_receive(attempt, entry)
         elif msg.step == PauseStep.RESUME:
             attempt.resume_requested = True
+            if attempt.parked and not _can_resume(self.scheduler):
+                # A deliberate weight-update pause can outlast bootstrap_timeout.
+                self._send(attempt, PauseStep.PARKED)
 
     def process(self) -> None:
         now = time.monotonic()
-        for room, (_, _, expiry) in list(self.replies.items()):
-            if now >= expiry:
+        for room, (rooms, step, expiry) in list(self.replies.items()):
+            if now < expiry:
+                continue
+            # A late retry or cancellation still belongs to a live receiver.
+            if (
+                step == PauseStep.RESUMED
+                and self._resumed_receiver(rooms.new_room) is not None
+            ):
+                self.replies[room] = rooms, step, now + self.manager.waiting_timeout
+            else:
                 del self.replies[room]
         for msg in _messages(self.manager):
             self._receive(msg)
@@ -403,4 +439,4 @@ class DecodeRetractPause:
                 attempt.req.bootstrap_room = attempt.rooms.new_room
                 self.scheduler.disagg_decode_prealloc_queue.add(attempt.req)
                 del self.attempts[attempt.rooms.old_room]
-                self._remember_reply(attempt, PauseStep.RESUMED)
+                self._remember_reply(attempt.rooms, PauseStep.RESUMED)
