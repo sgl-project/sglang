@@ -63,6 +63,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -81,13 +82,21 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
 _skip_aiter_unquant = False
+
+
+def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
+    if not _use_aiter or _skip_aiter_unquant:
+        return False
+    if runner_backend is None:
+        runner_backend = get_moe_runner_backend()
+    return runner_backend.is_auto() or runner_backend.is_aiter()
 
 
 def _gfx1250_try_gfx95() -> bool:
@@ -1437,17 +1446,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        _should_use_aiter_moe = (
-            _use_aiter
-            and not _skip_aiter_unquant
-            and (
-                get_moe_runner_backend().is_auto()
-                or get_moe_runner_backend().is_aiter()
-            )
+        if (
+            aiter_unquantized_moe_preshuffle_enabled()
             and self._aiter_ck_moe_supported(layer)
             and not layer._skip_aiter_moe_shuffle
-        )
-        if _should_use_aiter_moe:
+        ):
             copy_or_rebind_param(
                 layer, "w13_weight", shuffle_weight(layer.w13_weight.data, (16, 16))
             )
