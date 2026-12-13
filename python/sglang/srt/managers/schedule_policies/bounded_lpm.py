@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, List, Optional
 
 from sglang.srt.managers.schedule_policies.lpm_opportunity import (
@@ -128,7 +129,13 @@ class BoundedLpmAdmission:
         if not self._skipped:
             return
         if not self._next_selected:
-            self._next_members = self.outside_members(waiting)[:BOUNDED_LPM_WINDOW_SIZE]
+            members = {id(req) for req in self.members}
+            self._next_members = list(
+                islice(
+                    (r for r in waiting if id(r) not in members),
+                    BOUNDED_LPM_WINDOW_SIZE,
+                )
+            )
             self._next_selected = True
         if self._next_members:
             self._rank(self._next_members)
