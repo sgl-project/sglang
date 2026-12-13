@@ -1,14 +1,19 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Optional
 
 from PIL import Image
 
-from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
+from sglang.srt.multimodal.cache import (
+    MissAbandoned,
+    MultimodalPreprocessCache,
+    snapshot_media,
+)
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
@@ -106,6 +111,111 @@ class _BatchedTensorProcessor(_Processor):
             replace(artifact, feature=row)
             for artifact, row in zip(super().prepare_artifact_batch(entries), batch)
         ]
+
+
+_CORRUPT = b"corrupt"
+
+
+class _JoinSignalingCache(MultimodalPreprocessCache):
+    def __init__(self, max_size_bytes):
+        super().__init__(max_size_bytes)
+        self.joined = asyncio.Event()
+
+    async def wait_for_miss(self, miss):
+        self.joined.set()
+        return await super().wait_for_miss(miss)
+
+
+class _HeldMissProcessor(_Processor):
+    """Holds claimed misses until released and fails on the corrupt input."""
+
+    def __init__(self, *, fail_in):
+        super().__init__()
+        self.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
+        self.fail_in = fail_in
+        self.decoded = []
+        self.claimed = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def decode_media_snapshot(self, snapshot, modality):
+        self.decoded.append(snapshot.data)
+        if self.fail_in == "decode" and snapshot.data == _CORRUPT:
+            raise ValueError("Could not load image: corrupt")
+        return super().decode_media_snapshot(snapshot, modality)
+
+    def prepare_artifact_batch(self, entries):
+        if self.fail_in == "preprocess" and any(e.media == _CORRUPT for e in entries):
+            raise ValueError("Could not preprocess image: corrupt")
+        return super().prepare_artifact_batch(entries)
+
+    async def _compute_cache_misses(self, *args):
+        self.claimed.set()
+        await self.release.wait()
+        await super()._compute_cache_misses(*args)
+
+
+_HANDSHAKE_TIMEOUT_S = 30
+
+
+async def _reach(step, event, task):
+    """Wait for ``event``, failing if ``task`` ends first or the step stalls."""
+    reached = asyncio.create_task(event.wait())
+    done, _ = await asyncio.wait(
+        {reached, task},
+        timeout=_HANDSHAKE_TIMEOUT_S,
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if reached in done:
+        return
+    reached.cancel()
+    if task in done:
+        outcome = "cancelled" if task.cancelled() else task.exception() or "a result"
+        raise AssertionError(f"{step}: the request ended first with {outcome!r}")
+    raise AssertionError(f"{step}: timed out after {_HANDSHAKE_TIMEOUT_S} s")
+
+
+async def _fail_owner_while_waiting(
+    processor, owner_inputs, waiter_inputs, before_release=None
+):
+    """Fail a request that owns its misses while a second one waits on them."""
+    owner = asyncio.create_task(processor.prepare_media_artifacts(owner_inputs))
+    tasks = [owner]
+    try:
+        await _reach("owner claims its misses", processor.claimed, owner)
+        waiter = asyncio.create_task(processor.prepare_media_artifacts(waiter_inputs))
+        tasks.append(waiter)
+        await _reach(
+            "waiter joins the owner's claim",
+            processor.mm_preprocess_cache.joined,
+            waiter,
+        )
+        if before_release is not None:
+            before_release()
+    finally:
+        processor.release.set()
+    return await asyncio.wait_for(
+        asyncio.gather(*tasks, return_exceptions=True), _HANDSHAKE_TIMEOUT_S
+    )
+
+
+class _AbandoningCache(MultimodalPreprocessCache):
+    """Every key a caller would join is owned by a request that abandons it."""
+
+    def __init__(self, max_size_bytes):
+        super().__init__(max_size_bytes)
+        self.abandoned_joins = 0
+
+    def lookup_or_claim_many(self, keys, **kwargs):
+        if not kwargs.get("join", True):
+            return super().lookup_or_claim_many(keys, **kwargs)
+        results = []
+        for key in keys:
+            (owner,) = super().lookup_or_claim_many([key])
+            (waiter,) = super().lookup_or_claim_many([key], **kwargs)
+            self.fail_miss(owner, MissAbandoned("another input failed"))
+            self.abandoned_joins += 1
+            results.append(waiter)
+        return results
 
 
 class TestMediaArtifactProcessor(CustomTestCase):
@@ -320,6 +430,84 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertIs(artifacts[0], artifacts[3])
         self.assertIs(artifacts[1], artifacts[2])
 
+    def test_waiter_is_not_failed_by_another_input_of_the_owner(self):
+        """A request waiting on a fine input that another request claimed must
+        not fail when that request fails on a different input."""
+        for fail_in in ("decode", "preprocess"):
+            with self.subTest(fail_in=fail_in):
+                processor = _HeldMissProcessor(fail_in=fail_in)
+                try:
+                    owner, waiter = asyncio.run(
+                        _fail_owner_while_waiting(
+                            processor, [_CORRUPT, b"fine"], [b"fine"]
+                        )
+                    )
+                finally:
+                    processor.close()
+
+                self.assertIsInstance(owner, ValueError)
+                self.assertIsInstance(waiter, list, f"waiter failed: {waiter!r}")
+                self.assertEqual(
+                    [artifact.content_digest for artifact in waiter],
+                    [snapshot_media(b"fine").content_digest],
+                )
+
+    def test_waiter_computes_its_input_after_every_shared_claim_is_abandoned(self):
+        """A request whose input is abandoned by one owner after another stops
+        waiting after a bounded number of claims and processes its own copy."""
+        processor = _Processor()
+        processor.mm_preprocess_cache = _AbandoningCache(1024 * 1024)
+        try:
+            artifacts = asyncio.run(processor.prepare_media_artifacts([b"fine"]))
+        finally:
+            processor.close()
+
+        self.assertEqual(
+            [artifact.content_digest for artifact in artifacts],
+            [snapshot_media(b"fine").content_digest],
+        )
+        self.assertEqual(processor.mm_preprocess_cache.abandoned_joins, 3)
+        self.assertEqual(len(processor.batches), 1)
+
+    def test_reclaim_after_a_flush_does_not_repopulate_the_cache(self):
+        """A request that joined a claim before a flush still gets its input when
+        the claim is abandoned after the flush, but does not cache it."""
+        processor = _HeldMissProcessor(fail_in="decode")
+        try:
+            owner, waiter = asyncio.run(
+                _fail_owner_while_waiting(
+                    processor,
+                    [_CORRUPT, b"fine"],
+                    [b"fine"],
+                    before_release=processor.mm_preprocess_cache.clear,
+                )
+            )
+        finally:
+            processor.close()
+
+        self.assertIsInstance(owner, ValueError)
+        self.assertIsInstance(waiter, list, f"waiter failed: {waiter!r}")
+        self.assertEqual(
+            [artifact.content_digest for artifact in waiter],
+            [snapshot_media(b"fine").content_digest],
+        )
+        self.assertEqual(len(processor.mm_preprocess_cache), 0)
+
+    def test_waiter_shares_the_decode_failure_of_its_own_input(self):
+        """A request waiting on a corrupt input gets the owner's decode error,
+        without decoding the input again."""
+        processor = _HeldMissProcessor(fail_in="decode")
+        try:
+            owner, waiter = asyncio.run(
+                _fail_owner_while_waiting(processor, [_CORRUPT, b"fine"], [_CORRUPT])
+            )
+        finally:
+            processor.close()
+
+        self.assertIsInstance(owner, ValueError)
+        self.assertIsInstance(waiter, ValueError)
+        self.assertEqual(processor.decoded.count(_CORRUPT), 1)
+
     def test_adapter_cannot_change_validated_artifact_identity(self):
         processor = _Processor()
 
@@ -375,6 +563,230 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertEqual(artifacts[0].content_digest, digest)
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
+
+    def test_cached_inputs_are_not_decoded(self):
+        processor = _Processor()
+        decoded = []
+        decode = processor.decode_media_snapshot
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = record_decode
+        try:
+            for expected_decodes in ([b"a", b"b"], []):
+                decoded.clear()
+                asyncio.run(processor.prepare_media_artifacts([b"a", b"b"]))
+                self.assertEqual(sorted(decoded), expected_decodes)
+        finally:
+            processor.close()
+
+    def test_concurrent_requests_decode_a_shared_uncached_input_once(self):
+        """The second request joins the first one's claimed miss instead of
+        decoding the input again."""
+        processor = _Processor()
+        both_reading = threading.Barrier(2, timeout=10)
+        loads = []
+        submit = processor.io_executor.submit
+        snapshot = processor.snapshot_media_source
+        claim = processor.mm_preprocess_cache.lookup_or_claim_many
+        decode = processor.decode_media_snapshot
+        decoded = []
+
+        def tracked_submit(fn, *args, **kwargs):
+            future = submit(fn, *args, **kwargs)
+            loads.append(future)
+            return future
+
+        def paired_snapshot(source, modality):
+            both_reading.wait()
+            return snapshot(source, modality)
+
+        def claim_after_both_loads(*args, **kwargs):
+            # Neither request claims the miss before both have read the input.
+            wait(loads[:2], timeout=10)
+            return claim(*args, **kwargs)
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.io_executor.submit = tracked_submit
+        processor.snapshot_media_source = paired_snapshot
+        processor.mm_preprocess_cache.lookup_or_claim_many = claim_after_both_loads
+        processor.decode_media_snapshot = record_decode
+
+        async def two_requests():
+            return await asyncio.gather(
+                processor.prepare_media_artifacts([b"shared"]),
+                processor.prepare_media_artifacts([b"shared"]),
+            )
+
+        try:
+            first, second = asyncio.run(two_requests())
+        finally:
+            processor.close()
+
+        self.assertEqual(decoded, [b"shared"])
+        self.assertEqual([first[0].feature, second[0].feature], [b"shared"] * 2)
+
+    def test_failed_request_drops_its_decodes_that_have_not_started(self):
+        """When one input fails, the request's decodes still queued never run."""
+        processor = _Processor()
+        processor.io_executor.shutdown()
+        processor.io_executor = ThreadPoolExecutor(max_workers=2)
+        slow_started = threading.Event()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+        decoded = []
+
+        def failing_or_slow_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                raise ValueError("bad image")
+            if snapshot.data == b"slow":
+                slow_started.set()
+            if snapshot.data != b"queued":
+                release.wait(timeout=10)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await processor.prepare_media_artifacts(
+                    [b"bad", b"slow", b"next", b"queued"]
+                )
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+            processor.close()
+
+        # With two workers, "next" may take the failed decode's worker first.
+        self.assertNotIn(b"queued", decoded)
+
+    def test_input_still_decoding_after_a_failure_serves_a_later_request(self):
+        """An input still decoding when another input of its request fails does
+        not pass that failure on: a request already waiting on it and a later
+        request both get its artifact, and the failed request does not wait for
+        that decode."""
+        processor = _Processor()
+        processor.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
+        slow_started = threading.Event()
+        waiter_joined = threading.Event()
+        release = threading.Event()
+        slow_finished = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def failing_or_slow_decode(snapshot, modality):
+            if snapshot.data == b"bad":
+                slow_started.wait(timeout=10)
+                waiter_joined.wait(timeout=10)
+                raise ValueError("bad image")
+            slow_started.set()
+            release.wait(timeout=10)
+            slow_finished.set()
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = failing_or_slow_decode
+
+        async def scenario():
+            failing = asyncio.ensure_future(
+                processor.prepare_media_artifacts([b"bad", b"slow"])
+            )
+            await asyncio.wait_for(asyncio.to_thread(slow_started.wait, 10), 15)
+            waiter = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await _reach(
+                "waiter joins the slow decode",
+                processor.mm_preprocess_cache.joined,
+                waiter,
+            )
+            waiter_joined.set()
+            with self.assertRaisesRegex(ValueError, "bad image"):
+                await asyncio.wait_for(failing, _HANDSHAKE_TIMEOUT_S)
+            self.assertFalse(slow_finished.is_set())
+
+            claim = processor.mm_preprocess_cache.lookup_or_claim_many
+            looked_up = asyncio.Event()
+
+            def claim_and_report(*args, **kwargs):
+                results = claim(*args, **kwargs)
+                looked_up.set()
+                return results
+
+            processor.mm_preprocess_cache.lookup_or_claim_many = claim_and_report
+            later = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await _reach("later request looks up the slow input", looked_up, later)
+            release.set()
+            return await asyncio.wait_for(
+                asyncio.gather(waiter, later), _HANDSHAKE_TIMEOUT_S
+            )
+
+        try:
+            results = asyncio.run(scenario())
+        finally:
+            release.set()
+            waiter_joined.set()
+            processor.close()
+
+        for artifacts in results:
+            self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
+
+    def test_repeated_cold_input_is_decoded_once(self):
+        """Repeats of one uncached input in a request share a single decode."""
+        processor = _Processor()
+        decoded = []
+        decode = processor.decode_media_snapshot
+
+        def record_decode(snapshot, modality):
+            decoded.append(snapshot.data)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = record_decode
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([b"a", b"a", b"b", b"a"])
+            )
+        finally:
+            processor.close()
+
+        self.assertEqual(sorted(decoded), [b"a", b"b"])
+        self.assertEqual(
+            [artifact.feature for artifact in artifacts], [b"a", b"a", b"b", b"a"]
+        )
+
+    def test_hash_mismatch_is_reported_without_waiting_for_slow_inputs(self):
+        processor = _Processor()
+        release = threading.Event()
+        decode = processor.decode_media_snapshot
+
+        def slow_decode(snapshot, modality):
+            if snapshot.data == b"slow":
+                release.wait(30)
+            return decode(snapshot, modality)
+
+        processor.decode_media_snapshot = slow_decode
+
+        async def prepare():
+            return await asyncio.wait_for(
+                processor.prepare_media_artifacts(
+                    [b"a", b"slow"], content_hashes=["sha256:" + "0" * 64, None]
+                ),
+                timeout=5,
+            )
+
+        try:
+            with self.assertRaisesRegex(
+                ValueError, "content hash mismatch for media_data\\[0\\]"
+            ):
+                asyncio.run(prepare())
+        finally:
+            release.set()
+            processor.close()
 
     def test_without_cache_still_validates_caller_content_hash(self):
         processor = _Processor()

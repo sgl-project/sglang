@@ -660,25 +660,33 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return output.to(self.q_data_type)
 
     def _kernel_page_size(self, model_runner: ModelRunner) -> int:
+        """Kernel page size: a page over 128 tokens is read as 64-token pages."""
         page_size = model_runner.page_size
-        if not model_runner.is_draft_worker or page_size <= 128:
+        if page_size <= 128:
             return page_size
-        if page_size % 64:
+        assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
+        if model_runner.is_draft_worker:
+            pool = model_runner.token_to_kv_pool
+            if (
+                self.is_nvfp4_kvcache
+                or self.runner_ids.is_translating
+                or not isinstance(pool, MHATokenToKVPool)
+                or pool.use_hnd
+            ):
+                raise ValueError(
+                    "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache "
+                    "with untranslated page IDs to read "
+                    f"{page_size}-token draft pages as 64-token pages."
+                )
+        if model_runner.runner_ids.is_translating:
             raise ValueError(
-                "trtllm_mha draft pages larger than 128 must be multiples of 64."
+                f"trtllm_mha cannot read {page_size}-token pages from a unified "
+                "KV pool. Drop --enable-unified-memory."
             )
-        pool = model_runner.token_to_kv_pool
-        if (
-            self.is_nvfp4_kvcache
-            # Translated page tables express IDs in allocator-page units.
-            or self.runner_ids.is_translating
-            or not isinstance(pool, MHATokenToKVPool)
-            or pool.use_hnd
-        ):
+        if getattr(model_runner.token_to_kv_pool, "use_hnd", False):
             raise ValueError(
-                "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache with "
-                "untranslated page IDs to read "
-                f"{page_size}-token draft pages as 64-token pages."
+                f"trtllm_mha reads {page_size}-token pages as 64-token pages, "
+                "which needs the NHD KV layout. Unset SGLANG_USE_HND_KVCACHE."
             )
         return 64
 
