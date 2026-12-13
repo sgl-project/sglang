@@ -336,6 +336,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -350,7 +351,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -488,6 +489,8 @@ async def lifespan(fast_api_app: FastAPI):
             await tool_server.aclose()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
@@ -930,6 +933,7 @@ async def server_info(request: Request):
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
@@ -939,7 +943,8 @@ async def server_info(request: Request):
                 "version": __version__,
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
-                "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                "supports_inline_system": chat.supports_inline_system,
+                "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )
     )

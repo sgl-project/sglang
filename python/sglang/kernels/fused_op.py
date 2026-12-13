@@ -117,6 +117,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.FLASHINFER: "forward_flashinfer",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
     KernelBackend.AITER: "forward_aiter",
+    KernelBackend.HALOPS: "forward_halops",
     KernelBackend.TORCH_NPU: "forward_torch_npu",
 }
 
@@ -127,8 +128,8 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
 # best -> fallback. ``torch_compile`` is deliberately absent: auto-selection
 # must never trigger a surprise compilation in a serving process; force it
 # explicitly when wanted. ``tlx`` is absent too: it needs facebookexperimental/triton
-# or the uTLX plugin, which capabilities cannot express. Per-op priority overrides
-# this (see BaseFusedOp).
+# or the uTLX plugin, which capabilities cannot express; ``halops`` likewise
+# needs its optional wheel. Per-op priority overrides this (see BaseFusedOp).
 DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.KDA,
     KernelBackend.CAKE,
@@ -493,6 +494,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_aiter(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no aiter backend")
+
+    def forward_halops(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no halops backend")
 
     def forward_torch_npu(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no torch_npu backend")

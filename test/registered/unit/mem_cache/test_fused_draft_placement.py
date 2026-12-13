@@ -30,6 +30,17 @@ import torch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    StateLifetime,
+    WindowLayers,
+    WindowLifetime,
+    kv_layer_decls,
+    shared_lifetime,
+    target_lifetimes,
+)
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     FULL_HOST,
     HOST_KINDS,
@@ -106,15 +117,21 @@ def _profile(
 
 
 def _place(profile, num_runners=1, host_names=_HOSTS, target_window=None):
-    from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
-
-    window = window_sub_pool_name(target_window)
+    # Without a target window, TARGET_WINDOW names no sub-pool.
+    lifetimes = {
+        "full": FullLifetime(),
+        "mamba": StateLifetime(),
+        TARGET_WINDOW: (
+            None if target_window is None else WindowLifetime(window=target_window)
+        ),
+    }
     return place_fused_draft(
         profile=profile,
         num_runners=num_runners,
         ctx=PlacementContext(
-            host_names=tuple(window if h is TARGET_WINDOW else h for h in host_names),
-            target_windows=() if target_window is None else (target_window,),
+            target_lifetimes=tuple(
+                lifetimes[h] for h in host_names if lifetimes[h] is not None
+            )
         ),
         store_dtype=_DTYPE,
     )
@@ -313,6 +330,64 @@ _TRUNK_STATE = SimpleNamespace(
         layers=list(range(36)),
     )
 )
+
+
+class TestLifetimeSharing(CustomTestCase):
+    """A draft layer shares the target sub-pool of equal retention, the rule the
+    plan groups the target's own parts by."""
+
+    def test_a_draft_state_shares_a_target_state_with_a_checkpoint_interval(self):
+        target = StateLifetime(checkpoint_interval=64)
+        self.assertIs(
+            shared_lifetime((FullLifetime(), target), StateLifetime()), target
+        )
+        placement = place_fused_draft(
+            profile=_profile(num_layers=2, state_layer_ids=(1,)),
+            num_runners=1,
+            ctx=PlacementContext(target_lifetimes=(FullLifetime(), target)),
+            store_dtype=_DTYPE,
+        ).placement
+        self.assertEqual(placement.hosts(), ("full", "mamba"))
+        self.assertEqual(placement.new_bands, {})
+
+    def test_a_draft_window_needs_a_positive_length(self):
+        for window in (None, 0):
+            with self.subTest(window=window), self.assertRaises(ValueError):
+                shared_lifetime(
+                    (FullLifetime(), WindowLifetime(window=None)),
+                    WindowLifetime(window=window),
+                )
+
+    def test_the_plan_refuses_a_region_it_has_no_sub_pool_for(self):
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=geometry,
+            windows=[WindowLayers(layer_ids=(1,), geometry=geometry, window=16)],
+        )
+        # A full layer shares the target's full sub-pool; a window of 64 gets a
+        # band of its own.
+        placement = place_fused_draft(
+            profile=_profile(num_layers=2, window_layer_ids=(1,), window=64),
+            num_runners=1,
+            ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
+            store_dtype=_DTYPE,
+        ).placement
+        self.assertEqual(placement.hosts(), ("full", "window_64"))
+        self.assertIn("window_64", placement.new_bands)
+        plan_kv_storage(decls, page_size=4, fused_draft=placement)
+        # A window host the target does not have, as a hand-built placement
+        # could name it.
+        unknown = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_64": [1], "window_32": [1]},
+            regions={**placement.regions, "window_32": placement.region("full")},
+            new_bands=placement.new_bands,
+            hosted={"window_32": "window"},
+        )
+        with self.assertRaisesRegex(ValueError, "window_32"):
+            plan_kv_storage(decls, page_size=4, fused_draft=unknown)
 
 
 class TestDraftKVProfile(CustomTestCase):
@@ -967,7 +1042,7 @@ class TestFusedDraftDecision(CustomTestCase):
             (
                 "matching target window",
                 PlacementContext(
-                    host_names=("full", "window_64"), target_windows=(64,)
+                    target_lifetimes=(FullLifetime(), WindowLifetime(window=64))
                 ),
                 "['full', 'window_64']",
                 True,
@@ -975,14 +1050,14 @@ class TestFusedDraftDecision(CustomTestCase):
             (
                 "target window 127",
                 PlacementContext(
-                    host_names=("full", "window_127"), target_windows=(127,)
+                    target_lifetimes=(FullLifetime(), WindowLifetime(window=127))
                 ),
                 "['full', 'window_64'] (draft-only: ['window_64'])",
                 True,
             ),
             (
                 "no target window",
-                PlacementContext(host_names=("full",), target_windows=()),
+                PlacementContext(target_lifetimes=(FullLifetime(),)),
                 "['full', 'window_64'] (draft-only: ['window_64'])",
                 False,
             ),

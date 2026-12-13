@@ -195,6 +195,8 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
+        logits_layout = logits_output.next_token_logits_layout
+        is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
@@ -206,10 +208,7 @@ class EaglePostVerifyGraphs:
             or info.facts.seeded
             or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
-            or (
-                batch.return_logprob
-                and logits_output.next_token_logits_vocab_shard is not None
-            )
+            or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
         return (
@@ -225,7 +224,7 @@ class EaglePostVerifyGraphs:
             # the graphs read the verify logits in place; a runner may own several
             logits_output.next_token_logits.data_ptr(),
             # shards borrow the full logits storage, so the pointer alone is ambiguous
-            logits_output.next_token_logits_vocab_shard is not None,
+            is_vocab_sharded,
         )
 
     def _make_slot(
@@ -255,7 +254,7 @@ class EaglePostVerifyGraphs:
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
-            vocab_shard=logits_output.next_token_logits_vocab_shard,
+            logits_layout=logits_output.next_token_logits_layout,
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -312,7 +311,7 @@ class EaglePostVerifyGraphs:
             state_slots = ForwardStateSlots(
                 staged["state_slots"],
                 staged.get("track_state_slots"),
-                staged.get("ring_rows"),
+                staged.get("request_units"),
             )
         commit_mamba_states_after_verify(
             self._target_worker,
@@ -366,7 +365,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     )
     logits_output = LogitsProcessorOutput(
         next_token_logits=slot.logits,
-        next_token_logits_vocab_shard=slot.vocab_shard,
+        next_token_logits_layout=slot.logits_layout,
     )
     predict, accept_lens, accept_index = eagle_sample(
         verify_view,
@@ -381,9 +380,10 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         local_keys=local_keys,
     )
     # a sharded body gathers the full vocabulary unless it sampled on the shards (0)
+    layout = logits_output.next_token_logits_layout
     sampled_vocab = (
         0
-        if logits_output.next_token_logits_vocab_shard is not None
+        if layout is not None and layout.kind == "vocab"
         else logits_output.next_token_logits.shape[-1]
     )
     return predict, accept_lens, accept_index, sampled_vocab
@@ -632,6 +632,6 @@ def _post_verify_inputs(
         inputs["state_slots"] = state_slots.working
         if state_slots.track is not None:
             inputs["track_state_slots"] = state_slots.track
-        if state_slots.ring is not None:
-            inputs["ring_rows"] = state_slots.ring
+        if state_slots.request_units is not None:
+            inputs["request_units"] = state_slots.request_units
     return inputs
