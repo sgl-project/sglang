@@ -62,11 +62,14 @@ def _has_two_blackwell_gpus() -> bool:
 def _shrunk_checkpoint(model: str, root: Path, shrink) -> str:
     """The checkpoint's config, tokenizer and code, without weights, with
     ``shrink`` applied to its config."""
-    source = snapshot_download(
-        model, allow_patterns=["*.json", "*.py", "*.txt", "*.model", "*.jinja"]
-    )
+    # Download into ``target`` rather than copying the cached snapshot: a warm
+    # cache's snapshot directory also holds weight shards a previous run fetched.
     target = root / model.replace("/", "--")
-    shutil.copytree(source, target)
+    snapshot_download(
+        model,
+        local_dir=target,
+        allow_patterns=["*.json", "*.py", "*.txt", "*.model", "*.jinja"],
+    )
     config_path = target / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     shrink(config)
@@ -157,6 +160,10 @@ class _FusedDraftDCPSmoke:
                 "2",
                 "--attention-backend",
                 "cutedsl_mla",
+                # Target verify under DCP needs the decode backend; prefill mode
+                # would verify on trtllm_mla, which DCP does not support.
+                "--speculative-attention-mode",
+                "decode",
                 "--enable-unified-memory",
                 "--load-format",
                 "dummy",
