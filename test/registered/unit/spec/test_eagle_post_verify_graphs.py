@@ -183,7 +183,7 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         batch,
-        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        SimpleNamespace(next_token_logits=logits, next_token_logits_layout=None),
         logits,
         batch.sampling_info,
         watermark=False,
@@ -247,10 +247,12 @@ class TestPostVerifyGraphs(CustomTestCase):
         """A sharded body that gathers samples over the full vocabulary and keeps the
         gathered fp32 logits in the pool: three full-vocabulary buffers, not shard ones.
         A dense body reads its logits outside the pool (two); a shard-local one reports 0."""
+        from sglang.srt.layers.logits_layout import LogitsLayout
         from sglang.srt.speculative.sharded_verify import VocabShard
 
         vocab = 4 * VOCAB  # four ranks of VOCAB columns each
         shard = VocabShard(start=0, valid=VOCAB, vocab_size=vocab)
+        sharded = LogitsLayout(kind="vocab", vocab=shard)
         staged = (
             "draft_tokens",
             "retrieve_index",
@@ -282,20 +284,22 @@ class TestPostVerifyGraphs(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.speculative.sharded_verify.gather_full_logits",
-                lambda logits, shard, group: torch.zeros(logits.shape[0], vocab),
+                "sglang.srt.layers.logits_layout.gather_full_logits",
+                lambda logits, shard, group, softcap=None: torch.zeros(
+                    logits.shape[0], vocab
+                ),
             ),
             patch(
-                "sglang.srt.layers.logits_processor.get_parallel",
+                "sglang.srt.layers.logits_layout.get_parallel",
                 return_value=SimpleNamespace(tp_group=None),
             ),
         ):
-            for vocab_shard, width, gather, want in (
+            for logits_layout, width, gather, want in (
                 (None, vocab, False, vocab),
-                (shard, VOCAB, False, 0),
-                (shard, VOCAB, True, vocab),
+                (sharded, VOCAB, False, 0),
+                (sharded, VOCAB, True, vocab),
             ):
-                slot.vocab_shard = vocab_shard
+                slot.logits_layout = logits_layout
                 slot.logits = torch.zeros(2 * TOKENS, width)
                 with patch.object(
                     eagle_post_verify_graphs, "eagle_sample", sample(gather)
@@ -313,8 +317,8 @@ class TestPostVerifyGraphs(CustomTestCase):
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
         ):
-            for vocab_shard, num_buffers in ((shard, 3), (None, 2)):
-                slot.vocab_shard, slot.sampled_vocab = vocab_shard, sampled_vocab
+            for logits_layout, num_buffers in ((sharded, 3), (None, 2)):
+                slot.logits_layout, slot.sampled_vocab = logits_layout, sampled_vocab
                 self.assertEqual(
                     graphs._pool_presize_bytes(slot),
                     num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN,
@@ -560,7 +564,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
-                            next_token_logits_vocab_shard=None,
+                            next_token_logits_layout=None,
                         ),
                         can_run_cuda_graph=graphed,
                     )
@@ -703,7 +707,7 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
-                            next_token_logits_vocab_shard=None,
+                            next_token_logits_layout=None,
                         ),
                         can_run_cuda_graph=True,
                     )
@@ -1094,7 +1098,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             batch, verify_input, logits = _round(bs, generator, vocab=SAMPLED_VOCAB)
             batch = _sampled(batch, generator=generator)
             logits_output = SimpleNamespace(
-                next_token_logits=logits, next_token_logits_vocab_shard=None
+                next_token_logits=logits, next_token_logits_layout=None
             )
             # eager warm-ups, then the capture of each slot
             for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
