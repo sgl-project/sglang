@@ -3,6 +3,7 @@ title: Muse Spark Open
 description: "Deploy Muse Spark Open with SGLang — launch recipes, feature compatibility, and tuning notes for GB300, B300, B200, H200, MI355X, MI455X, Intel Xeon"
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
 
 ## Deployment
