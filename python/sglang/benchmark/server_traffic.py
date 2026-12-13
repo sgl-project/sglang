@@ -512,74 +512,66 @@ async def benchmark(
     if steady_state is not None:
         print_steady_state_metrics(steady_state)
 
-    if (
-        metrics.median_ttft_ms is not None
-        and metrics.mean_itl_ms is not None
-        and metrics.output_throughput is not None
-    ):
-        result = {
-            # Arguments
-            "tag": args.tag,
-            "backend": args.backend,
-            "dataset_name": args.dataset_name,
-            "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
-            "max_concurrency": args.max_concurrency,
-            **dataset_specific_args(args),
-            # Information
-            "server_info": server_info,
-            # Results
-            "duration": benchmark_duration,
-            "completed": metrics.completed,
-            "total_input_tokens": metrics.total_input,
-            "total_input_text_tokens": metrics.total_input_text,
-            "total_input_vision_tokens": metrics.total_input_vision,
-            "total_output_tokens": metrics.total_output,
-            "total_output_tokens_retokenized": metrics.total_output_retokenized,
-            "request_throughput": metrics.request_throughput,
-            "input_throughput": metrics.input_throughput,
-            "output_throughput": metrics.output_throughput,
-            "total_throughput": metrics.total_throughput,
-            "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
-            "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
-            "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
-            "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
-            "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
-            "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
-            "mean_ttft_ms": metrics.mean_ttft_ms,
-            "median_ttft_ms": metrics.median_ttft_ms,
-            "std_ttft_ms": metrics.std_ttft_ms,
-            "p90_ttft_ms": metrics.p90_ttft_ms,
-            "p95_ttft_ms": metrics.p95_ttft_ms,
-            "p99_ttft_ms": metrics.p99_ttft_ms,
-            "mean_tpot_ms": metrics.mean_tpot_ms,
-            "median_tpot_ms": metrics.median_tpot_ms,
-            "std_tpot_ms": metrics.std_tpot_ms,
-            "p90_tpot_ms": metrics.p90_tpot_ms,
-            "p95_tpot_ms": metrics.p95_tpot_ms,
-            "p99_tpot_ms": metrics.p99_tpot_ms,
-            "mean_itl_ms": metrics.mean_itl_ms,
-            "median_itl_ms": metrics.median_itl_ms,
-            "std_itl_ms": metrics.std_itl_ms,
-            "p90_itl_ms": metrics.p90_itl_ms,
-            "p95_itl_ms": metrics.p95_itl_ms,
-            "p99_itl_ms": metrics.p99_itl_ms,
-            "concurrency": metrics.concurrency,
-            "accept_length": accept_length,
-            "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
-            "max_concurrent_requests": metrics.max_concurrent_requests,
-        }
+    result = {
+        # Arguments
+        "tag": args.tag,
+        "backend": args.backend,
+        "dataset_name": args.dataset_name,
+        "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+        "max_concurrency": args.max_concurrency,
+        **dataset_specific_args(args),
+        # Information
+        "server_info": server_info,
+        # Results
+        "duration": benchmark_duration,
+        "completed": metrics.completed,
+        "total_input_tokens": metrics.total_input,
+        "total_input_text_tokens": metrics.total_input_text,
+        "total_input_vision_tokens": metrics.total_input_vision,
+        "total_output_tokens": metrics.total_output,
+        "total_output_tokens_retokenized": metrics.total_output_retokenized,
+        "request_throughput": metrics.request_throughput,
+        "input_throughput": metrics.input_throughput,
+        "output_throughput": metrics.output_throughput,
+        "total_throughput": metrics.total_throughput,
+        "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
+        "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
+        "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
+        "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
+        "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
+        "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
+        "mean_ttft_ms": metrics.mean_ttft_ms,
+        "median_ttft_ms": metrics.median_ttft_ms,
+        "std_ttft_ms": metrics.std_ttft_ms,
+        "p90_ttft_ms": metrics.p90_ttft_ms,
+        "p95_ttft_ms": metrics.p95_ttft_ms,
+        "p99_ttft_ms": metrics.p99_ttft_ms,
+        "mean_tpot_ms": metrics.mean_tpot_ms,
+        "median_tpot_ms": metrics.median_tpot_ms,
+        "std_tpot_ms": metrics.std_tpot_ms,
+        "p90_tpot_ms": metrics.p90_tpot_ms,
+        "p95_tpot_ms": metrics.p95_tpot_ms,
+        "p99_tpot_ms": metrics.p99_tpot_ms,
+        "mean_itl_ms": metrics.mean_itl_ms,
+        "median_itl_ms": metrics.median_itl_ms,
+        "std_itl_ms": metrics.std_itl_ms,
+        "p90_itl_ms": metrics.p90_itl_ms,
+        "p95_itl_ms": metrics.p95_itl_ms,
+        "p99_itl_ms": metrics.p99_itl_ms,
+        "concurrency": metrics.concurrency,
+        "accept_length": accept_length,
+        "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
+        "max_concurrent_requests": metrics.max_concurrent_requests,
+    }
 
-        if goodput:
-            result.update(msgspec.structs.asdict(goodput))
+    if goodput:
+        result.update(msgspec.structs.asdict(goodput))
 
-        if steady_state is not None:
-            result["steady_state"] = asdict(steady_state)
+    if steady_state is not None:
+        result["steady_state"] = asdict(steady_state)
 
-        if cache_report is not None:
-            result["cache_report"] = cache_report.as_result()
-    else:
-        print(f"Error running benchmark for request rate: {args.request_rate}")
-        print("-" * 30)
+    if cache_report is not None:
+        result["cache_report"] = cache_report.as_result()
 
     # Determine output file name
     if args.output_file:
