@@ -19,7 +19,9 @@ from sglang.srt.mem_cache.kv.layout.base import (
     _check_row_alignment,
     check_physical_id_bound,
     dense_rows,
+    dense_unit_layout,
 )
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.fused_draft import DenseDraftRegion, MLADraftRegion
@@ -191,6 +193,21 @@ class MHASubPoolSpec(SubPoolSpec):
                 return replicated_token_layout(parts, self.draft_region)[0]
             parts += self.draft_region.parts(self.draft_offset_in_entry())
         return DenseEntryLayout(entry_bytes=self.entry_bytes(), parts=parts)
+
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        dtypes = {"k": self.kv_cache_dtype, "v": self.kv_cache_dtype}
+        if self.is_mxfp8:
+            dtypes.update(k_scale=torch.float8_e8m0fnu, v_scale=torch.float8_e8m0fnu)
+        return dense_unit_layout(
+            page_size=page_size,
+            entry_bytes=self.entry_bytes(),
+            target=self._target_parts(),
+            dtypes=dtypes,
+            region=self.draft_region,
+            draft_offset=(
+                0 if self.draft_region is None else self.draft_offset_in_entry()
+            ),
+        )
 
     def views(self, arena, parts=("k", "v")) -> Tuple[List[torch.Tensor], ...]:
         """Per-layer views of ``parts`` (K and V by default) over this

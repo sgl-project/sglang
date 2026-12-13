@@ -685,6 +685,8 @@ class TestFusedDraftDecision(CustomTestCase):
         # The window the runner resolved for its layers.
         cfg.sliding_window_size = resolved_window
         cfg.draft_parallel_layout = draft_parallel_layout
+        # The version of the weights the draft's loader selected.
+        cfg.draft_weights_version = "a" * 40
         cfg.is_hybrid_swa = True
         cfg.is_hybrid_swa_compress = False
         cfg.mambaish_config = None
@@ -805,6 +807,25 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
         ):
             return cfg._fused_draft_decision()
+
+    def test_a_fused_draft_is_named_by_the_weights_its_loader_selected(self):
+        """A fused draft's L3 producer is the version of the weights the
+        draft's loader selected. When the loader names none, each load names
+        its own, the same for every placement it asks for."""
+        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+
+        placement = self._decide().placement
+        self.assertIsNotNone(placement)
+        self.assertEqual(placement.source, "a" * 40)
+        loads = []
+        for _ in range(2):
+            load = kvc.KVCacheConfigurator.__new__(kvc.KVCacheConfigurator)
+            load.draft_weights_version = load._draft_load_producer = None
+            loads.append(load)
+        with self.assertLogs(kvc.logger, "WARNING"):
+            names = [load._draft_producer() for load in loads]
+        self.assertNotEqual(names[0], names[1])
+        self.assertEqual(loads[0]._draft_producer(), names[0])
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
         # The target states 128 and attends over 127. A draft window shares the

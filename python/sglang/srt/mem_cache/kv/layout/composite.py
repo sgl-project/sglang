@@ -27,6 +27,12 @@ from sglang.srt.mem_cache.kv.layout.base import (
     check_physical_id_bound,
     dense_rows,
 )
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    TOKEN_MAJOR,
+    TypeRows,
+    UnitLayout,
+)
 from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
 
 PER_TOKEN = "token"
@@ -70,6 +76,12 @@ class UnitPart(ABC):
         """Per layer, the part's data in every page, starting at byte
         ``offset`` of page 0 (page ``p`` at ``p * spec.page_bytes()``)."""
 
+    @abstractmethod
+    def unit_types(
+        self, *, offset: int, spec: "CompositeSubPoolSpec"
+    ) -> Tuple[TypeRows, ...]:
+        """The part's rows from byte ``offset`` of page 0 (`kv/layout/unit.py`)."""
+
 
 @dataclass(frozen=True, kw_only=True)
 class LayerMajorRows(UnitPart):
@@ -81,6 +93,8 @@ class LayerMajorRows(UnitPart):
     zero_on_handout: ClassVar[bool] = True
 
     row_bytes: int
+    # What a row holds: row_bytes // itemsize elements of it.
+    dtype: torch.dtype = torch.uint8
 
     @property
     def page_addressable(self) -> bool:
@@ -105,15 +119,35 @@ class LayerMajorRows(UnitPart):
             for l in range(self.layer_num)
         ]
 
+    def unit_types(self, *, offset, spec):
+        p, row = spec.page_size, self.row_bytes
+        return (
+            TypeRows(
+                part=self.name,
+                family=self.name,
+                layer_offsets=tuple(
+                    offset + l * p * row for l in range(self.layer_num)
+                ),
+                row_stride=row,
+                rows_per_page=p,
+                row_shape=(1, row // self.dtype.itemsize),
+                dtype=self.dtype,
+            ),
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class PageBlobs(UnitPart):
     """One blob per page per layer, ``bytes_per_token`` per token of the page:
-    layer ``l``'s view is ``(pages, page_size * bytes_per_token)``."""
+    layer ``l``'s view is ``(pages, page_size * bytes_per_token)``. ``rows``
+    names the row families a blob holds, as (family, bytes per token, dtype) in
+    blob order, each one region of the page's rows; none: one byte row per
+    token, named after the part."""
 
     placement: ClassVar[str] = PER_PAGE
 
     bytes_per_token: int
+    rows: Tuple[Tuple[str, int, torch.dtype], ...] = ()
 
     @property
     def page_addressable(self) -> bool:
@@ -130,6 +164,27 @@ class PageBlobs(UnitPart):
             )
             for l in range(self.layer_num)
         ]
+
+    def unit_types(self, *, offset, spec):
+        p, blob = spec.page_size, spec.page_size * self.bytes_per_token
+        rows = self.rows or ((self.name, self.bytes_per_token, torch.uint8),)
+        types, start = [], 0
+        for family, row, dtype in rows:
+            types.append(
+                TypeRows(
+                    part=self.name,
+                    family=family,
+                    layer_offsets=tuple(
+                        offset + l * blob + start for l in range(self.layer_num)
+                    ),
+                    row_stride=row,
+                    rows_per_page=p,
+                    row_shape=(row // dtype.itemsize,),
+                    dtype=dtype,
+                )
+            )
+            start += p * row
+        return tuple(types)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -163,6 +218,21 @@ class TokenRows(UnitPart):
             )
             for l in range(self.layer_num)
         ]
+
+    def unit_types(self, *, offset, spec):
+        return (
+            TypeRows(
+                part=self.name,
+                family=self.name,
+                layer_offsets=tuple(
+                    offset + l * self.row_bytes for l in range(self.layer_num)
+                ),
+                row_stride=spec.token_bytes(),
+                rows_per_page=spec.page_size,
+                row_shape=(1, self.row_bytes),
+                dtype=torch.uint8,
+            ),
+        )
 
 
 @runtime_checkable
@@ -254,6 +324,21 @@ class CompositeSubPoolSpec(SubPoolSpec):
             if part.name == name:
                 return part
         raise KeyError(f"sub-pool {self.name!r} holds no part {name!r}")
+
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        assert page_size == self.page_size, (page_size, self.page_size)
+        offsets = self.offsets()
+        return UnitLayout(
+            # Only parts inside each token entry: plain token entries.
+            strategy=TOKEN_MAJOR if self.uniform() else LAYER_MAJOR,
+            page_size=page_size,
+            page_bytes=self.page_bytes(),
+            types=tuple(
+                rows
+                for part in self.parts
+                for rows in part.unit_types(offset=offsets[part.name], spec=self)
+            ),
+        )
 
     def part_views(self, arena, name: str) -> List[torch.Tensor]:
         """Per layer, part ``name``'s data over this sub-pool's band of
