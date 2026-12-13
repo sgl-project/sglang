@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
@@ -138,7 +139,8 @@ def _kv_event_from_tagged(
         )
         seed = (
             kv_event_namespace_seed(extra_key=event[8], cache_salt=None)
-            if not dynamo_format and lora_name is not None
+            if not dynamo_format
+            and (lora_name is not None or _is_bidir_extra_key(event[8]))
             else None
         )
         parent = event[2]
@@ -170,7 +172,8 @@ def _kv_event_from_tagged(
     if tag == "block_removed":
         seed = (
             kv_event_namespace_seed(extra_key=event[3], cache_salt=None)
-            if not dynamo_format and lora_names.get(event[3]) is not None
+            if not dynamo_format
+            and (lora_names.get(event[3]) is not None or _is_bidir_extra_key(event[3]))
             else None
         )
         return BlockRemoved(
