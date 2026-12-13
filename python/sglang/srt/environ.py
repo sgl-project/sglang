@@ -3092,6 +3092,15 @@ class Envs:
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
     # Tokens per program of that launch (2 is best on VR).
     SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(2)
+    # Decode / target verify (Ergo, SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV): the q/k norm +
+    # RoPE + K/V store as the token-major launch above instead of one 4-warp program
+    # per head row, from this many token rows up (0 = off; one KV head per rank).
+    # Bit-identical. VR L0: the per-row launch is latency-bound once its programs
+    # need several waves, 3.34 -> 2.27 us at 208 rows, 5.82 -> 2.42 at 512, 10.70 ->
+    # 3.05 at 1008; at <= 144 rows both are ~2 us.
+    SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS = EnvInt(0)
+    # Tokens per program of that launch (1 best on VR up to ~900 rows, 2 above).
+    SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS = EnvInt(1)
     SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
     # Ergo-1 TP8 on VR (sm_107), wqkv (and the DSpark draft's qkv, same shape) at 33
     # to SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M decode / verify rows: the cluster

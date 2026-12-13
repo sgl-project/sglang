@@ -266,6 +266,14 @@ if _PREFILL_QK_ROPE_KV not in (0, 5):
         f"SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV={_PREFILL_QK_ROPE_KV}: expected 0 or 5"
     )
 _PREFILL_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS.get())
+# SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS: decode / target verify from this many
+# token rows up, the SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV launch as that token-major
+# kernel (_ROWS tokens a program; one KV head per rank) instead of one program per
+# head row. Bit-identical.
+_VERIFY_QK_ROPE_KV_MIN_ROWS = max(
+    0, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS.get()
+)
+_VERIFY_QK_ROPE_KV_ROWS = max(1, envs.SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS.get())
 
 
 class ErgoAttention(nn.Module):
@@ -372,6 +380,36 @@ class ErgoAttention(nn.Module):
         if target is None or qkv.dtype != torch.bfloat16:
             return None
         rope, qn = self.rotary_emb, self.q_norm
+        qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
+        if (
+            _VERIFY_QK_ROPE_KV_MIN_ROWS
+            and qkv.shape[0] >= _VERIFY_QK_ROPE_KV_MIN_ROWS
+            and self.head_dim == 128
+            and kvs == self.head_dim
+            and (qs // self.head_dim) & (qs // self.head_dim - 1) == 0
+            and target.k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        ):
+            from sglang.kernels.ops.layernorm.fused_qk_rope_kv_rows import (
+                fused_qk_rope_kv_rows,
+            )
+
+            return fused_qk_rope_kv_rows(
+                qkv,
+                qn.weight,
+                self.k_norm.weight,
+                qn.eps,
+                q_size=qs,
+                k_size=kvs,
+                head_dim=self.head_dim,
+                k_cache=target.k_cache,
+                v_cache=target.v_cache,
+                cache_loc=target.cache_loc,
+                k_scale=target.k_scale,
+                v_scale=target.v_scale,
+                positions=positions if rope is not None else None,
+                cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+                rows=_VERIFY_QK_ROPE_KV_ROWS,
+            )
         return fused_qk_rmsnorm_rope_kv_from_qkv(
             qkv,
             qn.weight,
