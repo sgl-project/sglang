@@ -3080,56 +3080,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._cached_output_gate: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
-            _orig_o_proj_forward = self.o_proj.forward
-
-            def _gated_o_proj_forward(x, *args, **kwargs):
-                gate_input = self._gate_hidden_states
-                self._gate_hidden_states = None
-                cached_gate = self._cached_output_gate
-                self._cached_output_gate = None
-                if (
-                    gate_input is not None or cached_gate is not None
-                ) and not isinstance(x, tuple):
-                    gate = (
-                        cached_gate
-                        if cached_gate is not None
-                        else self._compute_output_gate(gate_input)
-                    )
-                    from sglang.kernels.ops.elementwise import mla_output_gate
-
-                    if mla_output_gate.covered(x, gate):
-                        # One kernel for x * sigmoid(gate); double rounding
-                        # matches the unfused pair bit-for-bit.
-                        x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
-                    else:
-                        x = x * torch.sigmoid(gate)
-                elif self._gate_pending_stream is not None:
-                    # Even a skipped gate must close its capture branch.
-                    torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
-                    self._gate_pending_stream = None
-                if self._return_pre_o_proj:
-                    # forward_pre_o_proj() sets _return_pre_o_proj. Skipping
-                    # o_proj hands its GEMM and its attention-TP reduction to
-                    # the caller. The MLA cores only unpack a 2-tuple from it.
-                    if isinstance(x, tuple):
-                        # A quantized o_proj makes the core quantize its input,
-                        # and the gate above is skipped along with it.
-                        raise RuntimeError(
-                            f"forward_pre_o_proj: layer {self.layer_id} has a "
-                            "quantized o_proj input, so there is no gated bf16 "
-                            "output to hand back"
-                        )
-                    if self._pre_o_proj_out is not None:
-                        raise RuntimeError(
-                            f"forward_pre_o_proj: layer {self.layer_id} reached "
-                            "o_proj twice in one attention forward; the second "
-                            "output would overwrite the first"
-                        )
-                    self._pre_o_proj_out = x
-                    return x, None
-                return _orig_o_proj_forward(x, *args, **kwargs)
-
-            self.o_proj.forward = _gated_o_proj_forward
+            self._orig_o_proj_forward = self.o_proj.forward
+            self.o_proj.forward = self._gated_o_proj_forward
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
         if dense_dwdp is not None and dense_dwdp.mla is not None:
@@ -3144,6 +3096,53 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             if self.indexer is not None:
                 mla_projs.append(("indexer.wq_b", "replicated", self.indexer.wq_b))
             dense_dwdp.mla.register(layer_idx, owner=self, projs=mla_projs)
+
+    def _gated_o_proj_forward(self, x, *args, **kwargs):
+        gate_input = self._gate_hidden_states
+        self._gate_hidden_states = None
+        cached_gate = self._cached_output_gate
+        self._cached_output_gate = None
+        if (gate_input is not None or cached_gate is not None) and not isinstance(
+            x, tuple
+        ):
+            gate = (
+                cached_gate
+                if cached_gate is not None
+                else self._compute_output_gate(gate_input)
+            )
+            from sglang.kernels.ops.elementwise import mla_output_gate
+
+            if mla_output_gate.covered(x, gate):
+                # One kernel for x * sigmoid(gate); double rounding
+                # matches the unfused pair bit-for-bit.
+                x = mla_output_gate.kimi_k3_mla_output_gate(x, gate)
+            else:
+                x = x * torch.sigmoid(gate)
+        elif self._gate_pending_stream is not None:
+            # Even a skipped gate must close its capture branch.
+            torch.cuda.current_stream().wait_stream(self._gate_pending_stream)
+            self._gate_pending_stream = None
+        if self._return_pre_o_proj:
+            # forward_pre_o_proj() sets _return_pre_o_proj. Skipping
+            # o_proj hands its GEMM and its attention-TP reduction to
+            # the caller. The MLA cores only unpack a 2-tuple from it.
+            if isinstance(x, tuple):
+                # A quantized o_proj makes the core quantize its input,
+                # and the gate above is skipped along with it.
+                raise RuntimeError(
+                    f"forward_pre_o_proj: layer {self.layer_id} has a "
+                    "quantized o_proj input, so there is no gated bf16 "
+                    "output to hand back"
+                )
+            if self._pre_o_proj_out is not None:
+                raise RuntimeError(
+                    f"forward_pre_o_proj: layer {self.layer_id} reached "
+                    "o_proj twice in one attention forward; the second "
+                    "output would overwrite the first"
+                )
+            self._pre_o_proj_out = x
+            return x, None
+        return self._orig_o_proj_forward(x, *args, **kwargs)
 
     @staticmethod
     def _split_kv_b_weight_loader(param, loaded_weight) -> None:

@@ -496,8 +496,8 @@ class TestMlaValueProjectionRequest(CustomTestCase):
 
 class TestDeclinedGateIsCachedNotRecomputed(CustomTestCase):
     def test_declined_gate_is_cached_once_and_g_proj_runs_once(self):
-        """A gate the absorb cannot take (fp32 here) is kept on the layer, so the
-        fallback o_proj wrapper reuses it instead of running g_proj a second time."""
+        """A gate the absorb cannot take (fp32 here) is kept on the layer, and the real
+        o_proj wrapper applies it once without running g_proj again."""
         from sglang.srt.models import kimi_k3
         from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
         from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
@@ -538,6 +538,16 @@ class TestDeclinedGateIsCachedNotRecomputed(CustomTestCase):
         self.assertEqual(proj.calls, 1)
         self.assertIsNotNone(attn._cached_output_gate)
         self.assertEqual(attn._cached_output_gate.dtype, torch.float32)
+
+        cached = attn._cached_output_gate
+        x = torch.randn(tokens, heads * v_dim).bfloat16()
+        attn._return_pre_o_proj = False
+        attn._orig_o_proj_forward = lambda value, *args, **kwargs: value
+        out = attn._gated_o_proj_forward(x)
+        torch.testing.assert_close(out, x * torch.sigmoid(cached))
+        self.assertEqual(proj.calls, 1)
+        self.assertIsNone(attn._cached_output_gate)
+        self.assertIsNone(attn._gate_hidden_states)
 
 
 class TestOutputGateStreamJoin(CustomTestCase):
