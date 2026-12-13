@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from typing import Iterable
 
@@ -15,6 +16,11 @@ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_n
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.ergo_router_gemv import (
+    router_gemv,
+    router_gemv_covered,
+    router_gemv_token_bucket,
+)
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -38,6 +44,20 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_parallel
 
+logger = logging.getLogger(__name__)
+
+# SGLANG_OPT_ERGO_ROUTER_GEMV (+ _FLAT): decode-size router logits with the JIT GEMV.
+_ROUTER_GEMV = (
+    envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get()
+    and envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT.get()
+)
+if envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get() and not _ROUTER_GEMV:
+    logger.warning(
+        "SGLANG_OPT_ERGO_ROUTER_GEMV needs SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT=1 (the "
+        "clustered build is not in this tree); keeping the bf16 router GEMM"
+    )
+_ROUTER_GEMV_SLICES_PER_CTA = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA.get()
+_ROUTER_GEMV_STAGE_W = envs.SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W.get()
 # SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: the indexed route finalize reads the dispatcher's
 # expert ids as they are and may write into the all-reduce EP buffer.
 _FUSED_MOE_FINALIZE = envs.SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE.get()
@@ -471,9 +491,23 @@ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
 
 
 def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
-    # fp32 logits of the bf16 rows and the bf16 gate as a bf16 GEMM with fp32 output:
-    # bf16 x bf16 products are exact in fp32, so this matches the trainer's fp32
-    # routing (and an fp32 GEMM) up to the order of the fp32 sums.
+    # fp32 logits of the bf16 rows and the bf16 gate: bf16 x bf16 products are exact
+    # in fp32, so both paths match the trainer's fp32 routing (and an fp32 GEMM) up to
+    # the order of the fp32 sums. Decode-size batches take the JIT GEMV
+    # (SGLANG_OPT_ERGO_ROUTER_GEMV), the rest a bf16 GEMM with fp32 output.
+    if (
+        _ROUTER_GEMV
+        and x.is_cuda
+        and x.dtype == gate_kernel.dtype == torch.bfloat16
+        and router_gemv_covered(*x.shape, gate_kernel.shape[0])
+    ):
+        return router_gemv(
+            x.contiguous(),
+            gate_kernel,
+            max_tokens=router_gemv_token_bucket(x.shape[0]),
+            slices_per_cta=_ROUTER_GEMV_SLICES_PER_CTA,
+            stage_weights=_ROUTER_GEMV_STAGE_W,
+        )
     return linear_bf16_fp32(x, gate_kernel)
 
 

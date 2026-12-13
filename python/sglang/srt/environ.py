@@ -2808,6 +2808,26 @@ class Envs:
     # The sigmoid router masks the padded rows (ids -1, weights 0) itself when the
     # one-warp / Triton router serves it, instead of a separate mask launch after it.
     SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
+    # Ergo MoE router logits of at most 64 rows (decode, target verify) from the bf16
+    # router weights with one JIT GEMV launch (exact products, fp32 sums in a fixed
+    # order) instead of the cuBLAS bf16 GEMM with fp32 output. Logits differ from the
+    # GEMM's in fp32 summation order only. Needs SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT: the
+    # clustered build is not in this tree, so without it the GEMM stays.
+    SGLANG_OPT_ERGO_ROUTER_GEMV = EnvBool(False)
+    # With SGLANG_OPT_ERGO_ROUTER_GEMV: the router GEMV without a thread block cluster
+    # (per-CTA partials in a global workspace, the last CTA of an expert tile sums them
+    # in slice order) and with shared memory sized for the smallest 8/16/32/64-row
+    # bucket that holds the batch. The CTAs fit beside other kernels' CTAs, which the
+    # side-stream router needs.
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT = EnvBool(False)
+    # K slices (of 16) per CTA of that build: 1 = 128 CTAs at 256 experts, 4 = 32 CTAs
+    # that each load 4x the weights (same logits). Fewer CTAs leave more SMs to the
+    # kernels the side-stream router runs beside.
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA = EnvInt(1)
+    # That build copies each CTA's weight slab to shared memory with 16-byte cp.async
+    # before the PDL wait instead of loading the WMMA fragments from global memory
+    # (same fragments, same logits).
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W = EnvBool(False)
     # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
     # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
     # only the token's local routes, and with the shared expert's partial sums reduced
