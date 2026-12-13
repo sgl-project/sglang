@@ -494,5 +494,22 @@ def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
     assert not (kv[2] == 0x5A).all() and not (kv[7] == 0x5A).all()
 
 
+def test_fp8_ds_mla_rejects_mismatched_nope_and_rope_rows():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    kv = torch.zeros((4, 1, 656), dtype=torch.uint8, device="cuda")
+    loc = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="must match and cover"):
+        set_mla_kv_buffer_fp8_ds_mla_triton(
+            kv,
+            loc,
+            torch.zeros((2, 512), dtype=torch.bfloat16, device="cuda"),
+            torch.zeros((1, 64), dtype=torch.bfloat16, device="cuda"),
+            scale_ue8m0=False,
+            dcp_world_size=1,
+            dcp_rank=0,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

@@ -85,10 +85,13 @@ def store_fp4_index_k(
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
     out_loc = forward_batch.out_cache_loc
+    # reserved slot 0 is padding on every rank; localizing first would turn it into row 0
+    padding = out_loc <= 0
     if dcp_size > 1:
         out_loc = dcp_local_store_loc(
             forward_batch, layer_id, out_loc, dcp_size, dcp_rank
         )
+    out_loc = torch.where(padding, -1, out_loc)
     fp4_index_hip.store_fp4_index_k(
         key, *pool.get_index_k_fp4_buffers(layer_id), out_loc.contiguous()
     )

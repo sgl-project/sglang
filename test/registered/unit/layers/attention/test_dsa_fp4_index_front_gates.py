@@ -135,6 +135,40 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                     )
                 self.assertEqual(caught.exception.args, (expect_backend_store,))
 
+    def test_unfused_index_k_store_never_writes_the_reserved_padding_slot(self):
+        """Global slot 0 is padding on every DCP rank; its localized row 0 must not be written."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        pool = SimpleNamespace(get_index_k_fp4_buffers=lambda layer_id: ("p", "s"))
+        batch = SimpleNamespace(
+            out_cache_loc=torch.tensor([0, 0, 5, 8, 4], dtype=torch.int64)
+        )
+        for dcp_size, dcp_rank, expected in (
+            (1, 0, [-1, -1, 5, 8, 4]),
+            (4, 0, [-1, -1, -1, 2, 1]),
+            (4, 1, [-1, -1, 1, -1, -1]),
+        ):
+            stored = []
+            with (
+                patch.object(
+                    dsa_indexer_hip,
+                    "dcp_local_store_loc",
+                    lambda fb, lid, loc, n, r: dsa_indexer_hip._localize_store_loc(
+                        loc, n, r
+                    ),
+                ),
+                patch.object(
+                    fp4_index_hip,
+                    "store_fp4_index_k",
+                    lambda key, payload, scale, loc: stored.append(loc.tolist()),
+                ),
+            ):
+                dsa_indexer_hip.store_fp4_index_k(
+                    batch, pool, 0, None, dcp_size, dcp_rank
+                )
+            self.assertEqual(stored, [expected], (dcp_size, dcp_rank))
+
     def test_excludes_layer_split_pool_direct_and_wrapped(self):
         """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
         HybridLinearKVPool, plain LayerNorm (requires Fp32LayerNormHip), and head
@@ -226,27 +260,13 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 )
 
     def test_fused_mla_store_rejects_mismatched_rows_and_external_write_opt_out(self):
-        """Mismatched NoPE/RoPE row counts raise ValueError and HiSparse-like pools opt out of external write."""
+        """Mismatched NoPE/RoPE rows raise ValueError in the front args and HiSparse-like pools opt out of external write."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
-        from sglang.kernels.ops.kvcache.mla_buffer import (
-            set_mla_kv_buffer_fp8_ds_mla_triton,
-        )
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
         from sglang.srt.runtime_context import get_parallel
 
         kv_buf = torch.zeros(4, 656, dtype=torch.uint8)
-        loc = torch.tensor([0, 1], dtype=torch.int64)
-        with self.assertRaises(ValueError):
-            set_mla_kv_buffer_fp8_ds_mla_triton(
-                kv_buf,
-                loc,
-                torch.zeros(2, 512, dtype=torch.bfloat16),
-                torch.zeros(1, 64, dtype=torch.bfloat16),
-                scale_ue8m0=False,
-                dcp_world_size=1,
-                dcp_rank=0,
-            )
         with self.assertRaisesRegex(ValueError, "indexer device"):
             fp4_index_hip._front_mla_args(
                 torch.zeros(2, 128, dtype=torch.bfloat16),

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
@@ -63,7 +63,6 @@ _TRITON_KERNELS = [
     ("cache_move", "set_kv_buffer_prefix_valid_tiled"),
     ("cache_move", "copy_all_layer_kv_cache_tiled"),
     ("mla_buffer", "set_mla_kv_buffer_triton"),
-    ("mla_buffer", "set_mla_kv_buffer_fp8_ds_mla_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
@@ -77,6 +76,17 @@ for _mod, _fn in _TRITON_KERNELS:
         )
     )
 del _mod, _fn
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.set_mla_kv_buffer_fp8_ds_mla_triton",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.kvcache.mla_buffer:set_mla_kv_buffer_fp8_ds_mla_triton"
+        ),
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
 
 register_kernel(
     KernelSpec(
