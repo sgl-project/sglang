@@ -24,6 +24,8 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get())
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get(), 16)
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get(), 0)
+        self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get())
 
 
 def _mode(decode=False, verify=False):

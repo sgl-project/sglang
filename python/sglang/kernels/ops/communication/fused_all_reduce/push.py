@@ -551,6 +551,13 @@ def topk_sum_all_reduce_sandwich_norm(
 # Ergo (SGLANG_OPT_ERGO_AR_NORM_FUSION)
 
 
+def _ergo_push_args(trigger_after_push: bool, two_shot: bool) -> tuple:
+    """The Ergo boundaries' template arguments after PDL: ``kTriggerAfterPush`` and, for the 2-shot push only,
+    ``kTwoShot`` (the 1-shot instantiation keeps its default). With ``two_shot``, ``trigger_after_push`` releases the
+    dependent grid after the first (partial -> owner) push."""
+    return (trigger_after_push, True) if two_shot else (trigger_after_push,)
+
+
 def all_reduce_ergo_norm_residual_norm(
     comm: Communicator,
     partial: torch.Tensor,
@@ -562,12 +569,15 @@ def all_reduce_ergo_norm_residual_norm(
     next_norm_weight: torch.Tensor,
     eps: float,
     cluster_size: int,
+    trigger_after_push: bool = False,
     two_shot: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``ergo_norm_residual_norm(allreduce(partial), residual, ...)``: ``partial
     [T, H]`` bf16, ``residual [T, H]`` fp32, the weights and coefficients fp32
     ``[H]``. Multicast push when the plane has a multicast VA; ``two_shot``: the
     unicast 2-shot push (the row's owner sums and returns the bf16 sum).
+    ``trigger_after_push``: the PDL trigger right after the (first) push instead
+    of after the epilogue.
 
     :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
     """
@@ -581,8 +591,7 @@ def all_reduce_ergo_norm_residual_norm(
         comm.world_size,
         partial.shape[1],
         cluster_size,
-        # the 1-shot instantiation takes no kTwoShot argument (its default)
-        *((True,) if two_shot else ()),
+        *_ergo_push_args(trigger_after_push, two_shot),
     ).run(
         comm,
         partial,
@@ -611,12 +620,13 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
     next_norm_weight: torch.Tensor,
     eps: float,
     cluster_size: int,
+    trigger_after_push: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``ergo_moe_out_norm_residual_norm(allreduce(shared), allreduce(routed),
     residual, ...)`` with one AR row of ``2 * H`` per token (no pack kernel):
     ``shared``/``routed [T, H]`` bf16 partials, ``residual [T, H]`` fp32.
     ``H / 8 / cluster_size`` must be whole warps (the AR row runs twice as many
-    threads).
+    threads). ``trigger_after_push`` as in :func:`all_reduce_ergo_norm_residual_norm`.
 
     :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
     """
@@ -630,6 +640,7 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
         comm.world_size,
         shared.shape[1],
         cluster_size,
+        trigger_after_push,
     ).run(
         comm,
         shared,

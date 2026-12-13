@@ -2213,6 +2213,15 @@ class Envs:
     # the bf16 sum, so every rank runs the norms on the 1-shot kernel's bits (only the
     # sign of exact zeros may differ, the -0 Lamport remap). Unicast only.
     SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN = EnvInt(0)
+    # PDL trigger point of the fused boundaries: True triggers the dependent launch
+    # right after the push (before the poll and the norms) instead of at the end
+    # (1-shot launches; the 2-shot ones take the knob below).
+    SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH = EnvBool(False)
+    # The 2-shot boundaries' PDL trigger right after their first push (partial -> row
+    # owner) instead of after the epilogue, so the next GEMM stages its prologue under
+    # the exchange. The dependent still waits for the whole grid
+    # (griddepcontrol.wait), so only the overlap changes.
+    SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

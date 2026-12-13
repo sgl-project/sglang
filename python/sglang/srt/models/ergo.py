@@ -127,6 +127,12 @@ _AR_NORM_MAX_TOKENS = max(
 )
 # The attention boundary's 2-shot push from these many rows up (0 = never).
 _AR_NORM_TWO_SHOT_ATTN = envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get()
+# The boundaries' PDL trigger right after their (first) push: 1-shot and 2-shot
+# launches (SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH / ..._TWO_SHOT_TRIGGER_AFTER_PUSH).
+_AR_NORM_TRIGGER = envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get()
+_AR_NORM_TWO_SHOT_TRIGGER = (
+    envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get()
+)
 
 
 def _ar_norm_cluster(hidden_size: int) -> int:
@@ -170,13 +176,16 @@ def _request_ar_norm_workspace(hidden_size: int):
         return None
     logger.info(
         "Ergo all-reduce + norm fusion on (SGLANG_OPT_ERGO_AR_NORM_FUSION): tp=%d, "
-        "cluster=%d, multicast=%s, slot=%d B, max_tokens=%d, two_shot_min_rows attn=%d",
+        "cluster=%d, multicast=%s, trigger_after_push=%s, slot=%d B, max_tokens=%d, "
+        "two_shot_min_rows attn=%d, two_shot_trigger_after_push=%s",
         lease.world_size,
         cluster,
         lease.has_multicast,
+        _AR_NORM_TRIGGER,
         lease.request.push_slot_bytes,
         _AR_NORM_MAX_TOKENS,
         _AR_NORM_TWO_SHOT_ATTN,
+        _AR_NORM_TWO_SHOT_TRIGGER,
     )
     return lease
 
@@ -559,6 +568,7 @@ class ErgoBlock(nn.Module):
             next_norm_weight=next_norm.weight,
             eps=fn.eps,
             cluster_size=_ar_norm_cluster(shared.shape[1]),
+            trigger_after_push=_AR_NORM_TRIGGER,
         )
 
 
@@ -1422,6 +1432,7 @@ def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
         next_norm_weight=nn_.weight,
         eps=bn.eps,
         cluster_size=_ar_norm_cluster(partial.shape[1]),
+        trigger_after_push=_AR_NORM_TWO_SHOT_TRIGGER if two_shot else _AR_NORM_TRIGGER,
         two_shot=two_shot,
     )
 

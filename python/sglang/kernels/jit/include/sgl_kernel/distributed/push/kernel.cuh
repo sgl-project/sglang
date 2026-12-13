@@ -87,8 +87,9 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
 }
 
-// The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue.
-// Its rows exceed one wave, so it keeps the default launch bounds.
+// The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue, or
+// with kTriggerAfterPush right after the first (partial -> owner) push. Its rows exceed one wave, so it keeps the
+// default launch bounds.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
@@ -116,6 +117,7 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   const auto port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(p.rank)};
   const auto partial = PrologueT{p.prologue, row, col, vid}.load();
   port.store(owner, vid, partial);
+  if constexpr (kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
   // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the -0
@@ -134,7 +136,7 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   }
 
   epilogue.store(x, smem);
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   if (is_owner) {

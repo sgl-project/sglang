@@ -61,9 +61,18 @@ ErgoBoundaryParams make_params(
 
 }  // namespace ergo_detail
 
-// Attention boundary: `partial [T, H]` bf16 is this rank's o_proj output. kTwoShot (SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_
-// MIN_ROWS_ATTN): the unicast 2-shot push (`fused_all_reduce_2shot`; the PDL trigger after the epilogue).
-template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot = false>
+// Attention boundary: `partial [T, H]` bf16 is this rank's o_proj output. kTriggerAfterPush
+// (SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH): the PDL trigger right after the push instead of after the epilogue.
+// kTwoShot (SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN): the unicast 2-shot push (`fused_all_reduce_2shot`; the
+// PDL trigger after the epilogue, or with kTriggerAfterPush, here SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH,
+// after its first push).
+template <
+    uint32_t kWorldSize,
+    uint32_t kHiddenSize,
+    uint32_t kClusterSize,
+    bool kUsePDL,
+    bool kTriggerAfterPush,
+    bool kTwoShot = false>
 void all_reduce_ergo_norm_residual_norm(
     CommunicatorRef comm,
     TensorView partial,
@@ -90,18 +99,20 @@ void all_reduce_ergo_norm_residual_norm(
       residual_coefficient,
       next_norm_weight,
       eps);
+  constexpr uint32_t kTrigger = kTriggerAfterPush ? TRIGGER_AFTER_PUSH : EMPTY_FLAG;
   if constexpr (kTwoShot) {
     using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/true>;
-    Launcher::template launch<EMPTY_FLAG, Pro, Epi>(comm, shape, pro, epi);
+    Launcher::template launch<kTrigger, Pro, Epi>(comm, shape, pro, epi);
   } else {
     using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
-    Launcher::template launch_multicast_if_available<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
+    Launcher::template launch_multicast_if_available<ONE_WAVE | kTrigger, Pro, Epi>(comm, shape, pro, epi);
   }
 }
 
 // MoE boundary: `shared [T, H]` and `routed [T, H]` bf16 are this rank's shared-expert and routed-expert partials;
-// the AR row is `2 * H` wide (`ErgoPackLayout`), so the launch runs at hidden `2 * H` (1-shot).
-template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL>
+// the AR row is `2 * H` wide (`ErgoPackLayout`), so the launch runs at hidden `2 * H` (1-shot). kTriggerAfterPush as in
+// the attention boundary.
+template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTriggerAfterPush>
 void ergo_moe_out_all_reduce_norm_residual_norm(
     CommunicatorRef comm,
     TensorView shared,
@@ -132,7 +143,8 @@ void ergo_moe_out_all_reduce_norm_residual_norm(
       residual_coefficient,
       next_norm_weight,
       eps);
-  Launcher::template launch_multicast_if_available<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
+  constexpr uint32_t kFlags = ONE_WAVE | (kTriggerAfterPush ? TRIGGER_AFTER_PUSH : EMPTY_FLAG);
+  Launcher::template launch_multicast_if_available<kFlags, Pro, Epi>(comm, shape, pro, epi);
 }
 
 }  // namespace sglang::host::distributed::push
