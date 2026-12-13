@@ -75,7 +75,7 @@ Nemotron Decision supports a strict subset of SGLang's serving features because 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Attention layout and packing</td>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Requests select the layout through <code>read_kwargs.decision_attention_layout</code>. Omitted options use the checkpoint/server default, or <code>state_sees_own_question</code> if none is set. Packed reads (<code>state_sees_no_questions</code>) need <a href="https://github.com/sgl-project/sglang/pull/51732">#51732</a>. Unknown options and unsupported layouts return HTTP 400.</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Requests select the layout through <code>read_kwargs.decision_attention_layout</code>. Omitted options use the checkpoint/server default, or <code>state_sees_own_question</code> if none is set. Packed reads (<code>state_sees_no_questions</code>) share the state, require <code>state_end_token_id</code>, and can change probabilities. Unknown options and unsupported layouts return HTTP 400.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Hardware and quantization</td>
@@ -211,3 +211,48 @@ Captured on one H100. Probabilities can vary with hardware and numerical backend
 ```
 
 </Accordion>
+
+## 4. LoRA adapters
+
+Start the server with an adapter directory:
+
+```bash Command
+sglang serve \
+  --model-path nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 \
+  --lora-paths task=/path/to/adapter
+```
+
+The server reads the adapter rank and target modules from `adapter_config.json`. Base and adapter requests can share the server. In either Python example above, set `"model"` to `"nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16:task"` to use the adapter. Omit `:task` to use the base weights.
+
+Adapters can change the answer probabilities and selected answer. Validate your adapter on examples from its intended task before using its scores.
+
+## 5. Shared-state packing
+
+Set `read_kwargs.decision_attention_layout` on either API to choose the layout
+for each request. No extra launch flag is needed when the checkpoint has a
+`state_end_token_id` and the CUDA server uses FP16 or BF16 activations. Online FP8
+and NVFP4 weights also use BF16 activations.
+
+Add this field to either request example above:
+
+```json
+"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}
+```
+
+State tokens attend only to the state; each question attends to the state and
+its own tokens, at the positions it has in a separate prompt. This also applies
+to a single-question packed request. Packing can change answers and
+probabilities because the state cannot attend to the question.
+
+Use `state_sees_own_question` for independent bidirectional reads instead.
+Requests that omit the setting, or send empty `read_kwargs`, use the checkpoint's
+`decision_attention_layout`, or `state_sees_own_question` if it is absent. A
+server override can change that default. Unknown options, unsupported layouts,
+and packed requests on a server that cannot pack return HTTP 400.
+
+The same `model:adapter` selection works with either layout on one server.
+The server splits packed groups when needed to fit the complete-read token
+budget. Input-token usage counts the tokens actually read. Packed reads run
+eagerly; separate reads keep their default graph behavior.
+`return_prompt_token_ids` is unavailable for packed requests because token IDs
+alone do not describe the attention mask.

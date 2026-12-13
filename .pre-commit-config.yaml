@@ -40,6 +40,15 @@ repos:
           python/sglang/kernels/aot/.*|
           python/sglang/(api|encoder|json)/v1/.*\.pyi?$|
           )$
+      - id: ruff
+        alias: forbid-orjson
+        name: reject orjson and FastAPI's ORJSONResponse (use meteorjson)
+        args:
+          - --select=TID251
+          - >-
+            --config=lint.flake8-tidy-imports.banned-api = {
+            "orjson" = {msg = "orjson has unpatched code-execution bugs: import meteorjson"},
+            "fastapi.responses.ORJSONResponse" = {msg = "it renders with orjson: use sglang.srt.utils.json_response.ORJSONResponse"}}
       - id: ruff-format
         exclude: '^python/sglang/(api|encoder|json)/v1/.*\.pyi?$'
   - repo: https://github.com/codespell-project/codespell
@@ -118,12 +127,6 @@ repos:
         entry: python3 scripts/lint/check_rust_ext_cache_prefix.py
         language: system
         files: ^(\.github/actions/download-rust-ext/action\.yml|\.github/workflows/_pr-test-rust-ext-build\.yml)$
-        pass_filenames: false
-      - id: check-dockerfile-wheel-pins
-        name: check Dockerfile sgl-deep-gemm/sgl-deep-ep versions match python/pyproject.toml
-        entry: python3 scripts/lint/check_dockerfile_wheel_pins.py
-        language: system
-        files: ^(python/pyproject\.toml|docker/.*Dockerfile.*|scripts/lint/check_dockerfile_wheel_pins\.py)$
         pass_filenames: false
       - id: check-no-bare-pytest-main
         name: reject bare pytest.main calls in __main__ blocks

@@ -71,202 +71,40 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 ## Agentic Long-Context Deployment
 
-Agentic workloads, such as coding agents and other multi-turn, tool-using assistants, send long prompts whose prefixes grow and repeat from turn to turn. Serving them well depends on reusing the KV cache across turns, offloading it beyond GPU memory, and keeping each session on the workers that already hold its prefix. This section gives complete launch commands for such deployments, each benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) and linked to the run that measured it. Pick a hardware platform, checkpoint, deployment shape, concurrency, KV cache offloading mechanism and router to get every process of the deployment as a raw command, one tab per process in launch order.
+Agentic workloads reuse long prompt prefixes across turns. Select hardware, checkpoint, deployment shape, and concurrency to see the linked [InferenceX](https://inferencex.semianalysis.com/) run and copyable commands in process launch order.
 
-- **Router.** Each configuration was submitted behind one front door: Dynamo (`dynamo.frontend` with `dynamo.sglang` workers) or SGLang (`sglang.launch_server`, behind a router when there are several workers or DP-attention ranks).
-- **KV offload.** Choose among these KV cache offloading mechanisms: none (GPU KV only), HiCache (host DRAM), or a Mooncake store attached through the external linker. The Mooncake option needs an image whose SGLang build includes `--enable-unified-cache-external-linker`.
-- **Container image.** Run the commands inside the image listed for each configuration. Several are SGLang nightly images, so flag names follow that image.
+- **Router.** Choose SGLang or Dynamo where available.
+- **KV offload.** Keep KV on the GPU or offload it to host RAM with HiCache or to an external store with Mooncake. Mooncake requires `--enable-unified-cache-external-linker` support.
+- **Container image.** Use the listed image; some flags are build-specific.
 
 import { AgentX } from "/src/snippets/_agentx.jsx";
 import { agentx } from "/src/snippets/agentx/Qwen/qwen3.8-flash-next.jsx";
+import { agentxMi355x } from "/src/snippets/agentx/Qwen/qwen3.8-flash-next-mi355x.jsx";
 
-<AgentX data={agentx} />
+<AgentX data={[agentx, agentxMi355x]} />
 
 ### MI355X deployment measured with SemiAnalysis InferenceX
 
-AMD's Quark MXFP4 checkpoint (the **MXFP4** option of the Deployment panel above, MI355X, with the low-latency and balanced strategies matching the concurrency 1–2 and 12–24 commands below) with NEXTN MTP on one MI355X (TP1), with GPU-resident KV up to concurrency 24 and HiCache offload above it, benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) ([InferenceX #4680](https://github.com/SemiAnalysisAI/InferenceX/pull/4680), [#4542](https://github.com/SemiAnalysisAI/InferenceX/pull/4542), [#4779](https://github.com/SemiAnalysisAI/InferenceX/pull/4779), [#5000](https://github.com/SemiAnalysisAI/InferenceX/pull/5000), [#5206](https://github.com/SemiAnalysisAI/InferenceX/pull/5206)) at concurrency 1, 2, 12, 24, 48 and 80. Concurrency 1 and 2 run the FlyDSL monokernel; concurrency 12 and 24 run the default path with an FP8 KV cache; concurrency 48 and 80 add HiCache host-memory offload.
+Select **MI355X** and the [Quark MXFP4 checkpoint](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8). The [sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47581187386) measured NEXTN MTP on one GPU (TP1) at concurrency 1, 2, 12, 24, 48, and 80.
 
-- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202` (`sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674`, the image tested in InferenceX, run without patches). This dated nightly is built from SGLang `main` at [`00112d6981`](https://github.com/sgl-project/sglang/commit/00112d6981e1494a7256324de789ad630c23eb04) with AITER [`581579ab`](https://github.com/ROCm/aiter/commit/581579ab51ca26ddd4a08a6aa6aa983a78aaf276) and the monokernel package [`sgl-amd-mono`](https://github.com/sgl-project/sgl-amd-mono) at [`48b650ef`](https://github.com/sgl-project/sgl-amd-mono/commit/48b650ef3c794c4872a83048d5158932e9ac0356). The image already sets `SGLANG_USE_AITER=1`; the commands below set it too, so they also work on a native install. Besides the aiter backends, it turns on the FlyDSL QSA sparse decode ([#45196](https://github.com/sgl-project/sglang/pull/45196)) and the FlyDSL causal conv1d prefill ([#41879](https://github.com/sgl-project/sglang/pull/41879)) on gfx950.
-- **Checkpoint.** [`amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8`](https://huggingface.co/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8) has MXFP4 MoE experts (the MTP head's included), FP8 attention and an FP8 N-gram table, 116 GiB in all.
-- **PLE offload.** At concurrency 12 to 80, `--ple-offload-embedding` keeps the 47.7 GiB FP8 N-gram table in pinned host memory, which leaves about 82 GB of weights on the GPU. On ROCm the server leaves it off unless you pass the flag. Offloading this checkpoint also needs the `--json-model-override-args` value, which declares the table's FP8 storage up front; without it the server stops at load with `fp8 PLE auto-switch is unsupported with ple_offload_embedding`. The monokernel reads the table on the GPU, so the concurrency 1–2 command leaves the offload off; it keeps the override value, as in InferenceX.
-- **Memory fraction.** For models with a context above 8,192 tokens, the aiter attention backend multiplies `--mem-fraction-static` by 0.85. `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` keeps the value as given: 0.9 at concurrency 1 and 2 and 0.88 at concurrency 12–80.
-- **Monokernel (concurrency 1–2).** `--enable-amd-monokernel` runs MTP target verify (13 persistent launches per step) and every MTP draft step (one launch) through the FlyDSL kernels of `sgl-amd-mono`, for up to 8 running requests on one MI355X (TP1); InferenceX measures it at concurrency 1 and 2. Other steps use the standard forward. It needs NEXTN with 3 steps, eagle-topk 1 and 4 draft tokens, and the Quark checkpoint above. Its verify writes the per-draft SSM states itself, so leave out `--enable-linear-replayssm-spec`. The flag is marked experimental, and SGLang stops at startup with the list of reasons if the setup is outside what the kernel supports. The 20261124 nightly fails the MTP draft's graph capture at startup with `none of the 1 captured decode graphs ... runs qwen38_flash_next_mtp_draft_hip's monokernels`; the image above includes the fix, [#53137](https://github.com/sgl-project/sglang/pull/53137).
-- **Batch limits.** With the monokernel, set `--max-running-requests` and `--cuda-graph-max-bs-decode` to the concurrency: 1 and 2. At concurrency 12 and 24, set both to twice the concurrency, so request bursts above it still decode in a captured graph: 24 and 48. At concurrency 48 and 80 set both to 128. The commands below use concurrency 2, 24, 48 and 80.
-- **FP8 KV and Mamba state pool (concurrency 12–80).** `--kv-cache-dtype fp8_e4m3` and `--speculative-draft-kv-cache-dtype fp8_e4m3` store the target and draft KV caches in FP8 E4M3, and `SGLANG_USE_AITER_UNIFIED_ATTN=1` switches the aiter backend to its unified-attention kernel. `SGLANG_AITER_K3_OPT=1` keeps the MXFP4 experts at their native width of 640 instead of zero-padding them to 768, so AITER's tuned fused-MoE kernels for this checkpoint are used; leave it unset with the monokernel, which reads the padded layout. These points keep ReplaySSM and the PLE offload. The Mamba state pool uses `--mamba-radix-cache-strategy extra_buffer_lazy` with `--mamba-track-interval 262144`, so a prompt gets no interior Mamba checkpoints, and `--max-mamba-cache-size` is 960 at concurrency 12 and 24, 720 at 48 and 640 at 80. `--cuda-graph-backend-prefill breakable` captures the GDN prefill on static per-bucket tables; a batch outside the captured buckets runs eagerly.
-- **HiCache (concurrency 48 and 80).** HiCache (`--enable-hierarchical-cache` with `--hicache-io-backend kernel`, `--hicache-mem-layout page_first` and `--hicache-write-policy write_back`) offloads KV to host memory; `--hicache-size` is in gigabytes and is 298, inside the 299 GB host-memory share InferenceX gives each point. At concurrency 80, `--strip-thinking-cache` caches only the prompt when a request finishes, and `--mamba-max-states-per-path 2` keeps at most two Mamba states per conversation path.
-- **Thinking.** The commands follow the InferenceX recipe, which leaves `--default-chat-template-kwargs` out, so the model's thinking-on default applies. Add `--default-chat-template-kwargs '{"enable_thinking": false}'` to make non-thinking the default: the chat template then opens each reply with an empty `<think></think>` block. A request switches either default with `"chat_template_kwargs": {"enable_thinking": true}` or `false`.
+- **Image and checkpoint.** The unpatched nightly uses SGLang [`00112d6981`](https://github.com/sgl-project/sglang/commit/00112d6981e1494a7256324de789ad630c23eb04), AITER [`581579ab`](https://github.com/ROCm/aiter/commit/581579ab51ca26ddd4a08a6aa6aa983a78aaf276), and `sgl-amd-mono` [`48b650ef`](https://github.com/sgl-project/sgl-amd-mono/commit/48b650ef3c794c4872a83048d5158932e9ac0356). It sets `SGLANG_USE_AITER=1` and includes FlyDSL [QSA sparse decode](https://github.com/sgl-project/sglang/pull/45196) and [causal conv1d prefill](https://github.com/sgl-project/sglang/pull/41879) on gfx950. The 116 GiB checkpoint has MXFP4 experts (including the MTP head), FP8 attention, and an FP8 N-gram table.
+- **Monokernel (concurrency 1 and 2).** `--enable-amd-monokernel` uses FlyDSL for MTP target verify (13 persistent launches per step) and draft (one launch per step). Other steps use the standard forward. It requires the Quark checkpoint and NEXTN with three steps, eagle-topk 1, and four draft tokens. Leave PLE offload and ReplaySSM off: the kernel reads PLE on the GPU and writes its own intermediate SSM states. Leave `SGLANG_AITER_K3_OPT` unset because it reads padded experts. This experimental path supports up to eight running requests on one MI355X. The listed image includes the [MTP draft graph-capture fix](https://github.com/sgl-project/sglang/pull/53137).
+- **PLE offload and FP8 KV (concurrency 12–80).** On ROCm, `--ple-offload-embedding` pins the 47.7 GiB table in host memory, leaving about 82 GB of weights on the GPU. Keep the FP8 storage declaration in `--json-model-override-args` to avoid `fp8 PLE auto-switch is unsupported with ple_offload_embedding` at startup. These points use FP8 E4M3 KV for target and draft, ReplaySSM, and AITER unified attention. `SGLANG_AITER_K3_OPT=1` keeps experts at width 640 instead of 768 so AITER uses its tuned fused-MoE kernels.
+- **Batch limits and prefill.** The picker sets `--max-running-requests` and `--cuda-graph-max-bs-decode` to the client concurrency at 1 and 2, twice that at 12 and 24, and 128 at 48 and 80. The extra headroom keeps bursts in a captured decode graph. At 12–80, `--cuda-graph-backend-prefill breakable` captures GDN prefill in supported buckets; other batches run eagerly.
+- **Memory and Mamba states.** Above 8,192 context tokens, the AITER attention backend scales `--mem-fraction-static` by 0.85 unless `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` is set. The recipe keeps 0.9 at 1 and 2 and 0.88 at 12–80. At 12–80, `extra_buffer_lazy` and a 262,144-token tracking interval avoid interior Mamba checkpoints. The pool holds 960 slots at 12 and 24, 720 at 48, and 640 at 80.
+- **HiCache (concurrency 48 and 80).** KV stays on the GPU through concurrency 24. At 48 and 80, HiCache uses another 298 GB of host RAM beyond PLE offload, with kernel I/O, page-first layout, and write-back. At 80, `--strip-thinking-cache` caches only the prompt on completion and `--mamba-max-states-per-path 2` caps each path at two Mamba states.
+- **Thinking.** Thinking is on by default. Pass `--default-chat-template-kwargs '{"enable_thinking": false}'` for replies that start with an empty `<think></think>` block, or set `enable_thinking` per request in `chat_template_kwargs`.
 
-```bash Concurrency 1–2 (monokernel)
-SGLANG_USE_AITER=1 \
-SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
-AITER_GDR_FLYDSL=1 \
-sglang serve \
-  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
-  --trust-remote-code \
-  --tp-size 1 \
-  --quantization quark \
-  --attention-backend aiter \
-  --page-size 64 \
-  --kv-cache-dtype auto \
-  --mamba-ssm-dtype bfloat16 \
-  --json-model-override-args '{"text_config": {"ple_embedding_dtype": "float8_e4m3fn"}}' \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --enable-amd-monokernel \
-  --mem-fraction-static 0.9 \
-  --chunked-prefill-size 16384 \
-  --max-running-requests 2 \
-  --cuda-graph-max-bs-decode 2 \
-  --scheduler-recv-interval 10 \
-  --stream-interval 50 \
-  --tokenizer-worker-num 6 \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder \
-  --model-loader-extra-config '{"enable_multithread_load": true}' \
-  --watchdog-timeout 1200 \
-  --host 0.0.0.0 \
-  --port 30000
-```
+### MI355X FP8 deployment measured with SemiAnalysis InferenceX
 
-```bash Concurrency 12–24
-SGLANG_USE_AITER=1 \
-SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
-AITER_GDR_FLYDSL=1 \
-SGLANG_USE_AITER_UNIFIED_ATTN=1 \
-SGLANG_AITER_K3_OPT=1 \
-sglang serve \
-  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
-  --trust-remote-code \
-  --tp-size 1 \
-  --quantization quark \
-  --attention-backend aiter \
-  --page-size 64 \
-  --kv-cache-dtype fp8_e4m3 \
-  --mamba-ssm-dtype bfloat16 \
-  --ple-offload-embedding \
-  --json-model-override-args '{"text_config": {"ple_embedding_dtype": "float8_e4m3fn"}}' \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --speculative-draft-kv-cache-dtype fp8_e4m3 \
-  --enable-linear-replayssm-spec \
-  --mem-fraction-static 0.88 \
-  --chunked-prefill-size 16384 \
-  --max-running-requests 48 \
-  --cuda-graph-max-bs-decode 48 \
-  --max-mamba-cache-size 960 \
-  --mamba-radix-cache-strategy extra_buffer_lazy \
-  --mamba-track-interval 262144 \
-  --cuda-graph-backend-prefill breakable \
-  --scheduler-recv-interval 10 \
-  --stream-interval 50 \
-  --tokenizer-worker-num 6 \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder \
-  --model-loader-extra-config '{"enable_multithread_load": true}' \
-  --watchdog-timeout 1200 \
-  --host 0.0.0.0 \
-  --port 30000
-```
+Select **MI355X** and **Qwen/Qwen3.8-Flash-Next-FP8**. The [sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47747832097) measured NEXTN MTP on one GPU (TP1) at concurrency 1, 2, 4, 8, 12, 16, 24, and 48.
 
-```bash Concurrency 48
-SGLANG_USE_AITER=1 \
-SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
-AITER_GDR_FLYDSL=1 \
-SGLANG_USE_AITER_UNIFIED_ATTN=1 \
-SGLANG_AITER_K3_OPT=1 \
-sglang serve \
-  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
-  --trust-remote-code \
-  --tp-size 1 \
-  --quantization quark \
-  --attention-backend aiter \
-  --page-size 64 \
-  --kv-cache-dtype fp8_e4m3 \
-  --mamba-ssm-dtype bfloat16 \
-  --ple-offload-embedding \
-  --json-model-override-args '{"text_config": {"ple_embedding_dtype": "float8_e4m3fn"}}' \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --speculative-draft-kv-cache-dtype fp8_e4m3 \
-  --enable-linear-replayssm-spec \
-  --mem-fraction-static 0.88 \
-  --chunked-prefill-size 16384 \
-  --max-running-requests 128 \
-  --cuda-graph-max-bs-decode 128 \
-  --max-mamba-cache-size 720 \
-  --mamba-radix-cache-strategy extra_buffer_lazy \
-  --mamba-track-interval 262144 \
-  --cuda-graph-backend-prefill breakable \
-  --enable-hierarchical-cache \
-  --hicache-size 298 \
-  --hicache-io-backend kernel \
-  --hicache-mem-layout page_first \
-  --hicache-write-policy write_back \
-  --scheduler-recv-interval 10 \
-  --stream-interval 50 \
-  --tokenizer-worker-num 6 \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder \
-  --model-loader-extra-config '{"enable_multithread_load": true}' \
-  --watchdog-timeout 1200 \
-  --host 0.0.0.0 \
-  --port 30000
-```
+- **Shared settings.** Expose one MI355X to the [container](/docs/get-started/install#method-3-using-docker). `--linear-attn-prefill-backend flydsl` selects FlyDSL for GDN prefill only. `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` preserves `--mem-fraction-static 0.88`. The picker sets `--max-running-requests` and `--cuda-graph-max-bs-decode` to twice the concurrency.
+- **BF16 KV and checkpoints (concurrency 1, 2, and 4).** `--kv-cache-dtype auto` uses BF16 KV. `--hybrid-cache-checkpoints-level 3` retains more prompt checkpoints, raising the GPU prefix-cache hit rate at concurrency 2 from 88.3% to 93.5% versus [level 2 on the same image](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47607046066).
+- **FP8 KV and ReplaySSM (concurrency 8–48).** The draft inherits the target's `--kv-cache-dtype fp8_e4m3`. These points use `--enable-linear-replayssm-spec` instead of checkpoint level 3.
+- **HiCache and Mamba states (concurrency 24 and 48).** Reserve 298 GB of host RAM for HiCache beyond other allocations. At 48, `--max-mamba-cache-size 448` frees GPU memory for KV. See [hybrid model memory](/docs/advanced_features/hybrid_model_memory) for sizing guidance.
 
-```bash Concurrency 80
-SGLANG_USE_AITER=1 \
-SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
-AITER_GDR_FLYDSL=1 \
-SGLANG_USE_AITER_UNIFIED_ATTN=1 \
-SGLANG_AITER_K3_OPT=1 \
-sglang serve \
-  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
-  --trust-remote-code \
-  --tp-size 1 \
-  --quantization quark \
-  --attention-backend aiter \
-  --page-size 64 \
-  --kv-cache-dtype fp8_e4m3 \
-  --mamba-ssm-dtype bfloat16 \
-  --ple-offload-embedding \
-  --json-model-override-args '{"text_config": {"ple_embedding_dtype": "float8_e4m3fn"}}' \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --speculative-draft-kv-cache-dtype fp8_e4m3 \
-  --enable-linear-replayssm-spec \
-  --mem-fraction-static 0.88 \
-  --chunked-prefill-size 16384 \
-  --max-running-requests 128 \
-  --cuda-graph-max-bs-decode 128 \
-  --max-mamba-cache-size 640 \
-  --mamba-radix-cache-strategy extra_buffer_lazy \
-  --mamba-track-interval 262144 \
-  --cuda-graph-backend-prefill breakable \
-  --enable-hierarchical-cache \
-  --hicache-size 298 \
-  --hicache-io-backend kernel \
-  --hicache-mem-layout page_first \
-  --hicache-write-policy write_back \
-  --strip-thinking-cache \
-  --mamba-max-states-per-path 2 \
-  --scheduler-recv-interval 10 \
-  --stream-interval 50 \
-  --tokenizer-worker-num 6 \
-  --reasoning-parser qwen3 \
-  --tool-call-parser qwen3_coder \
-  --model-loader-extra-config '{"enable_multithread_load": true}' \
-  --watchdog-timeout 1200 \
-  --host 0.0.0.0 \
-  --port 30000
-```
+At concurrency 48, compared with the [baseline sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47282915100), throughput rose from 1,012 to 1,094 output tok/s and median time to first token fell from 13.28 s to 5.69 s. P90 inter-token latency rose from 32.5 ms to 40.3 ms.
 
 ### ReplaySSM verify pipeline tuning
 
