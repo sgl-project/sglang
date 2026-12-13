@@ -69,11 +69,11 @@ def test_gated_norm_matches_gate_then_norm_bitwise(rows: int, hidden: int) -> No
     """The one-pass gated residual + norm writes the same residual and normed
     rows as indexed_gate_bf16_ followed by rmsnorm_indexed_scale_shift."""
     x, weight, shift, scale, indices = _inputs(rows, hidden, rows * hidden)
-    g = torch.Generator(device="cuda").manual_seed(rows)
-    other = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).to(
+    g = torch.Generator(device=DEVICE).manual_seed(rows)
+    other = (4 * torch.randn(rows, hidden, device=DEVICE, generator=g)).to(
         torch.bfloat16
     )
-    gate = (torch.randn(3, 6 * hidden, device="cuda", generator=g)).to(torch.bfloat16)[
+    gate = (torch.randn(3, 6 * hidden, device=DEVICE, generator=g)).to(torch.bfloat16)[
         :, 2 * hidden : 3 * hidden
     ]
     assert can_use_indexed_gate_rmsnorm_scale_shift(
