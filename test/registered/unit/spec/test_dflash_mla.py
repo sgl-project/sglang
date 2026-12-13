@@ -351,6 +351,7 @@ class TestDFlashMLA(CustomTestCase):
                 kv_lora_rank=KV_LORA, qk_rope_head_dim=ROPE
             )
             configurator.is_draft_worker = is_draft_worker
+            configurator.post_capture_kv_active = False
             configurator.spec_algorithm = spec_algorithm
             configurator.kv_cache_dtype = torch.float8_e4m3fn
             configurator.kv_shard_rank = None

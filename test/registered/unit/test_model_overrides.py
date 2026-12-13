@@ -1918,7 +1918,10 @@ class TestNemotronDecisionStartup(CustomTestCase):
     def test_default_memory_budget_can_hold_a_full_read(self):
         import torch
 
-        from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
+        from sglang.srt.arg_groups.memory_hook import (
+            handle_gpu_memory_settings,
+            handle_mem_fraction_static,
+        )
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             CudaGraphConfig,
@@ -1965,6 +1968,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     return_value=memory_gib * 1024,
                 ):
                     handle_gpu_memory_settings(args)
+                    handle_mem_fraction_static(args)
                 fraction = resolution_result(args, "mem_fraction_static")
                 if memory_gib < 60:
                     self.assertEqual(fraction, 0.851 if supplied == 32768 else 0.862)
@@ -2133,32 +2137,59 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     [],
                 )
 
-    def test_registered_guard_rejects_packing_without_implementation(self):
+    def test_registered_guard_accepts_both_supported_attention_layouts(self):
         config = SimpleNamespace(
             is_causal=False,
             sliding_window=None,
             state_end_token_id=101,
             decision_attention_layout="state_sees_own_question",
         )
-        args = SimpleNamespace(
-            dllm_algorithm=None,
-            speculative_algorithm=None,
-            enable_prefill_cp=False,
-            attn_cp_size=1,
-            dcp_size=1,
-        )
-        self.assertEqual(
-            collect_model_override_declarations("NemotronForDecision", args, config), []
-        )
-        config.decision_attention_layout = "state_sees_no_questions"
-        with self.assertRaisesRegex(
-            ValueError, "requires shared-state packing support"
+        for device, is_cuda, flashinfer in (
+            ("cuda", True, True),
+            ("cuda", True, False),
+            ("xpu", False, True),
+            ("cpu", True, True),
         ):
-            collect_model_override_declarations("NemotronForDecision", args, config)
-        self.assertEqual(
-            collect_model_override_declarations("Ministral3ForCausalLM", args, config),
-            [],
-        )
+            args = SimpleNamespace(
+                device=device,
+                dllm_algorithm=None,
+                speculative_algorithm=None,
+                attn_cp_size=1,
+                dcp_size=1,
+            )
+            with (
+                self.subTest(device=device, is_cuda=is_cuda, flashinfer=flashinfer),
+                override_platform(is_cuda=is_cuda, is_hip=False),
+                patch(
+                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                    return_value=flashinfer,
+                ),
+            ):
+                config.decision_attention_layout = "state_sees_own_question"
+                self.assertFalse(
+                    collect_model_override_declarations(
+                        "NemotronForDecision", args, config
+                    )
+                )
+                config.decision_attention_layout = "state_sees_no_questions"
+                if device == "cuda" and flashinfer:
+                    self.assertFalse(
+                        collect_model_override_declarations(
+                            "NemotronForDecision", args, config
+                        )
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "require CUDA and FlashInfer"
+                    ):
+                        collect_model_override_declarations(
+                            "NemotronForDecision", args, config
+                        )
+                self.assertFalse(
+                    collect_model_override_declarations(
+                        "Ministral3ForCausalLM", args, config
+                    )
+                )
 
     def test_registered_guard_rejects_generation_modes(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)

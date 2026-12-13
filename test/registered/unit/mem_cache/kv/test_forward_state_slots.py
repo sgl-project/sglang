@@ -83,7 +83,7 @@ class _Forward:
         backend.req_to_token_pool = self.req
         backend.token_to_kv_pool = pool
         backend.state_pool = alloc.state.pool
-        backend.accept_lens_pool = None
+        backend.accept_count = None
         backend._state_ids = self.reader.state_ids(self.req.state_sub_pool)
         backend._request_ids = self.reader.request_ids()
         backend._fused_state_indices_ok = False
@@ -211,7 +211,11 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     self.assertEqual(args[1].tolist(), f.working_physical.tolist())
                     self.assertEqual(args[3].tolist(), f.track_physical.tolist())
                     rows = sc.call_args.kwargs["src_indices_raw"]
-                    if stable_rows:
+                    if f.backend.state_pool.verify_scratch_by_request_unit:
+                        # Unified scratch is read at the forward's request units.
+                        units = f.hybrid.forward_state_slots(2, None).request_units
+                        self.assertEqual(rows.tolist(), units.clamp(min=0).tolist())
+                    elif stable_rows:
                         self.assertEqual(rows.tolist(), f.rows.tolist())
                     else:
                         self.assertIsNone(rows)
@@ -673,7 +677,9 @@ class TestWriterScratchSource(CustomTestCase):
     def test_writer_and_commit_rows_agree(self):
         positions = torch.arange(3, dtype=torch.int32)
         for pool in ("static", "unified"):
-            for by_request_unit in (False, True) if pool == "unified" else (False,):
+            # A unified pool with verify scratch keeps it per request unit; a
+            # static pool keeps batch positions.
+            for by_request_unit in (pool == "unified",):
                 for graph in (False, True):
                     for stable_rows in (False, True):
                         with self.subTest(
