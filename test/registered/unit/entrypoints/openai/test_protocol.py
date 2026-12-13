@@ -34,6 +34,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    JsonSchemaResponseFormat,
+    ResponseFormat,
     TokenizeRequest,
     Tool,
     ToolCall,
@@ -450,6 +452,36 @@ class TestChatCompletionRequest(CustomTestCase):
         strict = json_format.strict
         self.assertEqual(name, "VoiceNote")
         self.assertEqual(strict, True)
+
+    def test_response_format_instance_is_accepted(self):
+        """The Responses API hands ChatCompletionRequest a ResponseFormat
+        instance, not a dict; set_json_schema must not call .get on it."""
+        request = self._chat_request(
+            response_format=ResponseFormat(type="json_object")
+        )
+        self.assertEqual(request.response_format.type, "json_object")
+        sampling_params = request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(
+            json.loads(sampling_params["json_schema"]), {"type": "object"}
+        )
+
+        request = self._chat_request(
+            response_format=ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat(
+                    name="answer", schema={"type": "object"}
+                ),
+            )
+        )
+        self.assertEqual(request.response_format.json_schema.name, "answer")
+        sampling_params = request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(
+            json.loads(sampling_params["json_schema"]), {"type": "object"}
+        )
 
     def test_schema_derived_strict_false_constraint_gated_on_renderer(self):
         """A `strict` field on the user's model doubles as the protocol switch.
