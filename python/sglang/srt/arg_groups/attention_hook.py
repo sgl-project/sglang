@@ -514,6 +514,12 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
+    if cfg.enable_linear_replayssm_spec and verify == "aiter":
+        raise ValueError(
+            "--enable-linear-replayssm-spec verifies through its own "
+            "ReplaySSM kernels and cannot use "
+            "--linear-attn-verify-backend aiter."
+        )
     if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
         _validate_mamba2_replayssm_spec(cfg, server_args)
     elif cfg.enable_linear_replayssm_spec:
@@ -524,12 +530,6 @@ def handle_linear_attn_backend(server_args: Any):
                 "kernel uses a strictly-lower causal mask and is invalid for "
                 "EAGLE tree verify. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
-            )
-        if verify == "aiter":
-            raise ValueError(
-                "--enable-linear-replayssm-spec verifies through its own "
-                "ReplaySSM kernels and cannot use "
-                "--linear-attn-verify-backend aiter."
             )
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
