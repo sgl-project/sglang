@@ -4941,7 +4941,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
             parser.parse_args(
                 ["--model-path", "/fake"]
             ).dit_layerwise_residency_lifetime,
-            "forward",
+            "stage",
         )
         with self.assertRaises(SystemExit):
             parser.parse_args(
@@ -4952,6 +4952,22 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
                     "sometimes",
                 ]
             )
+
+    def test_forward_is_accepted_as_the_old_name_of_stage(self):
+        parser = FlexibleArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        parser.parse_args(
+            ["--model-path", "/fake", "--dit-layerwise-residency-lifetime", "forward"]
+        )
+        self.assertEqual(
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/data/my-model",
+                    "dit_layerwise_residency_lifetime": "forward",
+                }
+            ).dit_layerwise_residency_lifetime,
+            "stage",
+        )
 
     def test_python_api_rejects_an_unknown_lifetime(self):
         # argparse choices cover the CLI only; ServerArgs is also built directly.
@@ -4968,7 +4984,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
         help_by_option = self._help_by_option()
         dit_help = help_by_option["--dit-layerwise-residency-lifetime"]
         for claim in (
-            "'forward' (default)",
+            "'stage' (default)",
             "'permanent'",
             "load time",
             "never released",
