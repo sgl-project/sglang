@@ -7,8 +7,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, request_demand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import (
@@ -51,6 +52,7 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingWriteThrough,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_serving,
     publish,
     reset_context,
@@ -98,10 +100,16 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 )
 from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.tree_slots import FAMILY_OF, index_slots, tree_slots_of
+from sglang.test.tree_slots import (
+    FAMILY_OF,
+    index_slots,
+    tree_slots_of,
+    window_evictable,
+    window_protected,
+)
 
 register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=24, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=24, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestUnifiedRadixComponentRegistryOverride(CustomTestCase):
@@ -109,7 +117,7 @@ class TestUnifiedRadixComponentRegistryOverride(CustomTestCase):
         params = CacheInitParams(
             req_to_token_pool=ReqToTokenPool(
                 size=2,
-                max_context_len=8,
+                row_width=8,
                 device="cpu",
                 enable_memory_saver=False,
             ),
@@ -259,7 +267,7 @@ class TestUnifiedRadixAllocationEvictionRealComponents(
                     with (
                         mock.patch.object(cache, "cache_controller", mock.Mock()),
                         mock.patch.object(
-                            cache, "_execute_and_commit_kv_backup", return_value=0
+                            cache, "_execute_and_commit_kv_backup", return_value=None
                         ) as backup,
                     ):
                         cache._evict_components({ComponentType.FULL: 0, ct: 2}, tracker)
@@ -303,7 +311,9 @@ class TestUnifiedRadixAllocationEvictionRealComponents(
                     self.assertEqual(result.num_tokens_evicted, 0)
                     self.assertEqual(drain_count, 1)
                     evicted = (
-                        result.swa_num_tokens_evicted
+                        result.window_num_tokens_evicted.get(
+                            cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+                        )
                         if component_type is ComponentType.SWA
                         else result.mamba_num_evicted
                     )
@@ -325,7 +335,13 @@ class TestUnifiedRadixAllocationEvictionRealComponents(
                         for node_id in (first, second)
                     )
                     params = (
-                        EvictParams(swa_num_tokens=request_count)
+                        EvictParams(
+                            window_num_tokens={
+                                cache.window_sub_pool_of_slot(
+                                    ComponentType.SWA
+                                ): request_count
+                            }
+                        )
                         if component_type is ComponentType.SWA
                         else EvictParams(mamba_num=request_count)
                     )
@@ -339,7 +355,9 @@ class TestUnifiedRadixAllocationEvictionRealComponents(
                         node_device_value(cache, leaf, ComponentType.FULL)
                     )
                     evicted = (
-                        result.swa_num_tokens_evicted
+                        result.window_num_tokens_evicted.get(
+                            cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+                        )
                         if component_type is ComponentType.SWA
                         else result.mamba_num_evicted
                     )
@@ -658,7 +676,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
         # The window already slid past [0, 6): those SWA slots are freed.
         allocator.free_swa(kv_indices[:evicted_len])
-        req.kv.set_evicted_seqlen(ComponentType.SWA, evicted_len)
+        req.kv.set_evicted_seqlen(cache.window_sub_pools()[0][0], evicted_len)
 
         cache.checkpoint(req, up_to=req.extend_end)
 
@@ -683,7 +701,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             full_avail,
         )
         self.assertEqual(
-            allocator.swa_attn_allocator.available_size() + cache.swa_evictable_size(),
+            allocator.swa_attn_allocator.available_size() + window_evictable(cache),
             swa_avail,
         )
 
@@ -695,7 +713,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         tokens = self._make_seq(1, 8)
         evicted_len = 4
         req, _ = self._make_inflight_req(cache, allocator, req_to_token_pool, tokens)
-        req.kv.set_evicted_seqlen(ComponentType.SWA, evicted_len)
+        req.kv.set_evicted_seqlen(cache.window_sub_pools()[0][0], evicted_len)
 
         cache.checkpoint(req, up_to=req.extend_end)
 
@@ -861,7 +879,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
         lock_result = cache.inc_lock_ref(last_device_node)
         req, _ = self._make_inflight_req(cache, allocator, req_to_token_pool, tokens)
-        req.kv.set_evicted_seqlen(ComponentType.SWA, 0)
+        req.kv.set_evicted_seqlen(cache.window_sub_pools()[0][0], 0)
 
         full_available_before_insert = allocator.full_attn_allocator.available_size()
 
@@ -975,7 +993,13 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
 
         # SWA eviction skips A's Full lock and cascades the unlocked lower-tier Mamba.
-        cache.evict(EvictParams(num_tokens=0, swa_num_tokens=len(seq_a)))
+        cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(ComponentType.SWA): len(seq_a)
+                }
+            )
+        )
         self.assertGreaterEqual(
             node_device_lock_ref(cache, node_a, ComponentType.FULL),
             1,
@@ -1151,7 +1175,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
                 lock_result = cache.inc_lock_ref(leaf)
                 # SWA pins one window; full attention pins everything.
-                self.assertEqual(cache.swa_protected_size(), len(swa_val))
+                self.assertEqual(window_protected(cache), len(swa_val))
                 self.assertEqual(cache.full_protected_size(), len(seq))
                 cache.sanity_check()
                 cache.dec_lock_ref(
@@ -1284,7 +1308,13 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         m_side_before = match_prefix(cache, seq_side)
         self.assertEqual(m_side_before.device_prefix_len, len(seq_side))
 
-        cache.evict(EvictParams(num_tokens=0, swa_num_tokens=self.cfg.page_size))
+        cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(ComponentType.SWA): self.cfg.page_size
+                }
+            )
+        )
 
         m_side_after = match_prefix(cache, seq_side)
         self.assertEqual(
@@ -1315,10 +1345,10 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         cushion = max(self.cfg.sliding_window_size, self.cfg.page_size)
         expected_evicted = (pre_len - 1) - cushion
         self.assertEqual(
-            req.kv.get_evicted_seqlen(ComponentType.SWA),
+            req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
             expected_evicted,
             f"swa_evicted_seqlen should advance to (pre_len-1) - cushion = "
-            f"{expected_evicted}, got {req.kv.get_evicted_seqlen(ComponentType.SWA)}",
+            f"{expected_evicted}, got {req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0])}",
         )
 
         swa_avail_after = allocator.swa_attn_allocator.available_size()
@@ -1384,7 +1414,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             cache.checkpoint(req, up_to=req.extend_end)
 
         self.assertEqual(
-            req.kv.get_evicted_seqlen(ComponentType.SWA),
+            req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
             0,
             "Nothing should be evicted when prefill fits inside the cushion",
         )
@@ -1432,14 +1462,21 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
         evict_params = EvictParams(num_tokens=0)
         if aux == ComponentType.SWA:
-            evict_params.swa_num_tokens = aux_len
+            evict_params.window_num_tokens = {
+                cache.window_sub_pool_of_slot(aux): aux_len
+            }
         else:
             evict_params.mamba_num = aux_len
         result = cache.evict(evict_params)
 
         self.assertEqual(result.num_tokens_evicted, 0)
         if aux == ComponentType.SWA:
-            self.assertEqual(result.swa_num_tokens_evicted, aux_len)
+            self.assertEqual(
+                result.window_num_tokens_evicted.get(
+                    cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+                ),
+                aux_len,
+            )
         else:
             self.assertEqual(result.mamba_num_evicted, aux_len)
         self.assertIsNotNone(node_device_value(cache, node, ComponentType.FULL))
@@ -1492,7 +1529,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         if self.cfg.has_mamba:
             self.assertEqual(cache.mamba_evictable_size(), 0)
         if self.cfg.has_swa:
-            self.assertEqual(cache.swa_evictable_size(), 0)
+            self.assertEqual(window_evictable(cache), 0)
         self.assertEqual(len(node_children(cache, cache.root_node_handle())), 0)
         cache.sanity_check()
 
@@ -1562,9 +1599,15 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self._insert(cache, allocator, req_to_token_pool, base)
         self._insert(cache, allocator, req_to_token_pool, leaf)
 
-        swa_before = cache.swa_evictable_size()
-        result = cache.evict(EvictParams(num_tokens=0, swa_num_tokens=swa_before * 2))
-        self.assertEqual(cache.swa_evictable_size(), 0)
+        swa_before = window_evictable(cache)
+        result = cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(ComponentType.SWA): swa_before * 2
+                }
+            )
+        )
+        self.assertEqual(window_evictable(cache), 0)
         cache.sanity_check()
 
     @requires(
@@ -1616,15 +1659,20 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
             cache.checkpoint(req, up_to=forward_len)
 
-        # Only the branch point is cached; the forward past it is released.
+        # The branch point and the forward end are both cached.
+        self.assertEqual(req.kv.cache_protected_len, forward_len)
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, forward_len)
         self.assertEqual(
-            match_prefix(cache, tokens).device_prefix_len, branching_seqlen
+            match_prefix(cache, tokens[:branching_seqlen] + [0]).device_prefix_len,
+            branching_seqlen,
         )
         expected_evicted = forward_len - 1 - self.cfg.sliding_window_size
-        self.assertEqual(req.kv.get_evicted_seqlen(ComponentType.SWA), expected_evicted)
+        self.assertEqual(
+            req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]), expected_evicted
+        )
 
         # The cached branch keeps SWA for its last window; the forward overshoot
-        # past it is released, and the request keeps its own live window.
+        # past it is released, and the tree keeps the forward end's live window.
         branch_freed = branching_seqlen - 1 - self.cfg.sliding_window_size
         mapping = allocator.full_to_swa_index_mapping
         self.assertEqual(
@@ -1648,6 +1696,97 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
         cache.unlock(req.lock)
         cache.sanity_check()
+
+    def _check_branch_checkpoint_keeps_prompt_end(self, *, tail_len, chunked):
+        """A prompt that branches below its end must stay matchable at its last
+        full page after decode retires the request's own window."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+        window_pages = -(-self.cfg.sliding_window_size // ps)
+        full_total = allocator.full_available_size()
+        swa_total = allocator.swa_available_size()
+
+        # An earlier turn left its prompt end with Full KV but no SWA window.
+        shared = self._make_seq(1, window_pages + 1)
+        branching_seqlen = len(shared)
+        earlier = shared + self._make_seq(1000, window_pages + 1)
+        earlier_kv = self._alloc(allocator, len(earlier))
+        allocator.free_swa_segment(earlier_kv[:branching_seqlen], start_pos=0)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", earlier)),
+                value=earlier_kv,
+                component_evicted_seqlens={ComponentType.SWA: branching_seqlen},
+            )
+        )
+
+        prompt = (
+            shared
+            + self._make_seq(2000, 2 * window_pages + 2)
+            + list(range(7000, 7000 + tail_len))
+        )
+        prompt_floor = len(prompt) // ps * ps
+        output = self._make_seq(3000, window_pages + 1)
+        match = match_prefix(cache, prompt)
+        self.assertEqual(match.swa_branching_seqlen, branching_seqlen)
+
+        req, _ = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, prompt, output, allocated=True
+        )
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.swa_branching_seqlen = match.swa_branching_seqlen
+        chunk_ends = [len(prompt)]
+        if chunked:
+            chunk_ends.insert(0, branching_seqlen + (window_pages + 1) * ps)
+        for end in chunk_ends:
+            req.extend_end = end
+            req.kv.kv_committed_len = end
+            cache.checkpoint(req, up_to=end)
+            # Earlier chunks stop at the branch point; the next one inserts the rest.
+            protected = end // ps * ps if end == len(prompt) else branching_seqlen
+            self.assertEqual(req.kv.cache_protected_len, protected)
+            cache.sanity_check()
+
+        # Decode moves past the window, then the request finishes.
+        owned = len(prompt) + len(output)
+        req.output_ids = array("q", output)
+        req.kv.kv_committed_len = owned
+        retire_window(req, owned - 1, cache)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        follow_up = prompt + self._make_seq(4000, 1)
+        self.assertEqual(match_prefix(cache, follow_up).device_prefix_len, prompt_floor)
+        sibling = shared + self._make_seq(5000, 1)
+        self.assertEqual(
+            match_prefix(cache, sibling).device_prefix_len, branching_seqlen
+        )
+
+        self.assertEqual(
+            allocator.full_available_size() + cache.full_evictable_size(), full_total
+        )
+        self.assertEqual(
+            allocator.swa_available_size() + window_evictable(cache), swa_total
+        )
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_prompt_end_window(self):
+        self._check_branch_checkpoint_keeps_prompt_end(tail_len=0, chunked=False)
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_unaligned_prompt_end_window(self):
+        # The prompt's last page is partial, as with page_size 256 in serving.
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=False
+        )
+
+    @requires_swa_only
+    def test_swa_branch_checkpoint_keeps_prompt_end_window_across_chunks(self):
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=True
+        )
 
 
 define_config_test_classes(UnifiedRadixCacheCoreSuite, globals())
@@ -1709,6 +1848,53 @@ class UnifiedLRUListBoundedRefreshTest(
             c, root, window_size=0, should_include=lambda _n: True
         )
         self.assertEqual(self._lru_order(lru), before)
+
+
+class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=128,
+        enable_mamba_extra_buffer=True,
+        hybrid_cache_checkpoints_level=2,
+        kv_size=1024,
+    )
+
+    def _checkpoint(self, cache, req, end):
+        req.kv.mamba_last_track_seqlen = end
+        cache.checkpoint(req, up_to=end)
+        return req.last_node
+
+    def _finish_session(self, cache, allocator, pool, base, output_len):
+        prompt = list(range(base, base + 192))
+        output = list(range(base + 500, base + 500 + output_len))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, len(prompt))
+        req.kv.mamba_last_track_seqlen = len(prompt) + len(output)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+        return prompt + output
+
+    def test_finished_request_end_outranks_its_prompt_end(self):
+        """Under window pressure a finished request's continuation must outlive
+        its prompt end, which it ranks ahead of once the request moves past it."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        histories = [
+            self._finish_session(cache, allocator, pool, base, 128)
+            for base in (10000, 20000)
+        ]
+
+        cache.evict_for_alloc(
+            KVDemand(window_tokens={name: cache.window_available_size(name) + 64})
+        )
+        for history in histories:
+            hit = match_prefix(cache, history + [3000])
+            self.assertEqual(hit.device_prefix_len, len(history))
+        cache.sanity_check()
 
 
 class TestUnifiedMambaLRUMatchRefresh(
@@ -1829,6 +2015,113 @@ class TestMambaFinishedOvershootCheckpoint(
                 cache.sanity_check()
 
 
+class TestMambaCheckpointWithoutStateSlot(
+    UnifiedRadixCacheCoreFixtures, CustomTestCase
+):
+    """A running request's checkpoint no free state slot can take is not
+    published: the tree takes nothing, and the request's window retires behind
+    its own frontier."""
+
+    # The window of 7 retains 8 rows, two pages.
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=7,
+        enable_mamba_extra_buffer=True,
+        kv_size=192,
+        max_context_len=192,
+    )
+    RETAINED = 8
+
+    @staticmethod
+    def _take_free_state_slots(pool):
+        return pool.state.slots.alloc(pool.state.slots.available_size())
+
+    @staticmethod
+    def _window_held(cache, allocator):
+        """Window rows only the request holds: its own and those its tree lock
+        keeps, while no other holder locks a window."""
+        used = allocator.size_swa - allocator.swa_available_size()
+        return used - window_evictable(cache)
+
+    def test_the_window_retires_behind_the_requests_frontier(self):
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
+        tokens = list(range(1, 17))
+        req, _ = self._make_inflight_req(cache, allocator, pool, tokens, allocated=True)
+        req.kv.mamba_last_track_seqlen = len(tokens)
+        # No state slot is free, and the tree holds no state to evict.
+        self._take_free_state_slots(pool)
+
+        cache.checkpoint(req, up_to=len(tokens))
+
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, 0)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        # Rows from 4 are the 8 retained behind row 15, in whole pages.
+        sub_pool = cache.window_sub_pools()[0][0]
+        self.assertEqual(req.kv.get_evicted_seqlen(sub_pool), 4)
+        cache.sanity_check()
+
+    def test_the_locked_segment_stays_within_the_demand(self):
+        """Chunk 1's publication fails, chunks 2 and 3 publish and every later
+        one fails: the lock keeps chunk 3's leaf and the retained window chunk 2
+        published, two retained windows less a page, which with the request's
+        own rows stays within its demand."""
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
+        prompt, chunk = 48, 4
+        req = self._make_req(pool)
+        req.origin_input_ids = array("q", range(1, prompt + 1))
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        req.output_ids = array("q")
+        req.last_node = cache.root_node_handle()
+        req.kv.cache_protected_len = 0
+        req.lock = None
+        req.extra_key = None
+        peak = 0
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=chunk,
+            _mamba_cache_chunk_size=chunk,
+        ):
+            for k, start in enumerate(range(0, prompt, chunk)):
+                end = start + chunk
+                rows = self._alloc(allocator, chunk)
+                pool.write((req.kv.req_pool_idx, slice(start, end)), rows)
+                req.kv.kv_allocated_len = req.kv.kv_committed_len = end
+                req.extend_end = end
+                # The chunk tracks its checkpoint at its end.
+                position = req.kv.mamba_next_track_idx
+                req.kv.mamba_last_track_seqlen = end
+                req.kv.mamba_last_track_idx = position
+                req.kv.mamba_next_track_idx = pool.get_mamba_ping_pong_other_idx(
+                    position
+                )
+                peak = max(peak, self._window_held(cache, allocator))
+                fails = k == 1 or k >= 4
+                taken = self._take_free_state_slots(pool) if fails else None
+                cache.checkpoint(req, up_to=end)
+                if fails:
+                    pool.state.slots.free(taken)
+                else:
+                    # Pin the published state, so no later take evicts it.
+                    cache.lock(req.last_node, skip_lock_components=(ComponentType.SWA,))
+                peak = max(peak, self._window_held(cache, allocator))
+            demand = request_demand(
+                prompt,
+                1,
+                windows={"swa": self.cfg.sliding_window_size},
+                page_size=self.cfg.page_size,
+                prefill_retire_lag=0,
+                eviction_interval=1,
+                checkpoint_interval=cache.window_checkpoint_interval(),
+                chunk_size=chunk,
+            ).window_tokens["swa"]
+
+        self.assertEqual(
+            window_protected(cache), 2 * self.RETAINED - self.cfg.page_size
+        )
+        self.assertLessEqual(peak, demand)
+
+
 class TestUnifiedRadixCacheInt8MambaCheckpoint(
     UnifiedRadixCacheInt8MambaCheckpointFixtures, CustomTestCase
 ):
@@ -1870,6 +2163,36 @@ class TestUnifiedRadixCacheInt8MambaCheckpoint(
         )
         self.assertEqual(ckpt_pool.available_size(), ckpt_initial)
         self.assertEqual(cache.mamba_evictable_size(), 0)
+
+    def test_full_checkpoint_pool_evicts_a_cached_checkpoint(self):
+        """With the checkpoint pool full of cached states and active slots
+        free, storing one more checkpoint evicts a cached one first."""
+        cache, allocator, req_to_token_pool = build_fixture(
+            replace(self.cfg, kv_size=256)
+        )
+        ckpt_pool = req_to_token_pool.mamba_ckpt_pool
+        capacity = ckpt_pool.available_size()
+
+        def finish_and_release(tokens):
+            req = self._make_req(req_to_token_pool, tokens)
+            kv_indices = allocator.alloc(len(tokens))
+            self.assertIsNotNone(kv_indices)
+            req_to_token_pool.write(
+                (req.kv.req_pool_idx, slice(0, len(tokens))), kv_indices
+            )
+            req.last_node = cache.root_node_handle()
+            finish_req(cache, req, req.owned_kv_len())
+            req_to_token_pool.free(req)
+
+        for i in range(capacity):
+            finish_and_release([100 + i, 2, 3, 4])
+        self.assertEqual(ckpt_pool.available_size(), 0)
+        self.assertEqual(cache.mamba_evictable_size(), capacity)
+        self.assertGreater(req_to_token_pool.mamba_allocator.available_size(), 0)
+
+        finish_and_release([7, 8, 9, 10])
+        self.assertEqual(ckpt_pool.available_size(), 0)
+        self.assertEqual(cache.mamba_evictable_size(), capacity)
 
 
 def _component_with_cache(component_type, cache):
@@ -2173,7 +2496,11 @@ class TestSWADraftHistory(SWADraftHistoryFixtures, CustomTestCase):
         mapping = allocator.full_to_swa_index_mapping
         before = mapping[needed].clone()
         self.assertTrue(bool((before > 0).all()))
-        cache.evict(EvictParams(swa_num_tokens=1))
+        cache.evict(
+            EvictParams(
+                window_num_tokens={cache.window_sub_pool_of_slot(ComponentType.SWA): 1}
+            )
+        )
         torch.testing.assert_close(mapping[needed], before)
         match = cache.match_prefix(
             MatchPrefixParams(key=RadixKey(req.origin_input_ids))
@@ -2257,10 +2584,10 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
 
         boundary = (seq_len - 1) // page_size * page_size
         self.assertGreaterEqual(
-            boundary - req.kv.get_evicted_seqlen(ComponentType.SWA),
+            boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
             self.cfg.sliding_window_size,
             f"leaf ending at {boundary} keeps only "
-            f"{boundary - req.kv.get_evicted_seqlen(ComponentType.SWA)} live SWA tokens against a "
+            f"{boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0])} live SWA tokens against a "
             f"{self.cfg.sliding_window_size} window",
         )
         self.assertEqual(
@@ -2310,7 +2637,7 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         retire_window(req, owned - 1, cache)
         insert_boundary = (owned - 1) // page_size * page_size
         self.assertGreaterEqual(
-            insert_boundary - req.kv.get_evicted_seqlen(ComponentType.SWA),
+            insert_boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
             self.cfg.sliding_window_size,
         )
         req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
@@ -2321,7 +2648,7 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
             allocator.full_available_size() + cache.full_evictable_size(), full_total
         )
         self.assertEqual(
-            allocator.swa_available_size() + cache.swa_evictable_size(), swa_total
+            allocator.swa_available_size() + window_evictable(cache), swa_total
         )
         cache.sanity_check()
 
@@ -2350,7 +2677,7 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                 # 200 of 260 cached: a plain hit would leave a 60-row extend
                 prompt = cached + list(range(1001, 1061))
                 self.assertEqual(
-                    cache.swa_reprefill_tail_tokens(), 128 if bounded_replay else 0
+                    cache.window_reprefill_tail_tokens(), 128 if bounded_replay else 0
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
 
