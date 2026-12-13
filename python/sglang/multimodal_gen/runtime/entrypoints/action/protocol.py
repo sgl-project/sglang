@@ -23,6 +23,12 @@ from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     cosmos3_action_metadata,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.realtime.action_chunk import (
+    ActionChunkConflict,
+    ActionDeadlineExceeded,
+    parse_chunk_request,
+    remaining_ms,
+)
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -479,12 +485,60 @@ def build_action_sampling_params(
     )
 
 
+async def _infer_timed_chunk(payload, server_args, sp, req):
+    if server_args.num_gpus != 1:
+        raise ValueError("Timed action chunks require one GPU per worker")
+    if not isinstance(sp, ActionSamplingParams) or not sp.supports_action_sessions:
+        raise ValueError("This policy does not support realtime action sessions")
+    if (payload.get("runtime") or {}).get("deadline_ms") is not None:
+        raise ValueError("Use only realtime.deadline_unix_ms for a timed chunk")
+    tag = parse_chunk_request(
+        payload["realtime"],
+        server_args.pipeline_config,
+        supports_prefix=sp.supports_action_prefix,
+    )
+    session_id = f"action/{tag['session_id']}"
+    if req.realtime_session_id and req.realtime_session_id != session_id:
+        raise ValueError("Conflicting action session IDs")
+    req.realtime_session_id = session_id
+    req.extra.update(action_session=True, action_realtime=tag)
+    deadline = tag["deadline_unix_ms"]
+    try:
+        response = await async_scheduler_client.forward(
+            req, timeout_ms=min(2**31 - 1, remaining_ms(deadline))
+        )
+    except TimeoutError as exc:
+        raise ActionDeadlineExceeded("Action deadline elapsed") from exc
+    remaining_ms(deadline)
+    if response.error:
+        if response.error == "action_deadline_exceeded":
+            raise ActionDeadlineExceeded("Action deadline elapsed")
+        if response.error == "action_chunk_conflict":
+            raise ActionChunkConflict("Stale or missing action step")
+        if response.error.startswith("action_input_rejected:"):
+            raise ValueError(
+                response.error.removeprefix("action_input_rejected:").strip()
+            )
+        raise RuntimeError(response.error)
+    if not response.output:
+        raise RuntimeError("action policy returned no output")
+    output = response.output[0]
+    output["realtime"] = {
+        key: tag[key]
+        for key in ("session_id", "start_step", "deadline_unix_ms", "request_id")
+        if tag[key] is not None
+    }
+    return output
+
+
 async def infer_action(
     payload: dict[str, Any],
     server_args: ServerArgs,
 ) -> dict[str, Any]:
     sp = build_action_sampling_params(payload, server_args)
     req = prepare_request(server_args, sp)
+    if "realtime" in payload:
+        return await _infer_timed_chunk(payload, server_args, sp, req)
     response = await async_scheduler_client.forward(req)
     if getattr(response, "error", None):
         raise RuntimeError(response.error)
@@ -562,6 +616,8 @@ def action_generation_response(
             "prefix_cache_hit": bool(output.get("cache", {}).get("hit", False)),
         },
     }
+    if "realtime" in output:
+        response["realtime"] = output["realtime"]
     if "timings" in output:
         response["timings"] = output["timings"]
     if "cache" in output:

@@ -101,6 +101,11 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
     concat_rollout_trajectory_data,
 )
+from sglang.multimodal_gen.runtime.realtime.action_chunk import (
+    ActionChunkConflict,
+    ActionDeadlineExceeded,
+    remaining_ms,
+)
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 from sglang.multimodal_gen.runtime.realtime.video import (
     RAW_RGB_CONTENT_TYPE,
@@ -855,6 +860,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 if execution_start_time is not None
                 else time.monotonic()
             )
+            action_tag = req.extra.get("action_realtime")
+            if action_tag is not None:
+                remaining_ms(action_tag["deadline_unix_ms"])
             self._realtime_sessions.attach(req)
 
             # capture memory baseline for each req in grouped forward on rank-0
@@ -942,7 +950,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     deferred=False,
                 )
                 if req.extra.get("action_session") and not output_batch.error:
+                    if action_tag is not None:
+                        remaining_ms(action_tag["deadline_unix_ms"])
                     self._realtime_sessions.commit_actions(log_reqs)
+        except ActionChunkConflict:
+            output_batch = OutputBatch(error="action_chunk_conflict")
+        except ActionDeadlineExceeded:
+            output_batch = OutputBatch(error="action_deadline_exceeded")
         except RequestCancelledError as e:
             if propagate_forward_errors and forward_failed:
                 raise

@@ -24,6 +24,7 @@ class ActionSamplingParams:
     """Sampling parameters for policies that generate continuous actions."""
 
     supports_action_sessions: ClassVar[bool] = False
+    supports_action_prefix: ClassVar[bool] = False
     data_type: DataType = DataType.ACTION
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     request_id: str | None = field(default=None, metadata={"batch_sig_exclude": True})

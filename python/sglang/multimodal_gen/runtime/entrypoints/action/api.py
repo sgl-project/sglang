@@ -31,6 +31,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     save_image_to_path,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.realtime.action_chunk import (
+    ActionChunkConflict,
+    ActionDeadlineExceeded,
+)
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.srt.utils.json_response import orjson_response
@@ -50,6 +54,7 @@ _ACTION_VIDEO_EXTENSIONS = {
 }
 
 _ACTION_FORM_NON_PARAMETER_FIELDS = {
+    "realtime",
     "extra_body",
     "extra_params",
     "id",
@@ -197,6 +202,11 @@ async def _multipart_action_payload(request: Request, uploads_dir: str) -> dict:
             "observation": observation,
         },
         "parameters": parameters,
+        **(
+            {"realtime": _parse_extra_params(raw_form["realtime"], "realtime")}
+            if "realtime" in raw_form
+            else {}
+        ),
     }
 
 
@@ -230,6 +240,10 @@ async def create_action_generation(request: Request):
                     server_args,
                     preserve_numpy=wants_msgpack,
                 )
+    except ActionChunkConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ActionDeadlineExceeded as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if wants_msgpack:

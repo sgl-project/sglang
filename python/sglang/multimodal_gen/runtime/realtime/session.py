@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.realtime.action_chunk import ActionChunkConflict
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -54,6 +55,7 @@ class RealtimeSession:
     """reusable state container across realtime request chunks"""
 
     def __init__(self) -> None:
+        self.last_action_step: int | None = None
         self._states: dict[type[BaseRealtimeState], BaseRealtimeState] = {}
 
     @staticmethod
@@ -78,6 +80,7 @@ class RealtimeSession:
 
     def fork(self):
         session = RealtimeSession()
+        session.last_action_step = self.last_action_step
         session._states = {kind: state.fork() for kind, state in self._states.items()}
         return session
 
@@ -136,7 +139,12 @@ class RealtimeSessionCache:
         if session_id.startswith("action/") and req.extra.get("action_session"):
             # keep the live entry untouched until the worker finalizes the result
             old = self._sessions.get(session_id)
+            step = req.extra.get("action_realtime", {}).get("start_step")
+            if old is not None and old.last_action_step is not None:
+                if step is None or step <= old.last_action_step:
+                    raise ActionChunkConflict("stale or missing start_step")
             req.session = old.fork() if old is not None else RealtimeSession()
+            req.session.last_action_step = step
             return
 
         if session_id not in self._sessions:

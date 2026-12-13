@@ -553,6 +553,45 @@ Each worker retains up to 32 sessions, evicting the least recently used first.
 not transient inference allocations. A failed worker forward does not advance
 the episode. Start a new episode after eviction or a worker restart.
 
+#### Real-time action chunks
+
+On a single-GPU Praxis-1 worker, supply a top-level `realtime` object in the action request. Keep the client and server wall clocks synchronized. `start_step` is the absolute index of the next control command at request construction. Row zero of the returned chunk refers to that index.
+
+| Field | Meaning |
+| --- | --- |
+| `session_id` | Nonempty episode ID. Send a new ID at reset. Legacy `input.observation.session_id` is accepted and must match when both are present. |
+| `start_step` | Nonnegative integer. Successful timed requests advance the session in strictly increasing step order. |
+| `deadline_unix_ms` | Absolute Unix epoch time in milliseconds, including queueing and inference. |
+| `action_prefix` | Optional matrix of commands the controller is already committed to executing, starting at `start_step`, in the policy's output coordinates. Supply a nonempty prefix only when the checkpoint advertises that capability. |
+| `request_id` | Optional client correlation token. The response echoes it with the session, start step and deadline. |
+
+HTTP returns 504 for a missed deadline and 409 for a previously committed step. The WebSocket sends an error object and stays open for the next request. The controller owns its old buffer and continues consuming it while inference is in flight. Reject stale results even if the server produced them on time. After exhausting the buffer, use the controller's own empty-buffer behavior.
+
+Use `overlap_steps=0` for Praxis-1, which does not accept a prefix. The following functions run on the control-loop owner. The network task posts the payload asynchronously and returns the parsed response to that owner.
+
+```python
+import time
+from sglang.multimodal_gen.action_client import ActionChunkBuffer
+
+buffer = ActionChunkBuffer("robot-3-episode-17")
+
+def make_request(observation, task, budget_ms, overlap_steps):
+    now_ms = time.time_ns() // 1_000_000
+    return {"input": {"task": task, "observation": observation},
+            "realtime": buffer.request(now_ms + budget_ms, overlap_steps)}
+
+def control_tick(completed_response=None):
+    if completed_response is not None and "data" in completed_response:
+        buffer.accept(completed_response)
+    return buffer.pop()  # Next unconsumed row, or None when exhausted.
+```
+
+The first request starts with an empty prefix. When accepting a replacement, the buffer skips rows already consumed during inference. If execution has advanced past the agreed overlap, it keeps the old buffer.
+
+A timeout is not an acknowledgement of rollback: a reply can expire in transit
+after a successful worker commit. Do not retry a committed step or mix timed
+and untimed chunks within one episode. Use a fresh session ID on reset.
+
 ### LoRA Management
 
 A generation request can choose its own LoRA adapters with the `lora` field, without changing the adapters other requests get. The admin endpoints below set the server's own adapters, which every request without a `lora` field uses.
