@@ -123,7 +123,7 @@ See [OpenAI API: Served model name](/docs/sglang-diffusion/api/openai_api#served
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Default. Server warmup starts from a load-safe layout, measures the representative workload, then adjusts eligible component and layer residency before the ready signal. Offline and unsupported paths keep the static safe defaults.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Default. At startup, keeps all components resident if the least-free GPU has room for twice the per-GPU weights, sized from local safetensors headers or Hub headers on a cold cache. Batching and shared-memory devices skip this check. Otherwise, uses the model's safe offload defaults, with FSDP/CFG only on validated multi-GPU deployments where FSDP can replace DiT offload. On supported servers, warmup measures a representative workload and adjusts component and layer residency before signaling readiness. Offline and unsupported paths keep the startup layout.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`speed`</td>
