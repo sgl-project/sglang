@@ -7,6 +7,7 @@ import pickle
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -325,6 +326,52 @@ class TestGGUFTensors(CustomTestCase):
                 torch.testing.assert_close(
                     embeddings, expected[token_ids], rtol=0, atol=0
                 )
+
+
+def _sharded_load(loader, rows, *, cols=3):
+    shape = (rows, cols) if cols else (rows,)
+    param = torch.nn.Parameter(torch.zeros(4, *shape[1:]), requires_grad=False)
+    loaded = torch.arange(rows * (cols or 1), dtype=torch.float32).reshape(shape)
+    loader(param, loaded)
+    return param, loaded
+
+
+def _sharded_group_loader(rank):
+    with patch(
+        "sglang.srt.layers.linear.resolve_linear_parallel_group",
+        return_value=(rank, 2),
+    ):
+        return weight_utils.sharded_weight_loader(0, parallel_group="tp")
+
+
+class TestShardedWeightLoaderSize(CustomTestCase):
+    def test_wider_checkpoint_is_rejected(self):
+        """A checkpoint tensor wider than the group's shards must not load with
+        the extra rows silently dropped."""
+        # A 1D width not divisible by the group size takes the CPU padding path.
+        for rows, cols, cpu in ((10, 3, False), (9, None, True)):
+            with self.subTest(rows=rows, cols=cols, cpu=cpu):
+                with (
+                    patch.object(weight_utils, "is_cpu", return_value=cpu),
+                    self.assertRaisesRegex(ValueError, "more than the 2 x 4"),
+                ):
+                    _sharded_load(_sharded_group_loader(rank=0), rows=rows, cols=cols)
+
+    def test_exact_checkpoint_loads_each_rank_window(self):
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                param, loaded = _sharded_load(_sharded_group_loader(rank), rows=8)
+                self.assertTrue(
+                    torch.equal(param.data, loaded[rank * 4 : rank * 4 + 4])
+                )
+
+    def test_default_group_is_not_size_checked(self):
+        """Default-group callers may size shards by the full TP group while the
+        rank comes from attention TP, so their width is not checked."""
+        parallel = SimpleNamespace(attn_tp_rank=0, attn_tp_size=2, tp_size=4)
+        with patch.object(weight_utils, "get_parallel", return_value=parallel):
+            loader = weight_utils.sharded_weight_loader(0)
+        _sharded_load(loader, rows=16)
 
 
 if __name__ == "__main__":
