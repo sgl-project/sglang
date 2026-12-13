@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NVLink subgroup collectives for vocab-parallel LM head."""
+"""Metadata packing and collective decisions for DSpark vocabulary parallelism."""
 
 from __future__ import annotations
 

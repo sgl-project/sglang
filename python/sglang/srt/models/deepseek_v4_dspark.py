@@ -1075,14 +1075,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         x = last.norm(x_post_hc)
         return self._project_base_logits(x)
 
-    def compute_vp_base_logits(self, x, group):
+    def compute_vp_base_logits(self, x, group, *, slot_rows: int):
         from sglang.srt.distributed.device_communicators.vocab_exchange import (
             hidden_all_gather,
         )
 
         features = self.collapse_hc_head(x)
         hidden = self.stages[-1].norm(features)
-        return self._project_base_logits(hidden_all_gather(group, hidden)), features
+        hidden = hidden_all_gather(group, hidden, slot_rows=slot_rows)
+        return self._project_base_logits(hidden), features
 
     def _project_base_logits(self, x):
         weight = self.lm_head.weight

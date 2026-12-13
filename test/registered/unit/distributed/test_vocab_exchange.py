@@ -37,6 +37,62 @@ class _FakeGroup:
 
 
 class TestRowAllToAll(CustomTestCase):
+    def test_dspark_verify_fallback_exchanges_active_and_idle_rows(self):
+        from sglang.srt.speculative.dspark_components import dspark_vp_shard
+
+        world, bucket, gamma, width = 2, 3, 2, 4
+        slots, vocab = gamma + 1, world * width - 1
+        target = torch.arange(world * bucket * slots * world * width).reshape(
+            world, bucket, slots, world * width
+        )
+        draft = -target[:, :, :gamma] - 1
+        target_sends = target.flatten(0, 2).float().split(width, dim=1)
+        draft_sends = draft.flatten(0, 2).float().split(width, dim=1)
+
+        for rank, bs in enumerate((0, 2)):
+            exchanges = iter((target_sends, draft_sends))
+
+            def exchange(output, input):
+                sends = next(exchanges)
+                torch.testing.assert_close(input, sends[rank].reshape(-1))
+                _FakeGroup(rank, sends).all_to_all_single(output, input)
+
+            group = SimpleNamespace(world_size=world, all_to_all_single=exchange)
+            output = LogitsProcessorOutput(
+                next_token_logits=target_sends[rank],
+                next_token_logits_layout=LogitsLayout(
+                    kind="vocab",
+                    group="lm_head_vp",
+                    vocab=VocabSlice(
+                        start=rank * width, valid=width - rank, vocab_size=vocab
+                    ),
+                    local_rows=bucket * slots,
+                ),
+            )
+            with (
+                patch.object(LogitsLayout, "process_group", return_value=group),
+                patch.object(
+                    dspark_vp_shard, "vp_group_verify_plan", return_value=(False, True)
+                ),
+            ):
+                sharded, full = dspark_vp_shard.resolve_verify_shards(
+                    group,
+                    output,
+                    draft_sends[rank].reshape(world * bucket, gamma, width),
+                    bs=bs,
+                    slots=slots,
+                    draft_vocab_size=vocab,
+                    can_accept=False,
+                    need_full_draft=bool(bs),
+                )
+            self.assertFalse(sharded)
+            self.assertIsNone(next(exchanges, None))
+            torch.testing.assert_close(full, draft[rank, :bs, :, :vocab].float())
+            torch.testing.assert_close(
+                output.next_token_logits,
+                target[rank, :bs, :, :vocab].reshape(bs * slots, vocab).float(),
+            )
+
     def test_returns_each_rank_its_own_rows_over_the_full_vocab(self):
         world, max_rows, shard, vocab = 4, 5, 8, 30
         local_rows = [5, 2, 0, 4]

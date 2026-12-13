@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.communication.dspark_sharded_accept import (
@@ -12,17 +12,17 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_t
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.nvlink_vocab_gather import (
-    pack_and_gather_draft_meta,
-    pack_and_gather_verify_meta,
-    vp_group_verify_plan,
-)
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     lm_head_vp_group,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.dspark_components.dspark_draft import draft_markov_block
+from sglang.srt.speculative.dspark_components.dspark_vp_metadata import (
+    pack_and_gather_draft_meta,
+    pack_and_gather_verify_meta,
+    vp_group_verify_plan,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -31,8 +31,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dspark_components.dspark_draft import DraftNoise
 
 
-@dataclass(frozen=True)
-class DsparkVpShard:
+class DsparkVpShard(msgspec.Struct, frozen=True):
     group: GroupCoordinator
     spans_replicas: bool
 
@@ -97,6 +96,7 @@ class DsparkVpShard:
         bs,
         *,
         gamma,
+        slot_rows,
         step_temperatures,
         noise,
         tp_sync,
@@ -115,7 +115,7 @@ class DsparkVpShard:
             bs,
         )
         vp_base_logits, confidence_features = model.compute_vp_base_logits(
-            model_hidden, self.group
+            model_hidden, self.group, slot_rows=slot_rows
         )
         vp_base_logits = vp_base_logits.view(vp_bs, gamma, -1)
         vp_tokens, _ = draft_markov_block(

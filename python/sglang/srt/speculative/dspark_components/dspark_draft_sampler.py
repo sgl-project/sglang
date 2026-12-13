@@ -257,6 +257,7 @@ class DsparkDraftSampler:
                 anchor,
                 bs,
                 gamma=self.gamma,
+                slot_rows=self.max_bs * self.gamma,
                 step_temperatures=self.params.step_temperatures,
                 noise=self._noise,
                 tp_sync=self._tp_sync,

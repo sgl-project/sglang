@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.nvlink_vocab_gather import (
+from sglang.srt.speculative.dspark_components.dspark_vp_metadata import (
     pack_and_gather_draft_meta,
     pack_and_gather_verify_meta,
     vp_group_verify_plan,
