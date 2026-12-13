@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -21,6 +22,7 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
 )
 from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import (
     Pi05CheckpointManifest,
+    Pi05OverlapPrefixGraphRunner,
     Pi05PolicyModel,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_preprocess import (
@@ -32,6 +34,7 @@ from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLADenoiseGraphRunner,
     VLADenoiseGraphSignature,
     VLAPrefixGraphRunner,
+    VLAPrefixGraphSignature,
     _BoundedCaptureCache,
     _CapturedDenoiseGraph,
 )
@@ -123,6 +126,40 @@ def test_denoise_graph_copies_mutable_prefix_graph_output():
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph replay",
+)
+def test_overlapping_actions_keep_their_own_prefix_after_replay():
+    runner = Pi05OverlapPrefixGraphRunner(max_entries=1, evict_on_miss=True)
+
+    def encode(inputs):
+        (tokens,) = inputs
+        return PrefixContext(
+            past_key_values=VLADensePrefixCache(((tokens + 1, tokens + 2, None),)),
+            prefix_pad_masks=tokens > 0,
+            prefix_len=tokens.shape[1],
+        )
+
+    outputs = []
+    for value, length in enumerate((2, 2, 3)):
+        tokens = torch.full((1, length), float(value), device="cuda")
+        sig = VLAPrefixGraphSignature(
+            1, (tuple(tokens.shape),), ("float32",), (), "single"
+        )
+        outputs.append(runner.capture_or_run(sig, encode, (tokens,)))
+
+    info = runner.cache_info()
+    assert (
+        info.captures == 2 and info.hits == info.evictions == 1 and info.failures == 0
+    )
+    for i, output in enumerate(outputs):
+        keys, values, _ = output.past_key_values[0]
+        assert keys.eq(i + 1).all()
+        assert values.eq(i + 2).all()
+        assert output.prefix_pad_masks.eq(bool(i)).all()
+
+
 def test_denoise_graph_copies_a_new_prefix_at_a_recycled_address(monkeypatch):
     """A request's K/V object can be allocated at the address of the previous
     request's freed one; the replay must still use the new observation."""
@@ -210,16 +247,39 @@ def test_graph_cache_evicts_lru_and_releases_graph():
     assert third.graph.reset_calls == 1
 
 
-def test_graph_cache_releases_lru_before_new_capture():
-    cache = _BoundedCaptureCache("test", max_entries=1, evict_on_miss=True)
-    first = _fake_capture()
-    cache.put("first", first)
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("stage", ["prefix", "action"])
+def test_graph_eviction_waits_before_reset_only_with_overlap(
+    monkeypatch, stage, overlap
+):
+    device = torch.device("cuda:0")
+    tensor = SimpleNamespace(device=device)
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: calls.append(dev))
+    if stage == "prefix":
+        cls = Pi05OverlapPrefixGraphRunner if overlap else VLAPrefixGraphRunner
+        runner = cls(max_entries=1, evict_on_miss=True)
+        monkeypatch.setattr(runner, "_replay_output", lambda output, device: output)
+        args = ((tensor,),)
+    else:
+        runner = VLADenoiseGraphRunner(max_entries=1, evict_on_miss=True)
+        if overlap:
+            runner.sync_on_evict = True
+        args = (_prefix_context(1.0, "prefix"), tensor, tensor)
 
-    cache.prepare_admission("second")
+    def capture(*args):
+        # Stub capture so its warmup synchronizations cannot be counted here.
+        calls.append("capture")
+        entry = Mock(static_inputs=(Mock(),), current_context_digest="prefix")
+        entry.graph.reset.side_effect = lambda: calls.append("reset")
+        return entry
 
-    assert not cache.entries
-    assert first.graph.reset_calls == 1
-    assert cache.info().evictions == 1
+    monkeypatch.setattr(runner, "_capture", capture)
+    for signature in ("A", "A", "B"):
+        runner.capture_or_run(signature, None, *args)
+    waits = [device] if overlap else []
+    assert calls == ["capture", *waits, "reset", "capture"]
+    assert runner.cache_info().hits == runner.cache_info().evictions == 1
 
 
 def test_non_evicting_graph_cache_rejects_new_signature_at_capacity():

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +9,14 @@ import torch
 
 import sglang.multimodal_gen.runtime.pipelines_core.stages.vla as vla
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.runtime.managers.pi05_overlap_scheduler import (
+    Pi05OverlapScheduler,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_overlap import (
+    Pi05OverlapActionDenoisingStage,
+    Pi05OverlapPrefixEncodingStage,
+)
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
@@ -38,17 +48,17 @@ class Model:
         self.prefix_calls += 1
         self.last_prefix_graph = kwargs["use_cuda_graph"]
         n = observation.length
-        kv = torch.ones(1, 1, n, 4)
+        kv = torch.ones(1, 1, n, 4, device=self.device)
         return PrefixContext(
             VLADensePrefixCache([(kv, kv.clone(), None)]),
-            torch.ones(1, n, dtype=torch.bool),
+            torch.ones(1, n, dtype=torch.bool, device=self.device),
             n,
             {"full_attention": True},
         )
 
     def sample_noise(self, size, generator=None):
         self.noise_calls += 1
-        return torch.ones(size, 3, 4)
+        return torch.ones(size, 3, 4, device=self.device)
 
     def denoise_step(self, pc, x, t, **kwargs):
         return 0.2 * x.sin() + t[:, None, None] * 0.1
@@ -142,6 +152,74 @@ def test_unmarked_request_uses_existing_whole_trajectory_path(setup):
     assert "pi05_flow" not in vla.vla_state(req)
     assert result.output[0]["parameters"] == {"num_inference_steps": 5}
     assert result.output[0]["actions"] == [[0.0] * 4] * 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA streams")
+def test_segmented_overlap_replies_when_each_request_finishes(setup):
+    model, _, args, prep, prefix, action, post = setup
+    model.device = torch.device("cuda")
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.server_args = args
+    scheduler.waiting_queue = deque()
+    scheduler._pi05_arrivals = {}
+    scheduler._inflight_finalizes = deque()
+    replies = {}
+
+    def dispatch(items):
+        reqs = [req for _, req in items]
+        for req in reqs:
+            prep.forward(req, args)
+            prefix.forward(req, args)
+        action.run_grouped_requests(reqs, args)
+        return [post.forward(req, args) for req in reqs]
+
+    def reply(item, output):
+        assert output.error is None
+        assert {"pi05_flow", "pi05_segment_length", "prefix_context"}.isdisjoint(
+            vla.vla_state(item[1])
+        )
+        replies[item[0]] = output.output[0]
+
+    scheduler._dispatch_items = dispatch
+    scheduler._return_item_result = reply
+    reference = request("reference", 10, 3)
+    vla.vla_state(reference)["pi05_segment_length"] = 10
+    expected = dispatch([(None, reference)])[0].output[0]["actions"]
+    args.pipeline_config.enable_context_action_overlap = True
+    prefix = Pi05OverlapPrefixEncodingStage(model, None)
+    action = Pi05OverlapActionDenoisingStage(model)
+    short, long = request("short", 3, 3), request("long", 10, 3)
+    overlap = Pi05OverlapScheduler.__new__(Pi05OverlapScheduler)
+    overlap.scheduler = scheduler
+    overlap.context_stream, overlap.action_stream = (
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+    )
+    return_actions = overlap._return_actions
+
+    def finalize(items, outputs, done, start):
+        for _, req in items:
+            state = vla.vla_state(req)
+            assert state["pi05_flow"].remaining == 0
+            assert state["prefix_context"] is not None
+        return_actions(items, outputs, done, start)
+
+    overlap._return_actions = finalize
+    with ThreadPoolExecutor(1) as scheduler._finalize_executor:
+        overlap._dispatch([(b"a", short), (b"b", long)])
+        scheduler._inflight_finalizes.popleft().result(timeout=30)
+        assert set(replies) == {b"a"}
+        assert replies[b"a"]["timings"]["actual_nfe"] == 3
+        client, survivor, _ = scheduler.waiting_queue.popleft()
+        assert survivor is long and vla.vla_state(long)["pi05_flow"].remaining == 7
+        first_segment_ms = vla.vla_timings(survivor)["action_denoise_ms"]
+        overlap._dispatch([(client, survivor)])
+        scheduler._inflight_finalizes.popleft().result(timeout=30)
+    assert not scheduler.waiting_queue
+    assert replies[b"b"]["actions"] == expected
+    timings = replies[b"b"]["timings"]
+    assert timings["segment_count"] == 2 and timings["actual_nfe"] == 10
+    assert 0 < first_segment_ms < timings["action_denoise_ms"]
 
 
 def test_parked_request_releases_retired_cohort_storage(setup):
