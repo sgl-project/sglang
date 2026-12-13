@@ -1523,10 +1523,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
+        layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._raise_if_native_kv_cache_disabled()
-        layer_id = layer.layer_id
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
         self._set_kv_buffer_npu(layer, layer_id, loc, cache_k, cache_v)
 
     def _set_kv_buffer_npu(

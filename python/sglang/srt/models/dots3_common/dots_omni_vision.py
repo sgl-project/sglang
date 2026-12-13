@@ -12,6 +12,7 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import VisionAttention as SGLVisionAttention
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.utils.device import is_npu
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -491,7 +492,7 @@ class MoEVisionBlock(nn.Module):
             and layer_number < len(config.pyramid_num_routed)
             and config.pyramid_num_routed[layer_number] > 0
         )
-        if is_moe and config.enable_fp8_moe:
+        if is_moe and config.enable_fp8_moe and not is_npu():
             self.mlp = MoESwiGLUFFNFP8(config, layer_number)
         elif is_moe:
             self.mlp = MoESwiGLUFFN(config, layer_number)

@@ -158,7 +158,9 @@ class SWAKVPool(BaseSWAKVPool):
             self.dsa_kv_cache_store_fp8 = self.full_kv_pool.dsa_kv_cache_store_fp8
             self.kv_scale_ue8m0 = self.full_kv_pool.kv_scale_ue8m0
             self.kv_cache_dim = self.full_kv_pool.kv_cache_dim
-        if isinstance(self.full_kv_pool, DSATokenToKVPool):
+        if isinstance(self.full_kv_pool, DSATokenToKVPool) or (
+            getattr(self.full_kv_pool, "index_head_dim", None) is not None
+        ):
             self.index_head_dim = self.full_kv_pool.index_head_dim
         # {layer_id: (index, is_swa_layer)}
         self.layers_mapping: Dict[int, Tuple[int, bool]] = {}
@@ -372,6 +374,29 @@ class SWAKVPool(BaseSWAKVPool):
             cache_k_rope,
             layer_id_override=layer_id_pool,
         )
+
+    def _transfer_full_attention_id(self, layer_id: int) -> int:
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        assert not is_swa_layer, (
+            f"Layer {layer_id} is a sliding-window layer, not full attention"
+        )
+        return layer_id_pool
+
+    def get_combined_kv_buffer(self, layer_id: int):
+        self._wait_for_layer(layer_id)
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        if is_swa_layer:
+            return self.swa_kv_pool.get_combined_kv_buffer(layer_id_pool)
+        return self.full_kv_pool.get_combined_kv_buffer(layer_id_pool)
+
+    def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
+        layer_id_pool = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_buffer(layer_id_pool)
+
+    def set_index_k_buffer(self, layer_id: int, *args, **kwargs):
+        layer_id_pool = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.set_index_k_buffer(layer_id_pool, *args, **kwargs)
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]

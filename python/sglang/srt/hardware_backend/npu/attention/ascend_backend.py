@@ -475,6 +475,7 @@ class AscendAttnBackend(AttentionBackend):
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
+        self.runner_ids = getattr(model_runner, "runner_ids", None)
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.dcp_fp8_sparse_attention = None
@@ -5109,6 +5110,7 @@ class AscendAttnMultiStepDraftBackend:
     ):
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
+        self.runner_ids = getattr(model_runner, "runner_ids", None)
 
         self.attn_backends = []
         for step_id in range(self.speculative_num_steps):
