@@ -98,7 +98,7 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "random"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
@@ -374,35 +374,19 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
-class TestRandomWithPriority(CustomTestCase):
-    def setUp(self):
-        # calc_priority reads the disaggregation mode.
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
+class TestRandomWithPriority(_ServerArgsTestCase):
+    def test_shuffles_within_each_priority(self):
+        queue = _mixed_queue(32)
+        planner = _make_planner("random", priority=True)
+        with patch.object(random, "shuffle", side_effect=random.Random(0).shuffle):
+            order = planner.calc_priority(queue)
 
-    def test_shuffles_within_priority_only(self):
-        queue = [
-            _make_req(f"{tier}{i}", "", [i], priority=10 if tier == "high" else 0)
-            for i in range(16)
-            for tier in ("low", "high")
-        ]
-        arrival = [r.rid for r in queue]
-        for low_values_first, first in ((False, "high"), (True, "low")):
-            with self.subTest(low_values_first=low_values_first):
-                policy = SchedulePlanner(
-                    policy="random",
-                    tree_cache=RadixCache.create_simulated(),
-                    enable_hierarchical_cache=True,
-                    enable_priority_scheduling=True,
-                    schedule_low_priority_values_first=low_values_first,
-                )
-                random.seed(0)
-                order = [r.rid for r in policy.calc_priority(list(queue))]
-                head = order[:16]
-                self.assertTrue(all(rid.startswith(first) for rid in head))
-                # Still random inside a priority, not arrival order.
-                self.assertNotEqual(head, [rid for rid in arrival if rid in head])
+        for priority in {r.priority for r in queue}:
+            with self.subTest(priority=priority):
+                arrival = [r.rid for r in queue if r.priority == priority]
+                shuffled = [r.rid for r in order if r.priority == priority]
+                self.assertCountEqual(shuffled, arrival)
+                self.assertNotEqual(shuffled, arrival)
 
 
 class TestLpmWithPriority(_ServerArgsTestCase):
