@@ -651,10 +651,24 @@ class DSparkDraftMixin:
         if hasattr(self, "configure_embed_dtype"):
             self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
-        if (
-            not self.supports_vocab_parallel_draft_logits
-            or int(getattr(lm_head, "tp_size", 1)) <= 1
-        ):
+        if int(getattr(lm_head, "tp_size", 1)) <= 1:
+            return
+        if not self.supports_vocab_parallel_draft_logits:
+            # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: the TP-sharded vanilla markov
+            # step only; every other head keeps the whole-vocab base logits.
+            if (
+                envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+                and type(self.markov_head) is VanillaMarkov
+                and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+                and not getattr(lm_head, "use_attn_tp_group", False)
+                and int(lm_head.num_embeddings_per_partition)
+                == int(lm_head.shard_indices.org_vocab_end_index)
+                - int(lm_head.shard_indices.org_vocab_start_index)
+            ):
+                self.markov_head.configure_tp_shard(
+                    lm_head=lm_head,
+                    prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
+                )
             return
         if (
             type(self.markov_head) is VanillaMarkov
