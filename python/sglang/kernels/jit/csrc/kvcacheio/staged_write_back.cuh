@@ -36,7 +36,11 @@ inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
     Dl_info info{};
     if (dladdr(result.symbol, &info) != 0 && info.dli_fname != nullptr) {
       if (void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)) {
-        get_rt_ver = reinterpret_cast<RuntimeGetVersionFn>(dlsym(handle, "cudaRuntimeGetVersion"));
+        void* rt_ver_sym = dlsym(handle, "cudaRuntimeGetVersion");
+        Dl_info rt_ver_info{};
+        if (rt_ver_sym != nullptr && dladdr(rt_ver_sym, &rt_ver_info) != 0 && rt_ver_info.dli_fbase == info.dli_fbase) {
+          get_rt_ver = reinterpret_cast<RuntimeGetVersionFn>(rt_ver_sym);
+        }
         dlclose(handle);
       }
     }
