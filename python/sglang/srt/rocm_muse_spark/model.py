@@ -111,8 +111,10 @@ from sglang.srt.rocm_muse_spark.layers import (
 )
 from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_supported
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
+    SPExpertGather,
     SPShape,
     prepare_ulysses,
+    sp_early_gather_applies,
     sp_gather,
     sp_gather_routed,
     sp_gather_routed_mx,
@@ -1250,12 +1252,21 @@ class MuseSpark1xMoE(nn.Module):
             and self.uses_a4w4(sp.padded, target_verify)
             and mxfp4_moe.GFX1250_SP_MX_GATHER
         )
+        # MXFP4 SP prefill: the expert input's FP4 rows gather under the router (SPExpertGather).
+        early = (
+            SPExpertGather(sp.padded)
+            if sp_early_gather_applies(sp)
+            and getattr(self.experts, "gfx1250_a8w4", None) is None
+            and self.uses_a4w4(sp.padded, target_verify)
+            else None
+        )
         topk_scores, topk_ids, expert_input, quantized = self.route(
             hidden_states,
             quantize_a4=quantize_a4,
             x_fp8=x_fp8,
             prefill_fp8=prefill_fp8,
             defer_norm=defer_norm,
+            expert_input_hook=None if early is None else early.start,
         )
         rows = topk_ids.shape[0] if sp is None else sp.padded
         use_a4w4 = self.uses_a4w4(rows, target_verify)
@@ -1303,6 +1314,10 @@ class MuseSpark1xMoE(nn.Module):
                     if defer_norm
                     else None,
                 )
+                expert_input = None
+            elif early is not None and early.started:
+                # The FP4 rows were gathered under the router; the scales travel with the routing.
+                quantized, topk_ids, topk_scores = early.finish(topk_ids, topk_scores)
                 expert_input = None
             else:
                 if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is None:
@@ -1404,10 +1419,13 @@ class MuseSpark1xMoE(nn.Module):
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
         defer_norm: bool = False,
+        expert_input_hook=None,
     ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
-        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
+        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
+        ``expert_input_hook``: on the separate router path, the expert input is computed first and handed to it
+        before the router runs (independent work, same values)."""
         if (
             router_pooler.SHARED_ROUTER_POOLER
             and _USE_ROUTER_GEMV
@@ -1429,23 +1447,32 @@ class MuseSpark1xMoE(nn.Module):
             return router_pooler.route_with_shared_pooler(
                 self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
             )
+
+        def pooled():
+            expert_input = (
+                _dense_linear(
+                    hidden_states,
+                    self.pre_expert_proj,
+                    max_m=128,
+                    prefill_fp8=prefill_fp8,
+                    x_fp8=x_fp8,
+                )
+                if self.pre_expert_proj is not None
+                else hidden_states
+            )
+            if self.pre_expert_norm is not None and not defer_norm:
+                expert_input = self.pre_expert_norm(expert_input)
+            return expert_input
+
+        if expert_input_hook is not None:
+            expert_input = pooled()
+            expert_input_hook(expert_input)
         router_logits = self._router_logits(hidden_states)
         topk_scores, topk_ids = self._routing_op().forward(
             None, router_logits, self.top_k, True
         )
-        expert_input = (
-            _dense_linear(
-                hidden_states,
-                self.pre_expert_proj,
-                max_m=128,
-                prefill_fp8=prefill_fp8,
-                x_fp8=x_fp8,
-            )
-            if self.pre_expert_proj is not None
-            else hidden_states
-        )
-        if self.pre_expert_norm is not None and not defer_norm:
-            expert_input = self.pre_expert_norm(expert_input)
+        if expert_input_hook is None:
+            expert_input = pooled()
         return topk_scores, topk_ids, expert_input, None
 
     def uses_compact_a4(self, rows: int, target_verify: bool) -> bool:
