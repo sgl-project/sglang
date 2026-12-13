@@ -3005,7 +3005,7 @@ class TestSizeAccounting:
 
 
 class TestCollectResidencyTargets:
-    @pytest.mark.parametrize("lifetime", ["stage", "permanent"])
+    @pytest.mark.parametrize("lifetime", ["forward", "permanent"])
     @pytest.mark.parametrize("policy", ["leading", "strided"])
     def test_lazy_frontier_uses_real_server_args_tuning(self, lifetime, policy):
         args = ServerArgs.__new__(ServerArgs)
@@ -3016,7 +3016,7 @@ class TestCollectResidencyTargets:
         args.dit_offload_prefetch_size = 0.0
         args.dit_layerwise_resident_layers = 0.0
         args.dit_layerwise_residency_policy = "leading"
-        args.dit_layerwise_residency_lifetime = "stage"
+        args.dit_layerwise_residency_lifetime = "forward"
         module = _FakeLazyLayerwiseDit()
 
         candidates = collect_residency_targets(
@@ -3478,7 +3478,7 @@ class TestCollectResidencyTargets:
                 0.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3517,7 +3517,7 @@ class TestCollectResidencyTargets:
                 0.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3566,7 +3566,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3596,7 +3596,7 @@ class TestCollectResidencyTargets:
                 0.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3812,7 +3812,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3890,7 +3890,7 @@ class TestCollectResidencyTargets:
                 0.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -3999,7 +3999,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -4062,7 +4062,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -4088,7 +4088,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -4126,7 +4126,7 @@ class TestCollectResidencyTargets:
                 1.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
 
@@ -4162,7 +4162,7 @@ class TestApplyAndRollback:
                 0.0,
                 0.0,
                 "leading",
-                "stage",
+                "forward",
             ),
         )
         target = next(

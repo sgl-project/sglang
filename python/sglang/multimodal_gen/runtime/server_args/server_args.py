@@ -54,9 +54,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
-    RESIDENCY_LIFETIME_ALIASES,
+    RESIDENCY_LIFETIME_FORWARD,
     RESIDENCY_LIFETIME_PERMANENT,
-    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -436,7 +435,7 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
     # the server.
-    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_STAGE
+    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD
     # Per-component overrides of the four knobs above; an entry wins for that
     # component.
     layerwise_prefetch_size: dict[str, float] | str | None = field(default_factory=dict)
@@ -1473,16 +1472,9 @@ class ServerArgs(DisaggServerArgsMixin):
             _pick(
                 lifetime_map,
                 self.dit_layerwise_residency_lifetime,
-                RESIDENCY_LIFETIME_STAGE,
+                RESIDENCY_LIFETIME_FORWARD,
             )
         )
-        if lifetime in RESIDENCY_LIFETIME_ALIASES:
-            logger.warning_once(
-                "Residency lifetime %r is now called %r; the old name still works.",
-                lifetime,
-                RESIDENCY_LIFETIME_ALIASES[lifetime],
-            )
-            lifetime = RESIDENCY_LIFETIME_ALIASES[lifetime]
         if lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {lifetime!r} for component "
@@ -3072,7 +3064,7 @@ class ServerArgs(DisaggServerArgsMixin):
             "once per request rather than once per step, so this trades VRAM for "
             "lower denoise latency when memory is available. How long they stay on "
             "the GPU is --dit-layerwise-residency-lifetime: released when the "
-            "denoise stage finishes by default, or kept for the life of the server.",
+            "request finishes by default, or kept for the life of the server.",
         )
         parser.add_argument(
             "--layerwise-prefetch-size",
@@ -3114,8 +3106,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Per-component override of --dit-layerwise-residency-lifetime, as "
             "component=value entries, e.g. --layerwise-residency-lifetime "
-            "transformer=permanent,video_vae=stage. 'stage' releases a "
-            "component's resident layers when its stage finishes for a request; "
+            "transformer=permanent,video_vae=forward. 'forward' releases a "
+            "component's resident layers when it finishes running for a request; "
             "'permanent' places them on the GPU at load time and never releases "
             "them.",
         )
@@ -3136,17 +3128,16 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--dit-layerwise-residency-lifetime",
             type=str,
-            choices=(*RESIDENCY_LIFETIMES, *RESIDENCY_LIFETIME_ALIASES),
-            metavar="{" + ",".join(RESIDENCY_LIFETIMES) + "}",
+            choices=RESIDENCY_LIFETIMES,
             default=ServerArgs.dit_layerwise_residency_lifetime,
             help="How long the DiT layers kept by --dit-layerwise-resident-layers "
-            "stay on the GPU. 'stage' (default): placed when the DiT starts its "
+            "stay on the GPU. 'forward' (default): placed when the DiT starts its "
             "denoise steps for a request and released when they finish, so they "
             "are transferred once per request and keep a copy in host memory. "
             "'permanent': placed at load time, no host copy, never released -- "
             "one transfer for the life of the server. Choose 'permanent' when the "
             "resident layers of every component fit on the GPU together; with "
-            "'stage' only the running component holds its set, so the peak is "
+            "'forward' only the running component holds its set, so the peak is "
             "the largest set rather than their sum.",
         )
 
@@ -4411,15 +4402,6 @@ class ServerArgs(DisaggServerArgsMixin):
                     "so there is no resident set to place."
                 )
 
-        if self.dit_layerwise_residency_lifetime in RESIDENCY_LIFETIME_ALIASES:
-            renamed = RESIDENCY_LIFETIME_ALIASES[self.dit_layerwise_residency_lifetime]
-            logger.warning(
-                "--dit-layerwise-residency-lifetime %r is now called %r; the old "
-                "name still works.",
-                self.dit_layerwise_residency_lifetime,
-                renamed,
-            )
-            self.dit_layerwise_residency_lifetime = renamed
         if self.dit_layerwise_residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"Invalid --dit-layerwise-residency-lifetime "

@@ -40,8 +40,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget i
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
+    RESIDENCY_LIFETIME_FORWARD,
     RESIDENCY_LIFETIME_PERMANENT,
-    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -49,7 +49,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     is_dit_component_name,
     layerwise_component_matches_any_selection,
     normalize_layerwise_offload_components,
-    normalize_residency_lifetime,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -1083,7 +1082,7 @@ class LayerwiseOffloadManager:
         resident_layers: int = 0,
         initialize: bool = True,
         residency_policy: str = RESIDENCY_POLICY_LEADING,
-        residency_lifetime: str = RESIDENCY_LIFETIME_STAGE,
+        residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD,
         pin_budget: HostPinBudget | None = None,
         pin_component_name: str = "layerwise offload",
         pin_during_initialization: bool = True,
@@ -1124,7 +1123,6 @@ class LayerwiseOffloadManager:
         self._resident_set = frozenset(range(self.num_layers)) - set(
             self._streamed_order
         )
-        residency_lifetime = normalize_residency_lifetime(residency_lifetime)
         if residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {residency_lifetime!r}, expected one "
@@ -1132,9 +1130,8 @@ class LayerwiseOffloadManager:
             )
         self.residency_lifetime = residency_lifetime
         # Placed on the device at load and never released: no host copy, no
-        # per-request transfer. Empty under `stage`, where the resident set is
-        # placed on the device when the component's stage starts running and
-        # released when it finishes.
+        # per-request transfer. Empty under `forward`, where the resident set is
+        # pinned when the component starts running and released when it finishes.
         self._permanent_set = (
             self._resident_set
             if residency_lifetime == RESIDENCY_LIFETIME_PERMANENT
@@ -1149,9 +1146,9 @@ class LayerwiseOffloadManager:
                 "layers, so nothing is kept and every layer streams.",
                 pin_component_name,
             )
-        # Under `stage`, armed on the first denoise forward so that the
-        # load-time prefetch below does not place the whole resident set before
-        # the DiT is the active component. Permanent layers are on the device from
+        # Under `forward`, armed on the first denoise forward so that the
+        # load-time prefetch below does not pin the whole resident set before the
+        # DiT is the active component. Permanent layers are on the device from
         # load, so that set is armed from the start.
         self._residency_active = bool(self._permanent_set)
         # True while load_all_layers materializes every layer for a resident
@@ -2385,7 +2382,7 @@ class LayerwiseOffloadManager:
         """
         if not self.enabled or self.device is None:
             return
-        # No host store to fall back to. `force` ends a stage-lifetime set;
+        # No host store to fall back to. `force` ends a forward-lifetime set;
         # it does not apply here.
         if layer_idx in self._permanent_set:
             return
