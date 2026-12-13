@@ -606,8 +606,9 @@ def test_implicit_offsets_probe_the_segments_kernels_resolve(
     )
 
 
+@pytest.mark.parametrize("preflight_skip", [False, True])
 def test_an_edge_out_of_memory_keeps_the_default_and_the_request(
-    stubbed, tmp_path, monkeypatch
+    stubbed, tmp_path, monkeypatch, preflight_skip
 ):
     """A first forward's own bucket is timed on synthetic inputs inside the
     out-of-memory guard: an edge probe that cannot be allocated leaves the
@@ -620,9 +621,16 @@ def test_an_edge_out_of_memory_keeps_the_default_and_the_request(
             raise torch.OutOfMemoryError("lower edge")
         return synthetic_call(call, lengths=lengths, **kwargs)
 
-    monkeypatch.setattr(
-        vision_auto, "_synthetic_call", short_of_memory_at_the_lower_edge
-    )
+    if preflight_skip:
+        monkeypatch.setattr(
+            vision_auto,
+            "_fits",
+            lambda call, *, lengths, **kwargs: sum(lengths) >= 7000,
+        )
+    else:
+        monkeypatch.setattr(
+            vision_auto, "_synthetic_call", short_of_memory_at_the_lower_edge
+        )
     monkeypatch.setattr(vision_auto, "_software_stack", lambda: {"gpu": "stub"})
     with envs.SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR.override(str(tmp_path)):
         vision_auto._disk_cache.cache_clear()

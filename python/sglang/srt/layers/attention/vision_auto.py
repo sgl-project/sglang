@@ -99,6 +99,10 @@ _NEVER = 1 << 62
 _HALF_DTYPES = (torch.float16, torch.bfloat16)
 
 
+class _EdgeDoesNotFit(Exception):
+    pass
+
+
 class _Decision(msgspec.Struct, frozen=True):
     """A bucket's kernel: ``best`` once a forward is known to make at least
     ``required_calls`` calls in the bucket, enough to repay its compile for a
@@ -555,6 +559,9 @@ class VisionAutoAttention(nn.Module):
                 return True
             for name in {decision.fallback, decision.best} - {self._incumbent}:
                 self._backends[name].forward(**synthetic)
+        except _EdgeDoesNotFit:
+            # leave the bucket pending without stopping warmup of other layouts
+            return True
         except torch.OutOfMemoryError:
             logger.warning(
                 "vision attention auto: out of memory at %s", _describe(bucket)
@@ -642,7 +649,7 @@ class VisionAutoAttention(nn.Module):
                 flatten_batch=self._flatten_batch,
                 maskless_sdpa=self._maskless_sdpa,
             ):
-                return []
+                raise _EdgeDoesNotFit
             edge = _synthetic_call(
                 call,
                 lengths=lengths,
