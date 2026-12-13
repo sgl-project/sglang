@@ -610,15 +610,16 @@ class SchedulePlanner:
         kv_admits: Callable[[List[Req]], bool],
     ) -> Optional[int]:
         """Reserve room beside the continuing chunk for the waiting requests that
-        rank ahead of it, and for the small class even when the chunk was aged
-        ahead of it, so a long aged prompt never holds a whole pass; the chunk
-        keeps at least the --prefill-chunk-share-min-tokens floor."""
+        rank ahead of it, and for the small class even when the chunk was
+        hard-aged ahead of it, so a long aged prompt never holds a whole pass; the
+        chunk keeps at least the --prefill-chunk-share-min-tokens floor."""
         if join_slots <= 0:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.tier_rank(chunked_req, remaining)
+        hard_aged = chunked_rank[0] == HARD_AGED
         floor = self._chunk_share_min_tokens
-        if not floor and chunked_rank[0] == HARD_AGED:
+        if not floor and hard_aged:
             # Arbitrary: half the pass, so the small class cannot hold a hard-aged
             # prompt to one page a pass and its wait stays bounded.
             floor = budget // 2
@@ -627,9 +628,10 @@ class SchedulePlanner:
         joiners: List[Req] = []
         for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
             work = prefill_work(self.tree_cache, req)
+            # A small chunk keeps the class's shortest-first order.
             if not (
                 self.ranker.tier_rank(req, work) < chunked_rank
-                or self._tiers.is_small(work)
+                or (hard_aged and self._tiers.is_small(work))
             ):
                 continue
             charge = self._continuing_chunk_charge(req, page_size)

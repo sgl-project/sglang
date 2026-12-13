@@ -6290,6 +6290,43 @@ class TestPrefillChunkShareArgs(CustomTestCase):
                     **tiers,
                 )
 
+    def test_tiers_rejected_where_they_do_not_apply(self):
+        """The validator is the only guard for these: the planner checks only the
+        schedule policy, and the ranker ignores an aging factor beside the tiers."""
+        spf = dict(schedule_policy="shortest-prefill-first")
+        small = dict(shortest_prefill_small_bypass_tokens=16384)
+        for kwargs, message in [
+            (small, "require --schedule-policy shortest-prefill-first"),
+            (
+                dict(**spf, **small, shortest_prefill_aging_factor=0.5),
+                "cannot be combined with --shortest-prefill-aging-factor",
+            ),
+            (
+                dict(**spf, **small, pp_size=2, disable_overlap_schedule=True),
+                "do not support pipeline parallelism",
+            ),
+            (
+                dict(**spf, **small, dllm_algorithm="LowConfidence"),
+                "do not support pipeline parallelism or --dllm-algorithm",
+            ),
+            (dict(**spf, shortest_prefill_small_bypass_tokens=-1), "must be >= 0"),
+            (
+                dict(**spf, shortest_prefill_hard_age_cap_s=60.0),
+                "requires --shortest-prefill-age-cap-s",
+            ),
+            (
+                dict(
+                    **spf,
+                    shortest_prefill_age_cap_s=120.0,
+                    shortest_prefill_hard_age_cap_s=60.0,
+                ),
+                "must be at least it",
+            ),
+        ]:
+            with self.subTest(**kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check(**kwargs)
+
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's

@@ -498,6 +498,29 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
             [req.rid for req in queue], ["aged", "small", "other", "newer"]
         )
 
+    def test_small_chunk_yields_only_to_shorter_small_requests(self):
+        """Within the small class the shortest goes first: a small prompt split at
+        the end of a pass is not capped for longer small requests, only for a
+        shorter one."""
+        now = 1000.0
+        self.planner.ranker.clock_now = now
+        chunk = self.make_req("chunk", 3000, entered=now)
+
+        def limit(waiting):
+            return self.planner.continuing_chunk_limit(
+                chunk,
+                waiting,
+                8192,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda reqs: True,
+            )
+
+        longer = [self.make_req(rid, 4000, entered=now) for rid in "ab"]
+        self.assertIsNone(limit(longer))
+        self.assertEqual(limit([self.make_req("c", 1000, entered=now)]), 8192 - 1024)
+
     def test_rejected_where_it_does_not_apply(self):
         with self.assertRaises(ValueError):
             self.make_planner(schedule_policy="fcfs")
