@@ -666,9 +666,7 @@ def _json_cache_autotune(model_runner: ModelRunner):
 
 
 def _post_capture_kv_view_ctx(model_runner: ModelRunner):
-    """Before post-capture finalize only a prefix of an MLA reservation is backed,
-    while MLA decode autotuning reads pages drawn from the whole kv_cache; expose
-    one backed page per request of the largest captured decode batch."""
+    """Expose only backed MLA pages to decode autotuning before finalize."""
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 
     pool = model_runner.token_to_kv_pool

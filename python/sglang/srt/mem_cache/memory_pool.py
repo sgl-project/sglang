@@ -5259,7 +5259,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         post_capture_active: bool = False,
     ):
         if post_capture_active:
-            # Reserved upper bound only (unbacked VA): page-align up, as the MHA pool.
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
             size,
@@ -5448,8 +5447,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # for disagg
     def get_contiguous_buf_infos(self):
         # MLA has only one kv_buffer, so only the information of this buffer needs to be returned.
-        # A post-capture buffer reserves more VA than it backs: register the rows
-        # at the current size, 0 for a skipped layer.
+        # Register only the backed rows (0 for a skipped layer).
         row_bytes = self.kv_cache_dim * self.store_dtype.itemsize
         kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
         kv_data_lens = [
@@ -5485,12 +5483,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     @contextmanager
     def backed_prefix_view(self, num_tokens: int):
-        """Back the first ``num_tokens`` slots (page-aligned) and expose only them
-        to reads. Kernels that draw page ids over the whole buffer (FlashInfer's
-        MLA decode autotuning: ``random_(0, num_pages)``) then stay inside backed
-        memory before post-capture finalize. The slots are the head of the final
-        pool, so backing them early leaves the post-capture KV budget unchanged
-        (``post_capture_backed_bytes`` is added back to it)."""
+        """Back the first ``num_tokens`` slots and expose only them to reads."""
         if not self.post_capture_active:
             yield
             return
@@ -6108,8 +6101,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self._finalize_allocation_log(size)
 
     def layer_buffer_rows(self, layer_index: int) -> int:
-        # KV-sharing consumers read their provider's latent rows, so they get a
-        # 0-row placeholder that keeps kv_buffer index-aligned by layer.
+        # KV-sharing consumers get a 0-row placeholder to keep layer indexing.
         if self.skip_kv_layers[layer_index]:
             return 0
         return super().layer_buffer_rows(layer_index)

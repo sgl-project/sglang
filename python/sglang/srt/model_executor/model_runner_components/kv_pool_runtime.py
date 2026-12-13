@@ -204,10 +204,7 @@ def compute_post_capture_kv_resize(
         ),
         default=0,
     )
-    # The DSA indexer scores query rows against the whole prefix into an fp32
-    # logits scratch that lives outside every pool and graph. Its row chunking
-    # caps the scratch at mqa_logits_static_budget_bytes; the worst-shape replay
-    # runs a short context and does not reach that cap, so reserve it here.
+    # Long-context indexer logits sit outside every pool and the replay.
     indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
     if indexer_logits_bytes:
         logger.info(

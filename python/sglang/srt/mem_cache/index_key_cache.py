@@ -193,7 +193,6 @@ class IndexKeyCache:
     def state_buf_infos(self):
         layer_num = self.pool.layer_num
         data_ptrs = [self.buffer[i].data_ptr() for i in range(layer_num)]
-        # The backed rows at the current index_buf_size (post-capture reserves more).
         num_pages = self._num_pages(self.pool.index_buf_size)
         data_lens = [
             self.buffer[i][: self._layer_num_pages(i, num_pages)].nbytes
