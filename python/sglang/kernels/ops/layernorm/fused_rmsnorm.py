@@ -6,6 +6,31 @@ from sglang.kernels.numerics import mul_rn_f32
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+_TRITON_PDL = None
+
+
+def _triton_pdl() -> bool:
+    """SGLANG_OPT_ERGO_TRITON_PDL (read once): 1 launches Ergo's fused q/k-norm
+    kernels with PDL, a griddepcontrol.wait before their first read and an early
+    trigger of their dependent right after it; 0 off."""
+    global _TRITON_PDL
+    if _TRITON_PDL is None:
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+        from sglang.srt.environ import envs
+
+        mode = envs.SGLANG_OPT_ERGO_TRITON_PDL.get()
+        if mode not in (0, 1):
+            raise ValueError(f"SGLANG_OPT_ERGO_TRITON_PDL={mode}: expected 0 or 1")
+        _TRITON_PDL = bool(mode) and not _is_hip and is_arch_support_pdl()
+    return _TRITON_PDL
+
+
+def _pdl_kwargs() -> dict:
+    """Launch kwargs of SGLANG_OPT_ERGO_TRITON_PDL (empty when off), for kernels
+    with USE_PDL / PDL_EARLY_TRIGGER constexprs."""
+    if not _triton_pdl():
+        return {}
+    return {"USE_PDL": True, "PDL_EARLY_TRIGGER": True, "launch_pdl": True}
 
 
 @triton.jit
@@ -317,7 +342,17 @@ def _fused_qk_rmsnorm_rope_kv_kernel(
     BLOCK_SIZE: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
     STORE_FP8_KV: tl.constexpr = True,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
 ):
+    if USE_PDL:
+        # Launched with launch_pdl: every read of qkv / cache_loc / positions comes
+        # after the wait.
+        tl.extra.cuda.gdc_wait()
+        if PDL_EARLY_TRIGGER:
+            # The dependent (attention) may launch now; its own wait covers this
+            # grid's stores.
+            tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(axis=0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < head_dim
@@ -483,6 +518,7 @@ def fused_qk_rmsnorm_rope_kv_from_qkv(
     }
     num_q_rows = num_tokens * num_q_heads
     num_kv_rows = num_tokens * num_k_heads
+    config.update(_pdl_kwargs())
     _fused_qk_rmsnorm_rope_kv_kernel[(num_q_rows + 2 * num_kv_rows,)](
         q_out,
         k_cache,

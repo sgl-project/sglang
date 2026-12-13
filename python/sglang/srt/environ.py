@@ -3075,6 +3075,10 @@ class Envs:
     # layers) and the K/V cache store (FP8, or the BF16 window sub-pool's BF16) in
     # one launch; Q stays BF16. Bit-identical to the unfused path.
     SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
+    # 1: the fused q/k-norm + RoPE + K/V store Triton kernels launch with PDL
+    # (launch_pdl), wait (griddepcontrol.wait) before their first read and release
+    # their dependent right after the wait (early trigger). Same results; 0 = off.
+    SGLANG_OPT_ERGO_TRITON_PDL = EnvInt(0)
 
     # ===================================================================
     # Weight Cache Daemon
