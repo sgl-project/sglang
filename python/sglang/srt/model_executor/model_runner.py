@@ -181,6 +181,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
     replace_graph_time_usage,
 )
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
+from sglang.srt.model_executor.model_interfaces import prepare_extend_input_embeds
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
@@ -219,7 +220,6 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_enable_ipc_weight_cache,
     maybe_precompile_model_kernels_after_loading,
     maybe_register_debug_tensor_dump_hook,
-    maybe_trigger_remote_instance_nccl_send_group,
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
@@ -1671,10 +1671,6 @@ class ModelRunner:
             )
 
         sync_before_load(model_config=self.model_config, load_config=self.load_config)
-        maybe_trigger_remote_instance_nccl_send_group(
-            tp_rank=get_parallel().tp_rank,
-            load_format=draft_load_format,
-        )
 
         if model_execution_config(self.model_role) is None:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts
@@ -2198,27 +2194,12 @@ class ModelRunner:
         input_embeds / replace_embeds overrides + get_embedding), shared by the
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
-        if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
-        # Multimodal batches carry pad values in input_ids; models that opt in
-        # apply their overrides after the multimodal embedding step instead.
-        if (
-            forward_batch.replace_embeds is not None
-            and forward_batch.replace_positions is not None
-            and not (
-                forward_batch.contains_mm_inputs()
-                and getattr(
-                    self.model, "applies_embed_overrides_in_mm_embedding", False
-                )
+        if self.pp_group.is_first_rank:
+            input_embeds = prepare_extend_input_embeds(
+                self.model, forward_batch, self.dtype
             )
-        ):
-            # Token embedding overrides: get base embeddings, scatter replacements
-            if "input_embeds" not in kwargs:
-                embed_layer = self.model.get_input_embeddings()
-                kwargs["input_embeds"] = embed_layer(forward_batch.input_ids)
-            kwargs["input_embeds"][forward_batch.replace_positions] = (
-                forward_batch.replace_embeds.to(kwargs["input_embeds"].dtype)
-            )
+            if input_embeds is not None:
+                kwargs["input_embeds"] = input_embeds
         if not self.is_generation:
             kwargs["get_embedding"] = True
         return kwargs

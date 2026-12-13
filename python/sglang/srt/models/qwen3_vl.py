@@ -1655,12 +1655,6 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
-        if input_embeds is not None and forward_batch.contains_mm_inputs():
-            raise ValueError(
-                "input_embeds cannot be combined with multimodal inputs; token "
-                "embedding overrides for multimodal batches are applied in "
-                "prepare_mm_inputs"
-            )
         if self.language_model_only or input_embeds is not None:
             hidden_states = self.model(
                 input_ids=input_ids,

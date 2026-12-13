@@ -9,8 +9,11 @@ subclass on that one path, so these cases walk every path.
 import asyncio
 import unittest
 from array import array
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -24,6 +27,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     GenerateReqInput,
@@ -37,6 +41,7 @@ from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -106,6 +111,33 @@ def _recv(rid, session_params=None):
 
 
 class TestRequestClassOverridePoints(CustomTestCase):
+    def test_qwen_mtp_rejects_positional_embeddings_before_prefill(self):
+        queued, rejected = [], []
+        scheduler = _scheduler({}, queued)
+        scheduler.spec_algorithm = SpeculativeAlgorithm.EAGLE
+        scheduler.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                spec_aux_config=SimpleNamespace(
+                    draft_model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            architectures=["Qwen3_5ForCausalLMMTP"]
+                        )
+                    )
+                )
+            )
+        )
+        scheduler.request_retirer = SimpleNamespace(retire_unadmitted=rejected.append)
+        recv = _recv("qwen-mtp-overrides")
+        recv.positional_embed_overrides = PositionalEmbeds(torch.ones(1, 4), [0])
+
+        with published_topology():
+            scheduler.handle_generate_request(recv)
+
+        self.assertEqual(queued, [])
+        (req,) = rejected
+        self.assertEqual(req.finished_reason.status_code, HTTPStatus.BAD_REQUEST)
+        self.assertIn("Qwen3.5 MTP draft", req.finished_reason.message)
+
     def test_scheduler_builds_every_generation_request_through_the_factory(self):
         """Plain, session, and unknown-session paths all yield the subclass."""
         enter_scope(self, published_topology())

@@ -520,7 +520,10 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
     ),
     (
         "InitWeightsSendGroupForRemoteInstanceReqInput",
-        &["/init_weights_send_group_for_remote_instance"],
+        &[
+            "/init_weights_send_group_for_remote_instance",
+            "/init_weights_send_group_for_remote_instance/preflight",
+        ],
     ),
     (
         "SendWeightsToRemoteInstanceReqInput",

@@ -3,13 +3,23 @@ score.bias scores like HF (no bias), and one that ships score.bias is scored
 with it."""
 
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import Qwen2Config
 
-from sglang.srt.model_loader.loader import _raise_on_missing_state_keys
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
+from sglang.srt.model_loader.loader import (
+    DefaultModelLoader,
+    RemoteInstanceModelLoader,
+    _raise_on_missing_state_keys,
+)
 from sglang.srt.models import qwen2_classification, qwen3_classification
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -58,6 +68,137 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     model.score(self.hidden),
                     self.hidden @ self.weight.T + self.bias,
                 )
+
+    def test_bias_free_disk_reload_matches_fresh_load(self):
+        for case in _CASES:
+            with self.subTest(cls=case[1]):
+                model = _build(*case)
+                fresh = _build(*case)
+                model.load_weights(
+                    [("score.weight", self.weight), ("score.bias", self.bias)]
+                )
+                fresh.load_weights([("score.weight", self.weight)])
+                bias_param = model.score.bias
+                updater = WeightUpdater(
+                    tp_rank=0,
+                    device="cpu",
+                    gpu_id=0,
+                    model_config=SimpleNamespace(
+                        dtype=torch.float32, revision=None, quantization=None
+                    ),
+                    custom_weight_loaders={},
+                    get_model=lambda: model,
+                    update_model_fields=lambda *args, **kwargs: None,
+                    recapture_cuda_graph=lambda: None,
+                    get_model_runner=lambda: None,
+                )
+                with (
+                    get_context().override_server_args(),
+                    patch(
+                        "sglang.srt.model_executor.model_runner_components.weight_updater.get_available_gpu_memory",
+                        return_value=0,
+                    ),
+                    patch.object(
+                        DefaultModelLoader,
+                        "_get_weights_iterator",
+                        side_effect=lambda _: iter([("score.weight", self.weight)]),
+                    ),
+                ):
+                    success, message = updater.update_weights_from_disk(
+                        "checkpoint", "auto", weight_name_filter=lambda _: True
+                    )
+                    self.assertTrue(success, message)
+                    torch.testing.assert_close(model.score.bias, self.bias)
+
+                    success, message = updater.update_weights_from_disk(
+                        "checkpoint", "auto"
+                    )
+                    self.assertTrue(success, message)
+                self.assertIs(model.score.bias, bias_param)
+                torch.testing.assert_close(
+                    model.score(self.hidden), fresh.score(self.hidden)
+                )
+
+    def test_transfer_engine_accepts_only_an_absent_optional_bias(self):
+        model = _build(*_CASES[0])
+        loader = RemoteInstanceModelLoader(
+            LoadConfig(
+                load_format="remote_instance",
+                remote_instance_weight_loader_backend="transfer_engine",
+            )
+        )
+        weight_info = (1024, self.weight.numel(), self.weight.element_size())
+        for metadata, expected in (
+            ({"score.weight": weight_info}, True),
+            ({}, False),
+            ({"score.weight": weight_info, "score.bias": None}, False),
+        ):
+            with self.subTest(metadata=metadata):
+                transfer_engine = Mock()
+                transfer_engine.batch_transfer_sync_read.return_value = 0
+                with patch(
+                    "sglang.srt.model_loader.loader.get_remote_instance_transfer_engine_info_per_rank",
+                    return_value=("seed:1234", metadata),
+                ):
+                    self.assertEqual(
+                        loader.load_model_from_remote_instance_by_transfer_engine(
+                            model, transfer_engine, "http://seed:30000", 0
+                        ),
+                        expected,
+                    )
+                if expected:
+                    transfer_engine.batch_transfer_sync_read.assert_called_once_with(
+                        "seed:1234",
+                        [model.score.weight.data_ptr()],
+                        [1024],
+                        [self.weight.numel() * self.weight.element_size()],
+                    )
+                    torch.testing.assert_close(
+                        model.score.bias, torch.zeros_like(self.bias)
+                    )
+                else:
+                    transfer_engine.batch_transfer_sync_read.assert_not_called()
+
+    def test_legacy_nccl_seed_is_rejected_before_group_build(self):
+        model = _build(*_CASES[0])
+        loader = RemoteInstanceModelLoader(
+            LoadConfig(
+                load_format="remote_instance",
+                remote_instance_weight_loader_backend="nccl",
+                remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+                remote_instance_weight_loader_seed_instance_service_port=30000,
+                remote_instance_weight_loader_send_weights_group_ports=[30001],
+                tp_rank=0,
+            )
+        )
+        client = Mock()
+        group = SimpleNamespace(
+            is_first_rank=True,
+            all_gather_object=lambda value: [value],
+            broadcast_object=lambda value: value,
+        )
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(tp_group=group),
+            patch(
+                "sglang.srt.model_loader.loader.NetworkAddress.resolve_host",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.post",
+                return_value=SimpleNamespace(status_code=404),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot verify its weight layout"
+            ):
+                loader.load_model_from_remote_instance_by_nccl(
+                    model,
+                    client,
+                    SimpleNamespace(dtype=torch.float32),
+                    SimpleNamespace(gpu_id=0),
+                )
+        client.build_group.assert_not_called()
 
     def test_snapshot_without_bias_still_loads(self):
         """Snapshots saved while the head was bias-free must keep loading by

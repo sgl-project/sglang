@@ -7,7 +7,11 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed as dist
 
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    ordered_weight_layout_digest,
+)
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
@@ -37,6 +41,24 @@ class WeightExporter:
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
             raise RuntimeError(reason)
+
+    def check_remote_weight_layout(self, expected: list[str]) -> tuple[bool, str]:
+        parallel = get_parallel()
+        if parallel.num_dp_ranks != 1 or parallel.pp_size != 1:
+            return (
+                False,
+                "NCCL weight layout preflight requires single DP and PP ranks.",
+            )
+        if len(expected) != self.tp_size:
+            return False, "Seed and receiver have different tensor parallel sizes."
+        local_digest = ordered_weight_layout_digest(self.get_model())
+        actual = parallel.tp_group.all_gather_object(local_digest)
+        if actual != expected:
+            return False, (
+                "Seed and receiver have different ordered NCCL weight layouts. "
+                "Start a seed with matching model weights and SGLang code."
+            )
+        return True, "NCCL weight layouts match."
 
     def init_weights_send_group_for_remote_instance(
         self,

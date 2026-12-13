@@ -52,8 +52,11 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    check_remote_nccl_weight_layout,
     get_remote_instance_transfer_engine_info_per_rank,
+    ordered_weight_layout_digest,
     register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
 )
 from sglang.srt.runtime_context import (
@@ -64,6 +67,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.network import NetworkAddress
 
 # Try to import accelerate (optional dependency)
 try:
@@ -3620,13 +3624,28 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
         load_config = self.load_config
-        instance_ip = socket.gethostbyname(socket.gethostname())
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_args = (
+            load_config.remote_instance_weight_loader_seed_instance_ip,
+            load_config.remote_instance_weight_loader_seed_instance_service_port,
+            load_config.remote_instance_weight_loader_send_weights_group_ports,
+            instance_ip,
+        )
+        if getattr(model, "optional_state_dict_keys", ()):
+            self._check_nccl_weight_layout(model, seed_args)
+        if load_config.tp_rank == 0:
+            threading.Thread(
+                target=trigger_init_weights_send_group_for_remote_instance_request,
+                args=seed_args,
+            ).start()
         start_build_group_tic = time.time()
-        client.build_group(
+        success, message = client.build_group(
             gpu_id=device_config.gpu_id,
             tp_rank=load_config.tp_rank,
             instance_ip=instance_ip,
         )
+        if not success:
+            raise RuntimeError(message)
         current_platform.synchronize()
         end_build_group_tic = time.time()
         logger.debug(
@@ -3634,16 +3653,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
 
         if load_config.tp_rank == 0:
-            t = threading.Thread(
+            threading.Thread(
                 target=trigger_transferring_weights_request,
-                args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
+                args=seed_args,
+            ).start()
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
@@ -3669,6 +3682,24 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         current_platform.empty_cache()
 
+    def _check_nccl_weight_layout(self, model, seed_args) -> None:
+        parallel = get_parallel()
+        if parallel.num_dp_ranks != 1 or parallel.pp_size != 1:
+            raise RuntimeError(
+                "NCCL weight layout preflight requires single DP and PP ranks."
+            )
+        group = parallel.tp_group
+        layouts = group.all_gather_object(ordered_weight_layout_digest(model))
+        error = None
+        if group.is_first_rank:
+            try:
+                check_remote_nccl_weight_layout(*seed_args, layouts=layouts)
+            except RuntimeError as exc:
+                error = str(exc)
+        error = group.broadcast_object(error)
+        if error is not None:
+            raise RuntimeError(error)
+
     def load_model_from_remote_instance_by_transfer_engine(
         self, model, transfer_engine, seed_url, tp_rank
     ) -> bool:
@@ -3677,8 +3708,9 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             get_remote_instance_transfer_engine_info_per_rank(seed_url, tp_rank)
         )
         if (
-            seed_transfer_engine_session_id is None
-            or seed_transfer_engine_weight_info is None
+            not isinstance(seed_transfer_engine_session_id, str)
+            or not seed_transfer_engine_session_id
+            or not isinstance(seed_transfer_engine_weight_info, dict)
         ):
             logger.error("Cannot get transfer engine session or weight info.")
             return False
@@ -3687,12 +3719,24 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         seed_ptr_list = []
         client_ptr_list = []
         client_len_list = []
+        optional_keys = getattr(model, "optional_state_dict_keys", ())
         for name, tensor in model.named_parameters():
-            weight_info = seed_transfer_engine_weight_info.get(name, None)
-            if weight_info is None:
+            if name not in seed_transfer_engine_weight_info:
+                if name in optional_keys:
+                    continue
                 logger.error(f"Cannot find weight info for {name}.")
                 return False
 
+            weight_info = seed_transfer_engine_weight_info[name]
+            if (
+                not isinstance(weight_info, (list, tuple))
+                or len(weight_info) != 3
+                or any(type(value) is not int for value in weight_info)
+                or not 0 <= weight_info[0] < 2**64
+                or (weight_info[0] == 0 and weight_info[1] > 0)
+            ):
+                logger.error(f"Malformed weight info for {name}.")
+                return False
             seed_ptr, seed_numel, seed_element_size = weight_info
             if (
                 seed_numel != tensor.numel()
@@ -3704,6 +3748,8 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     f"got ({tensor.numel()}, {tensor.element_size()})"
                 )
                 return False
+            if seed_numel == 0:
+                continue
             client_ptr = tensor.data_ptr()
             client_len = tensor.numel() * tensor.element_size()
             seed_ptr_list.append(seed_ptr)

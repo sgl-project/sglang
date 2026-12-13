@@ -32,7 +32,8 @@ from sglang.srt.models.qwen2 import Qwen2ForCausalLM, Qwen2Model
 
 class Qwen2ForSequenceClassification(nn.Module):
     # Snapshots saved while the score head was bias-free lack this key.
-    optional_state_dict_keys = ("score.bias",)
+    zero_missing_disk_weights = ("score.bias",)
+    optional_state_dict_keys = zero_missing_disk_weights
 
     def __init__(
         self,

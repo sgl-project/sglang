@@ -4054,6 +4054,29 @@ class Scheduler(
             )
             return
 
+        if req.input_embeds is not None and recv_req.mm_inputs is not None:
+            self._reject_bad_request(
+                req, "input_embeds cannot be combined with multimodal inputs."
+            )
+            return
+
+        if req.positional_embed_overrides is not None and (
+            self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone()
+        ):
+            draft_config = (
+                self.tp_worker.model_runner.spec_aux_config.draft_model_config
+            )
+            if (
+                draft_config is not None
+                and "Qwen3_5ForCausalLMMTP" in draft_config.hf_config.architectures
+            ):
+                self._reject_bad_request(
+                    req,
+                    "Positional embedding overrides are not supported with the "
+                    "Qwen3.5 MTP draft. Disable speculative decoding to use them.",
+                )
+                return
+
         if self.spec_algorithm.uses_block_verify():
             error_msg = validate_dflash_request(
                 req,
@@ -5473,6 +5496,7 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        batch_has_bidir = False
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -5494,6 +5518,9 @@ class Scheduler(
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            batch_has_bidir = (
+                bool(adder.can_run_list) and resumed_req.bidir_prefix_len >= 0
+            )
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5547,8 +5574,6 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
-        batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
-        batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5561,15 +5586,13 @@ class Scheduler(
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
 
-            # A forward batch runs one pooling mode, so setwise readout requests
-            # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Admit only the first request's mode; the other stays queued.
-            # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
+            # Pooling mode and full input embeddings are batch-wide. A resumed
+            # chunk already in can_run_list sets the same constraints.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
-                or (req.bidir_prefix_len >= 0 and batch_has_embeds)
-                or (req.input_embeds is not None and batch_has_bidir)
+                or (req.input_embeds is not None)
+                != (adder.can_run_list[0].input_embeds is not None)
             ):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
@@ -5659,8 +5682,6 @@ class Scheduler(
             if len(adder.can_run_list) > prev_can_run_len:
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
-                if req.input_embeds is not None:
-                    batch_has_embeds = True
                 if self.enable_lora:
                     running_loras.add(req.lora_id)
 

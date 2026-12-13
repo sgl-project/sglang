@@ -131,7 +131,8 @@ class Qwen3ForPooledOutput(nn.Module):
 
 class Qwen3ForSequenceClassification(Qwen3ForPooledOutput):
     # Snapshots saved while the score head was bias-free lack this key.
-    optional_state_dict_keys = ("score.bias",)
+    zero_missing_disk_weights = ("score.bias",)
+    optional_state_dict_keys = zero_missing_disk_weights
 
     def __init__(
         self,

@@ -776,6 +776,8 @@ class TestExtendForwardKwargs(CustomTestCase):
                 runner.support_pp = False
                 runner.is_generation = True
                 runner.dtype = dtype
+                runner.model = torch.nn.Identity()
+                runner.pp_group = SimpleNamespace(is_first_rank=True)
                 batch = ForwardBatch(
                     forward_mode=ForwardMode.EXTEND,
                     batch_size=1,

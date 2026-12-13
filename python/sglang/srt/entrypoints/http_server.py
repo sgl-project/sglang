@@ -1410,10 +1410,20 @@ async def update_weights_from_disk(
 
 
 @app.post("/init_weights_send_group_for_remote_instance")
+@app.post("/init_weights_send_group_for_remote_instance/preflight")
 async def init_weights_send_group_for_remote_instance(
     obj: Annotated[InitWeightsSendGroupForRemoteInstanceReqInput, Body()],
     request: Request,
 ):
+    preflight = request.url.path.endswith("/preflight")
+    if preflight != (obj.weight_layouts is not None):
+        return ORJSONResponse(
+            {
+                "success": False,
+                "message": "Weight layouts are required only for preflight.",
+            },
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
     (
         success,
         message,

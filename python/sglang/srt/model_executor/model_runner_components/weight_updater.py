@@ -121,6 +121,23 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _load_full_disk_checkpoint(loader, model, weights, target_device):
+    optional_keys = set(getattr(model, "zero_missing_disk_weights", ()))
+    if not optional_keys:
+        loader.load_weights_and_postprocess(model, weights, target_device)
+        return
+
+    def track_optional_weights():
+        for name, weight in weights:
+            optional_keys.discard(name)
+            yield name, weight
+
+    loader.load_weights_and_postprocess(model, track_optional_weights(), target_device)
+    with torch.no_grad():
+        for name in optional_keys:
+            model.get_parameter(name).zero_()
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
@@ -270,18 +287,16 @@ class WeightUpdater:
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            if (
-                weight_name_filter is not None
-                and type(active_loader) is DefaultModelLoader
-            ):
+            if weight_name_filter is None:
+                _load_full_disk_checkpoint(active_loader, model, iter, target_device)
+                model._weights_invalid_error = None
+            elif type(active_loader) is DefaultModelLoader:
                 DefaultModelLoader.load_weights_only(
                     model, iter, target_device, validate_complete=False
                 )
                 DefaultModelLoader.postprocess_weights(model, target_device)
             else:
                 active_loader.load_weights_and_postprocess(model, iter, target_device)
-            if weight_name_filter is None:
-                model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):

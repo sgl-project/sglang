@@ -56,6 +56,8 @@ To learn more details about R-Fork, please check **<a href="https://lmsys.org/bl
 
 The client asks the seed's admin endpoints to send the weights, so start both instances with the same `SGLANG_ADMIN_API_KEY` (or the same `--admin-api-key`): the client sends its own key to the seed, and a seed without one refuses the request.
 
+For Qwen2 and Qwen3 sequence classifiers, the NCCL layout check requires a single data-parallel rank and pipeline stage. Use a seed that supports the check and has the same ordered parameters as the client. To fork from an older seed that lacks `score.bias`, use TransferEngine instead. It loads weights by name and leaves the missing bias at zero.
+
 seed instance:
 ```shell Command
 export SGLANG_ADMIN_API_KEY=[admin_api_key]
