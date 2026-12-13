@@ -299,6 +299,42 @@ class TestHostMemory(unittest.TestCase):
         self.hugetlb("task/engine", 48, 2048, label="1GB")
         self.assertEqual(self.hugetlb_headroom(1024**3), 2000)
 
+    def test_memory_limit_walks_v2_ancestors_and_high(self):
+        self.configure("/system.slice/slurmstepd.scope/job_42/step_0/task_0")
+        self.memory("system.slice/slurmstepd.scope/job_42/step_0/task_0", 100)
+        self.memory("system.slice/slurmstepd.scope/job_42/step_0", 100)
+        self.memory("system.slice/slurmstepd.scope/job_42", 200, maximum=4096)
+        self.assertEqual(host_memory.cgroup_memory_limit_bytes(self.proc), 4096)
+
+        self.memory(
+            "system.slice/slurmstepd.scope/job_42/step_0",
+            100,
+            maximum="max",
+            high=2048,
+        )
+        self.assertEqual(host_memory.cgroup_memory_limit_bytes(self.proc), 2048)
+
+    def test_memory_limit_v1_ignores_unlimited_sentinel(self):
+        self.configure(v1=True)
+        self.memory("task/engine", 100, 2**63 - 4096, v1=True)
+        self.memory("task", 400, 2**63 - 4096, v1=True)
+        self.assertIsNone(host_memory.cgroup_memory_limit_bytes(self.proc))
+
+        self.memory("task", 400, 8192, v1=True)
+        self.assertEqual(host_memory.cgroup_memory_limit_bytes(self.proc), 8192)
+
+    def test_memory_limit_absent_procfs_returns_none(self):
+        self.assertIsNone(host_memory.cgroup_memory_limit_bytes(self.root / "missing"))
+
+    def test_memory_limit_unmounted_or_above_root_raises(self):
+        self.without_cgroupfs()
+        with self.assertRaises(RuntimeError):
+            host_memory.cgroup_memory_limit_bytes(self.proc)
+
+        self.configure("/../../../step_3/user/task_0")
+        with self.assertRaises(RuntimeError):
+            host_memory.cgroup_memory_limit_bytes(self.proc)
+
 
 if __name__ == "__main__":
     unittest.main()

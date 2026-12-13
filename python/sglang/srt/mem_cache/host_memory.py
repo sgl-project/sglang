@@ -44,21 +44,30 @@ def _protected_children_bytes(directory: Path) -> int | None:
     return protected
 
 
-def _cgroup_headroom(
+# An unlimited cgroup v1 hierarchy reports a sentinel near 2**63 rather than
+# "max" (PAGE_COUNTER_MAX * PAGE_SIZE).
+_CGROUP_V1_UNLIMITED_ABOVE = 1 << 62
+
+
+def _iter_cgroup_directories(
     controller: str,
-    limits_v2: tuple[str, ...],
-    usage_v2: str,
-    limits_v1: tuple[str, ...],
-    usage_v1: str,
     proc_root: Path = Path("/proc"),
-) -> int | None:
+) -> list[tuple[str, Path, Path]]:
+    """Resolve the process's mounted cgroup directories for ``controller``.
+
+    Returns ``(filesystem, mount, directory)`` tuples for each matching mount
+    (``cgroup2`` or v1 ``cgroup`` carrying ``controller``). Returns an empty
+    list when procfs is absent (non-Linux) or the process has no membership for
+    ``controller``. Raises ``RuntimeError`` when memberships exist but cannot
+    be resolved within mounted cgroup filesystems.
+    """
     memberships = {}
     try:
         cgroups = (proc_root / "self/cgroup").read_text()
         mounts = (proc_root / "self/mountinfo").read_text()
     except FileNotFoundError:
         # Non-Linux systems need not expose procfs.
-        return None
+        return []
     for line in cgroups.splitlines():
         _, controllers, path = line.split(":", 2)
         if not controllers:
@@ -66,8 +75,7 @@ def _cgroup_headroom(
         elif controller in controllers.split(","):
             memberships["cgroup"] = PurePosixPath(path)
 
-    headroom = None
-    resolved = False
+    directories: list[tuple[str, Path, Path]] = []
     for line in mounts.splitlines():
         before, after = line.split(" - ", 1)
         filesystem, _, options = after.split()[:3]
@@ -92,7 +100,25 @@ def _cgroup_headroom(
         directory = mount / relative
         if not directory.is_dir():
             continue
-        resolved = True
+        directories.append((filesystem, mount, directory))
+    if memberships and not directories:
+        raise RuntimeError(
+            f"Cannot locate the process {controller} cgroup in mounted cgroup "
+            "filesystems"
+        )
+    return directories
+
+
+def _cgroup_headroom(
+    controller: str,
+    limits_v2: tuple[str, ...],
+    usage_v2: str,
+    limits_v1: tuple[str, ...],
+    usage_v1: str,
+    proc_root: Path = Path("/proc"),
+) -> int | None:
+    headroom = None
+    for filesystem, mount, directory in _iter_cgroup_directories(controller, proc_root):
         limits = limits_v2 if filesystem == "cgroup2" else limits_v1
         usage_name = usage_v2 if filesystem == "cgroup2" else usage_v1
         # File LRU pages, as MemAvailable counts; shmem sits on the anon LRU.
@@ -142,12 +168,41 @@ def _cgroup_headroom(
             if directory == mount:
                 break
             directory = directory.parent
-    if memberships and not resolved:
-        raise RuntimeError(
-            f"Cannot locate the process {controller} cgroup in mounted cgroup "
-            "filesystems"
-        )
     return headroom
+
+
+def cgroup_memory_limit_bytes(proc_root: Path = Path("/proc")) -> int | None:
+    """Tightest finite cgroup memory limit (bytes) across visible ancestors.
+
+    Checks cgroup v2 ``memory.max`` and ``memory.high`` and cgroup v1
+    ``memory.limit_in_bytes`` (ignoring v1's near-2**63 unlimited sentinel).
+    Returns ``None`` when no finite limit applies or procfs is absent.
+    """
+    tightest: int | None = None
+    for filesystem, mount, directory in _iter_cgroup_directories("memory", proc_root):
+        limits = (
+            ("memory.max", "memory.high")
+            if filesystem == "cgroup2"
+            else ("memory.limit_in_bytes",)
+        )
+        while True:
+            for name in limits:
+                try:
+                    value = (directory / name).read_text().strip()
+                except FileNotFoundError:
+                    continue
+                if value == "max":
+                    continue
+                limit = int(value)
+                if limit < 0 or (
+                    filesystem == "cgroup" and limit >= _CGROUP_V1_UNLIMITED_ABOVE
+                ):
+                    continue
+                tightest = limit if tightest is None else min(tightest, limit)
+            if directory == mount:
+                break
+            directory = directory.parent
+    return tightest
 
 
 def _cgroup_memory_headroom(proc_root: Path = Path("/proc")) -> int | None:
