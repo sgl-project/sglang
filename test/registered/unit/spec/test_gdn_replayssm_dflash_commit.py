@@ -210,9 +210,8 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
 
 class TestGDNReplaySSMGenericCommitFold(CustomTestCase):
     def test_fp32_ring_folds_every_commit_under_mixed_chunk(self):
-        """A mixed step runs a running request's bonus token through the extend
-        kernels, which read `temporal`, not the ring. With mixed chunk on, an
-        fp32 ring must fold every commit so `temporal` is the committed state."""
+        """With mixed chunk on, an fp32 ring must fold every commit: a mixed step
+        reads `temporal` directly, so an unfolded ring hands it a stale state."""
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
         def fold_flag(temporal_dtype, enable_mixed_chunk):

@@ -1201,9 +1201,8 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
-        # A mixed step runs a running request's bonus token through the plain
-        # extend kernels, which read `temporal` and not the ring, so with mixed
-        # chunk on every commit must fold to keep `temporal` exact.
+        # Mixed steps run decode rows through extend kernels that read `temporal`,
+        # not the ring, so fold every commit when mixed chunk is on.
         commit_gdn_replayssm_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
