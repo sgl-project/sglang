@@ -99,6 +99,7 @@ pub struct OpenAiSettings {
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
     pub incremental_streaming_output: bool,
+    pub supports_mistral_common_thinking: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,
     pub return_output_ids: bool,
