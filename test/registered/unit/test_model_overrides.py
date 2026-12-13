@@ -289,6 +289,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "enable_flashmla_prefill_token_packing",
                     "hicache_host_memory_mode",
                     "hicache_size",
+                    "shared_experts_tp_size",
                 }
             ),
         )
@@ -1919,7 +1920,10 @@ class TestNemotronDecisionStartup(CustomTestCase):
     def test_default_memory_budget_can_hold_a_full_read(self):
         import torch
 
-        from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
+        from sglang.srt.arg_groups.memory_hook import (
+            handle_gpu_memory_settings,
+            handle_mem_fraction_static,
+        )
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             CudaGraphConfig,
@@ -1966,6 +1970,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     return_value=memory_gib * 1024,
                 ):
                     handle_gpu_memory_settings(args)
+                    handle_mem_fraction_static(args)
                 fraction = resolution_result(args, "mem_fraction_static")
                 if memory_gib < 60:
                     self.assertEqual(fraction, 0.851 if supplied == 32768 else 0.862)
