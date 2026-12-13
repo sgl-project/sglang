@@ -26,6 +26,47 @@ def is_flash_attention_v4_available() -> bool:
     return _flash_attn_varlen_func is not None
 
 
+# score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
+# rel_bias is (total_q, heads, rel_extent) with cu_seqlens_q, or
+# (batch, seqlen_q, heads, rel_extent) when dense.
+@cache
+def _rel_bias_score_mod(rel_extent: int, dense: bool) -> Callable:
+    import cutlass.cute as cute
+    from cutlass.cute import Float32
+
+    @cute.jit
+    def _add_bias(scores, bias, rel_dist_0, rel_idx):
+        bias = Float32(bias) if rel_dist_0 == rel_idx else Float32(0.0)
+        return scores + bias
+
+    @cute.jit
+    def _rel_index(q_idx, kv_idx, seqlen_info):
+        rel_dist = (q_idx + (seqlen_info.seqlen_k - seqlen_info.seqlen_q)) - kv_idx
+        rel_dist_0 = rel_dist[0]
+        rel_idx = rel_dist_0 if rel_dist_0 >= 0 else 0
+        rel_idx = rel_idx if rel_idx < rel_extent else (rel_extent - 1)
+        return rel_dist_0, rel_idx
+
+    @cute.jit
+    def score_mod_rel_bias_varlen(
+        scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+    ):
+        rel_dist_0, rel_idx = _rel_index(q_idx, kv_idx, seqlen_info)
+        global_q_idx = seqlen_info.offset_q + q_idx
+        bias = aux_tensors[0][global_q_idx[0], h_idx[0], rel_idx]
+        return _add_bias(scores, bias, rel_dist_0, rel_idx)
+
+    @cute.jit
+    def score_mod_rel_bias_dense(
+        scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+    ):
+        rel_dist_0, rel_idx = _rel_index(q_idx, kv_idx, seqlen_info)
+        bias = aux_tensors[0][b_idx[0], q_idx[0], h_idx[0], rel_idx]
+        return _add_bias(scores, bias, rel_dist_0, rel_idx)
+
+    return score_mod_rel_bias_dense if dense else score_mod_rel_bias_varlen
+
+
 @lru_cache(maxsize=1)
 def _get_gqa_512_jit_cache():
     from sglang.kernels.ops.attention.flash_attn.cute.interface import _get_jit_cache
@@ -232,11 +273,16 @@ def flash_attn_varlen_func(
         ) from _flash_attn_import_error
 
     # The upstream forward has no sheared relative-bias path and no MXFP8 block scales.
-    if rel_bias is not None or rel_bias_prep_cache is not None:
-        raise NotImplementedError(
-            "FA4: relative position bias (rel_bias) is not supported by the "
-            "upstream SM90/SM100 forward kernels."
-        )
+    if rel_bias is not None:
+        # Apply the bias through score_mod / aux_tensors (same result up to rounding,
+        # slower on long rows) until the forward has a relative-bias kernel.
+        if rel_bias_presheared or score_mod is not None or aux_tensors:
+            raise NotImplementedError(
+                "FA4: pre-sheared relative bias, or rel_bias combined with "
+                "score_mod / aux_tensors, is not supported."
+            )
+        score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
+        aux_tensors = [rel_bias]
     if sfq is not None or sfk is not None or sfv is not None:
         raise NotImplementedError(
             "FA4: MXFP8 block scales (sfq/sfk/sfv) are not supported; upstream "
