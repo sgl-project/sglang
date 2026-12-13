@@ -16,13 +16,12 @@ import torch
 from torch import nn
 
 from sglang.kernels.jit.utils.hipcc import check_hip, hip_lib
-from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
@@ -75,7 +74,7 @@ def reduces_on_tp_group(layer: RowParallelLinear) -> bool:
         and layer.weight.dtype == torch.bfloat16
         and layer.input_is_parallel
         and layer.reduce_results
-        and tp_size == get_tp_group().world_size > 1
+        and tp_size == get_parallel().tp_group.world_size > 1
         and not layer.use_decode_attn_tp
         and not layer.use_dp_attention_reduce
     )
@@ -101,7 +100,7 @@ class RegisteredAllReduce:
     def __init__(self, hidden: int, device: torch.device):
         self.ca = None
         self.inp = self.out = None
-        group = get_tp_group()
+        group = get_parallel().tp_group
         if group.world_size <= 1 or not _copies_in_under_capture(group.ca_comm):
             return
         inp = _hipmalloc_bf16(MAX_ROWS, hidden, device)
@@ -146,7 +145,7 @@ class RegisteredAllReduce:
         inp = self.inp[:rows]
         y = layer.quant_method.apply(layer, x, out=inp)
         if y is not inp:
-            return get_tp_group().all_reduce(y)
+            return get_parallel().tp_group.all_reduce(y)
         return self.all_reduce(rows)
 
 
