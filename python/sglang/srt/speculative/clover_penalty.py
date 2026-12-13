@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-import math
-
 import torch
 
-_MAX_CLOVER_BIAS = 1e4
+_MAX_CLOVER_BIAS = 10_000
 
 
 class CloverPenaltyState:
@@ -65,15 +63,10 @@ def validate_clover_penalties(req, *, generation_config=None):
     }
     for key in ("dllm_length_penalty", "dllm_think_end_bias"):
         value = custom.get(key, 0.0)
-        if (
-            type(value) not in (int, float)
-            or not math.isfinite(value)
-            or value < 0
-            or value > _MAX_CLOVER_BIAS
-        ):
+        if type(value) not in (int, float) or not (0 <= value <= _MAX_CLOVER_BIAS):
             return (
                 f"CLOVER custom_params.{key} must be finite and in "
-                f"[0, {_MAX_CLOVER_BIAS:g}]"
+                f"[0, {_MAX_CLOVER_BIAS}]"
             )
     for key, default, minimum in (
         ("dllm_length_penalty_start", 8192, 0),
