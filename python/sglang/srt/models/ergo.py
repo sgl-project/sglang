@@ -720,6 +720,18 @@ class ErgoMoEFeedForward(nn.Module):
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
+        # SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT: the whole TP-sharded shared
+        # expert too, [out, in], for this rank's rows of a sequence-parallel extend
+        # (filled by the loader); None otherwise. Decode keeps the sharded copy.
+        rep = sh_tp and envs.SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT.get()
+        rep = rep and _sp.seq_parallel_requested()
+        dt = self.shared_up_proj.weight.dtype
+        for name, shape in (
+            ("prefill_shared_up", (si, h)),
+            ("prefill_shared_down", (h, si)),
+        ):
+            buf = torch.empty(shape, dtype=dt) if rep else None
+            self.register_buffer(name, buf, persistent=False)
 
     def forward(self, x: torch.Tensor, fb, sp=None) -> torch.Tensor:
         if sp is not None:
@@ -856,10 +868,15 @@ class ErgoMoEFeedForward(nn.Module):
         """The shared expert's output before its norm and the routed experts'
         sum on this rank's rows of a sequence-parallel extend, both [rows, h]."""
         # The TP-sharded shared expert and all-reduce EP's experts see every token.
-        all_rows = (
-            sp.gather(x) if self.shard_shared_expert or self.allreduce_ep else None
-        )
-        if self.shard_shared_expert:
+        replicated = self.prefill_shared_up is not None
+        sharded = self.shard_shared_expert and not replicated
+        all_rows = sp.gather(x) if sharded or self.allreduce_ep else None
+        if replicated:
+            # The whole shared expert on this rank's rows: nothing to gather or
+            # reduce.
+            up, down = self.prefill_shared_up, self.prefill_shared_down
+            sh = F.linear(relu2(F.linear(x, up), fast_math=False), down)
+        elif sharded:
             # Sharded along the intermediate dim: its partial sums are
             # reduce-scattered onto the rows.
             sh, _ = self.shared_up_proj(all_rows)
@@ -1134,6 +1151,10 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
     elif leaf in ("shared_up_proj", "shared_down_proj"):
         lin = getattr(mod, leaf)
         lin.weight_loader(lin.weight, weight.t())
+        up = leaf == "shared_up_proj"
+        whole = mod.prefill_shared_up if up else mod.prefill_shared_down
+        if whole is not None:
+            whole.copy_(weight.t())
     elif leaf == "gate_kernel":
         mod.gate_kernel.data.copy_(weight.t().to(torch.bfloat16))
     else:

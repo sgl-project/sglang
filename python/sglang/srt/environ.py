@@ -3141,6 +3141,12 @@ class Envs:
     # rows = the largest extend pass) that wo and the down projections write
     # into; NCCL when the attention TP group has no multicast workspace.
     SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # With --enable-shared-experts-attn-tp and one of the sequence-parallel knobs
+    # above: every rank also keeps the whole shared expert (2 x hidden x shared
+    # intermediate BF16 per MoE layer, 256 MB on Ergo-1) and runs it on its own
+    # rows in sequence-parallel extends, which drops the shared expert's
+    # all-gather and reduce-scatter. Decode keeps the sharded copy.
+    SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory
