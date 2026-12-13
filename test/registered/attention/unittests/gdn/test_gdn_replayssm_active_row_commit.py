@@ -91,6 +91,11 @@ class TestGDNReplaySSMActiveRowCommit(CustomTestCase):
                             "is_sm100_supported",
                             lambda: active_rows,
                         ),
+                        patch.object(
+                            gdn_replayssm_spec_decode,
+                            "_use_tiled_commit",
+                            return_value=False,
+                        ),
                         triton.knobs.language.scope(),
                     ):
                         # Both commits compile with FP fusion, as served.
