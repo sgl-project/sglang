@@ -492,6 +492,8 @@ class AscendKDAHybridLinearAttnBackend:
         # Delay importing AscendHybridLinearAttnBackend to avoid circular deps.
         from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
             AscendHybridLinearAttnBackend as _Base,
+        )
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
             copy_conv_state_if_tracked,
         )
 
