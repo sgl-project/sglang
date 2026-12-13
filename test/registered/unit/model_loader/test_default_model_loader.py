@@ -13,6 +13,7 @@ import torch
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.model_loader.weight_utils import selected_weights_version
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -169,6 +170,178 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             resolved = loader.resolve_model_weights(config, model)
             self.assertFalse(resolved[0].use_safetensors)
             self.assertEqual(resolved[0].weight_files, (path,))
+
+
+class TestSelectedWeightsVersion(CustomTestCase):
+    """The version a load names the weights it iterates by
+    (`weights_version`), which files a fused draft's L3 pages."""
+
+    def setUp(self):
+        server_args = patch.object(loader_mod, "get_server_args", return_value=None)
+        server_args.start()
+        self.addCleanup(server_args.stop)
+
+    @staticmethod
+    def _version(load_config, model_path, revision=None, *, hf_config=None, model=None):
+        """The version a load resolving ``model_path`` for startup records."""
+        loader = DefaultModelLoader(load_config)
+        config = SimpleNamespace(
+            model_path=model_path,
+            revision=revision,
+            hf_config=hf_config or SimpleNamespace(),
+        )
+        loader.resolve_model_weights(config, model or SimpleNamespace())
+        return loader.weights_version
+
+    @staticmethod
+    def _hub_cache(cache, commit, shards):
+        """``cache`` holding ``org/draft`` at ``commit``, ``main`` pointing there."""
+        repo = os.path.join(cache, "models--org--draft")
+        snapshot = os.path.join(repo, "snapshots", commit)
+        os.makedirs(snapshot)
+        for shard, name in shards.items():
+            safetensors.torch.save_file(
+                {name: torch.zeros(1)}, os.path.join(snapshot, shard)
+            )
+        os.makedirs(os.path.join(repo, "refs"))
+        with open(os.path.join(repo, "refs", "main"), "w") as f:
+            f.write(commit)
+
+    def test_a_hub_checkpoint_is_named_by_the_snapshot_the_loader_selects(self):
+        """A branch names the commit of the snapshot the loader selects, in the
+        cache it reads: commit B from a custom download directory while the
+        default cache holds commit A for the same branch. A restart on the same
+        commit names the same weights."""
+        with (
+            tempfile.TemporaryDirectory() as default_cache,
+            tempfile.TemporaryDirectory() as download_dir,
+            patch("huggingface_hub.constants.HF_HUB_CACHE", default_cache),
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+        ):
+            for cache, commit in ((default_cache, "a" * 40), (download_dir, "b" * 40)):
+                self._hub_cache(cache, commit, {"model.safetensors": "w"})
+            custom = LoadConfig(load_format="safetensors", download_dir=download_dir)
+            default = LoadConfig(load_format="safetensors")
+            first = self._version(custom, "org/draft", "main")
+            self.assertTrue(first.startswith("b" * 40 + ":"), first)
+            self.assertEqual(self._version(custom, "org/draft", "main"), first)
+            self.assertTrue(
+                self._version(default, "org/draft", "main").startswith("a" * 40 + ":")
+            )
+
+    def test_one_snapshot_names_each_selection_of_its_files(self):
+        """Loads selecting different files of one snapshot name different
+        weights, each by the commit and the files it iterates."""
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            patch("huggingface_hub.constants.HF_HUB_CACHE", cache),
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+        ):
+            self._hub_cache(
+                cache,
+                "c" * 40,
+                {"main.safetensors": "main.weight", "mtp.safetensors": "mtp.weight"},
+            )
+            config = LoadConfig(load_format="safetensors")
+            versions = {
+                kept: self._version(
+                    config,
+                    "org/draft",
+                    "main",
+                    model=SimpleNamespace(
+                        is_unused_checkpoint_weight=lambda name, kept=kept: (
+                            not name.startswith(kept)
+                        )
+                    ),
+                )
+                for kept in ("main.", "mtp.")
+            }
+        self.assertNotEqual(versions["main."], versions["mtp."])
+        for version in versions.values():
+            self.assertTrue(version.startswith("c" * 40 + ":"), version)
+
+    def test_the_order_files_load_in_names_nothing(self):
+        """TP ranks may stagger the order they load files in: a snapshot's and
+        a local folder's versions do not depend on it."""
+        with tempfile.TemporaryDirectory() as root:
+            for folder, from_hub in (
+                (os.path.join(root, "d" * 40), True),
+                (root, False),
+            ):
+                os.makedirs(folder, exist_ok=True)
+                files = []
+                for shard in ("a", "b"):
+                    files.append(os.path.join(folder, f"{shard}.safetensors"))
+                    safetensors.torch.save_file({shard: torch.zeros(1)}, files[-1])
+                with self.subTest(from_hub=from_hub):
+                    self.assertEqual(
+                        selected_weights_version(
+                            folder=folder, files=files, from_hub=from_hub
+                        ),
+                        selected_weights_version(
+                            folder=folder, files=files[::-1], from_hub=from_hub
+                        ),
+                    )
+
+    def test_a_local_checkpoint_is_named_by_the_shards_its_index_selects(self):
+        """A local checkpoint is named by the shards its index selects, the
+        index and the config: pointing the index at the other of two shards
+        names other weights, though the index keeps its size and time, and so
+        does replacing the selected shard; the same selection names the same
+        weights again."""
+        with tempfile.TemporaryDirectory() as folder:
+            for shard in ("a", "b"):
+                safetensors.torch.save_file(
+                    {"w": torch.zeros(1)}, os.path.join(folder, f"{shard}.safetensors")
+                )
+            index = os.path.join(folder, "model.safetensors.index.json")
+            versions = []
+            for shard in ("a", "a", "b"):
+                kept = os.stat(index) if os.path.exists(index) else None
+                with open(index, "w") as f:
+                    json.dump({"weight_map": {"w": f"{shard}.safetensors"}}, f)
+                if kept is not None:
+                    os.utime(index, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+                versions.append(
+                    self._version(LoadConfig(load_format="safetensors"), folder)
+                )
+            safetensors.torch.save_file(
+                {"w": torch.zeros(2)}, os.path.join(folder, "b.safetensors")
+            )
+            replaced = self._version(LoadConfig(load_format="safetensors"), folder)
+        first, restarted, switched = versions
+        self.assertEqual(restarted, first)
+        self.assertNotEqual(switched, first)
+        self.assertNotEqual(replaced, switched)
+
+    def test_a_shard_the_loader_adds_late_names_other_weights(self):
+        """GLM NextN's mtp.safetensors, which its index omits, is loaded all
+        the same: replacing it names other weights, at startup resolution as
+        at an eager load."""
+        glm = SimpleNamespace(
+            architectures=["Glm4MoeForCausalLM"], num_nextn_predict_layers=1
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            safetensors.torch.save_file(
+                {"model.layers.0.w": torch.zeros(1)},
+                os.path.join(folder, "model-00001.safetensors"),
+            )
+            with open(os.path.join(folder, "model.safetensors.index.json"), "w") as f:
+                json.dump(
+                    {"weight_map": {"model.layers.0.w": "model-00001.safetensors"}}, f
+                )
+            mtp = os.path.join(folder, "mtp.safetensors")
+            safetensors.torch.save_file({"model.layers.1.w": torch.zeros(1)}, mtp)
+            config = LoadConfig(load_format="safetensors")
+            first = self._version(config, folder, hf_config=glm)
+            eager = DefaultModelLoader(config)
+            source = DefaultModelLoader.Source(
+                folder, None, model_config=SimpleNamespace(hf_config=glm)
+            )
+            self.assertIn(mtp, eager._resolve_source(source).weight_files)
+            self.assertEqual(eager.weights_version, first)
+            safetensors.torch.save_file({"model.layers.1.w": torch.zeros(7)}, mtp)
+            self.assertNotEqual(self._version(config, folder, hf_config=glm), first)
 
 
 class TestDefaultModelLoader(CustomTestCase):

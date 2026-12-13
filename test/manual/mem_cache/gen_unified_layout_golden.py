@@ -81,6 +81,11 @@ def _fused_draft_layouts(module) -> dict:
     return layouts
 
 
+def _storage_format_tags(module) -> list:
+    setup_allocator_context()
+    return json.loads(json.dumps(module.storage_format_tags()))
+
+
 def main():
     module = _load_test_module()
     if "--fused-draft-only" in sys.argv[1:]:
@@ -124,6 +129,7 @@ def main():
         "layouts": layouts,
         "bs1_floors": floors,
         "fused_draft_layouts": _fused_draft_layouts(module),
+        "storage_format_tags": _storage_format_tags(module),
     }
     _OUT.write_text(_compact(golden) + "\n")
 

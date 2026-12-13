@@ -34,7 +34,10 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc import band as mea
 from sglang.srt.mem_cache.kv.alloc import chain
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    WindowLifetime,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -218,10 +221,7 @@ class TestIndependentWindowFree(unittest.TestCase):
 
         from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            FusedDraftPlacement,
-        )
+        from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         self.addCleanup(reset_context)
@@ -230,12 +230,12 @@ class TestIndependentWindowFree(unittest.TestCase):
                 with self.subTest(cursors=cursors, grouped=grouped):
                     placement = FusedDraftPlacement.from_counts(
                         counts={"draft_swa": [1]},
-                        regions={
-                            "draft_swa": DenseDraftRegion(
-                                lane_num=1,
+                        geometries={
+                            "draft_swa": MHAGeometry(
                                 head_num=1,
                                 head_dim=8,
-                                store_dtype=torch.bfloat16,
+                                v_head_dim=8,
+                                kv_cache_dtype=torch.bfloat16,
                             )
                         },
                         lifetimes={"draft_swa": WindowLifetime(window=8)},
@@ -288,10 +288,7 @@ class TestIndependentWindowFree(unittest.TestCase):
 
         from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            FusedDraftPlacement,
-        )
+        from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.cache_action import (
             FreeComponentDeviceSlot,
@@ -304,9 +301,9 @@ class TestIndependentWindowFree(unittest.TestCase):
         self.addCleanup(reset_context)
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
             lifetimes={"draft_swa": WindowLifetime(window=8)},
@@ -430,18 +427,18 @@ class TestFreeSwaWindowRatchetNoHostSync(CustomTestCase):
     PS = 4
 
     def _swa_composite(self, lazy=True, ps=None):
-        from test_multi_ended_allocator import _make_mha_spec
+        from test_multi_ended_allocator import _make_mha_sub_pool
 
         from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
         setup_allocator_context()
 
-        full = _make_mha_spec("full", "up", layer_num=4)
-        swa = _make_mha_spec("swa", "down", layer_num=2)
-        total = 64 * full.entry_bytes() + 64 * swa.entry_bytes()
+        full = _make_mha_sub_pool("full", "up", layer_num=4)
+        swa = _make_mha_sub_pool("swa", "down", layer_num=2)
+        total = 64 * full.layout.entry_bytes + 64 * swa.layout.entry_bytes
         pool = arena_of(
+            [full, swa],
             total_bytes=total,
-            sub_pool_specs=[full, swa],
             device="cpu",
             enable_memory_saver=False,
             page_size=ps or self.PS,
@@ -629,25 +626,23 @@ class TestFusedTombstoneWritesBothTables(unittest.TestCase):
 
 def _end_and_float_bands(device):
     """A state | float | end arena; returns its end `Band` and its `FloatBand`."""
-    from test_multi_ended_allocator import _make_mamba_spec, _make_mha_spec
+    from test_multi_ended_allocator import _make_mamba_spec, _make_mha_sub_pool
 
     reset_context()
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
-    specs = [
-        _make_mamba_spec("state", "up"),
-        _make_mha_spec("swa", "float"),
-        _make_mha_spec("full", "down"),
-    ]
+    state = _make_mamba_spec("state", "up")
+    swa, full = _make_mha_sub_pool("swa", "float"), _make_mha_sub_pool("full", "down")
     arena = arena_of(
-        total_bytes=16 * sum(spec.entry_bytes() for spec in specs),
-        sub_pool_specs=specs,
+        [state, swa, full],
+        total_bytes=16
+        * (state.entry_bytes() + swa.layout.entry_bytes + full.layout.entry_bytes),
         device=device,
     )
     state, flt, end = (
-        (mea.FloatBand if spec.name == "swa" else mea.Band)(
-            arena=arena, sub_pool_name=spec.name, device=device, is_id_owner=True
+        (mea.FloatBand if name == "swa" else mea.Band)(
+            arena=arena, sub_pool_name=name, device=device, is_id_owner=True
         )
-        for spec in specs
+        for name in ("state", "swa", "full")
     )
     state.bind_high_peer(flt)
     flt.bind_low_peer(state)

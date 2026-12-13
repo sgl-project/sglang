@@ -22,14 +22,21 @@ import unittest
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import KVArena, plan_bands
-from sglang.srt.mem_cache.kv.plan import KVStoragePlan, PlannedSubPool, _unit
+from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv.sizing import check_bs1_floor
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import build_test_unified_pools
+from sglang.test.unified_allocator_fixtures import (
+    build_test_unified_pools,
+    slot_sub_pool,
+    token_sub_pool,
+)
+
+_FP16_KV = MHAGeometry(
+    head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -64,15 +71,9 @@ def _swa_factory(**over):
 
 
 def _entry_bytes():
-    full = MHASubPoolSpec(
-        name="full",
-        layer_num=2,
-        head_num=2,
-        head_dim=8,
-        store_dtype=torch.float16,
-        grow_direction="up",
-    )
-    return full.entry_bytes()
+    return token_sub_pool(
+        "full", "up", geometry=_FP16_KV, layer_num=2
+    ).layout.entry_bytes
 
 
 class TestBudgetSizing(unittest.TestCase):
@@ -188,13 +189,8 @@ class TestReservedFloorIsOneSourceOfTruth(unittest.TestCase):
     """
 
     def _specs(self, page_size):
-        full = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=8,
-            store_dtype=torch.float16,
-            grow_direction="down",
+        full = token_sub_pool(
+            "full", "down", geometry=_FP16_KV, layer_num=2, page_size=page_size
         )
         # A state entry vastly larger than a KV token entry: the real ratio
         # (~139 MB vs ~45 KB) is what made the over-charge fatal.
@@ -211,27 +207,15 @@ class TestReservedFloorIsOneSourceOfTruth(unittest.TestCase):
 
     @staticmethod
     def _plan(full, mamba, page_size) -> KVStoragePlan:
-        """The two specs as a plan lays them out; only units and specs matter."""
+        """The two sub-pools as a plan lays them out."""
         return KVStoragePlan(
-            page_size=page_size,
-            sub_pools=tuple(
-                PlannedSubPool(
-                    name=spec.name,
-                    lifetime=lifetime,
-                    unit=_unit(lifetime, page_size),
-                    layer_ids=(0, 1),
-                    geometry=None,
-                    spec=spec,
-                    external=None,
-                )
-                for spec, lifetime in ((mamba, StateLifetime()), (full, FullLifetime()))
-            ),
+            page_size=page_size, sub_pools=(slot_sub_pool(mamba), full)
         )
 
     def test_mamba_entry_is_not_multiplied_by_page_size(self):
         full, mamba = self._specs(page_size=256)
         got = self._plan(full, mamba, 256).sink_bytes()
-        self.assertEqual(got, max(mamba.entry_bytes(), 256 * full.entry_bytes()))
+        self.assertEqual(got, max(mamba.entry_bytes(), 256 * full.layout.entry_bytes))
         self.assertLess(got, 256 * mamba.entry_bytes())  # the bug's value
 
     def test_floor_sink_equals_what_the_pool_reserves(self):
@@ -248,10 +232,10 @@ class TestReservedFloorIsOneSourceOfTruth(unittest.TestCase):
                     device=_DEV,
                 )
                 # min_slot_index is ceil(reserved_floor / entry_bytes) per side.
-                for spec in (full, mamba):
+                for name in ("full", "mamba"):
                     self.assertEqual(
-                        pool.first_entry(spec.name),
-                        -(-floor // spec.entry_bytes()),
+                        pool.first_entry(name),
+                        -(-floor // pool.band(name).entry_bytes),
                     )
 
 
