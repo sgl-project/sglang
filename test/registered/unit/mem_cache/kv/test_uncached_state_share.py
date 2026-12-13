@@ -115,8 +115,9 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 )
 
     def test_verify_scratch_keeps_a_full_context_prompt(self):
-        """Verify scratch is priced per running request; raising concurrency
-        must not shrink FULL, the longest prompt served, below the context."""
+        """Verify scratch is priced per running request; an estimated
+        concurrency must not shrink FULL, the longest prompt served, below the
+        context. An explicit running limit is served as asked."""
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -139,23 +140,21 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
             budget_bytes=512 * 1024 * 1024,
             context_len=context_len,
             req_to_token_row_width=1024,
-            max_running_requests=48,
             state_share=0.9 / 1.9,
             alignment=4096,
         )
         sized = size_plan(plan, inp)
-        self.assertGreaterEqual(sized.max_running_requests, 1)
+        self.assertGreater(sized.max_running_requests, 1)
         self.assertGreaterEqual(sized.full_tokens, context_len)
-        # One more request would cost FULL a whole-context prompt.
+        # One more request would cost FULL a whole-context prompt; asked for
+        # explicitly, it is served.
         more = size_plan(
             plan,
             msgspec.structs.replace(
-                inp,
-                max_running_requests=sized.max_running_requests + 1,
-                context_len=None,
+                inp, max_running_requests=sized.max_running_requests + 1
             ),
         )
-        self.assertGreater(more.max_running_requests, sized.max_running_requests)
+        self.assertEqual(more.max_running_requests, sized.max_running_requests + 1)
         self.assertLess(more.full_tokens, context_len)
 
     def test_context_longer_than_full_keeps_the_running_cap(self):
@@ -189,34 +188,47 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
                 self.assertEqual(sized.full_tokens, cap)
                 self.assertEqual(sized.max_running_requests, 2048)
 
-    def test_verify_scratch_keeps_half_of_one_requests_full(self):
-        """With FULL below the context, verify scratch may take FULL down to
-        half of what one request is served: concurrency does not collapse to
-        one request, and FULL keeps that half."""
+    def test_verify_scratch_keeps_one_requests_full_below_the_context(self):
+        """With FULL below the context, verify scratch may not take FULL below
+        what one request is served when concurrency is estimated: the longest
+        prompt is not traded for more requests. An explicit running limit is
+        served as asked."""
         plan = _plan_128k(state=True, draft_tokens=4)
-        inp = _inputs_128k(8 << 30, max_running_requests=48)
+        inp = _inputs_128k(8 << 30)
         one = size_plan(plan, msgspec.structs.replace(inp, max_running_requests=1))
         self.assertLess(one.full_tokens, 131072)
         sized = size_plan(plan, inp)
-        self.assertEqual(sized.max_running_requests, 48)
-        self.assertGreaterEqual(sized.full_tokens, one.full_tokens // 2)
+        self.assertEqual(sized.max_running_requests, 1)
+        self.assertEqual(sized.full_tokens, one.full_tokens)
+        asked = size_plan(plan, msgspec.structs.replace(inp, max_running_requests=48))
+        self.assertEqual(asked.max_running_requests, 48)
+        self.assertLess(asked.full_tokens, one.full_tokens)
 
-    def test_explicit_state_slots_with_verify_scratch_keep_their_concurrency(self):
+    def test_explicit_state_slots_with_verify_scratch_keep_one_requests_full(self):
         """REGRESSION: the prompt floor came from a plan without scratch
-        whose concurrency the explicit state slots capped, so its FULL was out
-        of reach at any concurrency and only one request survived."""
+        whose concurrency the explicit state slots capped, a FULL out of reach
+        of this plan even at one request. The floor is this plan's own
+        one-request FULL, which explicit slots admit; an explicit running
+        limit within them is served as asked."""
         plan = _plan_128k(state=True, draft_tokens=4)
         for slots, running in ((24, 8), (96, 32)):
             with self.subTest(slots=slots):
-                sized = size_plan(
-                    plan,
-                    _inputs_128k(
-                        8 << 30, req_to_token_row_width=131080, state_slots=slots
-                    ),
+                inp = _inputs_128k(
+                    8 << 30, req_to_token_row_width=131080, state_slots=slots
                 )
+                one = size_plan(
+                    plan, msgspec.structs.replace(inp, max_running_requests=1)
+                )
+                sized = size_plan(plan, inp)
                 self.assertLess(sized.full_tokens, 131072)
-                self.assertEqual(sized.max_running_requests, running)
+                self.assertEqual(sized.max_running_requests, 1)
+                self.assertEqual(sized.full_tokens, one.full_tokens)
                 self.assertEqual(sized.units("mamba"), slots)
+                asked = size_plan(
+                    plan, msgspec.structs.replace(inp, max_running_requests=running)
+                )
+                self.assertEqual(asked.max_running_requests, running)
+                self.assertEqual(asked.units("mamba"), slots)
 
     def test_token_limit_solve_keeps_full_at_the_limit(self):
         """REGRESSION: the state target stepped down a slot as the request

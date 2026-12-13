@@ -318,18 +318,22 @@ def size_plan(
     # units are boot targets the arena may exceed at runtime, and admission
     # prices each request's state slots by demand, so the state share does
     # not cap running requests; an explicit state slot count still does.
-    # Request units (verify scratch) are priced per running request, so they
-    # may not shrink FULL, the longest prompt served, below the context length
-    # when one request is served a whole context, nor below half of what one
-    # request is served otherwise. The floor is read from this solve's own
-    # inputs at one request, which every limit admits. Capture freezes
-    # addresses/extents, not the number of active requests.
+    # Request units (verify scratch) are priced per running request, so an
+    # estimated concurrency may not shrink FULL, the longest prompt served,
+    # below the context length or below what one request is served, whichever
+    # is less; an explicit running limit is served as asked. The floor is read
+    # from this solve's own inputs at one request, which every limit admits.
+    # Capture freezes addresses/extents, not the number of active requests.
     longest = None
-    if inp.context_len is not None and plan.requests():
+    if (
+        inp.context_len is not None
+        and inp.max_running_requests is None
+        and plan.requests()
+    ):
         one = _targets_for_running(
             plan, inp, budget, 1, strategy, states, windows, explicit_chain, frozen
         )[3]
-        longest = inp.context_len if one >= inp.context_len else one // 2
+        longest = min(inp.context_len, one)
     low, high = 0, running
     floor = sum(cost for _, cost in terms)
     while low < high:

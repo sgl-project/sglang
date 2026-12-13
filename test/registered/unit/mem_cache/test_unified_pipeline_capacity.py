@@ -284,7 +284,7 @@ def estimated_concurrency_worker(rank, path, out, scratch):
     """One stage of two that differ in FULL bytes per token, the running limit
     unset. Without ``scratch``: radix off, so state targets follow the memory
     share. With it: unequal layer counts, verify scratch for four draft
-    tokens, radix on, and a context longer than either stage's FULL."""
+    tokens, radix on, and arenas that each hold a whole context."""
     import json
 
     from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -316,7 +316,7 @@ def estimated_concurrency_worker(rank, path, out, scratch):
                 temporal_dtype=torch.float32,
             ),
         )
-        context_len, budget = 262144, ((2 << 30), (15 << 27))[rank]
+        context_len, budget = 262144, ((12 << 30), (10 << 30))[rank]
     else:
         decls = kv_layer_decls(
             full_layer_ids=(0,),
