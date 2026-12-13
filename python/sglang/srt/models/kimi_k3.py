@@ -3078,13 +3078,14 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 _k3_side_stream_max_tokens() if self._gate_alt_stream is not None else 0
             )
             self._pre_o_proj_out: Optional[torch.Tensor] = None
+            self._cached_output_gate: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
             _orig_o_proj_forward = self.o_proj.forward
 
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
-                cached_gate = getattr(self, "_cached_output_gate", None)
+                cached_gate = self._cached_output_gate
                 self._cached_output_gate = None
                 if (
                     gate_input is not None or cached_gate is not None
