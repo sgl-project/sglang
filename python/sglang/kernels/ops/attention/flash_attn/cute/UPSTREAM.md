@@ -145,6 +145,7 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 - Every other `rel_bias` call is served through `score_mod` / `aux_tensors`; pre-sheared bias
   outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
+- Split decode calls that SwapAB cannot serve pass `disable_scheduler_metadata`.
 - The frozen copy imports the `fa4_sm120` bridge, as main does, and `fa4_sm120` imports the
   copy's classes (the synced base classes no longer take its constructor arguments). This
   directory's interface does not call the bridge, so on SM12x every call of the wrapper

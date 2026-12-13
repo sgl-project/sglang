@@ -27,6 +27,40 @@ def is_flash_attention_v4_available() -> bool:
 
 
 @lru_cache(maxsize=None)
+def _is_sm100_family(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+
+
+# Whether a split-KV SM100 decode call runs without per-sequence split metadata. Passing
+# disable_scheduler_metadata rules SwapAB out, so it is passed only where SwapAB cannot run
+# anyway (FP8 Q, standard backend).
+def _skip_split_metadata(
+    q: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    num_splits: int,
+) -> bool:
+    # A CUDA-tensor max_seqlen_q is not read on the host.
+    if (
+        qv is not None
+        or torch.is_tensor(max_seqlen_q)
+        or max_seqlen_q != 1
+        or num_splits == 1
+    ):
+        return False
+    if not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance, utils
+
+    if batch_invariance.is_batch_invariant():
+        return False
+    return (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or utils._get_sm100_backend_override() is False
+    )
+
+
+@lru_cache(maxsize=None)
 def _is_sm90(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
 
@@ -580,6 +614,9 @@ def flash_attn_varlen_func(
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
         scales=scales,
+        disable_scheduler_metadata=_skip_split_metadata(
+            q=q, qv=qv, max_seqlen_q=max_seqlen_q, num_splits=num_splits
+        ),
         **out_kwargs,
     )
     # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
