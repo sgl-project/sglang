@@ -671,6 +671,32 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size > -1
         )
 
+    def _neutral_sinks(
+        self, layer: RadixAttention, dtype: torch.dtype, device
+    ) -> torch.Tensor:
+        """Per-head "no sink" values for the attention_sinks kernels.
+
+        Hybrid-SWA models without attention sinks (e.g. Mellum2) take the
+        attention_sinks(_prefill) kernel for its sliding-window support. A sink at
+        the lowest finite value adds exp(sink - max) == 0 to the softmax
+        denominator, i.e. it is numerically a no-op (and, unlike -inf, keeps the
+        padded seq_len == 0 rows of graph capture NaN-free). The tensor is cached
+        on the backend so graph replays keep a stable, live buffer.
+        """
+        if not hasattr(self, "_neutral_sinks_cache"):
+            self._neutral_sinks_cache = {}
+        key = (layer.layer_id, dtype, str(device))
+        sinks = self._neutral_sinks_cache.get(key)
+        if sinks is None:
+            sinks = torch.full(
+                (layer.tp_q_head_num,),
+                torch.finfo(dtype).min,
+                dtype=dtype,
+                device=device,
+            )
+            self._neutral_sinks_cache[key] = sinks
+        return sinks
+
     @staticmethod
     def _can_use_tnd(layer: RadixAttention) -> bool:
         """Check if TND layout is supported."""
@@ -2840,7 +2866,9 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            # SWA layers always take this branch: the generic non-FIA path below
+            # neither applies the sliding window nor uses the SWA block tables.
+            if sinks is not None or self._is_swa_layer(layer):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -2960,6 +2988,8 @@ class AscendAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    if sinks is None:
+                        sinks = self._neutral_sinks(layer, q.dtype, q.device)
                     attn_out = attention_sinks_prefill(
                         q,
                         k_cache,
@@ -4402,6 +4432,8 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+                if sinks is None:
+                    sinks = self._neutral_sinks(layer, q.dtype, q.device)
                 attn_out = attention_sinks(
                     q,
                     k_cache,
@@ -4752,7 +4784,9 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            # SWA layers always take this branch: the generic non-FIA path below
+            # neither applies the sliding window nor uses the SWA block tables.
+            if sinks is not None or self._is_swa_layer(layer):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -4806,6 +4840,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
+                    if sinks is None:
+                        sinks = self._neutral_sinks(layer, q.dtype, q.device)
                     attn_out = attention_sinks(
                         q,
                         k_cache,

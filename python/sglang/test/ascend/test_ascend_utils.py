@@ -119,6 +119,12 @@ GROK_2_WEIGHTS_TOKENIZER_PATH = os.path.join(
 INTERNLM2_7B_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Shanghai_AI_Laboratory/internlm2-7b"
 )
+MELLUM2_12B_A2_5B_BASE_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "JetBrains/Mellum2-12B-A2.5B-Base"
+)
+MELLUM2_12B_A2_5B_THINKING_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "JetBrains/Mellum2-12B-A2.5B-Thinking"
+)
 KIMI_K2_THINKING_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Kimi/Kimi-K2-Thinking")
 KIMI_K2_5_W4A8_MODEL_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Eco-Tech/Kimi-K2.5-w4a8")
 KIMI_K2_5_EAGLE3_MODEL_PATH = os.path.join(

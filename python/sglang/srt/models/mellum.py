@@ -52,15 +52,19 @@ from sglang.srt.models.qwen3_moe import (
     Qwen3MoeSparseMoeBlock,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 _is_cuda = is_cuda()
+_is_npu = is_npu()
 
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qknorm_rope import (
         can_use_fused_qk_norm_rope,
         fused_qk_norm_rope,
     )
+
+if _is_npu:
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
 logger = logging.getLogger(__name__)
 
@@ -250,10 +254,27 @@ class MellumAttention(Qwen3MoeAttention):
         self.alt_stream = alt_stream
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
-        raise NotImplementedError(
-            "Mellum per-layer RoPE is incompatible with the shared rotary "
-            "cos/sin priming in Qwen3MoeAttention.forward_prepare_npu"
+        qkv, _ = self.qkv_proj(hidden_states)
+        # Mellum's RoPE is per layer type (default RoPE on sliding-window layers,
+        # YaRN on full-attention layers), so unlike Qwen3MoeAttention the cos/sin
+        # primed by the first layer of the PP stage cannot be reused: every layer
+        # has to prime them from its own rotary cache.
+        self.rotary_emb.get_cos_sin_with_position(positions)
+        q, k, v = split_qkv_rmsnorm_rope(
+            qkv,
+            self.rotary_emb.position_sin,
+            self.rotary_emb.position_cos,
+            self.q_size,
+            self.kv_size,
+            self.head_dim,
+            eps=self.q_norm.variance_epsilon,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+            q_bias=getattr(self.q_norm, "bias", None),
+            k_bias=getattr(self.k_norm, "bias", None),
         )
+        inner_state = q, k, v, forward_batch, None
+        return None, forward_batch, inner_state
 
     def apply_qk_norm_rope(self, qkv, positions, forward_batch):
         # Overridden to use pre-computed per-layer YaRN params.
