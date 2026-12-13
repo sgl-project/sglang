@@ -9,14 +9,13 @@ buffer's low end, the last grows down from its high end, any between float.
 """
 
 import math
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
 
 import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
-    INDEX_K_PART,
     KV_PART,
     STATE_PART,
     FullLifetime,
@@ -25,6 +24,7 @@ from sglang.srt.mem_cache.kv.decl import (
     KVLifetime,
     MHAGeometry,
     MLAGeometry,
+    PartDecl,
     PartGeometry,
     RequestGeometry,
     RequestLifetime,
@@ -48,6 +48,17 @@ from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import (
+    IDENTITY_VERSION,
+    LAYER_MAJOR,
+    SLOTS,
+    TypeRows,
+    UnitLayout,
+    draft_owner,
+    identity,
+    start_aligns,
+    token_replicas,
+)
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
@@ -187,10 +198,7 @@ class PlannedPart(msgspec.Struct, frozen=True, kw_only=True):
     layer_ids: Tuple[int, ...]
 
 
-# Omitting defaults from repr keeps existing plans' storage format tags stable.
-class PlannedSubPool(
-    msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True
-):
+class PlannedSubPool(msgspec.Struct, frozen=True, kw_only=True):
     name: str
     lifetime: KVLifetime
     # Entries per allocation unit: the page for token sub-pools, one entry (a
@@ -212,6 +220,53 @@ class PlannedSubPool(
         raise KeyError(f"sub-pool {self.name!r} holds no part {name!r}")
 
 
+def _target_layer_ids(sub_pool: PlannedSubPool, rows: TypeRows) -> Tuple[int, ...]:
+    """The model layers a target row family serves, in its view's order: a
+    composite part's, a state or request part's own, else the sub-pool's."""
+    if sub_pool.parts:
+        return sub_pool.part(rows.part).layer_ids
+    declared = ()
+    if isinstance(sub_pool.geometry, StateGeometry):
+        declared = sub_pool.geometry.extra_parts
+    elif isinstance(sub_pool.geometry, RequestGeometry):
+        declared = sub_pool.geometry.parts
+    return next(
+        (p.layer_ids for p in declared if p.name == rows.family), sub_pool.layer_ids
+    )
+
+
+def bind_rows(
+    layout: UnitLayout,
+    *,
+    sub_pool: str,
+    target_layer_ids: Callable[[TypeRows], Tuple[int, ...]],
+    fused_draft: Optional[FusedDraftPlacement],
+) -> UnitLayout:
+    """Sub-pool ``sub_pool``'s ``layout`` with each row type bound to what
+    reads it: a target row type to the model layers ``target_layer_ids``
+    gives it, the fused draft's to the lanes each runner reads, one row type
+    per runner (`draft_owner`)."""
+    types = []
+    for rows in layout.types:
+        if rows.owner == "target":
+            types.append(
+                msgspec.structs.replace(rows, layer_ids=target_layer_ids(rows))
+            )
+            continue
+        for runner in range(len(fused_draft.runners)):
+            lanes = tuple(fused_draft.lanes_for(runner, sub_pool))
+            if lanes:
+                types.append(
+                    msgspec.structs.replace(
+                        rows,
+                        owner=draft_owner(runner),
+                        layer_ids=lanes,
+                        layer_offsets=tuple(rows.layer_offsets[i] for i in lanes),
+                    )
+                )
+    return msgspec.structs.replace(layout, types=tuple(types))
+
+
 class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     page_size: int
     # Chain order: the grow-up end first, the grow-down end last.
@@ -219,13 +274,102 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     fused_draft: Optional[FusedDraftPlacement] = None
 
     def storage_format_tag(self) -> Optional[str]:
-        """Separate persisted payloads by their layout and producer identity."""
-        if self.fused_draft is None:
+        """The L3 namespace of a plan whose pages no host pool's own tag
+        describes, one with a fused draft or pages that require its layout
+        identity: its unit layouts and the draft checkpoint that writes the
+        draft's rows. None leaves the host pools' tags."""
+        if self.fused_draft is None and not self.requires_layout_identity():
             return None
-        import hashlib
+        producer = None if self.fused_draft is None else self.fused_draft.source
+        return f"ul{IDENTITY_VERSION}-" + identity(
+            self._cached_layouts(), producer=producer
+        )
 
-        descriptor = repr((self.page_size, self.sub_pools, self.fused_draft.source))
-        return "declared-" + hashlib.sha256(descriptor.encode()).hexdigest()[:24]
+    def unit_layout(self, name: str) -> UnitLayout:
+        """Where sub-pool ``name``'s bytes live (`kv/layout/unit.py`), each row
+        type bound to what reads it: the model layers the target's rows serve,
+        or the lanes one draft runner reads."""
+        sub_pool = self.sub_pool(name)
+        return bind_rows(
+            sub_pool.spec.unit_layout(page_size=sub_pool.unit),
+            sub_pool=name,
+            target_layer_ids=lambda rows: _target_layer_ids(sub_pool, rows),
+            fused_draft=self.fused_draft,
+        )
+
+    def part_decls(self, name: str) -> Tuple[PartDecl, ...]:
+        """Every part sub-pool ``name`` holds, as the planner normalizes
+        parts: the target's, one per geometry its layers declare (none in a
+        band without target layers), then each fused draft runner's rows over
+        its lanes there."""
+        sub_pool = self.sub_pool(name)
+        declared = sub_pool.parts
+        if not declared and sub_pool.layer_ids:
+            declared = (
+                PlannedPart(
+                    name=sub_pool.geometry.part_name,
+                    geometry=sub_pool.geometry,
+                    layer_ids=sub_pool.layer_ids,
+                ),
+            )
+        parts = tuple(
+            PartDecl(
+                name=part.name,
+                lifetime=sub_pool.lifetime,
+                geometry=part.geometry,
+                layer_ids=part.layer_ids,
+            )
+            for part in declared
+        )
+        draft = None if self.fused_draft is None else self.fused_draft.parts.get(name)
+        if draft is None:
+            return parts
+        geometry = draft.geometry
+        return parts + tuple(
+            PartDecl(
+                name=geometry.part_name,
+                lifetime=sub_pool.lifetime,
+                geometry=geometry,
+                layer_ids=lanes,
+                owner=draft_owner(runner),
+                token_replicas=draft.token_replicas,
+            )
+            for runner in range(len(self.fused_draft.runners))
+            if (lanes := tuple(self.fused_draft.lanes_for(runner, name)))
+        )
+
+    def layout_identity(self) -> str:
+        """What PD peers must lay out alike (`kv/layout/unit.py`)."""
+        return identity(self._cached_layouts())
+
+    def requires_layout_identity(self) -> bool:
+        """Whether a peer or a host store that predates layout identities could
+        misread these pages, so only one that states this plan's identity may
+        share them: a cached sub-pool is laid out layer by layer."""
+        return any(
+            layout.strategy == LAYER_MAJOR for _, layout in self._cached_layouts()
+        )
+
+    def requires_peer_layout_identity(self) -> bool:
+        """Whether a PD peer that predates layout identities could misread these
+        units, so only one that states this plan's identity may pair: a host
+        store could (`requires_layout_identity`), or a state slot keeps its
+        recurrent rows on the speculative address granule. Servers before that
+        granule pack those slots, so a whole-slot transfer between the two
+        misplaces every slot after the first. A host store takes the rows
+        through the per-layer projection, whatever the slot's pitch."""
+        return self.requires_layout_identity() or any(
+            isinstance(s.spec, MambaSubPoolSpec) and s.spec.address_granule > 1
+            for s in self.cached_sub_pools()
+        )
+
+    def _cached_layouts(self) -> Tuple[Tuple[str, UnitLayout], ...]:
+        """The cached sub-pools' unit layouts, owner first: request sub-pools
+        never leave this process."""
+        return tuple(
+            (s.name, self.unit_layout(s.name))
+            for s in reversed(self.cached_sub_pools())
+        )
 
     def sub_pool(self, name: str) -> PlannedSubPool:
         for sub_pool in self.sub_pools:
@@ -534,13 +678,6 @@ def _needs_unit_layout(geometry: PartGeometry) -> bool:
     )
 
 
-def _part_name(geometry: PartGeometry) -> str:
-    """The name a composite sub-pool routes a geometry's layers by."""
-    if isinstance(geometry, UnitPartGeometry):
-        return geometry.part_name
-    return INDEX_K_PART if isinstance(geometry, IndexKeyGeometry) else KV_PART
-
-
 def _has_unit_view(geometry: PartGeometry) -> bool:
     """Whether a view reads the geometry's part from a composite unit: what
     `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
@@ -557,11 +694,22 @@ def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart
     assert _has_unit_view(geometry), geometry
     if isinstance(geometry, IndexKeyGeometry):
         return PageBlobs(
-            name=name, layer_num=layer_num, bytes_per_token=geometry.bytes_per_token
+            name=name,
+            layer_num=layer_num,
+            bytes_per_token=geometry.bytes_per_token,
+            rows=tuple(
+                (family.name, family.row_bytes, family.dtype)
+                for family in geometry.families()
+            ),
         )
     if isinstance(geometry, MLAGeometry):
+        (family,) = geometry.families()
         return LayerMajorRows(
-            name=name, layer_num=layer_num, row_bytes=geometry.row_bytes()
+            name=name,
+            layer_num=layer_num,
+            row_bytes=family.row_bytes,
+            dtype=family.dtype,
+            value_width=family.value_width,
         )
     return geometry.unit_part(name=name, layer_num=layer_num)
 
@@ -577,7 +725,7 @@ def _planned_parts(
             )
     parts = tuple(
         PlannedPart(
-            name=_part_name(geometry), geometry=geometry, layer_ids=tuple(layer_ids)
+            name=geometry.part_name, geometry=geometry, layer_ids=tuple(layer_ids)
         )
         for geometry, layer_ids in entries
     )
@@ -677,6 +825,7 @@ def _spec_for(
             kv_lora_rank=geometry.kv_lora_rank,
             qk_rope_head_dim=geometry.qk_rope_head_dim,
             store_dtype=store_dtype_for(geometry.kv_cache_dtype),
+            kv_cache_dtype=geometry.kv_cache_dtype,
             grow_direction=grow_direction,
             draft_region=draft_region,
         )
@@ -803,8 +952,15 @@ def plan_kv_storage(
                     f"{part.name!r} part; a part's name names it in the whole "
                     "plan, so each part needs its own"
                 )
-    return KVStoragePlan(
+    plan = KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
     )
+    for sub_pool in plan.sub_pools:
+        layout = plan.unit_layout(sub_pool.name)
+        declared = () if layout.strategy == SLOTS else plan.part_decls(sub_pool.name)
+        layout.validate(
+            start_align=start_aligns(declared), replicas=token_replicas(declared)
+        )
+    return plan

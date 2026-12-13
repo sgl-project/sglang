@@ -193,7 +193,7 @@ def _make_model_runner(
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
-    mr.fused_entry_bytes.return_value = None
+    mr.planned_entry_bytes.return_value = None
 
     return mr
 

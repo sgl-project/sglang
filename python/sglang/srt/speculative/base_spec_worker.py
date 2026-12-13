@@ -178,6 +178,11 @@ class EagleDraftWorkerBase(ABC):
     def preloaded_weights_bytes(self) -> int:
         return sum(runner.preloaded_weights_bytes for runner in self.draft_runners)
 
+    @property
+    def weights_version(self) -> Optional[str]:
+        """The version of the draft weights its runners loaded."""
+        return self.draft_runners[0].weights_version
+
     def alloc_memory_pool(self, **kwargs):
         pass
 
@@ -319,6 +324,15 @@ class BaseSpecWorker(ABC):
         if self.draft_worker is None:
             return 0
         return self.draft_worker.preloaded_weights_bytes
+
+    @property
+    def draft_weights_version(self) -> Optional[str]:
+        """The version of the weights the draft loaded
+        (`BaseModelLoader.weights_version`), which names a fused draft's L3
+        pages; None without a draft model."""
+        if self.draft_worker is None:
+            return None
+        return self.draft_worker.weights_version
 
     @property
     def last_shared_read_runner(self):

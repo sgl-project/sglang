@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -975,6 +976,40 @@ def filter_safetensors_files_by_weight_name(
                 kept.append(path)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()[:24]
+
+
+def selected_weights_version(
+    *, folder: str, files: Sequence[str], from_hub: bool
+) -> str:
+    """An immutable name for the weight files a load iterates from ``folder``,
+    in whatever order it reads them.
+
+    A Hugging Face snapshot the loader resolved, in whichever cache it found or
+    put it, holds immutable files: its commit and the selected files' names
+    name the weights. Anything else is named by a manifest of the selected
+    files, the folder's indexes and its config.json: each one's path in the
+    folder, size and mtime_ns. That tells replaced files apart, not files
+    edited in place with their mtime kept."""
+    snapshot = os.path.basename(os.path.normpath(folder))
+    if from_hub and _COMMIT.fullmatch(snapshot):
+        names = sorted(os.path.relpath(path, folder) for path in files)
+        return f"{snapshot}:{_digest(names)}"
+    paths = {*files, *glob.glob(os.path.join(folder, "*.index.json"))}
+    if os.path.isfile(config := os.path.join(folder, "config.json")):
+        paths.add(config)
+    return "files-" + _digest(
+        sorted(
+            (os.path.relpath(path, folder), stat.st_size, stat.st_mtime_ns)
+            for path, stat in ((path, os.stat(path)) for path in paths)
+        )
+    )
 
 
 # For models like Mistral-7B-v0.3, there are both sharded

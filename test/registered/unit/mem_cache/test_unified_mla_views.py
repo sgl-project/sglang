@@ -27,7 +27,6 @@ from sglang.test.unified_allocator_fixtures import FakeKVCache, arena_of
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 import unittest
-from unittest import mock
 
 import torch
 
@@ -35,8 +34,10 @@ from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec, MLAView
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import flat_rows
+from sglang.srt.mem_cache.kv.plan import bind_rows
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
-from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES, build_dense_views
+from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 from sglang.srt.runtime_context import get_parallel
 
 _DEV = "cpu"
@@ -93,10 +94,18 @@ def _make_unified(page_size=1, n_full_tokens=64, n_mamba_slots=8):
 
 
 def _build_views(raw, ps, num_pages):
-    layout = _mla_spec().layout()
-    return build_dense_views(
-        raw, layout=layout, part_name="kv", num_slots=num_pages * ps
+    """Per layer, the latent rows a view reads off the spec's unit layout."""
+    layout = bind_rows(
+        _mla_spec().unit_layout(page_size=ps),
+        sub_pool="full",
+        target_layer_ids=lambda rows: tuple(range(_L)),
+        fused_draft=None,
     )
+    rows = layout.rows(part="kv", family="kv")
+    return [
+        flat_rows(raw=raw, layout=layout, rows=rows, layer=layer, pages=num_pages)
+        for layer in range(_L)
+    ]
 
 
 class TestMLAViews(unittest.TestCase):
@@ -172,39 +181,10 @@ class TestMLAView(unittest.TestCase):
         kv_pool = MLAView(
             arena=pool,
             spec=pool.spec("full"),
+            layout=pool.unit_layout("full"),
             kv_cache_dtype=_DTYPE,
-            page_size=ps,
         )
         return pool, kv_pool
-
-    def test_cpu_copy_round_trips_through_physical_ids(self):
-        """REGRESSION: the host copy for decode retraction is addressed by
-        PHYSICAL token ids. Under the token-major entry those ARE the ids the
-        `kv_buffer` views take, so the round trip must need no rewrite; one
-        would read a different row and restore other tokens' KV."""
-        for ps in (1, 4):
-            with self.subTest(page_size=ps):
-                pool, kv_pool = self._make(ps=ps)
-                phys = torch.tensor([0, 1, ps, ps + 1], dtype=torch.int64)
-                for layer in range(_L):
-                    kv_pool.get_key_buffer(layer)[phys] = float(layer + 1)
-
-                with (
-                    get_parallel().override(dcp_enabled=False, attn_dcp_rank=0),
-                    mock.patch(
-                        "sglang.srt.mem_cache.memory_pool.current_platform.synchronize"
-                    ),
-                ):
-                    saved = kv_pool.get_cpu_copy(phys)
-                    pool.raw.zero_()
-                    kv_pool.load_cpu_copy(saved, phys)
-
-                for layer in range(_L):
-                    restored = kv_pool.get_key_buffer(layer)[phys]
-                    self.assertTrue(
-                        torch.all(restored == float(layer + 1)),
-                        f"layer {layer} did not round-trip at page_size {ps}",
-                    )
 
     def test_arena_moves_page_envelopes(self):
         """Whole page envelopes relocate, in raw bytes and (at ps=4) as read

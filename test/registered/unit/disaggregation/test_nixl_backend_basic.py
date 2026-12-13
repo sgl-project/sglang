@@ -1006,13 +1006,15 @@ class TestNixlNodeFailure(CustomTestCase):
         missed heartbeat of a prefill busy for a few seconds is no loss."""
         mgr = self._make_manager()
         addr = "10.0.0.1:8998"
-        mgr.prefill_info_table = {addr: object()}
+        # What the decode keeps for the prefill, which names no bootstrap session.
+        info = SimpleNamespace(session=None)
+        mgr.prefill_info_table = {addr: info}
         mgr.heartbeat_interval = 0
         mgr.max_failures = 2
         mgr.heartbeat_failures = {}
         mgr.session_pool_lock = threading.Lock()
         probes = ["miss", "miss", "miss", 200, "miss", 200]
-        ok = SimpleNamespace(status_code=200)
+        ok = SimpleNamespace(status_code=200, headers={})
 
         def get(*_args, **_kwargs):
             if probes.pop(0) == "miss":
@@ -1031,7 +1033,7 @@ class TestNixlNodeFailure(CustomTestCase):
             losses.append(failed)
             handle(failed)
             # The next request to it registers it again.
-            mgr.prefill_info_table[failed] = object()
+            mgr.prefill_info_table[failed] = info
 
         mgr._handle_node_failure = lost
         mgr._start_heartbeat_checker_thread().join(10)

@@ -523,7 +523,9 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     # The declared draft parts, by host; ``regions`` is derived from them.
     parts: Dict[str, DraftPartDecl] = {}
     regions: Dict[str, DraftRegion] = {}
-    source: Optional[Tuple[str, Optional[str]]] = None
+    # The immutable version of the weights the draft's loader selected
+    # (`BaseModelLoader.weights_version`): it names L3 pages, never PD peers.
+    source: Optional[str] = None
 
     def __post_init__(self):
         assert len(self.runners) > 0, "a placement needs at least one draft runner"

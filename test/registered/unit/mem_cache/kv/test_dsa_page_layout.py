@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
     INDEX_K_PART,
+    INDEX_K_SCALE,
     FullLayerParts,
     IndexKeyGeometry,
     MLAGeometry,
@@ -91,14 +92,14 @@ class TestPageArithmetic(CustomTestCase):
             kv_cache_dtype=torch.bfloat16,
             layer_major=True,
         )
-        spec = plan_kv_storage(_decls(), page_size=_PAGE).owner().spec
+        plan = plan_kv_storage(_decls(), page_size=_PAGE)
         refused = "stored only in the 'fp8_ds_mla' row format"
         with self.assertRaisesRegex(ValueError, refused):
             LayerMajorMLAView(
                 arena=None,
-                spec=spec,
+                sub_pool="full",
+                layout=plan.unit_layout("full"),
                 geometry=plain,
-                page_size=_PAGE,
                 model_layer_ids=(0, 2, 4),
             )
 
@@ -135,32 +136,46 @@ class TestViewsOverTheArena(CustomTestCase):
 
     def test_rows_and_blobs_land_in_their_page(self):
         """Every layer's rows of a page and every index blob occupy disjoint
-        bytes inside that page's unit of the arena."""
+        bytes inside that page's unit of the arena, where the layer-major
+        rule puts them: the latent rows of layers 0, 2 and 4, four of 32 B
+        each, at 0, 128 and 256; then per indexer layer (0, 4) its four key
+        rows of 128 B and its four scale rows of 4 B, keys at 384 and 912,
+        scales at 896 and 1,424; 1,440 B a page, a multiple of the 32 B row
+        grid. The index kernels find a blob's scales 4 x 128 = 512 B into it."""
         plan, storage = self._storage()
-        spec = plan.owner().spec
+        page_bytes = 1440
+        layout = plan.unit_layout("full")
+        self.assertEqual(layout.page_bytes, page_bytes)
+        self.assertEqual(
+            [
+                layout.rows(part=INDEX_K_PART, family=family).layer_offsets
+                for family in (INDEX_K_PART, INDEX_K_SCALE)
+            ],
+            [(384, 912), (896, 1424)],
+        )
         pool = storage.allocator.get_kvcache()
         arena = storage.view("full")._arena
         raw = arena.raw
         raw.zero_()
         first = arena.first_entry("full") // _PAGE + 1
         stamp, expected = 1, {}
-        layer_bytes = _PAGE * 32
         for page in range(first, first + 3):
             for index, layer in enumerate((0, 2, 4)):
                 rows = pool.get_key_buffer(layer).view(torch.uint8)
                 for slot in range(_PAGE):
                     rows[page, slot] = stamp
-                    start = page * spec.page_bytes() + index * layer_bytes + slot * 32
+                    start = page * page_bytes + index * _PAGE * 32 + slot * 32
                     expected[stamp] = range(start, start + 32)
                     stamp += 1
-            for index, layer in enumerate((0, 4)):
+            for keys, layer in ((384, 0), (912, 4)):
                 blob = pool.get_index_k_with_scale_buffer(layer)
-                self.assertEqual(blob.stride(0), spec.page_bytes())
-                blob[page] = stamp
-                start = page * spec.page_bytes() + spec.offsets()[INDEX_K_PART]
-                start += index * _PAGE * 132
-                expected[stamp] = range(start, start + _PAGE * 132)
-                stamp += 1
+                self.assertEqual(blob.stride(0), page_bytes)
+                blob[page, :512] = stamp
+                blob[page, 512:] = stamp + 1
+                start = page * page_bytes + keys
+                expected[stamp] = range(start, start + 512)
+                expected[stamp + 1] = range(start + 512, start + 528)
+                stamp += 2
         for value, span in expected.items():
             self.assertTrue(
                 bool((raw[span.start : span.stop] == value).all()), f"stamp {value}"

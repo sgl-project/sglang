@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLARowFormat,
     kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.unit import rows_view
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, write_loc_is_physical
@@ -78,10 +79,10 @@ def _routed(pool):
     return pool
 
 
-def _k31_sub_pool(layers=24):
-    """The full sub-pool a K3.1-shaped model plans on the unified pool: FP8
-    latent rows with block scales laid out layer-major, and the indexer keys
-    every layer keeps beside them."""
+def _k31_plan(layers=24):
+    """The plan of a K3.1-shaped model on the unified pool: its full
+    sub-pool holds FP8 latent rows with block scales laid out layer-major, and
+    the indexer keys every layer keeps beside them."""
     decls = kv_layer_decls(
         full_layer_ids=tuple(range(layers)),
         full_geometry=MLAGeometry(
@@ -98,19 +99,21 @@ def _k31_sub_pool(layers=24):
             ),
         ),
     )
-    return plan_kv_storage(decls, page_size=64).owner()
+    return plan_kv_storage(decls, page_size=64)
 
 
 def _k31_layer_rows(pages=3):
     """One layer's paged latent rows as the unified pool lays K3.1 out: 64
     656-byte rows per page, pages a 1,212,288-byte unit apart."""
-    spec = _k31_sub_pool().spec
-    arena = SimpleNamespace(
-        raw=torch.zeros(pages * spec.page_bytes(), dtype=torch.uint8),
-        band=lambda name: SimpleNamespace(unit_entries=64),
-        extent_entries=lambda name: pages * 64,
+    layout = _k31_plan().unit_layout("full")
+    return rows_view(
+        raw=torch.zeros(pages * layout.page_bytes, dtype=torch.uint8),
+        layout=layout,
+        rows=layout.rows(part=KV_PART, family="kv"),
+        layer=5,
+        pages=pages,
+        dtype=torch.uint8,
     )
-    return spec.part_views(arena, KV_PART)[5]
 
 
 def _metadata_backend(req_to_token, runner_ids):

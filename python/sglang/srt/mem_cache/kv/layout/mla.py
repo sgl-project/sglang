@@ -3,7 +3,7 @@ typed view that reads and stores it over a band of a `KVArena`."""
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import msgspec
 import torch
@@ -17,9 +17,16 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     SubPoolSpec,
-    _check_row_alignment,
+    band_units,
     check_physical_id_bound,
-    dense_rows,
+    dense_unit_layout,
+    layer_rows,
+)
+from sglang.srt.mem_cache.kv.layout.unit import (
+    UnitLayout,
+    _check_row_alignment,
+    replicated_token_layout,
+    rows_view,
 )
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
@@ -29,8 +36,6 @@ from sglang.srt.mem_cache.layout.token_major import (
     DensePart,
     align_entry_bytes,
     align_part_offset,
-    build_dense_views,
-    replicated_token_layout,
     store_dtype_for,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -38,7 +43,6 @@ from sglang.srt.mem_cache.memory_pool import (
     unwrap_write_loc,
     write_loc_is_physical,
 )
-from sglang.srt.platforms import current_platform
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 if TYPE_CHECKING:
@@ -58,14 +62,20 @@ class MLASubPoolSpec(SubPoolSpec):
     parts follow the latent rows inside every slot's entry, as on an MHA host.
     """
 
-    zero_units_on_handout: ClassVar[bool] = True
-
     kv_lora_rank: int
     qk_rope_head_dim: int
     store_dtype: torch.dtype
+    # What the latent rows hold; FP8 rows are stored as bytes.
+    kv_cache_dtype: Optional[torch.dtype] = None
 
     def __post_init__(self):
         super().__post_init__()
+        if self.kv_cache_dtype is None:
+            object.__setattr__(self, "kv_cache_dtype", self.store_dtype)
+        assert self.store_dtype == store_dtype_for(self.kv_cache_dtype), (
+            f"MLASubPoolSpec stores {self.kv_cache_dtype} rows as "
+            f"{store_dtype_for(self.kv_cache_dtype)}, not {self.store_dtype}"
+        )
         assert self.kv_lora_rank > 0, (
             f"kv_lora_rank must be positive; got {self.kv_lora_rank}"
         )
@@ -120,6 +130,8 @@ class MLASubPoolSpec(SubPoolSpec):
         return parts
 
     def layout(self) -> DenseEntryLayout:
+        """The entry as dense parts. Only tests read it: the views take their
+        rows from the unit layout."""
         parts = self._target_parts()
         if self.draft_region is not None:
             if self.draft_region.token_replicas > 1:
@@ -127,35 +139,17 @@ class MLASubPoolSpec(SubPoolSpec):
             parts += self.draft_region.parts(self.draft_offset_in_entry())
         return DenseEntryLayout(entry_bytes=self.entry_bytes(), parts=parts)
 
-    def views(self, arena) -> List[torch.Tensor]:
-        """Per-layer latent views over this sub-pool's band of ``arena``,
-        indexed by the physical token id."""
-        rows = dense_rows(arena, self.name)
-        check_physical_id_bound(sub_pool=self.name, n_rows=rows)
-        return build_dense_views(
-            arena.raw, layout=self.layout(), part_name="kv", num_slots=rows
-        )
-
-    def draft_views(self, arena) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-        """Per-layer K and V views of the draft parts fused into this
-        sub-pool's entries: the same rows, the same ids."""
-        assert self.draft_region is not None, (
-            f"sub-pool {self.name!r} carries no fused draft region"
-        )
-        rows = dense_rows(arena, self.name)
-        layout = (
-            self.layout()
-            if self.draft_region.token_replicas == 1
-            else replicated_token_layout(self._target_parts(), self.draft_region)[1]
-        )
-        rows *= self.draft_region.token_replicas
-        return tuple(
-            build_dense_views(arena.raw, layout=layout, part_name=part, num_slots=rows)
-            for part in (
-                ("draft_kv",)
-                if isinstance(self.draft_region, MLADraftRegion)
-                else ("draft_k", "draft_v")
-            )
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        return dense_unit_layout(
+            page_size=page_size,
+            entry_bytes=self.entry_bytes(),
+            target=self._target_parts(),
+            dtypes={"kv": self.kv_cache_dtype},
+            value_width=self.kv_lora_rank,
+            region=self.draft_region,
+            draft_offset=(
+                0 if self.draft_region is None else self.draft_offset_in_entry()
+            ),
         )
 
     def get_dtype(self) -> torch.dtype:
@@ -165,10 +159,10 @@ class MLASubPoolSpec(SubPoolSpec):
 class MLAView(MLAKVView):
     """One MLA sub-pool's per-layer latent rows over its band of a `KVArena`:
     ``(rows, 1, kv_lora_rank + qk_rope_head_dim)`` tensors whose slot stride is
-    the whole entry, indexed by the physical token id. V is a prefix slice of the
-    same row. The arena owns, moves and zeroes the bytes; writes take physical
-    ids in this sub-pool's id space, already resolved under DCP by the write
-    translation.
+    the whole entry, indexed by the physical token id, read from the sub-pool's
+    unit layout. V is a prefix slice of the same row. The arena owns, moves
+    and zeroes the bytes; writes take physical ids in this sub-pool's id
+    space, already resolved under DCP by the write translation.
 
     Its per-layer methods take the view's layer index (the router's
     ``KVLayer.view_layer_id``).
@@ -182,7 +176,8 @@ class MLAView(MLAKVView):
     use_dsa = False
     dsa_kv_cache_store_fp8 = False
     kv_scale_buffer = None
-    cpu_copy_carries_mamba = False
+    # A latent row is one span; it has no head layout for PD peers to match.
+    kv_cache_layout = None
     layer_shard_enabled = False
     hicache_write_back_staging = None
     post_capture_active = False
@@ -196,55 +191,34 @@ class MLAView(MLAKVView):
     custom_mem_pool = None
     allocation_label = None
     mem_usage = 0.0  # the arena logs the real size
-    cpu_offloading_chunk_size = 8192
 
     def __init__(
         self,
         *,
         arena: "KVArena",
         spec: MLASubPoolSpec,
+        layout: UnitLayout,
         kv_cache_dtype: torch.dtype,
-        page_size: int,
         model_layer_ids: Optional[Tuple[int, ...]] = None,
     ):
         assert spec.store_dtype == store_dtype_for(kv_cache_dtype), (
             f"sub-pool {spec.name!r} store dtype {spec.store_dtype} does not "
             f"match kv cache dtype {kv_cache_dtype}"
         )
-        self._init_view(
-            arena=arena,
-            spec=spec,
-            kv_cache_dtype=kv_cache_dtype,
-            store_dtype=spec.store_dtype,
-            page_size=page_size,
-            model_layer_ids=model_layer_ids,
-        )
-
-    def _init_view(
-        self,
-        *,
-        arena: "KVArena",
-        spec,
-        kv_cache_dtype: torch.dtype,
-        store_dtype: torch.dtype,
-        page_size: int,
-        model_layer_ids: Optional[Tuple[int, ...]],
-    ) -> None:
-        self._has_draft_parts = spec.draft_region is not None
         # An MLA latent is replicated, but a fused MHA draft carries rank-local heads.
         self.storage_rank_replicated = spec.draft_region is None or isinstance(
             spec.draft_region, MLADraftRegion
         )
         self._arena = arena
         self._sub_pool_name = spec.name
-        self.kv_buffer = spec.views(arena)
+        page_size = layout.page_size
         self.num_pages = arena.extent_entries(spec.name) // page_size
-        self.page_bytes = page_size * spec.entry_bytes()
+        self.page_bytes = layout.page_bytes
         # Rows 0..page_size-1 are the padding sink; physical ids run to the rows.
         self.size = self.num_pages * page_size - page_size
         self.page_size = page_size
         self.dtype = kv_cache_dtype
-        self.store_dtype = store_dtype
+        self.store_dtype = spec.store_dtype
         self.device = arena.device
         self.kv_lora_rank = spec.kv_lora_rank
         self.qk_rope_head_dim = spec.qk_rope_head_dim
@@ -255,6 +229,13 @@ class MLAView(MLAKVView):
         self.end_layer = spec.layer_num - 1
         self.model_layer_ids = (
             tuple(range(spec.layer_num)) if model_layer_ids is None else model_layer_ids
+        )
+        self.kv_buffer = layer_rows(
+            arena,
+            sub_pool=spec.name,
+            layout=layout,
+            family="kv",
+            layer_ids=self.model_layer_ids,
         )
         self.layer_transfer_counter: Optional[LayerDoneCounter] = None
         self.data_ptrs = torch.tensor(
@@ -428,17 +409,7 @@ class MLAView(MLAKVView):
     # -- host transfer and PD --
 
     def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        if self._has_draft_parts:
-            return page_envelope_host_layout(
-                self._arena,
-                self._sub_pool_name,
-                self.size
-                if self.host_capacity_tokens is None
-                else self.host_capacity_tokens,
-                self.page_size,
-            )
+        """The per-layer host projection: the target's latent rows."""
         (info,) = self.get_device_pool_infos()
         return MLAHostLayout(
             buffer_info=info.buffer_info,
@@ -486,60 +457,25 @@ class MLAView(MLAKVView):
         raw = self._arena.raw
         return [raw.data_ptr()], [self._arena.accessible_bytes], [self.page_bytes]
 
-    # -- retraction copies, at physical ids --
-
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        current_platform.synchronize()
-        kv_cache_cpu = []
-        chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            kv_cache_cpu.append([])
-            if self.kv_buffer[layer_id].shape[0] == 0:
-                continue
-            for i in range(0, len(indices), chunk_size):
-                chunk = indices[i : i + chunk_size]
-                kv_cache_cpu[-1].append(
-                    self.kv_buffer[layer_id][chunk].to("cpu", non_blocking=True)
-                )
-        current_platform.synchronize()
-        return kv_cache_cpu
-
-    def load_cpu_copy(
-        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
-    ):
-        current_platform.synchronize()
-        chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            if self.kv_buffer[layer_id].shape[0] == 0:
-                continue
-            for i in range(0, len(indices), chunk_size):
-                chunk = indices[i : i + chunk_size]
-                kv_cpu = kv_cache_cpu[layer_id][i // chunk_size]
-                assert kv_cpu.shape[0] == len(chunk)
-                self.kv_buffer[layer_id][chunk] = kv_cpu.to(
-                    self.kv_buffer[0].device, non_blocking=True
-                )
-        current_platform.synchronize()
-
 
 class LayerMajorMLAView(MLAView):
     """Per layer, a paged ``(pages, page_size, 1, row_bytes)`` view of a
-    composite sub-pool's ``fp8_ds_mla`` latent rows, pages a unit apart;
-    written quantized and read only by the dequantizing kernels. Pages also
-    hold the unit's other parts, so transfers move whole units."""
+    composite sub-pool's ``fp8_ds_mla`` latent rows, pages a unit apart, read
+    from the sub-pool's unit layout; written quantized and read only by the
+    dequantizing kernels. Pages also hold the unit's other parts, so transfers
+    move whole units."""
 
     def __init__(
         self,
         *,
         arena: "KVArena",
-        spec,
+        sub_pool: str,
+        layout: UnitLayout,
         geometry,
-        page_size: int,
         model_layer_ids: Tuple[int, ...],
     ):
         from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA, KV_PART
 
-        assert spec.page_size == page_size
         row_format = geometry.row_format
         if row_format is None or row_format.name != FP8_DS_MLA:
             raise ValueError(
@@ -547,13 +483,25 @@ class LayerMajorMLAView(MLAView):
                 f"{FP8_DS_MLA!r} row format; got "
                 f"{'plain rows' if row_format is None else repr(row_format.name)}"
             )
-        self._has_draft_parts = False
         self.storage_rank_replicated = True
         self._arena = arena
-        self._sub_pool_name = spec.name
-        self.kv_buffer = spec.part_views(arena, KV_PART)
-        self.num_pages = arena.extent_entries(spec.name) // page_size
-        self.page_bytes = spec.page_bytes()
+        self._sub_pool_name = sub_pool
+        page_size = layout.page_size
+        rows = layout.rows(part=KV_PART, family="kv")
+        self.num_pages = band_units(arena, name=sub_pool)
+        check_physical_id_bound(sub_pool=sub_pool, n_rows=self.num_pages * page_size)
+        self.kv_buffer = [
+            rows_view(
+                raw=arena.raw,
+                layout=layout,
+                rows=rows,
+                layer=layer,
+                pages=self.num_pages,
+                dtype=torch.uint8,
+            )
+            for layer in model_layer_ids
+        ]
+        self.page_bytes = layout.page_bytes
         self.size = self.num_pages * page_size - page_size
         self.page_size = page_size
         self.dtype = geometry.kv_cache_dtype
@@ -618,38 +566,18 @@ class LayerMajorMLAView(MLAView):
 
     # -- whole units --
 
-    def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        return page_envelope_host_layout(
-            self._arena,
-            self._sub_pool_name,
-            self.size
-            if self.host_capacity_tokens is None
-            else self.host_capacity_tokens,
-            self.page_size,
-        )
-
     def get_device_pool_infos(self):
         raise NotImplementedError(
             "a composite unit is moved whole: use its page envelope"
         )
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        raise NotImplementedError(
-            "retraction backs a unified pool up by whole units in its arena"
-        )
-
-    def load_cpu_copy(self, *args, **kwargs):
-        raise NotImplementedError(
-            "retraction backs a unified pool up by whole units in its arena"
-        )
-
 
 class DraftMLAView(MLAView):
-    """Latent views of a draft's lanes; the host owns their allocation and IO."""
+    """Latent views of a draft's lanes, read from the rows its runner
+    (``owner``) writes in the host's unit layout; the host owns their
+    allocation and IO."""
 
-    def __init__(self, *, arena, host_spec, layer_lanes, page_size):
+    def __init__(self, *, arena, host_spec, layout, owner, layer_lanes):
         region = host_spec.draft_region
         assert isinstance(region, MLADraftRegion)
         self.token_replicas = region.token_replicas
@@ -657,13 +585,18 @@ class DraftMLAView(MLAView):
         assert layer_ids == list(range(len(layer_ids)))
         lanes = [layer_lanes[i] for i in layer_ids]
         assert len(set(lanes)) == len(lanes)
-        assert all(0 <= lane < region.lane_num for lane in lanes)
-        (views,) = host_spec.draft_views(arena)
-        self._has_draft_parts = True
         self._arena = arena
         self._sub_pool_name = host_spec.name
         self.layer_lanes = dict(layer_lanes)
-        self.kv_buffer = [views[lane] for lane in lanes]
+        self.kv_buffer = layer_rows(
+            arena,
+            sub_pool=host_spec.name,
+            layout=layout,
+            family="kv",
+            layer_ids=lanes,
+            owner=owner,
+        )
+        page_size = layout.page_size
         self.page_size = page_size
         self.size = self.kv_buffer[0].shape[0] - page_size
         self.num_pages = (self.size + page_size) // page_size

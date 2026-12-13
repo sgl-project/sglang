@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import uuid
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -477,6 +478,10 @@ class KVCacheConfigurator:
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
+    # The version of the weights the draft's loader selected
+    # (`BaseModelLoader.weights_version`): a fused draft's L3 producer.
+    draft_weights_version: Optional[str] = None
+    _draft_load_producer: Optional[str] = field(init=False, default=None)
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
     draft_model_idx: Optional[int] = None
@@ -1749,14 +1754,26 @@ class KVCacheConfigurator:
                     f"sliding-window sub-pools; {refusal}"
                 )
             )
-        draft = aux.draft_model_config
         return msgspec.structs.replace(
             decision,
             placement=msgspec.structs.replace(
-                decision.placement,
-                source=(draft.model_path, draft.revision),
+                decision.placement, source=self._draft_producer()
             ),
         )
+
+    def _draft_producer(self) -> str:
+        """A fused draft's L3 producer: the version of the weights its loader
+        selected or, when the loader could not name them, a name of this load
+        alone, so nothing it persists is reused by another load."""
+        if self.draft_weights_version is not None:
+            return self.draft_weights_version
+        if self._draft_load_producer is None:
+            logger.warning(
+                "The draft's loader names no immutable version of its weights: "
+                "the fused draft's L3 pages are reused by this load only."
+            )
+            self._draft_load_producer = f"load-{uuid.uuid4().hex}"
+        return self._draft_load_producer
 
     def _replayssm_spec_model(self) -> bool:
         if not get_exec().mamba.enable_linear_replayssm_spec:
@@ -1774,23 +1791,23 @@ class KVCacheConfigurator:
             and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
         )
 
-    def fused_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
-        """Per-token bytes of ``sub_pool_name``'s fused entry (host + draft +
-        pad), from the same plan the pool is built from, so the priced and
-        allocated entries agree; None when the draft does not fuse into that
-        sub-pool."""
+    def planned_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
+        """Per-token bytes of ``sub_pool_name``'s planned entry (the target's
+        rows, a fused draft's and the pad) when its units hold rows the target
+        does not write, from the plan the pool is built from, so the priced
+        and the allocated entry agree. None when the target writes every row
+        (MXFP8 scale rows included): the sizing prices those rows itself."""
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 
         placement = self._fused_draft_decision().placement
         if placement is None:
             return None
-        region = placement.region(sub_pool_name)
-        if region is None:
-            return None
-        plan = plan_kv_storage(
+        layout = plan_kv_storage(
             self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
-        )
-        return plan.sub_pool(sub_pool_name).spec.entry_bytes()
+        ).unit_layout(sub_pool_name)
+        if all(rows.owner == "target" for rows in layout.types):
+            return None
+        return layout.entry_bytes
 
     def target_window_sub_pool(self) -> Optional[str]:
         """The sub-pool of the longest window the target's layers declare: the
@@ -4205,7 +4222,7 @@ class KVCacheConfigurator:
         pp_layer_scale = max_stage_mamba_layers / max(len(all_mamba_layers), 1)
         # A fused draft state block widens every state slot: price the entry
         # the unified factory carves out (host + draft + pad), not the host's.
-        fused_state_entry = self.fused_entry_bytes("mamba")
+        fused_state_entry = self.planned_entry_bytes("mamba")
         per_req = (
             config.mamba2_cache_params.mamba_cache_per_req
             if fused_state_entry is None

@@ -33,6 +33,7 @@ import torch
 
 from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
@@ -332,6 +333,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
             arena=bundle.arena,
             plan=bundle.storage.plan,
             owner="full",
+            runner=0,
             page_size=4,
             lanes_by_host={"full": {0: 0}, "draft_swa": {1: 0}},
         )
@@ -419,6 +421,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
             arena=bundle.arena,
             plan=bundle.storage.plan,
             owner="full",
+            runner=0,
             page_size=64,
             lanes_by_host={"full": {0: 1, 1: 0}},
         )
@@ -512,8 +515,9 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     view = DraftMLAView(
                         arena=bundle.arena,
                         host_spec=bundle.storage.plan.owner().spec,
+                        layout=bundle.storage.plan.unit_layout("full"),
+                        owner=draft_owner(0),
                         layer_lanes={0: 0},
-                        page_size=64,
                     )
                     runner = RunnerIds(
                         req_to_token=table,
@@ -884,8 +888,9 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     view = DraftMLAView(
                         arena=bundle.arena,
                         host_spec=bundle.storage.plan.owner().spec,
+                        layout=bundle.storage.plan.unit_layout("full"),
+                        owner=draft_owner(0),
                         layer_lanes={0: 0},
-                        page_size=64,
                     )
                     reader = RunnerIds(
                         req_to_token=table,
@@ -1513,8 +1518,9 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 view = DraftMHAView(
                     arena=arena,
                     host_spec=spec,
+                    layout=bundle.storage.plan.unit_layout("full"),
+                    owner=draft_owner(0),
                     layer_lanes={0: 0, 1: 1},
-                    page_size=_PAGE_SIZE,
                 )
                 arena.raw.fill_(11)
                 before = arena.raw.clone()
@@ -1579,8 +1585,9 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 view = DraftMHAView(
                     arena=bundle.arena,
                     host_spec=bundle.storage.plan.owner().spec,
+                    layout=bundle.storage.plan.unit_layout("full"),
+                    owner=draft_owner(0),
                     layer_lanes={0: 0},
-                    page_size=_PAGE_SIZE,
                 )
                 k = torch.arange(
                     live.numel() * 3, device="cuda", dtype=torch.float16

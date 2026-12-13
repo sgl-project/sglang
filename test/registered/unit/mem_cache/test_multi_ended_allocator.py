@@ -161,8 +161,8 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
             device=_DEV,
             enable_memory_saver=False,
         )
-        k_full, v_full = pool.spec("full").views(pool)
-        k_swa, v_swa = pool.spec("swa").views(pool)
+        k_full, v_full = (pool.view_rows("full", family) for family in ("k", "v"))
+        k_swa, v_swa = (pool.view_rows("swa", family) for family in ("k", "v"))
         self.assertEqual(len(k_full), 3)
         self.assertEqual(len(k_swa), 2)
         # "full" and "swa" share the buffer from byte 0 and grow toward each
