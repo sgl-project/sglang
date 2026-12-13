@@ -1175,8 +1175,8 @@ class DeepseekMLARocmForwardMixin:
         asm_q8: bool = False,
     ):
         save_kv_cache = self.save_kv_cache
-        value_projection = None
 
+        value_projection = None
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
                 if q_nope_unabsorbed is not None:
