@@ -338,7 +338,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         ``use_bidirectional_attention == "vision"``; E2B/E4B keep it causal.
         Triton and XPU scope image attention to sliding-window layers when
         ``sliding_layers_only`` (HF Gemma 4 keeps full-attention layers causal;
-        DiffusionGemma does not). FA4 layer scoping is not handled here yet.
+        DiffusionGemma does not), and so does FA4.
         Triton and FA4 use causal attention for image spans split across chunks.
         XPU passes Gemma 3's per-token image-block ids to sgl-kernel-xpu. That
         mask has no sliding-window variant, so sliding layers keep causal image
@@ -361,6 +361,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             prefixes = forward_batch.extend_prefix_lens_cpu
             ranges = torch.full((sum(lengths), 2), -1, dtype=torch.int32)
             offset = 0
+            has_image_range = False
             split_images = []
             for i, (length, prefix) in enumerate(zip(lengths, prefixes)):
                 mm_inputs = forward_batch.mm_inputs[i]
@@ -380,6 +381,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                             ranges[
                                 offset + begin - prefix : offset + end + 1 - prefix
                             ] = torch.tensor([begin, end], dtype=torch.int32)
+                            has_image_range = True
                 offset += length
             if split_images:
                 logger.warning_once(
@@ -388,8 +390,14 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                     "Those images will receive causal attention. Disable chunked "
                     "prefill (--chunked-prefill-size=-1) for full bidirectional attention."
                 )
-            prefill_backend.forward_metadata.image_token_ranges = ranges.to(
-                input_ids.device, non_blocking=True
+            # All rows causal: no mask_mod, so FA4 keeps its causal/window pruning.
+            prefill_backend.forward_metadata.image_token_ranges = (
+                ranges.to(input_ids.device, non_blocking=True)
+                if has_image_range
+                else None
+            )
+            prefill_backend.forward_metadata.image_mask_sliding_layers_only = (
+                sliding_layers_only
             )
             return
         if is_xpu():
