@@ -785,6 +785,7 @@ def _window_rows_beside_the_locked_prompt(
     overlap=True,
     running_pricings=None,
     publications=None,
+    new_tokens=None,
 ):
     """The most window rows one request makes unavailable from its last
     admission on, and the window demand that admission commits; and the same
@@ -819,7 +820,9 @@ def _window_rows_beside_the_locked_prompt(
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-    new_tokens, rows = 2 * (window + interval) + 3 * page, 1024
+    if new_tokens is None:
+        new_tokens = 2 * (window + interval) + 3 * page
+    rows = 1024
     setup_allocator_context()
     geometry = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
@@ -1052,6 +1055,28 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
         self.assertEqual(growth, committed)
         # A running request is re-priced to what retirement still lets it add.
         self.assertEqual(min(c - g for g, c in running), 0)
+
+    def test_a_running_request_counts_the_rows_it_holds(self):
+        """REGRESSION: a running request's remaining decode caps what it adds,
+        not what it keeps past its cursor: the rows it holds there already
+        count too. A decode shorter than its retention left out of the cap
+        under-committed by up to an interval here."""
+        pricings = []
+        _, _, running = _window_rows_beside_the_locked_prompt(
+            prefix=0,
+            prompt=300,
+            chunk=64,
+            release=False,
+            page=16,
+            window=128,
+            interval=8,
+            new_tokens=200,
+            running_pricings=pricings,
+        )
+        for later, recommitted in running:
+            self.assertLessEqual(later, recommitted)
+        for expected, reserved in pricings:
+            self.assertEqual(reserved, expected)
 
     def test_decode_holds_its_window_and_interval_beside_a_cached_prefix(self):
         """The decode bound is what retirement keeps (a page-ceiled window and
