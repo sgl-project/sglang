@@ -4174,6 +4174,7 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         model=target,
         lora_manager=None,
         canary_manager=None,
+        token_to_kv_pool=None,
         model_config=SimpleNamespace(
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,

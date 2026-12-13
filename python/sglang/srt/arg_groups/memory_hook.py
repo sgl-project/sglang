@@ -287,8 +287,10 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
-        # Default to the chunked prefill size; cap MLA capture at 8192 tokens.
-        if not use_mla_backend(server_args):
+        if (
+            not use_mla_backend(server_args)
+            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+        ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
             prefill_cuda_graph_config.max_bs = min(8192, cfg.chunked_prefill_size)
