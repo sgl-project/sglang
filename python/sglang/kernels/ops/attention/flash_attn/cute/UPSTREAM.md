@@ -53,6 +53,7 @@ old `interface.py`. Nothing imports them after the copy.
 | `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | Batch-invariant mode: `BlockInfo.batch_invariant` (in the compile key) for the generic SM100 forward; the selector is asked for the standard kernel (no SwapAB), for no 2CTA in the generic forward, and for the 2CTA MLA kernel; an open split count becomes one split | Deterministic inference, see below |
 | `flash_fwd_combine.py`, `interface.py` | `use_pdl` argument around the two `griddepcontrol_wait` calls, compiled from `is_arch_support_pdl()` | Devices without programmatic dependent launch |
 | `block_sparse_utils.py` | Mask-only block lists (no full-block list) in the SM90 sparse forward | Upstream needs a full-block list |
+| `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
 
 ### Batch-invariant mode
 

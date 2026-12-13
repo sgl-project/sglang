@@ -1510,6 +1510,7 @@ def _flash_attn_fwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
+                is_split_kv=is_split_kv,
                 registers=config.registers,
             )
         elif arch // 10 in [10, 11]:
@@ -3976,6 +3977,11 @@ def flash_attn_func(
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
+    num_splits: KV splits. 1 (default) is unsplit; above 1 is supported on SM90 and SM100/SM110.
+        Below 1 picks the count automatically on SM100/SM110 and stays unsplit elsewhere. An
+        automatic count depends on the batch and the SM count, so output bits can change with
+        batch composition; pass 1 to avoid split-count-dependent output.
+
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
         (FP8 then uses descale 1).
         - TensorwiseScales: FP8 Q/K/V.
@@ -4089,6 +4095,11 @@ def flash_attn_varlen_func(
             with tile_m equal to the declared Q block size.
         page_table: (batch, max_num_pages_per_seq)
     
+    num_splits: KV splits. 1 (default) is unsplit; above 1 is supported on SM90 and SM100/SM110.
+        Below 1 picks the count automatically on SM100/SM110 and stays unsplit elsewhere. An
+        automatic count depends on the batch and the SM count, so output bits can change with
+        batch composition; pass 1 to avoid split-count-dependent output.
+
     Return:
        out: (total_q, nheads, hdim) or (batch, seqlen_q, nheads, hdim)
        lse: (nheads, total_q)       or (batch, nheads, seqlen_q) if not has_qv (standard)

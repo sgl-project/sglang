@@ -284,6 +284,36 @@ class PackGQA:
                 mLSE_copy[0] = tLSErLSE[m]
 
     @cute.jit
+    def store_O_splitkv(
+        self,
+        mO: cute.Tensor,  # ((qhead_per_kvhead, seqlen_q), headdim) fp32 partials of one split
+        acc_O: cute.Tensor,  # MMA accumulator
+        tiled_mma: cute.TiledMma,
+        tidx: cutlass.Int32,
+        block: cutlass.Int32,
+        seqlen: cutlass.Int32,
+        headdim: cutlass.Int32,
+    ):
+        """Write the fp32 accumulator straight to gmem (SplitKV partials, no smem staging)."""
+        thr_mma = tiled_mma.get_slice(tidx)
+        cO = cute.make_identity_tensor((self.m_block_size, self.head_dim_padded))
+        taccOcO = layout_utils.reshape_acc_to_mn(thr_mma.partition_C(cO))
+        t0accOcO = layout_utils.reshape_acc_to_mn(thr_mma.get_slice(0).partition_C(cO))
+        taccOrO = layout_utils.reshape_acc_to_mn(acc_O)
+        for r in cutlass.range_constexpr(cute.size(taccOrO.shape[0])):
+            if (
+                t0accOcO[r, 0][0]
+                < seqlen * self.qhead_per_kvhead - block * self.m_block_size - taccOcO[0][0]
+            ):
+                packed_idx = block * self.m_block_size + taccOcO[r, 0][0]
+                m_idx = packed_idx // self.qhead_per_kvhead
+                h_idx = packed_idx - m_idx * self.qhead_per_kvhead
+                for c in cutlass.range_constexpr(cute.size(taccOrO.shape[1])):
+                    col = taccOcO[r, c][1]
+                    if cutlass.const_expr(not self.check_hdim_oob) or col < headdim:
+                        mO[(h_idx, m_idx), col] = taccOrO[r, c]
+
+    @cute.jit
     def store_O(
         self,
         mO: cute.Tensor,  # ((qhead_per_kvhead, seqlen_q), headdim)

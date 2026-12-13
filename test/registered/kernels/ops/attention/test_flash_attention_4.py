@@ -1539,6 +1539,8 @@ class TestFlashAttention4SM90(CustomTestCase):
             (1, 1, 0, True),
             (64, 1, 1, True),
             (128, 17, 1, True),
+            (128, 1, 3, True),
+            (64, 3, 3, False),
         )
         for (dim, kv_heads, window), (
             page_size,
@@ -1686,7 +1688,7 @@ class TestFlashAttention4SM90(CustomTestCase):
         padded tiles and packed GQA. Dropping mask_mod must fail this test.
         """
         for dim, kv_heads, window in ((256, 16, 31),):
-            for splits, pack in ((1, True),):
+            for splits, pack in ((1, True), (3, False)):
                 with self.subTest(dim=dim, splits=splits, pack=pack):
                     torch.manual_seed(123)
                     lengths, qlens = (1137, 19), (81, 19)

@@ -58,10 +58,14 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         intra_wg_overlap: bool = True,
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
+        is_split_kv: bool = False,
         registers: Sm90Registers,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        # SplitKV: O is (num_splits, ...) fp32 partials and LSE is (num_splits, ...); the
+        # caller merges them with the combine kernel.
+        self.is_split_kv = is_split_kv
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
@@ -195,17 +199,34 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             *(
                 t.element_type if t is not None else None
                 for t in (mQ, mK, mV, mO, mLSE, mCuSeqlensQ, mCuSeqlensK, mSeqUsedQ, mSeqUsedK)
-            )
+            ),
+            is_split_kv=self.is_split_kv,
         )
+        if const_expr(self.is_split_kv):
+            assert blocksparse_tensors is None, "SM90 SplitKV does not support block sparsity"
 
         self.varlen_q = mCuSeqlensQ is not None or mSeqUsedQ is not None
 
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
-        mQ, mO = [layout_utils.select(t, QO_layout_transpose) for t in (mQ, mO)]
+        LSE_layout_transpose = [2, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 0]
+        num_splits = Int32(1)
+        if const_expr(self.is_split_kv):
+            # O: (num_splits, b, s, h, dv) -> (s, dv, h, b, num_splits), or
+            # (num_splits, total_q, h, dv) -> (total_q, dv, h, num_splits) with cu_seqlens_q.
+            # LSE: (num_splits, b, h, s) -> (s, h, b, num_splits), or
+            # (num_splits, h, total_q) -> (total_q, h, num_splits).
+            O_layout_transpose = (
+                [2, 4, 3, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 3, 2, 0]
+            )
+            LSE_layout_transpose = [3, 2, 1, 0] if const_expr(mCuSeqlensQ is None) else [2, 1, 0]
+            num_splits = mO.shape[0]
+        else:
+            O_layout_transpose = QO_layout_transpose
+        mQ = layout_utils.select(mQ, QO_layout_transpose)
+        mO = layout_utils.select(mO, O_layout_transpose)
         KV_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensK is None) else [0, 2, 1]
         mK, mV = [layout_utils.select(t, KV_layout_transpose) for t in (mK, mV)]
-        LSE_layout_transpose = [2, 1, 0] if const_expr(mCuSeqlensQ is None) else [1, 0]
         mLSE = (
             layout_utils.select(mLSE, LSE_layout_transpose)
             if const_expr(mLSE is not None)
@@ -231,7 +252,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.use_tma_Q = self.arch >= Arch.sm_90 and not (
             self.pack_gqa and self.tile_m % self.qhead_per_kvhead != 0
         )
-        self.use_tma_O = self.use_tma_Q
+        # SplitKV writes fp32 partials straight from registers (see epilogue).
+        self.use_tma_O = self.use_tma_Q and not self.is_split_kv
         self.rescale_O_before_gemm = self.tile_hdimv > 128 and self.intra_wg_overlap
         self._setup_attributes()
         # TODO: we prob don't need most of what's in _setup_attributes
@@ -241,7 +263,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 (mQ, (self.tile_m, self.tile_hdim), None),
                 (mK, (self.tile_n, self.tile_hdim), self.num_stages),
                 (mV, (self.tile_n, self.tile_hdimv), self.num_stages),
-                (mO, (self.tile_m, self.tile_hdimv), None),
+                # sO aliases sQ in the compute dtype; SplitKV does not stage O through it.
+                (mQ, (self.tile_m, self.tile_hdimv), None),
             ]
         ]
         self.sP_layout = None
@@ -352,7 +375,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             cute.size(mQ.shape[3])
             if const_expr(mCuSeqlensQ is None)
             else cute.size(mCuSeqlensQ.shape[0] - 1),
-            1,  # num_splits
+            num_splits,
             cute.size(mK.shape[0])
             if const_expr(mPageTable is None)
             else mK.shape[0] * mPageTable.shape[1],
@@ -370,6 +393,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             lpt=self.is_causal or self.is_local,
             cu_total_m_blocks_ptr=mCuTotalMBlocks,
             cu_total_splits_m_blocks_ptr=mCuTotalSplitsMBlocks,
+            is_split_kv=self.is_split_kv,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
@@ -565,10 +589,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             self.tile_n,
             self.is_causal,
             self.is_local,
-            False,  # is_split_kv
+            self.is_split_kv,
             window_size_left,
             window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+            # The split count is the last mode of the (transposed) O partials.
+            num_splits=mO.shape[cute.rank(mO) - 1] if const_expr(self.is_split_kv) else 1,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,
@@ -728,7 +754,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 # if work_tile.is_valid_tile:
-                m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+                m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
                 seqlen = SeqlenInfoCls(batch_idx)
                 if const_expr(self.ragged_tma_V) and batch_idx != v_desc_batch_idx:
                     # Shrink the rows extent (mode 0) of V to this sequence's end: packed
@@ -843,7 +869,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         self.tile_m, self.tile_hdim, self.check_hdim_oob, self.qhead_per_kvhead
                     )
 
-                n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+                n_block_min, n_block_max = block_info.get_n_block_min_max(
+                    seqlen, m_block, split_idx
+                )
                 if const_expr(not self.use_block_sparsity) and n_block_min < n_block_max:
                     n_block = n_block_max - 1
                     page_idx = (
@@ -1116,7 +1144,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             # if work_tile.is_valid_tile:
 
             # shape: (atom_v_m * rest_m)
-            m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
 
             mask = AttentionMaskCls(seqlen)
@@ -1144,7 +1172,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mma_one_n_block = partial(
                 mma_one_n_block_all, seqlen=seqlen, softmax=softmax, score_mod_fn=score_mod_fn
             )
-            n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
+            n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block, split_idx)
             # Sparse always loads Q, even when the KV list is empty.
             q_loaded = const_expr(self.use_block_sparsity) or n_block_min < n_block_max
             if q_loaded:
@@ -1282,6 +1310,15 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         row = m_block * self.tile_m + tScS_mn[r][0]
                         q_head_idx = row % self.qhead_per_kvhead + head_idx * self.qhead_per_kvhead
                         sink_val[r] = Float32(learnable_sink[q_head_idx])
+                if const_expr(self.is_split_kv):
+                    # The sink is one softmax term: only split 0 counts it. An empty split
+                    # then has LSE = -inf (zero weight in the combine), or LSE = sink for
+                    # split 0, which is the unsplit kernel's result for an empty row.
+                    if split_idx > 0:
+                        if const_expr(not self.pack_gqa):
+                            sink_val = -Float32.inf
+                        else:
+                            sink_val.fill(-Float32.inf)
 
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax.finalize(sink_val=sink_val)
@@ -1304,6 +1341,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 m_block,
                 head_idx,
                 batch_idx,
+                split_idx,
             )
 
             tile_scheduler.advance_to_next_work()
