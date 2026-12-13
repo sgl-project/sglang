@@ -1565,6 +1565,8 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Set to 0 to disable the Qwen MoE finalize + shared-expert gate fusion.
+    SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION = EnvBool(True)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
@@ -2026,6 +2028,9 @@ class Envs:
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # The compact verify support's full-distribution top-p bound in two split-row
+    # launches (the bound differs from the compiled one by fp32 summation order).
+    SGLANG_OPT_SPEC_FUSED_TOP_P_MASS = EnvBool(False)
     # A sampled verify result (predict, accept_index, num_correct_drafts) is one int32
     # buffer, broadcast to the TP group once.
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
