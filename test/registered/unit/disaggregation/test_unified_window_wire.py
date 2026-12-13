@@ -52,10 +52,7 @@ from sglang.srt.mem_cache.kv.decl import (
 from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -674,9 +671,9 @@ def _window_draft(version):
     draft checkpoint of version ``version``."""
     placement = FusedDraftPlacement.from_counts(
         counts={"window_16": [1]},
-        regions={
-            "window_16": DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        geometries={
+            "window_16": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
             )
         },
     )
@@ -729,9 +726,9 @@ class TestLayoutIdentity(CustomTestCase):
         pairs with it; one with layer-major pages turns it away."""
         draft = FusedDraftPlacement.from_counts(
             counts={"full": [1]},
-            regions={
-                "full": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "full": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
         )

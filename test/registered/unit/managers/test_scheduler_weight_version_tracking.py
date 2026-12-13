@@ -36,14 +36,12 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
 )
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -410,9 +408,9 @@ def _unified_storage(*, fused: bool):
     if fused:
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1]},
-            regions={
-                "full": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+            geometries={
+                "full": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
                 )
             },
         )

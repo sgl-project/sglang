@@ -6,6 +6,7 @@ lifetime and allocation unit share one sub-pool.
 """
 
 import math
+import re
 from typing import Any, ClassVar, Iterable, Optional, Sequence, Tuple, Union
 
 import msgspec
@@ -551,6 +552,11 @@ def kv_layer_decls(
     )
 
 
+# A part's owner: the target, or fused draft runner n as ``draft.<n>``
+# (`kv/layout/unit.py`'s `draft_owner`).
+_OWNER = re.compile(r"target|draft\.(?:0|[1-9][0-9]*)")
+
+
 class PartDecl(msgspec.Struct, frozen=True, kw_only=True):
     """One part a sub-pool holds, as the planner normalizes every part: its
     name and lifetime, its rows' geometry, the layers that read it (model
@@ -565,6 +571,13 @@ class PartDecl(msgspec.Struct, frozen=True, kw_only=True):
     layer_ids: Tuple[int, ...] = ()
     owner: str = "target"
     token_replicas: int = 1
+
+    def __post_init__(self):
+        if not _OWNER.fullmatch(self.owner):
+            raise ValueError(
+                f"part {self.name!r} is written by the target or by a fused "
+                f"draft runner ('draft.<runner>'); got owner {self.owner!r}"
+            )
 
 
 def token_parts(

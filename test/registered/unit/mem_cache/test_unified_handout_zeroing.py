@@ -16,7 +16,11 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    MLAGeometry,
+    StateGeometry,
+)
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLAView
 from sglang.srt.mem_cache.kv.layout.state import (
@@ -24,11 +28,7 @@ from sglang.srt.mem_cache.kv.layout.state import (
     MambaSubPoolSpec,
     StateView,
 )
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
@@ -641,14 +641,16 @@ class TestReuseWaitsAForwardThatReadsTheFreedPage(unittest.TestCase):
 def _build_fused_state(device):
     """A full + mamba arena whose mamba entries carry a fused draft's state
     block, with the host's and one draft runner's state views over it."""
-    region = DraftStateRegion(
-        lane_num=1,
-        state=DraftStateGeometry(
-            conv_state_shapes=((2, 4), (2, 4)),
-            conv_dtype=torch.float32,
-            temporal_state_shape=(2,),
-            temporal_dtype=torch.float32,
-        ),
+    placement = FusedDraftPlacement.from_counts(
+        counts={"mamba": [1]},
+        geometries={
+            "mamba": StateGeometry(
+                conv_state_shapes=((2, 4), (2, 4)),
+                conv_dtype=torch.float32,
+                temporal_state_shape=(2,),
+                temporal_dtype=torch.float32,
+            )
+        },
     )
     full_spec = token_sub_pool(
         "full",
@@ -666,15 +668,13 @@ def _build_fused_state(device):
         temporal_state_shape=(2,),
         temporal_dtype=torch.float32,
         grow_direction="up",
-        draft_region=region,
+        draft=placement.parts["mamba"],
     )
     arena = arena_of(
         [full_spec, mamba_spec],
         total_bytes=4 * full_spec.layout.entry_bytes + 8 * mamba_spec.entry_bytes(),
         device=device,
-        fused_draft=FusedDraftPlacement.from_counts(
-            counts={"mamba": [1]}, regions={"mamba": region}
-        ),
+        fused_draft=placement,
     )
     host = StateView(arena=arena, spec=mamba_spec, mamba_layer_ids=[0, 1])
     draft = DraftStateView(arena=arena, spec=mamba_spec, layer_lanes={4: 0})

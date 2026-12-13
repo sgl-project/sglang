@@ -43,7 +43,7 @@ from sglang.srt.mem_cache.kv.plan import (
     token_layout,
 )
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
-from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement, _holds
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -404,11 +404,10 @@ def arena_of(
     for s in sub_pools:
         if isinstance(s, SubPoolSpec):
             part = None if fused_draft is None else fused_draft.parts.get(s.name)
-            assert (s.draft_region is None) == (part is None) and (
-                part is None or _holds(s.draft_region, part)
-            ), (
-                f"sub-pool {s.name!r}: draft_region {s.draft_region} does not lay "
-                f"out the fused draft placement's part {part}"
+            draft = s.draft if isinstance(s, MambaSubPoolSpec) else None
+            assert draft == part, (
+                f"sub-pool {s.name!r}: its draft part {draft} is not the fused "
+                f"draft placement's {part}"
             )
             s = slot_sub_pool(s, fused_draft=fused_draft)
         elif s.spec is None:
@@ -1047,7 +1046,7 @@ def _sub_pool_summary(arena: KVArena, plan, sub_pool, view) -> dict:
             "conv": tuple(_view_summary(v) for v in conv),
             "temporal": _view_summary(temporal),
         }
-        if spec.draft_region is not None:
+        if spec.draft is not None:
             d_conv, d_temporal = spec.draft_views(arena)
             out["views"]["draft_conv"] = tuple(_view_summary(v) for v in d_conv)
             out["views"]["draft_temporal"] = _view_summary(d_temporal)
@@ -1561,7 +1560,7 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
     out.update(_unit_layout_facts(plan))
     if placement is not None:
         out["placement"] = {
-            "regions": {h: placement.region(h).lane_num for h in placement.hosts()},
+            "regions": {h: placement.parts[h].lane_num for h in placement.hosts()},
             "runners": tuple(dict(sorted(r.ranges.items())) for r in placement.runners),
             "new_bands": {
                 n: _draft_band_fact(placement.parts[n].lifetime)

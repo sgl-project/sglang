@@ -36,10 +36,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.unified_draft_pool import (
     routed_draft_pool,
 )
@@ -66,8 +63,8 @@ _SWA_WINDOW = 128
 def _build(n_full=32, n_swa=16, *, swa_region=None):
     counts = {"full": [1]}
     regions = {
-        "full": DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        "full": MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
     }
     if swa_region is not None:
@@ -75,7 +72,7 @@ def _build(n_full=32, n_swa=16, *, swa_region=None):
         regions["swa"] = swa_region
     placement = FusedDraftPlacement.from_counts(
         counts=counts,
-        regions=regions,
+        geometries=regions,
         # This pool names its window sub-pool `swa`.
         lifetimes=(
             {"swa": WindowLifetime(window=_SWA_WINDOW)} if "swa" in counts else None
@@ -167,8 +164,8 @@ class TestRunnerIdsDraftDisposition(unittest.TestCase):
         """A draft with window layers binds the swa sub-pool, so its runner
         gets the same swa rail as the target: the window write ids and the
         window read table are the target's, byte for byte."""
-        swa_region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        swa_region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
         pool, allocator, kvcache, _ = _build(swa_region=swa_region)
         composite = routed_draft_pool(
@@ -222,8 +219,8 @@ class TestRunnerIdsDraftDisposition(unittest.TestCase):
         depth's runner, and every depth reads that plan. When the first depth
         is dense and a later one has window layers, the later one reads its
         window ids from a plan whose runner routes no window layers."""
-        swa_region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        swa_region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
         pool, allocator, kvcache, dense_pool = _build(swa_region=swa_region)
         window_pool = routed_draft_pool(

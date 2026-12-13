@@ -10,10 +10,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     _fp8_no_scale_fused,
@@ -94,15 +91,11 @@ class TestPrefixValidFp8Pool(CustomTestCase):
         host rows, other draft lanes and rejected rows must stay byte-identical."""
         for dtype in (torch.bfloat16, fp8_dtype):
             with self.subTest(dtype=dtype):
-                region = DenseDraftRegion(
-                    lane_num=2,
-                    head_num=1,
-                    head_dim=64,
-                    store_dtype=torch.uint8 if dtype == fp8_dtype else dtype,
-                    kv_dtype=dtype,
+                region = MHAGeometry(
+                    head_num=1, head_dim=64, v_head_dim=64, kv_cache_dtype=dtype
                 )
                 placement = FusedDraftPlacement.from_counts(
-                    counts={"full": [2]}, regions={"full": region}
+                    counts={"full": [2]}, geometries={"full": region}
                 )
                 geometry = MHAGeometry(
                     head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16

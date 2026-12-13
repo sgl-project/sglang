@@ -1,5 +1,6 @@
 """State consumers keep aligned temporal rows as entry payloads compose."""
 
+import dataclasses
 import unittest
 from types import SimpleNamespace
 
@@ -22,11 +23,7 @@ from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -127,14 +124,16 @@ class TestStateEntryAlignment(CustomTestCase):
             (torch.float32, torch.bfloat16),
         ):
             with self.subTest(target=target_dtype, draft=draft_dtype):
-                draft = DraftStateRegion(
-                    lane_num=3,
-                    state=DraftStateGeometry(
-                        conv_state_shapes=((1, 3),),
-                        conv_dtype=torch.bfloat16,
-                        temporal_state_shape=(3,),
-                        temporal_dtype=draft_dtype,
-                    ),
+                placement = FusedDraftPlacement.from_counts(
+                    counts={"mamba": [3]},
+                    geometries={
+                        "mamba": StateGeometry(
+                            conv_state_shapes=((1, 3),),
+                            conv_dtype=torch.bfloat16,
+                            temporal_state_shape=(3,),
+                            temporal_dtype=draft_dtype,
+                        )
+                    },
                 )
                 spec = MambaSubPoolSpec(
                     name="mamba",
@@ -147,7 +146,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     extra_parts=(
                         TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
                     ),
-                    draft_region=draft,
+                    draft=placement.parts["mamba"],
                 )
                 full = replay_plan().owner()
                 arena = arena_of(
@@ -155,9 +154,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     total_bytes=8 * spec.entry_bytes() + 8 * full.layout.entry_bytes,
                     device="cpu",
                     enable_memory_saver=False,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"mamba": [3]}, regions={"mamba": draft}
-                    ),
+                    fused_draft=placement,
                 )
                 target_conv, target = spec.views(arena)
                 draft_conv, drafted = spec.draft_views(arena)
@@ -288,15 +285,17 @@ class TestStateEntryAlignment(CustomTestCase):
             (torch.bfloat16, torch.float32),
             (torch.float32, torch.bfloat16),
         ):
-            draft = DraftStateRegion(
-                lane_num=3,
-                state=DraftStateGeometry(
-                    conv_state_shapes=((1, 3),),
-                    conv_dtype=torch.bfloat16,
-                    temporal_state_shape=(3,),
-                    temporal_dtype=draft_dtype,
-                ),
-            )
+            draft = FusedDraftPlacement.from_counts(
+                counts={"mamba": [3]},
+                geometries={
+                    "mamba": StateGeometry(
+                        conv_state_shapes=((1, 3),),
+                        conv_dtype=torch.bfloat16,
+                        temporal_state_shape=(3,),
+                        temporal_dtype=draft_dtype,
+                    )
+                },
+            ).parts["mamba"]
             common = dict(
                 name="mamba",
                 layer_num=3,
@@ -320,7 +319,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     MambaSubPoolSpec(
                         **common,
                         extra_parts=(cursor,),
-                        draft_region=draft,
+                        draft=draft,
                         address_granule=granule,
                     ),
                 ),
@@ -331,7 +330,7 @@ class TestStateEntryAlignment(CustomTestCase):
                         **{
                             **common,
                             "extra_parts": spec.extra_parts,
-                            "draft_region": spec.draft_region,
+                            "draft": spec.draft,
                         }
                     )
                     self.assertLess(unaligned.entry_bytes(), granule)
@@ -339,7 +338,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     arena = backing(spec.entry_bytes(), 4)
                     _, target = spec.views(arena)
                     on_granule(target, arena.raw)
-                    if spec.draft_region is not None:
+                    if spec.draft is not None:
                         _, drafted = spec.draft_views(arena)
                         on_granule(drafted, arena.raw)
                         self.assertGreater(drafted.data_ptr(), target.data_ptr())
@@ -379,6 +378,66 @@ class TestStateEntryAlignment(CustomTestCase):
         misaligned = SimpleNamespace(raw=arena.raw[16:], extent_entries=lambda name: 1)
         with self.assertRaisesRegex(ValueError, "row alignment"):
             spec.part_views(misaligned)
+
+    def test_a_draft_state_block_from_its_part_keeps_the_granule_whole(self):
+        """Under speculative decoding a state slot's temporal rows sit on the
+        address granule, a fused draft's block included (#57182,
+        `tri_spec_p16_draft_state`): the block derived from the draft's
+        state part puts each lane's temporal row on the granule, and the
+        bytes a state checkpoint takes of the draft are that whole block,
+        not the size it would have unaligned."""
+        granule = ADDRESS_GRANULE_BYTES
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
+        )
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                ),
+                state_layer_ids=(1, 2),
+                state_geometry=state,
+                checkpoint_interval=64,
+            ),
+            page_size=16,
+            fused_draft=placement,
+            speculative_num_draft_tokens=3,
+        )
+        spec = plan.sub_pool("mamba").spec
+        self.assertIs(spec.draft, placement.parts["mamba"])
+        begin, end = spec.draft_block()
+        unaligned = dataclasses.replace(spec, address_granule=1)
+        self.assertEqual(begin % granule, 0)
+        self.assertGreater(end - begin, granule)
+        self.assertLess(
+            unaligned.draft_block()[1] - unaligned.draft_block()[0], end - begin
+        )
+        arena = arena_of(
+            [plan.owner(), plan.sub_pool("mamba")],
+            total_bytes=4 * spec.entry_bytes() + 64 * plan.owner().layout.entry_bytes,
+            device="cpu",
+            page_size=16,
+            fused_draft=placement,
+        )
+        raw = arena.raw
+        _, temporal = spec.draft_views(arena)
+        for lane in range(2):
+            row = temporal[lane, 1]
+            offset = row.data_ptr() - raw.data_ptr() - spec.entry_bytes()
+            self.assertEqual(offset % granule, 0)
+            self.assertTrue(begin <= offset and offset + row.nbytes <= end)
+        view = StateView(arena=arena, spec=spec, mamba_layer_ids=[1, 2])
+        info = view.get_device_pool_infos()[0].buffer_info
+        block = info.extra_checkpoint_buffers[-1]
+        self.assertEqual(block.data_ptr() - raw.data_ptr(), begin)
+        self.assertEqual(tuple(block.shape[1:]), (end - begin,))
 
 
 if __name__ == "__main__":

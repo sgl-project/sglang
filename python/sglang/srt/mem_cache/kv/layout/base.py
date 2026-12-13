@@ -3,14 +3,13 @@ reads the views share."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, List, Optional, Sequence, Tuple
+from typing import ClassVar, List, Sequence, Tuple
 
 import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.decl import KV_PART
 from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, flat_rows
-from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
@@ -77,19 +76,13 @@ class SubPoolSpec(ABC):
     name: str
     layer_num: int
     grow_direction: str  # "up" | "down" | "float"
-    # Fused draft region riding in this sub-pool's entries; None = unfused.
-    # Each kind accepts the region kind its entry can lay out, after the host
-    # block at `draft_offset_in_entry()`.
-    draft_region: Optional[DraftRegion] = None
 
     def __post_init__(self):
         assert self.grow_direction in self._allowed_grow_directions, (
             f"{type(self).__name__}.grow_direction must be one of "
             f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
         )
-        assert self.layer_num > 0 or (
-            self.layer_num == 0 and self.draft_region is not None
-        ), "an empty target band must carry declared draft parts"
+        assert self.layer_num >= 0, f"layer_num must be >= 0; got {self.layer_num}"
 
     @abstractmethod
     def entry_bytes(self) -> int:

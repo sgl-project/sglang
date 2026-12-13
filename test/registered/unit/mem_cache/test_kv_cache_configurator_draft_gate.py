@@ -50,12 +50,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.requests import RequestTable
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-    MLADraftRegion,
-)
-from sglang.srt.mem_cache.layout.token_major import store_dtype_for
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pure_swa_radix_cache import PureSWARadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -79,7 +74,10 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=35, stage="weekly", runner_config="cpu")
 maybe_stub_sgl_kernel()
 
-from sglang.srt.mem_cache.kv.decl import MHAGeometry
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    MLAGeometry,
+)
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     MultiLayerEagleDraftWorker,
     MultiLayerEagleWorkerV2,
@@ -169,24 +167,17 @@ class TestDraftBindingDispatch(CustomTestCase):
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
-        store_dtype = store_dtype_for(kv_dtype)
         region = (
-            DenseDraftRegion(
-                lane_num=1,
-                head_num=1,
-                head_dim=16,
-                store_dtype=store_dtype,
-                kv_dtype=kv_dtype,
-            )
+            MHAGeometry(head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=kv_dtype)
             if with_draft_region
             else None
         )
-        # A window draft's region rides in the swa sub-pool instead.
+        # A window draft's rows ride in the swa sub-pool instead.
         host = "swa" if window_draft else "full"
         placement = (
             FusedDraftPlacement.from_counts(
                 counts={host: [1]},
-                regions={host: region},
+                geometries={host: region},
                 # These pools name their window sub-pool `swa`.
                 lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
@@ -377,15 +368,11 @@ class TestDraftBindingDispatch(CustomTestCase):
     def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
         """A latent part is checked like a dense one: binding compares the
         draft's resolved KV dtype with the dtype the part declares."""
-        region = MLADraftRegion(
-            lane_num=1,
-            kv_lora_rank=16,
-            qk_rope_head_dim=8,
-            store_dtype=torch.uint8,
-            kv_dtype=torch.float8_e4m3fn,
+        region = MLAGeometry(
+            kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.float8_e4m3fn
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": region}
         )
         alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)

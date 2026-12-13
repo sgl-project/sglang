@@ -36,10 +36,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner, flat_rows
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -390,11 +387,11 @@ class TestMHAView(CustomTestCase):
     def test_prefix_valid_writes_preserve_other_arena_bytes(self):
         """Prefix commits must reach fused draft rows and preserve every other byte;
         the CPU path must retain physical locations through its masked write."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=_H, head_dim=_D, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=_H, head_dim=_D, v_head_dim=_D, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [2]}, regions={"full": region}
+            counts={"full": [2]}, geometries={"full": region}
         )
         full = _mha(layer_ids=(6, 7), fused_draft=placement)
         for ps in (1, 4):

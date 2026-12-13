@@ -32,6 +32,7 @@ class RequestSubPoolSpec(SubPoolSpec):
 
     def __post_init__(self):
         super().__post_init__()
+        assert self.layer_num > 0, "a request sub-pool serves its state's layers"
         nonzero = [p.name for p in self.parts if p.reset_value != 0]
         if nonzero:
             raise ValueError(

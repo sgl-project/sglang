@@ -67,13 +67,10 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
-    DenseDraftRegion,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
     DraftMLAGeometry,
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
     PlacementContext,
     describe_draft_parts,
@@ -95,25 +92,21 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
-_DENSE_DRAFT = DenseDraftRegion(
-    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+_DENSE_DRAFT = MHAGeometry(
+    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
 )
-_STATE_DRAFT = DraftStateRegion(
-    lane_num=1,
-    state=DraftStateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-    ),
+_STATE_DRAFT = StateGeometry(
+    conv_state_shapes=((3, 8),),
+    conv_dtype=torch.bfloat16,
+    temporal_state_shape=(1, 4, 8),
+    temporal_dtype=torch.float32,
 )
 
 
 def _draft(*hosts: str) -> FusedDraftPlacement:
-    regions = {h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts}
     return FusedDraftPlacement.from_counts(
         counts={h: [1] for h in hosts},
-        regions=regions,
+        geometries={h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts},
         # The target's window sub-pool hosts as a window.
     )
 
@@ -598,7 +591,7 @@ def _kv(heads, dim, v=None):
 
 
 _LATENT = DraftMLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8)
-_DRAFT_STATE = DraftStateGeometry(
+_DRAFT_STATE = StateGeometry(
     conv_state_shapes=((3, 16), (3, 16), (3, 16)),
     conv_dtype=_BF16,
     temporal_state_shape=(2, 8, 8),
@@ -668,7 +661,7 @@ _FUSED = {
             full=(0, 1),
             full_geometry=_kv(2, 16),
             state=(0, 1),
-            state_geometry=DraftStateGeometry(
+            state_geometry=StateGeometry(
                 conv_state_shapes=((3, 24), (2, 8)),
                 conv_dtype=_FP16,
                 temporal_state_shape=(2, 8, 8),
@@ -1689,15 +1682,15 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         self.assertEqual(spans(swapped), spans(plan))
         self.assertNotEqual(swapped.layout_identity(), plan.layout_identity())
 
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
         one, two = (
             plan_kv_storage(
                 decls((0,), (1,)),
                 page_size=16,
                 fused_draft=FusedDraftPlacement.from_counts(
-                    counts={"full": counts}, regions={"full": region}
+                    counts={"full": counts}, geometries={"full": region}
                 ),
             )
             for counts in ([2], [1, 1])
@@ -1892,6 +1885,18 @@ class TestFusedDraftParts(CustomTestCase):
             ("state_per_depth", "mamba"): (
                 "fused draft state in 'mamba': 2 lane(s) x 3 conv stream(s) @ "
                 "torch.bfloat16 + temporal (2, 8, 8) @ torch.float32 = 1600 "
+                "B/slot; runner lanes [(0,), (1,)]"
+            ),
+            # Rows padded to the row grid: a 48 B K row and a 24 B V row take
+            # 48 B and 32 B, 80 B a lane, as the regions reported them.
+            ("mha_padded_in_mha", "full"): (
+                "fused draft region in 'full': 2 lane(s) x 3 kv head(s) x 8/4 "
+                "k/v head_dim @ torch.bfloat16 = 160 B/token; runner lanes "
+                "[(0, 1)]"
+            ),
+            ("state_mixed_dtypes", "mamba"): (
+                "fused draft state in 'mamba': 2 lane(s) x 2 conv stream(s) @ "
+                "torch.float16 + temporal (2, 8, 8) @ torch.float32 = 1408 "
                 "B/slot; runner lanes [(0,), (1,)]"
             ),
         }

@@ -31,7 +31,7 @@ def _view(heads=1, draft=None):
         None
         if draft is None
         else FusedDraftPlacement.from_counts(
-            counts={"full": (1,)}, regions={"full": draft}
+            counts={"full": (1,)}, geometries={"full": draft}
         )
     )
     full = token_sub_pool(

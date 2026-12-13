@@ -233,25 +233,15 @@ class PlannedSubPool(msgspec.Struct, frozen=True, kw_only=True):
 def draft_parts(
     fused_draft: Optional[FusedDraftPlacement], *, name: str, lifetime: KVLifetime
 ) -> Tuple[PartDecl, ...]:
-    """The parts a fused draft's runners write in sub-pool ``name``: one per
-    runner with lanes there, over those lanes, its rows repeated over the
-    region's DCP replicas (a state block's, once)."""
-    draft = None if fused_draft is None else fused_draft.parts.get(name)
-    if draft is None:
+    """The parts a fused draft's runners write in sub-pool ``name`` of
+    ``lifetime``: one per runner with lanes there (`runner_parts`), at the
+    sub-pool's own lifetime, whose policy (a state checkpoint interval) the
+    draft shares."""
+    if fused_draft is None:
         return ()
-    fused_draft.region(name).validate()
-    geometry = draft.geometry
     return tuple(
-        PartDecl(
-            name=geometry.part_name,
-            lifetime=lifetime,
-            geometry=geometry,
-            layer_ids=lanes,
-            owner=draft_owner(runner),
-            token_replicas=draft.token_replicas,
-        )
-        for runner in range(len(fused_draft.runners))
-        if (lanes := tuple(fused_draft.lanes_for(runner, name)))
+        msgspec.structs.replace(part, lifetime=lifetime)
+        for part in fused_draft.runner_parts(name)
     )
 
 
@@ -759,9 +749,9 @@ def _slot_spec(
     address_granule: int = 1,
 ) -> SubPoolSpec:
     """A state or request sub-pool's typed slots."""
-    draft_region = None if fused_draft is None else fused_draft.region(name)
+    draft = None if fused_draft is None else fused_draft.parts.get(name)
     if isinstance(geometry, RequestGeometry):
-        assert draft_region is None, "a fused draft rides in no request entry"
+        assert draft is None, "a fused draft rides in no request entry"
         return RequestSubPoolSpec(
             name=name,
             layer_num=layer_num,
@@ -783,7 +773,7 @@ def _slot_spec(
         extra_parts=geometry.extra_parts,
         replay=geometry.replay,
         grow_direction=grow_direction,
-        draft_region=draft_region,
+        draft=draft,
         address_granule=address_granule,
     )
 
@@ -843,10 +833,10 @@ def plan_kv_storage(
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
             groups[key] = [(part.geometry, [])]
             names_by_key[key] = name
-        unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
+        unknown = sorted(set(fused_draft.parts) - set(names_by_key.values()))
         if unknown:
             raise ValueError(
-                f"fused draft regions {unknown} name no sub-pool of the plan "
+                f"fused draft parts in {unknown} name no sub-pool of the plan "
                 f"{sorted(names_by_key.values())}"
             )
     tokens = {

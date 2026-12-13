@@ -26,14 +26,24 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv.decl import (
+    FP8_DS_MLA,
     KV_PART,
+    DraftPartDecl,
     FullLifetime,
     MHAGeometry,
+    MLAGeometry,
+    MLARowFormat,
+    PartDecl,
+    RequestLifetime,
+    RowFamily,
+    RowGeometry,
+    StateGeometry,
     StateLifetime,
     WindowLayers,
     WindowLifetime,
@@ -41,18 +51,16 @@ from sglang.srt.mem_cache.kv.decl import (
     shared_lifetime,
     target_lifetimes,
 )
+from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner, token_major
 from sglang.srt.mem_cache.kv.plan import draft_parts, plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
-    DenseDraftRegion,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftDecision,
     FusedDraftPlacement,
     PlacementContext,
@@ -60,10 +68,16 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     draft_kv_profile,
     place_fused_draft,
 )
+from sglang.srt.mem_cache.layout.token_major import align_part_offset
 from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.unified_allocator_fixtures import (
+    bind_test_draft,
+    build_declared_bundle,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -76,7 +90,7 @@ _DTYPE = torch.bfloat16
 # The default draft quant config of `_decide`: the one the host's dtype came from.
 _LIKE_HOST = object()
 _WINDOW = DraftKVGeometry(head_num=2, head_dim=64, v_head_dim=64)
-_STATE = DraftStateGeometry(
+_STATE = StateGeometry(
     conv_state_shapes=((2, 4), (2, 4)),
     conv_dtype=torch.bfloat16,
     temporal_state_shape=(1, 8, 8),
@@ -147,9 +161,11 @@ class TestPlaceFusedDraft(CustomTestCase):
         self.assertIsNotNone(placement, decision.declined)
         self.assertIsNone(decision.note)
         self.assertEqual(placement.hosts(), ("window_128",))
-        self.assertIsNone(placement.region("full"))
-        self.assertEqual(placement.region("window_128").lane_num, 3)
-        self.assertEqual(placement.region("window_128").head_num, _WINDOW.head_num)
+        self.assertNotIn("full", placement.parts)
+        self.assertEqual(placement.parts["window_128"].lane_num, 3)
+        self.assertEqual(
+            placement.parts["window_128"].geometry.head_num, _WINDOW.head_num
+        )
         for r in range(3):
             self.assertEqual(placement.lanes_for(r, "window_128"), range(r, r + 1))
             self.assertEqual(placement.lanes_for(r, "full"), range(0))
@@ -163,8 +179,8 @@ class TestPlaceFusedDraft(CustomTestCase):
         )
         placement = decision.placement
         self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 2)
-        self.assertEqual(placement.region("window_64").lane_num, 1)
+        self.assertEqual(placement.parts["full"].lane_num, 2)
+        self.assertEqual(placement.parts["window_64"].lane_num, 1)
         self.assertEqual(placement.lanes_for(0, "full"), range(0, 1))
         self.assertEqual(placement.lanes_for(1, "window_64"), range(0, 1))
         self.assertEqual(placement.lanes_for(1, "full"), range(0))
@@ -214,9 +230,9 @@ class TestPlaceFusedDraft(CustomTestCase):
             )
             placement = decision.placement
             self.assertIsNotNone(placement, decision.declined)
-            self.assertIsNone(placement.region("full"))
+            self.assertNotIn("full", placement.parts)
             self.assertEqual(placement.parts[name].lifetime.window, window)
-            self.assertEqual(placement.region(name).lane_num, 2)
+            self.assertEqual(placement.parts[name].lane_num, 2)
             self.assertEqual(placement.lanes_for(1, name), range(1, 2))
 
     def test_distinct_lifetimes_keep_different_geometries(self):
@@ -227,8 +243,8 @@ class TestPlaceFusedDraft(CustomTestCase):
         self.assertIsNotNone(decision.placement, decision.declined)
         self.assertEqual(decision.placement.hosts(), ("full", "window_256"))
         self.assertNotEqual(
-            decision.placement.region("full").head_num,
-            decision.placement.region("window_256").head_num,
+            decision.placement.parts["full"].geometry.head_num,
+            decision.placement.parts["window_256"].geometry.head_num,
         )
 
     def test_per_depth_head_needs_one_runner_per_depth(self):
@@ -245,11 +261,14 @@ class TestPlaceFusedDraft(CustomTestCase):
         placement = decision.placement
         self.assertIsNotNone(placement, decision.declined)
         self.assertEqual(placement.hosts(), ("full", "mamba"))
-        self.assertEqual(placement.region("mamba").lane_num, 3)
-        self.assertEqual(placement.region("mamba").state, _STATE)
+        self.assertEqual(placement.parts["mamba"].lane_num, 3)
+        self.assertEqual(placement.parts["mamba"].geometry, _STATE)
         # Three lanes have 96 bytes of conv payload; temporal rows begin at
         # the next 64-byte boundary, followed by three 256-byte state rows.
-        self.assertEqual(placement.region("mamba").entry_bytes(), 128 + 3 * 256)
+        self.assertEqual(
+            draft_state_entry_layout(placement.parts["mamba"]).entry_bytes,
+            128 + 3 * 256,
+        )
         for r in range(3):
             self.assertEqual(placement.lanes_for(r, "mamba"), range(r, r + 1))
         # A replicated head carries every state layer per runner.
@@ -258,7 +277,7 @@ class TestPlaceFusedDraft(CustomTestCase):
             num_runners=2,
             host_names=_HOSTS_TRI,
         ).placement
-        self.assertEqual(placement.region("mamba").lane_num, 4)
+        self.assertEqual(placement.parts["mamba"].lane_num, 4)
         self.assertEqual(placement.lanes_for(1, "mamba"), range(2, 4))
 
     def test_recurrent_draft_requires_a_target_checkpoint_policy(self):
@@ -272,7 +291,7 @@ class TestPlaceFusedDraft(CustomTestCase):
     def test_short_rows_reserve_padding_between_parts(self):
         """40 B K and V rows (4 heads of 5 BF16 values) each take 48 B."""
         placement = _place(_profile(head_dim=5, v_head_dim=5)).placement
-        self.assertEqual(placement.region("full").entry_bytes(), 96)
+        self.assertEqual(_token_bytes(placement.parts["full"]), 96)
         layout = token_major(
             draft_parts(placement, name="full", lifetime=FullLifetime()), page_size=1
         )
@@ -286,12 +305,12 @@ class TestPlaceFusedDraft(CustomTestCase):
     def test_asymmetric_rows_fuse_with_their_v_width(self):
         placement = _place(_profile(head_dim=64, v_head_dim=32)).placement
         self.assertIsNotNone(placement)
-        self.assertEqual(placement.region("full").resolved_v_head_dim(), 32)
-        self.assertEqual(placement.region("full").entry_bytes(), 4 * (64 + 32) * 2)
+        self.assertEqual(placement.parts["full"].geometry.v_head_dim, 32)
+        self.assertEqual(_token_bytes(placement.parts["full"]), 4 * (64 + 32) * 2)
 
     def test_short_v_rows_have_their_own_padding(self):
-        region = _place(_profile(head_dim=64, v_head_dim=5)).placement.region("full")
-        self.assertEqual(region.entry_bytes(), 512 + 48)
+        part = _place(_profile(head_dim=64, v_head_dim=5)).placement.parts["full"]
+        self.assertEqual(_token_bytes(part), 512 + 48)
 
 
 def _config(**overrides):
@@ -373,7 +392,10 @@ class TestLifetimeSharing(CustomTestCase):
         # sub-pool does not have, as a hand-built placement could name it.
         unknown = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1], "window_32": [1]},
-            regions={**placement.regions, "window_32": placement.region("full")},
+            geometries={
+                **{h: p.geometry for h, p in placement.parts.items()},
+                "window_32": placement.parts["full"].geometry,
+            },
             lifetimes={"window_32": WindowLifetime(window=16)},
         )
         with self.assertRaisesRegex(ValueError, "window_32"):
@@ -383,10 +405,7 @@ class TestLifetimeSharing(CustomTestCase):
 class TestDraftKVProfile(CustomTestCase):
     def test_mla_window_routing_keeps_latent_geometry(self):
         """A routed window uses the draft's MLA row layout, just like FULL."""
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            DraftMLAGeometry,
-            MLADraftRegion,
-        )
+        from sglang.srt.mem_cache.layout.fused_draft import DraftMLAGeometry
 
         config = _config(
             attention_arch=AttentionArch.MLA,
@@ -399,7 +418,7 @@ class TestDraftKVProfile(CustomTestCase):
         placement = _place(profile, target_window=16).placement
         for kind, host in ((LAYER_FULL, "full"), (LAYER_WINDOW, "window_128")):
             self.assertIsInstance(profile.kinds[kind].geometry, DraftMLAGeometry)
-            self.assertIsInstance(placement.region(host), MLADraftRegion)
+            self.assertIsInstance(placement.parts[host].geometry, MLAGeometry)
 
     def test_window_layers_require_a_retention_length(self):
         for window in (None, 0, -1):
@@ -460,23 +479,501 @@ class TestDraftKVProfile(CustomTestCase):
 
 
 class TestFusedDraftPlacement(CustomTestCase):
-    def test_runner_ranges_must_tile_the_region(self):
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
+    def test_runner_ranges_must_tile_the_part(self):
+        rows = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
         tiled = FusedDraftPlacement.from_counts(
-            counts={"full": [2]}, regions={"full": region}
+            counts={"full": [1, 1]}, geometries={"full": rows}
         )
+        # Each runner holds as many lanes as its layers, in the wrong order.
         with self.assertRaisesRegex(AssertionError, "must tile"):
             FusedDraftPlacement(
-                runners=(RunnerLanes(ranges={"full": (0, 1)}),),
+                runners=(
+                    RunnerLanes(ranges={"full": (1, 1)}),
+                    RunnerLanes(ranges={"full": (0, 1)}),
+                ),
                 parts=tiled.parts,
-                regions=tiled.regions,
             )
-        with self.assertRaisesRegex(AssertionError, "has draft lanes but no region"):
+        with self.assertRaisesRegex(AssertionError, "has draft lanes but no part"):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
-        with self.assertRaisesRegex(AssertionError, "has layer counts but no region"):
-            FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
+        with self.assertRaisesRegex(AssertionError, "has layer counts but no geometry"):
+            FusedDraftPlacement.from_counts(counts={"full": [1]}, geometries={})
+
+    def test_every_lane_is_one_runners_and_every_runner_holds_its_layers(self):
+        """The runners' lane ranges cover each part's lanes exactly once, in
+        runner order, each runner holding as many lanes as it keeps layers
+        there: a gap, a range of the wrong length or a runner more or fewer
+        than the part's are refused when the placement is built."""
+        rows = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
+        parts = FusedDraftPlacement.from_counts(
+            counts={"full": [1, 1]}, geometries={"full": rows}
+        ).parts
+        for refused, runners in (
+            # Lanes 0 and 2 of a part of two: a gap past its end.
+            (
+                "must tile",
+                (
+                    RunnerLanes(ranges={"full": (0, 1)}),
+                    RunnerLanes(ranges={"full": (2, 1)}),
+                ),
+            ),
+            # Runner 0's range holds two lanes, its one layer one.
+            (
+                "must hold each runner's layers",
+                (RunnerLanes(ranges={"full": (0, 2)}), RunnerLanes()),
+            ),
+            # One runner for a part declared over two.
+            ("must hold each runner's layers", (RunnerLanes(ranges={"full": (0, 1)}),)),
+        ):
+            with self.subTest(refused=refused, runners=runners):
+                with self.assertRaisesRegex(AssertionError, refused):
+                    FusedDraftPlacement(runners=runners, parts=parts)
+
+    def test_a_host_holds_only_a_part_its_entries_can_store(self):
+        """What a region used to check of itself, the placement checks of each
+        declared part as it is built: the part has lanes and a positive
+        replica count; K/V rows store no block scales; latent rows are plain,
+        with a RoPE tail; a state block is unreplicated conv and temporal
+        state; and each rides in an entry of its kind."""
+        mha = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
+        latent = MLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=_DTYPE)
+        state = StateGeometry(
+            conv_state_shapes=((2, 4),),
+            conv_dtype=_DTYPE,
+            temporal_state_shape=(2, 8),
+            temporal_dtype=torch.float32,
+        )
+
+        def part(
+            geometry, *, lifetime=FullLifetime(), runner_layers=((0,),), replicas=1
+        ):
+            return DraftPartDecl(
+                name="draft.host",
+                lifetime=lifetime,
+                geometry=geometry,
+                runner_layers=runner_layers,
+                token_replicas=replicas,
+            )
+
+        admitted = (
+            part(mha),
+            part(mha, lifetime=WindowLifetime(window=32), replicas=2),
+            part(latent),
+            part(state, lifetime=StateLifetime(checkpoint_interval=64)),
+        )
+        for declared in admitted:
+            with self.subTest(admitted=declared):
+                FusedDraftPlacement.from_parts({"host": declared})
+        refused = (
+            ("at least one lane", part(mha, runner_layers=((), ()))),
+            ("token replicas are positive", part(mha, replicas=0)),
+            (
+                "store no block scales",
+                part(
+                    MHAGeometry(
+                        head_num=1,
+                        head_dim=128,
+                        v_head_dim=128,
+                        kv_cache_dtype=torch.float8_e4m3fn,
+                        is_mxfp8=True,
+                    )
+                ),
+            ),
+            (
+                "plain token-major rows",
+                part(
+                    MLAGeometry(
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                        kv_cache_dtype=torch.float8_e4m3fn,
+                        row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656),
+                    )
+                ),
+            ),
+            (
+                "plain token-major rows",
+                part(
+                    MLAGeometry(
+                        kv_lora_rank=16, qk_rope_head_dim=0, kv_cache_dtype=_DTYPE
+                    )
+                ),
+            ),
+            ("not token-replicated", part(state, lifetime=StateLifetime(), replicas=2)),
+            (
+                "conv streams and temporal state",
+                part(
+                    msgspec.structs.replace(state, conv_slice_axis=1),
+                    lifetime=StateLifetime(),
+                ),
+            ),
+            (
+                "conv streams and temporal state",
+                part(
+                    msgspec.structs.replace(state, conv_state_shapes=()),
+                    lifetime=StateLifetime(),
+                ),
+            ),
+            ("rides in a state sub-pool", part(state)),
+            ("ride in a token sub-pool", part(mha, lifetime=StateLifetime())),
+            ("ride in a token sub-pool", part(latent, lifetime=RequestLifetime())),
+            (
+                "keeps no RowGeometry rows",
+                part(
+                    RowGeometry(
+                        family=RowFamily(
+                            name="label", row_shape=(32,), dtype=torch.uint8
+                        )
+                    )
+                ),
+            ),
+        )
+        for reason, declared in refused:
+            with self.subTest(refused=reason, part=declared):
+                with self.assertRaisesRegex(AssertionError, reason):
+                    FusedDraftPlacement.from_parts({"host": declared})
+
+    def test_each_runner_writes_the_part_over_its_lanes(self):
+        """The rows a runner writes in a host are the host's part over the
+        runner's lanes, owned by the runner and named by their geometry, not
+        by the part (``draft.<host>``): a unit layout keys them by owner,
+        part and family alike in every host. A runner with no lanes in a host
+        writes nothing there."""
+        mha = MHAGeometry(head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
+        state = StateGeometry(
+            conv_state_shapes=((2, 4),),
+            conv_dtype=_DTYPE,
+            temporal_state_shape=(2, 8),
+            temporal_dtype=torch.float32,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [2, 0, 1], "window_64": [1, 1, 1], "mamba": [0, 1, 0]},
+            geometries={"full": mha, "window_64": mha, "mamba": state},
+            token_replicas={"full": 2},
+        )
+        expected = {
+            "full": [("draft.0", (0, 1)), ("draft.2", (2,))],
+            "window_64": [("draft.0", (0,)), ("draft.1", (1,)), ("draft.2", (2,))],
+            "mamba": [("draft.1", (0,))],
+        }
+        for host, runners in expected.items():
+            with self.subTest(host=host):
+                part = placement.parts[host]
+                written = placement.runner_parts(host)
+                self.assertEqual([(p.owner, p.layer_ids) for p in written], runners)
+                for runner_part in written:
+                    self.assertEqual(runner_part.name, part.geometry.part_name)
+                    self.assertEqual(
+                        (
+                            runner_part.lifetime,
+                            runner_part.geometry,
+                            runner_part.token_replicas,
+                        ),
+                        (part.lifetime, part.geometry, part.token_replicas),
+                    )
+        self.assertEqual(
+            {p.name for host in expected for p in placement.runner_parts(host)},
+            {KV_PART, "state"},
+        )
+        self.assertEqual(placement.runner_parts("window_32"), ())
+
+    def test_a_hosted_part_takes_its_hosts_lifetime_in_the_plan(self):
+        """A runner's rows in a target sub-pool are held at that sub-pool's
+        lifetime, whatever the part declares: a state draft follows the
+        target's checkpoint interval."""
+        state = StateLifetime(checkpoint_interval=64)
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            state_layer_ids=(1,),
+            state_geometry=_STATE,
+            checkpoint_interval=state.checkpoint_interval,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"mamba": [1]}, geometries={"mamba": _STATE}
+        )
+        self.assertEqual(placement.parts["mamba"].lifetime, StateLifetime())
+        plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
+        self.assertEqual(
+            plan.sub_pool("mamba").part("state", owner=draft_owner(0)).lifetime, state
+        )
+
+    def test_a_part_is_written_by_the_target_or_one_runner(self):
+        """A `PartDecl`'s owner is the target or one fused draft runner
+        (`draft_owner`); a host part's name (``draft.<host>``), every runner
+        together, or any other string is no one writer and is refused."""
+        rows = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
+
+        def owned(owner):
+            return PartDecl(
+                name=KV_PART, lifetime=FullLifetime(), geometry=rows, owner=owner
+            )
+
+        for owner in ("target", draft_owner(0), draft_owner(12)):
+            self.assertEqual(owned(owner).owner, owner)
+        for owner in (
+            "draft",
+            "draft.",
+            "draft.01",
+            "draft.-1",
+            "draft.full",
+            "target.0",
+            "",
+        ):
+            with (
+                self.subTest(owner=owner),
+                self.assertRaisesRegex(ValueError, "got owner"),
+            ):
+                owned(owner)
+
+
+class TestRunnerLanesThroughBinders(CustomTestCase):
+    """Each runner's draft layers land in the lanes the placement gives it
+    there (`lanes_for`), in the order of its declared layers
+    (``runner_layers``), whatever ids the built draft model gives them: the
+    binders key a runner's rows by the built model's layer ids and route each
+    to its lane. Written through the built runners, every lane of every host
+    holds its own runner's layer, read off the arena's entries at the lane
+    offsets of the plan's unit layout, and no other byte of the arena
+    changes."""
+
+    # The built draft model's layer ids: config layer (or depth) id + 10.
+    ID_SHIFT = 10
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def _bind(self, decls, profile, *, num_runners, window_ids=()):
+        """The target's pool for ``decls`` with the draft of ``profile``
+        fused into it, and each runner bound through the production
+        binders."""
+        placement = place_fused_draft(
+            profile=profile,
+            num_runners=num_runners,
+            ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
+            store_dtype=_DTYPE,
+        ).placement
+        self.assertIsNotNone(placement)
+        state_layers = sorted(
+            {
+                d.layer_id
+                for d in decls
+                if any(isinstance(p.lifetime, StateLifetime) for p in d.parts)
+            }
+        )
+        bundle = build_declared_bundle(
+            decls,
+            page_size=1,
+            full_tokens=16,
+            window_tokens=16,
+            state_slots=4 if state_layers else 0,
+            state_cache_params=SimpleNamespace(layers=state_layers)
+            if state_layers
+            else None,
+            fused_draft=placement,
+        )
+        state = profile.kinds.get(LAYER_STATE)
+        bindings = []
+        for runner in range(num_runners):
+            # A replicated head runs every layer on every runner; a per-depth
+            # head runs its own depth.
+            kv_ids = sorted(
+                layer_id
+                for kind in (LAYER_FULL, LAYER_WINDOW)
+                if kind in profile.kinds
+                for layer_id in profile.kinds[kind].layer_ids
+                if profile.num_depths <= 1 or layer_id == runner
+            )
+            bindings.append(
+                bind_test_draft(
+                    bundle,
+                    placement,
+                    runner,
+                    kv_layer_ids=[self.ID_SHIFT + i for i in kv_ids],
+                    window_layer_ids=[self.ID_SHIFT + i for i in window_ids],
+                    state_layer_ids=() if state is None else state.layer_ids,
+                    num_depths=profile.num_depths,
+                )
+            )
+        return bundle, placement, bindings
+
+    def _check_lanes(self, bundle, placement, bindings):
+        arena = bundle.arena
+        plan = bundle.token_to_kv_pool_allocator.plan
+        arena.raw.zero_()
+        expected = torch.zeros_like(arena.raw)
+        token, slot = 3, 2
+        for host in placement.hosts():
+            part = placement.parts[host]
+            is_state = isinstance(part.geometry, StateGeometry)
+            families = ("temporal", "conv.0") if is_state else ("k", "v")
+            # Each lane's offset in an entry, from the plan's unit layout.
+            offsets = {
+                (family, lane): offset
+                for rows in plan.unit_layout(host).types
+                if rows.owner != "target"
+                for family in families
+                if rows.family == family
+                for lane, offset in zip(rows.layer_ids, rows.layer_offsets)
+            }
+            band = arena.band(host)
+            count = arena.extent_entries(host)
+            entries = expected[: count * band.entry_bytes].view(count, band.entry_bytes)
+            for runner, binding in enumerate(bindings):
+                lanes = placement.lanes_for(runner, host)
+                for config_id, lane in zip(part.runner_layers[runner], lanes):
+                    value = float(1 + 16 * runner + config_id)
+                    if is_state:
+                        state = binding.state
+                        index = state.layer_map[config_id]
+                        views = (
+                            ("temporal", state.pool.mamba_cache.temporal[index], value),
+                            ("conv.0", state.pool.mamba_cache.conv[0][index], -value),
+                        )
+                        row = slot
+                    else:
+                        layer = binding.token_to_kv_pool.layer_router.layer(
+                            self.ID_SHIFT + config_id
+                        )
+                        views = (
+                            ("k", layer.key(), value),
+                            ("v", layer.value(), -value),
+                        )
+                        row = token
+                    for family, view, fill in views:
+                        view[row].fill_(fill)
+                        written = view[row].contiguous().view(torch.uint8).flatten()
+                        start = offsets[(family, lane)]
+                        entries[row, start : start + written.numel()] = written
+        torch.testing.assert_close(arena.raw, expected, rtol=0, atol=0)
+
+    def test_a_per_depth_head_with_runners_absent_from_hosts(self):
+        """Three runners of a per-depth head over a full, window and state
+        trunk: depths 0 and 2 attend fully, depth 1 through the target's
+        window, depths 0 and 1 keep state. Every host has a runner with no
+        layers there: runner 1 in ``full``, runners 0 and 2 in the window,
+        runner 2 in ``mamba``."""
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window_layer_ids=(1,),
+            window_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window=32,
+            state_layer_ids=(2,),
+            state_geometry=_STATE,
+            checkpoint_interval=64,
+        )
+        profile = DraftKVProfile(
+            num_layers=3,
+            num_depths=3,
+            kinds={
+                LAYER_FULL: DraftLayerSet(
+                    layer_ids=(0, 2),
+                    geometry=DraftKVGeometry(head_num=2, head_dim=8, v_head_dim=8),
+                ),
+                LAYER_WINDOW: DraftLayerSet(
+                    layer_ids=(1,),
+                    geometry=DraftKVGeometry(head_num=1, head_dim=16, v_head_dim=8),
+                    window=32,
+                ),
+                LAYER_STATE: DraftLayerSet(layer_ids=(0, 1), geometry=_STATE),
+            },
+        )
+        bundle, placement, bindings = self._bind(
+            decls, profile, num_runners=3, window_ids=(1,)
+        )
+        self.assertEqual(placement.hosts(), ("full", "mamba", "window_32"))
+        self.assertEqual(
+            {
+                host: [tuple(placement.lanes_for(r, host)) for r in range(3)]
+                for host in placement.hosts()
+            },
+            {
+                "full": [(0,), (), (1,)],
+                "mamba": [(0,), (1,), ()],
+                "window_32": [(), (0,), ()],
+            },
+        )
+        self._check_lanes(bundle, placement, bindings)
+
+    def test_a_replicated_head_on_two_runners_in_two_hosts(self):
+        """Two runners of a replicated head, each with two full layers around
+        a window layer: each runner's layers go to its own lanes of each
+        host, in order, split by the built model's window layers."""
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window_layer_ids=(1,),
+            window_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window=32,
+        )
+        profile = DraftKVProfile(
+            num_layers=3,
+            kinds={
+                LAYER_FULL: DraftLayerSet(
+                    layer_ids=(0, 2),
+                    geometry=DraftKVGeometry(head_num=2, head_dim=8, v_head_dim=8),
+                ),
+                LAYER_WINDOW: DraftLayerSet(
+                    layer_ids=(1,),
+                    geometry=DraftKVGeometry(head_num=1, head_dim=16, v_head_dim=8),
+                    window=32,
+                ),
+            },
+        )
+        bundle, placement, bindings = self._bind(
+            decls, profile, num_runners=2, window_ids=(1,)
+        )
+        self.assertEqual(
+            {
+                host: [tuple(placement.lanes_for(r, host)) for r in range(2)]
+                for host in placement.hosts()
+            },
+            {"full": [(0, 1), (2, 3)], "window_32": [(0,), (1,)]},
+        )
+        self._check_lanes(bundle, placement, bindings)
+
+    def test_a_replicated_head_with_two_lanes_a_runner_in_the_owner(self):
+        """Two runners of a replicated head of two full layers: each runner
+        binds the owner's view alone (no routing), its two layers on its two
+        lanes in order."""
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window_layer_ids=(1,),
+            window_geometry=MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
+            ),
+            window=32,
+        )
+        profile = DraftKVProfile(
+            num_layers=2,
+            kinds={
+                LAYER_FULL: DraftLayerSet(
+                    layer_ids=(0, 1),
+                    geometry=DraftKVGeometry(head_num=2, head_dim=8, v_head_dim=8),
+                ),
+            },
+        )
+        bundle, placement, bindings = self._bind(decls, profile, num_runners=2)
+        self.assertEqual(
+            [tuple(placement.lanes_for(r, "full")) for r in range(2)],
+            [(0, 1), (2, 3)],
+        )
+        for binding in bindings:
+            pool = binding.token_to_kv_pool
+            self.assertIs(pool, pool.layer_router.view("full"))
+        self._check_lanes(bundle, placement, bindings)
 
 
 def _draft_geometry(sub_pool):
@@ -484,13 +981,11 @@ def _draft_geometry(sub_pool):
     return sub_pool.part(KV_PART, owner=draft_owner(0)).geometry
 
 
-def _region_geometry(region):
-    """A dense draft region's rows, as one lane of them."""
-    return MHAGeometry(
-        head_num=region.head_num,
-        head_dim=region.head_dim,
-        v_head_dim=region.resolved_v_head_dim(),
-        kv_cache_dtype=region.resolved_kv_dtype(),
+def _token_bytes(part):
+    """A token's bytes of a draft part's rows over every lane, each row
+    padded to 16 B."""
+    return part.lane_num * sum(
+        align_part_offset(family.row_bytes) for family in part.geometry.families()
     )
 
 
@@ -544,23 +1039,20 @@ class TestMambaHostPricing(CustomTestCase):
                 is_kda=False,
             ),
         )
-        state = DraftStateRegion(
-            lane_num=1,
-            state=DraftStateGeometry(
-                conv_state_shapes=((2, 2),),
-                conv_dtype=_DTYPE,
-                temporal_state_shape=(2, 2),
-                temporal_dtype=_DTYPE,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((2, 2),),
+            conv_dtype=_DTYPE,
+            temporal_state_shape=(2, 2),
+            temporal_dtype=_DTYPE,
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"mamba": [1]}, regions={"mamba": state}
+            counts={"mamba": [1]}, geometries={"mamba": state}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             sub_pool, entry_bytes = _fused_plan(cfg, placement, "mamba")
         self.assertEqual(len(sub_pool.layer_ids), 2)
-        self.assertEqual(placement.region("mamba"), state)
-        self.assertIs(sub_pool.spec.draft_region, placement.region("mamba"))
+        self.assertEqual(placement.parts["mamba"].geometry, state)
+        self.assertIs(sub_pool.spec.draft, placement.parts["mamba"])
         # Two layers' state and the draft's block; all four layers would be more.
         self.assertEqual(entry_bytes, 160)
 
@@ -613,11 +1105,11 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         )
 
     def test_the_fused_price_reads_the_same_geometry(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": region}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             sub_pool, entry_bytes = _fused_plan(self._configurator(), placement, "full")
@@ -625,18 +1117,18 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         self.assertEqual(
             (len(sub_pool.layer_ids), kv.head_dim, kv.v_head_dim), (2, 192, 128)
         )
-        self.assertEqual(_draft_geometry(sub_pool), _region_geometry(region))
+        self.assertEqual(_draft_geometry(sub_pool), region)
         # Two layers of 4 x 192 K and 4 x 128 V values, then the draft's
         # 4 x 64 K and V, all BF16.
         self.assertEqual(entry_bytes, 2 * (1536 + 1024) + 1024)
 
     def test_the_swa_fused_price_reads_this_runners_window_layers(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"window_128": [1]},
-            regions={"window_128": region},
+            geometries={"window_128": region},
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             sub_pool, entry_bytes = _fused_plan(
@@ -647,7 +1139,7 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
             (len(sub_pool.layer_ids), kv.head_num, kv.head_dim, kv.v_head_dim),
             (2, 8, 192, 128),
         )
-        self.assertEqual(_draft_geometry(sub_pool), _region_geometry(region))
+        self.assertEqual(_draft_geometry(sub_pool), region)
         # Two layers of 8 x 192 K and 8 x 128 V values, then the draft's.
         self.assertEqual(entry_bytes, 2 * (3072 + 2048) + 1024)
 
@@ -663,11 +1155,11 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         # MXFP8 rows take 128 values a head.
         cfg.model_config.head_dim = cfg.model_config.v_head_dim = 128
         cfg.model_config.swa_head_dim = cfg.model_config.swa_v_head_dim = 128
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"window_128": [1]}, regions={"window_128": region}
+            counts={"window_128": [1]}, geometries={"window_128": region}
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             entries = [
@@ -682,12 +1174,12 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         again. Validating every plan's layouts turns this red."""
         from sglang.srt.mem_cache.kv.layout import unit
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_128": [1]},
-            regions={"full": region, "window_128": region},
+            geometries={"full": region, "window_128": region},
         )
         cfg = self._configurator()
         unit.checked.cache_clear()
@@ -1060,7 +1552,7 @@ class TestFusedDraftDecision(CustomTestCase):
         )
         self.assertIsNotNone(placement)
         (host,) = placement.hosts()
-        self.assertEqual(placement.region(host).resolved_kv_dtype(), torch.bfloat16)
+        self.assertEqual(placement.parts[host].geometry.kv_cache_dtype, torch.bfloat16)
 
     def test_pd_admits_only_a_draft_in_the_target_window_sub_pools(self):
         for mode in ("prefill", "decode"):
@@ -1175,7 +1667,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     algorithm=algorithm, tp_size=4, draft_parallel_layout=layout
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").head_num, 2)
+                self.assertEqual(decision.placement.parts["full"].geometry.head_num, 2)
 
     def test_cp_draft_placement_keeps_dp_isolated(self):
         for algorithm, cp, dp, heads in (
@@ -1193,20 +1685,22 @@ class TestFusedDraftDecision(CustomTestCase):
                     attn_dp_size=dp,
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").head_num, heads)
+                self.assertEqual(
+                    decision.placement.parts["full"].geometry.head_num, heads
+                )
 
     def test_a_draft_kv_dtype_unlike_the_host_fuses_in_its_own_dtype(self):
         """A fused region has typed views of its own, so an explicit draft
         dtype other than the host's fuses, with the region priced and viewed
         in the draft's dtype; one that matches the host's fuses as before."""
         placed = self._decide(draft_kv_dtype="auto")
-        self.assertEqual(placed.placement.region("full").resolved_kv_dtype(), _DTYPE)
+        self.assertEqual(placed.placement.parts["full"].geometry.kv_cache_dtype, _DTYPE)
         for algorithm in ("EAGLE", "DFLASH"):
             with self.subTest(algorithm=algorithm):
                 other = self._decide(algorithm=algorithm, draft_kv_dtype="fp8_e4m3")
                 self.assertIsNotNone(other.placement, other.declined)
                 self.assertEqual(
-                    other.placement.region("full").resolved_kv_dtype(),
+                    other.placement.parts["full"].geometry.kv_cache_dtype,
                     torch.float8_e4m3fn,
                 )
                 same = self._decide(
@@ -1216,7 +1710,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     kv_cache_dtype_flag="fp8_e4m3",
                 )
                 self.assertEqual(
-                    same.placement.region("full").resolved_kv_dtype(),
+                    same.placement.parts["full"].geometry.kv_cache_dtype,
                     torch.float8_e4m3fn,
                 )
 
@@ -1249,7 +1743,7 @@ class TestFusedDraftDecision(CustomTestCase):
                         else fp8_region
                     )
                     self.assertEqual(
-                        decision.placement.region("full").resolved_kv_dtype(),
+                        decision.placement.parts["full"].geometry.kv_cache_dtype,
                         expected,
                     )
 
@@ -1296,7 +1790,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 )
                 self.assertEqual(resolved, region)
                 self.assertEqual(
-                    decision.placement.region("full").resolved_kv_dtype(), region
+                    decision.placement.parts["full"].geometry.kv_cache_dtype, region
                 )
                 self.assertEqual(len(reads), int((draft_flag or flag) == "auto"))
 
@@ -1322,7 +1816,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     dcp_size=width, draft_mla=True, draft_backend="cutedsl_mla"
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
-                self.assertEqual(decision.placement.region("full").token_replicas, 1)
+                self.assertEqual(decision.placement.parts["full"].token_replicas, 1)
 
     def test_dsa_draft_placement_preserves_platform_execution_policy(self):
         """DSA NextN stays replicated on CUDA and sharded on ROCm."""
@@ -1343,7 +1837,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     draft_backend="cutedsl_mla",
                 )
                 self.assertEqual(
-                    decision.placement.region("full").token_replicas, replicas
+                    decision.placement.parts["full"].token_replicas, replicas
                 )
 
     def test_npu_mla_draft_preserves_global_slot_layout(self):
@@ -1352,7 +1846,7 @@ class TestFusedDraftDecision(CustomTestCase):
             decision = self._decide(
                 dcp_size=4, draft_mla=True, draft_backend="cutedsl_mla"
             )
-        self.assertEqual(decision.placement.region("full").token_replicas, 4)
+        self.assertEqual(decision.placement.parts["full"].token_replicas, 4)
 
     def test_private_mla_pool_pages_match_its_execution(self):
         """A sharded MLA draft must not multiply its physical page size by DCP."""
@@ -1380,7 +1874,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 algorithm=algorithm, dcp_size=2, draft_backend="flashinfer"
             )
             self.assertIsNotNone(decision.placement, decision.declined)
-            self.assertEqual(decision.placement.region("full").token_replicas, 2)
+            self.assertEqual(decision.placement.parts["full"].token_replicas, 2)
 
     def test_sharded_triton_draft_is_rejected_before_pool_build(self):
         """A translated draft cannot use Triton's raw sharded KV read/write indices."""
@@ -1413,7 +1907,7 @@ class TestFusedDraftDecision(CustomTestCase):
             algorithm="DSPARK", draft_backend="triton", dcp_size=2, is_hip=True
         )
         self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.region("full").token_replicas, 2)
+        self.assertEqual(decision.placement.parts["full"].token_replicas, 2)
         decision = self._decide(draft_backend="triton", dcp_size=1)
         self.assertIsNotNone(decision.placement, decision.declined)
 

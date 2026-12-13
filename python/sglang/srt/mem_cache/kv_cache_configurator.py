@@ -1131,21 +1131,21 @@ class KVCacheConfigurator:
             )
         from sglang.srt.mem_cache.kv.decl import StateGeometry
 
-        # The draft's resolved dtype must match its region, which can differ
-        # from the target's rows. Compare logical KV dtypes, not their storage:
+        # The draft's resolved dtype must match its rows', which can differ
+        # from the target's. Compare logical KV dtypes, not their storage:
         # every fp8 flavor is stored as uint8.
         for part in placement.parts.values():
             if isinstance(part.geometry, StateGeometry):
                 continue
-            region_kv_dtype = part.geometry.kv_cache_dtype
-            if self.kv_cache_dtype != region_kv_dtype:
+            part_kv_dtype = part.geometry.kv_cache_dtype
+            if self.kv_cache_dtype != part_kv_dtype:
                 raise ValueError(
                     f"Fused draft KV: the draft resolved its KV cache dtype to "
-                    f"{self.kv_cache_dtype}, but its region inside the target's "
-                    f"pages holds {region_kv_dtype}: the draft model keeps a "
+                    f"{self.kv_cache_dtype}, but its rows inside the target's "
+                    f"pages hold {part_kv_dtype}: the draft model keeps a "
                     "quant config other than the one its class declares through "
                     "own_quant_config. Set --speculative-draft-kv-cache-dtype "
-                    "explicitly so the region is sized in the draft's KV dtype."
+                    "explicitly so its rows are sized in the draft's KV dtype."
                 )
         return placement
 
@@ -1710,8 +1710,8 @@ class KVCacheConfigurator:
             if self.model_config.is_multi_layer_eagle
             else 1
         )
-        # The region holds the draft's KV in the dtype its runner will resolve
-        # (rechecked at bind); regions have their own typed views, so it may
+        # The draft's rows hold its KV in the dtype its runner will resolve
+        # (rechecked at bind); they have typed views of their own, so it may
         # differ from the host's.
         from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 
@@ -1720,7 +1720,7 @@ class KVCacheConfigurator:
         resolves_auto = (
             draft_kv_cache_dtype if draft_kv_cache_dtype is not None else kv_cache_dtype
         ) == "auto"
-        region_kv_label, region_kv_dtype = configure_kv_cache_dtype(
+        draft_kv_label, draft_kv_dtype = configure_kv_cache_dtype(
             server_args_kv_cache_dtype=kv_cache_dtype,
             quant_config=(
                 _draft_quant_config(aux.draft_model_config) if resolves_auto else None
@@ -1732,13 +1732,13 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
-        if region_kv_label == "mxfp8":
-            # A draft region stores no block scales, and a draft view reads none.
+        if draft_kv_label == "mxfp8":
+            # A draft's rows store no block scales, and a draft view reads none.
             return FusedDraftDecision(
                 declined=(
-                    "the draft would store its KV cache as mxfp8, which a fused draft "
-                    "region does not hold; pass --speculative-draft-kv-cache-dtype "
-                    "bf16 or fp8_e4m3"
+                    "the draft would store its KV cache as mxfp8, whose block scales "
+                    "a fused draft's rows do not hold; pass "
+                    "--speculative-draft-kv-cache-dtype bf16 or fp8_e4m3"
                 )
             )
         ctx = self._placement_context()
@@ -1746,8 +1746,8 @@ class KVCacheConfigurator:
             profile=profile,
             num_runners=num_runners,
             ctx=ctx,
-            store_dtype=store_dtype_for(region_kv_dtype),
-            kv_dtype=region_kv_dtype,
+            store_dtype=store_dtype_for(draft_kv_dtype),
+            kv_dtype=draft_kv_dtype,
         )
 
         if decision.placement is None:
