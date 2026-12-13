@@ -80,6 +80,8 @@ from sglang.benchmark.traffic_requests import (
     call_profile_pd,
     flush_server_cache,
     get_auth_headers,
+    get_server_info,
+    server_accept_length,
     wait_for_endpoint,
 )
 from sglang.benchmark.utils import get_tokenizer, set_ulimit
@@ -459,27 +461,13 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
+    server_info = None
     if "sglang" in args.backend:
-        server_info = requests.get(
-            base_url + "/server_info", headers=get_auth_headers()
-        )
-        if server_info.status_code == 200:
-            server_info_json = server_info.json()
-            if "decode" in server_info_json:
-                server_info_json = server_info_json["decode"][0]
-            if (
-                "internal_states" in server_info_json
-                and server_info_json["internal_states"]
-            ):
-                accept_length = server_info_json["internal_states"][0].get(
-                    "avg_spec_accept_length", None
-                )
-            else:
-                accept_length = None
-        else:
-            accept_length = None
-    else:
-        accept_length = None
+        try:
+            server_info = get_server_info(base_url)
+        except requests.HTTPError:
+            pass  # A server without /server_info: the run is reported without it.
+    accept_length = server_accept_length(server_info) if server_info else None
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
@@ -523,9 +511,6 @@ async def benchmark(
     )
     if steady_state is not None:
         print_steady_state_metrics(steady_state)
-
-    resp = requests.get(base_url + "/server_info", headers=get_auth_headers())
-    server_info = resp.json() if resp.status_code == 200 else None
 
     if (
         metrics.median_ttft_ms is not None

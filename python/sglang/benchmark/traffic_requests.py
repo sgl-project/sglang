@@ -126,6 +126,28 @@ def get_auth_headers() -> Dict[str, str]:
         return {}
 
 
+def get_server_info(base_url: str, timeout: Optional[float] = None) -> dict:
+    """The server's /server_info, requested with the benchmark's API key headers."""
+    response = requests.get(
+        base_url + "/server_info", headers=get_auth_headers(), timeout=timeout
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def server_accept_length(server_info: dict) -> Optional[float]:
+    """Mean speculative accept length over the ranks that report one; behind a PD
+    router, over its decode workers', where speculative decoding runs."""
+    workers = server_info["decode"] if "decode" in server_info else [server_info]
+    lengths = [
+        state["avg_spec_accept_length"]
+        for worker in workers
+        for state in worker.get("internal_states") or []
+        if state.get("avg_spec_accept_length") is not None
+    ]
+    return sum(lengths) / len(lengths) if lengths else None
+
+
 def get_request_headers(args: "TrafficArgs") -> Dict[str, str]:
     headers = get_auth_headers()
     if h := args.header:
