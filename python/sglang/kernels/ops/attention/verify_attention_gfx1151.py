@@ -157,7 +157,8 @@ def _verify_combine_kernel(
 def covered(q, o, k_buffer, v_buffer, num_tokens_per_req, hq, hkv, d) -> bool:
     """Whether ``verify_attention_gfx1151`` takes this layer: gfx115x, bf16, at most 8 draft
     tokens per request and 8 q heads per kv head, dense ``[B * T, H, D]`` q and o (the
-    kernel addresses them without strides), int32-addressable contiguous caches."""
+    kernel addresses them without strides), int32-addressable contiguous ``[slots, H, D]``
+    caches."""
     return (
         use_gfx115_kernels()
         and 0 < num_tokens_per_req <= 8
@@ -168,6 +169,7 @@ def covered(q, o, k_buffer, v_buffer, num_tokens_per_req, hq, hkv, d) -> bool:
         and q.is_contiguous()
         and o.is_contiguous()
         and k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+        and k_buffer.dim() == 3
         and k_buffer.is_contiguous()
         and v_buffer.is_contiguous()
         and k_buffer.shape == v_buffer.shape

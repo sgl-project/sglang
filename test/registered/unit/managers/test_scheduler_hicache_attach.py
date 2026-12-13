@@ -39,6 +39,8 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
             attach_storage_backend=lambda **kwargs: (True, "attached"),
             detach_storage_backend=lambda: (True, "detached"),
         )
+        # No draft weights changed in place.
+        scheduler.weight_updater = SimpleNamespace(storage_attach_error=lambda: None)
         return scheduler
 
     def test_attach_reaches_the_namespace_readers(self):

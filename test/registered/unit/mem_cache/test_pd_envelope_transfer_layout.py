@@ -17,16 +17,16 @@ import unittest
 
 import torch
 
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry, MLAGeometry
+from sglang.srt.mem_cache.kv.layout.unit import flat_rows
 from sglang.srt.mem_cache.layout.token_major import (
     ENTRY_ALIGN_BYTES,
-    DenseEntryLayout,
-    DensePart,
-    build_dense_views,
     build_mamba_entry_views,
     mamba_entry_bytes,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -39,6 +39,19 @@ def _entry_bytes(row_bytes_per_layer, layer_num):
     )
 
 
+def _views(raw, geometry, *, layer_num, page_size, num_pages, family):
+    """Per layer, family ``family``'s rows of a token sub-pool of ``geometry``,
+    read off the layout a plan gives it, as one run indexed by token id."""
+    layout = token_sub_pool(
+        "full", "down", geometry=geometry, layer_num=layer_num, page_size=page_size
+    ).layout
+    rows = layout.rows(part=KV_PART, family=family)
+    return [
+        flat_rows(raw=raw, layout=layout, rows=rows, layer=layer, pages=num_pages)
+        for layer in range(layer_num)
+    ]
+
+
 class TestMLAEnvelopeTransferAddressing(CustomTestCase):
     def test_page_envelope_matches_per_layer_views(self):
         """Every (page, layer, slot) row written through the MLA views must
@@ -49,26 +62,14 @@ class TestMLAEnvelopeTransferAddressing(CustomTestCase):
         row_bytes = kv_dim * store_dtype.itemsize
         entry_bytes = _entry_bytes(row_bytes, layer_num)
         page_bytes = page_size * entry_bytes
-        layout = DenseEntryLayout(
-            entry_bytes=entry_bytes,
-            parts=(
-                DensePart(
-                    name="kv",
-                    offset_bytes=0,
-                    layer_stride_bytes=row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(1, kv_dim),
-                    dtype=store_dtype,
-                ),
-            ),
-        )
         raw = torch.zeros(num_pages * page_bytes, dtype=torch.uint8)
-        views = build_dense_views(
+        views = _views(
             raw,
-            layout=layout,
-            part_name="kv",
-            num_slots=num_pages * page_size,
-            anchor_bytes=0,
+            MLAGeometry(kv_lora_rank=6, qk_rope_head_dim=2, kv_cache_dtype=store_dtype),
+            layer_num=layer_num,
+            page_size=page_size,
+            num_pages=num_pages,
+            family="kv",
         )
         torch.manual_seed(0)
         for page in range(num_pages):
@@ -102,37 +103,23 @@ class TestMHAEnvelopeTransferAddressing(CustomTestCase):
         page_bytes = page_size * entry_bytes
         self.assertEqual(page_bytes, page_size * 2 * layer_num * row_bytes)
 
-        layout = DenseEntryLayout(
-            entry_bytes=entry_bytes,
-            parts=(
-                DensePart(
-                    name="k",
-                    offset_bytes=0,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-                DensePart(
-                    name="v",
-                    offset_bytes=row_bytes,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-            ),
+        geometry = MHAGeometry(
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            kv_cache_dtype=store_dtype,
         )
         raw = torch.zeros(num_pages * page_bytes, dtype=torch.uint8)
         k_views, v_views = (
-            build_dense_views(
+            _views(
                 raw,
-                layout=layout,
-                part_name=name,
-                num_slots=num_pages * page_size,
-                anchor_bytes=0,
+                geometry,
+                layer_num=layer_num,
+                page_size=page_size,
+                num_pages=num_pages,
+                family=family,
             )
-            for name in ("k", "v")
+            for family in ("k", "v")
         )
 
         for page in range(num_pages):
@@ -166,37 +153,23 @@ class TestMHAEnvelopeTransferAddressing(CustomTestCase):
         row_bytes = head_num * head_dim * store_dtype.itemsize
         entry_bytes = _entry_bytes(2 * row_bytes, layer_num)
         page_bytes = page_size * entry_bytes
-        layout = DenseEntryLayout(
-            entry_bytes=entry_bytes,
-            parts=(
-                DensePart(
-                    name="k",
-                    offset_bytes=0,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-                DensePart(
-                    name="v",
-                    offset_bytes=row_bytes,
-                    layer_stride_bytes=2 * row_bytes,
-                    layer_num=layer_num,
-                    row_shape=(head_num, head_dim),
-                    dtype=store_dtype,
-                ),
-            ),
+        geometry = MHAGeometry(
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            kv_cache_dtype=store_dtype,
         )
         raw = torch.zeros(num_pages * page_bytes, dtype=torch.uint8)
         k_views, v_views = (
-            build_dense_views(
+            _views(
                 raw,
-                layout=layout,
-                part_name=name,
-                num_slots=num_pages * page_size,
-                anchor_bytes=0,
+                geometry,
+                layer_num=layer_num,
+                page_size=page_size,
+                num_pages=num_pages,
+                family=family,
             )
-            for name in ("k", "v")
+            for family in ("k", "v")
         )
         # Distinct content in source page 1, every layer, K and V.
         for layer in range(layer_num):

@@ -37,15 +37,19 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Un
 import numpy as np
 import torch
 import triton
-import triton.language as tl
 
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
+    masked_set_kv_buffer,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
-from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
+from sglang.kernels.ops.kvcache.kvcache import (
+    can_use_store_cache,
+    store_cache,
+    store_cache_rows,
+)
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
     set_mla_kv_buffer_cast_triton,
@@ -53,6 +57,11 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
+)
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    row_index,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
@@ -269,7 +278,12 @@ def _set_kv_buffer_impl(
     v_row_dim = row_dim if v_row_dim is None else v_row_dim
     row_bytes = row_dim * store_dtype.itemsize
     v_row_bytes = v_row_dim * store_dtype.itemsize
+    paged = k_cache.dim() == 4 or v_cache.dim() == 4
     if (_is_cuda or _is_hip) and can_use_store_cache(row_bytes, v_row_bytes):
+        if paged:
+            return store_cache_rows(
+                k, v, k_cache, v_cache, indices, size_limit=size_limit
+            )
         return store_cache(
             k.view(-1, row_dim),
             v.view(-1, v_row_dim),
@@ -285,6 +299,7 @@ def _set_kv_buffer_impl(
     # take the indexed-copy path below.
     if (
         _is_xpu
+        and not paged
         and v_row_dim == row_dim
         and k_cache.is_contiguous()
         and v_cache.is_contiguous()
@@ -299,7 +314,7 @@ def _set_kv_buffer_impl(
 
     # store_cache_cpu takes a single row_dim for both K and V, so it only serves
     # equal-width rows; asymmetric KV falls through to the naive path below.
-    if _is_cpu and _cpu_has_amx_support and v_row_dim == row_dim:
+    if _is_cpu and _cpu_has_amx_support and not paged and v_row_dim == row_dim:
         return torch.ops.sgl_kernel.store_cache_cpu(
             k,
             v,
@@ -311,16 +326,36 @@ def _set_kv_buffer_impl(
 
     from sglang.srt.model_executor.runner import get_is_capture_mode
 
+    k_rows, v_rows = row_index(k_cache, indices), row_index(v_cache, indices)
     if get_is_capture_mode() and alt_stream is not None:
         current_stream = device_module.current_stream()
         alt_stream.wait_stream(current_stream)
-        k_cache[indices] = k
+        k_cache[k_rows] = k
         with device_module.stream(alt_stream):
-            v_cache[indices] = v
+            v_cache[v_rows] = v
         current_stream.wait_stream(alt_stream)
     else:  # fallback to naive implementation
-        k_cache[indices] = k
-        v_cache[indices] = v
+        k_cache[k_rows] = k
+        v_cache[v_rows] = v
+
+
+def _prefix_valid_dst_address(k_cache: torch.Tensor, v_cache: torch.Tensor):
+    """Where the prefix-valid kernels store into ``[slots, heads, dim]`` or
+    ``[pages, page_size, heads, dim]`` rows, in elements: ``PAGE``, the K and V
+    page strides, and the token and head strides K and V share."""
+    page = kernel_page_size(k_cache, v_cache)
+    k_page_stride, k_token_stride = page_and_row_stride(k_cache, page)
+    v_page_stride, v_token_stride = page_and_row_stride(v_cache, page)
+    head_stride = k_cache.stride(-2)
+    if (page > 1 and k_token_stride != v_token_stride) or (
+        k_cache.shape[-2] > 1 and v_cache.stride(-2) != head_stride
+    ):
+        raise NotImplementedError(
+            "prefix-valid commit stores K and V rows laid out alike; got strides "
+            f"{k_cache.stride()} and {v_cache.stride()}"
+        )
+    token_stride = k_token_stride if page > 1 else 0
+    return page, k_page_stride, v_page_stride, token_stride, head_stride
 
 
 def _set_kv_buffer_prefix_valid_impl(
@@ -332,8 +367,6 @@ def _set_kv_buffer_prefix_valid_impl(
     commit_lens: torch.Tensor,
     row_dim: int,
     store_dtype: torch.dtype,
-    page_size: int = 1,
-    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -366,6 +399,10 @@ def _set_kv_buffer_prefix_valid_impl(
         int(loc_2d.shape[1]),
         triton.cdiv(row_bytes, bytes_per_tile),
     )
+    page, k_page_stride, v_page_stride, token_stride, head_stride = (
+        _prefix_valid_dst_address(k_cache, v_cache)
+    )
+    itemsize = k_cache.element_size()
 
     set_kv_buffer_prefix_valid_tiled[grid](
         k,
@@ -376,13 +413,15 @@ def _set_kv_buffer_prefix_valid_impl(
         commit_lens,
         int(k.stride(0) * k.element_size()),
         int(v.stride(0) * v.element_size()),
-        int(k_cache.stride(0) * k_cache.element_size()),
-        int(v_cache.stride(0) * v_cache.element_size()),
+        k_page_stride * itemsize,
+        v_page_stride * itemsize,
         int(loc_2d.shape[1]),
         ROW_BYTES=row_bytes,
         BYTES_PER_TILE=bytes_per_tile,
-        PAGE=page_size,
-        HEAD_BYTES=head_dim * store_dtype.itemsize,
+        PAGE=page,
+        TOKEN_STRIDE=token_stride * itemsize,
+        HEAD_BYTES=k_cache.shape[-1] * itemsize,
+        HEAD_STRIDE=head_stride * itemsize,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -400,8 +439,6 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
     row_dim: int,
     k_scale_is_tensor: bool = False,
     v_scale_is_tensor: bool = False,
-    page_size: int = 1,
-    head_dim: int = 1,
 ) -> None:
     if k.numel() == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
         return
@@ -432,6 +469,9 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         int(loc_2d.shape[1]),
         triton.cdiv(row_dim, elems_per_tile),
     )
+    page, k_page_stride, v_page_stride, token_stride, head_stride = (
+        _prefix_valid_dst_address(k_cache, v_cache)
+    )
     set_kv_buffer_prefix_valid_tiled_fp8[grid](
         k,
         v,
@@ -443,16 +483,18 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         v_scale,
         int(k.stride(0)),
         int(v.stride(0)),
-        int(k_cache.stride(0)),
-        int(v_cache.stride(0)),
+        k_page_stride,
+        v_page_stride,
         int(loc_2d.shape[1]),
         ROW_ELEMS=row_dim,
         ELEMS_PER_TILE=elems_per_tile,
         FP8_MAX=torch.finfo(k_cache.dtype).max,
         K_SCALE_IS_TENSOR=k_scale_is_tensor,
         V_SCALE_IS_TENSOR=v_scale_is_tensor,
-        PAGE=page_size,
-        HEAD_ELEMS=head_dim,
+        PAGE=page,
+        TOKEN_STRIDE=token_stride,
+        HEAD_ELEMS=k_cache.shape[-1],
+        HEAD_STRIDE=head_stride,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -2227,6 +2269,9 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+    # Its rows come flat from get_key_buffer and get_value_buffer
+    # (`KVLayoutView.paged_kv_only`).
+    paged_kv_only: bool = False
 
     @abc.abstractmethod
     def __init__(
@@ -2484,7 +2529,11 @@ def _set_mha_kv_buffer_prefix_valid(
             f"head_dim={pool.head_dim} v_head_dim={pool.v_head_dim}."
         )
 
-    page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
+    k_rows = pool.k_buffer[layer_id - pool.start_layer]
+    v_rows = pool.v_buffer[layer_id - pool.start_layer]
+    if pool.use_hnd:
+        # [pages, heads, page_size, dim] -> [pages, page_size, heads, dim]
+        k_rows, v_rows = k_rows.transpose(1, 2), v_rows.transpose(1, 2)
 
     # No scale: the eager fallback below is a plain saturating cast, which the fused kernel does
     # bit-exactly at scale 1.0 (one launch instead of five per layer), where it can store FP8.
@@ -2517,8 +2566,8 @@ def _set_mha_kv_buffer_prefix_valid(
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
             cache_v,
-            pool.k_buffer[layer_id - pool.start_layer].view(pool.dtype),
-            pool.v_buffer[layer_id - pool.start_layer].view(pool.dtype),
+            k_rows.view(pool.dtype),
+            v_rows.view(pool.dtype),
             fused_k_scale,
             fused_v_scale,
             loc_2d,
@@ -2526,8 +2575,6 @@ def _set_mha_kv_buffer_prefix_valid(
             row_dim=pool.row_dim,
             k_scale_is_tensor=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
             v_scale_is_tensor=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
-            page_size=page_size,
-            head_dim=pool.head_dim,
         )
         return
 
@@ -2554,14 +2601,12 @@ def _set_mha_kv_buffer_prefix_valid(
     _set_kv_buffer_prefix_valid_impl(
         cache_k,
         cache_v,
-        pool.k_buffer[layer_id - pool.start_layer],
-        pool.v_buffer[layer_id - pool.start_layer],
+        k_rows,
+        v_rows,
         loc_2d,
         commit_lens,
         row_dim=pool.row_dim,
         store_dtype=pool.store_dtype,
-        page_size=page_size,
-        head_dim=pool.head_dim,
     )
 
 
@@ -3397,27 +3442,12 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             cache_v = cache_v.view(self.store_dtype)
 
         if dcp_kv_mask is not None:
-            N, H, D = cache_k.shape
             k_buf = self.k_buffer[layer_id - self.start_layer]
             v_buf = self.v_buffer[layer_id - self.start_layer]
-            masked_set_kv_buffer_kernel[(N,)](
-                cache_k,
-                cache_v,
-                k_buf,
-                v_buf,
-                loc,
-                dcp_kv_mask,
-                N,
-                H,
-                D,
-                128,
-                cache_k.stride(0),
-                cache_k.stride(1),
-                cache_v.stride(0),
-                cache_v.stride(1),
-                k_buf.stride(0),
-                v_buf.stride(0),
-            )
+            if self.use_hnd:
+                # [pages, heads, page_size, dim] -> [pages, page_size, heads, dim]
+                k_buf, v_buf = k_buf.transpose(1, 2), v_buf.transpose(1, 2)
+            masked_set_kv_buffer(cache_k, cache_v, k_buf, v_buf, loc, dcp_kv_mask)
             return
 
         if self.use_hnd:
@@ -6481,51 +6511,6 @@ def move_kv_cache_native(
     for k_cache, v_cache in zip(k_buffer, v_buffer):
         k_cache[tgt_loc_flat] = k_cache[src_loc_flat]
         v_cache[tgt_loc_flat] = v_cache[src_loc_flat]
-
-
-@triton.jit
-def masked_set_kv_buffer_kernel(
-    k_ptr,
-    v_ptr,
-    k_buffer_ptr,
-    v_buffer_ptr,
-    loc_ptr,
-    mask_ptr,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    CHUNK: tl.constexpr,
-    k_stride_B: tl.constexpr,
-    k_stride_H: tl.constexpr,
-    v_stride_B: tl.constexpr,
-    v_stride_H: tl.constexpr,
-    k_buffer_stride: tl.constexpr,
-    v_buffer_stride: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid >= N:
-        return
-
-    do_write = tl.load(mask_ptr + pid) != 0
-    if not do_write:
-        return
-
-    loc = tl.load(loc_ptr + pid)
-    total = H * D
-    num_chunks = tl.cdiv(total, CHUNK)
-
-    for c in range(num_chunks):
-        offs = tl.arange(0, CHUNK)
-        idx = c * CHUNK + offs
-        mask = idx < total
-        row = idx // D
-        col = idx % D
-
-        key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
-        tl.store(k_buffer_ptr + loc * k_buffer_stride + idx, key, mask=mask)
-
-        value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
-        tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
 
 
 class MHATokenToKOnlyPool(KVCache):

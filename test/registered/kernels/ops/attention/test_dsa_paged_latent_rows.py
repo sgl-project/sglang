@@ -19,7 +19,10 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     fused_store_index_k_cache,
 )
-from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton
+from sglang.kernels.ops.kvcache.mla_buffer import (
+    set_mla_kv_buffer_naive,
+    set_mla_kv_buffer_triton,
+)
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
@@ -34,6 +37,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLARowFormat,
     kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.unit import rows_view
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, KVWriteLoc
@@ -59,7 +63,6 @@ def _sub_pool_decls(layers=LAYERS):
             qk_rope_head_dim=64,
             kv_cache_dtype=torch.float8_e4m3fn,
             row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=656, scale_ue8m0=True),
-            layer_major=True,
         ),
         full_layer_parts=(
             FullLayerParts(
@@ -70,20 +73,40 @@ def _sub_pool_decls(layers=LAYERS):
     )
 
 
+def _plan(layers=LAYERS):
+    """The unified plan of ``layers`` sparse-attention layers: their full
+    sub-pool laid out layer by layer."""
+    return plan_kv_storage(
+        _sub_pool_decls(layers), page_size=PAGE, layer_major={"full"}
+    )
+
+
 def _sub_pool(layers=LAYERS):
-    return plan_kv_storage(_sub_pool_decls(layers), page_size=PAGE).owner()
+    return _plan(layers).owner()
 
 
-def _spec(layers=LAYERS):
-    return _sub_pool(layers).spec
+def _rows_views(sub_pool, arena):
+    """Per layer, the paged latent rows a layer-major view reads off the
+    sub-pool's unit layout, over ``arena``."""
+    layout = sub_pool.layout
+    rows = layout.rows(part=KV_PART, family="kv")
+    return [
+        rows_view(
+            raw=arena.raw,
+            layout=layout,
+            rows=rows,
+            layer=layer,
+            pages=arena.extent_entries(sub_pool.name) // PAGE,
+            dtype=torch.uint8,
+        )
+        for layer in rows.layer_ids
+    ]
 
 
-def _rows_views(spec, arena):
-    return spec.part_views(arena, KV_PART)
-
-
-def _arena(spec, pages=PAGES):
-    raw = torch.zeros(pages * spec.page_bytes(), dtype=torch.uint8, device="cuda")
+def _arena(sub_pool, pages=PAGES):
+    raw = torch.zeros(
+        pages * sub_pool.layout.page_bytes, dtype=torch.uint8, device="cuda"
+    )
     return SimpleNamespace(
         raw=raw,
         device=raw.device,
@@ -113,9 +136,9 @@ def _rows(paged, ids):
 
 class TestPagedWrites(CustomTestCase):
     def _check_paged_write(self, write):
-        spec = _spec()
-        arena = _arena(spec)
-        paged = _rows_views(spec, arena)[2]
+        sub_pool = _sub_pool()
+        arena = _arena(sub_pool)
+        paged = _rows_views(sub_pool, arena)[2]
         flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, with_sink=True)
         nope, rope = _packed_latents(300)
@@ -131,7 +154,7 @@ class TestPagedWrites(CustomTestCase):
         # ... and nothing else of the arena changed.
         rest = arena.raw.clone()
         rest_arena = SimpleNamespace(**{**vars(arena), "raw": rest})
-        rest_view = _rows_views(spec, rest_arena)[2]
+        rest_view = _rows_views(sub_pool, rest_arena)[2]
         rest_view[ids // PAGE, ids % PAGE, 0] = 0
         self.assertEqual(int(rest.count_nonzero()), 0)
 
@@ -150,6 +173,38 @@ class TestPagedWrites(CustomTestCase):
                     buf, ids, nope, rope
                 )
             )
+
+    def test_packed_pages_write_the_token_rows(self):
+        """A paged view whose pages are packed is one run of token rows: every
+        writer must put token t's row at t, not at page t."""
+        ids = _token_ids(300, seed=2)
+        nope, rope = _packed_latents(300, seed=2)
+        flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
+        set_mla_kv_buffer_triton(flat, ids, nope, rope)
+        writers = {
+            "jit": lambda buf: set_mla_kv_buffer_triton(buf, ids, nope, rope),
+            "naive": lambda buf: set_mla_kv_buffer_naive(
+                buf,
+                ids,
+                nope,
+                rope,
+                reserved_skip_index=0,
+                dcp_world_size=1,
+                dcp_rank=0,
+            ),
+        }
+        for name, write in writers.items():
+            with self.subTest(writer=name):
+                packed = torch.zeros_like(flat)
+                write(packed.view(PAGES, PAGE, 1, ROW))
+                torch.testing.assert_close(packed, flat, rtol=0, atol=0)
+        with patch(
+            "sglang.kernels.ops.kvcache.mla_buffer.is_arch_support_pdl",
+            return_value=False,
+        ):
+            packed = torch.zeros_like(flat)
+            set_mla_kv_buffer_triton(packed.view(PAGES, PAGE, 1, ROW), ids, nope, rope)
+            torch.testing.assert_close(packed, flat, rtol=0, atol=0)
 
     def test_norope_writer(self):
         """NoPE-only rows (no RoPE tail) through the paged addressing."""
@@ -170,8 +225,8 @@ class TestPagedWrites(CustomTestCase):
 
 class TestPagedGathers(CustomTestCase):
     def setUp(self):
-        spec = _spec()
-        self.paged = _rows_views(spec, _arena(spec))[1]
+        sub_pool = _sub_pool()
+        self.paged = _rows_views(sub_pool, _arena(sub_pool))[1]
         self.flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, seed=2)
         nope, rope = _packed_latents(300, seed=2)
@@ -249,8 +304,8 @@ def _decode_inputs(ids, rows=4, seed=3):
 @unittest.skipUnless(_FLASHMLA, "FlashMLA sparse decode needs SM90 or SM100")
 class TestFlashMLAPagedDecode(CustomTestCase):
     def test_paged_rows_match_static_rows(self):
-        spec = _spec()
-        paged = _rows_views(spec, _arena(spec))[3]
+        sub_pool = _sub_pool()
+        paged = _rows_views(sub_pool, _arena(sub_pool))[3]
         flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
         ids = _token_ids(300, seed=4)
         nope, rope = _packed_latents(300, seed=4)
@@ -400,7 +455,7 @@ class TestDecodeLaunchCounts(CustomTestCase):
         # the arena, views and router; layers reach their rows and keys
         # through the routed pool.
         setup_allocator_context()
-        plan = plan_kv_storage(_sub_pool_decls(), page_size=PAGE)
+        plan = _plan()
         sized = size_plan(
             plan,
             KVSizingInputs(

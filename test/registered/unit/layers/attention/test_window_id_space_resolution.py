@@ -115,6 +115,7 @@ class TestWindowIdSpaceResolution(CustomTestCase):
             arena=allocator.arena,
             plan=plan,
             owner=plan.owner().name,
+            runner=0,
             page_size=1,
             lanes_by_host={
                 host: dict(

@@ -34,12 +34,15 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
+from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    MHAGeometry,
+    WindowLifetime,
+    kv_layer_decls,
 )
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
 )
@@ -48,7 +51,11 @@ from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import build_test_unified_pools
+from sglang.test.unified_allocator_fixtures import (
+    build_declared_bundle,
+    build_test_unified_pools,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -609,8 +616,6 @@ _ASSEMBLER = "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler."
 
 
 def _build_unified_swa_pool(page_size: int = 4, *, fused_draft=None):
-    from sglang.test.unified_allocator_fixtures import setup_allocator_context
-
     setup_allocator_context()
     return build_test_unified_pools(
         device="cpu",
@@ -650,8 +655,8 @@ def _build_unified_host_pair(bundle):
 class TestFusedDraftHiCacheValidation(CustomTestCase):
     def test_fused_draft_binding_uses_its_host_sub_pool(self):
         """Every fused band backs up its complete host entry."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        region = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         # The pool's window states no length: its sub-pool is "window", which
         # hosts as a window.
@@ -659,20 +664,23 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
             with self.subTest(host=host):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
-                    regions={host: region},
+                    geometries={host: region},
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
                     arena=bundle.arena,
-                    host_spec=bundle.storage.plan.sub_pool(host).spec,
+                    sub_pool=host,
+                    layout=bundle.storage.plan.unit_layout(host),
+                    part=bundle.storage.plan.sub_pool(host).part(
+                        KV_PART, owner=draft_owner(0)
+                    ),
                     layer_lanes={0: 0},
-                    page_size=bundle.token_to_kv_pool.page_size,
                 )
                 validate_fused_hicache_draft(draft_device_pools=(draft,))
                 layout = bundle.storage.host_layout(host)
                 self.assertEqual(
                     layout.get_page_envelope_buffer().shape[1],
-                    bundle.storage.plan.sub_pool(host).spec.entry_bytes()
+                    bundle.storage.plan.sub_pool(host).layout.entry_bytes
                     * bundle.token_to_kv_pool.page_size,
                 )
 
@@ -680,16 +688,18 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
         """Each sub-pool holding draft parts, a draft-only band included, must
         back up to a host pool that keeps its complete entry; a target sub-pool
         holding no part is not checked."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        region = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1]},
-            regions={"full": region, "window_64": region},
+            geometries={"full": region, "window_64": region},
             lifetimes={"window_64": WindowLifetime(window=64)},
         )
         storage = _build_unified_swa_pool(fused_draft=placement).storage
-        hosting = storage.draft_hosting_sub_pools()
+        # The draft's rows make both hosts' copies take whole envelopes; the
+        # target's own window keeps its per-layer projection.
+        hosting = storage.envelope_sub_pools()
         self.assertEqual(set(hosting), {"full", "window_64"})
         envelope = object.__new__(UnifiedPageEnvelopeHostPool)
 
@@ -716,6 +726,56 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                     lambda name: envelope if name == "full" else object()
                 )
             )
+
+    def test_registration_checks_every_sub_pool_needing_envelopes(self):
+        """Registration checks the host pool of every sub-pool whose units hold
+        rows a per-layer host copy would drop: the full sub-pool holds the
+        draft's rows, the window its MXFP8 scale rows though no draft rows,
+        so a window host pool of per-layer rows is refused too."""
+        setup_allocator_context()
+        mxfp8 = MHAGeometry(
+            head_num=1,
+            head_dim=128,
+            v_head_dim=128,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            is_mxfp8=True,
+        )
+        region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        storage = build_declared_bundle(
+            kv_layer_decls(
+                full_layer_ids=(0, 1),
+                full_geometry=mxfp8,
+                window_layer_ids=(2, 3),
+                window_geometry=mxfp8,
+                window=32,
+            ),
+            page_size=4,
+            full_tokens=32,
+            window_tokens=32,
+            fused_draft=FusedDraftPlacement.from_counts(
+                counts={"full": [1]}, geometries={"full": region}
+            ),
+        ).storage
+        self.assertEqual(storage.envelope_sub_pools(), ("full", "window_32"))
+        envelopes = SimpleNamespace(
+            host_pool=MagicMock(spec=UnifiedPageEnvelopeHostPool)
+        )
+        rows = SimpleNamespace(host_pool=MagicMock())
+
+        def registered(window):
+            entries = {"kv": envelopes, "window_32": window}
+            return SimpleNamespace(
+                kv_storage=lambda: storage,
+                cache_controller=SimpleNamespace(
+                    mem_pool_host=SimpleNamespace(entry_map=entries)
+                ),
+            )
+
+        validate_fused_hicache_draft(tree_cache=registered(envelopes))
+        with self.assertRaisesRegex(ValueError, "complete declared entry"):
+            validate_fused_hicache_draft(tree_cache=registered(rows))
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
@@ -789,18 +849,21 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
     def test_fused_draft_description_has_no_page_envelope(self):
         """Fused draft K/V rides in its host's envelopes, so describing it must not
         request an envelope of its own."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        region = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": region}
         )
         bundle = _build_unified_swa_pool(fused_draft=placement)
         draft = DraftMHAView(
             arena=bundle.arena,
-            host_spec=bundle.storage.plan.sub_pool("full").spec,
+            sub_pool="full",
+            layout=bundle.storage.plan.unit_layout("full"),
+            part=bundle.storage.plan.sub_pool("full").part(
+                KV_PART, owner=draft_owner(0)
+            ),
             layer_lanes={0: 0},
-            page_size=bundle.token_to_kv_pool.page_size,
         )
         (info,) = draft.get_device_pool_infos()
         self.assertIsNone(info.buffer_info.page_envelope)

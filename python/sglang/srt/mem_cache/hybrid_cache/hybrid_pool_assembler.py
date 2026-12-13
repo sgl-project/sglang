@@ -2264,7 +2264,7 @@ def validate_fused_hicache_draft(
         if not storage.holds_view(pool):
             raise ValueError("fused draft views must share the target storage arena")
     entries = tree_cache.cache_controller.mem_pool_host.entry_map
-    for name in storage.draft_hosting_sub_pools():
+    for name in storage.envelope_sub_pools():
         entry = entries[storage.host_pool_name(name)]
         if not isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool):
             raise ValueError(

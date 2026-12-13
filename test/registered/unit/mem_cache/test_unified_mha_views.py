@@ -33,15 +33,15 @@ import torch
 
 from sglang.srt.mem_cache import memory_pool as mem_pool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAView
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner, flat_rows
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.layout.paged_view import paged_view
-from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES, build_dense_views
+from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 _DEV = "cpu"
 # `set_kv_buffer` dispatches on the PLATFORM (memory_pool._is_cuda, resolved at
@@ -70,15 +70,32 @@ _ENTRY = _entry_bytes()
 assert _ENTRY == _L * (_K_ROW + _V_ROW)  # no alignment pad at this geometry
 
 
-def _mha_spec(head_dim=_D, v_head_dim=None, layer_num=_L, grow="down"):
-    return MHASubPoolSpec(
-        name="full",
-        layer_num=layer_num,
+def _geometry(head_dim=_D, v_head_dim=None):
+    return MHAGeometry(
         head_num=_H,
         head_dim=head_dim,
-        v_head_dim=v_head_dim,
-        store_dtype=_DTYPE,
-        grow_direction=grow,
+        v_head_dim=head_dim if v_head_dim is None else v_head_dim,
+        kv_cache_dtype=_DTYPE,
+    )
+
+
+def _mha(
+    head_dim=_D,
+    v_head_dim=None,
+    layer_num=_L,
+    grow="down",
+    page_size=1,
+    fused_draft=None,
+    layer_ids=None,
+):
+    return token_sub_pool(
+        "full",
+        grow,
+        geometry=_geometry(head_dim, v_head_dim),
+        layer_num=layer_num,
+        layer_ids=layer_ids,
+        page_size=page_size,
+        fused_draft=fused_draft,
     )
 
 
@@ -88,11 +105,21 @@ def _make_raw(ps, num_pages, entry=_ENTRY, short=0):
 
 
 def _build_views(raw, ps, num_pages, head_dim=_D, v_head_dim=None, layer_num=_L):
-    layout = _mha_spec(head_dim, v_head_dim, layer_num).layout()
-    kw = dict(layout=layout, num_slots=num_pages * ps)
-    return (
-        build_dense_views(raw, part_name="k", **kw),
-        build_dense_views(raw, part_name="v", **kw),
+    """Per layer, the K and V rows a view reads off the sub-pool's unit
+    layout."""
+    layout = _mha(head_dim, v_head_dim, layer_num, page_size=ps).layout
+    return tuple(
+        [
+            flat_rows(
+                raw=raw,
+                layout=layout,
+                rows=layout.rows(part="kv", family=family),
+                layer=layer,
+                pages=num_pages,
+            )
+            for layer in range(layer_num)
+        ]
+        for family in ("k", "v")
     )
 
 
@@ -126,19 +153,18 @@ def _reference_paged_views(
 
 class TestMHASpecSurface(unittest.TestCase):
     def test_asymmetric_rows_are_admitted(self):
-        """K and V are two parts of one entry at their own offsets; they no
-        longer have to be the same kind of row (the MiMoV2 shape, scaled)."""
-        spec = _mha_spec(head_dim=8, v_head_dim=4)
-        layout = spec.layout()
-        self.assertEqual(layout.part("k").row_bytes(), _H * 8 * _ITEM)
-        self.assertEqual(layout.part("v").row_bytes(), _H * 4 * _ITEM)
-        self.assertEqual(layout.part("v").offset_bytes, _H * 8 * _ITEM)
+        """K and V are two families of one entry at their own offsets; they
+        need not be the same kind of row (the MiMoV2 shape, scaled)."""
+        layout = _mha(head_dim=8, v_head_dim=4).layout
+        k, v = (layout.rows(part=KV_PART, family=family) for family in ("k", "v"))
+        self.assertEqual((k.row_shape, v.row_shape), ((_H, 8), (_H, 4)))
+        self.assertEqual(v.layer_offsets[0], _H * 8 * _ITEM)
 
     def test_misaligned_rows_are_refused(self):
         """Entry parts are laid out in 16-byte units (the write kernels'
         vector stores), so a model whose per-rank row is not cannot run."""
-        with self.assertRaisesRegex(ValueError, "24-byte K row"):
-            _mha_spec(head_dim=6, v_head_dim=6).layout()
+        with self.assertRaisesRegex(ValueError, "24-byte k row"):
+            _mha(head_dim=6, v_head_dim=6)
 
 
 class TestMHAViews(unittest.TestCase):
@@ -208,7 +234,7 @@ class TestMHAViews(unittest.TestCase):
 
     def test_short_buffer_fails_loud(self):
         ps, num_pages = 2, 4
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             _build_views(_make_raw(ps, num_pages, short=1), ps, num_pages)
 
     def test_paged_view_regroups_by_page(self):
@@ -236,36 +262,23 @@ _N_FULL = 32  # full-attn token slots per pool in the fixtures below
 _N_SWA = 16
 
 
-def _swa_spec(grow="up", head_dim=_D, v_head_dim=None):
-    return MHASubPoolSpec(
-        name="swa",
-        layer_num=_L,
-        head_num=_H,
-        head_dim=head_dim,
-        v_head_dim=v_head_dim,
-        store_dtype=_DTYPE,
-        grow_direction=grow,
+def _swa(grow="up", head_dim=_D, v_head_dim=None):
+    return token_sub_pool(
+        "swa", grow, geometry=_geometry(head_dim, v_head_dim), layer_num=_L
     )
 
 
-def _make_pool(ps=1, full_spec=None, device=_DEV):
-    full = full_spec if full_spec is not None else _mha_spec()
-    swa = _swa_spec()
-    total = full.entry_bytes() * _N_FULL + swa.entry_bytes() * _N_SWA
+def _make_pool(ps=1, full=None, device=_DEV, fused_draft=None):
+    full = full if full is not None else _mha()
+    swa = _swa()
+    total = full.layout.entry_bytes * _N_FULL + swa.layout.entry_bytes * _N_SWA
     return arena_of(
+        [full, swa],
         total_bytes=total,
-        sub_pool_specs=[full, swa],
         device=device,
         enable_memory_saver=False,
         page_size=ps,
-        fused_draft=(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [full.draft_region.lane_num]},
-                regions={"full": full.draft_region},
-            )
-            if full.draft_region is not None
-            else None
-        ),
+        fused_draft=fused_draft,
     )
 
 
@@ -275,11 +288,19 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
         3-D per-layer views whose slot stride is their own entry."""
         for ps in (1, 4):
             pool = _make_pool(ps=ps)
-            for name, spec in (("full", _mha_spec()), ("swa", _swa_spec())):
-                k, v = pool.spec(name).views(pool)
+            for name, sub_pool in (("full", _mha()), ("swa", _swa())):
+                view = MHAView(
+                    arena=pool,
+                    sub_pool=name,
+                    layout=pool.unit_layout(name),
+                    geometry=_geometry(),
+                    model_layer_ids=tuple(range(_L)),
+                    enable_alt_stream=False,
+                )
+                k, v = view.k_buffer, view.v_buffer
                 for t in (k[0], v[0], k[-1], v[-1]):
                     self.assertEqual(t.dim(), 3, f"{name} at ps={ps}")
-                    self.assertEqual(t.stride(0) * _ITEM, spec.entry_bytes())
+                    self.assertEqual(t.stride(0) * _ITEM, sub_pool.layout.entry_bytes)
 
 
 def _layer(l):
@@ -290,9 +311,10 @@ def _make_pool_and_kv(ps, device=_DEV):
     kv = _make_pool(ps=ps, device=device)
     return kv, MHAView(
         arena=kv,
-        spec=kv.spec("full"),
-        page_size=ps,
-        model_layer_ids=tuple(range(kv.spec("full").layer_num)),
+        sub_pool="full",
+        layout=kv.unit_layout("full"),
+        geometry=_geometry(),
+        model_layer_ids=kv.sub_pool("full").layer_ids,
         enable_alt_stream=False,
     )
 
@@ -347,7 +369,7 @@ class TestMHAView(CustomTestCase):
         live = kv.raw.numel()
         seed = (torch.arange(live, dtype=torch.float32) % 251).to(torch.uint8)
         kv.raw[:] = seed
-        page_bytes = ps * _mha_spec().entry_bytes()
+        page_bytes = ps * _mha().layout.entry_bytes
 
         src_pages, tgt_pages = torch.tensor([5, 6]), torch.tensor([2, 3])
         kv.move_units("full", tgt_pages, src_pages)
@@ -365,25 +387,22 @@ class TestMHAView(CustomTestCase):
     def test_prefix_valid_writes_preserve_other_arena_bytes(self):
         """Prefix commits must reach fused draft rows and preserve every other byte;
         the CPU path must retain physical locations through its masked write."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=_H, head_dim=_D, store_dtype=_DTYPE
+        region = MHAGeometry(
+            head_num=_H, head_dim=_D, v_head_dim=_D, kv_cache_dtype=_DTYPE
         )
-        spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=_H,
-            head_dim=_D,
-            store_dtype=_DTYPE,
-            grow_direction="down",
-            draft_region=region,
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [2]}, geometries={"full": region}
         )
+        full = _mha(layer_ids=(6, 7), fused_draft=placement)
         for ps in (1, 4):
-            arena = _make_pool(ps, full_spec=spec)
+            arena = _make_pool(ps, full=full, fused_draft=placement)
+            layout = arena.unit_layout("full")
             views = (
                 MHAView(
                     arena=arena,
-                    spec=spec,
-                    page_size=ps,
+                    sub_pool="full",
+                    layout=layout,
+                    geometry=_geometry(),
                     model_layer_ids=(6, 7),
                     start_layer=6,
                     end_layer=7,
@@ -391,8 +410,9 @@ class TestMHAView(CustomTestCase):
                 ),
                 DraftMHAView(
                     arena=arena,
-                    host_spec=spec,
-                    page_size=ps,
+                    sub_pool="full",
+                    layout=layout,
+                    part=arena.sub_pool("full").part(KV_PART, owner=draft_owner(0)),
                     layer_lanes={10: 1, 11: 0},
                 ),
             )

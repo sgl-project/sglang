@@ -530,8 +530,8 @@ class TestPPMambaPoolSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
             _req_pool_pre_alloc_size=lambda: 0,
-            fused_entry_bytes=lambda name: (
-                fused_state_entry if name == "mamba" else None
+            planned_entry_bytes=lambda: (
+                {} if fused_state_entry is None else {"mamba": fused_state_entry}
             ),
             server_args=SimpleNamespace(),
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -623,7 +623,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_request_row=row_bytes,
             _req_pool_pre_alloc_size=lambda: 3,
             allocate_intermediate_ssm=True,
-            fused_entry_bytes=lambda name: None,
+            planned_entry_bytes=dict,
             spec_algorithm=SimpleNamespace(is_none=lambda: draft_tokens is None),
             attn_dp_size=dp_size,
             pp_size=pp_size,
