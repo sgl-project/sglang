@@ -373,12 +373,9 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
-class TestDfsWeightWithPriority(CustomTestCase):
+class TestDfsWeightWithPriority(_ServerArgsTestCase):
     def setUp(self):
-        # calc_priority reads the disaggregation mode.
-        override = get_context().override_server_args()
-        override.install()
-        self.addCleanup(override.restore)
+        super().setUp()
         self.prefix_a = list(range(100, 164))
         self.prefix_b = list(range(200, 264))
         self.tree_cache = RadixCache.create_simulated()
@@ -388,12 +385,11 @@ class TestDfsWeightWithPriority(CustomTestCase):
             )
 
     def make_policy(self, *, enable_priority, low_values_first=False):
-        return SchedulePlanner(
-            policy="dfs-weight",
+        return _make_planner(
+            "dfs-weight",
             tree_cache=self.tree_cache,
-            enable_hierarchical_cache=True,
-            enable_priority_scheduling=enable_priority,
-            schedule_low_priority_values_first=low_values_first,
+            priority=enable_priority,
+            low_first=low_values_first,
         )
 
     def make_queue(self):
