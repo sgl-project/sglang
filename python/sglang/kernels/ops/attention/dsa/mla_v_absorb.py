@@ -18,10 +18,9 @@ import triton
 import triton.language as tl
 
 MAX_TOKENS = 64
-# Rows the merged reduce serves: the Triton split-K plan's decode / verify batches.
-# On MI355X it beats reduce + absorb at 1..16 rows; at 24 and 32 rows of 30 live
-# splits it loses.
-REDUCE_MAX_TOKENS = 16
+# Rows the merged reduce takes. On MI355X's 16-split plan from 11 rows the reduce
+# then gated mla_v_absorb is as fast or faster cold, so those rows keep the pair.
+REDUCE_MAX_TOKENS = 10
 
 
 class MlaValueProjection(msgspec.Struct, kw_only=True):
@@ -194,65 +193,6 @@ def _reduce_v_absorb_gemv_kernel(
     tl.store(Y + t * sy_t + h * sy_h + n, y)
 
 
-@triton.jit
-def _reduce_v_absorb_mt_kernel(
-    LSE,
-    ACC,
-    W,
-    Y,
-    GATE,
-    T,
-    sw_h,
-    sw_k,
-    sw_n,
-    sy_t,
-    sy_h,
-    sg_t,
-    KV_SPLITS: tl.constexpr,
-    ACTIVE_SPLITS: tl.constexpr,
-    ACTIVE_SPLITS_POW2: tl.constexpr,
-    H_PADDED: tl.constexpr,
-    K: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    HAS_GATE: tl.constexpr,
-):
-    h = tl.program_id(0)
-    n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    tb = tl.program_id(2)
-    r = tl.arange(0, 16)
-    t = tb * BLOCK_T + r
-    t_ok = (r < BLOCK_T) & (t < T)
-    s = tl.arange(0, ACTIVE_SPLITS_POW2)
-    s_ok = s < ACTIVE_SPLITS
-    row = (t[:, None].to(tl.int64) * KV_SPLITS + s[None, :]) * H_PADDED + h
-    rs_ok = t_ok[:, None] & s_ok[None, :]
-    lse = tl.load(LSE + row, mask=rs_ok, other=-3.4e38)
-    lse_max = tl.max(lse, axis=1)
-    w_sum = tl.sum(tl.exp2(lse - lse_max[:, None]), axis=1)
-    log_w_sum = tl.log2(tl.maximum(w_sum, 1.0e-30))
-    acc = tl.zeros((16, BLOCK_N), dtype=tl.float32)
-    t_base = t.to(tl.int64) * KV_SPLITS * H_PADDED + h
-    for kb in tl.static_range(K // BLOCK_K):
-        k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
-        x_acc = tl.zeros((16, BLOCK_K), dtype=tl.float32)
-        for si in tl.static_range(ACTIVE_SPLITS):
-            lse_s = tl.load(LSE + t_base + si * H_PADDED, mask=t_ok, other=-3.4e38)
-            sc = tl.where(t_ok, tl.exp2(lse_s - lse_max - log_w_sum), 0.0)
-            a_s = tl.load(
-                ACC + (t_base + si * H_PADDED)[:, None] * K + k[None, :],
-                mask=t_ok[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            x_acc += a_s * sc[:, None]
-        x = x_acc.to(tl.bfloat16)
-        w = tl.load(W + h * sw_h + k[:, None] * sw_k + n[None, :] * sw_n)
-        acc = tl.dot(x, w, acc)
-    _gate_and_store(acc, GATE, Y, t, n, t_ok[:, None], h, sg_t, sy_t, sy_h, N, HAS_GATE)
-
-
 def weight_covered(w_vc: torch.Tensor, heads: int, k: int) -> bool:
     """Whether both kernels' tiles, 64 deep and 32 wide, cover a bf16 w_vc
     [heads, k, N] (any strides whose offsets fit int32)."""
@@ -317,10 +257,13 @@ def mla_v_absorb(
         or out.shape != (T, H, N)
         or out.dtype != torch.bfloat16
         or not out.is_contiguous()
+        or not _offsets_fit_i32(out)
         or w_vc.device != dev
         or out.device != dev
     ):
-        raise ValueError(f"out must be contiguous bf16 ({T}, {H}, {N}) on {dev}")
+        raise ValueError(
+            f"out must be contiguous bf16 ({T}, {H}, {N}) on {dev} with int32 offsets"
+        )
     has_gate = gate is not None
     if has_gate:
         if not gate_covered(gate, T, H, N) or gate.device != dev:
@@ -391,7 +334,7 @@ def reduce_covered(
     """Coverage of mla_reduce_v_absorb: contiguous bf16 [T, splits, H_padded, K]
     partials of 1..REDUCE_MAX_TOKENS rows and ``heads`` <= H_padded query heads,
     bf16 w_vc [heads, K, N] (weight_covered), and a bf16 [T, heads, N] contiguous
-    out overlapping none of them."""
+    out overlapping none of them, every offset within int32."""
     if acc_partial.dim() != 4 or w_vc.dim() != 3 or out.dim() != 3:
         return False
     T, kv_splits, h_padded, K = acc_partial.shape
@@ -410,6 +353,7 @@ def reduce_covered(
     return (
         acc_partial.dtype == out.dtype == torch.bfloat16
         and acc_partial.is_contiguous()
+        and _offsets_fit_i32(acc_partial)
         and w_vc.device == dev
         and out.device == dev
         and kv_splits > 0
@@ -418,6 +362,7 @@ def reduce_covered(
         and weight_covered(w_vc, heads, K)
         and out.shape == (T, heads, w_vc.shape[2])
         and out.is_contiguous()
+        and _offsets_fit_i32(out)
         and not _overlaps(out, acc_partial)
         and not _overlaps(out, w_vc)
         and (lse_partial is None or not _overlaps(out, lse_partial))
@@ -494,42 +439,8 @@ def mla_reduce_v_absorb(
             num_warps=4,
         )
         return out
-    # Multi-token MFMA tiling (MI355X-measured): reuses W_vc across real token
-    # rows when 1-token/CTA oversubscribes the 256 CUs (e.g. T=16).
-    if T >= 12 and active_splits <= 8 and N % 32 == 0:
-        if T <= 16 and K % 512 == 0:
-            block_t, block_n, block_k = 4, 32, 512
-        elif K % 256 == 0:
-            block_t, block_n, block_k = 8, 32, 256
-        else:
-            block_t, block_n = 8, 32
-            block_k = next(b for b in (256, 128, 64) if K % b == 0)
-        _reduce_v_absorb_mt_kernel[(H, N // block_n, (T + block_t - 1) // block_t)](
-            lse_partial,
-            acc_partial,
-            w_vc,
-            out,
-            gate if has_gate else out,
-            T,
-            *w_vc.stride(),
-            out.stride(0),
-            out.stride(1),
-            gate.stride(0) if has_gate else 0,
-            KV_SPLITS=kv_splits,
-            ACTIVE_SPLITS=active_splits,
-            ACTIVE_SPLITS_POW2=triton.next_power_of_2(active_splits),
-            H_PADDED=h_padded,
-            K=K,
-            N=N,
-            BLOCK_T=block_t,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            HAS_GATE=has_gate,
-            num_warps=4,
-        )
-        return out
     block_n = _reduce_block_n(T, H, N)
-    # MI355X, K=512, 1-15 rows (cold L2): one K block, its loads all in flight,
+    # MI355X, K=512, 1-10 rows (cold L2): one K block, its loads all in flight,
     # beats 64/128/256-wide blocks by 0.4-15 us.
     block_k = next(b for b in (512, 256, 128, 64) if K % b == 0)
     _reduce_v_absorb_kernel[(H, N // block_n, T)](

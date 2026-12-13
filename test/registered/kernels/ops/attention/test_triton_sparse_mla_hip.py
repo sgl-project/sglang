@@ -337,11 +337,12 @@ def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
 
 
 @pytest.mark.skipif(not _IS_GFX950, reason="the 16-row HIP split plan is gfx950-only")
-@pytest.mark.parametrize("seq", [1, 8, 15, 16])
+@pytest.mark.parametrize("seq", [1, 8, REDUCE_MAX_TOKENS, REDUCE_MAX_TOKENS + 1, 16])
 def test_value_projection_through_sparse_mla(seq):
     """Kimi-K3.1 verify at TP8 (12 heads, fp8_ds_mla rows): triton_sparse_mla_fwd
-    serves a value projection on the rows its plain split-K plan runs, also when
-    replayed from a HIP graph, and leaves it alone on the 16-row HIP split plan.
+    serves a value projection on up to REDUCE_MAX_TOKENS rows of its plain split-K
+    plan, also when replayed from a HIP graph, and leaves it alone past that and
+    on the 16-row HIP split plan.
 
     A served result may differ from the unfused chain only by the two bf16
     roundings: the latent (one ulp, at most 2**-7 of each |x|, when the merge
@@ -365,7 +366,7 @@ def test_value_projection_through_sparse_mla(seq):
         )
 
     run()
-    if seq >= tsm._HIP_SPLIT_MIN_ROWS:
+    if seq > REDUCE_MAX_TOKENS or seq >= tsm._HIP_SPLIT_MIN_ROWS:
         assert not request.projected
         assert out.isnan().all()
         return
@@ -837,7 +838,7 @@ def test_dcp_partial_reads_the_indexer_local_slots():
 
 
 def test_reduce_v_absorb_multitoken_gemv_and_validation():
-    """T=1 GEMV and T=13/16 multi-token MFMA match unfused reduce+absorb+gate,
+    """T=1 GEMV and the per-token kernel at T=7/10 match unfused reduce+absorb+gate,
     and invalid shapes/strides/splits raise ValueError."""
     from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
         mla_reduce_v_absorb,
@@ -854,8 +855,8 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
         for T, kv_splits, active_splits in (
             (1, 16, 16),
             (1, 8, 5),
-            (16, 8, 8),
-            (13, 8, 5),
+            (10, 8, 8),
+            (7, 8, 5),
         ):
             lse = torch.randn((T, kv_splits, 16), dtype=torch.float32, device="cuda")
             acc = (torch.randn((T, kv_splits, 16, K), device="cuda") * 0.2).bfloat16()
@@ -911,7 +912,7 @@ def test_reduce_v_absorb_multitoken_gemv_and_validation():
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
-@pytest.mark.parametrize("tokens", [1, 16])
+@pytest.mark.parametrize("tokens", [1, REDUCE_MAX_TOKENS])
 def test_reduce_v_absorb_is_invariant_to_a_large_common_lse_offset(tokens):
     """Merge weights depend only on LSE differences; adding 2**24 to two equal splits
     must not change the output (log2(w_sum) added to the max would round away)."""
@@ -1029,15 +1030,34 @@ def test_weight_offsets_must_fit_the_kernels_int32_index_math():
         """A bf16 view the predicates can inspect without backing storage."""
 
         dtype = torch.bfloat16
+        device = torch.device("cuda", torch.cuda.current_device())
 
-        def __init__(self, shape, strides):
-            self.shape, self._strides = torch.Size(shape), strides
+        def __init__(self, shape, strides=None, base=0):
+            self.shape = torch.Size(shape)
+            if strides is None:
+                strides, step = [], 1
+                for n in reversed(shape):
+                    strides.insert(0, step)
+                    step *= n
+            self._strides, self._base = tuple(strides), base
 
         def dim(self):
             return len(self.shape)
 
         def stride(self, d=None):
             return self._strides if d is None else self._strides[d]
+
+        def is_contiguous(self):
+            return self._strides == View(self.shape)._strides
+
+        def numel(self):
+            return self.shape.numel()
+
+        def element_size(self):
+            return 2
+
+        def data_ptr(self):
+            return self._base
 
     heads, k, v_dim, rows = 3, 64, 32, 5
     w_ok = torch.zeros((heads, k, v_dim), dtype=torch.bfloat16, device="cuda")
@@ -1048,6 +1068,28 @@ def test_weight_offsets_must_fit_the_kernels_int32_index_math():
     assert gate_covered(
         View((rows, heads * v_dim), (heads * v_dim, 1)), rows, heads, v_dim
     )
+
+    # The public predicates, not only the helper, reject an oversized weight.
+    big_heads = 2**31 // (k * v_dim) + 1
+    assert not weight_covered(View((big_heads, k, v_dim)), big_heads, k)
+    assert weight_covered(View((big_heads - 1, k, v_dim)), big_heads - 1, k)
+
+    # A contiguous out is no proof its offsets fit: 10 x 32768 x 8192 passes 2**31.
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_v_absorb,
+        reduce_covered,
+    )
+
+    tokens, wide_heads, k_dim = REDUCE_MAX_TOKENS, 32768, 64
+    acc = View((tokens, 1, wide_heads, k_dim), base=1 << 40)
+    for n, fits in ((4096, True), (8192, False)):
+        w_bcast = View((wide_heads, k_dim, n), (0, n, 1), base=1 << 41)
+        out = View((tokens, wide_heads, n), base=1 << 42)
+        assert reduce_covered(acc, wide_heads, w_bcast, out) == fits, n
+        if not fits:
+            x = View((tokens, wide_heads, k_dim), base=1 << 43)
+            with pytest.raises(ValueError, match="int32 offsets"):
+                mla_v_absorb(x, w_bcast, out)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
