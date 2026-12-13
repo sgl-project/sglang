@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
-    ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat_with_prompt,
+    ChatModel, ChatResponder, LowerChatError, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer,
+    ROUTING_KEY_HEADER, Reply, TokenPieces, lower_chat_with_prompt_and_validator,
 };
 use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
@@ -72,6 +72,7 @@ impl OpenAiChat {
         server_args: &ServerArgs,
         formatter: &ChatFormatter,
         tokenizer: Arc<DynamoTokenizer>,
+        beam_thinking_closers: sglang_processor::BeamThinkingClosers,
     ) -> Self {
         let defaults = &server_args.model_config.default_sampling_params;
         let generation_config: Map<String, Value> = [
@@ -127,6 +128,7 @@ impl OpenAiChat {
             model: ChatModel {
                 context_length: Some(server_args.model_config.context_len),
                 generation_config,
+                beam_thinking_closers,
                 ..super::chat::served_chat_model(Some(formatter), server_args)
             },
             tokenizer,
@@ -187,7 +189,17 @@ pub(super) async fn chat(
     let sglext_ids = ["x-sglext-return-input-ids", "x-sglext-return-output-ids"]
         .into_iter()
         .any(|name| header(name).as_deref() == Some("1"));
-    let (mut generate, mut responder) = lower(state, body.clone(), routing_key, sglext_ids).await?;
+    let (mut generate, mut responder) =
+        match lower(state, body.clone(), routing_key, sglext_ids).await {
+            Ok(Some(lowered)) => lowered,
+            Ok(None) => return None,
+            Err(LowerError::BadRequest(message)) => {
+                return Some(error_response(StatusCode::BAD_REQUEST, &message));
+            }
+            Err(LowerError::Internal(message)) => {
+                return Some(error_response(StatusCode::INTERNAL_SERVER_ERROR, &message));
+            }
+        };
     // Python logs the request once it validates, before adapting it.
     state
         .core
@@ -330,13 +342,21 @@ fn stream_data(responder: &mut ChatResponder, data: &str) -> Result<Vec<String>,
 
 /// The prompt ids lowered chat would send for a chat `body`, or `None` where
 /// chat leaves the request to the typed handler.
-pub(super) async fn prompt_ids(state: &Arc<AppState>, body: Bytes) -> Option<Vec<i64>> {
-    let (generate, _) = lower(state, body, None, false).await?;
-    generate["input_ids"]
-        .as_array()?
-        .iter()
-        .map(Value::as_i64)
-        .collect()
+pub(super) async fn prompt_ids(
+    state: &Arc<AppState>,
+    body: Bytes,
+) -> Result<Option<Vec<i64>>, LowerError> {
+    let Some((generate, _)) = lower(state, body, None, false).await? else {
+        return Ok(None);
+    };
+    Ok(generate["input_ids"]
+        .as_array()
+        .and_then(|ids| ids.iter().map(Value::as_i64).collect()))
+}
+
+pub(super) enum LowerError {
+    BadRequest(String),
+    Internal(String),
 }
 
 async fn lower(
@@ -344,12 +364,16 @@ async fn lower(
     body: Bytes,
     routing_key: Option<String>,
     sglext_ids: bool,
-) -> Option<(Value, ChatResponder)> {
+) -> Result<Option<(Value, ChatResponder)>, LowerError> {
     let state = state.clone();
     // Rendering and tokenizing are CPU work, kept off the async workers.
-    let (generate, responder) = tokio::task::spawn_blocking(move || {
-        let openai = state.openai_chat.as_ref()?;
-        let formatter = state.chat_formatter.as_ref()?;
+    let lowered = tokio::task::spawn_blocking(move || -> Result<Option<_>, LowerError> {
+        let Some(openai) = state.openai_chat.as_ref() else {
+            return Ok(None);
+        };
+        let Some(formatter) = state.chat_formatter.as_ref() else {
+            return Ok(None);
+        };
         let headers = OpenAiHeaders {
             routing_key: routing_key.as_deref(),
             custom_labels: None,
@@ -357,20 +381,36 @@ async fn lower(
         };
         let defaults = &state.server_args.default_chat_template_kwargs;
         let render = |request: &Value| openai.render_with_prompt(formatter, request, defaults);
-        lower_chat_with_prompt(
+        match lower_chat_with_prompt_and_validator(
             &body,
             &headers,
             &openai.settings,
             &openai.model,
             render,
             Some(openai.pieces.clone()),
-        )
-        .ok()
+            |s| state.validate_tool_schema_blocking(s),
+        ) {
+            Ok((generate, responder)) => Ok(Some((generate, responder))),
+            Err(LowerChatError::Unsupported(_)) => Ok(None),
+            Err(LowerChatError::InvalidRequest(message)) => Err(LowerError::BadRequest(message)),
+            Err(LowerChatError::Internal(message)) => {
+                tracing::error!(error = %message, "tool schema validation failed");
+                Err(LowerError::Internal(
+                    "Internal server error during tool schema validation".into(),
+                ))
+            }
+        }
     })
-    .await
-    .ok()??;
+    .await;
+    let Some((generate, responder)) = lowered.map_err(|err| {
+        tracing::error!(error = %err, "chat lowering task failed");
+        LowerError::Internal("Internal server error during request preparation".into())
+    })??
+    else {
+        return Ok(None);
+    };
     let generate = serde_json::to_value(generate).expect("api.v1 types serialize to JSON");
-    Some((generate, responder))
+    Ok(Some((generate, responder)))
 }
 
 /// A prompt's fields whose list form is repeated with it across `n` choices.

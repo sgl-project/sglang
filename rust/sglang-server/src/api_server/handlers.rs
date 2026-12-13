@@ -25,7 +25,7 @@ pub(crate) use handle::{CoreConfig, CoreHandle, CoreMetadata, GRACEFUL_CLOSE_TIM
 pub(crate) use health::{VlmWarmup, VlmWarmupPrompt};
 pub(crate) use hicache::{ADMIN_KEY_MISSING, HiCacheError, HiCacheManager};
 pub(crate) use info::ElasticEpState;
-pub(crate) use parsers::{ToolSpec, parse_function_call, separate_reasoning};
+pub(crate) use parsers::{BeamTemplateSupport, ToolSpec, parse_function_call, separate_reasoning};
 pub(crate) use weights::{
     DiskUpdateOutcome, LORA_DISABLED, PluginUpdateOutcome, WeightGroupOutcome, WeightUpdateOutcome,
 };

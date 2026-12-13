@@ -88,6 +88,8 @@ pub struct RuntimeConfig {
     /// scheduler field is reported: the state also carries the launch
     /// arguments, credentials included.
     pub server_info_state_keys: Vec<String>,
+    /// Per-server Python `Draft202012Validator` bridge for non-standard tool schemas.
+    pub(crate) schema_validator: Option<Arc<crate::api_server::http::app::SchemaValidator>>,
 }
 
 impl Default for RuntimeConfig {
@@ -99,6 +101,7 @@ impl Default for RuntimeConfig {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            schema_validator: None,
         }
     }
 }

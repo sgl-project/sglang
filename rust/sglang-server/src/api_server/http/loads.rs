@@ -597,6 +597,8 @@ mod tests {
             chat_formatter: None,
             generate_hook: None,
             openai_chat: None,
+            schema_validator: None,
+            beam_thinking_closers: Default::default(),
         });
         if let Some(pushed) = pushed {
             state.core.set_pushed_counters(pushed);

@@ -12,8 +12,44 @@ pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 pub const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
+pub(crate) const BEAM_EXTENDED_THINK_CLOSES: &[&str] = &[
+    "<|end|><|start|>assistant",
+    "<|constrain|><|start|>assistant",
+    "<|start|>assistant",
+];
 #[cfg(feature = "openai")]
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BeamThinkingClosers {
+    #[default]
+    Default,
+    Extended,
+}
+
+impl BeamThinkingClosers {
+    pub(crate) const fn literals(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => THINK_CLOSES,
+            Self::Extended => BEAM_EXTENDED_THINK_CLOSES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeamTemplateInfo {
+    pub thinking_closers: BeamThinkingClosers,
+    pub has_tool_calls: bool,
+}
+
+impl Default for BeamTemplateInfo {
+    fn default() -> Self {
+        Self {
+            thinking_closers: BeamThinkingClosers::Default,
+            has_tool_calls: true,
+        }
+    }
+}
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];
 pub(crate) const TOOL_CLOSES: &[&str] = &["<|end|><|start|>assistant", "<|call|>"];
@@ -313,7 +349,10 @@ pub fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>>
         let Some(params) = func.get("parameters").filter(|v| v.is_object()) else {
             continue;
         };
-        let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+        let strict = func
+            .get("strict")
+            .and_then(crate::py::parse_pydantic_bool)
+            .unwrap_or(false);
         let held = strict || matches!(strict_xml_arguments(params), Ok(Some(_)));
         if !held {
             continue;
@@ -1429,6 +1468,257 @@ pub(crate) fn strict_xml_arguments(parameters: &Value) -> Result<Option<Value>, 
     )))
 }
 
+fn closes_match_exact(value: Option<&Value>, expected: &[&str]) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let strings: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => return false,
+    };
+    strings.as_slice() == expected
+}
+
+fn keys_allowed(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    map.keys().all(|k| allowed.contains(&k.as_str()))
+}
+
+fn validate_beam_text_field(field: &serde_json::Map<String, Value>, expected_open: &str) -> bool {
+    keys_allowed(
+        field,
+        &[
+            "open",
+            "close",
+            "content",
+            "content_args",
+            "repeats",
+            "optional",
+            "transform_each",
+        ],
+    ) && field.get("open").and_then(Value::as_str) == Some(expected_open)
+        && field
+            .get("content")
+            .is_none_or(|v| v.as_str() == Some("text"))
+        && field
+            .get("content_args")
+            .is_none_or(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+        && field
+            .get("repeats")
+            .is_none_or(|v| v.as_bool() == Some(false))
+        && field
+            .get("optional")
+            .is_none_or(|v| v.as_bool() == Some(true))
+        && field
+            .get("transform_each")
+            .is_none_or(|v| v.as_bool() == Some(false))
+}
+
+fn validate_beam_tool_calls_field(tc: &Value) -> bool {
+    const BEAM_TOOL_OPEN_PATTERN: &str = concat!(
+        r" to=(?P<name>[^\s<]+)",
+        r"<\|channel\|>analysis <\|constrain\|>xml<\|message\|>",
+    );
+    const BEAM_TAG_PATTERN: &str = concat!(
+        r#"<rfl:parameter name="(?P<key>[^"]+)">\n"#,
+        r#"(?P<value>.*?)\n"#,
+        r#"(?:</rfl:parameter>|(?=<rfl:parameter name="))"#,
+    );
+    let Some(tc) = tc.as_object() else {
+        return false;
+    };
+    if !keys_allowed(
+        tc,
+        &[
+            "open_pattern",
+            "close",
+            "repeats",
+            "content",
+            "content_args",
+            "optional",
+            "transform",
+            "transform_each",
+        ],
+    ) {
+        return false;
+    }
+    let open_ok = tc.get("open_pattern").and_then(Value::as_str) == Some(BEAM_TOOL_OPEN_PATTERN);
+    let close_ok = closes_match_exact(tc.get("close"), TOOL_CLOSES);
+    let repeats_ok = tc.get("repeats").and_then(Value::as_bool) == Some(true);
+    let content_ok = tc.get("content").and_then(Value::as_str) == Some("xml-inline");
+    let optional_ok = tc.get("optional").is_none_or(|v| v.as_bool() == Some(true));
+    let transform_each_ok = tc
+        .get("transform_each")
+        .is_none_or(|v| v.as_bool() == Some(false));
+    let args_ok = tc
+        .get("content_args")
+        .and_then(Value::as_object)
+        .is_some_and(|a| {
+            let keys_ok = keys_allowed(a, &["tag_pattern", "value_parser"]);
+            let tag_ok = a.get("tag_pattern").and_then(Value::as_str) == Some(BEAM_TAG_PATTERN);
+            let vp_ok = a.get("value_parser").is_none_or(|vp| {
+                vp.as_object().is_some_and(|vp| {
+                    keys_allowed(vp, &["name", "args"])
+                        && vp.get("name").and_then(Value::as_str) == Some("text")
+                        && vp.get("args").and_then(Value::as_object).is_some_and(|va| {
+                            keys_allowed(va, &["strip"])
+                                && va.get("strip") == Some(&Value::Bool(false))
+                        })
+                })
+            });
+            keys_ok && tag_ok && vp_ok
+        });
+    let transform_ok = tc
+        .get("transform")
+        .and_then(Value::as_object)
+        .is_some_and(|t| {
+            keys_allowed(t, &["type", "function"])
+                && t.get("type").and_then(Value::as_str) == Some("function")
+                && t.get("function")
+                    .and_then(Value::as_object)
+                    .is_some_and(|f| {
+                        keys_allowed(f, &["name", "arguments"])
+                            && f.get("name").and_then(Value::as_str) == Some("{name}")
+                            && f.get("arguments").and_then(Value::as_str) == Some("{content}")
+                    })
+        });
+    open_ok
+        && close_ok
+        && repeats_ok
+        && content_ok
+        && optional_ok
+        && transform_each_ok
+        && args_ok
+        && transform_ok
+}
+
+/// Verify that a parsed `tokenizer_config.json` value's `response_template`
+/// uses Beam's Harmony delimiters (`parser/beam.py:BEAM_RESPONSE_TEMPLATE`),
+/// returning the validated thinking-closer variant and tool-call capability.
+pub fn validate_beam_response_template_json(config: &Value) -> Result<BeamTemplateInfo, String> {
+    const UNSUPPORTED_MSG: &str =
+        "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser";
+
+    let template = match config.get("response_template") {
+        None | Some(Value::Null) => return Ok(BeamTemplateInfo::default()),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(UNSUPPORTED_MSG.into()),
+    };
+    let top_keys_ok = keys_allowed(
+        template,
+        &[
+            "version",
+            "defaults",
+            "fields",
+            "start_anchor",
+            "start_anchor_pattern",
+        ],
+    );
+    let version_ok = template
+        .get("version")
+        .is_none_or(|v| v.as_i64() == Some(1));
+    let defaults_ok = template.get("defaults").is_none_or(|v| {
+        v.as_object().is_some_and(|d| {
+            keys_allowed(d, &["role"])
+                && d.get("role")
+                    .is_none_or(|r| r.as_str() == Some("assistant"))
+        })
+    });
+    let anchor_ok = match (
+        template.contains_key("start_anchor"),
+        template.contains_key("start_anchor_pattern"),
+    ) {
+        (false, true) => {
+            template.get("start_anchor_pattern").and_then(Value::as_str)
+                == Some(r"<\|start\|>assistant")
+        }
+        (true, false) => {
+            matches!(template.get("start_anchor"), Some(Value::String(s)) if s == START_ANCHOR)
+                || matches!(
+                    template.get("start_anchor"),
+                    Some(Value::Array(items))
+                        if items.len() == 1 && items[0].as_str() == Some(START_ANCHOR)
+                )
+        }
+        _ => false,
+    };
+    if !(top_keys_ok && version_ok && defaults_ok && anchor_ok) {
+        return Err(UNSUPPORTED_MSG.into());
+    }
+    let Some(fields) = template.get("fields").and_then(Value::as_object) else {
+        return Err(
+            "checkpoint response_template is missing fields required by the Rust Beam parser"
+                .into(),
+        );
+    };
+    if !keys_allowed(fields, &["thinking", "content", "tool_calls"]) {
+        return Err(UNSUPPORTED_MSG.into());
+    }
+    let thinking_closers = fields
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|t| {
+            if !validate_beam_text_field(t, THINK_OPEN) {
+                return None;
+            }
+            if closes_match_exact(t.get("close"), THINK_CLOSES) {
+                Some(BeamThinkingClosers::Default)
+            } else if closes_match_exact(t.get("close"), BEAM_EXTENDED_THINK_CLOSES) {
+                Some(BeamThinkingClosers::Extended)
+            } else {
+                None
+            }
+        });
+    let content_ok = fields
+        .get("content")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            validate_beam_text_field(c, CONTENT_OPEN)
+                && closes_match_exact(c.get("close"), CONTENT_CLOSES)
+        });
+    let has_tool_calls = match fields.get("tool_calls") {
+        None => false,
+        Some(v) if validate_beam_tool_calls_field(v) => true,
+        Some(_) => return Err(UNSUPPORTED_MSG.into()),
+    };
+    let Some(thinking_closers) = thinking_closers.filter(|_| content_ok) else {
+        return Err(UNSUPPORTED_MSG.into());
+    };
+    Ok(BeamTemplateInfo {
+        thinking_closers,
+        has_tool_calls,
+    })
+}
+
+/// Verify that any checkpoint-defined `response_template` in `tokenizer_config.json`
+/// uses Beam's Harmony delimiters (`parser/beam.py:BEAM_RESPONSE_TEMPLATE`).
+pub fn validate_beam_response_template(
+    tokenizer_path: &str,
+    revision: Option<&str>,
+) -> Result<BeamTemplateInfo, String> {
+    let Some(path) =
+        crate::model_files::resolve_model_file(tokenizer_path, revision, "tokenizer_config.json")
+    else {
+        return Ok(BeamTemplateInfo::default());
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(BeamTemplateInfo::default());
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(BeamTemplateInfo::default());
+    };
+    validate_beam_response_template_json(&config)
+}
+
 fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
     if !continuation.is_empty() && prompt.ends_with(START_ANCHOR) {
         continuation.insert_str(0, CONTENT_OPEN);
@@ -1495,10 +1785,11 @@ fn advance_region_state(
     slice: &str,
     json_keys: &HashMap<String, HashSet<String>>,
     constrained: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> Option<(usize, RawRegionState)> {
     match state {
         RawRegionState::Outside => advance_outside(slice),
-        RawRegionState::InThinking => find_earliest_literal(slice, THINK_CLOSES)
+        RawRegionState::InThinking => find_earliest_literal(slice, thinking_closers.literals())
             .map(|(p, len)| (p + len, RawRegionState::Outside)),
         RawRegionState::InContent => find_earliest_literal(slice, CONTENT_CLOSES)
             .map(|(p, len)| (p + len, RawRegionState::Outside)),
@@ -1515,6 +1806,7 @@ fn scan_beam_regions(
     output: &str,
     json_keys: &HashMap<String, HashSet<String>>,
     constrained: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> RawRegionScan {
     let tail = beam_assistant_tail(prefix);
     let mut text = String::with_capacity(tail.len() + output.len());
@@ -1525,9 +1817,13 @@ fn scan_beam_regions(
     let mut content_opened = false;
     let mut reasoning_closed = false;
     while pos < text.len() {
-        let Some((advance, next_state)) =
-            advance_region_state(&state, &text[pos..], json_keys, constrained)
-        else {
+        let Some((advance, next_state)) = advance_region_state(
+            &state,
+            &text[pos..],
+            json_keys,
+            constrained,
+            thinking_closers,
+        ) else {
             break;
         };
         if matches!(next_state, RawRegionState::InContent) {
@@ -1562,12 +1858,13 @@ pub(crate) fn beam_assistant_tail(prefix: &str) -> &str {
     }
 }
 
-pub(crate) fn beam_prefix_region_state_with_keys(
+pub(crate) fn beam_prefix_region_state_with_keys_and_closers(
     prefix: &str,
     json_keys: &HashMap<String, HashSet<String>>,
     constrained: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> BeamPrefixState {
-    let scan = scan_beam_regions(prefix, "", json_keys, constrained);
+    let scan = scan_beam_regions(prefix, "", json_keys, constrained, thinking_closers);
     match scan.state {
         RawRegionState::InContent => BeamPrefixState::InContent,
         RawRegionState::InThinking => BeamPrefixState::InThinking,
@@ -1584,27 +1881,33 @@ fn beam_json_output_started(
     output: &str,
     tools: &[Value],
     constrained: bool,
+    thinking_closers: BeamThinkingClosers,
 ) -> bool {
     let json_keys = if constrained {
         beam_json_param_keys(tools)
     } else {
         HashMap::new()
     };
-    scan_beam_regions(prefix, output, &json_keys, constrained).content_opened
+    scan_beam_regions(prefix, output, &json_keys, constrained, thinking_closers).content_opened
 }
 
-fn beam_reasoning_closed(prefix: &str, output: &str) -> bool {
+fn beam_reasoning_closed(
+    prefix: &str,
+    output: &str,
+    thinking_closers: BeamThinkingClosers,
+) -> bool {
     let empty = HashMap::new();
-    scan_beam_regions(prefix, output, &empty, false).reasoning_closed
+    scan_beam_regions(prefix, output, &empty, false, thinking_closers).reasoning_closed
 }
 
 fn beam_raw_open_tool_call_closer(
     prefix: &str,
     output: &str,
     tools: &[Value],
+    thinking_closers: BeamThinkingClosers,
 ) -> Option<&'static str> {
     let json_keys = beam_json_param_keys(tools);
-    let scan = scan_beam_regions(prefix, output, &json_keys, true);
+    let scan = scan_beam_regions(prefix, output, &json_keys, true, thinking_closers);
     match scan.state {
         RawRegionState::InToolCall { .. }
             if closer_prefix_at_eof(&scan.tail, TOOL_CLOSES).is_none() =>
@@ -1623,6 +1926,7 @@ pub struct BeamStopSettlementConfig {
     pub call_token_id: Option<i64>,
     pub caller_stop_token_ids: Vec<i64>,
     pub prompt_prefix: String,
+    pub thinking_closers: BeamThinkingClosers,
 }
 
 pub(crate) fn beam_holds_calls(
@@ -1665,9 +1969,12 @@ fn settle_tool_grammar_stop(
         return None;
     }
     if !is_call_closer {
-        if let Some(closer) =
-            beam_raw_open_tool_call_closer(&config.prompt_prefix, full_raw_output, tools)
-        {
+        if let Some(closer) = beam_raw_open_tool_call_closer(
+            &config.prompt_prefix,
+            full_raw_output,
+            tools,
+            config.thinking_closers,
+        ) {
             text.push_str(closer);
         }
         return None;
@@ -1676,7 +1983,13 @@ fn settle_tool_grammar_stop(
         full_raw_output
             .strip_suffix(BEAM_TOOL_CLOSE_TOKEN)
             .is_some_and(|without| {
-                beam_raw_open_tool_call_closer(&config.prompt_prefix, without, tools).is_none()
+                beam_raw_open_tool_call_closer(
+                    &config.prompt_prefix,
+                    without,
+                    tools,
+                    config.thinking_closers,
+                )
+                .is_none()
             }),
     )
 }
@@ -1693,10 +2006,13 @@ fn should_trim_non_tool_stop(
             full_raw_output,
             tools,
             config.holds_calls(),
+            config.thinking_closers,
         ),
-        BeamGrammarStart::AfterReasoning => {
-            beam_reasoning_closed(&config.prompt_prefix, full_raw_output)
-        }
+        BeamGrammarStart::AfterReasoning => beam_reasoning_closed(
+            &config.prompt_prefix,
+            full_raw_output,
+            config.thinking_closers,
+        ),
         BeamGrammarStart::FromStart => true,
     }
 }

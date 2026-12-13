@@ -20,7 +20,9 @@ use sglang_processor::dynamo_protocols::types::{
     CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
     FinishReason as OpenAIFinishReason,
 };
-use sglang_processor::{ReasoningOptions, dynamo_tool_choice};
+use sglang_processor::{
+    BeamReasoningOptions, BeamThinkingClosers, ReasoningOptions, dynamo_tool_choice,
+};
 use tonic::{Code, Status};
 
 use super::core::{CoreError, ReceivedAs};
@@ -43,6 +45,7 @@ pub(crate) struct Anthropic<'a> {
     pub(crate) core: &'a CoreHandle,
     pub(crate) chat_formatter: Option<&'a ChatFormatter>,
     pub(crate) server_args: &'a ServerArgs,
+    pub(crate) beam_thinking_closers: BeamThinkingClosers,
 }
 
 /// A failure in Anthropic terms: the HTTP status, the documented
@@ -719,6 +722,10 @@ impl Anthropic<'_> {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
                     force_reasoning: starts_in_reasoning.then_some(true),
+                    beam: BeamReasoningOptions {
+                        thinking_closers: self.beam_thinking_closers,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -1306,6 +1313,7 @@ mod tests {
             core: Box::leak(Box::new(core_handle())),
             chat_formatter: None,
             server_args,
+            beam_thinking_closers: Default::default(),
         }
     }
 

@@ -241,6 +241,15 @@ impl TokenizerRegistry {
             // Read from the chat formatter below.
             ..ChatModel::default()
         };
+        if let Ok(Some(config)) = files.json("tokenizer_config.json") {
+            match sglang_processor::validate_beam_response_template_json(&config) {
+                Ok(info) => {
+                    me.chat_model.beam_thinking_closers = info.thinking_closers;
+                    me.chat_model.beam_tools_unsupported = !info.has_tool_calls;
+                }
+                Err(_) => me.chat_model.beam_template_unsupported = true,
+            }
+        }
         me.inner.insert(m.id.clone(), t);
         me.stats = stats;
         me.prompt_affixes = adapter::prompt_affixes(tokenizer_path, &files)

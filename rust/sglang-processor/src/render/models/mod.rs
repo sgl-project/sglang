@@ -8,9 +8,10 @@ mod kimi_k3;
 mod minimax_m3;
 mod pydantic_dump;
 mod qwen38;
-mod schema_types;
 mod step3p5;
 mod template_context;
+
+use crate::schema_types;
 
 pub(super) use self::beam::{is_beam, render as render_beam};
 pub use self::deepseek_v4::DeepSeekTokenizer;
@@ -28,8 +29,9 @@ pub(super) use self::minimax_m3::{
     is_minimax_m3, prints_arguments_as_xml, render as render_minimax_m3,
 };
 pub use self::pydantic_dump::continues_final_message;
+#[cfg(feature = "openai")]
 pub(crate) use self::pydantic_dump::pydantic_bool;
-pub(super) use self::pydantic_dump::{function_dump, parse_tool_arguments, split_continuation};
+pub(super) use self::pydantic_dump::{parse_tool_arguments, split_continuation, tool_model_dump};
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
     takes_content_parts,

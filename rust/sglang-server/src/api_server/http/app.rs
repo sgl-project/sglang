@@ -15,12 +15,76 @@ use super::{
 use crate::HttpLayer;
 use crate::api_server::core::{DrainEnd, FLUSH_INTERVAL};
 use crate::api_server::disaggregation::bootstrap as pd_bootstrap;
-use crate::api_server::handlers::{CoreHandle, HiCacheManager, VlmWarmup, VlmWarmupPrompt};
+use crate::api_server::handlers::{
+    BeamTemplateSupport, CoreHandle, HiCacheManager, VlmWarmup, VlmWarmupPrompt,
+};
 use crate::api_server::log;
 use crate::message::config::ServerArgs;
 use crate::message::multimodal::MmItem;
 use crate::message::request::GenerationPolicy;
 use crate::utils::environ;
+
+const MAX_SCHEMA_CACHE_ENTRIES: usize = 1024;
+
+type SchemaValidatorFn = dyn Fn(&str) -> Result<bool, String> + Send + Sync;
+
+/// Per-server tool-schema validator backed by Python's `Draft202012Validator`,
+/// with a bounded `blake3` digest cache so repeated schemas skip the GIL and
+/// blocking pool while never caching internal validator failures.
+pub(crate) struct SchemaValidator {
+    check: Box<SchemaValidatorFn>,
+    cache: std::sync::Mutex<std::collections::HashMap<[u8; 32], bool>>,
+}
+
+impl std::fmt::Debug for SchemaValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaValidator").finish_non_exhaustive()
+    }
+}
+
+impl SchemaValidator {
+    pub(crate) fn new(
+        check: impl Fn(&str) -> Result<bool, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            check: Box::new(check),
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn check_cached(&self, schema: &serde_json::Value) -> Option<bool> {
+        let raw = serde_json::to_string(schema).ok()?;
+        let digest = *blake3::hash(raw.as_bytes()).as_bytes();
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&digest)
+            .copied()
+    }
+
+    pub(crate) fn validate_blocking(&self, schema: &serde_json::Value) -> Result<bool, String> {
+        let Ok(raw) = serde_json::to_string(schema) else {
+            return Ok(false);
+        };
+        let digest = *blake3::hash(raw.as_bytes()).as_bytes();
+        if let Some(valid) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&digest)
+            .copied()
+        {
+            return Ok(valid);
+        }
+        let valid = (self.check)(&raw)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_SCHEMA_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(digest, valid);
+        Ok(valid)
+    }
+}
 
 /// HTTP adapter state: the shared core capability, immutable server
 /// configuration needed for HTTP request preparation, and the chat formatter.
@@ -37,6 +101,36 @@ pub(super) struct AppState {
     pub(super) generate_hook: Option<Arc<dyn GenerateHook>>,
     /// The processor's chat layer, tried before the Dynamo-typed chat handler.
     pub(super) openai_chat: Option<openai::OpenAiChat>,
+    pub(super) schema_validator: Option<Arc<SchemaValidator>>,
+    pub(super) beam_thinking_closers: BeamTemplateSupport,
+}
+
+impl AppState {
+    pub(super) fn beam_thinking_closers(&self) -> sglang_processor::BeamThinkingClosers {
+        self.beam_thinking_closers.closers()
+    }
+    pub(super) fn check_tool_schema_cached(&self, schema: &serde_json::Value) -> Option<bool> {
+        if sglang_processor::schema_is_server_fast_path(schema) {
+            return Some(true);
+        }
+        match &self.schema_validator {
+            Some(validator) => validator.check_cached(schema),
+            None => Some(sglang_processor::is_valid_tool_schema(schema)),
+        }
+    }
+
+    pub(super) fn validate_tool_schema_blocking(
+        &self,
+        schema: &serde_json::Value,
+    ) -> Result<bool, String> {
+        if sglang_processor::schema_is_server_fast_path(schema) {
+            return Ok(true);
+        }
+        match &self.schema_validator {
+            Some(validator) => validator.validate_blocking(schema),
+            None => Ok(sglang_processor::is_valid_tool_schema(schema)),
+        }
+    }
 }
 
 /// Every listener warms its own rank, as Python's `_execute_server_warmup`
@@ -169,6 +263,8 @@ pub async fn serve(
     startup_failure: flume::Sender<String>,
     hicache_manager: Arc<HiCacheManager>,
     tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+    schema_validator: Option<Arc<SchemaValidator>>,
+    beam_thinking_closers: BeamTemplateSupport,
 ) {
     let chat_formatter = openai::load_chat_support(&server_args);
     let drain = core.clone();
@@ -178,7 +274,14 @@ pub async fn serve(
         .as_ref()
         .filter(|formatter| !matches!(formatter, openai::ChatFormatter::Legacy(_)))
         .zip(tokenizer)
-        .map(|(formatter, tokenizer)| openai::OpenAiChat::new(&server_args, formatter, tokenizer));
+        .map(|(formatter, tokenizer)| {
+            openai::OpenAiChat::new(
+                &server_args,
+                formatter,
+                tokenizer,
+                beam_thinking_closers.closers(),
+            )
+        });
     let generation_policy = GenerationPolicy::from(server_args.as_ref());
     let state = Arc::new(AppState {
         core,
@@ -187,6 +290,8 @@ pub async fn serve(
         chat_formatter,
         generate_hook,
         openai_chat,
+        schema_validator,
+        beam_thinking_closers,
     });
     // Cancelled with the api runtime on shutdown.
     tokio::spawn(startup_warmup(
