@@ -408,7 +408,9 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
 
     def test_triton_fused_accept_matches_scatter_and_cuda_graph_replay(self):
         steps, nrows = 4, 5
-        layers, init, _, _, rounds = self._make_case(4, 2, 4, -5.0)
+        layers, init, _, _, rounds = self._make_case(
+            batch_size=4, heads=2, v_heads=4, lower_bound=-5.0
+        )
         r0 = torch.tensor([2, 1, 3, 0], device="cuda", dtype=torch.int64)
         s0 = torch.tensor([5, 4, 2, -1], device="cuda", dtype=torch.int32)
         r1 = torch.tensor([3, 2, 1, 0], device="cuda", dtype=torch.int64)
@@ -418,7 +420,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
 
         def mk(fused_accept):
             b, h, s = self._make_backend(
-                init, s0, steps, False, False, scratch_rows=nrows
+                init, s0, steps, fused=False, ring=False, scratch_rows=nrows
             )
             b.req_to_token_pool = SimpleNamespace(
                 size=nrows - 1, get_mamba_indices=lambda i: mp.index_select(0, i)
