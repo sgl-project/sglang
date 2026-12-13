@@ -985,6 +985,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # At host pool creation, measure which SMs share a die's host-read limit and
+    # spread the CTAs of the TMA transfer over the dies (B200: 37 -> 52 GB/s on 1 KiB rows).
+    SGLANG_HICACHE_TMA_DIE_PLACEMENT = EnvBool(False)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
