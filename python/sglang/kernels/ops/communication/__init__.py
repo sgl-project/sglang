@@ -141,3 +141,15 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+# Dim-0 all-gather of the TP group: one-shot pushes into symmetric memory, raw bytes.
+register_kernel(
+    KernelSpec(
+        op="communication.push_all_gather",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.push_all_gather:push_all_gather",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
+    )
+)

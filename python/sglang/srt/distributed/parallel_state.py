@@ -347,6 +347,7 @@ class GroupCoordinator:
     pynccl_comm: Optional[Any]  # PyNccl communicator
     ca_comm: Optional[Any]  # Custom allreduce communicator
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
+    push_all_gather: Optional[Any]  # dim-0 all-gather over symmetric memory
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
 
     def __init__(
@@ -367,6 +368,7 @@ class GroupCoordinator:
         rank_offset: int = 0,
         max_world_size: Optional[int] = None,
         use_quick_allreduce: Optional[bool] = None,
+        use_push_all_gather: bool = False,
     ):
         # Set group info
         group_name = group_name or "anonymous"
@@ -490,6 +492,9 @@ class GroupCoordinator:
         from sglang.srt.distributed.device_communicators.custom_all_reduce import (
             dispatch_custom_allreduce,
         )
+        from sglang.srt.distributed.device_communicators.push_all_gather import (
+            PushAllGather,
+        )
         from sglang.srt.distributed.device_communicators.pymscclpp import (
             PyMscclppCommunicator,
         )
@@ -587,6 +592,17 @@ class GroupCoordinator:
                     logger.warning(f"Failed to initialize QuickAllReduce: {e}")
         elif self.world_size > 1 and is_hip():
             logger.info("[AR] All-reduce call path: NCCL (custom AR disabled)")
+
+        self.push_all_gather: Optional[PushAllGather] = None
+        if use_push_all_gather and self.world_size > 1:
+            self.push_all_gather = PushAllGather.create(
+                group=self.cpu_group,
+                device=self.device,
+                rank=self.rank_in_group,
+                world_size=self.world_size,
+                backend=str(torch_distributed_backend),
+                group_name=self.unique_name,
+            )
 
         self.torch_symm_mem_comm: Optional[TorchSymmMemCommunicator] = None
         if self.use_torch_symm_mem_all_reduce and self.world_size > 1:
@@ -1388,6 +1404,23 @@ class GroupCoordinator:
             reg_reduce_scatterv(output, input_, sizes, self.unique_name)
         return output
 
+    def uses_push_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> bool:
+        """Whether ``all_gather_into_tensor(output, input)`` on this group runs the
+        push all-gather kernel rather than NCCL.
+
+        The kernel exists only on the TP group, on SM100-family CUDA GPUs with 4, 8
+        or 16 ranks that can share symmetric memory, unless
+        ``SGLANG_DISABLE_PUSH_ALL_GATHER=1``; it then takes contiguous, 16-byte
+        aligned dim-0 gathers whose per-rank bytes are a multiple of 16 and whose
+        output is at most 32 MB. The answer depends on these properties only, so
+        it is the same on every rank and stays valid inside a CUDA graph. Callers
+        that capture a collective in a graph of their own can use it to know the
+        kernel that serves them; the result is bitwise the same either way.
+        """
+        return self.push_all_gather is not None and self.push_all_gather.fits(
+            output, input
+        )
+
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
         # Set SGLANG_USE_AITER_AG=0 to disable both.
@@ -1422,6 +1455,10 @@ class GroupCoordinator:
             else:
                 ca_comm.all_gather_unreg(input, out=output, dim=0)
                 return
+
+        if self.uses_push_all_gather(output, input):
+            self.push_all_gather.all_gather_into_tensor(output, input)
+            return
 
         pymscclpp_comm = self.pymscclpp_comm
         if pymscclpp_comm is not None and pymscclpp_comm.should_mscclpp_allgather(
@@ -2242,6 +2279,9 @@ class GroupCoordinator:
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
+        if self.push_all_gather is not None:
+            self.push_all_gather.close()  # collective on cpu_group
+            self.push_all_gather = None
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
@@ -2329,6 +2369,7 @@ def init_model_parallel_group(
     recovered_rank: bool = False,
     rank_offset: int = 0,
     max_world_size: Optional[int] = None,
+    use_push_all_gather: bool = False,
 ) -> GroupCoordinator:
     if use_custom_allreduce is None:
         use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
@@ -2358,6 +2399,7 @@ def init_model_parallel_group(
         recovered_rank=recovered_rank,
         rank_offset=rank_offset,
         max_world_size=max_world_size,
+        use_push_all_gather=use_push_all_gather,
     )
 
 
@@ -2858,6 +2900,7 @@ def initialize_model_parallel(
         recovered_rank=recovered_rank,
         rank_offset=rank_offset,
         max_world_size=max_world_size,
+        use_push_all_gather=True,
     )
 
     # Build decode context-parallel groups inside each TP group only when DCP is enabled.
