@@ -58,6 +58,9 @@ NATIVE_EFFORT_FIELDS: dict[str, str] = {
     "responses": "reasoning",
     "messages": "output_config",
 }
+# recipe names a namespace member with this separator, in its declaration and in
+# the call the model writes: `crm` / `lookup` is called as `crm::lookup`.
+NAMESPACE_MEMBER_SEPARATOR = "::"
 
 
 class DeepSeekRecipeChatEncodingAdapter:
@@ -119,6 +122,11 @@ class DeepSeekRecipeChatEncodingAdapter:
     @property
     def native_encoder(self) -> Optional[DeepSeekRecipeChatEncodingAdapter]:
         return self if self._spec == NATIVE_TOOL_LOADING_SPEC else None
+
+    def namespace_call_name(self, namespace: str, name: str) -> str:
+        """A member's call name, which a replayed call must reuse: the history
+        renders through recipe's own form, where the model called it that way."""
+        return f"{namespace}{NAMESPACE_MEMBER_SEPARATOR}{name}"
 
     def encode_messages(
         self,

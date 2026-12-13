@@ -10,7 +10,15 @@ import logging
 import time
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Optional,
+    Union,
+)
 
 import jinja2
 import meteorjson
@@ -1651,13 +1659,10 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _can_emit_tool_calls(
         self, request: ResponsesRequest, chat_tools: list[Tool]
     ) -> bool:
-        """Whether the response can report a call at all: under `none`, or with an
-        empty callable set, every message is the final answer, so holding the
-        stream to label its phase only delays the client."""
-        if request.effective_tool_choice() == "none":
-            return False
-        loaded = request._tool_state.chat_tools
-        if loaded is not None and not loaded:
+        """Whether the response can report a call at all: with nothing callable,
+        or under `none`, every message is the final answer, so holding the stream
+        to label its phase only delays the client."""
+        if not chat_tools or request.effective_tool_choice() == "none":
             return False
         return self._tool_call_parsing_enabled(
             request, chat_tools
@@ -2002,6 +2007,18 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool.type == TOOL_SEARCH for tool in request.tools
         )
 
+    def _namespace_call_namer(self) -> Optional[Callable[[str, str], str]]:
+        """How this model names a namespace member in a call the history replays:
+        Muse's dotted form, a native encoder's own name, or the flat joined name a
+        generic renderer is offered."""
+        if self.tool_call_parser == "muse":
+            return lambda namespace, name: f"{namespace}.{name}"
+        adapter = self._encoding_adapter
+        encoder = adapter.native_encoder if adapter is not None else None
+        if encoder is not None:
+            return encoder.namespace_call_name
+        return flat_namespace_tool_name
+
     def _response_tools_to_chat_tools(self, request: ResponsesRequest) -> list[Tool]:
         if request._tool_state.chat_tools is not None:
             return list(request._tool_state.chat_tools)
@@ -2191,28 +2208,22 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     @staticmethod
     def _replayed_tool_name(
-        message: dict, tool_call_parser: Optional[str], flatten_namespace_names: bool
+        message: dict, namespace_call_name: Optional[Callable[[str, str], str]]
     ) -> Any:
-        """The name a namespaced call is replayed under: Muse's dotted form, the
-        flat name a generic renderer was offered, or the public name, which a
-        native renderer maps to its own wire form."""
+        """The name a namespaced call is replayed under, as this model declares and
+        parses that member; a call without a namespace keeps its own name."""
         name = message.get("name")
         namespace = message.get("namespace")
-        if not namespace:
+        if not namespace or namespace_call_name is None:
             return name
-        if tool_call_parser == "muse":
-            return f"{namespace}.{name}"
-        if flatten_namespace_names:
-            return flat_namespace_tool_name(namespace, name)
-        return name
+        return namespace_call_name(namespace, name)
 
     @classmethod
     def _normalize_response_message_for_chat(
         cls,
         message: Any,
         *,
-        tool_call_parser: Optional[str] = None,
-        flatten_namespace_names: bool = False,
+        namespace_call_name: Optional[Callable[[str, str], str]] = None,
         keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
@@ -2248,15 +2259,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw = meteorjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
-            name = cls._replayed_tool_name(
-                message, tool_call_parser, flatten_namespace_names
-            )
+            name = cls._replayed_tool_name(message, namespace_call_name)
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
             # Replay through the same single-string shim the tool was offered as.
-            name = cls._replayed_tool_name(
-                message, tool_call_parser, flatten_namespace_names
-            )
+            name = cls._replayed_tool_name(message, namespace_call_name)
             return cls._chat_tool_call_message(
                 message,
                 name,
@@ -2415,6 +2422,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         explicit_system_ids: set[int] = set()
+        namespace_call_name = self._namespace_call_namer()
         for input_item in self._response_input_history(request):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
@@ -2425,10 +2433,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             normalized = self._normalize_response_message_for_chat(
                 input_item,
-                tool_call_parser=self.tool_call_parser,
-                # A native renderer declares namespace members in its own wire
-                # form, so only a generic one is offered the flat joined name.
-                flatten_namespace_names=not self.native_tool_loading,
+                namespace_call_name=namespace_call_name,
                 keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
@@ -2453,28 +2458,51 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return [{"type": "text", "text": content}]
             return []
 
+        def _is_text_part(part: Any) -> bool:
+            return isinstance(part, dict) and part.get("type") == "text"
+
+        def _join_parts(first: list, second: list) -> list:
+            """Concatenate two chat part lists. A template renders adjacent text
+            parts with nothing between them, so a text boundary keeps its blank
+            line inside one part rather than relying on how parts are joined."""
+            if not first or not second:
+                return first + second
+            joined = [*first]
+            head, *tail = second
+            if _is_text_part(joined[-1]) and _is_text_part(head):
+                joined[-1] = {
+                    "type": "text",
+                    "text": f"{joined[-1]['text']}\n\n{head['text']}",
+                }
+            else:
+                joined.append(head)
+            return [*joined, *tail]
+
         def _merge_user_contents(first: Any, second: Any) -> Any:
-            if first is None or first == "":
+            if not first:
                 return second
-            if second is None or second == "":
+            if not second:
                 return first
             if isinstance(first, str) and isinstance(second, str):
                 return f"{first}\n\n{second}"
-            return _as_parts(first) + _as_parts(second)
+            return _join_parts(_as_parts(first), _as_parts(second))
 
         def _append_user_message(instructions: Any, user_content: Any) -> Any:
             """Fold the user message after an instruction block, marked so the two
             still read as separate parts of one turn."""
-            if instructions is None or instructions == "":
+            if not instructions:
                 return user_content
-            if user_content is None or user_content == "":
+            if not user_content:
                 return instructions
             if isinstance(instructions, str) and isinstance(user_content, str):
                 return f"{instructions}\n\n{USER_MESSAGE_LABEL}\n{user_content}"
-            return (
-                _as_parts(instructions)
-                + [{"type": "text", "text": USER_MESSAGE_LABEL}]
-                + _as_parts(user_content)
+            return _join_parts(
+                _as_parts(instructions),
+                _as_parts(
+                    label_instruction_content(
+                        user_content, USER_MESSAGE_LABEL, part_type="text"
+                    )
+                ),
             )
 
         # Most chat templates expect a single leading ``system`` message;
@@ -2486,23 +2514,33 @@ class OpenAIServingResponses(OpenAIServingChat):
         other_msgs: list = []
         pending_instructions: list = []
 
-        def _flush_pending_to_prev_or_new() -> None:
-            if not pending_instructions:
-                return
-            combined = pending_instructions[0]
-            for extra in pending_instructions[1:]:
-                combined = _merge_user_contents(combined, extra)
-            pending_instructions.clear()
+        def _append_to_prev_or_new_user(content: Any, turn: Optional[dict]) -> None:
+            """Place a user turn, folding it into the one before it when that is a
+            user turn too: templates that alternate roles reject two in a row."""
             if (
                 other_msgs
                 and isinstance(other_msgs[-1], dict)
                 and other_msgs[-1].get("role") == "user"
             ):
                 prev = dict(other_msgs[-1])
-                prev["content"] = _merge_user_contents(prev.get("content"), combined)
+                prev["content"] = _merge_user_contents(prev.get("content"), content)
                 other_msgs[-1] = prev
+            elif turn is None:
+                other_msgs.append({"role": "user", "content": content})
             else:
-                other_msgs.append({"role": "user", "content": combined})
+                other_msgs.append({**turn, "content": content})
+
+        def _take_pending() -> Any:
+            combined = pending_instructions[0]
+            for extra in pending_instructions[1:]:
+                combined = _merge_user_contents(combined, extra)
+            pending_instructions.clear()
+            return combined
+
+        def _flush_pending_to_prev_or_new() -> None:
+            if not pending_instructions:
+                return
+            _append_to_prev_or_new_user(_take_pending(), None)
 
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
@@ -2545,16 +2583,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     and isinstance(m, dict)
                     and m.get("role") == "user"
                 ):
-                    combined = pending_instructions[0]
-                    for extra in pending_instructions[1:]:
-                        combined = _merge_user_contents(combined, extra)
-                    pending_instructions.clear()
-                    other_msgs.append(
-                        {
-                            **m,
-                            "content": _append_user_message(combined, m.get("content")),
-                        }
-                    )
+                    content = _append_user_message(_take_pending(), m.get("content"))
+                    _append_to_prev_or_new_user(content, m)
                     continue
                 _flush_pending_to_prev_or_new()
                 other_msgs.append(m)

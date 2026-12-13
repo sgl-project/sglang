@@ -252,6 +252,11 @@ class NativeRequestEncoder(Protocol):
         as a user turn."""
         ...
 
+    def namespace_call_name(self, namespace: str, name: str) -> str:
+        """The name this encoder gives a namespace member, in its declaration and
+        in the call the model writes; a replayed call names it the same way."""
+        ...
+
 
 class ChatEncodingAdapter(Protocol):
     collects_openai_media: bool

@@ -11,12 +11,16 @@ from utils import engine_chunk, event_payloads, make_serving
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
     MessageProcessingResult,
+    RequestResponseMetadata,
     ResponsesRequest,
     ResponseTool,
     ResponseToolState,
     Tool,
 )
-from sglang.srt.entrypoints.openai.responses_tools.beam import flatten_response_tools
+from sglang.srt.entrypoints.openai.responses_tools.beam import (
+    flat_namespace_tool_name,
+    flatten_response_tools,
+)
 from sglang.srt.parser.beam import BeamReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -540,18 +544,22 @@ def test_namespace_fallback_skips_native_and_harmony_and_rejects_deferred():
             "namespace": "crm",
             "arguments": "{}",
         },
-        tool_call_parser="qwen3_coder",
-        flatten_namespace_names=True,
+        namespace_call_name=flat_namespace_tool_name,
     )
     assert replayed["tool_calls"][0]["function"]["name"] == "crm__lookup"
 
 
-def test_native_renderer_keeps_the_public_call_name_on_replay():
-    """A renderer that declares namespace members in its own wire form replays a
-    namespaced call under its public name: ``ns__member`` is the generic fallback's."""
-    serving = make_serving()
-    serving.tool_call_parser = "qwen3_coder"
-    serving._encoding_adapter = Mock(native_encoder=Mock())
+def _replayed_call(name="lookup", namespace="crm"):
+    return {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": name,
+        "namespace": namespace,
+        "arguments": "{}",
+    }
+
+
+def _replayed_name(serving, call):
     messages = serving._construct_input_messages(
         ResponsesRequest(
             model="x",
@@ -564,18 +572,94 @@ def test_native_renderer_keeps_the_public_call_name_on_replay():
                 }
             ],
             input=[
-                {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "lookup",
-                    "namespace": "crm",
-                    "arguments": "{}",
-                },
+                call,
                 {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
             ],
         )
     )
-    assert messages[0]["tool_calls"][0]["function"]["name"] == "lookup"
+    return messages[0]["tool_calls"][0]["function"]["name"]
+
+
+def test_native_renderer_replays_the_member_name_it_declares():
+    """A renderer with a wire form of its own names namespace members itself, so a
+    replay reuses that call name: the model called `crm::lookup`, and a generic
+    `crm__lookup` would stand for a different tool."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    encoder = Mock()
+    encoder.namespace_call_name.side_effect = lambda namespace, name: (
+        f"{namespace}::{name}"
+    )
+    serving._encoding_adapter = Mock(native_encoder=encoder)
+    assert _replayed_name(serving, _replayed_call()) == "crm::lookup"
+
+
+def test_deepseek_recipe_names_members_the_way_it_replays_them():
+    """The dsv41 encoder spells a member `namespace::member`, the name the model
+    writes in a call and the name `test_serving_deepseek_recipe` renders."""
+    from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+        DeepSeekRecipeChatEncodingAdapter,
+    )
+
+    name = DeepSeekRecipeChatEncodingAdapter.namespace_call_name
+    assert name(object(), "crm", "lookup") == "crm::lookup"
+
+
+def _text_streams_before_the_turn_ends(serving, request) -> bool:
+    """Whether a text delta reaches the consumer while the turn is still running:
+    the phase buffer holds text until it knows whether a call follows."""
+
+    async def run():
+        released, seen = asyncio.Event(), []
+
+        async def result_generator():
+            yield engine_chunk("Hello", 1)
+            await released.wait()
+            yield engine_chunk("Hello world", 2, finish=True)
+
+        stream = serving.responses_stream_generator_non_harmony(
+            request,
+            sampling_params={},
+            result_generator=result_generator(),
+            model_name="x",
+            tokenizer=Mock(),
+            request_metadata=RequestResponseMetadata(request_id=request.request_id),
+            require_reasoning=False,
+        )
+        events = stream.__aiter__()
+        while True:
+            try:
+                event = await asyncio.wait_for(events.__anext__(), timeout=10)
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                return False
+            seen.append(event)
+            payload = json.loads(event.split("data: ", 1)[1])
+            if payload.get("type") == "response.output_text.delta":
+                released.set()
+        return any("response.output_text.delta" in event for event in seen)
+
+    return asyncio.run(run())
+
+
+def test_stream_with_tool_choice_none_does_not_buffer_text():
+    """A natively rendered request under tool_choice='none' keeps its parser to drop
+    stray calls, but no call can reach the client, so text must not wait."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    request = ResponsesRequest(
+        model="x", stream=True, store=False, input="Hi", tool_choice="none"
+    )
+    request._tool_state = ResponseToolState(
+        chat_tools=[
+            Tool(
+                type="function",
+                function=Function(name="lookup", parameters={"type": "object"}),
+            )
+        ]
+    )
+    assert _text_streams_before_the_turn_ends(serving, request)
 
 
 def test_stream_skips_the_phase_buffer_when_no_call_can_reach_the_client():

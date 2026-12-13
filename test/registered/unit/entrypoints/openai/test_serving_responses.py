@@ -1663,7 +1663,9 @@ def test_late_system_and_tool_interleaved_instruction_on_non_inline():
 
 def test_late_instruction_and_user_message_keep_their_boundary():
     """A folded turn marks where the user's own words start, in string and multipart
-    content alike, so the instruction is not read as part of the user's request."""
+    content alike, so the instruction is not read as part of the user's request.
+    Multipart keeps one text part: a template renders adjacent parts with nothing
+    between them, so a separate label part would glue the two texts together."""
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
     tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
@@ -1689,10 +1691,42 @@ def test_late_instruction_and_user_message_keep_their_boundary():
         )
     )
     assert merged[-1]["content"] == [
-        {"type": "text", "text": "Developer instructions:\nPrefer short answers"},
-        {"type": "text", "text": "User message:"},
-        {"type": "text", "text": "What changed?"},
+        {
+            "type": "text",
+            "text": "Developer instructions:\nPrefer short answers"
+            "\n\nUser message:\nWhat changed?",
+        }
     ]
+
+
+def test_late_instruction_between_user_messages_keeps_one_user_turn():
+    """A developer update that lands between two user messages folds into one user
+    turn: templates that alternate user/assistant reject two user turns in a row."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Environment context"},
+                {"role": "developer", "content": "New instruction"},
+                {"role": "user", "content": "Question"},
+            ],
+        )
+    )
+    assert [m["role"] for m in merged] == ["system", "user"]
+    assert merged[-1]["content"] == (
+        "Environment context\n\nDeveloper instructions:\nNew instruction"
+        "\n\nUser message:\nQuestion"
+    )
 
 
 def test_late_system_image_keeps_chat_content_parts():
@@ -1728,8 +1762,7 @@ def test_late_system_image_keeps_chat_content_parts():
             "type": "image_url",
             "image_url": {"url": "http://x/y.png", "detail": "auto"},
         },
-        {"type": "text", "text": "User message:"},
-        {"type": "text", "text": "Look"},
+        {"type": "text", "text": "User message:\nLook"},
     ]
     # The rendered request is what /v1/responses validates: an ``input_text`` part
     # here would fail it, and the turn would come back as a 400.
