@@ -1104,8 +1104,9 @@ class Envs:
     SGLANG_CHECKPOINT_STOP_DIR = EnvStr(None)
     # File of module names imported before the stop point, replacing the built-in list.
     SGLANG_CHECKPOINT_STOP_PRELOAD = EnvStr(None)
-    # Set by SGLang itself around the start of a scheduler process.
-    SGLANG_CHECKPOINT_STOP_PENDING = EnvBool(False)
+    # Set by SGLang itself around the start of a process that stops: its role
+    # (scheduler or detokenizer), the prefix of its marker files.
+    SGLANG_CHECKPOINT_STOP_PENDING = EnvStr(None)
 
     # ===================================================================
     # Mooncake store
