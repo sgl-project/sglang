@@ -275,7 +275,14 @@ class WeightChecker:
     def _model_state(self):
         model = self._get_model()
         yield from model.named_parameters()
-        yield from model.named_buffers()
+        ignored_buffers = {
+            module.get_buffer(name)
+            for module in model.modules()
+            for name in getattr(module, "_weight_checker_ignored_buffers", ())
+        }
+        for name, buffer in model.named_buffers():
+            if buffer not in ignored_buffers:
+                yield name, buffer
 
 
 def _hash_tensor(t: torch.Tensor) -> str:

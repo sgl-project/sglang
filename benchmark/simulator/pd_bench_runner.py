@@ -6,11 +6,17 @@ import random
 from dataclasses import asdict, replace
 from itertools import count
 from typing import Optional, Sequence, Union
+from urllib.parse import urlsplit
 
 import numpy as np
 from sglang_simulator.compat import validate_pd_simulation_mode
 from sglang_simulator.dataset import BaseDataset, GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
+from sglang_simulator.simulation.benchmark.routing_policy import (
+    ROUTING_POLICIES,
+    SelectionContext,
+    Worker,
+)
 from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
 from sglang_simulator.simulation.types import RequestStats
@@ -34,48 +40,32 @@ DEFAULT_BOOTSTRAP_PORT = 30500
 _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time")
 
 
-def _router_bindings():
-    try:
-        import sgl_router_policy
-    except ImportError as error:
-        raise ImportError(
-            "PD routing requires sgl-router-policy built from "
-            "this checkout's tools/sglang-simulator/bindings/python."
-        ) from error
-    return sgl_router_policy
-
-
 class _InstancePool:
     """Router-local in-flight counts, released by request completion events."""
 
     def __init__(self, urls: list[str]):
-        self.urls = urls
-        self._loads = [0] * len(urls)
+        self.workers = [Worker(i, url) for i, url in enumerate(urls)]
         self._inflight = []
 
-    def snapshot(self, arrival: float) -> list[tuple[str, int]]:
+    def workers_at(self, arrival: float) -> list[Worker]:
         while self._inflight and self._inflight[0][0] <= arrival:
-            self._loads[heapq.heappop(self._inflight)[1]] -= 1
-        return list(zip(self.urls, self._loads))
+            _, index = heapq.heappop(self._inflight)
+            self.workers[index].active_requests -= 1
+        return self.workers
 
     def dispatched(self, index: int, arrival: float, end: Optional[float]):
         if end is not None:
             if not math.isfinite(end):
                 raise ValueError("Request completion time must be finite")
             if end > arrival:
-                self._loads[index] += 1
+                self.workers[index].active_requests += 1
                 heapq.heappush(self._inflight, (end, index))
 
 
 class PDRouter:
-    """Choose P/D workers with public Rust policies and offline completion loads.
+    """Choose P/D workers with simulator-local policies and offline completion loads."""
 
-    Online capacity admission, cache events and session expiry are not replayed.
-    Decode round_robin/random/load_based are explicit simulator placement choices.
-    """
-
-    POLICIES = ("round_robin", "random", "power_of_two", "load_based")
-    DECODE_POLICIES = POLICIES + ("legacy_host_affinity",)
+    POLICIES = tuple(ROUTING_POLICIES)
 
     def __init__(
         self,
@@ -92,11 +82,11 @@ class PDRouter:
             raise ValueError(f"Unknown connection {connection!r}: http or grpc")
         if prefill_policy not in self.POLICIES:
             raise ValueError(
-                f"Unsupported thin prefill policy: {prefill_policy}; expected {self.POLICIES}"
+                f"Unsupported prefill policy: {prefill_policy}; expected {self.POLICIES}"
             )
-        if decode_policy not in self.DECODE_POLICIES:
+        if decode_policy not in self.POLICIES:
             raise ValueError(
-                f"Unsupported thin decode policy: {decode_policy}; expected {self.DECODE_POLICIES}"
+                f"Unsupported decode policy: {decode_policy}; expected {self.POLICIES}"
             )
         self.prefill_policy = prefill_policy
         self.decode_policy = decode_policy
@@ -105,17 +95,7 @@ class PDRouter:
         self.prefill_urls = list(prefill_urls) if prefill_urls is not None else None
         self.decode_urls = list(decode_urls) if decode_urls is not None else None
         if policy_args:
-            raise ValueError(
-                f"Thin policy binding does not accept policy arguments: {sorted(policy_args)}"
-            )
-        self._new_router()
-
-    def _new_router(self):
-        bindings = _router_bindings()
-        return (
-            bindings.PyPolicy(self.prefill_policy, "prefill"),
-            bindings.PyPolicy(self.decode_policy, "decode"),
-        )
+            raise ValueError(f"Unsupported policy arguments: {sorted(policy_args)}")
 
     @staticmethod
     def _pool(urls, count: int, worker_type: str) -> _InstancePool:
@@ -125,6 +105,12 @@ class PDRouter:
             urls = [f"http://{worker_type}-{index}:30000" for index in range(count)]
         if len(urls) != count:
             raise ValueError(f"{len(urls)} {worker_type} URLs for {count} instances")
+        for url in urls:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError(f"Invalid {worker_type} worker URL: {url!r}")
+            # Reading port also validates its syntax and range.
+            _ = parsed.port
         return _InstancePool(urls)
 
     def assign(
@@ -135,16 +121,17 @@ class PDRouter:
         end_times: Optional[dict] = None,
     ) -> list[tuple[int, int]]:
         """Use fresh policies per round and per-role in-flight loads in arrival order."""
-        p_policy, d_policy = self._new_router()
         prefill = self._pool(self.prefill_urls, num_prefill, "prefill")
         decode = self._pool(self.decode_urls, num_decode, "decode")
         end_times = self.end_times if end_times is None else end_times
         end_times = end_times or {}
-        urls = prefill.urls + decode.urls
+        urls = [worker.url for worker in prefill.workers + decode.workers]
         if len(set(urls)) != len(urls):
             raise ValueError("Duplicate worker URL across PD pools")
         pairs = []
         previous_arrival = 0.0
+        prefill_policy = ROUTING_POLICIES[self.prefill_policy]()
+        decode_policy = ROUTING_POLICIES[self.decode_policy]()
         for req in requests:
             arrival = float(req.custom_params.get("created_time", 0))
             if not math.isfinite(arrival) or arrival < previous_arrival:
@@ -160,15 +147,23 @@ class PDRouter:
                     "Thin policies do not replay routing_prefix or routing_engine_loads"
                 )
             end = end_times.get(req.extra_args.get("rid"))
-            p = p_policy.select_worker(prefill.snapshot(arrival))
-            d = d_policy.select_worker(decode.snapshot(arrival), prefill.urls[p])
+            p = prefill_policy.select(
+                prefill.workers_at(arrival), SelectionContext(req)
+            )
+            if p is None:
+                raise ValueError("No prefill worker selected")
+            d = decode_policy.select(
+                decode.workers_at(arrival), SelectionContext(req, prefill_url=p.url)
+            )
+            if d is None:
+                raise ValueError("No decode worker selected")
             prefill.dispatched(
-                p, arrival, end.get("prefill") if isinstance(end, dict) else end
+                p.index, arrival, end.get("prefill") if isinstance(end, dict) else end
             )
             decode.dispatched(
-                d, arrival, end.get("decode") if isinstance(end, dict) else end
+                d.index, arrival, end.get("decode") if isinstance(end, dict) else end
             )
-            pairs.append((p, d))
+            pairs.append((p.index, d.index))
         return pairs
 
 
@@ -333,6 +328,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             latencies, wait = self._merge_gen_token_latencies(p_stat, d_stat)
             # The prefill pass owns arrival, queueing and cache-hit accounting.
             stat = RequestStats(**p_stat)
+            stat.output_length = d_stat.get("output_length", stat.output_length)
             stat.gen_token_latencies = latencies
             stat.last_event_time = stat.created_time + sum(latencies)
             stat.decode_first_token_wait = wait

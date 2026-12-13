@@ -297,9 +297,6 @@ def maybe_register_debug_tensor_dump_hook(
 
 
 def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
-    """The load settings that decide which loader builds a model and the quant
-    config it builds it with; every LoadConfig a model is built from starts
-    from these."""
     from sglang.srt.configs.modelopt_config import ModelOptConfig
 
     return dict(
