@@ -48,7 +48,7 @@ from sglang.srt.utils.custom_op import direct_register_custom_op
 # Tuple format: (cta_m, cta_n, num_ab_stage, use_2cta); cta_k is fixed at
 # 128. Sorted within each use_2cta block by (cta_m, cta_n, num_ab_stage).
 # Tactic 1 (1-CTA 64×8 stages=8) is the default.
-_TGV_CUTE_EXT_CTA_K: int = 128
+TGV_CUTE_EXT_CTA_K: int = 128
 _TGV_CUTE_EXT_DEFAULT_TACTIC: int = 1
 _TGV_CUTE_EXT_TACTIC_CONFIGS: List[Tuple[int, int, int, bool]] = [
     # 1-CTA configs
@@ -95,7 +95,7 @@ class WorkTileInfo(NamedTuple):
     K_idx_end: cutlass.Int32
 
 
-def _tcgen05_fence(*, before: bool) -> None:
+def tcgen05_fence(*, before: bool) -> None:
     """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
     tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
     llvm.inline_asm(
@@ -121,7 +121,7 @@ class TgvGemmCuteExtKernel:
         acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
         cta_m: int = 64,
         cta_n: int = 8,
-        cta_k: int = _TGV_CUTE_EXT_CTA_K,
+        cta_k: int = TGV_CUTE_EXT_CTA_K,
         num_ab_stage: int = 8,
         use_2cta: bool = False,
         use_pdl: bool = False,
@@ -811,7 +811,7 @@ class TgvGemmCuteExtKernel:
             cute.arch.mbarrier_wait(bar_tmem_dealloc, 0)
         # tcgen05.fence::after_thread_sync: order the dealloc after the tcgen05
         # work handed off through the waits above.
-        _tcgen05_fence(before=False)
+        tcgen05_fence(before=False)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=self.use_2cta)
 
     # ====================================================================
@@ -964,7 +964,7 @@ class TgvGemmCuteExtKernel:
         cute.arch.fence_view_async_tmem_load()
         # tcgen05.fence::before_thread_sync: publish the retired tcgen05.ld to
         # MMA's dealloc across the mbarrier hand-off.
-        _tcgen05_fence(before=True)
+        tcgen05_fence(before=True)
 
         # Phase 1 of bar_tmem_alloc: 128 from this warp + 32 from MMA = 160.
         # MMA's mbarrier_wait(bar_tmem_alloc, 1) clears and it dealloc's.
@@ -1063,7 +1063,7 @@ _TGV_CUTE_EXT_COMPILE_CACHE: dict = {}
 
 
 def _detect_leading_dim(t: torch.Tensor) -> int:
-    """Return the index of the stride-1 dim. Used by ``_to_cute_swap`` so the
+    """Return the index of the stride-1 dim. Used by ``to_cute_swap`` so the
     integration layer auto-adapts to whichever of K-major / MN-major the
     caller hands us. Falls back to the innermost dim if no stride-1 dim
     exists (shouldn't happen for well-formed tensors)."""
@@ -1088,7 +1088,7 @@ def _make_layout_tensor(
     return t.permute(inv_perm)
 
 
-def _make_compile_repr_tensors(
+def make_compile_repr_tensors(
     dtype: torch.dtype,
     c_dtype: torch.dtype,
     has_bias: bool,
@@ -1195,7 +1195,7 @@ def _get_compiled_cute_ext_kernel(
         out_dtype=_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype],
     )
 
-    a_, b_, c_, bias_ = _make_compile_repr_tensors(
+    a_, b_, c_, bias_ = make_compile_repr_tensors(
         dtype,
         c_dtype,
         has_bias,
@@ -1219,7 +1219,7 @@ def _get_compiled_cute_ext_kernel(
 # auto-detects each tensor's stride-1 dim so callers can pass either
 # K-major or MN-major a/b (and either M-contig or N-contig out).
 # =====================================================================
-def _to_cute_swap(
+def to_cute_swap(
     a_pt: torch.Tensor,  # (..., M, K)
     b_pt: torch.Tensor,  # (..., K, N)
     out_pt: torch.Tensor,  # (..., M, N)
@@ -1285,7 +1285,7 @@ def _to_cute_swap(
     return a_, b_, c_, bias_, layout
 
 
-def _resolve_tactic(tactic: int) -> Tuple[int, int, int, bool]:
+def resolve_tactic(tactic: int) -> Tuple[int, int, int, bool]:
     """Return (cta_m, cta_n, num_ab_stage, use_2cta) for the given tactic id."""
     if tactic < 0:
         tactic = _TGV_CUTE_EXT_DEFAULT_TACTIC
@@ -1305,10 +1305,10 @@ def _run_tgv(
     tactic: int,
 ) -> torch.Tensor:
     """Dispatch one TGV GEMM: a (M, K) @ b (K, N) -> out (M, N), bias (N,)."""
-    cta_m, cta_n, num_ab_stage, use_2cta = _resolve_tactic(tactic)
+    cta_m, cta_n, num_ab_stage, use_2cta = resolve_tactic(tactic)
     has_bias = bias is not None
 
-    a_, b_, c_, bias_, (a_leading, b_leading, c_leading) = _to_cute_swap(
+    a_, b_, c_, bias_, (a_leading, b_leading, c_leading) = to_cute_swap(
         a,
         b,
         out,
@@ -1320,7 +1320,7 @@ def _run_tgv(
         c_dtype=out.dtype,
         cta_m=cta_m,
         cta_n=cta_n,
-        cta_k=_TGV_CUTE_EXT_CTA_K,
+        cta_k=TGV_CUTE_EXT_CTA_K,
         num_ab_stage=num_ab_stage,
         use_2cta=use_2cta,
         use_pdl=bool(pdl),
@@ -1357,7 +1357,7 @@ def _grid_ctas(m: int, n: int, cta_m: int, cta_n: int, num_mma_ctas: int) -> int
     return num_mma_ctas * -(n // -cluster_m) * -(m // -cta_n)
 
 
-def _pick_tactic(m: int, n: int, k: int) -> int:
+def pick_tactic(m: int, n: int, k: int) -> int:
     """The tactic a model registered for this m (register_tgv_m_ranges), else
     the first ladder tactic whose grid fits one wave of the SMs."""
     tactic = _model_tgv_tactic(m, n, k)
@@ -1434,7 +1434,7 @@ class TGVMRanges:
                 f"{list(zip(self._m_lo, self._m_hi))}"
             )
         if tactic is not None:
-            _resolve_tactic(tactic)
+            resolve_tactic(tactic)
         self._m_lo.insert(i, m_lo)
         self._m_hi.insert(i, m_hi)
         self._tactic.insert(i, tactic)
@@ -1562,7 +1562,7 @@ def _tgv_bf16_gemm_run(
         # would fail with CUDA_ERROR_INVALID_VALUE.
         return out
     if tactic is None:
-        tactic = _pick_tactic(x.shape[0], weight.shape[0], weight.shape[1])
+        tactic = pick_tactic(x.shape[0], weight.shape[0], weight.shape[1])
     return _run_tgv(x, weight.t(), bias, out, pdl=True, tactic=tactic)
 
 
@@ -1618,7 +1618,7 @@ def _tgv_bf16_gemm_out_run(
         bias,
         out,
         pdl=True,
-        tactic=_pick_tactic(x.shape[0], weight.shape[0], weight.shape[1]),
+        tactic=pick_tactic(x.shape[0], weight.shape[0], weight.shape[1]),
     )
     return None
 
@@ -1664,7 +1664,7 @@ def cutedsl_bf16_gemm(
     tactic: int | None = None,
 ) -> torch.Tensor:
     """out[M, N] = x[M, K] @ weight[N, K].T (+ bias[N]), all bf16, fp32 accum;
-    ``tactic`` (an index into _TGV_CUTE_EXT_TACTIC_CONFIGS) overrides _pick_tactic."""
+    ``tactic`` (an index into _TGV_CUTE_EXT_TACTIC_CONFIGS) overrides pick_tactic."""
     return torch.ops.sglang.cutedsl_tgv_bf16_gemm(x, weight, bias, tactic)
 
 
