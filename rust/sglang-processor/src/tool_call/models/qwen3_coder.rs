@@ -8,9 +8,10 @@
 //! literals stay strings, including those `json.dumps` cannot serialize (sets,
 //! bytes, complex numbers), on which Python fails the whole call.
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use jsonschema::paths::Location;
+use jsonschema::{Registry, ValidationError, error::ValidationErrorKind, paths::Location};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -434,27 +435,172 @@ fn convert_param_value(value: &str, name: &str, config: &ArgumentsConfig<'_>) ->
     }
 }
 
+const ROOT_URI: &str = "urn:sglang:tool-parameters";
+
+// A nested $id makes keyword paths relative to that schema.
+fn keyword_location(root: &Value, keyword: &Value, location: Location) -> Option<Location> {
+    if root
+        .pointer(location.as_str())
+        .is_some_and(|v| std::ptr::eq(v, keyword))
+    {
+        return Some(location);
+    }
+    let mut pending = vec![(root, Location::new())];
+    while let Some((value, path)) = pending.pop() {
+        if std::ptr::eq(value, keyword) {
+            return Some(path);
+        }
+        match value {
+            Value::Array(items) => {
+                pending.extend(items.iter().enumerate().map(|(i, v)| (v, path.join(i))))
+            }
+            Value::Object(fields) => {
+                pending.extend(fields.iter().map(|(k, v)| (v, path.join(k.as_str()))))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn schema_entry(path: &Location) -> Value {
+    const POINTER_FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'~');
+    let fragment = utf8_percent_encode(path.as_str(), POINTER_FRAGMENT);
+    json!({"$ref": format!("{ROOT_URI}#{fragment}")})
+}
+
+fn compile_schema(
+    registry: &Registry<'_>,
+    path: &Location,
+) -> Result<jsonschema::Validator, ValidationError<'static>> {
+    jsonschema::draft202012::options()
+        .offline()
+        .with_registry(registry)
+        .build(&schema_entry(path))
+}
+
 /// Return Python-formatted JSON on a schema match, resolving local refs against `root`.
 fn structured_union_value(value: &str, root: &Value, path: &Location) -> Option<String> {
-    const ROOT_URI: &str = "urn:sglang:tool-parameters";
-    const POINTER_FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'~');
     let decoded = python_json_for_validation(value)?;
-    let registry = jsonschema::Registry::new()
-        .add(ROOT_URI, root)
-        .ok()?
-        .prepare()
-        .ok()?;
-    let fragment = utf8_percent_encode(path.as_str(), POINTER_FRAGMENT);
-    let entry = json!({ "$ref": format!("{ROOT_URI}#{fragment}") });
-    let validator = jsonschema::draft202012::options()
-        .offline()
-        .with_registry(&registry)
-        .build(&entry)
-        .ok()?;
-    if validator.is_valid(decoded.root()) {
+    let registry = || Registry::new().retriever(MissingResource);
+    let schemas = registry().add(ROOT_URI, root).ok()?.prepare().ok()?;
+    let valid = match compile_schema(&schemas, path) {
+        Ok(validator) => validator.is_valid(decoded.root()),
+        Err(err) if matches!(err.kind(), ValidationErrorKind::Referencing(_)) => {
+            let schemas = registry()
+                .add(ROOT_URI, root.clone())
+                .ok()?
+                .prepare()
+                .ok()?;
+            let context = Arc::new(UnionContext {
+                registry: schemas,
+                unresolved: AtomicBool::new(false),
+            });
+            let validator = context.ordered_validator(path, &[]).ok()?;
+            validator.is_valid(decoded.root()) && !context.unresolved.load(Ordering::Relaxed)
+        }
+        Err(_) => false,
+    };
+    if valid {
         python_json_reencode(value)
     } else {
         None
+    }
+}
+
+struct UnionContext {
+    registry: Registry<'static>,
+    unresolved: AtomicBool,
+}
+
+impl UnionContext {
+    /// Defer `anyOf` reference errors until validation reaches the failing branch.
+    fn ordered_validator(
+        self: &Arc<Self>,
+        path: &Location,
+        ancestors: &[Location],
+    ) -> Result<jsonschema::Validator, ValidationError<'static>> {
+        if ancestors.contains(path) {
+            return Err(ValidationError::custom("Recursive unresolved union"));
+        }
+        let mut ancestors = ancestors.to_vec();
+        ancestors.push(path.clone());
+        let context = self.clone();
+        jsonschema::draft202012::options()
+            .offline()
+            .with_registry(&self.registry)
+            .with_keyword("anyOf", move |_, value, location| {
+                let resolver = context
+                    .registry
+                    .resolver(jsonschema::uri::from_str(ROOT_URI)?);
+                let resource = resolver.lookup("")?;
+                let location = keyword_location(resource.contents(), value, location)
+                    .ok_or_else(|| ValidationError::custom("Union outside tool schema"))?;
+                let branches = value
+                    .as_array()
+                    .ok_or_else(|| ValidationError::custom("Expected anyOf array"))?;
+                let validators: Vec<_> = (0..branches.len())
+                    .map_while(|i| {
+                        let path = location.join(i);
+                        match compile_schema(&context.registry, &path) {
+                            Ok(validator) => Some(validator),
+                            Err(err)
+                                if matches!(err.kind(), ValidationErrorKind::Referencing(_)) =>
+                            {
+                                context.ordered_validator(&path, &ancestors).ok()
+                            }
+                            Err(_) => None,
+                        }
+                    })
+                    .collect();
+                let incomplete = (validators.len() < branches.len()).then(|| context.clone());
+                Ok(Box::new(OrderedAnyOf {
+                    validators,
+                    incomplete,
+                }))
+            })
+            .build(&schema_entry(path))
+    }
+}
+
+struct OrderedAnyOf {
+    validators: Vec<jsonschema::Validator>,
+    incomplete: Option<Arc<UnionContext>>,
+}
+
+impl<'i> jsonschema::Keyword<'i> for OrderedAnyOf {
+    fn is_valid(&self, instance: &'i Value) -> bool {
+        if self
+            .validators
+            .iter()
+            .any(|branch| branch.is_valid(instance))
+        {
+            return true;
+        }
+        if let Some(context) = &self.incomplete {
+            context.unresolved.store(true, Ordering::Relaxed);
+        }
+        false
+    }
+
+    fn validate(&self, instance: &'i Value) -> Result<(), ValidationError<'i>> {
+        if self.is_valid(instance) {
+            Ok(())
+        } else {
+            Err(ValidationError::custom("No matching anyOf branch"))
+        }
+    }
+}
+
+/// Leave external references unresolved so local schemas can be indexed offline.
+struct MissingResource;
+
+impl jsonschema::Retrieve for MissingResource {
+    fn retrieve(
+        &self,
+        _: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(json!({"$ref": "#/missing"}))
     }
 }
 

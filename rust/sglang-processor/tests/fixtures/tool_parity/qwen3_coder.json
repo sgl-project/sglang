@@ -136,6 +136,63 @@
           }
         }
       }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "select",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "late_ref": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "#/$defs/Missing"}],
+              "maxProperties": 0
+            },
+            "early_ref": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Missing"}, {"type": "object"}]},
+            "items": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "array",
+                  "items": {"anyOf": [{"type": "object"}, {"$ref": "#/$defs/Missing"}]}
+                }
+              ]
+            },
+            "typed_ref": {
+              "anyOf": [{"type": "string"}, {"type": "array", "$ref": "#/$defs/Missing"}, {"type": "object"}]
+            },
+            "unevaluated": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "#/$defs/Missing"}],
+              "unevaluatedProperties": false
+            },
+            "choice": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Choice"}, {"$ref": "#/$defs/Missing"}]}
+          },
+          "$defs": {
+            "Choice": {
+              "$id": "urn:sglang:test-choice",
+              "required": ["id"],
+              "anyOf": [{"type": "object"}, {"$ref": "#/$defs/Missing"}]
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "external",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "late_ref": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "https://example.invalid/missing"}]
+            },
+            "early_ref": {
+              "anyOf": [{"type": "string"}, {"$ref": "https://example.invalid/missing"}, {"type": "object"}]
+            }
+          }
+        }
+      }
     }
   ],
   "inputs": [
@@ -455,6 +512,21 @@
       "</parameter>", "<parameter=locations>",
       "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
       "</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=select>", "<parameter=late_ref>{}</parameter>",
+      "<parameter=early_ref>{}</parameter>", "<parameter=items>[{},{}]</parameter>",
+      "<parameter=choice>{\"id\":1}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=select>", "<parameter=late_ref>{\"x\":1}</parameter>",
+      "<parameter=items>[{},0]</parameter>", "<parameter=typed_ref>{}</parameter>",
+      "<parameter=unevaluated>{}</parameter>", "<parameter=choice>{}</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=external>", "<parameter=late_ref>{}</parameter>",
+      "<parameter=early_ref>{}</parameter>", "</function></tool_call>"
     ]
   ],
   "cases": [
@@ -2118,6 +2190,69 @@
           ]
         ]
       ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=select>", "<parameter=late_ref>{}</parameter>",
+        "<parameter=early_ref>{}</parameter>", "<parameter=items>[{},{}]</parameter>",
+        "<parameter=choice>{\"id\":1}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "select", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": {}"]]],
+        ["", [[0, null, ", \"early_ref\": \"{}\""]]],
+        ["", [[0, null, ", \"items\": [{}, {}]"]]],
+        ["", [[0, null, ", \"choice\": {\"id\": 1}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "select",
+            "{\"late_ref\": {}, \"early_ref\": \"{}\", \"items\": [{}, {}], \"choice\": {\"id\": 1}}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=select>", "<parameter=late_ref>{\"x\":1}</parameter>",
+        "<parameter=items>[{},0]</parameter>", "<parameter=typed_ref>{}</parameter>",
+        "<parameter=unevaluated>{}</parameter>", "<parameter=choice>{}</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "select", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": \"{\\\"x\\\":1}\""]]],
+        ["", [[0, null, ", \"items\": \"[{},0]\""]]],
+        ["", [[0, null, ", \"typed_ref\": \"{}\""]]],
+        ["", [[0, null, ", \"unevaluated\": \"{}\""]]],
+        ["", [[0, null, ", \"choice\": \"{}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "select",
+            "{\"late_ref\": \"{\\\"x\\\":1}\", \"items\": \"[{},0]\", \"typed_ref\": \"{}\", \"unevaluated\": \"{}\", \"choice\": \"{}\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=external>", "<parameter=late_ref>{}</parameter>",
+        "<parameter=early_ref>{}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "external", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": {}"]]],
+        ["", [[0, null, ", \"early_ref\": \"{}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "external", "{\"late_ref\": {}, \"early_ref\": \"{}\"}"]]]
     }
   ]
 }
