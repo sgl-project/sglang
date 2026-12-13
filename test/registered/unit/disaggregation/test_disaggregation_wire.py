@@ -2,6 +2,7 @@ import concurrent.futures
 import ctypes
 import dataclasses
 import os
+import struct
 import threading
 import typing
 import unittest
@@ -98,6 +99,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mori_stub import mori_stub
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
@@ -3236,6 +3238,183 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 ],
             },
         )
+
+
+class _MoriTestCase(CustomTestCase):
+    """Imports Mori's PD modules, under mori_stub on runners without ``mori``."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori import conn as mori_conn
+        from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+
+        cls.mori_conn = mori_conn
+        cls.mori_legacy = mori_legacy
+
+    def _serve(self, manager, parse, inbox, handle):
+        """Runs Mori's control loop over ``inbox``; returns the errors it logged."""
+        inbox = iter(inbox)
+
+        def recv():
+            msg = next(inbox, None)
+            if msg is None:
+                manager._stopped = True
+            return msg
+
+        manager._stopped = False
+        with self.assertLogs(self.mori_conn.logger, level="ERROR") as logs:
+            manager._serve_control_messages(recv, parse, handle)
+        return logs.records
+
+
+class TestMoriLegacyControlMessages(_MoriTestCase):
+    def _manager(self):
+        manager = object.__new__(self.mori_conn.MoriKVManager)
+        manager.enable_deferred_decode_kv_release = False
+        return manager
+
+    def test_malformed_frames_are_dropped_and_the_listener_keeps_serving(self):
+        """A truncated, misaligned or unknown-tag frame is dropped as a parse
+        error, without a traceback, and the next message is still handled."""
+        mori_legacy = self.mori_legacy
+        transfer = mori_legacy.encode_transfer(
+            room=5,
+            host="127.0.0.1",
+            port=1234,
+            engine_key="decode",
+            kv_indices=np.arange(4, dtype=np.int32),
+            aux_index=0,
+            state_indices=[np.array([1, 2], dtype=np.int32)],
+            required_dst_info_num=1,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        misaligned_transfer = list(transfer)
+        misaligned_transfer[7] = b"\x01"
+        aux = mori_legacy.encode_aux_data(
+            mori_legacy.AuxData(room=5, buffer_index=0, aux_index=1, data=b"row")
+        )
+        register = [
+            mori_legacy.GUARD,
+            b"None",
+            b"127.0.0.1",
+            b"1234",
+            b"engine",
+            b"",
+            b"",
+            b"",
+            b"0",
+            b"1",
+            b"0",
+            b"64",
+        ]
+        manager = self._manager()
+        cases = {
+            "prefill": (
+                manager._parse_prefill_inbound,
+                [
+                    [],
+                    [mori_legacy.GUARD, b"None", b"127.0.0.1"],
+                    register[:5] + [msgspec.msgpack.encode(42)] + register[6:],
+                    register[:5] + [msgspec.msgpack.encode([None])] + register[6:],
+                    register[:7] + [msgspec.msgpack.encode([[42]])] + register[8:],
+                    transfer[:4],
+                    misaligned_transfer,
+                    # Mori has no staging, so the tag is unknown to it.
+                    [legacy.WATERMARK_TAG, b"1", b"2", b"session"],
+                ],
+                [legacy.ABORT_TAG, b"7"],
+                AbortNotification(room=7),
+            ),
+            "decode": (
+                manager._parse_decode_inbound,
+                [
+                    [],
+                    aux[:3],
+                    aux[:4] + [b"\x01"] + aux[5:],
+                    aux[:4] + [struct.pack(">I", 9)] + aux[5:],
+                    [legacy.CHUNK_READY_TAG, b"5", b"0", b"0", b"1", b"writer"],
+                ],
+                [mori_legacy.GUARD, b"7", b"1", b"0", b""],
+                KvStatus(room=7, status=1, prefill_rank=0),
+            ),
+        }
+        fake_engine = SimpleNamespace(unpack=lambda b: SimpleNamespace(key=b.decode()))
+        with patch.object(mori_legacy, "EngineDesc", fake_engine):
+            for name, (parse, bad, good, expected) in cases.items():
+                with self.subTest(name):
+                    handled = []
+                    records = self._serve(manager, parse, [*bad, good], handled.append)
+                    self.assertEqual(handled, [expected])
+                    self.assertEqual(len(records), len(bad))
+                    for record in records:
+                        self.assertIn(
+                            "Dropping a PD control message", record.getMessage()
+                        )
+                        self.assertIsNone(record.exc_info)
+
+    def test_a_failing_handler_does_not_end_the_listener(self):
+        """A handler error, such as a decode the prefill rejects at REGISTER, is
+        logged and the listener still serves the next message."""
+        manager = self._manager()
+        handled = []
+
+        def handle(body):
+            if body.room == 1:
+                raise RuntimeError("rejected")
+            handled.append(body)
+
+        self._serve(
+            manager,
+            manager._parse_prefill_inbound,
+            [[legacy.ABORT_TAG, b"1"], [legacy.ABORT_TAG, b"2"]],
+            handle,
+        )
+        self.assertEqual(handled, [AbortNotification(room=2)])
+
+    def test_import_registration_unpacks_descriptors_and_preserves_none_state(self):
+        """MoriTransport.import_registration unpacks engine and buffer blobs
+        without calling MemoryDesc.unpack on an elided None state buffer."""
+        from sglang.srt.disaggregation.mori import transport as mori_transport
+
+        engine = Mock()
+        engine.get_engine_desc.return_value = SimpleNamespace(key="local")
+        transport = mori_transport.MoriTransport(engine=engine)
+        fake_engine = SimpleNamespace(unpack=lambda b: ("engine", b))
+        fake_mem = SimpleNamespace(unpack=lambda b: ("mem", b))
+        with (
+            patch.object(mori_transport, "EngineDesc", fake_engine),
+            patch.object(mori_transport, "MemoryDesc", fake_mem),
+        ):
+            remote = transport.import_registration(
+                engine_desc=b"peer-engine",
+                descs={"kv": b"kv0", "elided": None},
+            )
+
+        engine.register_remote_engine.assert_called_once_with(
+            ("engine", b"peer-engine")
+        )
+        self.assertEqual(remote.descs, {"kv": ("mem", b"kv0"), "elided": None})
+
+        # Unpack every MemoryDesc before mutating the engine with a remote peer.
+        engine.register_remote_engine.reset_mock()
+        bad_mem = SimpleNamespace(
+            unpack=Mock(side_effect=ValueError("corrupt mem desc"))
+        )
+        with (
+            patch.object(mori_transport, "EngineDesc", fake_engine),
+            patch.object(mori_transport, "MemoryDesc", bad_mem),
+        ):
+            with self.assertRaisesRegex(ValueError, "corrupt mem desc"):
+                transport.import_registration(
+                    engine_desc=b"peer-engine", descs={"kv": b"bad"}
+                )
+        engine.register_remote_engine.assert_not_called()
 
 
 class TestEagleDsaSeedTransfer(CustomTestCase):

@@ -134,7 +134,6 @@ class KVStorage:
         allocator,
         start_layer: int,
         requests=None,
-        scratch=None,
     ):
         self._plan = plan
         self.sized = sized
@@ -144,7 +143,6 @@ class KVStorage:
         self.start_layer = start_layer
         # The request table: rows, who holds each, and the ids they hold.
         self.requests = requests
-        self.scratch = scratch
         # Keyed by request identity (`_lifetime`), never ``rid``: a retry may
         # reuse a ``rid`` while the earlier request is in deferred release.
         # Network transfers in flight, per request, one per send or receive:
@@ -826,10 +824,11 @@ class KVStorage:
         return self._plan.storage_format_tag()
 
     def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
-        """The sub-pools whose entries also hold a fused draft's rows."""
-        return tuple(
-            s.name for s in self._plan.sub_pools if s.spec.draft_region is not None
-        )
+        """The sub-pools whose entries also hold a fused draft's parts, draft-only
+        bands included."""
+        placement = self._plan.fused_draft
+        parts = {} if placement is None else placement.parts
+        return tuple(s.name for s in self._plan.sub_pools if s.name in parts)
 
     def holds_view(self, pool) -> bool:
         """Whether ``pool`` views this storage's own memory."""
