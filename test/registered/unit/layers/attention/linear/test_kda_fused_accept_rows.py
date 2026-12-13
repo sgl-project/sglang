@@ -316,6 +316,9 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
                 kernel=SimpleNamespace(
                     enable_nvidia_megakernel=overrides.get("megakernel", False)
                 ),
+                overlap=SimpleNamespace(
+                    enable_two_batch_overlap=overrides.get("tbo", False)
+                ),
             )
             disagg = SimpleNamespace(
                 disaggregation_mode=overrides.get("mode", "decode"),
@@ -345,6 +348,7 @@ class TestKDAFusedAcceptTritonAndPD(CustomTestCase):
             (triton, {"no_radix": False}, False),
             (triton, {"replayssm": True}, False),
             (triton, {"megakernel": True}, False),
+            (triton, {"tbo": True}, False),
             (triton, {"spec_alg": None}, False),
         ]
         for backend, overrides, expected in cases:

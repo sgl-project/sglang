@@ -725,6 +725,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False  # the ring already owns the verify-round commitment
         if get_exec().kernel.enable_nvidia_megakernel:
             return False  # megakernel hybrid verify rejects fused-accept
+        if get_exec().overlap.enable_two_batch_overlap:
+            return False  # TBO builds separate child backends per microbatch
         disagg = get_disagg()
         if disagg.disaggregation_mode not in ("null", "decode"):
             return False  # prefill must populate `temporal` for PD hand-off

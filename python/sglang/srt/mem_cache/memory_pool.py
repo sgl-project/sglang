@@ -1522,14 +1522,17 @@ class MambaPool:
             conv[:, indices].to("cpu", non_blocking=True)
             for conv in self.mamba_cache.conv
         ]
-        row_idx = int(req_pool_index) if req_pool_index is not None else -1
         if (
             self.accept_count is not None
             and isinstance(self.mamba_cache, MambaPool.SpeculativeState)
             and self.mamba_cache.intermediate_ssm is not None
-            and indices.numel() == 1
-            and 0 < row_idx < self.accept_count.shape[0]
+            and req_pool_index is not None
         ):
+            row_idx = int(req_pool_index)
+            assert indices.numel() == 1 and 0 < row_idx < self.accept_count.shape[0], (
+                f"fused-accept backup expects one live request row, got "
+                f"indices={tuple(indices.shape)}, req_pool_index={row_idx}"
+            )
             ssm = self.mamba_cache.intermediate_ssm
             step = max(0, min(int(self.accept_count[row_idx].item()), ssm.shape[2] - 1))
             row_sel = row_idx if indices.ndim == 0 else slice(row_idx, row_idx + 1)
@@ -5056,16 +5059,13 @@ class HybridLinearKVPool(KVCache):
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)
         # mamba_pool stores PHYSICAL ids; translate the (unified-pool virtual) ids first.
-        if mamba_indices is not None:
-            phys_mamba = self._mamba_translate(mamba_indices)
-            if getattr(self.mamba_pool, "accept_count", None) is not None:
-                mamba_cpu = self.mamba_pool.get_cpu_copy(
-                    phys_mamba, req_pool_index=req_pool_index
-                )
-            else:
-                mamba_cpu = self.mamba_pool.get_cpu_copy(phys_mamba)
-        else:
-            mamba_cpu = None
+        mamba_cpu = (
+            self.mamba_pool.get_cpu_copy(
+                self._mamba_translate(mamba_indices), req_pool_index=req_pool_index
+            )
+            if mamba_indices is not None
+            else None
+        )
         return kv_cpu, mamba_cpu
 
     def load_cpu_copy(
