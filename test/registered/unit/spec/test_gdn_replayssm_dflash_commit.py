@@ -9,7 +9,7 @@ goes through the same ring commit as the generic spec commit.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -206,6 +206,54 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["mamba_track_indices"].tolist(), [140, 141, 142])
         self.assertIs(kwargs["mamba_steps_to_track"], track_steps)
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
+
+
+class TestGDNReplaySSMGenericCommitFold(CustomTestCase):
+    def test_fp32_ring_folds_every_commit_under_mixed_chunk(self):
+        """A mixed step runs a running request's bonus token through the extend
+        kernels, which read `temporal`, not the ring. With mixed chunk on, an
+        fp32 ring must fold every commit so `temporal` is the committed state."""
+        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
+
+        def fold_flag(temporal_dtype, enable_mixed_chunk):
+            target_worker = MagicMock()
+            pool = _gdn_pool()
+            state = _spec_state(temporal_dtype=temporal_dtype)
+            pool.get_speculative_mamba2_params_all_layers = lambda: state
+            router = target_worker.model_runner.token_to_kv_pool.layer_router
+            router.part_view.return_value = pool
+            batch = MagicMock()
+            batch.forward_mode.is_idle.return_value = False
+            batch.req_pool_indices = torch.tensor([17])
+            batch.mamba_track_indices = None
+            with (
+                patch(
+                    "sglang.srt.speculative.spec_utils.mambaish_config",
+                    return_value={"some": "config"},
+                ),
+                patch(
+                    "sglang.srt.speculative.spec_utils.get_schedule",
+                    return_value=SimpleNamespace(enable_mixed_chunk=enable_mixed_chunk),
+                ),
+                patch(_GDN_COMMIT) as commit,
+                patch(f"{_BACKEND}.commit_ple_states_after_verify"),
+            ):
+                commit_mamba_states_after_verify(
+                    target_worker,
+                    batch,
+                    torch.tensor([2], dtype=torch.int32),
+                    torch.tensor([[0, 1, -1]], dtype=torch.int32),
+                    draft_token_num=3,
+                    state_slots=ForwardStateSlots(
+                        torch.tensor([5]), request_units=batch.req_pool_indices
+                    ),
+                )
+            commit.assert_called_once()
+            return commit.call_args.kwargs["fold_every_commit"]
+
+        self.assertTrue(fold_flag(torch.float32, enable_mixed_chunk=True))
+        self.assertFalse(fold_flag(torch.float32, enable_mixed_chunk=False))
+        self.assertTrue(fold_flag(torch.bfloat16, enable_mixed_chunk=False))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

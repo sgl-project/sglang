@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
+    get_schedule,
     get_spec,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
@@ -1200,6 +1201,9 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
+        # A mixed step runs a running request's bonus token through the plain
+        # extend kernels, which read `temporal` and not the ring, so with mixed
+        # chunk on every commit must fold to keep `temporal` exact.
         commit_gdn_replayssm_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
@@ -1210,7 +1214,10 @@ def commit_mamba_states_after_verify(
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
             max_spec_len=draft_token_num,
-            fold_every_commit=spec_state.temporal.dtype != torch.float32,
+            fold_every_commit=(
+                spec_state.temporal.dtype != torch.float32
+                or get_schedule().enable_mixed_chunk
+            ),
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,

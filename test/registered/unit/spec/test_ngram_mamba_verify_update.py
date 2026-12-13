@@ -168,6 +168,10 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
                 return_value=True,
             ),
             patch(
+                "sglang.srt.speculative.spec_utils.get_schedule",
+                return_value=MagicMock(enable_mixed_chunk=False),
+            ),
+            patch(
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
                 "commit_gdn_replayssm_spec"
             ),

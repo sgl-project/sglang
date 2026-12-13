@@ -371,6 +371,11 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     with (
                         patch.object(spec_utils, "mambaish_config", return_value=True),
                         patch.object(spec_utils, "mamba_track_grid", return_value=8),
+                        patch.object(
+                            spec_utils,
+                            "get_schedule",
+                            return_value=SimpleNamespace(enable_mixed_chunk=False),
+                        ),
                         patch(kernel) as commit,
                         patch(
                             "sglang.kernels.ops.attention.linear."
