@@ -186,10 +186,16 @@ class AttentionBackend(ABC):
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        """(success, fail_reason): whether the target verify replay prep may be captured
+        into the metadata glue graph (it reads only runner slots and backend buffers).
+        Decided from the startup configuration."""
+        return False, "the attention backend declares no host-free target verify prep"
+
+    def use_verify_metadata_prepared_ahead(self) -> None:
+        """Called once, before capture, by a target verify runner whose metadata is
+        prepared beside the draft graph (verify_metadata_runner.py). A backend whose
+        verify metadata is all built out of the graph has nothing to change."""
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
