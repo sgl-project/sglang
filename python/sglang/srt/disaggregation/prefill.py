@@ -1394,9 +1394,14 @@ class SchedulerDisaggregationPrefillMixin:
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
-        carries_draft_hidden_states = self.spec_algorithm.carries_draft_hidden_states(
-            self.model_config.hf_config
-        )
+        carries_fn = getattr(self.spec_algorithm, "carries_draft_hidden_states", None)
+        if carries_fn is not None:
+            model_config = getattr(self, "model_config", None)
+            carries_draft_hidden_states = carries_fn(
+                getattr(model_config, "hf_config", None)
+            )
+        else:
+            carries_draft_hidden_states = self.spec_algorithm.is_eagle()
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if (

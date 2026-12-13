@@ -182,7 +182,8 @@ def test_prefill_export_and_decode_import_round_trip():
     # admits them at DIFFERENT request-pool indices ([9, 3]).
     decode_reqs = []
     for i in range(2):
-        *_, output_hidden_states, _, _ = meta.get_buf(i)
+        _, cached_tokens, *_, output_hidden_states, _, _ = meta.get_buf(i)
+        assert cached_tokens[MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() == 1
         decode_reqs.append(
             _make_stub_req(
                 f"req-{i}",
@@ -229,6 +230,55 @@ def test_decode_import_raises_on_missing_state():
     decode_worker = _make_stub_worker(decode_draft, is_pd_prefill=False)
     batch = SimpleNamespace(
         reqs=[_make_stub_req("req-missing", hidden_states_tensor=None)],
+        req_pool_indices=torch.tensor([2], dtype=torch.int64),
+        device=torch.device("cpu"),
+    )
+    with pytest.raises(RuntimeError, match="missing transferred f_rnn state"):
+        decode_worker.import_disagg_prebuilt_state(batch)
+
+
+def test_reused_metadata_slot_without_f_rnn_clears_validity_bit():
+    hidden_size = 8
+    meta = MetadataBuffers(
+        size=2,
+        hidden_size=hidden_size,
+        hidden_states_dtype=torch.bfloat16,
+        max_sampling_mask_tokens=16,
+    )
+    # Request 1 writes f_rnn into slot 0.
+    req1_state = torch.full((hidden_size,), 3.5, dtype=torch.bfloat16)
+    meta.set_buf(
+        _make_stub_req(
+            "req-1", metadata_buffer_index=0, hidden_states_tensor=req1_state
+        )
+    )
+    _, cached_tokens_1, *_, hs_1, _, _ = meta.get_buf(0)
+    assert cached_tokens_1[MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() == 1
+    assert torch.equal(hs_1, req1_state)
+
+    # clear_slot resets the validity bit before reuse.
+    meta.clear_slot(0)
+    assert meta.cached_tokens[0, MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() == 0
+
+    # Request 2 reuses slot 0 without writing hidden_states_tensor; stale bytes
+    # remain in output_hidden_states[0], but the validity bit stays 0 so decode
+    # treats hidden_states_tensor as None and rejects the missing f_rnn.
+    meta.set_buf(
+        _make_stub_req("req-2", metadata_buffer_index=0, hidden_states_tensor=None)
+    )
+    _, cached_tokens_2, *_, hs_2, _, _ = meta.get_buf(0)
+    assert torch.equal(hs_2, req1_state)
+    assert cached_tokens_2[MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() == 0
+
+    decode_draft = _make_stub_draft_model(hidden_size=hidden_size, req_pool_size=8)
+    decode_worker = _make_stub_worker(decode_draft, is_pd_prefill=False)
+    decoded_hs = (
+        hs_2
+        if cached_tokens_2[MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() != 0
+        else None
+    )
+    batch = SimpleNamespace(
+        reqs=[_make_stub_req("req-2", hidden_states_tensor=decoded_hs)],
         req_pool_indices=torch.tensor([2], dtype=torch.int64),
         device=torch.device("cpu"),
     )
