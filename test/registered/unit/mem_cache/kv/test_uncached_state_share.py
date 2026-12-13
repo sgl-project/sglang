@@ -18,6 +18,42 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _plan_128k(*, state, draft_tokens=None):
+    """One FULL layer of 128 KiB a token, page 1, and with ``state`` one 4 MiB
+    state layer; ``draft_tokens`` adds per-request verify scratch."""
+    full = MHAGeometry(
+        head_num=32, head_dim=1024, v_head_dim=1024, kv_cache_dtype=torch.bfloat16
+    )
+    state_kw = {}
+    if state:
+        state_kw = dict(
+            state_layer_ids=(1,),
+            state_geometry=StateGeometry(
+                conv_state_shapes=((1,),),
+                conv_dtype=torch.float32,
+                temporal_state_shape=(1024, 1024),
+                temporal_dtype=torch.float32,
+            ),
+        )
+    return plan_kv_storage(
+        kv_layer_decls(full_layer_ids=(0,), full_geometry=full, **state_kw),
+        page_size=1,
+        speculative_num_draft_tokens=draft_tokens,
+    )
+
+
+def _inputs_128k(budget_bytes, **over):
+    kw = dict(
+        budget_bytes=budget_bytes,
+        context_len=131072,
+        req_to_token_row_width=131072,
+        state_share=0.1,
+        alignment=4096,
+    )
+    kw.update(over)
+    return KVSizingInputs(**kw)
+
+
 class TestUncachedStateShare(CustomTestCase):
     def test_estimated_concurrency_without_a_radix_cache_leaves_full_its_share(self):
         """REGRESSION: without a radix cache the state target was the slots
@@ -121,6 +157,47 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         )
         self.assertGreater(more.max_running_requests, sized.max_running_requests)
         self.assertLess(more.full_tokens, context_len)
+
+    def test_context_longer_than_full_keeps_the_running_cap(self):
+        """REGRESSION: a FULL floor at what one request gets collapsed
+        concurrency to 1 whenever the arena could not hold a whole context:
+        each request's request-table row takes FULL bytes, so no batch above
+        one kept FULL at its one-request size."""
+        for state in (False, True):
+            with self.subTest(state=state):
+                sized = size_plan(_plan_128k(state=state), _inputs_128k(8 << 30))
+                self.assertLess(sized.full_tokens, 131072)
+                self.assertEqual(sized.max_running_requests, 2048)
+
+    def test_token_limit_keeps_the_running_cap(self):
+        """REGRESSION: with --max-total-tokens below the context, the arena is
+        the smallest budget that gives that many FULL tokens, and a FULL floor
+        at one request's share collapsed concurrency to 1 there."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        cap = 32768
+        for state in (False, True):
+            with self.subTest(state=state):
+                plan = _plan_128k(state=state)
+                cfg = object.__new__(KVCacheConfigurator)
+                cfg._unified_plan = plan
+                inp = _inputs_128k(64 << 30, max_total_tokens=cap)
+                budget = cfg._unified_budget_for_full_tokens(inp, cap, None)
+                sized = size_plan(
+                    plan, msgspec.structs.replace(inp, budget_bytes=budget)
+                )
+                self.assertEqual(sized.full_tokens, cap)
+                self.assertEqual(sized.max_running_requests, 2048)
+
+    def test_verify_scratch_keeps_what_the_plan_without_it_serves(self):
+        """With FULL below the context, verify scratch may take FULL only down
+        to what the same plan without scratch serves: concurrency neither
+        collapses to one request nor shrinks FULL below that."""
+        without = size_plan(_plan_128k(state=True), _inputs_128k(8 << 30))
+        inp = _inputs_128k(8 << 30, max_running_requests=48)
+        sized = size_plan(_plan_128k(state=True, draft_tokens=4), inp)
+        self.assertGreater(sized.max_running_requests, 1)
+        self.assertGreaterEqual(sized.full_tokens, without.full_tokens)
 
 
 if __name__ == "__main__":
