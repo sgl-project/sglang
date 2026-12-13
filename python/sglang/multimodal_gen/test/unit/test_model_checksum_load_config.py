@@ -80,11 +80,12 @@ def test_checksum_is_rejected_where_it_cannot_cover_the_load(subfolder):
     pipeline = _pipeline(
         "org/repo", model_checksum="checksums.json", model_subfolder=subfolder
     )
-    pipeline.default_model_subfolder = None if subfolder else "transformer"
+    default = None if subfolder else "transformer"
 
-    with patch(f"{_BASE}.maybe_download_model") as download:
-        with pytest.raises(ValueError, match="--model-checksum does not support"):
-            pipeline._load_config()
+    with patch.object(_Pipeline, "default_model_subfolder", default):
+        with patch(f"{_BASE}.maybe_download_model") as download:
+            with pytest.raises(ValueError, match="--model-checksum does not support"):
+                pipeline._load_config()
     download.assert_not_called()
 
 

@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     StartProfileReq,
     StopProfileReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
     PRIVATE_CACHE_CONTROL,
@@ -149,7 +150,6 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
         await run_async_client_warmup(
             server_args,
             async_scheduler_client.forward,
-            fail_open=server_args.warmup_resolutions is None,
             check_backend=check_backend,
         )
         # A worker can exit after replying, before the periodic monitor runs.
@@ -161,7 +161,7 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
     except Exception as e:
         logger.error("Server warmup failed; aborting startup: %s", e, exc_info=True)
         if not async_scheduler_client.failure_reason:
-            async_scheduler_client.mark_failed(str(e))
+            async_scheduler_client.mark_failed(f"Server warmup failed: {e}")
         warmup_done.set()
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -706,6 +706,9 @@ class _ServingHTTPMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            with request_media_scope():
+                return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
@@ -729,6 +732,7 @@ class _ServingHTTPMiddleware:
             and warmup_done is not None
             and not warmup_done.is_set()
             and scope["path"] not in SERVER_WARMUP_BYPASS_PATHS
+            and not async_scheduler_client.failure_reason
         ):
             await warmup_done.wait()
             backend_failed = bool(async_scheduler_client.failure_reason)
@@ -737,7 +741,7 @@ class _ServingHTTPMiddleware:
                 {"error": "Inference backend unavailable"}, status_code=503
             )
             return await response(scope, receive, send_private)
-        with media_budget():
+        with media_budget(), request_media_scope():
             await self.app(scope, receive, send_private)
 
 
