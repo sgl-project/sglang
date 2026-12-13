@@ -583,7 +583,9 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             index_page_size=64,
             get_index_k_fp4_buffers=lambda lid: (torch.zeros(1), torch.zeros(1)),
         )
-        fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY, input_ids=torch.arange(8)
+        )
         scored_res = torch.full((8, 4), 11, dtype=torch.int32)
         fused_res = torch.full((8, 4), 22, dtype=torch.int32)
         legacy_res = torch.full((8, 4), 33, dtype=torch.int32)
@@ -632,14 +634,23 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 "fp4_paged_mqa_logits",
                 return_value=torch.zeros(8, 256),
             ) as flydsl_spy,
-            patch.object(dsa_indexer_hip, "fp4_decode_scored_topk", return_value=None),
+            patch.object(
+                dsa_indexer_hip, "fp4_decode_scored_topk", return_value=None
+            ) as scored_spy,
             patch.object(dsa_indexer_hip, "fp4_decode_topk", return_value=fused_res),
         ):
+            fb = SimpleNamespace(
+                forward_mode=fb.forward_mode, input_ids=fb.input_ids.clone()
+            )
             out_f = dsa_indexer_hip.fp4_topk_paged(indexer, fb, 0, q, weights, meta)
             self.assertEqual(tuple(out_f.shape), (12, 4))
             self.assertTrue(torch.equal(out_f[:8], fused_res))
             self.assertTrue(torch.all(out_f[8:] == -1))
             flydsl_spy.assert_called_once()
+            query_starts = scored_spy.call_args.args[7]
+            self.assertIs(flydsl_spy.call_args.args[5], query_starts)
+            dsa_indexer_hip.fp4_topk_paged(indexer, fb, 1, q, weights, meta)
+            self.assertIs(flydsl_spy.call_args.args[5], query_starts)
 
         with (
             forward_context(

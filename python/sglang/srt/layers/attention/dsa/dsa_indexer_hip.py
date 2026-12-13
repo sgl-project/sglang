@@ -592,16 +592,15 @@ def _fp4_fixed_table_cols(block_tables: torch.Tensor, *, forward_mode) -> int:
     )
 
 
-def fp4_request_rows(
+def _fp4_request_tables(
     forward_batch,
     layer_id: int,
     block_tables: torch.Tensor,
     q_offset: int,
     next_n: int,
     match_decode_graph_width: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Each request's page-table row (dense, as AITER's row-group logits index it) and
-    the start of its ``next_n`` query rows."""
+) -> torch.Tensor:
+    """AITER's row-group logits require a dense page-table row per request."""
     key = (
         id(forward_batch),
         q_offset,
@@ -627,19 +626,11 @@ def fp4_request_rows(
             padded[:, base.shape[1] :].zero_()
         return padded
 
-    tables = _fp4_request_block_tables.get(
+    return _fp4_request_block_tables.get(
         key=key,
         layer_id=layer_id,
         compute=_build_tables,
     )
-    starts = _fp4_query_starts.get(
-        key=key,
-        layer_id=layer_id,
-        compute=lambda: torch.arange(
-            0, q_offset + 1, next_n, dtype=torch.int32, device=block_tables.device
-        ),
-    )
-    return tables, starts
 
 
 # Rows the gfx950 FP4 decode top-k takes: up to four 8-row verify requests (c1/c4).
@@ -957,6 +948,13 @@ def fp4_topk_paged(
             f"fp4_topk_paged expects uniform rows per request, got q_offset={q_offset}, B={B}"
         )
     next_n = max(q_offset // B if B > 0 else 1, 1)
+    query_starts = _fp4_query_starts.get(
+        key=(id(forward_batch), q_offset, next_n, block_tables.device),
+        layer_id=layer_id,
+        compute=lambda: torch.arange(
+            0, q_offset + 1, next_n, dtype=torch.int32, device=block_tables.device
+        ),
+    )
     buffers = pool.get_index_k_fp4_buffers(layer_id)
     width = block_tables.shape[1] * page_size
     if dcp_size == 1:
@@ -976,13 +974,6 @@ def fp4_topk_paged(
         # Custom scorer accepts strided request_tables directly, avoiding the
         # dense copy that FlyDSL needs.
         strided_tables = block_tables[:q_offset:next_n]
-        query_starts_fast = _fp4_query_starts.get(
-            key=(forward_batch, q_offset, next_n, False),
-            layer_id=layer_id,
-            compute=lambda: torch.arange(
-                0, q_offset + 1, next_n, dtype=torch.int32, device=block_tables.device
-            ),
-        )
         topk_result = fp4_decode_scored_topk(
             indexer,
             forward_batch,
@@ -991,13 +982,13 @@ def fp4_topk_paged(
             w_slice,
             buffers,
             strided_tables,
-            query_starts_fast,
+            query_starts,
             row_ends,
             width,
             out=out_slice,
         )
         if topk_result is None:
-            request_tables, query_starts = fp4_request_rows(
+            request_tables = _fp4_request_tables(
                 forward_batch,
                 layer_id,
                 block_tables,
@@ -1031,7 +1022,7 @@ def fp4_topk_paged(
             return padded_out
         return topk_result
 
-    request_tables, query_starts = fp4_request_rows(
+    request_tables = _fp4_request_tables(
         forward_batch=forward_batch,
         layer_id=layer_id,
         block_tables=block_tables,
