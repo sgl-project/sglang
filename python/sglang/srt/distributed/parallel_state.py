@@ -47,6 +47,7 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.distributed import reduction_policy
 from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
@@ -875,6 +876,7 @@ class GroupCoordinator:
                 return input_
 
         if self._can_use_flashinfer_allreduce(input_):
+            reduction_policy.maybe_record("ar:flashinfer", input_)
             return flashinfer_allreduce(input_, group_name=self.unique_name)
 
         outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
@@ -1153,6 +1155,7 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
+        reduction_policy.maybe_record(f"ar:{outplace_all_reduce_method}", input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
@@ -1175,6 +1178,7 @@ class GroupCoordinator:
         return out
 
     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+        reduction_policy.maybe_record("ar:inplace", input_)
         pynccl_comm = self.get_available_pynccl_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
@@ -1245,6 +1249,23 @@ class GroupCoordinator:
             input.dtype, self.world_size, self.local_size
         ):
             torch.ops.sgl_kernel.shm_reduce_scatter_tensor(output, input, REDUCE_OP_SUM)
+        elif (
+            reduction_policy.nccl_action(
+                "torch.distributed",
+                "reducescatter",
+                input,
+                torch.distributed.ReduceOp.SUM,
+            )
+            == reduction_policy.UPCAST
+        ):
+            # FP32 accumulation (MODELS.md M:182) for an NCCL ring/tree sum.
+            reduction_policy.upcast_outplace(
+                input,
+                output,
+                lambda i32, o32: reduce_scatter_single(
+                    o32, i32, group=self.device_group
+                ),
+            )
         else:
             reduce_scatter_single(output, input, group=self.device_group)
         return output
@@ -2782,6 +2803,9 @@ def init_distributed_environment(
         )
     # Publish WORLD before model-parallel initialization reads its local rank.
     get_parallel().override_permanently(world_group=_WORLD)
+    # FP32 accumulation for every NCCL sum-reduction (SGLANG_REDUCTION_FP32_STRICT,
+    # code version vj) and the start-up "reduction policy: ..." line.
+    reduction_policy.install_and_log()
 
 
 def _use_message_queue_broadcaster() -> bool:

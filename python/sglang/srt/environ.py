@@ -1944,6 +1944,18 @@ class Envs:
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
+    # FP32 accumulation for chip-to-chip sum reductions (MODELS.md M:182; code
+    # version vj; distributed/reduction_policy.py). STRICT (default on): a BF16/
+    # FP16 sum handed to NCCL (pynccl or torch.distributed) either runs NVLS
+    # (NCCL_NVLS_ENABLE=1 and NCCL_ALGO selecting nvls alone for that function,
+    # multimem.ld_reduce .acc::f32) or, with _UPCAST (default on), reduces an FP32
+    # copy; else it raises. NCCL ring/tree sum BF16 per hop (__hadd2). 0 restores
+    # the pre-vj behaviour (non-compliant, logged once per path). Every process
+    # logs "reduction policy: ..." at start-up. _TRACE counts every reduction per
+    # path / dtype / size and logs the table every 30 s.
+    SGLANG_REDUCTION_FP32_STRICT = EnvBool(True)
+    SGLANG_REDUCTION_NCCL_FP32_UPCAST = EnvBool(True)
+    SGLANG_REDUCTION_TRACE = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
