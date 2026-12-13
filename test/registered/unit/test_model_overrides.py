@@ -289,6 +289,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "enable_flashmla_prefill_token_packing",
                     "hicache_host_memory_mode",
                     "hicache_size",
+                    "shared_experts_tp_size",
                 }
             ),
         )
