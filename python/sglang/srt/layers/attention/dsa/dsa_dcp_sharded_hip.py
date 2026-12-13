@@ -11,7 +11,7 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
     _gather_candidates_kernel,
     _pack_candidates_kernel,
-    dcp_global_slots_hip,
+    dcp_global_slots_localized_hip,
     dcp_local_candidates_hip,
     dcp_topk_gather_hip,
     supports_dcp_topk_gather_hip,
@@ -80,26 +80,34 @@ class DcpTopKHip:
         span = self.page_size * world
         global_lens = global_lens.to(torch.int32)
         rows, topk = slots.shape
-        comm = get_active_dcp_ll_comm(parallel.dcp_group)
-        if (
-            out_len.dtype == torch.int32
-            and page_table.dtype == torch.int32
-            and supports_dcp_topk_gather_hip(
-                rows=rows, topk=topk, world=world, comm=comm, device=logits.device
-            )
-        ):
+        if supports_dcp_topk_hip(topk, world) and out_len.dtype == torch.int32:
             scores, positions = dcp_local_candidates_hip(
                 logits, local_lens, world=world, rank=parallel.attn_dcp_rank
             )
-            return dcp_topk_gather_hip(
-                scores=scores,
-                positions=positions,
-                global_lens=global_lens,
-                page_table=page_table,
-                out=slots,
-                out_len=out_len,
+            comm = get_active_dcp_ll_comm(parallel.dcp_group)
+            if page_table.dtype == torch.int32 and supports_dcp_topk_gather_hip(
+                rows=rows, topk=topk, world=world, comm=comm, device=logits.device
+            ):
+                return dcp_topk_gather_hip(
+                    scores=scores,
+                    positions=positions,
+                    global_lens=global_lens,
+                    page_table=page_table,
+                    out=slots,
+                    out_len=out_len,
+                    span=span,
+                    comm=comm,
+                )
+            return dcp_global_slots_localized_hip(
+                parallel.dcp_group.all_gather(scores, dim=0),
+                positions,
+                global_lens,
+                page_table,
+                slots,
+                out_len,
                 span=span,
-                comm=comm,
+                world=world,
+                rank=parallel.attn_dcp_rank,
             )
         dcp_global_topk(logits, local_lens, global_lens, page_table, slots, span)
         return dcp_localize_compact(slots, out_len)[0]
@@ -113,8 +121,7 @@ def dcp_global_topk(
     out: torch.Tensor,
     span: int,
 ) -> torch.Tensor:
-    """``dsa_dcp_sharded.dcp_global_topk`` into ``out`` for non-empty rows; only this
-    rank's slots are set, which is all ``dcp_localize_compact`` keeps.
+    """``dsa_dcp_sharded.dcp_global_topk`` into ``out`` for non-empty rows.
 
     The global top-k is the top-k of the ranks' local top-k candidates, so it selects
     over those (WORLD * topk per row) instead of a context-wide dense buffer."""
@@ -123,22 +130,6 @@ def dcp_global_topk(
     parallel = get_parallel()
     world = parallel.attn_dcp_size
     rows, topk = out.shape
-    if supports_dcp_topk_hip(topk, world):
-        # only the scores travel: every rank selects the same winners from them and
-        # emits its own, which is all dcp_localize_compact keeps
-        scores, positions = dcp_local_candidates_hip(
-            logits, local_lens, world=world, rank=parallel.attn_dcp_rank
-        )
-        return dcp_global_slots_hip(
-            parallel.dcp_group.all_gather(scores, dim=0),
-            positions,
-            global_lens,
-            page_table,
-            out,
-            span=span,
-            world=world,
-            rank=parallel.attn_dcp_rank,
-        )
     candidates = _local_candidates(logits, local_lens, topk)
     # AITER's custom all-gather takes float dtypes only; the int32 (score bits,
     # position) pairs travel bit-exact as float32, else they would go to RCCL.

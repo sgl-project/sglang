@@ -18,8 +18,9 @@ use crate::node::Node;
 use crate::node::{NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx};
 use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
-    IncLockRefResult, InsertParams, InsertResult, LRURefreshPhase, MatchPrefixParams, MatchResult,
-    PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
+    IncLockRefResult, InsertCommitParams, InsertParams, InsertResult, LRURefreshPhase,
+    MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult,
+    UnifiedTreeCore,
 };
 
 /// SWA component driver; owns the SWA device/host value slots.
@@ -595,12 +596,12 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertParams<'_, K>,
+        params: &InsertCommitParams<'_>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
         if let Some(branching_seqlen) = params.swa_branching_seqlen {
-            result.swa_branch_inserted = params.key.atom_len() >= branching_seqlen;
+            result.swa_branch_inserted = params.aligned_key_len >= branching_seqlen;
         }
 
         if !is_new_leaf {

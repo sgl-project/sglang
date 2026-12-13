@@ -31,6 +31,7 @@ from unittest.mock import patch
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -185,7 +186,9 @@ def _mla_draft_bundle(
             mc, num_layers=draft_layers, attn_tp_size=1, dcp_size=dcp_size
         ),
         num_runners=1,
-        ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=dcp_size),
+        ctx=PlacementContext(
+            target_lifetimes=(FullLifetime(), StateLifetime()), dcp_size=dcp_size
+        ),
         store_dtype=torch.float16,
     ).placement
     return build_test_unified_pools(
@@ -644,6 +647,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 ):
                     cache.init_hicache(ServerArgs(model_path="dummy"), params)
                 self.addCleanup(cache.release_host_resources)
+                # Stands in for the scheduler's forward-stream fence.
+                cache.cache_controller.write_fence_stream = torch.cuda.current_stream()
                 req = SimpleNamespace(rid="window-backup", seqlen=130, kv=ReqKvInfo())
                 req.kv.req_pool_idx = 0
                 source = a.alloc(132)
@@ -1184,7 +1189,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         buffers = [
             a.arena.raw,
             storage.requests.req_to_token,
-            *storage.scratch.tensors.values(),
         ]
         buffers.extend(
             t
@@ -1366,6 +1370,38 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                             )
                         )
 
+    def test_capacities_count_whole_pages_of_the_backed_bytes(self):
+        """A trailing partial page holds nothing allocatable: neither an eager
+        pool nor a resized one counts it, so both agree on every capacity."""
+        for chain in ("full", "swa", "state"):
+            # 3 entries of the 128-byte FULL entry past a page boundary.
+            total = _FINAL_BYTES + 3 * 128
+            with self.subTest(chain=chain):
+                eager = _bundle(
+                    total_bytes=total, post_capture_active=False, chain=chain
+                )
+                for band in eager.token_to_kv_pool_allocator.members:
+                    page = band.pool_page_size
+                    entries = eager.arena.num_entries(band.sub_pool_name)
+                    self.assertEqual(entries % page, 0)
+                    self.assertEqual(band.max_slots, band.num_pages * page)
+                    self.assertEqual(band.max_slots, entries)
+                resized = _bundle(
+                    total_bytes=_RESERVED_BYTES, post_capture_active=True, chain=chain
+                )
+                config = _final_config(resized)
+                config.unified_memory_pool_bytes = eager.arena.accessible_bytes
+                resized.token_to_kv_pool.finalize_backing(config)
+                resized.token_to_kv_pool_allocator.resize(config)
+                for a, b in zip(
+                    eager.token_to_kv_pool_allocator.members,
+                    resized.token_to_kv_pool_allocator.members,
+                ):
+                    self.assertEqual(
+                        (a.sub_pool_name, a.max_slots, a.num_pages, a.size),
+                        (b.sub_pool_name, b.max_slots, b.num_pages, b.size),
+                    )
+
     def test_every_chain_retains_captured_and_fixed_addresses(self):
         for chain, dcp in (
             ("full", 1),
@@ -1389,7 +1425,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 allocator = bundle.token_to_kv_pool_allocator
                 storage = allocator.storage
                 tensors = [bundle.arena.raw, storage.requests.req_to_token]
-                tensors.extend(storage.scratch.tensors.values())
                 for band in allocator.members:
                     tensors.extend(
                         (band.ids.virtual_to_physical, band.ids.physical_to_virtual)
@@ -1447,6 +1482,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     self.assertEqual(
                         band.max_slots, bundle.arena.num_entries(band.sub_pool_name)
                     )
+                    if band.sub_pool_name not in allocator.views:
+                        continue  # a request sub-pool reads through its parts
                     view = allocator.views[band.sub_pool_name]
                     self.assertEqual(view.size, band.max_slots - band.pool_page_size)
                 if allocator.state is not None:

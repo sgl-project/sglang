@@ -9,6 +9,10 @@ from unittest.mock import MagicMock
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
+    InflightSteps,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -16,6 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.sampling.penalties import PenaltyStatePool
 
 if TYPE_CHECKING:
@@ -30,10 +35,12 @@ class FakeReq(SimpleNamespace):
     __hash__ = object.__hash__
 
     owner_list = None
+    media_prefix_identity = EMPTY_MEDIA_PREFIX
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
+    finished_len = None
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
@@ -88,6 +95,14 @@ def decode_queue(kind: ListKind, decode_reqs: Iterable = ()) -> IndexedReqList:
     queue = IndexedReqList(kind, req_of=lambda x: x.req)
     move(decode_reqs, queue)
     return queue
+
+
+def make_inflight_steps(*pairs) -> InflightSteps:
+    """In-flight steps holding the given (batch, result) pairs, oldest first."""
+    steps = InflightSteps()
+    for batch, result in pairs:
+        steps.push(InflightStep(batch, result))
+    return steps
 
 
 def empty_request_lists(scheduler: Scheduler) -> None:

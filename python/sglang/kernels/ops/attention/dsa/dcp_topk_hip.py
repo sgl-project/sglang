@@ -87,6 +87,17 @@ def _gather_module() -> Module:
     )
 
 
+@cache_once
+def _global_localized_module(world: int) -> Module:
+    args = make_cpp_args(world)
+    return load_jit(
+        "dcp_global_slots_localized_hip",
+        *args,
+        cuda_files=["dsa/dcp_topk_hip.cuh"],
+        cuda_wrappers=[("run", f"DcpGlobalSlotsLocalizedHip<{args}>::run")],
+    )
+
+
 def supports_dcp_topk_hip(topk: int, world: int) -> bool:
     return topk == TOPK and world in (2, 4, 8)
 
@@ -203,6 +214,26 @@ def dcp_topk_gather_hip(
         TOPK_DATA_BYTES,
         comm.topk_state,
         span,
+    )
+    return out
+
+
+def dcp_global_slots_localized_hip(
+    gathered: torch.Tensor,
+    positions: torch.Tensor,
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out: torch.Tensor,
+    local_lens: torch.Tensor,
+    span: int,
+    world: int,
+    rank: int,
+) -> torch.Tensor:
+    """``dcp_global_slots_hip``, then ``dcp_localize_compact`` of those slots, in one
+    launch: writes this rank's rows (slot // world) compacted to the front of ``out``,
+    -1 after, and their int32 counts to ``local_lens``; returns ``out``."""
+    _global_localized_module(world).run(
+        gathered, positions, global_lens, page_table, out, local_lens, span, rank
     )
     return out
 
