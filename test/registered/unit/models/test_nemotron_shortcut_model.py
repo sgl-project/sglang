@@ -24,12 +24,15 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutLayout,
     gdp_conv_dim,
+    resolve_sdsa_indexer_dtype,
+    sdsa_index_dtype,
     sdsa_index_head_dim,
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
@@ -180,6 +183,32 @@ class TestSdsaGating(CustomTestCase):
         draft = _config(arch="NemotronShortcutForCausalLMMTP")
         self.assertIsNone(sdsa_index_head_dim(draft))
         self.assertIsInstance(get_linear_attn_config(draft)[1], NemotronShortcutLayout)
+
+    def test_index_keys_follow_the_indexer_projection(self):
+        # NVFP4 index keys when the checkpoint quantizes the indexer.
+        for quantized, dtype in ((True, "nvfp4"), (False, "bf16")):
+            config = _config()
+            self.assertEqual(
+                resolve_sdsa_indexer_dtype(config.text_config, quantized), dtype
+            )
+            self.assertEqual(sdsa_index_dtype(config), dtype)
+        explicit = _text_config(sdsa_indexer_dtype="bf16")
+        self.assertEqual(resolve_sdsa_indexer_dtype(explicit, True), "bf16")
+        with self.assertRaises(ValueError):
+            resolve_sdsa_indexer_dtype(_text_config(sdsa_indexer_dtype="fp8"), True)
+        # The pool must not be sized before the model has resolved it.
+        with self.assertRaises(RuntimeError):
+            sdsa_index_dtype(_config())
+
+    def test_index_key_bytes(self):
+        # BF16: 128 values * 2 bytes; NVFP4: 64 packed bytes + 8 E4M3 scales.
+        for dtype, per_layer in (("bf16", 256), ("nvfp4", 72)):
+            self.assertEqual(
+                SdsaTokenToKVPool.sdsa_bytes_per_token(
+                    index_head_dim=128, index_dtype=dtype, num_layers=3
+                ),
+                3 * per_layer,
+            )
 
 
 HEADS, HOUSEHOLDER = 4, 3
