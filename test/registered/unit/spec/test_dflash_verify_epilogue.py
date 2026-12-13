@@ -15,8 +15,6 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 _BLOCK = 3
 _BUCKET = 4
 _ACCEPT_LENS = (3, 2, 3, 1)
-# Two live rows, then the bucket's padded rows: the graph pads their working
-# slots and units with -1, while their checkpoint slots may hold anything.
 _WORKING = (5, 6, -1, -1)
 _TRACK = (7, 8, 9, 9)
 _UNITS = (11, 12, -1, -1)
@@ -86,9 +84,6 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         )
 
     def test_only_armed_live_rows_commit(self):
-        """The commit replays on every verify; a disarmed round, a padded row and a
-        round without checkpoints must reach it with the -1 slot the kernels skip,
-        and with the sink row and unit 0, which fused accept indexes unguarded."""
         self.epilogue.begin_step(armed=True, tracks=True)
         self.epilogue._record(self.out, _verify_batch())
         self.assertEqual(
@@ -107,8 +102,6 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         )
 
     def test_warmup_forward_commits_nothing(self):
-        """A capture warm-up runs the forward eagerly; left armed by the last round
-        (a recapture while serving), it would commit the static buffers' rows."""
         self.epilogue.begin_step(armed=True, tracks=True)
         runner = SimpleNamespace(
             model_runner=SimpleNamespace(is_draft_worker=False),
@@ -118,8 +111,6 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         self.assertEqual(self._committed_slots()[0], [-1] * 4)
 
     def test_read_accept_survives_next_replay(self):
-        """The next verify replay overwrites the graph's buffers while this round's
-        accept is still read (overlap result copy, the aux append)."""
         self.epilogue.begin_step(armed=True, tracks=True)
         self.epilogue._record(self.out, _verify_batch())
         dsts = (

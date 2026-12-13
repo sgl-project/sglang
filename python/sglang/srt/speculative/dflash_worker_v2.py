@@ -964,8 +964,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._fused_select = self._maybe_build_fused_select()
 
     def _maybe_build_verify_epilogue(self) -> Optional[DFlashVerifyEpilogue]:
-        """Before the target graph captures: records the greedy accept and the
-        linear-attention state commit at the tail of the target verify graph."""
         target_runner = self.target_worker.model_runner
         decode_graph = get_exec().graph.cuda_graph_config.decode
         if not (
@@ -4303,7 +4301,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         pass
 
     def _accept_is_target_argmax(self, verify: VerifyStep) -> bool:
-        """The round's accept reads only the target argmax, as the verify epilogue's."""
         return (
             self._verify_epilogue is not None
             and self._selector_sample is None

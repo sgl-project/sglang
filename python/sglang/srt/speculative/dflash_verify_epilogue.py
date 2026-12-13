@@ -67,7 +67,6 @@ class DFlashVerifyEpilogue:
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )
         if not capturing:
-            # A warm-up forward (also of a recapture while serving) folds nothing.
             self.gate.zero_()
             self._step_state = None
         self._record(out, forward_batch)
@@ -130,7 +129,6 @@ class DFlashVerifyEpilogue:
         units = slots.request_units
         track = slots.track
         if track is not None:
-            # The checkpoint slots of a round that tracks nothing are stale.
             track = torch.where(live & self.track_gate.bool(), track, -1)
         return ForwardStateSlots(
             torch.where(live, slots.working, -1),
@@ -139,7 +137,6 @@ class DFlashVerifyEpilogue:
         )
 
     def begin_step(self, *, armed: bool, tracks: bool) -> None:
-        """Before the verify launch: arm the epilogue's commit and checkpoints."""
         state = (armed, tracks)
         if self._step_state == state:
             return
@@ -159,8 +156,6 @@ class DFlashVerifyEpilogue:
         return served
 
     def read_accept(self, bs: int, dsts: tuple) -> BlockAccept:
-        """Copy this round's accept out of the graph's buffers into ``dsts`` (the
-        worker's double-buffered accept outputs), which the next replay keeps."""
         srcs = (
             self.num_correct_drafts[:bs],
             self.accept_lens[:bs],
