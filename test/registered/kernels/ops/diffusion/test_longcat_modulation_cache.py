@@ -1,4 +1,4 @@
-"""Request-local time conditioning and capture fallbacks."""
+"""LongCat single-stream blocks, request-local conditioning and capture fallbacks."""
 
 import sys
 from types import SimpleNamespace
@@ -50,13 +50,11 @@ class _SDPA(nn.Module):
         ).transpose(1, 2)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@torch.inference_mode()
-def test_model_prepares_time_conditioning_per_request_and_skips_capture():
-    torch.manual_seed(42)
+def _make_test_model(num_single_layers):
     config = LongCatImagePipelineConfig()
     arch = config.dit_config.arch_config
-    arch.num_layers = arch.num_single_layers = 1
+    arch.num_layers = 1
+    arch.num_single_layers = num_single_layers
     arch.num_attention_heads = 2
     arch.joint_attention_dim = 32
     with (
@@ -75,6 +73,14 @@ def test_model_prepares_time_conditioning_per_request_and_skips_capture():
         )
     for parameter in model.parameters():
         parameter.normal_(std=0.02)
+    return model
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_model_prepares_time_conditioning_per_request_and_skips_capture():
+    torch.manual_seed(42)
+    model = _make_test_model(1)
     norms = [
         model.transformer_blocks[0].norm1,
         model.transformer_blocks[0].norm1_context,
@@ -172,3 +178,38 @@ def test_model_prepares_time_conditioning_per_request_and_skips_capture():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_single_stream_preserves_the_text_prefix_and_block_hooks():
+    model = _make_test_model(2)
+    image = torch.randn(1, 8, 64, device="cuda", dtype=torch.bfloat16)
+    text = torch.randn(1, 4, 32, device="cuda", dtype=torch.bfloat16)
+    joint_outputs = []
+    last_inputs = []
+
+    def check_second_input(module, args, kwargs):
+        assert kwargs["text_seq_len"] == text.shape[1]
+        assert kwargs["hidden_states"] is joint_outputs[0]
+
+    first, second = model.single_transformer_blocks
+    with (
+        first.register_forward_hook(lambda m, args, out: joint_outputs.append(out)),
+        second.register_forward_pre_hook(check_second_input, with_kwargs=True),
+        second.register_forward_hook(lambda m, args, out: joint_outputs.append(out)),
+        model.norm_out.register_forward_pre_hook(
+            lambda m, args: last_inputs.append(args[0])
+        ),
+    ):
+        model(
+            image,
+            encoder_hidden_states=text,
+            timestep=torch.tensor([500], device="cuda", dtype=torch.bfloat16),
+            img_ids=torch.arange(24, device="cuda").reshape(8, 3).float(),
+            txt_ids=torch.zeros(4, 3, device="cuda"),
+        )
+    assert len(joint_outputs) == 2
+    assert len(last_inputs) == 1
+    assert last_inputs[0].shape[1] == image.shape[1]
+    assert torch.equal(last_inputs[0], joint_outputs[-1][:, text.shape[1] :])
