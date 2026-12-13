@@ -18,7 +18,6 @@ This guide explains how to benchmark online serving throughput and latency using
 - `sglang-oai-chat`, `vllm-chat`, `lmdeploy-chat`: `POST /v1/chat/completions`
 - `sglang-embedding`, `vllm-embedding`: `POST /v1/embeddings`
 - `trt` (TensorRT-LLM): `POST /v2/models/ensemble/generate_stream`
-- `gserver`: Custom server (Not Implemented yet in this script)
 - `truss`: `POST /v1/models/model:predict`
 
 If `--base-url` is provided, requests are sent to it. Otherwise, `--host` and `--port` are used. When `--model` is not provided, the script will attempt to query `GET /v1/models` for an available model ID (OpenAI-compatible endpoints).
