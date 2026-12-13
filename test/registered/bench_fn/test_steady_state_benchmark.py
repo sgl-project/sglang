@@ -100,6 +100,18 @@ class TestSteadyStateMetrics(unittest.TestCase):
         self.assertEqual((window.start, window.end), (3.0, 7.0))
         self.assertEqual(window.concurrency_threshold, 2)
 
+    def test_decimal_ratio_at_integer_threshold(self):
+        outputs = [_request(0.0, 10.0, 0.5, [], 1) for _ in range(28)]
+        outputs += [_request(4.0, 1.0, 0.5, [], 1) for _ in range(72)]
+
+        window = find_steady_state_window(outputs, concurrency_ratio=0.28)
+        self.assertEqual(window.concurrency_threshold, 28)
+        self.assertEqual((window.start, window.end), (0.0, 10.0))
+
+        window = find_steady_state_window(outputs, concurrency_ratio=0.2800000000000001)
+        self.assertEqual(window.concurrency_threshold, 29)
+        self.assertEqual((window.start, window.end), (4.0, 5.0))
+
 
 if __name__ == "__main__":
     unittest.main()
