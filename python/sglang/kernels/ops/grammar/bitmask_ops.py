@@ -6,7 +6,6 @@ from typing import List, Optional, Union
 import torch
 import triton
 import triton.language as tl
-
 from sglang.srt.utils import get_device_core_count
 
 
@@ -16,9 +15,12 @@ def apply_token_bitmask_inplace_kernel(
     bitmask_ptr,
     indices_ptr,
     num_rows,
+    logits_num_rows,
+    bitmask_num_rows,
     vocab_size,
-    logits_strides,
-    bitmask_strides,
+    logits_stride_0,
+    bitmask_stride_0,
+    bitmask_width,
     NUM_SMS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -40,15 +42,24 @@ def apply_token_bitmask_inplace_kernel(
     num_rows : int
         Number of rows to process. If indices_ptr is provided, this is the number of unique indices.
 
+    logits_num_rows : int
+        Number of rows in the logits tensor (upper bound for batch_id).
+
+    bitmask_num_rows : int
+        Number of rows in the bitmask tensor (upper bound for batch_id).
+
     vocab_size : int
         Size of the vocabulary dimension. If the logits does not have a vocab padding, this is the
         same as the logits's second dimension. Otherwise, this is the actual size of the vocabulary.
 
-    logits_strides : int
+    logits_stride_0 : int
         Stride between rows in the logits tensor.
 
-    bitmask_strides : int
+    bitmask_stride_0 : int
         Stride between rows in the bitmask tensor.
+
+    bitmask_width : int
+        Number of int32 words per row in the bitmask tensor.
 
     NUM_SMS : int
         Number of streaming multiprocessors to use.
@@ -63,21 +74,28 @@ def apply_token_bitmask_inplace_kernel(
         row_id = work_id // num_blocks
         block_offset = (work_id % num_blocks) * BLOCK_SIZE
         batch_id = row_id if indices_ptr is None else tl.load(indices_ptr + row_id)
+        valid_batch = (
+            (batch_id >= 0)
+            & (batch_id < logits_num_rows)
+            & (batch_id < bitmask_num_rows)
+        )
+        batch_i64 = tl.where(valid_batch, batch_id, 0).to(tl.int64)
         offsets = block_offset + tl.arange(0, BLOCK_SIZE)
         bitmask_offsets = block_offset // 32 + tl.arange(0, BLOCK_SIZE // 32)
         vocab_mask = offsets < vocab_size
-        packed_bitmask_mask = bitmask_offsets < bitmask_strides
+        packed_bitmask_mask = (bitmask_offsets < bitmask_width) & valid_batch
         packed_bitmask = tl.load(
-            bitmask_ptr + batch_id * bitmask_strides + bitmask_offsets,
-            packed_bitmask_mask,
+            bitmask_ptr + batch_i64 * bitmask_stride_0 + bitmask_offsets.to(tl.int64),
+            mask=packed_bitmask_mask,
+            other=-1,
         )
         bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
         bitmask = bitmask.reshape(BLOCK_SIZE)
 
         tl.store(
-            logits_ptr + batch_id * logits_strides + offsets,
+            logits_ptr + batch_i64 * logits_stride_0 + offsets.to(tl.int64),
             -float("inf"),
-            vocab_mask & bitmask,
+            mask=vocab_mask & bitmask & valid_batch,
         )
 
 
@@ -90,16 +108,30 @@ def apply_token_bitmask_inplace_triton(
     BLOCK_SIZE = 4096
     BITS_PER_BLOCK = 32
 
-    # Check input dtype
+    # Check input dtype and dimensionality
     assert bitmask.dtype == torch.int32, "bitmask must be of type int32"
+    assert logits.ndim in (1, 2), f"logits must be 1D or 2D, got {logits.ndim}D"
+    assert bitmask.ndim in (1, 2), f"bitmask must be 1D or 2D, got {bitmask.ndim}D"
+    assert logits.stride(-1) == 1, (
+        f"logits last dimension must be contiguous, got stride={logits.stride()}"
+    )
+    assert bitmask.stride(-1) == 1, (
+        f"bitmask last dimension must be contiguous, got stride={bitmask.stride()}"
+    )
 
     # Check input tensor shapes.
     logits_shape = logits.shape
     bitmask_shape = bitmask.shape
     if logits.ndim == 1:
         logits_shape = (1, logits_shape[0])
+        logits_stride_0 = logits_shape[1]
+    else:
+        logits_stride_0 = logits.stride(0)
     if bitmask.ndim == 1:
         bitmask_shape = (1, bitmask_shape[0])
+        bitmask_stride_0 = bitmask_shape[1]
+    else:
+        bitmask_stride_0 = bitmask.stride(0)
 
     required_bitmask_width = (logits_shape[1] + BITS_PER_BLOCK - 1) // BITS_PER_BLOCK
     assert required_bitmask_width >= bitmask_shape[1], (
@@ -110,7 +142,11 @@ def apply_token_bitmask_inplace_triton(
     vocab_size = min(logits_shape[1], bitmask_shape[1] * BITS_PER_BLOCK)
 
     num_rows = None
-    if isinstance(indices, list) or isinstance(indices, torch.Tensor):
+    if isinstance(indices, torch.Tensor):
+        assert indices.ndim == 1, f"indices must be 1D, got {indices.ndim}D"
+        indices = indices.to(device=logits.device, dtype=torch.int32).contiguous()
+        num_rows = indices.shape[0]
+    elif isinstance(indices, list):
         indices = torch.tensor(indices, dtype=torch.int32, device=logits.device)
         num_rows = indices.shape[0]
     else:
@@ -119,6 +155,9 @@ def apply_token_bitmask_inplace_triton(
         )
         num_rows = logits_shape[0]
 
+    if num_rows == 0 or vocab_size == 0:
+        return
+
     if NUM_SMS > 0:
         grid = (NUM_SMS,)
     else:
@@ -126,16 +165,22 @@ def apply_token_bitmask_inplace_triton(
         grid = (num_rows * num_blocks,)
         NUM_SMS = triton.next_power_of_2(grid[0])
 
+    denom = max(1, 16 // max(1, logits.element_size()))
+    num_warps = min(32, max(1, BLOCK_SIZE // 32 // denom))
+
     apply_token_bitmask_inplace_kernel[grid](
         logits,
         bitmask,
         indices,
         num_rows,
+        logits_shape[0],
+        bitmask_shape[0],
         vocab_size,
-        logits_shape[1],
+        logits_stride_0,
+        bitmask_stride_0,
         bitmask_shape[1],
         NUM_SMS,
         BLOCK_SIZE,
-        num_warps=BLOCK_SIZE // 32 // (16 // logits.element_size()),
+        num_warps=num_warps,
         num_stages=3,
     )
