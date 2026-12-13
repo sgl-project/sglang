@@ -2537,6 +2537,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 and cd.lock_ref == 0
                 and cd.session_ref == 0
                 and node.write_through_pending_id is None
+                # A queued demotion refers to this node's entire unsplit range.
+                and not node.write_back_queued
                 and node not in self.evictable_device_leaves
             ):
                 nearest = self._nearest_window_reader(

@@ -3659,6 +3659,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if node.has_device_value(window)
                 && node.device_lock_ref(window) == 0
                 && node.write_through_pending_id.is_none()
+                // A queued demotion refers to this node's entire unsplit range.
+                && !node.write_back_queued
                 && !self.evictable_device_leaves.contains(node_id)
             {
                 nearest = self.nearest_window_reader_(node_id, scanned, nearest);

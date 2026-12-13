@@ -608,6 +608,37 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         cache.sanity_check()
 
     @requires_swa_and_mamba
+    def test_host_reclaim_preserves_a_queued_write_back_victim(self):
+        """The demotion queue must still cover every page after host eviction."""
+        page = self.cfg.page_size
+        cache, allocator, pool = build_fixture(
+            replace(self.cfg, sliding_window_size=2 * page)
+        )
+        self._insert(cache, allocator, pool, range(page))
+        middle = self._insert(cache, allocator, pool, range(3 * page)).last_device_node
+        leaf = self._insert(cache, allocator, pool, range(4 * page)).last_device_node
+        self._init_hicache(cache, write_policy="write_back")
+        # Only the middle node already has a backup. It will be queued for
+        # demotion without a new copy or a pending write-through marker.
+        cache._execute_and_commit_kv_backup(
+            BackupKV(node_ids=[middle]), write_back=True
+        )
+        cache.writing_check(write_back=True)
+        self._evict_device_component(cache, middle, ComponentType.MAMBA)
+        host = cache.mamba_pool_host
+        held = host.alloc(host.available_size() - 1)
+        try:
+            # The leaf takes the last slot. Backing up the ancestor reclaims
+            # the middle state while its two pages are waiting for demotion.
+            result = cache.evict(EvictParams(num_tokens=4 * page))
+        finally:
+            host.free(held)
+        self.assertIsNone(node_host_value(cache, middle, ComponentType.MAMBA))
+        self.assertEqual(result.num_tokens_evicted, 4 * page)
+        self._load_back_node(cache, leaf)
+        cache.sanity_check()
+
+    @requires_swa_and_mamba
     def test_host_reclaim_preserves_uncommitted_window_backup(self):
         """A host allocation that evicts a state must copy every planned SWA row."""
         cache, parent, child = self._host_state_with_overlapping_window()
