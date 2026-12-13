@@ -40,27 +40,33 @@ def _v0_kernel(
     BLOCK_S: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    pid_s = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    t_idx = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    # v0 handles at most 1536 tokens, so its row mask fits in int32.
+    t_idx = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
     t_mask = t_idx < s_total
+    # Even small views can have large token or head strides. Widen both
+    # indices before multiplying by any input or output stride.
+    t_idx = t_idx.to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    # All rows in this program share a head. Apply its offset once per pointer.
+    k_nope_ptr += pid_h * k_nope_stride_h
+    v_ptr += pid_h * v_stride_h
+    k_out_ptr += pid_h * k_out_stride_h
+    v_out_ptr += pid_h * v_out_stride_h
     nope_idx = tl.arange(0, QK_NOPE)
     rope_idx = tl.arange(0, QK_ROPE)
     v_idx = tl.arange(0, V_HEAD)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    nope_off = (
-        t_idx[:, None] * k_nope_stride_t + pid_h * k_nope_stride_h + nope_idx[None, :]
-    )
+    nope_off = t_idx[:, None] * k_nope_stride_t + nope_idx[None, :]
     k_nope = tl.load(k_nope_ptr + nope_off, mask=t_mask[:, None])
     pe_off = t_idx[:, None] * k_pe_stride_t + rope_idx[None, :]
     k_pe = tl.load(k_pe_ptr + pe_off, mask=t_mask[:, None])
-    v_off = t_idx[:, None] * v_stride_t + pid_h * v_stride_h + v_idx[None, :]
+    v_off = t_idx[:, None] * v_stride_t + v_idx[None, :]
     v = tl.load(v_ptr + v_off, mask=t_mask[:, None])
     k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
-    k_out_base = t_idx[:, None] * k_out_stride_t + pid_h * k_out_stride_h
+    k_out_base = t_idx[:, None] * k_out_stride_t
     tl.store(
         k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=t_mask[:, None]
     )
@@ -69,12 +75,30 @@ def _v0_kernel(
         k_pe_fp8,
         mask=t_mask[:, None],
     )
-    v_out_off = (
-        t_idx[:, None] * v_out_stride_t + pid_h * v_out_stride_h + v_idx[None, :]
-    )
+    v_out_off = t_idx[:, None] * v_out_stride_t + v_idx[None, :]
     tl.store(v_out_ptr + v_out_off, v_fp8, mask=t_mask[:, None])
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+def _use_wide_pairs(total: int) -> bool:
+    # The exclusive upper bound itself must fit, even if total - 1 fits.
+    return total >= (1 << 31)
+
+
+@triton.jit
+def _flat_indices(
+    pid, s_total, num_heads, BLOCK: tl.constexpr, WIDE_PAIRS: tl.constexpr
+):
+    if WIDE_PAIRS:
+        pid = pid.to(tl.int64)
+        s_total = s_total.to(tl.int64)
+    pair_idx = pid * BLOCK + tl.arange(0, BLOCK)
+    total = s_total * num_heads
+    # Keep div/rem in int32 for ordinary batches, but always widen for addressing.
+    t_idx = (pair_idx // num_heads).to(tl.int64)
+    h_idx = (pair_idx % num_heads).to(tl.int64)
+    return t_idx, h_idx, pair_idx < total
 
 
 @triton.jit
@@ -102,16 +126,14 @@ def _v1_flat_kernel(
     V_HEAD: tl.constexpr,
     FP8_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE_PAIRS: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    pid = tl.program_id(0)
-    pair_idx = pid * BLOCK + tl.arange(0, BLOCK)
-    total = s_total * num_heads
-    mask = pair_idx < total
-    t_idx = pair_idx // num_heads
-    h_idx = pair_idx % num_heads
+    t_idx, h_idx, mask = _flat_indices(
+        tl.program_id(0), s_total, num_heads, BLOCK, WIDE_PAIRS
+    )
     nope_idx = tl.arange(0, QK_NOPE)
     rope_idx = tl.arange(0, QK_ROPE)
     v_idx_ = tl.arange(0, V_HEAD)
@@ -287,6 +309,7 @@ def mla_kv_pack_quantize_fp8(
             V_HEAD=v_head,
             FP8_DTYPE=fp8_tl_dtype,
             BLOCK=block,
+            WIDE_PAIRS=_use_wide_pairs(total),
             ENABLE_PDL=enable_pdl,
             num_warps=cfg["num_warps"],
             num_stages=cfg["num_stages"],
