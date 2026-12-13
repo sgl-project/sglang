@@ -343,6 +343,9 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             "/fake",
             "--allowed-media-domains",
             "Media.Example",
+            "--allowed-local-media-paths",
+            "/synthetic-media",
+            "--no-allow-local-media-files",
             "--allow-private-media-hosts",
             "--media-url-max-file-size-mb",
             "7",
@@ -361,7 +364,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 ServerArgs.from_cli_args(args, unknown_args)
                 self.assertEqual(
                     media_url_security_config(),
-                    (["media.example"], 7, 3.0, True, True),
+                    (["media.example"], 7, 3.0, False, True, ["/synthetic-media"]),
                 )
             finally:
                 configure_media_url_security()
