@@ -391,16 +391,17 @@ def test_twin_vsa_preserves_dynamic_routes(exempt):
     or torch.musa.get_device_capability() != (3, 1),
     reason="requires an MTT S5000",
 )
-def test_twin_vsa_gated_matches_reference():
+@pytest.mark.parametrize("sparsity,exempt", [(0.0, True), (0.5, True), (0.5, False)])
+def test_twin_vsa_gated_matches_reference(sparsity, exempt):
     pytest.importorskip("mate.twin_vsa")
     device = torch.device("musa")
-    meta = _build_metadata(0.5, device)
+    meta = _build_metadata(sparsity, device, exempt=exempt)
     used, total, (q, k, v) = _packed_qkv(device)
-    gate = torch.randn_like(q) * 0.1
+    gate = torch.randn(q.shape, generator=torch.Generator().manual_seed(11)).to(q) * 0.1
     impl = _impl()
     for key in (k, -k):
         out = _run(impl, meta, used, total, q, key, v, gate=gate)
-        expected = _masked_dense_reference(meta, used, q, key, v, gate, 0.5)
+        expected = _masked_dense_reference(meta, used, q, key, v, gate, sparsity)
         torch.testing.assert_close(out[:used].float(), expected, atol=0.02, rtol=0.02)
         assert torch.all(out[used:] == 0)
 
