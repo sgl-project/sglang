@@ -34,9 +34,6 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma_routing_post_topk,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -111,6 +108,25 @@ def get_attention_sliding_window_size(config):
 
 Gemma4MLP = Gemma3MLP
 Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
+
+
+class Gemma4GGUFEmbedding(VocabParallelEmbedding):
+    def __init__(self, num_embeddings, embedding_dim, embed_scale, quant_config):
+        super().__init__(num_embeddings, embedding_dim, quant_config=quant_config)
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids):
+        return super().forward(input_ids) * self.embed_scale
+
+
+def make_gemma4_embedding(
+    num_embeddings, embedding_dim, padding_idx, *, embed_scale, quant_config
+):
+    if quant_config is None or quant_config.get_name() != "gguf":
+        return Gemma4TextScaledWordEmbedding(
+            num_embeddings, embedding_dim, padding_idx, embed_scale=embed_scale
+        )
+    return Gemma4GGUFEmbedding(num_embeddings, embedding_dim, embed_scale, quant_config)
 
 
 def load_tied_lm_head(
@@ -557,22 +573,10 @@ class Gemma4Attention(nn.Module):
                 v = self.v_norm(v)
 
         # Apply rotary embedding
-        use_fused_kv = False
         if k is not None:
             k = k.flatten(-2, -1)
-            # Fuse RoPE + KV-cache write for non-SWA layers with bf16 cache
-            # DISABLED: causes accuracy regression in launch_server path
-            can_fuse = False
-            if can_fuse:
-                fused_arg = create_fused_set_kv_buffer_arg(
-                    value=v.flatten(-2, -1) if v.dim() == 3 else v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                use_fused_kv = True
-            else:
-                fused_arg = None
-            q, k = self.rotary_emb(positions, q, k, fused_set_kv_buffer_arg=fused_arg)
+            # Unfused with the KV-cache write: fusing it regressed accuracy.
+            q, k = self.rotary_emb(positions, q, k)
             k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
         else:
             # Rotary embedding requires a key input; use zeros since KV is shared from another layer
@@ -585,7 +589,7 @@ class Gemma4Attention(nn.Module):
             k,
             v,
             forward_batch=forward_batch,
-            save_kv_cache=not self.is_kv_shared_layer and not use_fused_kv,
+            save_kv_cache=not self.is_kv_shared_layer,
         )
         if attn_output.dim() == 3:
             attn_output = attn_output.flatten(-2, -1)
@@ -957,11 +961,12 @@ class Gemma4TextModel(PreTrainedModel):
                 )
 
         if self.pp_group.is_first_rank:
-            self.embed_tokens = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens = make_gemma4_embedding(
                 config.vocab_size,
                 config.hidden_size,
                 self.padding_idx,
                 embed_scale=self.config.hidden_size**0.5,  # embedded normalizer
+                quant_config=quant_config,
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -971,11 +976,12 @@ class Gemma4TextModel(PreTrainedModel):
             and self.hidden_size_per_layer_input
             and self.hidden_size_per_layer_input > 0
         ):
-            self.embed_tokens_per_layer = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens_per_layer = make_gemma4_embedding(
                 self.vocab_size_per_layer_input,
                 config.num_hidden_layers * self.hidden_size_per_layer_input,
                 self.padding_idx,
                 embed_scale=self.hidden_size_per_layer_input**0.5,
+                quant_config=quant_config,
             )
 
             self.per_layer_model_projection = ReplicatedLinear(
@@ -1404,6 +1410,9 @@ class Gemma4ForCausalLM(PreTrainedModel):
         # checkpoint embedding into lm_head explicitly, so the tie is a no-op
         # here when PP is active.
         if self.pp_group.world_size > 1:
+            return
+        if isinstance(self.model.embed_tokens, Gemma4GGUFEmbedding):
+            # The head already shares the packed embedding module.
             return
         super().tie_weights(*args, **kwargs)
 
