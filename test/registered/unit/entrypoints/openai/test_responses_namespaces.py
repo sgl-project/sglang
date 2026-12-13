@@ -3,15 +3,18 @@
 import asyncio
 import json
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from utils import engine_chunk, event_payloads, make_serving
 
 from sglang.srt.entrypoints.openai.protocol import (
+    Function,
     MessageProcessingResult,
     ResponsesRequest,
     ResponseTool,
+    ResponseToolState,
+    Tool,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import flatten_response_tools
 from sglang.srt.parser.beam import BeamReasoningDetector
@@ -538,8 +541,63 @@ def test_namespace_fallback_skips_native_and_harmony_and_rejects_deferred():
             "arguments": "{}",
         },
         tool_call_parser="qwen3_coder",
+        flatten_namespace_names=True,
     )
     assert replayed["tool_calls"][0]["function"]["name"] == "crm__lookup"
+
+
+def test_native_renderer_keeps_the_public_call_name_on_replay():
+    """A renderer that declares namespace members in its own wire form replays a
+    namespaced call under its public name: ``ns__member`` is the generic fallback's."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    serving._encoding_adapter = Mock(native_encoder=Mock())
+    messages = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            store=False,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "crm__lookup",
+                    "parameters": {"type": "object"},
+                }
+            ],
+            input=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "namespace": "crm",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ],
+        )
+    )
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "lookup"
+
+
+def test_stream_skips_the_phase_buffer_when_no_call_can_reach_the_client():
+    """Under tool_choice='none', or with no tool loaded to call, every message is
+    the final answer, so the stream must not hold text waiting for its phase."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    tool = Tool(
+        type="function",
+        function=Function(name="lookup", parameters={"type": "object"}),
+    )
+
+    def request_with(choice, chat_tools):
+        request = ResponsesRequest(
+            model="x", store=False, input="Hi", tool_choice=choice
+        )
+        request._tool_state = ResponseToolState(chat_tools=chat_tools)
+        return request
+
+    assert not serving._can_emit_tool_calls(request_with("none", [tool]), [tool])
+    assert not serving._can_emit_tool_calls(request_with("auto", []), [])
+    assert serving._can_emit_tool_calls(request_with("auto", [tool]), [tool])
 
 
 def test_namespace_only_streaming_without_tool_parser_does_not_buffer():

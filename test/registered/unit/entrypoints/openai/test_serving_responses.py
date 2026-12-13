@@ -1595,7 +1595,7 @@ def test_inline_instruction_keeps_history_prefix(
         assert [m["role"] for m in after] == ["system", "user", "assistant", "user"]
         assert (
             after[len(before)]["content"]
-            == "Developer instructions:\nNew instruction\n\nNext turn"
+            == "Developer instructions:\nNew instruction\n\nUser message:\nNext turn"
         )
 
 
@@ -1625,7 +1625,10 @@ def test_late_system_and_tool_interleaved_instruction_on_non_inline():
         )
     )
     assert [m["role"] for m in late_sys] == ["system", "user", "assistant", "user"]
-    assert late_sys[-1]["content"] == "System instructions:\nSystem update\n\nNext"
+    assert (
+        late_sys[-1]["content"]
+        == "System instructions:\nSystem update\n\nUser message:\nNext"
+    )
 
     tool_interleaved = serving._construct_input_messages(
         ResponsesRequest(
@@ -1653,8 +1656,84 @@ def test_late_system_and_tool_interleaved_instruction_on_non_inline():
         "user",
     ]
     assert (
-        tool_interleaved[-1]["content"] == "Developer instructions:\nKeep brief\n\nDone"
+        tool_interleaved[-1]["content"]
+        == "Developer instructions:\nKeep brief\n\nUser message:\nDone"
     )
+
+
+def test_late_instruction_and_user_message_keep_their_boundary():
+    """A folded turn marks where the user's own words start, in string and multipart
+    content alike, so the instruction is not read as part of the user's request."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "What changed?"}],
+                },
+            ],
+        )
+    )
+    assert merged[-1]["content"] == [
+        {"type": "text", "text": "Developer instructions:\nPrefer short answers"},
+        {"type": "text", "text": "User message:"},
+        {"type": "text", "text": "What changed?"},
+    ]
+
+
+def test_late_system_image_keeps_chat_content_parts():
+    """A late system update carrying only an image is labelled with a chat ``text``
+    part: a Responses ``input_text`` part makes the rendered request invalid."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {
+                    "role": "system",
+                    "content": [{"type": "input_image", "image_url": "http://x/y.png"}],
+                },
+                {"role": "user", "content": "Look"},
+            ],
+        )
+    )
+    assert merged[-1]["content"] == [
+        {"type": "text", "text": "System instructions:"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "http://x/y.png", "detail": "auto"},
+        },
+        {"type": "text", "text": "User message:"},
+        {"type": "text", "text": "Look"},
+    ]
+    # The rendered request is what /v1/responses validates: an ``input_text`` part
+    # here would fail it, and the turn would come back as a 400.
+    ChatCompletionRequest(model="x", messages=merged)
 
 
 @pytest.mark.parametrize("stream", [False, True])
