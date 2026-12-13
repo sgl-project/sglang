@@ -46,8 +46,10 @@ _AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
 # Wan 1.3B at Ulysses 4 in three one-head groups, 1.7 waves, 44% slower than
 # sequentially). The groups attend on their own streams, so one call's tail
 # overlaps the next: MiniMax-H3 at Ulysses 4 runs 7 two-head groups (3.5 waves
-# at 1280x704, 3.9 at 1344x768) faster than 2, under FA4 and cuDNN alike.
-_MIN_GROUP_WAVES = 3
+# at 1280x704, 3.9 at 1344x768) faster than 2, under FA4 and cuDNN alike, and
+# at Ulysses 8 on H200 7 one-head groups (2.2 waves) beat the sequential
+# exchange.
+_MIN_GROUP_WAVES = 2
 # plain exchange, bytes per rank from which the copy engine is no slower than
 # NCCL on B300 (0.77x of its time at 3 ranks; even at 4, 0.85x by twice that):
 # below, 30 us per peer loses to NCCL's one kernel. Pairs have ipc_a2a; larger
@@ -1000,9 +1002,17 @@ class IpcA2AMultiState:
                             out_row,
                             n,
                         )
-                self.wait_peers(
-                    pool.fout_ptr[r] + 4 * g * world, call, TIMEOUT_PIPELINE_OUTPUT
-                )
+                if g < groups - 1:
+                    # front-end waits: a wait kernel here holds an SM while the
+                    # next group attends (FA3, Ulysses 4 on H200: +2% denoise)
+                    for p in peers:
+                        mem.wait(stream, pool.fout_ptr[r] + 4 * (g * world + p), call)
+                else:
+                    # bounded, over every group's blocks, once this rank is done
+                    # attending
+                    self.wait_peers(
+                        pool.fout_ptr[r], call, TIMEOUT_PIPELINE_OUTPUT, rows=groups
+                    )
                 for p in peers:
                     # the block and the merged output both have one row pitch
                     # across the batch, so a single copy covers every batch row
@@ -1176,13 +1186,21 @@ class IpcA2AMultiState:
             )
         return buffers[r][slot]
 
-    def wait_peers(self, flags: int, target: int, code: int) -> None:
-        """Hold the current stream until every peer's entry of this rank's int32
-        [world] flag array at address ``flags`` reaches ``target``: one launch.
-        A wait that outlasts the budget stores ``code`` + the peer in the timeout
-        word, and every wait gives up at once while that word is set."""
+    def wait_peers(self, flags: int, target: int, code: int, rows: int = 1) -> None:
+        """Hold the current stream until every peer's entry of each row of this
+        rank's int32 [rows, world] flag array at address ``flags`` reaches
+        ``target``: one launch. A wait that outlasts the budget stores ``code`` +
+        the peer in the timeout word, and every wait gives up at once while that
+        word is set."""
         self.ops.wait_peers(
-            self.timed_out, flags, self.world, self.rank, target, code, self.budget_ns
+            self.timed_out,
+            flags,
+            rows,
+            self.world,
+            self.rank,
+            target,
+            code,
+            self.budget_ns,
         )
 
     def check_timeout(self) -> None:
