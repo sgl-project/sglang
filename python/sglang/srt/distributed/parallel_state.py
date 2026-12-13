@@ -159,13 +159,16 @@ class P2PWork:
     payload: Optional[torch.Tensor]
 
     def __post_init__(self) -> None:
-        # CPU payloads travel over gloo, whose profiled Work ends its
-        # RecordFunction only on wait(). A device send's RecordFunction ends at
-        # enqueue, so it never outlives a profiler session.
-        if self.work is not None and (self.payload is None or self.payload.is_cpu):
-            global _cpu_sends_issued
-            self.seq = _cpu_sends_issued
-            _cpu_sends_issued += 1
+        # Only a recorded send can outlive the session that recorded it: a gloo
+        # Work ends the RecordFunction opened at isend in wait(), and that write
+        # lands in the session's freed event buffer. A device send's
+        # RecordFunction ends at enqueue, and an unrecorded send holds none, so
+        # neither has to be waited before a session stops.
+        if (
+            self.work is not None
+            and (self.payload is None or self.payload.is_cpu)
+            and _cpu_sends_are_recorded()
+        ):
             _pending_cpu_sends[self] = None
 
     def wait(self) -> None:
@@ -176,25 +179,49 @@ class P2PWork:
         _pending_cpu_sends.pop(self, None)
 
 
-# Unwaited CPU sends of this process, in issue order. Scheduler thread only.
+# Recorded CPU sends of this process still un-waited. Scheduler thread only.
 _pending_cpu_sends: Dict[P2PWork, None] = {}
-_cpu_sends_issued = 0
+# Depth of the active record-function suspensions of this thread.
+_record_function_suspensions = 0
 
 
-def cpu_sends_issued() -> int:
-    """Number of CPU sends this process has issued so far."""
-    return _cpu_sends_issued
+def _cpu_sends_are_recorded() -> bool:
+    return _record_function_suspensions == 0 and torch.autograd._profiler_enabled()
 
 
-def cpu_sends_waited_before(seq: int) -> bool:
-    """Whether every CPU send issued before the ``seq``-th one has been waited.
+def recorded_cpu_sends_pending() -> bool:
+    """Whether a CPU send the live profiler session recorded is still un-waited.
 
-    The profiler stops only once this holds for the sends issued while it
-    recorded: a profiled gloo Work waited after its session stopped writes into
-    that session's freed event buffer.
+    A profiler session stops only once this is False: a profiled gloo Work
+    waited after its session stopped writes into that session's freed event
+    buffer.
     """
-    oldest = next(iter(_pending_cpu_sends), None)
-    return oldest is None or oldest.seq >= seq
+    return bool(_pending_cpu_sends)
+
+
+def suspend_record_function() -> None:
+    """Stop recording this thread's ops, nesting with the other suspensions."""
+    global _record_function_suspensions
+    if _record_function_suspensions == 0:
+        torch._C._autograd._enable_record_function(False)
+    _record_function_suspensions += 1
+
+
+def resume_record_function() -> None:
+    global _record_function_suspensions
+    assert _record_function_suspensions > 0
+    _record_function_suspensions -= 1
+    if _record_function_suspensions == 0:
+        torch._C._autograd._enable_record_function(True)
+
+
+@contextmanager
+def record_function_suspended():
+    suspend_record_function()
+    try:
+        yield
+    finally:
+        resume_record_function()
 
 
 def _split_tensor_dict(

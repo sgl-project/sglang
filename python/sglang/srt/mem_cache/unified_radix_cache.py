@@ -27,7 +27,7 @@ import msgspec
 import torch
 
 from sglang.srt.distributed.communication_tags import P2PTag
-from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.parallel_state import P2PWork, record_function_suspended
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -515,12 +515,16 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
-            send_work = torch.distributed.isend(
-                copy_of_data,
-                group_dst=self.pp_rank + 1,
-                group=self.pp_group,
-                tag=tag,
-            )
+            # A round opens only when hicache syncs, so this send can sit
+            # un-waited for an unbounded time; recording it would hold a
+            # deferred profiler stop back for just as long.
+            with record_function_suspended():
+                send_work = torch.distributed.isend(
+                    copy_of_data,
+                    group_dst=self.pp_rank + 1,
+                    group=self.pp_group,
+                    tag=tag,
+                )
             self.work_rounds[-1].append(P2PWork(send_work, copy_of_data))
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:

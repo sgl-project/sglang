@@ -181,8 +181,8 @@ class GrammarManager:
                 tag=P2PTag.GRAMMAR_PP_SYNC,
             )
         if self.pp_rank + 1 < self.pp_size:
-            self.pp_sync_send_window.add(
-                self.pp_group.send_object(
+            self.pp_sync_send_window.issue(
+                lambda: self.pp_group.send_object(
                     data,
                     dst=self.pp_rank + 1,
                     async_send=True,

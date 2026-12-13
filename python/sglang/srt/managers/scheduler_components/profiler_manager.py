@@ -17,8 +17,9 @@ from typing import (
 import torch
 
 from sglang.srt.distributed.parallel_state import (
-    cpu_sends_issued,
-    cpu_sends_waited_before,
+    recorded_cpu_sends_pending,
+    resume_record_function,
+    suspend_record_function,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -56,10 +57,11 @@ class SchedulerProfilerManager:
     get_forward_ct: Callable[[], int]
     # A profiled gloo send waited after its session stopped writes into the
     # stopped session's freed event buffer. PP leaves sends un-waited across
-    # iterations on purpose (send windows, lagged commits), and waiting them
-    # early can deadlock the pipeline, so a PP stop disables RecordFunction and
-    # runs in run_deferred_stop() once their owners have waited every send
-    # issued before it.
+    # iterations on purpose (lagged commits), and waiting them early can
+    # deadlock the pipeline, so a PP stop suspends recording and runs in
+    # run_deferred_stop() once their owners have waited the sends this session
+    # recorded. Sends a window parks for an unbounded number of rounds are
+    # issued unrecorded, so they never hold the stop back.
     defer_stop_for_comm: bool = False
     # Taken at construction: a batch can stop profiling while a scoped
     # override has moved the TP group.
@@ -90,7 +92,6 @@ class SchedulerProfilerManager:
         self.profile_in_progress: bool = False
         self.merge_profiles = False
         self.stop_deferred: bool = False
-        self.stop_after_send_seq: int = 0
         self.detailed_annotations: bool = False
 
         # For ROCM
@@ -495,19 +496,15 @@ class SchedulerProfilerManager:
         if self.stop_deferred:
             return
         self.stop_deferred = True
-        self.stop_after_send_seq = cpu_sends_issued()
-        # Sends issued from now on record nothing, so only the earlier ones
-        # must be waited before the session stops.
-        torch._C._autograd._enable_record_function(False)
+        # Sends issued from now on record nothing, so the session stops once the
+        # sends it has already recorded are waited.
+        suspend_record_function()
 
     def run_deferred_stop(self) -> None:
         """Run a deferred stop; call only between loop iterations."""
         if envs.SGLANG_PROFILE_V2.get() or not self.stop_deferred:
             return
-        ready = torch.tensor(
-            [int(cpu_sends_waited_before(self.stop_after_send_seq))],
-            dtype=torch.int32,
-        )
+        ready = torch.tensor([int(not recorded_cpu_sends_pending())], dtype=torch.int32)
         # _stop_profile ends with a barrier on this group, so its ranks must all
         # stop in the same iteration although only some of them send.
         torch.distributed.all_reduce(
@@ -516,7 +513,7 @@ class SchedulerProfilerManager:
         if not ready.item():
             return
         self.stop_deferred = False
-        torch._C._autograd._enable_record_function(True)
+        resume_record_function()
         if self.profile_in_progress:
             self._stop_profile()
 
