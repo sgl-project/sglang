@@ -24,7 +24,6 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -225,14 +224,11 @@ class TestFillFromAndExtract(unittest.TestCase):
             )
             return lambda name: r.get_slot(name).buffer.tolist()
 
-        with envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True):
-            slots = fill(raw_bs=2, raw_num_tokens=8)
-            self.assertEqual(slots("req_pool_indices"), [1, 2, 0, 0])
-            self.assertEqual(slots("seq_lens"), [20, 21, 5, 5])
-            slots = fill(raw_bs=4, raw_num_tokens=6)
-            self.assertEqual(
-                slots("out_cache_loc"), [100, 101, 102, 103, 104, 105, 0, 0]
-            )
+        slots = fill(raw_bs=2, raw_num_tokens=8)
+        self.assertEqual(slots("req_pool_indices"), [1, 2, 0, 0])
+        self.assertEqual(slots("seq_lens"), [20, 21, 5, 5])
+        slots = fill(raw_bs=4, raw_num_tokens=6)
+        self.assertEqual(slots("out_cache_loc"), [100, 101, 102, 103, 104, 105, 0, 0])
 
     def test_keep_pad_preserves_padded_tail(self):
         r = _make_registry(max_bs=4, max_num_tokens=8)
@@ -462,6 +458,8 @@ class TestFieldCopyPlan(unittest.TestCase):
             for planned in (True, False):
                 with (
                     self.subTest(module=module.__name__, planned=planned),
+                    # Not one dense int pair: the foreach fast path stays out.
+                    patch.object(registry, "_one_dense_int_pair", return_value=False),
                     patch(
                         "sglang.kernels.ops.memory.small_field_copy."
                         "cached_small_field_copy",
@@ -481,7 +479,6 @@ class TestFieldCopyPlan(unittest.TestCase):
 
         dst = SimpleNamespace(is_cuda=True)
         with (
-            envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True),
             patch.object(registry, "_has_foreach_copy", True),
             patch.object(registry, "_one_dense_int_pair", return_value=True),
             patch.object(torch, "_foreach_copy_") as foreach,
