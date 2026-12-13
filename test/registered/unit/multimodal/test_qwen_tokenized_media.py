@@ -491,6 +491,56 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
+    def test_image_artifacts_without_a_cache_match_the_full_processor_call(self):
+        """Qwen3-VL and Qwen3.5 compose image requests from artifacts without a
+        cache, never through the whole-prompt call, and equal its output."""
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
+        images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
+        for model_type, architecture in (
+            ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ):
+            with self.subTest(model_type=model_type):
+                config = _qwen3_vl_config()
+                config.model_type = model_type
+                config.architectures = [architecture]
+                config.to_dict = functools.partial(dict, model_type=model_type)
+                processor = QwenVLImageProcessor(
+                    config, server_args, hf_processor, None
+                )
+                self.addCleanup(processor.shutdown)
+                request = GenerateReqInput(text=prompt, image_data=images)
+
+                with patch.object(
+                    processor,
+                    "_process_mm_data_uncached",
+                    side_effect=AssertionError("took the whole-prompt path"),
+                ):
+                    composed = asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=images, input_text=prompt, request_obj=request
+                        )
+                    )
+                full = asyncio.run(
+                    processor._process_mm_data_uncached(images, prompt, request)
+                )
+
+                self.assert_same_output(composed, full)
+
     def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
         """Built by the server's factory, the token-space route hands the scheduler
         pixel values in the model dtype, with the legacy route's bytes."""
