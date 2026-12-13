@@ -8,7 +8,6 @@ import uuid
 from collections import OrderedDict
 from enum import Enum
 from http import HTTPStatus
-from itertools import groupby
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -704,6 +703,10 @@ class OpenAIServingChat(OpenAIServingBase):
             cls.__name__.startswith("Qwen4Tokenizer")
             for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
         )
+        self._normalize_mm_messages = None
+        if self.is_qwen4_tokenizer:
+            processor = getattr(tokenizer_manager, "processor", None)
+            self._normalize_mm_messages = getattr(processor, "normalize_messages", None)
         # The checkpoint's tokenizer-compat/ Jinja template takes the same thinking
         # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer.
         self.uses_qwen4_thinking_kwargs = (
@@ -1128,41 +1131,6 @@ class OpenAIServingChat(OpenAIServingBase):
                     run, tool_calls, sort_text_runs=sort_text_runs
                 )
             )
-        return canonical
-
-    @staticmethod
-    def _canonicalize_qwen4_tool_message_order(
-        messages: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Mirror the native Qwen4 encoder's ordering for OpenAI chat messages."""
-        canonical = []
-        positions: dict[str, int] = {}
-        for role, group in groupby(messages, key=lambda message: message["role"]):
-            if role == "tool":
-                run = list(group)
-                matched = []
-                # Sort only fully resolved runs. Stable sorting keeps repeated
-                # results for a single call in arrival order.
-                for message in run:
-                    cid = message.get("tool_call_id", message.get("id"))
-                    position = positions.get(str(cid)) if cid is not None else None
-                    if position is None:
-                        canonical.extend(run)
-                        break
-                    matched.append((position, message))
-                else:
-                    matched.sort(key=lambda entry: entry[0])
-                    canonical.extend(message for _, message in matched)
-                continue
-            for message in group:
-                if role == "assistant":
-                    positions = {}
-                    for index, call in enumerate(message.get("tool_calls") or []):
-                        if not isinstance(call, dict):
-                            continue
-                        if (call_id := call.get("id")) is not None:
-                            positions.setdefault(str(call_id), index)
-                canonical.append(message)
         return canonical
 
     async def _generate_stream_content(
@@ -2701,10 +2669,13 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             # These templates pair tool results by position.
             sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
-            if self.is_qwen4_tokenizer and is_multimodal:
-                # The native tokenizer reorders results without a Jinja template.
-                # Collect media in the same order as its prompt placeholders.
-                messages = self._canonicalize_qwen4_tool_message_order(messages)
+            template_kwargs = request.chat_template_kwargs or {}
+            if is_multimodal and callable(self._normalize_mm_messages):
+                # Use the processor's message order for both media and prompt placeholders.
+                messages = self._normalize_mm_messages(
+                    messages,
+                    preserve_thinking=template_kwargs.get("preserve_thinking", True),
+                )
             elif (
                 self.template_manager.jinja_template_may_reorder_tool_results
                 or sort_text_runs
@@ -2748,8 +2719,7 @@ class OpenAIServingChat(OpenAIServingBase):
             template_response_format = self._template_response_format(request)
             if template_response_format is not None:
                 extra_template_kwargs["response_format"] = template_response_format
-            if request.chat_template_kwargs:
-                extra_template_kwargs.update(request.chat_template_kwargs)
+            extra_template_kwargs.update(template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(
                 uses_mistral_common=self._uses_mistral_common_tokenizer,
                 lossy_round_trip=self._prompt_text_round_trip_is_lossy,
