@@ -95,10 +95,13 @@ class MetadataGlueGraph:
     def run(self, attn_backend, fb_view, key) -> None:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
         captured glue graph once it is ready."""
+        backends = self._leaves(attn_backend)
         if any(
-            backend.requires_eager_metadata for backend in self._leaves(attn_backend)
+            backend.requires_eager_metadata_for(fb_view.forward_mode)
+            for backend in backends
         ):
-            self.disabled = True
+            # A mode-specific requirement must not disable other replay keys.
+            self.disabled = any(backend.requires_eager_metadata for backend in backends)
             self.eager += 1
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return

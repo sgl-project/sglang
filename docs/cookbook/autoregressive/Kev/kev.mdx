@@ -2,6 +2,7 @@
 title: Kev
 description: "Deploy the Kev decision models with SGLang. Kev returns calibrated probabilities for typed questions about a document, in sizes from 0.8B to 27B, each on one NVIDIA H200 in BF16."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

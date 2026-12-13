@@ -64,11 +64,9 @@ pub async fn abortable_before_generate<T>(
 }
 
 /// The app [`abortable_before_generate`] needs, for tests of an
-/// [`HttpLayer`] outside a running server, and the capture of what it logs.
+/// [`HttpLayer`] outside a running server.
 #[cfg(feature = "test-support")]
 pub mod test_support {
-    pub use crate::utils::logging::{CapturedLogs, capture_logs};
-
     use super::*;
     use crate::api_server::handlers::{AbortEnding, CoreConfig, CoreMetadata};
     use crate::tokenizer_manager::wiring::{AbortSource, TmEvent};
@@ -100,6 +98,7 @@ pub mod test_support {
             CoreConfig {
                 response_capacity: 1,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -177,6 +176,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),

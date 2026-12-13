@@ -2,6 +2,7 @@
 title: Jais 3
 description: "Deploy the IFM Jais 3 family with SGLang — BF16 recipes for six dense and Mixture-of-Experts checkpoints on NVIDIA H100 GPUs."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

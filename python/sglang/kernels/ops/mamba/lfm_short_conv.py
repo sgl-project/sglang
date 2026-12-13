@@ -139,27 +139,40 @@ def _lfm_short_conv_prefill_kernel(
         mask=valid_d & valid_t,
     )
 
-    # Exactly one token tile per sequence commits the final two gated inputs.
-    final_prev = tl.sum(tl.where(tt == end - 1, bx1.to(tl.float32), 0.0), axis=0).to(
-        tl.bfloat16
-    )
-    final_cur = tl.sum(tl.where(tt == end - 1, bx2.to(tl.float32), 0.0), axis=0).to(
-        tl.bfloat16
-    )
-    final_block = (token_block * BLOCK_T <= end - start - 1) & (
-        end - start - 1 < (token_block + 1) * BLOCK_T
-    )
-    final_mask = valid_d & active & final_block
-    tl.store(
-        state_ptr + state_base,
-        final_prev[None, :],
-        mask=final_mask,
-    )
-    tl.store(
-        state_ptr + state_base + state_stride_w,
-        final_cur[None, :],
-        mask=final_mask,
-    )
+    # Only the first tile reads history; it must also own the in-place writeback.
+    if token_block == 0:
+        tail_prev = end - 2
+        tail_mask = valid_d & active & (tail_prev >= start)
+        tail_b = tl.load(
+            b_ptr + tail_prev * b_stride_t + dd, mask=tail_mask, other=0.0
+        ).to(tl.float32)
+        tail_x = tl.load(
+            x_ptr + tail_prev * x_stride_t + dd, mask=tail_mask, other=0.0
+        ).to(tl.float32)
+        tail_bx = (tail_b * tail_x).to(tl.bfloat16)
+        history_prev = tl.load(
+            state_ptr + state_base + state_stride_w,
+            mask=valid_d & active & has_initial & (end - start == 1),
+            other=0.0,
+        )
+        final_prev = tl.where(tail_prev >= start, tail_bx, history_prev)
+        tail_cur = end - 1
+        tail_mask = valid_d & active & (tail_cur >= start)
+        tail_b = tl.load(
+            b_ptr + tail_cur * b_stride_t + dd, mask=tail_mask, other=0.0
+        ).to(tl.float32)
+        tail_x = tl.load(
+            x_ptr + tail_cur * x_stride_t + dd, mask=tail_mask, other=0.0
+        ).to(tl.float32)
+        final_cur = (tail_b * tail_x).to(tl.bfloat16)
+        final_mask = valid_d & active & (end > start)
+        tl.debug_barrier()
+        tl.store(state_ptr + state_base, final_prev, mask=final_mask)
+        tl.store(
+            state_ptr + state_base + state_stride_w,
+            final_cur,
+            mask=final_mask,
+        )
 
 
 @triton.jit
