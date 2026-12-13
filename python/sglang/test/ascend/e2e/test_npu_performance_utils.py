@@ -42,8 +42,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 AISBENCHMARK = "aisbench"
-BENCHSERVING = "bench-serving"
-BENCHMARK_TOOL_DEFAULT = BENCHSERVING
+SERVER_TRAFFIC = "server-traffic"
+BENCHMARK_TOOL_DEFAULT = SERVER_TRAFFIC
 AISBENCHMARK_DATASET_GSM8K = "gsm8k"
 AISBENCHMARK_DATASET_SHAREGPT = "sharegpt"
 AISBENCHMARK_DATASET_MM_CUSTOM_GEN = "mm-custom-gen"
@@ -368,7 +368,7 @@ def write_pkg_info_to_file(result_file):
         logger.error(f"Error getting packages: {e}")
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     host,
     port,
     model_path=None,
@@ -394,7 +394,7 @@ def run_bench_serving(
     cache_report=False,
     env=None,
 ):
-    """Run sglang.bench_serving against a live server and parse its metrics.
+    """Run sglang.benchmark.server_traffic against a live server and parse its metrics.
 
     With cache_report=True the returned metrics dict additionally carries
     the server's hierarchical KV hit rates:
@@ -410,7 +410,7 @@ def run_bench_serving(
     result_file = (
         "./bench_log.txt"
         if not metrics_path
-        else f"{metrics_path}/bench_serving_metrics.txt"
+        else f"{metrics_path}/server_traffic_metrics.txt"
     )
     logger.info(f"The metrics result file: {result_file}")
 
@@ -420,7 +420,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",
@@ -475,7 +475,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",
@@ -1106,7 +1106,7 @@ def assert_metrics(self, metrics):
     if getattr(self, "accept_rate", None):
         self.assertIsNotNone(
             metrics.get("accept_length"),
-            "accept_length not found in bench_serving output "
+            "accept_length not found in server_traffic output "
             "while accept_rate baseline is set",
         )
         self.assertIsNotNone(
@@ -1170,7 +1170,7 @@ def assert_metrics(self, metrics):
                     )
                 self.assertIsNotNone(
                     metrics.get(hit_rate_keys[tier]),
-                    f"{tier} hit rate not found in bench_serving output "
+                    f"{tier} hit rate not found in server_traffic output "
                     f"while min_hit_rate_pcts['{tier}'] is set; {hint}",
                 )
             dump_metric(
@@ -1451,7 +1451,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)
 
 
@@ -1542,7 +1542,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)
 
 
@@ -1634,5 +1634,5 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)
