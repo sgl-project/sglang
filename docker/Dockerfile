@@ -2,7 +2,10 @@
 
 ARG ENABLE_SGL_NVIDIA_MEGA=1
 
-ARG CUDA_VERSION=13.0.3
+# MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
+# strided cache views, and the SGLang monokernel plugin.
+ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+ARG CUDA_VERSION=13.4.1
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
 # AWS EFA userspace (libfabric, aws-ofi-nccl), see scripts/install_efa.sh.
@@ -16,7 +19,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
 ARG TARGETARCH
 ARG BUILD_TYPE=all
 ARG BRANCH_TYPE=remote
-ARG SGL_KERNEL_VERSION=0.4.11
+ARG SGL_KERNEL_VERSION=0.4.12
 ARG SGL_VERSION
 ARG USE_LATEST_SGLANG=0
 ARG GDRCOPY_VERSION=2.5.1
@@ -25,7 +28,7 @@ ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
-ARG FLASHINFER_VERSION=0.7.5.post1
+ARG FLASHINFER_VERSION=0.7.6.post1
 ARG MOONCAKE_VERSION=0.3.14
 ARG MSCCLPP_VERSION=sglang-v0.10.1
 
@@ -47,6 +50,10 @@ fi
 # create virtual env for sglang to avoid conflict with system python packages
 ARG PYTHON_VERSION
 COPY --from=uv /uv /uvx /usr/local/bin/
+# torch 2.15: its NCCL2 path crashes EPLB rebalance (#45456); Triton uses the image's ptxas.
+ENV TORCH_DIST_USE_NCCL2=0 \
+    TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+
 ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PYTHON_PREFERENCE=only-managed \
     UV_LINK_MODE=copy \
@@ -202,11 +209,13 @@ RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.ru
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --upgrade pip setuptools wheel html5lib six \
     && case "$CUDA_VERSION" in \
-        13.0.3) ;; \
+        13.0.3) KERNEL_INDEX="" ;; \
+        # The sglang wheel index carries the +cu134 builds of the pinned kernel.
+        13.4.1) KERNEL_INDEX="--index-url https://docs.sglang.ai/whl/cu134/" ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     # --no-deps prevents uv from pulling torch from default PyPI
-    && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} --reinstall --no-deps
+    && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} ${KERNEL_INDEX} --reinstall --no-deps
 
 # Copy the dependency spec, Rust extension sources, and shared API types.
 # Split from the pip install so changes to these build inputs invalidate the
@@ -216,10 +225,13 @@ COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: msal (needed by runai-model-streamer[azure]) requires
+# cryptography<51. Drop once msal allows 51.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
         13.0.3) CUINDEX=130 ;; \
+        13.4.1) CUINDEX=134 ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     && cd /tmp/sglang_deps/python \
@@ -229,7 +241,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt
@@ -248,7 +260,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         retinaface-py==0.0.2 \
     && uv pip install \
         "better-profanity==0.7.0" \
-        "nltk==3.9.1" \
+        "nltk==3.10.4" \
         "peft==0.18.1" \
     && python3 -c "import importlib.util as u; missing = [m for m in ('cosmos_guardrail', 'retinaface', 'better_profanity', 'nltk', 'cv2', 'peft', 'sentencepiece') if u.find_spec(m) is None]; assert not missing, f'guardrail deps missing: {missing}'"
 
@@ -281,10 +293,11 @@ RUN mkdir -p /wheels && \
 FROM torch_deps AS halops_wheel
 
 # HALOps (https://github.com/PaddlePaddle/HALOps): MXFP8 w8a8 dense GEMM kernels
-# for the opt-in --fp8-gemm-backend=halops. Only prebuilt wheels are published,
-# so fetch the one matching this image's Python and platform. A missing or
-# mismatched wheel leaves /wheels empty and the install step skips it.
-ARG HALOPS_VERSION=0.1.0
+# for the opt-in --fp8-gemm-backend=halops and the DSA prefill top-k. Only
+# prebuilt wheels are published, so fetch the one matching this image's Python
+# and platform. A missing or mismatched wheel leaves /wheels empty and the
+# install step skips it.
+ARG HALOPS_VERSION=0.2.0
 ARG HALOPS_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
 
 WORKDIR /build
@@ -308,6 +321,7 @@ ARG FLASHINFER_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
     case "$CUDA_VERSION" in \
         13.0.3) CUINDEX=130 ;; \
+        13.4.1) CUINDEX=134 ;; \
         *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
     esac \
     && mkdir -p /flashinfer_jit_output \
@@ -644,7 +658,10 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
 
 # Editable install (fast - dependencies already installed via constraints)
 # Clean up __pycache__/tests/pyc in same RUN to avoid writing ~28k files to layer
+# The Cargo cache mounts keep the crates fetched for the Rust extensions out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
     cd /sgl-workspace/sglang \
     && uv pip install --no-deps -e "python[${BUILD_TYPE}]" \
     && kernels lock python \
@@ -701,6 +718,36 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
         && python3 -c "from importlib.metadata import entry_points; assert any(e.name == 'nvidia_megakernel' for e in entry_points(group='sglang.srt.plugins')), 'sgl-nvidia-mega plugin not registered'"; \
     fi
 
+# MiniMax MSA (https://github.com/MiniMax-AI/MSA, MIT), editable because prefill compiles
+# against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
+# Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
+# unless a server passes the flag; commits that predate the plugin skip it.
+ARG MSA_COMMIT
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eu; \
+    if [ -z "${MSA_COMMIT}" ]; then \
+        echo 'WARNING: MSA_COMMIT is empty; the MSA kernels are not installed' >&2; \
+    else \
+        printf '%s\n' "${MSA_COMMIT}" | grep -Eq '^[0-9a-f]{40}$'; \
+        git init /sgl-workspace/minimax-msa; \
+        git -C /sgl-workspace/minimax-msa remote add origin https://github.com/MiniMax-AI/MSA.git; \
+        git -C /sgl-workspace/minimax-msa fetch --depth 1 origin "${MSA_COMMIT}"; \
+        git -C /sgl-workspace/minimax-msa checkout --detach FETCH_HEAD; \
+        git -C /sgl-workspace/minimax-msa submodule update --init --recursive; \
+        python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa; \
+        test -f /sgl-workspace/minimax-msa/third_party/cutlass/include/cutlass/cutlass.h; \
+        python3 -c "import importlib.metadata as m; d = m.packages_distributions(); \
+bad = {k: d.get(k) for k in ('inference', 'datas', 'msa_v1') if d.get(k) != ['minimax-msa']}; \
+assert not bad, f'MSA top-level packages are shadowed or missing: {bad}'"; \
+        if [ -f /sgl-workspace/minimax-msa/integrations/sglang/pyproject.toml ]; then \
+            python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa/integrations/sglang; \
+            python3 -c "from importlib.metadata import entry_points; \
+assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), 'MSA monokernel plugin not registered'"; \
+        else \
+            echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-nvidia-megakernel has no MSA plugin" >&2; \
+        fi; \
+    fi
+
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
 
@@ -718,3 +765,178 @@ LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
       ai.sglang.build.commit="${SGLANG_BUILD_COMMIT}" \
       ai.sglang.build.url="${SGLANG_BUILD_URL}" \
       ai.sglang.image.tag="${SGLANG_IMAGE_TAG}"
+
+########################################################
+########## Runtime Image ##############################
+########################################################
+#
+# PURPOSE: Production runtime environment with JIT support
+#
+# This stage creates a production-ready image containing:
+# - Pre-installed SGLang and CUDA dependencies
+# - Full CUDA toolchain for JIT compilation (DeepGEMM, Triton, FlashInfer)
+# - Optimized for inference workloads and deployment
+# - Smaller than framework (no dev tools like vim, tmux, nsight, etc.)
+#
+# Use this stage when you need:
+# - Production deployment of SGLang
+# - JIT compilation support for FP8/microscaling kernels
+# - Ready-to-run inference server environment
+#
+# Note: Uses devel base for complete NVCC toolchain required by DeepGEMM JIT
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS runtime
+
+ARG CUDA_VERSION
+ARG TARGETARCH
+ARG GDRCOPY_VERSION=2.5.1
+ARG PYTHON_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/ \
+    SGLANG_RUST_BUILD_MODE=never
+
+# Add GKE default lib and bin locations + CUDA compiler paths for FlashInfer JIT
+ENV PATH="${PATH}:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/cuda/nvvm/bin" \
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
+
+# Install runtime dependencies (devel base provides gcc/g++/build tools)
+RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
+    apt-get update && apt-get install -y --no-install-recommends --allow-change-held-packages \
+    wget \
+    # Core system utilities
+    ca-certificates \
+    netcat-openbsd \
+    curl \
+    ffmpeg \
+    git \
+    # Runtime libraries
+    libopenmpi3 \
+    libnuma1 \
+    numactl \
+    libibverbs1 \
+    libibumad3 \
+    librdmacm1 \
+    libnl-3-200 \
+    libnl-route-3-200 \
+    ibverbs-providers \
+    libgoogle-glog0v6t64 \
+    libunwind8 \
+    libboost-system1.83.0 \
+    libboost-thread1.83.0 \
+    libboost-filesystem1.83.0 \
+    libgrpc++1.51t64 \
+    libprotobuf32t64 \
+    libhiredis1.1.0 \
+    libcurl4 \
+    libczmq4 \
+    libfabric1 \
+    libssl-dev \
+    # RDMA runtime
+    rdma-core \
+    infiniband-diags \
+    perftest \
+    # Build tools for JIT compilation
+    ninja-build \
+    # NCCL packages needed for pynccl_allocator JIT compilation (-lnccl)
+    libnccl2 \
+    libnccl-dev \
+    # GPG key verification
+    gnupg2 \
+    linux-libc-dev \
+    && for py in python python3; do \
+        rm -f /usr/bin/$py \
+        && printf '#!/bin/sh\nexec /opt/sglang/bin/python "$@"\n' > /usr/bin/$py \
+        && chmod +x /usr/bin/$py; \
+    done \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# create virtual env for sglang to avoid conflict with system python packages
+COPY --from=uv /uv /uvx /usr/local/bin/
+COPY --from=base /opt/python /opt/python
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_LINK_MODE=copy \
+    VIRTUAL_ENV=/opt/sglang
+RUN UV_PYTHON_DOWNLOADS=never uv venv --python ${PYTHON_VERSION} /opt/sglang \
+    && /opt/sglang/bin/python -VV
+ENV PATH="/opt/sglang/bin:${PATH}"
+
+# Set up locale
+RUN apt-get update && apt-get install -y --no-install-recommends locales \
+    && locale-gen en_US.UTF-8 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LANG=en_US.UTF-8 \
+    LANGUAGE=en_US:en \
+    LC_ALL=en_US.UTF-8
+
+# Fix Trivy-reported CVEs (see framework stage for full CVE list)
+RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
+    apt-get update && apt-get install -y --only-upgrade \
+    binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
+    libctf0 libctf-nobfd0 libgprofng0 libsframe1 \
+    libgnutls30t64 \
+    libpam-modules libpam-modules-bin libpam-runtime libpam0g \
+    libsqlite3-0 libtasn1-6 \
+    dpkg dpkg-dev libdpkg-perl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy Python site-packages from framework (already cleaned of __pycache__/tests/pyc files)
+COPY --from=framework_final /opt/sglang/lib/python3.12/site-packages /opt/sglang/lib/python3.12/site-packages
+COPY --from=framework_final /opt/sglang/bin/pip* /opt/sglang/bin/
+
+# Copy SGLang workspace
+COPY --from=framework_final /sgl-workspace /sgl-workspace
+
+# Copy sgl-router binary
+COPY --from=framework_final /opt/sglang/bin/sgl-router /opt/sglang/bin/sgl-router
+
+# Copy sglang binary
+COPY --from=framework_final /opt/sglang/bin/sglang /opt/sglang/bin/sglang
+
+# Copy py-spy binary
+COPY --from=framework_final /opt/sglang/bin/py-spy /opt/sglang/bin/py-spy
+
+# Copy cache for kernels from kernels community
+COPY --from=framework_final /root/.cache/huggingface /root/.cache/huggingface
+COPY --from=framework_final /root/.cache/sglang /root/.cache/sglang
+
+# Copy GDRCopy runtime libraries (but not the build artifacts)
+COPY --from=framework_final /usr/lib/*-linux-gnu/libgdrapi.so* /usr/lib/
+COPY --from=framework_final /usr/bin/gdrcopy_* /usr/bin/
+COPY --from=framework_final /usr/src/gdrdrv-2.5.1 /usr/src/gdrdrv-2.5.1
+
+# Fix DeepEP IBGDA symlink in runtime
+RUN ln -sf /usr/lib/$(uname -m)-linux-gnu/libmlx5.so.1 /usr/lib/$(uname -m)-linux-gnu/libmlx5.so \
+    && ldconfig
+
+# Install the AWS EFA userspace, as in the framework image. Runs after the
+# site-packages copy because the script checks NIXL's LIBFABRIC plugin.
+ARG EFA_INSTALLER_VERSION
+ARG EFA_INSTALLER_SHA256
+RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
+    bash /tmp/install_efa.sh
+ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
+    PATH="/opt/amazon/efa/bin:${PATH}"
+
+WORKDIR /sgl-workspace/sglang
+
+# Keep build provenance at the end so metadata changes do not invalidate build layers.
+ARG SGLANG_BUILD_COMMIT=unknown
+ARG SGLANG_BUILD_URL=
+ARG SGLANG_IMAGE_TAG=local/sglang:dev
+ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
+    SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
+    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang:dev}
+LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
+      org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
+      org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \
+      org.opencontainers.image.url="${SGLANG_BUILD_URL}" \
+      ai.sglang.build.commit="${SGLANG_BUILD_COMMIT}" \
+      ai.sglang.build.url="${SGLANG_BUILD_URL}" \
+      ai.sglang.image.tag="${SGLANG_IMAGE_TAG}"
+
+# Default command
+CMD ["/bin/bash"]

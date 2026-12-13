@@ -214,6 +214,21 @@ Use `--lora-path` at startup or the [LoRA management API](/docs/sglang-diffusion
 - [`tarn59/pixel_art_style_lora_z_image_turbo`](https://huggingface.co/tarn59/pixel_art_style_lora_z_image_turbo)
 - [`wcde/Z-Image-Turbo-DeJPEG-Lora`](https://huggingface.co/wcde/Z-Image-Turbo-DeJPEG-Lora)
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Tongyi-MAI/Z-Image-Turbo \
+  --transformer-weights-path unsloth/Z-Image-Turbo-GGUF/z-image-turbo-Q4_K_M.gguf \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 1024x1024 against BF16 with the same seed: `Q4_K_M` (3.6 GiB) peaks at 8.0 GB versus 22.3 GB for BF16, with 19.9 dB PSNR; `Q8_0` (6.9 GiB) peaks at 11.0 GB with 28.2 dB. Every level from `Q2_K` to `Q8_0` in that repository loads.
+
 ## 5. Benchmark
 
 Test Environment:

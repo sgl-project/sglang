@@ -19,7 +19,7 @@ import re
 from array import array
 from collections import defaultdict
 from copy import copy
-from functools import lru_cache, partial
+from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -30,7 +30,6 @@ from transformers.activations import ACT2FN
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.attention.vision import (
     BATCH_BUCKETS,
     FLASHINFER_MAX_SEQLEN_BUCKETS,
@@ -69,12 +68,12 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
-    RotaryPosMixin,
-    WeightsMapper,
     compute_cu_seqlens_from_grid_numpy,
+    merge_block_positions,
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
@@ -358,7 +357,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         return x
 
 
-class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
+class Qwen3VLMoeVisionModel(nn.Module):
     def __init__(
         self,
         vision_config: Qwen3VLVisionConfig,
@@ -493,11 +492,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
     def rot_pos_emb(
         self, grid_thw: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # grid_thw is a list here: build the positions directly, without
+        # vision_position_ids' extra call and tensor check per forward
         pos_ids = []
         for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
+            base = merge_block_positions(h, w, self.spatial_merge_size)
             pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
         pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
@@ -972,9 +972,14 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         else:
             cu_seqlens = cu_seqlens.to("cpu")
 
+        # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
+        actual_seq_lengths_cpu = None
+        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+            actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=self.device,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
             packed_indptrs=packed_indptrs,
             sequence_lengths=flashinfer_sequence_lengths,
             flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -1119,9 +1124,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         # compute cu_seqlens
         cu_seqlens = compute_cu_seqlens_from_grid_numpy(grid_thw)
         return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
-
-
-cached_get_processor = lru_cache(get_processor)
 
 
 class Qwen3LLMModel(Qwen3Model):

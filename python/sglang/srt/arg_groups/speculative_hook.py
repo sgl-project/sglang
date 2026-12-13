@@ -93,16 +93,37 @@ def _resolve_speculative_algorithm_alias(
     speculative_draft_model_path: Optional[str],
     trust_remote_code: bool = False,
     kwargs: Optional[dict] = {},
+    target_model_path: Optional[str] = None,
+    target_revision: Optional[str] = None,
+    model_config_parser: str = "auto",
+    speculative_draft_model_revision: Optional[str] = None,
 ) -> Optional[str]:
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
     is_gemma4_draft = False
     if speculative_draft_model_path:
-        from sglang.srt.hf_transformers import get_config
+        if speculative_algorithm == "DSPARK" and not kwargs:
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                load_dspark_hf_config,
+            )
 
-        cfg = get_config(
-            speculative_draft_model_path, trust_remote_code=trust_remote_code, **kwargs
-        )
+            cfg = load_dspark_hf_config(
+                speculative_draft_model_path,
+                trust_remote_code=trust_remote_code,
+                revision=speculative_draft_model_revision,
+                model_override_args={},
+                model_config_parser=model_config_parser,
+                target_model_path=target_model_path,
+                target_revision=target_revision,
+            )
+        else:
+            from sglang.srt.hf_transformers import get_config
+
+            cfg = get_config(
+                speculative_draft_model_path,
+                trust_remote_code=trust_remote_code,
+                **{"revision": speculative_draft_model_revision, **kwargs},
+            )
         draft_archs = getattr(cfg, "architectures", None) or []
         is_gemma4_draft = any(
             arch in ("Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM")
@@ -181,16 +202,24 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             cfg.speculative_draft_model_path,
             trust_remote_code=cfg.trust_remote_code,
             kwargs=kwargs,
+            speculative_draft_model_revision=cfg.speculative_draft_model_revision,
+            target_model_path=getattr(cfg, "model_path", None),
+            target_revision=getattr(cfg, "revision", None),
+            model_config_parser=getattr(cfg, "model_config_parser", "auto"),
         ),
     )
 
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
-    # EAGLE/NEXTN to FROZEN_KV_MTP.
+    # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
     if (
         cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_decode_enable_radix_cache
-        and cfg.speculative_algorithm
-        not in (None, "DFLASH", "DSPARK", "EAGLE", "EAGLE3")
+        and cfg.speculative_algorithm is not None
+        and not SpeculativeAlgorithm.from_string(
+            cfg.speculative_algorithm
+        ).supports_decode_radix_cache()
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache is incompatible "
@@ -716,6 +745,52 @@ def _target_checkpoint_bundles_dspark_draft(server_args: ServerArgs) -> bool:
     return checkpoint_bundles_dspark_draft(model_config_of(server_args).hf_config)
 
 
+# The hooks that download a --model-path repo ID at --revision before the
+# spec handlers run, with the revision of their hub for an unset --revision.
+_TARGET_DOWNLOAD_DEFAULT_REVISIONS = {
+    "_resolve_hf_gguf_model_path": "main",
+    "_handle_modelscope_paths": "master",
+}
+
+
+def _target_download_default_revision(server_args: ServerArgs) -> Optional[str]:
+    """These hooks keep a local --model-path as it is, so their declaration
+    changes the path only for a repo ID. Later hooks, for example expert_pack,
+    can change the path again."""
+    model_path = (getattr(server_args, "_raw_input", None) or {}).get(
+        "model_path", server_args.model_path
+    )
+    for source, declared in getattr(server_args, "_resolved_overrides", None) or ():
+        if "model_path" not in declared:
+            continue
+        if (
+            source in _TARGET_DOWNLOAD_DEFAULT_REVISIONS
+            and declared["model_path"] != model_path
+        ):
+            return _TARGET_DOWNLOAD_DEFAULT_REVISIONS[source]
+        model_path = declared["model_path"]
+    return None
+
+
+def _check_bundled_draft_revision(server_args: ServerArgs) -> None:
+    """A hook has downloaded a --model-path repo ID at --revision, and a
+    bundled draft loads from that local path."""
+    default_revision = _target_download_default_revision(server_args)
+    if default_revision is None:
+        return
+    cfg = resolving_view(server_args)
+    revision = cfg.speculative_draft_model_revision
+    target_revision = cfg.revision or default_revision
+    if revision not in (None, target_revision):
+        raise ValueError(
+            f"--speculative-draft-model-revision {revision!r} differs from the "
+            f"target revision {target_revision!r}. A bundled draft loads from the "
+            "local download of --model-path at the target revision. Pass the same "
+            "value to --revision, or download the draft revision to a local "
+            "directory and pass it with --speculative-draft-model-path."
+        )
+
+
 _DSPARK_DRAFT_SUBFOLDER = "dspark"
 
 
@@ -787,14 +862,31 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     if cfg.attn_dp_size > 1:
         if not cfg.enable_dp_lm_head:
             raise ValueError("DSpark with dp attention requires --enable-dp-lm-head.")
-        allowed_a2a_backends = dspark_dp_a2a_backends(
-            model_config_of(server_args).hf_config.architectures[0]
-        )
+        architecture = model_config_of(server_args).hf_config.architectures[0]
+        allowed_a2a_backends = dspark_dp_a2a_backends(architecture)
+        # DeepEP under dp attention is only wired through the SAIL DeepGEMM MoE
+        # stack; every other platform keeps the per-model upstream allowlist.
+        if get_platform().is_sail and "deepep" not in allowed_a2a_backends:
+            allowed_a2a_backends += ("deepep",)
         if not _is_npu and cfg.moe_a2a_backend not in allowed_a2a_backends:
             raise ValueError(
                 "DSpark with dp attention supports moe_a2a_backend "
                 f"{', '.join(map(repr, allowed_a2a_backends))} for this model, got "
                 f"{cfg.moe_a2a_backend!r}."
+            )
+        cuda_deepep = (
+            cfg.device.startswith("cuda")
+            and not get_platform().is_sail
+            and cfg.moe_a2a_backend == "deepep"
+        )
+        bailing_deepep = cuda_deepep and architecture in (
+            "BailingMoeV3ForCausalLM",
+            "BailingMoeV3VLForConditionalGeneration",
+        )
+        if bailing_deepep and not get_platform().is_sm90:
+            raise ValueError(
+                "DSpark with dp attention and moe_a2a_backend 'deepep' is only "
+                "validated on Hopper (SM90); use 'none', 'megamoe', or 'mori'."
             )
         if not _is_npu and (
             cfg.moe_a2a_backend != "none"
@@ -810,7 +902,11 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."
                 )
-
+        if bailing_deepep and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
+            raise ValueError(
+                "DSpark DP with CUDA DeepEP requires "
+                "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION to remain disabled."
+            )
         if not _is_npu and cfg.attn_cp_size > 1:
             raise ValueError(
                 "DSpark with dp attention does not support context parallel "
@@ -840,19 +936,24 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 "_handle_dspark",
                 speculative_draft_model_path=cfg.model_path,
             )
-            declare_resolution(
-                server_args,
-                "_handle_dspark",
-                speculative_draft_model_revision=cfg.revision,
-            )
+            _check_bundled_draft_revision(server_args)
+            if cfg.speculative_draft_model_revision is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_dspark",
+                    speculative_draft_model_revision=cfg.revision,
+                )
             logger.info(
                 "DSpark draft weights are bundled in the target checkpoint; "
                 "defaulting --speculative-draft-model-path to --model-path (%s).",
                 cfg.model_path,
             )
         elif draft_dir := _target_checkpoint_dspark_subfolder(
-            cfg.model_path, cfg.revision, cfg.download_dir
+            cfg.model_path,
+            cfg.speculative_draft_model_revision or cfg.revision,
+            cfg.download_dir,
         ):
+            _check_bundled_draft_revision(server_args)
             declare_resolution(
                 server_args,
                 "_handle_dspark",
@@ -1206,7 +1307,9 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         draft_kv_ring_unsupported_reason,
     )
 
-    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get():
+        logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
     reason = draft_kv_ring_unsupported_reason(
@@ -1220,12 +1323,16 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_unified_memory=cfg.enable_unified_memory,
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
+        enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
     )
     if reason is not None:
-        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
     logger.info("DFLASH draft KV ring: on.")
     declare_resolution(
         server_args,
@@ -1421,6 +1528,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "BailingMoeForCausalLM",
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
         "MistralLarge3ForCausalLM",
         "PixtralForConditionalGeneration",
         "HYV3ForCausalLM",
@@ -1435,11 +1543,13 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "_handle_eagle_family",
                 speculative_draft_model_path=cfg.model_path,
             )
-            declare_resolution(
-                server_args,
-                "_handle_eagle_family",
-                speculative_draft_model_revision=cfg.revision,
-            )
+            _check_bundled_draft_revision(server_args)
+            if cfg.speculative_draft_model_revision is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_eagle_family",
+                    speculative_draft_model_revision=cfg.revision,
+                )
         else:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",

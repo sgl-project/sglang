@@ -21,7 +21,15 @@ import time
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -42,6 +50,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     SupportsDecodeTensorEntry,
     SupportsPrefillBody,
     SupportsStateSlotReset,
+    WeightRelayout,
     find_spec,
     registered_architectures,
     spec_registered,
@@ -51,6 +60,7 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -377,14 +387,120 @@ class DsaView:
         (layer_id, forward_batch)."""
         return self._backend.get_indexer_metadata
 
+    @property
+    def kv_store_layout(self) -> KvStoreLayoutView:
+        """The byte layout of one token's KV row in the pool."""
+        backend = self._backend
+        return kv_store_layout(
+            nope=backend.kv_lora_rank,
+            rope=backend.qk_rope_head_dim,
+            row_elements=backend.kv_cache_dim,
+            dtype=backend.kv_cache_dtype,
+            scaled=backend.dsa_kv_cache_store_fp8,
+            scale_ue8m0=backend.kv_scale_ue8m0,
+        )
+
+
+class KvStoreLayoutView(msgspec.Struct, frozen=True):
+    """One token's MLA KV row, in bytes: [nope | per-group scales | rope]."""
+
+    row_bytes: int
+    nope_width: int
+    nope_dtype: torch.dtype
+    rope_width: int
+    rope_dtype: torch.dtype
+    rope_offset: int  # bytes
+    scale_count: int  # 0 without per-group scales (raw FP8 or BF16 rows)
+    scale_group: int  # nope values per scale, 0 without scales
+    scale_dtype: Optional[torch.dtype]
+    scale_offset: int  # bytes
+    scale_ue8m0: bool  # scales rounded to powers of two
+    raw_fp8: bool  # FP8 rows without scales
+
+
+def kv_store_layout(
+    *,
+    nope: int,
+    rope: int,
+    row_elements: int,
+    dtype: torch.dtype,
+    scaled: bool,
+    scale_ue8m0: bool,
+) -> KvStoreLayoutView:
+    """The layout of a pool row of row_elements elements of dtype. Scaled rows are
+    fp8_ds_mla: FP8 nope, one FP32 scale per group of nope values, BF16 rope; the
+    group follows from the row width."""
+    if scaled:
+        scale_count, rest = divmod(row_elements - nope - 2 * rope, 4)
+        if rest or scale_count <= 0 or nope % scale_count:
+            raise ValueError(
+                f"a {row_elements}-byte fp8_ds_mla row does not hold {nope} nope "
+                f"values with per-group FP32 scales and {rope} BF16 rope values"
+            )
+        return KvStoreLayoutView(
+            row_bytes=row_elements,
+            nope_width=nope,
+            nope_dtype=torch.float8_e4m3fn,
+            rope_width=rope,
+            rope_dtype=torch.bfloat16,
+            rope_offset=nope + 4 * scale_count,
+            scale_count=scale_count,
+            scale_group=nope // scale_count,
+            scale_dtype=torch.float32,
+            scale_offset=nope,
+            scale_ue8m0=scale_ue8m0,
+            raw_fp8=False,
+        )
+    if row_elements != nope + rope:
+        raise ValueError(
+            f"a {row_elements}-element KV row is not {nope} nope + {rope} rope values"
+        )
+    return KvStoreLayoutView(
+        row_bytes=row_elements * dtype.itemsize,
+        nope_width=nope,
+        nope_dtype=dtype,
+        rope_width=rope,
+        rope_dtype=dtype,
+        rope_offset=nope * dtype.itemsize,
+        scale_count=0,
+        scale_group=0,
+        scale_dtype=None,
+        scale_offset=0,
+        scale_ue8m0=False,
+        raw_fp8=dtype == torch.float8_e4m3fn,
+    )
+
+
+class WriteView(msgspec.Struct, frozen=True):
+    """Where the running forward writes its KV rows: one pool slot a token. Index-K
+    rows go to the same slots, paged by KvPoolView.index_page_size."""
+
+    out_cache_loc: Optional[torch.Tensor]
+    physical: bool  # slots address the physical pool rather than virtual pages
+
 
 class ForwardView:
     """The running forward's attention data, read from its attention backend; built
-    at capture for a graph step, so its tensors are the ones the graph replays."""
+    at capture for a graph step, so its tensors are the ones the graph replays.
+    Without a forward batch (an eager prefill, a draft entry) write is None."""
 
-    def __init__(self, backend: Any, seal_cache: Optional[Callable] = None):
+    def __init__(
+        self,
+        backend: Any,
+        seal_cache: Optional[Callable] = None,
+        *,
+        forward_batch: Any = None,
+    ):
         self._backend = backend
         self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
+        self.write: Optional[WriteView] = (
+            None
+            if forward_batch is None
+            else WriteView(
+                out_cache_loc=forward_batch.out_cache_loc,
+                physical=bool(forward_batch.out_cache_loc_is_physical),
+            )
+        )
 
     @property
     def metadata(self) -> Any:
@@ -430,8 +546,9 @@ class MegakernelBinding:
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
 
-    def __init__(self, *, model: torch.nn.Module):
+    def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self.model = model
+        self.role = role  # "target" or "draft"
         self._sealed: dict[str, tuple] = {}
         self._cache_sources: dict[int, tuple] = {}
         # (pool, req_pool) and their tensor identities
@@ -440,9 +557,11 @@ class MegakernelBinding:
         # a sealed source assert_live does not re-read itself -> its re-read
         self._sources: dict[str, Callable[[], Any]] = {}
         self._dsa_backends: list[AttentionBackend] = []
-        # The target verify's auxiliary hidden-state width and dtype (0: none)
-        self._aux_width = 0
-        self._aux_dtype: Optional[torch.dtype] = None
+        self._verify_backend = None
+        self._verify_aux_width = 0
+        self._verify_dtype = None
+        self._verify_scratch_identity: Optional[tuple] = None
+        self._verify_captures: dict[str, tuple[torch.Tensor, Callable]] = {}
 
     def forward_view(
         self, forward_batch: Any = None
@@ -458,7 +577,14 @@ class MegakernelBinding:
         backend = get_attn_backend()
         self._seal("kv_pool", backend.token_to_kv_pool)
         if forward_batch is not None and isinstance(backend, HybridLinearAttnBackend):
-            full = backend.full_attn_backend.forward_metadata
+            from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
+
+            full_backend = backend.full_attn_backend
+            full = (
+                full_backend.forward_decode_metadata
+                if isinstance(full_backend, TRTLLMMLABackend)
+                else full_backend.forward_metadata
+            )
             linear = backend.linear_attn_backend.forward_metadata
             if isinstance(full, DSAMetadata):
                 block_table = full.real_page_table
@@ -466,27 +592,25 @@ class MegakernelBinding:
             else:
                 block_table = full.block_kv_indices
                 lengths = full.seq_lens_k
-            verify = (
-                self._verify_step(backend, forward_batch)
-                if forward_batch.forward_mode.is_target_verify()
-                else {}
-            )
+            q, scratch, aux = 1, None, None
+            if forward_batch.forward_mode.is_target_verify():
+                q, scratch, aux = self._verify_step(backend, forward_batch, full)
             return HybridForwardView(
                 hybrid=HybridStepView(
                     mla=MlaStepView(
                         block_table=block_table,
                         sequence_lengths=lengths,
                         write_slots=forward_batch.out_cache_loc,
-                        tokens_per_request=verify.get("tokens_per_request", 1),
+                        tokens_per_request=q,
                     ),
                     kda=KdaStepView(
                         state_indices=linear.mamba_cache_indices,
-                        verify_scratch_indices=verify.get("verify_scratch_indices"),
+                        verify_scratch_indices=scratch,
                     ),
-                    aux_hidden_states=verify.get("aux_hidden_states"),
+                    aux_hidden_states=aux,
                 )
             )
-        view = ForwardView(backend, self._seal_cache)
+        view = ForwardView(backend, self._seal_cache, forward_batch=forward_batch)
         dsa = view.dsa
         if dsa is not None:
             self._seal_dsa_buffers(backend, dsa)
@@ -496,50 +620,169 @@ class MegakernelBinding:
         """The view for an eager prefill step, without graph-static decode metadata."""
         return self.forward_view(forward_batch=None)
 
-    def _verify_step(self, backend: Any, forward_batch: Any) -> dict:
-        """A hybrid target verify's rows per request, each request's verify scratch
-        row and the auxiliary hidden-state rows the draft reads."""
-        linear = backend.linear_attn_backend
-        num_requests = int(forward_batch.batch_size)
-        tokens_per_request = int(forward_batch.spec_info.draft_token_num)
-        scratch = None
-        if linear.verify_intermediate_state_indices is not None:
-            cache_indices = linear.forward_metadata.mamba_cache_indices
-            scratch = select_verify_intermediate_state_indices(
-                linear.verify_intermediate_state_indices,
-                forward_batch.req_pool_indices,
-                lambda: cache_indices[:num_requests] >= 0,
-                linear.req_to_token_pool.size,
-            )[:num_requests]
-        aux = forward_batch.aux_hidden_states_buffer
-        if aux is None and self._aux_width > 0:
-            # A captured verify reads the graph runner's buffer; an eager one gets its own.
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "megakernel binding: a captured target verify needs the graph "
-                    "runner's auxiliary hidden-state buffer"
-                )
-            aux = torch.empty(
-                (num_requests * tokens_per_request, self._aux_width),
-                dtype=self._aux_dtype,
-                device=forward_batch.input_ids.device,
+    def relayout_weights(self, specs: Sequence[WeightRelayout]) -> list[torch.Tensor]:
+        """Per spec, a new [sum of rows, cols + row_pad] storage holding its parameters'
+        rows in order, the pad zero, and each parameter rebound to its rows' first cols
+        columns, so the model's own forward reads the same values. Only during the
+        build, which precedes KV sizing and graph capture; once installed, online weight
+        updates are refused, so the views stay the parameters. Refused under
+        remote-instance weight transfer, which registers the parameters' addresses
+        first. Moves one spec at a time, so the extra memory is one spec's storage;
+        raises naming a parameter that cannot move."""
+        if _installed(self.model) is not None:
+            raise RuntimeError(
+                "relayout_weights runs only while the megakernel builds, before it is "
+                "installed"
             )
-            forward_batch.aux_hidden_states_buffer = aux
-        return {
-            "tokens_per_request": tokens_per_request,
-            "verify_scratch_indices": scratch,
-            "aux_hidden_states": aux,
-        }
+        if _weight_addresses_published(self.role):
+            raise RuntimeError(
+                "relayout_weights: remote-instance weight transfer registers parameter "
+                "addresses before the build, and moved weights would leave them stale"
+            )
+        params = _relayout_params(self.model, specs)
+        storages = []
+        for spec in specs:
+            moved = [params[name] for name in spec.params]
+            cols = moved[0].shape[1]
+            storage = moved[0].new_empty(
+                (sum(param.shape[0] for param in moved), cols + spec.row_pad)
+            )
+            storage[:, cols:].zero_()
+            row = 0
+            for param in moved:
+                rows = param.shape[0]
+                storage[row : row + rows, :cols].copy_(param.data)
+                param.data = storage[row : row + rows, :cols]
+                row += rows
+            storages.append(storage)
+        return storages
 
     def preparation_view(self, model_runner: ModelRunner) -> PreparationView:
-        self._aux_width = model_runner.get_aux_hidden_states_width()
-        self._aux_dtype = model_runner.dtype
-        return self.pool_view(
+        view = self.pool_view(
             model_runner.token_to_kv_pool, model_runner.req_to_token_pool
         )
+        if view.hybrid is not None and any(
+            state.intermediate_ssm is not None
+            for state in view.hybrid.kda.states.values()
+        ):
+            if any(
+                state.intermediate_ssm is None
+                for state in view.hybrid.kda.states.values()
+            ):
+                raise ValueError("megakernel verify state is incomplete")
+            self._verify_backend = model_runner.attn_backend.linear_attn_backend
+            self._check_verify_ownership()
+            self._verify_aux_width = int(model_runner.get_aux_hidden_states_width())
+            self._verify_dtype = model_runner.dtype
+            indices = self._verify_backend.verify_intermediate_state_indices
+            if (
+                self._verify_aux_width <= 0
+                or indices.dtype != torch.int32
+                or indices.ndim != 1
+            ):
+                raise ValueError(
+                    "megakernel verify needs auxiliary storage and int32 scratch rows"
+                )
+            self._verify_scratch_identity = _identity(indices)
+        return view
+
+    def _check_verify_ownership(self) -> None:
+        if (
+            pp_spec_stable_rows_enabled()
+            or self._verify_backend.accept_lens_pool is not None
+        ):
+            raise ValueError(
+                "megakernel hybrid verify does not support PP-stable rows or fused acceptance"
+            )
+
+    def _verify_step(self, backend, batch, full):
+        linear = backend.linear_attn_backend
+        if linear is not self._verify_backend or self._verify_aux_width <= 0:
+            raise RuntimeError(
+                "megakernel hybrid verify was not prepared for this backend"
+            )
+        self._check_verify_ownership()
+        spec, metadata = batch.spec_info, linear.forward_metadata
+        if (
+            spec is None
+            or spec.draft_token_num not in (4, 5, 6, 7, 8)
+            or batch.ragged_verify_layout is not None
+            or metadata.retrieve_parent_token is not None
+        ):
+            raise ValueError("megakernel hybrid verify requires uniform q4-8 metadata")
+        q, requests = int(spec.draft_token_num), int(batch.batch_size)
+        rows = requests * q
+        if (
+            batch.input_ids.shape != (rows,)
+            or batch.out_cache_loc.shape != (rows,)
+            or metadata.mamba_cache_indices.shape != (requests,)
+            or full.seq_lens_k.shape != (requests,)
+            or full.block_kv_indices.shape[0] != requests
+            or metadata.query_start_loc is None
+            or metadata.query_start_loc.shape != (requests + 1,)
+        ):
+            raise ValueError("megakernel hybrid verify request/token metadata differs")
+        scratch = select_verify_intermediate_state_indices(
+            linear.verify_intermediate_state_indices,
+            batch.req_pool_indices,
+            None,
+            linear.req_to_token_pool.size,
+        )[:requests]
+        if scratch.shape != (requests,):
+            raise ValueError("megakernel verify scratch table is too small")
+        aux = batch.aux_hidden_states_buffer
+        shape = (rows, self._verify_aux_width)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if aux is None:
+            if capturing:
+                raise RuntimeError(
+                    "megakernel capture requires the runner auxiliary buffer"
+                )
+            aux = torch.empty(
+                shape, dtype=self._verify_dtype, device=batch.input_ids.device
+            )
+            batch.aux_hidden_states_buffer = aux
+        if (
+            aux.shape != shape
+            or aux.dtype != self._verify_dtype
+            or aux.device != batch.input_ids.device
+            or not aux.is_contiguous()
+        ):
+            raise ValueError("megakernel verify auxiliary buffer layout differs")
+        if capturing:
+            # Retain each bucket's owners; switching metadata for another bucket
+            # must not conceal replacement of a captured tensor.
+            for name, tensor, current in (
+                ("block_table", full.block_kv_indices, lambda: full.block_kv_indices),
+                ("lengths", full.seq_lens_k, lambda: full.seq_lens_k),
+                ("write_slots", batch.out_cache_loc, lambda: batch.out_cache_loc),
+                (
+                    "state_indices",
+                    metadata.mamba_cache_indices,
+                    lambda: metadata.mamba_cache_indices,
+                ),
+                ("aux", aux, lambda: batch.aux_hidden_states_buffer),
+            ):
+                key = f"q{q}/b{requests}/{name}"
+                previous = self._verify_captures.get(key)
+                if previous is not None and _identity(previous[0]) != _identity(tensor):
+                    raise RuntimeError(f"megakernel captured verify {key} changed")
+                self._verify_captures[key] = tensor, current
+        return q, scratch, aux
+
+    def check_capture_aux(self, runner) -> None:
+        for name, (tensor, _) in self._verify_captures.items():
+            if name.endswith("/aux"):
+                owner = runner.buffers.aux_hidden_states
+                if owner is None or _identity(owner[: tensor.shape[0]]) != _identity(
+                    tensor
+                ):
+                    raise RuntimeError(
+                        "megakernel captured auxiliary buffer differs from runner"
+                    )
 
     def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
         if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
             return PreparationView()
@@ -552,19 +795,7 @@ class MegakernelBinding:
         }
         states = {}
         for layer in mamba_mapping:
-            state = req_pool.mamba_pool.mamba2_layer_cache(req_pool.mamba_map[layer])
-            verifies = (
-                isinstance(state, MambaPool.SpeculativeState)
-                and state.intermediate_ssm is not None
-            )
-            states[layer] = KdaStateView(
-                conv=tuple(state.conv),
-                temporal=state.temporal,
-                intermediate_conv_window=(
-                    tuple(state.intermediate_conv_window) if verifies else ()
-                ),
-                intermediate_ssm=state.intermediate_ssm if verifies else None,
-            )
+            states[layer] = _hybrid_kda_state(pool, layer)
         indexer = None
         if pool.use_dsa:
             indexer = IndexerPoolView(
@@ -604,22 +835,16 @@ class MegakernelBinding:
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
-        from sglang.srt.mem_cache.memory_pool import MambaPool
-
         full = pool.full_kv_pool
         tensors = list(full.kv_buffer)
         if pool.use_dsa:
             tensors.extend(full.index_k_with_scale_buffer)
         for layer in req_pool.mamba_map:
-            state = req_pool.mamba_pool.mamba2_layer_cache(req_pool.mamba_map[layer])
+            state = _hybrid_kda_state(pool, layer)
             tensors.extend((*state.conv, state.temporal))
-            if (
-                isinstance(state, MambaPool.SpeculativeState)
-                and state.intermediate_ssm is not None
-            ):
-                tensors.extend(
-                    (*state.intermediate_conv_window, state.intermediate_ssm)
-                )
+            tensors.extend(state.intermediate_conv_window)
+            if state.intermediate_ssm is not None:
+                tensors.append(state.intermediate_ssm)
         return tuple(_identity(tensor) for tensor in tensors)
 
     def finish_step(self, forward_batch: Any) -> None:
@@ -661,6 +886,18 @@ class MegakernelBinding:
             and self._pool_identity(*self._hybrid_sources) != self._hybrid_identity
         ):
             raise RuntimeError("megakernel hybrid buffers changed after preparation")
+        if self._verify_backend is not None:
+            self._check_verify_ownership()
+            if (
+                _identity(self._verify_backend.verify_intermediate_state_indices)
+                != self._verify_scratch_identity
+            ):
+                raise RuntimeError(
+                    "megakernel verify scratch indices changed after preparation"
+                )
+        for name, (tensor, current) in self._verify_captures.items():
+            if _identity(current()) != _identity(tensor):
+                raise RuntimeError(f"megakernel captured verify {name} changed")
         current = {
             "kv_pool": self._current_pool,
             "engram_history": self._history,
@@ -721,6 +958,69 @@ class MegakernelBinding:
         return None if hasher is None else hasher.history
 
 
+def _weight_addresses_published(role: str) -> bool:
+    """Whether remote-instance weight transfer may have registered this model's
+    parameter addresses before the build: a transfer-engine seed, or a model loaded by
+    remote_instance (ModelExpress registers the weights it loads in its own loader)."""
+    cfg = get_model()
+    load_format = get_spec().speculative_draft_load_format if role == "draft" else None
+    return bool(cfg.remote_instance_weight_loader_start_seed_via_transfer_engine) or (
+        (load_format or cfg.load_format) == "remote_instance"
+    )
+
+
+def _relayout_params(
+    model: torch.nn.Module, specs: Sequence[WeightRelayout]
+) -> dict[str, torch.nn.Parameter]:
+    """The model's parameters by name, once every spec names movable ones: each named
+    once, contiguous dense 2-D and non-empty, alone on its storage (not tied or a view
+    of another), and alike in dtype, device and columns within its spec."""
+    params: dict[str, torch.nn.Parameter] = {}
+    on_storage: dict[int, set[str]] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        params[name] = param
+        on_storage.setdefault(param.untyped_storage().data_ptr(), set()).add(name)
+    seen: set[str] = set()
+    for spec in specs:
+        if not spec.params or spec.row_pad < 0:
+            raise ValueError(f"weight relayout {spec}: no parameters or row_pad < 0")
+        head = None
+        for name in spec.params:
+            param = params.get(name)
+            if param is None:
+                raise ValueError(f"weight relayout: {name} is not a parameter")
+            if name in seen:
+                raise ValueError(f"weight relayout: {name} is named more than once")
+            seen.add(name)
+            if (
+                param.layout != torch.strided
+                or param.dim() != 2
+                or param.numel() == 0
+                or not param.is_contiguous()
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} is not a contiguous dense non-empty 2-D "
+                    f"tensor (shape {tuple(param.shape)}, strides {param.stride()})"
+                )
+            sharing = on_storage[param.untyped_storage().data_ptr()] - {name}
+            if sharing:
+                raise ValueError(
+                    f"weight relayout: {name} shares its storage with {sorted(sharing)}"
+                )
+            head = param if head is None else head
+            if (param.dtype, param.device, param.shape[1]) != (
+                head.dtype,
+                head.device,
+                head.shape[1],
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} ({param.dtype}, {param.device}, "
+                    f"{param.shape[1]} columns) differs from {spec.params[0]} "
+                    f"({head.dtype}, {head.device}, {head.shape[1]} columns)"
+                )
+    return params
+
+
 def _dsa_view(backend: Any) -> Optional[DsaView]:
     # only the DSA backend resolves a DSA decode implementation
     if getattr(backend, "dsa_decode_impl", None) is None:
@@ -734,6 +1034,23 @@ def _dsa_buffers(dsa: DsaView) -> dict[str, Optional[torch.Tensor]]:
         "dsa_workspace": dsa.workspace_buffer,
         "dsa_kv_counter": dsa.multi_ctas_kv_counter_buffer,
     }
+
+
+def _hybrid_kda_state(pool: Any, layer: int) -> KdaStateView:
+    from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.mem_cache.memory_pool import MambaPool
+
+    route = pool.layer_router.read(layer, STATE_PART)
+    state = route.view.mamba2_layer_cache(route.view_layer_id)
+    if not pool.use_dsa and (
+        state.replayssm_d is not None or state.replayssm_rawv is not None
+    ):
+        raise ValueError("megakernel MLA/KDA state view does not support ReplaySSM")
+    windows, checkpoints = (), None
+    if isinstance(state, MambaPool.SpeculativeState):
+        windows = tuple(state.intermediate_conv_window)
+        checkpoints = state.intermediate_ssm
+    return KdaStateView(tuple(state.conv), state.temporal, windows, checkpoints)
 
 
 def _identity(value: Any) -> tuple:
@@ -1036,7 +1353,9 @@ def install_megakernel(
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
 
-    binding = _binding_class(hf_config.architectures, kind=spec.binding)(model=model)
+    binding = _binding_class(hf_config.architectures, kind=spec.binding)(
+        model=model, role="draft" if is_draft else "target"
+    )
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1537,6 +1856,8 @@ class _CaptureCheck:
         if self.is_done or not set(runner.capture_bs) <= set(captured):
             return
         self.is_done = True
+        if isinstance(self.dispatch.binding, MegakernelBinding):
+            self.dispatch.binding.check_capture_aux(runner)
         self.dispatch.binding.assert_live()
         routed = sorted(bs for bs, step in captured.items() if step is not None)
         if not routed:

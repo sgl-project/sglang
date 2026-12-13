@@ -39,6 +39,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    ContextManager,
     Dict,
     Iterable,
     List,
@@ -66,6 +67,12 @@ from sglang.srt.beam_search.output import (
 from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
+    is_minimax_sparse,
+)
+from sglang.srt.configs.nemotron_decision import (
+    is_nemotron_decision,
+    nemotron_decision_packing_error,
+    validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
@@ -75,12 +82,13 @@ from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
+from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
-    get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.hf_transformers.processor import get_text_tokenizer
 from sglang.srt.kv_canary.canary_info.tokenizer_manager_hook import (
     CanaryInfoTokenizerManagerHook,
     ReqStateCanaryInfo,
@@ -143,9 +151,16 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     unwrap_object_fields_from_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    PushedToRanks,
+    UnsentToRanks,
+    create_load_snapshot_reader,
+    pushed_counts_path,
+    unsent_counts_path,
+)
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
@@ -173,6 +188,9 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
+from sglang.srt.multimodal.transport.feature_transport import (
+    move_cuda_ipc_features_to_host,
+)
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
@@ -199,8 +217,10 @@ from sglang.srt.observability.request_metrics_exporter import (
     RequestMetricsExporterManager,
 )
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
+    attention_backends,
     get_context,
     get_device,
     get_disagg,
@@ -221,7 +241,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     supports_sampling_mask,
 )
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    validate_custom_params,
+)
 from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 from sglang.srt.server_args import (
     PortArgs,
@@ -231,6 +254,7 @@ from sglang.srt.server_args import (
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -335,6 +359,10 @@ class ReqState:
     ttft_observed: bool = False
 
     dispatched: bool = False
+    # The DP rank the request counts toward in ``unsent_to_ranks`` until it is
+    # sent (None: not counted, or no longer), and the input ids it counted.
+    unsent_dp_rank: Optional[int] = None
+    unsent_tokens: int = 0
     abort_sent: bool = False
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
@@ -656,28 +684,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
-    _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    # The generation requests this process sends toward each DP rank's
+    # scheduler (None in a tokenizer worker, whose MultiTokenizerRouter
+    # counts them), and every sender's counts, from which /v1/loads reports
+    # what each snapshot has not received; set with the IPC channels, and
+    # both left None under elastic EP (see ``PushedToRanks``).
+    pushed_to_ranks: Optional[PushedToRanks] = None
+    all_pushed_to_ranks: Optional[PushedToRanks] = None
+    # The generation requests this process accepted toward each DP rank and
+    # has not sent yet, and their input ids, which /v1/loads also counts as
+    # unreceived; with
+    # several tokenizer workers it reads every worker's. Left None with the
+    # counts above.
+    unsent_to_ranks: Optional[UnsentToRanks] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
-
-    def _notify_engine_state_changed(self) -> None:
-        callback = self._engine_state_changed_callback
-        if callback is None:
-            return
-        try:
-            callback()
-        except Exception:
-            logger.exception("Engine-state change callback failed")
 
     def _set_engine_state_field(self, name: str, value: Any) -> None:
         if value == getattr(self, name, None):
             return
         setattr(self, name, value)
-        self._notify_engine_state_changed()
-
-    def set_engine_state_changed_callback(self, callback: Callable[[], None]) -> None:
-        self._engine_state_changed_callback = callback
 
     @property
     def server_status(self):
@@ -798,6 +825,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
+        self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        self.decision_packing_error = (
+            nemotron_decision_packing_error(
+                self.model_config.hf_config,
+                self.model_config.dtype,
+                get_device().device,
+            )
+            if self.is_single_token_read
+            else None
+        )
+        self.single_read_max_input_tokens = (
+            self.model_config.nemotron_decision_config["max_input_tokens"]
+            if self.is_single_token_read
+            else None
+        )
         self.max_req_len = None
         self.max_req_input_len = None
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
@@ -840,8 +882,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if get_serving().skip_tokenizer_init:
                 self.tokenizer = None
             else:
-                self.tokenizer = get_tokenizer(
+                self.tokenizer = get_text_tokenizer(
                     get_serving().tokenizer_path,
+                    model_architectures=self.model_config.hf_config.architectures,
                     tokenizer_mode=get_serving().tokenizer_mode,
                     trust_remote_code=get_model().trust_remote_code,
                     revision=get_model().revision,
@@ -899,20 +942,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             port_args,
             caller="TokenizerManager",
         )
+        num_dp_ranks = get_parallel().num_dp_ranks
+        if get_exec().moe.elastic_ep_backend is not None:
+            # A rank's scheduler can rejoin and count from 0 again.
+            logger.info(
+                "Elastic EP: /v1/loads reports num_unreceived_reqs and "
+                "num_unreceived_uncached_tokens as 0"
+            )
+        elif self.tokenizer_ipc_name is None:
+            self.pushed_to_ranks = PushedToRanks(num_dp_ranks)
+            self.all_pushed_to_ranks = self.pushed_to_ranks
+            self.unsent_to_ranks = UnsentToRanks(num_dp_ranks)
+        else:
+            # The MultiTokenizerRouter counts what it relays for every worker.
+            self.all_pushed_to_ranks = PushedToRanks.shared(
+                pushed_counts_path(port_args.instance_id), num_dp_ranks, create=False
+            )
+            self.unsent_to_ranks = UnsentToRanks.shared(
+                unsent_counts_path(port_args.instance_id), num_dp_ranks
+            )
 
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        return sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj) as counted:
+            future = sock_send(self.send_to_scheduler, obj)
+        if counted:
+            self.pushed_to_ranks.take_back_unless_sent(counted, future)
+        return future
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        await async_sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj):
+            await async_sock_send(self.send_to_scheduler, obj)
+
+    def _counted_send(self, obj: Any) -> ContextManager[Optional[tuple]]:
+        """Count the generation requests ``obj`` carries in ``pushed_to_ranks``
+        around their send (``PushedToRanks.sending``), when this process
+        counts them; yields the requests counted, or None."""
+        if self.pushed_to_ranks is None:
+            return nullcontext()
+        return self.pushed_to_ranks.sending(obj)
 
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # Used with a single tokenizer worker; with several, the router's table.
+        self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -984,6 +1061,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.is_pause_cond = asyncio.Condition()
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
+        # Serializes checkpoint prepare and restore within this process.
+        self.checkpoint_lock = asyncio.Lock()
+        # Whether the last checkpoint reply had a rank outside RUNNING, so
+        # continue_generation only asks the scheduler after a prepare.
+        self.checkpoint_active = False
 
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()
@@ -1124,6 +1206,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    def _shares_kv_handshake_room(self, obj: GenerateReqInput) -> bool:
+        # The n>1 fan-out copies one bootstrap_room into every sample; only a
+        # request the prefill answers alone or the fake backend registers none.
+        if self.disaggregation_mode not in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            return False
+        if obj.parallel_sample_num == 1:
+            return False
+        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+        if transfer_backend == TransferBackend.FAKE:
+            return False
+        return not all(
+            lacks_decode_peer(
+                obj[i],
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=transfer_backend,
+            )
+            for i in range(obj.batch_size)
+        )
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1144,6 +1248,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--enable-strict-thinking"
             )
 
+        if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
+            raise ValueError(
+                "Parallel sampling (n > 1) is not supported under PD "
+                "disaggregation; send n separate requests instead."
+            )
+
         self._validate_routed_dp_rank(obj)
 
         self._init_req_state(obj, request)
@@ -1151,9 +1261,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rid: self.rid_to_state[rid]
             for rid in ([obj.rid] if obj.is_single else obj.rid)
         }
+        for rid, state in request_states.items():
+            if self.pending_aborts.consume(rid):
+                # Aborted before it registered: finished without dispatch.
+                state.abort_sent = True
         for state in request_states.values():
             state.waiting_at_pause_gate = True
         try:
+            # Counted, with their input ids, from here until each request is
+            # sent, so /v1/loads shows the requests still being tokenized or
+            # preprocessed.
+            self._count_unsent(request_states.values())
             if get_disagg().language_only:
                 self._handle_epd_disaggregation_encode_request(obj)
 
@@ -1203,6 +1321,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # cleanup.
             self._release_req_states_on_failure(request_states)
             raise
+        finally:
+            for state in request_states.values():
+                self._release_unsent(state)
+
+    def _count_unsent(self, states: Iterable[ReqState]) -> None:
+        """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
+        toward the DP rank each names, when this process counts them, with
+        the input ids each carries now: a token-in request's, media
+        placeholders included, or none for text, which has none until it is
+        tokenized."""
+        if self.unsent_to_ranks is None:
+            return
+        for state in states:
+            input_ids = state.obj.input_ids
+            num_tokens = 0 if input_ids is None else len(input_ids)
+            state.unsent_dp_rank = self.unsent_to_ranks.add(
+                getattr(state.obj, "routed_dp_rank", None), num_tokens
+            )
+            if state.unsent_dp_rank is not None:
+                state.unsent_tokens = num_tokens
+
+    def _release_unsent(self, state: ReqState) -> None:
+        """Stop counting ``state``'s request as unsent, taking back exactly
+        what ``_count_unsent`` counted: right before its send, which counts
+        it as sent, or as it ends without being sent. Idempotent."""
+        if self.unsent_to_ranks is not None and state.unsent_dp_rank is not None:
+            self.unsent_to_ranks.add(state.unsent_dp_rank, state.unsent_tokens, -1)
+            state.unsent_dp_rank = None
+            state.unsent_tokens = 0
 
     def _detect_input_format(
         self, texts: Union[str, List[str]], is_cross_encoder: bool
@@ -1573,7 +1720,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
-        self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        self._validate_one_request(
+            obj, input_ids, is_multimodal=is_multimodal, token_type_ids=token_type_ids
+        )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -1695,6 +1844,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_ids: List[int],
         *,
         is_multimodal: bool = False,
+        token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
         if get_exec().features.enable_encoder_swa_bounded_replay:
@@ -1718,23 +1868,79 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
+            validate_packed_decision_request(
+                obj,
+                input_ids,
+                self.model_config,
+                is_single_token_read=self.is_single_token_read,
+                packing_error=self.decision_packing_error,
+            )
+        if self.is_single_token_read:
+            if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
+                raise ValueError(
+                    "Nemotron Decision does not support stateful session_params "
+                    "because every bidirectional read requires the complete prompt."
+                )
+            prompt_len = (
+                len(input_ids)
+                if input_ids is not None
+                else (
+                    len(obj.input_embeds)
+                    if isinstance(obj, GenerateReqInput)
+                    and obj.input_embeds is not None
+                    else 0
+                )
+            )
+            limit = max_joint_prompt_tokens(
+                max_req_input_len=self.max_req_input_len,
+                max_prefill_tokens=get_schedule().max_prefill_tokens,
+            )
+            limit = min(limit, self.single_read_max_input_tokens)
+            if prompt_len > limit:
+                raise ValueError(
+                    f"Nemotron Decision requires the complete prompt in one prefill "
+                    f"({prompt_len} tokens, limit {limit}); shorten the input "
+                    "or increase the server's prompt budget."
+                )
+            max_new_tokens = obj.sampling_params.get("max_new_tokens")
+            if max_new_tokens is None or max_new_tokens > 1:
+                raise ValueError(
+                    "Nemotron Decision supports single-token reads only; "
+                    "use /v1/systemone or max_new_tokens <= 1."
+                )
         input_len = len(input_ids) if input_ids is not None else 0
+        is_bidir = isinstance(obj, GenerateReqInput) and (
+            obj.bidir_prefix_len not in (None, -1)
+        )
         error_msg = get_input_length_error(
-            input_len, self.max_req_input_len, is_multimodal=is_multimodal
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
+            is_multimodal=is_multimodal,
+            is_bidir=is_bidir,
         )
         if error_msg is not None:
-            if is_multimodal or not self.allow_auto_truncate:
+            if is_multimodal or is_bidir or not self.allow_auto_truncate:
                 raise ValueError(error_msg)
             logger.warning(
                 f"The input ({input_len} tokens) is longer than the maximum "
                 f"allowed length ({self.max_req_input_len} tokens on this "
                 "server). Truncating the input."
             )
-            input_ids[:] = truncate_input_ids(
+            truncated = truncate_input_ids(
                 input_ids,
                 max_len=self.max_req_input_len,
                 preserve_last_token_id=self._embedding_preserve_last_token_id,
             )
+            if token_type_ids is not None:
+                # The model adds one type embedding per token. The last slot
+                # holds the trailing separator, so it takes that token's type id.
+                last_type_id = token_type_ids[-1]
+                del token_type_ids[len(truncated) :]
+                preserved_id = self._embedding_preserve_last_token_id
+                if truncated and input_ids[-1] == preserved_id:
+                    token_type_ids[-1] = last_type_id
+            input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens
@@ -1810,6 +2016,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "The server is not configured to enable custom logit processor. "
                     "Please set `--enable-custom-logit-processor` to enable this feature."
                 )
+            self._validate_bidir_prefix_len(obj=obj, input_ids=input_ids)
             if (
                 obj.return_sampling_mask
                 and obj.custom_logit_processor
@@ -1831,6 +2038,95 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "return_flat_raw_sampling_mask can only be set when "
                     "return_sampling_mask=true."
                 )
+
+    def _validate_bidir_prefix_len(
+        self,
+        *,
+        obj: GenerateReqInput,
+        input_ids: Optional[List[int]],
+    ) -> None:
+        if obj.bidir_prefix_len is None:
+            return
+        if type(obj.bidir_prefix_len) is not int or obj.bidir_prefix_len < -1:
+            raise ValueError(
+                "bidir_prefix_len must be an integer >= -1 for each prompt, "
+                f"got {obj.bidir_prefix_len!r}."
+            )
+        if obj.bidir_prefix_len < 0:
+            return
+        attn_chunk = self.model_config.attention_chunk_size
+        sliding_window = self.model_config.sliding_window_size
+        if (
+            attention_backends()[0] != "triton"
+            or get_schedule().page_size != 1
+            or self.model_config.is_hybrid_swa
+            or (
+                sliding_window is not None
+                and sliding_window > 0
+                and not self.model_config.has_inactive_beam_window
+            )
+            or self.model_config.has_custom_sliding_window
+            or (attn_chunk is not None and attn_chunk > 0)
+            or get_exec().deterministic.enable_deterministic_inference
+            or get_parallel().attn_dcp_size > 1
+            or get_exec().overlap.enable_two_batch_overlap
+        ):
+            raise ValueError(
+                "bidir_prefix_len requires --attention-backend triton with "
+                "--page-size 1 and no sliding-window or "
+                "chunked local attention, without "
+                "--enable-deterministic-inference, DCP, or "
+                "--enable-two-batch-overlap."
+            )
+        memory = get_memory()
+        if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
+            # FlexKV keys lookup and store by token ids alone, dropping extra_key.
+            raise ValueError("bidir_prefix_len cannot be combined with FlexKV.")
+        if memory.enable_lmcache:
+            # LMCache salts lookup and store through one caller-controlled string space.
+            raise ValueError("bidir_prefix_len cannot be combined with LMCache.")
+        if (
+            not self.model_config.is_generation
+            or self.model_config.is_encoder_decoder
+            or self.model_config.has_noncausal_attention
+            or get_exec().dllm.dllm_algorithm is not None
+        ):
+            # extend_attention_fwd applies block_boundaries only on causal layers.
+            raise ValueError(
+                "bidir_prefix_len requires a causal decoder generation model "
+                "without --dllm-algorithm."
+            )
+        if is_minimax_sparse(self.model_config.hf_config):
+            # Sparse layers run their own prefill kernel, which takes no block boundary.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with MiniMax sparse attention."
+            )
+        if SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle():
+            # Non-hybrid EAGLE trees key by bigram: a P-token state has only P - 1 keys.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with EAGLE/NEXTN "
+                "speculative decoding."
+            )
+        if obj.session_params is not None:
+            raise ValueError("bidir_prefix_len cannot be combined with session_params.")
+        if obj.input_embeds is not None:
+            raise ValueError("bidir_prefix_len cannot be combined with input_embeds.")
+        if obj.contains_mm_input():
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with multimodal input."
+            )
+        prompt_len = len(input_ids) if input_ids is not None else 0
+        chunk = get_schedule().chunked_prefill_size
+        if obj.bidir_prefix_len > prompt_len or (
+            chunk is not None and 0 < chunk < prompt_len
+        ):
+            raise ValueError(
+                f"bidir_prefix_len ({obj.bidir_prefix_len}) must lie within "
+                f"the prompt ({prompt_len} tokens), and the prompt must fit "
+                f"in --chunked-prefill-size ({chunk})."
+            )
 
     def _validate_joint_schema_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
@@ -1985,6 +2281,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # The forward indexes the prompt's hidden states with these positions;
         # an empty list or an out-of-range position crashes it.
         indices = obj.token_indices_to_pool
+        delimiters = obj.multi_item_delimiter_indices
+        if indices is not None or delimiters is not None:
+            session_params = (
+                obj.session_params if isinstance(obj, GenerateReqInput) else None
+            )
+            session_id = (
+                session_params.get("id")
+                if isinstance(session_params, dict)
+                else (
+                    session_params.id
+                    if isinstance(session_params, SessionParams)
+                    else None
+                )
+            )
+            if session_id is not None:
+                raise ValueError(
+                    "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                    "are not supported with sessions."
+                )
         if indices is None:
             return
         # Only a prompt-only request reads these positions; any other request
@@ -2039,6 +2354,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs = {**self.preferred_sampling_params, **obj.sampling_params}
         else:
             sampling_kwargs = dict(obj.sampling_params)
+        # Schema-only flag: "max_new_tokens": null unless the client set a limit.
+        if sampling_kwargs.pop("use_remaining_context", None) and (
+            "max_new_tokens" not in obj.sampling_params
+        ):
+            sampling_kwargs["max_new_tokens"] = None
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(
@@ -2048,6 +2368,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs["watermark"] = obj.watermark
         if isinstance(obj, GenerateReqInput) and obj.max_thinking_tokens is not None:
             sampling_kwargs = dict(sampling_kwargs)
+            # Checked before the merge: dict() would turn [] into {} and a list of
+            # pairs into an object, so verify() would never see the original value.
+            validate_custom_params(sampling_kwargs.get("custom_params"))
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
             custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
@@ -2110,9 +2433,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
                 positional_embed_overrides=obj.positional_embed_overrides,
+                decision_layout=obj.decision_layout,
                 session_id=obj.session_id,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
+                bidir_prefix_len=(
+                    obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
+                ),
                 require_reasoning=obj.require_reasoning,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,
@@ -2257,7 +2584,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else None
                 ),
             )
-            self._validate_one_request(req, input_ids)
+            self._validate_one_request(req, input_ids, token_type_ids=token_type_ids)
             tokenized_objs.append(
                 self._create_tokenized_object(
                     req, req.text, input_ids, None, None, token_type_ids
@@ -2407,6 +2734,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
+            if state is not None:
+                # Counted as sent from here (``_dispatch_to_scheduler``).
+                self._release_unsent(state)
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
@@ -2472,6 +2802,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state = self.rid_to_state.get(rid)
         if state is None or not state.abort_sent:
             return False
+        # Never sent: it ends here, before its batch siblings do.
+        self._release_unsent(state)
         dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
         if dispatch_ready is not None:
             dispatch_ready.set()
@@ -2623,6 +2955,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
+            # Counted as sent from here (``_dispatch_to_scheduler``).
+            for state in states.values():
+                if state is not None:
+                    self._release_unsent(state)
             send_future = self._dispatch_to_scheduler(batch_req)
             try:
                 for tokenized_obj, time_stat in zip(tokenized_objs, time_stats):
@@ -2716,7 +3052,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Schedule at most one LoRA release per state, returning the new task if any."""
         if state.lora_released:
             return None
-        if not (self.enable_lora and state.obj.lora_path):
+        if not (self.enable_lora and state.obj.lora_path and state.obj.lora_id):
             return None
         state.lora_released = True
         task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
@@ -2949,6 +3285,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_objs = await asyncio.gather(
                 *(self._tokenize_one_request(obj) for obj in objs)
             )
+            if self.mm_processor is not None:
+                # A CUDA IPC slice is freed once one dispatch consumes it,
+                # but the warmup and each sample below dispatch these features.
+                await move_cuda_ipc_features_to_host(
+                    mm_inputs_batch=[t.mm_inputs for t in tokenized_objs],
+                    pool=self.mm_processor.cudaipc_mmfeature_pool,
+                )
 
             # Cache the common prefix for parallel sampling
             for i in range(batch_size):
@@ -2971,6 +3314,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self._init_req_state(tmp_obj)
                 state = self.rid_to_state[tmp_obj.rid]
                 request_states[tmp_obj.rid] = state
+                # The prompt goes out first as this warmup: its first initial
+                # request's unsent count moves to the warmup and ends when the
+                # warmup is sent.
+                initial_state = request_states[objs[i].rid]
+                state.unsent_dp_rank = initial_state.unsent_dp_rank
+                state.unsent_tokens = initial_state.unsent_tokens
+                initial_state.unsent_dp_rank = None
+                initial_state.unsent_tokens = 0
                 await self._send_with_disconnect_monitor(
                     self._send_one_request(tokenized_obj), tmp_obj, request
                 )
@@ -2979,6 +3330,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
                 initial_state = request_states[initial_rid]
+                # The samples below are sent under new rids: the other initial
+                # requests stop counting as unsent before they go.
+                self._release_unsent(initial_state)
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     initial_req_states[initial_rid] = initial_state
 
@@ -3095,8 +3449,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
+                # Not registered yet: the request may still be in the HTTP backlog.
+                self.pending_aborts.record(rid)
                 return
-        req = AbortReq(rid=rid, abort_all=abort_all)
+        req = AbortReq(
+            rid=rid,
+            abort_all=abort_all,
+            from_non_owner=not abort_all and state is None,
+        )
         try:
             self._dispatch_to_scheduler(req)
         except BaseException:
@@ -3143,6 +3503,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        await self._refuse_continue_during_checkpoint()
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
@@ -3708,7 +4069,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Non-streaming outputs are batched; use the scheduler's first-token time.
         if getattr(state.obj, "stream", False):
             return None
-        stamp = _scheduler_time_stats(request_stats).prefill_finished_time
+        time_stats = _scheduler_time_stats(request_stats)
+        # A PD decode server never stamps prefill_finished_time.
+        stamp = (
+            time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
+        )
         if stamp is None:
             return None
         ts = convert_realtime_to_time(stamp)
@@ -4140,7 +4505,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.last_completion_tokens = completion_tokens
                 self.metrics_collector.observe_time_to_first_token(
                     labels,
-                    state.time_stats.get_first_token_latency(),
+                    state.time_stats.since_prefill_received
+                    + state.time_stats.get_first_token_latency(),
                     stream=getattr(state.obj, "stream", False),
                 )
         else:
@@ -4263,7 +4629,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
     ):
         should_dump_pyspy = envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
-        should_dump_cuda_coredump = envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get()
+        should_dump_cuda_coredump = (
+            envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda()
+        )
         should_dump_diagnostics = should_dump_pyspy or should_dump_cuda_coredump
         if not self.crash_dump_folder and not should_dump_diagnostics:
             return
@@ -4905,6 +5273,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         created_time = obj.received_time
+        received_ts = (
+            prefill_received_ts(request.headers)
+            if request is not None and envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get()
+            else None
+        )
 
         external_trace_header = None
         if self.enable_trace:
@@ -4947,6 +5320,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.enable_trace:
                 time_stats.init_trace_ctx(rid, bootstrap_room, external_trace_header)
             time_stats.set_created_time(created_time)
+            if received_ts is not None:
+                # Never negative: a prefill clock ahead of this one must not make
+                # the TTFT shorter than this server's own.
+                time_stats.since_prefill_received = max(
+                    0.0, convert_time_to_realtime(time_stats.created_time) - received_ts
+                )
             new_states[rid] = state
 
         self.rid_to_state.update(new_states)

@@ -1,6 +1,7 @@
 """The request layout: payload a running request owns beside its state slot and
 the prefix tree never caches, one entry per request row."""
 
+import math
 from dataclasses import dataclass
 from typing import ClassVar, Dict, Tuple
 
@@ -9,7 +10,7 @@ import torch
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
-from sglang.srt.mem_cache.layout.token_major import align_entry_bytes
+from sglang.srt.mem_cache.layout.token_major import ENTRY_ALIGN_BYTES
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -21,6 +22,11 @@ class RequestSubPoolSpec(SubPoolSpec):
     zero_units_on_handout: ClassVar[bool] = True
 
     parts: Tuple[TensorPartDecl, ...] = ()
+    # Bytes the entry pitch must be a whole multiple of (see TensorEntryLayout).
+    pitch_multiple: int = 1
+    # ``(part name, bytes)``: every row of the named parts starts on a multiple
+    # of those bytes (see TensorEntryLayout).
+    row_alignments: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self):
         super().__post_init__()
@@ -32,11 +38,17 @@ class RequestSubPoolSpec(SubPoolSpec):
             )
 
     def entry_layout(self) -> TensorEntryLayout:
-        return TensorEntryLayout(self.parts)
+        return TensorEntryLayout(
+            self.parts,
+            row_alignments=dict(self.row_alignments),
+            pitch_multiple=self.pitch_multiple,
+        )
 
     def entry_bytes(self) -> int:
         # Whole-unit copies and zeroing move int64 words.
-        return align_entry_bytes(self.entry_layout().entry_bytes)
+        layout = self.entry_layout()
+        pitch = math.lcm(ENTRY_ALIGN_BYTES, self.pitch_multiple, layout.alignment)
+        return -(-layout.entry_bytes // pitch) * pitch
 
     def get_dtype(self) -> torch.dtype:
         return torch.uint8
