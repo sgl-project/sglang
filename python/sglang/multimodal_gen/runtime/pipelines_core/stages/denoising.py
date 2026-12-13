@@ -36,6 +36,8 @@ from sglang.kernels.ops.diffusion import (
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
+    VIDU_S3_FUSED_OPS,
+    VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
     QualityGatedFusion,
 )
@@ -49,6 +51,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipeline
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
     resolve_skip_softmax_params,
+    resolve_step_precision,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
@@ -114,6 +117,10 @@ from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
     configure_sta,
     save_mask_search_results,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.step_precision import (
+    install_step_precision_linears,
+    set_high_precision_linear,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     set_forward_context,
@@ -132,6 +139,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.preview import (
+    LatentPreviewer,
+    flow_denoised_estimate,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -210,12 +221,15 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
+    ("lossless", VIDU_S3_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
     # promotes them to FP32
     ("high", SANA_VIDEO_LINEAR_ATTENTION),
     # the anchor layers' SDPA takes BF16 inputs where the reference promotes
     # them to FP32, so the probabilities round to BF16 before the PV GEMM
     ("high", SANA_VIDEO2_SOFTMAX_ATTENTION),
+    # INT8 Q/K and FP8 P/V in the refiner's self-attention
+    ("high", VIDU_S3_REFINER_SAGE_ATTENTION),
 )
 
 
@@ -334,6 +348,7 @@ REQUEST_SWITCHABLE_ATTENTION_BACKENDS = frozenset(
         AttentionBackendEnum.TORCH_SDPA,
         AttentionBackendEnum.SAGE_ATTN,
         AttentionBackendEnum.SAGE_ATTN_3,
+        AttentionBackendEnum.FP8_FA_SM120,
     }
 )
 
@@ -356,6 +371,10 @@ class DenoisingStage(PipelineStage):
     This stage handles the iterative denoising process that transforms
     the initial noise into the final output.
     """
+
+    # (StepPrecision, {high/low: (backend, stage backend)}, layers) of the
+    # running request, or None
+    _step_precision: tuple | None = None
 
     @property
     def role_affinity(self):
@@ -629,6 +648,7 @@ class DenoisingStage(PipelineStage):
         self._maybe_override_attention_backend(
             batch, force_fa_for_self_attention=skip_softmax_params is not None
         )
+        self._prepare_step_precision(batch)
         self._maybe_toggle_quality_fusions(batch)
         self._maybe_enable_cache_dit(num_inference_steps, batch)
         self._reset_dit_cache_states(batch)
@@ -713,6 +733,108 @@ class DenoisingStage(PipelineStage):
             "; FA for self-attention" if force_fa_for_self_attention else "",
             len(layers),
         )
+
+    def _prepare_step_precision(self, batch: Req) -> None:
+        """Resolve the request's step_precision and build what its steps use.
+
+        Raises before denoising when the schedule cannot run; every backend a
+        step switches to is built here, so the per-step flips cannot fail.
+        """
+        self._step_precision = None
+        sampling_params = batch.sampling_params
+        params = sampling_params.step_precision
+        if params is None:
+            if sampling_params.quality != "high":
+                return
+            params = self.server_args.pipeline_config.high_quality_step_precision
+            if params is None:
+                return
+            # The model's default must not fail requests on a server that
+            # cannot switch per step; the request runs without it.
+            try:
+                self._build_step_precision(batch, resolve_step_precision(params))
+            except ValueError as error:
+                logger.warning_once(
+                    "Not using the model's high_quality_step_precision: %s", error
+                )
+            return
+        self._build_step_precision(batch, resolve_step_precision(params))
+
+    def _build_step_precision(self, batch: Req, spec) -> None:
+        stage = type(self)
+        if not all(
+            getattr(stage, name) is getattr(DenoisingStage, name)
+            for name in ("forward", "_denoise", "_run_denoising_loop")
+        ):
+            raise ValueError(
+                f"{stage.__name__} runs its own denoising loop, which does not "
+                "switch precision per step"
+            )
+        if batch.sampling_params.skip_softmax_params is not None:
+            raise ValueError("step_precision cannot run with skip_softmax_params")
+        if spec.high_precision_linear and (
+            self.server_args.enable_breakable_cuda_graph
+            or self.server_args.enable_torch_compile
+        ):
+            raise ValueError(
+                "step_precision.high_precision_linear switches GEMMs per step, "
+                "which CUDA graphs and torch.compile bake in"
+            )
+        layers = self._request_switchable_attention_layers()
+        targets = {}
+        for role, name in (
+            ("high", spec.high_precision_attention),
+            ("low", spec.low_precision_attention),
+        ):
+            if name is not None:
+                target = self._parse_attention_backend_override(name)
+                targets[role] = (
+                    target,
+                    self._validate_attention_backend_override(target, layers),
+                )
+        for target, _ in targets.values():
+            for layer in layers:
+                prepare_attention_backend_override(layer, target)
+        if spec.high_precision_linear and not install_step_precision_linears(
+            filter(None, [self.transformer, self.transformer_2])
+        ):
+            raise ValueError(
+                "step_precision.high_precision_linear needs FP8 linears, e.g. "
+                "--component-quantizations transformer=fp8 or an FP8 checkpoint"
+            )
+        self._step_precision = (spec, targets, layers)
+
+    def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
+        """Switch attention and FP8 linears to this step's precision."""
+        if self._step_precision is None:
+            return
+        spec, targets, layers = self._step_precision
+        high = spec.is_high_precision(step_index, num_steps)
+        target, stage_backend = targets.get(
+            "high" if high else "low",
+            (self._attention_backend_active_override, None),
+        )
+        for layer in layers:
+            apply_attention_backend_override(layer, target)
+        self.attn_backend = stage_backend or self._request_attn_backend
+        set_high_precision_linear(high and spec.high_precision_linear)
+
+    @contextmanager
+    def _step_precision_scope(self):
+        """Hand the request's own backend back after the loop, raised or not."""
+        if self._step_precision is None:
+            yield
+            return
+        self._request_attn_backend = self.attn_backend
+        try:
+            yield
+        finally:
+            for layer in self._step_precision[2]:
+                apply_attention_backend_override(
+                    layer, self._attention_backend_active_override
+                )
+            self.attn_backend = self._request_attn_backend
+            set_high_precision_linear(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
@@ -1730,6 +1852,10 @@ class DenoisingStage(PipelineStage):
             )[0]
             if latents.dtype != latents_dtype and latents.device.type == "mps":
                 latents = latents.to(latents_dtype)
+            if ctx.extra.get("preview_due"):
+                ctx.extra["preview_x0"] = flow_denoised_estimate(
+                    ctx.scheduler, ctx.latents, noise_pred
+                )
             ctx.latents = latents
 
         # 6. Re-apply any model-specific latent constraints after the update.
@@ -1740,6 +1866,23 @@ class DenoisingStage(PipelineStage):
             ctx.latents,
             ctx.z,
         )
+
+    def _send_preview(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        previewer: LatentPreviewer,
+        step_index: int,
+    ) -> None:
+        """Hand the denoised estimate, in decode layout, to the previewer."""
+        latents = ctx.extra.pop("preview_x0", None)
+        if latents is None:
+            # a model-specific step or scheduler: the current latents instead,
+            # copied since a step may update them in place
+            latents = ctx.latents.clone()
+        latents, _ = self._postprocess_sp_latents(batch, latents, None)
+        latents = self.server_args.pipeline_config.post_denoising_loop(latents, batch)
+        previewer.submit(step_index, latents)
 
     def _record_trajectory(
         self,
@@ -2136,6 +2279,7 @@ class DenoisingStage(PipelineStage):
         # below honor this request's is_warmup state. Layer hooks are
         # registered by the residency manager at the use-site.
         use_nvtx = self._apply_nvtx_gate(ctx.is_warmup)
+        previewer = LatentPreviewer.for_request(batch, num_steps=num_timesteps)
 
         with (
             precision_autocast_context(
@@ -2144,11 +2288,13 @@ class DenoisingStage(PipelineStage):
                 enabled=ctx.autocast_enabled,
             ),
             maybe_nvtx_range("denoising_loop", use_nvtx),
+            self._step_precision_scope(),
         ):
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
                 for step_index, t_host in enumerate(timesteps_cpu):
+                    self._apply_step_precision(step_index, num_timesteps)
                     # Use ``:.4g`` so flow-matching schedulers (e.g. FLUX) that
                     # use non-integer timesteps keep their precision in markers.
                     step_marker = f"denoising_step_{step_index}_t{t_host.item():.4g}"
@@ -2170,9 +2316,15 @@ class DenoisingStage(PipelineStage):
                             t_host,
                             timesteps_cpu,
                         )
+                        preview_due = previewer is not None and previewer.due(
+                            step_index
+                        )
+                        ctx.extra["preview_due"] = preview_due
                         self._run_denoising_step(ctx, step, batch, server_args)
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
+                        if preview_due:
+                            self._send_preview(ctx, batch, previewer, step_index)
 
                         self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
@@ -2790,11 +2942,8 @@ class DenoisingStage(PipelineStage):
             return None
         # A captured graph bakes in whichever fusions were mounted when it was
         # recorded, and the capture signature only covers the tensors -- so a
-        # runner is per (module, quality level). Warmup runs at the default
-        # level and captures its graphs there; a request at another level
-        # finds an empty runner and the eager fallback runs the fusion set it
-        # actually asked for. Sharing one runner would replay the warmup
-        # level's kernels under a different level's name.
+        # runner is per (module, quality level). An unwarmed level runs eagerly
+        # with its own fusions; a warmed one replays only its own graphs.
         key = (id(current_model), self._mounted_quality)
         runner = self._bcg_runners.get(key)
         if runner is None:
@@ -2802,8 +2951,6 @@ class DenoisingStage(PipelineStage):
                 DiffusionBreakableCudaGraphRunner,
             )
 
-            # Another level already has a runner, so this one arrived after
-            # warmup and will never hold a captured graph.
             served_another_level = any(
                 model_id == id(current_model) for model_id, _ in self._bcg_runners
             )
@@ -2815,9 +2962,8 @@ class DenoisingStage(PipelineStage):
             self._bcg_runners[key] = runner
             if served_another_level:
                 logger.info_once(
-                    "quality=%s has no captured breakable CUDA graphs (warmup "
-                    "captures the server's default level), so its requests run "
-                    "eager.",
+                    "Creating a separate breakable CUDA graph runner for quality=%s; "
+                    "requests without a matching warmup graph run eagerly.",
                     self._mounted_quality,
                 )
         return runner

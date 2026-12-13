@@ -106,6 +106,11 @@ from sglang.multimodal_gen.runtime.utils.vision import (
     preprocess_image,
 )
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    ByteBudget,
+    check_decoded_bytes,
+)
 from sglang.srt.utils.device import get_compiler_backend
 
 logger = init_logger(__name__)
@@ -267,6 +272,14 @@ def _iter_video_frames_pyav(
         stream.codec_context.thread_type = "SLICE"
         stream.codec_context.thread_count = 1
 
+        # The tail path holds up to num_frames decoder-owned frames before RGB conversion.
+        if keep == "last":
+            check_decoded_bytes(
+                stream.codec_context.width
+                * stream.codec_context.height
+                * 3
+                * num_frames
+            )
         if keep == "first":
             frames = islice(container.decode(stream), num_frames)
         else:
@@ -288,7 +301,9 @@ def _iter_video_frames_pyav(
             else:
                 frames = deque(container.decode(stream), maxlen=num_frames)
 
+        budget = ByteBudget(MAX_DECODED_BYTES)
         for frame in frames:
+            budget.charge(frame.width * frame.height * 3)
             yield frame.to_ndarray(format="rgb24")
 
 
@@ -296,7 +311,7 @@ def _preprocess_video_frames_gpu(
     frames: Iterator[np.ndarray], height: int, width: int
 ) -> list[torch.Tensor]:
     """Resize/crop/normalize batches of up to eight RGB frames on CUDA."""
-    lanczos_resize = get_kernel("mm.lanczos_resize")
+    resize_rgb = get_kernel("mm.resize_rgb")
     processed = []
     while batch := list(islice(frames, 8)):
         pixels = torch.from_numpy(np.stack(batch)).pin_memory().cuda(non_blocking=True)
@@ -304,10 +319,12 @@ def _preprocess_video_frames_gpu(
         scale = max(width / source_w, height / source_h)
         resized_h = math.ceil(scale * source_h)
         resized_w = math.ceil(scale * source_w)
-        output = lanczos_resize(
+        output = resize_rgb(
             pixels,
             resized_h,
             resized_w,
+            filter="lanczos",
+            reference="pillow",
             crop=(
                 (resized_h - height) // 2,
                 (resized_w - width) // 2,
