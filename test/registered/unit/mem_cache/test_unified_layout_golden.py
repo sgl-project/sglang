@@ -25,6 +25,7 @@ import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
+    INDEX_K_PART,
     KV_PART,
     FullLayerParts,
     FullLifetime,
@@ -1873,6 +1874,210 @@ class TestFusedDraftParts(CustomTestCase):
                 self.assertEqual(
                     describe_draft_parts(host, placement.parts[host], lanes), line
                 )
+
+
+def _at(tensor, raw, *, token_dim=0) -> Tuple[int, int]:
+    """Where a tensor a reader takes starts in the arena, and the bytes from
+    one of its tokens (or slots) to the next."""
+    return (
+        tensor.data_ptr() - raw.data_ptr(),
+        tensor.stride(token_dim) * tensor.element_size(),
+    )
+
+
+class TestPackingRuleLiterals(CustomTestCase):
+    """One case per packing rule, its bytes derived by hand from the rule and
+    read off the tensors the pool's readers take (the router's layers, the
+    index blobs, the state views), not off a unit layout or the JSON: however
+    a sub-pool comes to be laid out, these bytes stay where they are."""
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def test_token_entries_keep_each_layers_k_then_v(self):
+        """`swa_p16_asym`. Full: K rows of 1 x 8 and V rows of 1 x 16 fp16
+        values (16 B and 32 B) side by side per layer, 48 B a layer; three
+        layers end at 144 B, padded to a 160 B entry. Window: K and V rows of
+        2 x 8 values (32 B each), 64 B a layer, a 128 B entry. A layout that
+        put V before K, stepped layers by anything but their padded rows, or
+        padded the entry otherwise turns this red."""
+        bundle = build_unified_bundle(_CONFIGS["swa_p16_asym"])
+        raw = bundle.arena.raw
+        router = bundle.token_to_kv_pool.layer_router
+        expected = {
+            0: ("full", (0, 160), (16, 160)),
+            1: ("full", (48, 160), (64, 160)),
+            2: ("full", (96, 160), (112, 160)),
+            3: ("window_32", (0, 128), (32, 128)),
+            4: ("window_32", (64, 128), (96, 128)),
+        }
+        for layer_id, facts in expected.items():
+            layer = router.layer(layer_id)
+            self.assertEqual(
+                (layer.route.sub_pool, _at(layer.key(), raw), _at(layer.value(), raw)),
+                facts,
+                layer_id,
+            )
+
+    def test_mxfp8_scale_rows_follow_each_layers_k_and_v(self):
+        """`plain_mxfp8`. Full: E4M3 K and V rows of 128 values (128 B each),
+        then their block scales, one exponent byte per 32 values (4 B, padded
+        to 16 B): 288 B a layer, a 576 B entry. Window: two heads, so 256 B K
+        and V rows and 8 B scale rows padded to 16 B: 544 B a layer, a
+        1,088 B entry. Scale rows moved after every layer's K and V, or left
+        unpadded, turn this red."""
+        bundle, _, _ = build_fused_case("plain_mxfp8")
+        raw = bundle.arena.raw
+        router = bundle.token_to_kv_pool.layer_router
+        expected = {
+            0: ((0, 576), (128, 576), (256, 576), (272, 576)),
+            1: ((288, 576), (416, 576), (544, 576), (560, 576)),
+            2: ((0, 1088), (256, 1088), (512, 1088), (528, 1088)),
+            3: ((544, 1088), (800, 1088), (1056, 1088), (1072, 1088)),
+        }
+        for layer_id, facts in expected.items():
+            layer = router.layer(layer_id)
+            # The scale views are paged: (pages, P, heads, 4).
+            k_scale, v_scale = (_at(s, raw, token_dim=1) for s in layer.kv_scales())
+            self.assertEqual(
+                (_at(layer.key(), raw), _at(layer.value(), raw), k_scale, v_scale),
+                facts,
+                layer_id,
+            )
+
+    def test_token_entries_keep_each_layers_latent(self):
+        """`mla_p16`: latent rows of 16 + 8 fp16 values (48 B) side by side,
+        a 96 B entry; a layer's value is the first 16 values of its row. A
+        latent split elsewhere or another entry pad turns this red."""
+        bundle = build_unified_bundle(_CONFIGS["mla_p16"])
+        raw = bundle.arena.raw
+        router = bundle.token_to_kv_pool.layer_router
+        for layer_id, offset in ((0, 0), (1, 48)):
+            layer = router.layer(layer_id)
+            key, value = layer.key(), layer.value()
+            self.assertEqual(
+                (_at(key, raw), key.shape[-1], _at(value, raw), value.shape[-1]),
+                ((offset, 96), 24, (offset, 96), 16),
+                layer_id,
+            )
+
+    def test_a_fused_draft_follows_its_host_on_the_row_grid(self):
+        """`mha_padded_in_mha`. The host's two layers of 32 B K and V rows end
+        at 128 B; the draft's two lanes follow, each a 48 B K row (3 x 8
+        bf16) then a 24 B V row (3 x 4) padded to 32 B, 80 B a lane: K at 128
+        and 208, V at 176 and 256; 288 B end the entry, already on the 32 B
+        grid. A draft placed before the host, unpadded or interleaved with
+        it turns this red."""
+        bundle, _, (binding,) = build_fused_case("mha_padded_in_mha")
+        raw = bundle.arena.raw
+        target = bundle.token_to_kv_pool.layer_router
+        for layer_id, k, v in ((0, 0, 32), (1, 64, 96)):
+            layer = target.layer(layer_id)
+            self.assertEqual(
+                (_at(layer.key(), raw), _at(layer.value(), raw)),
+                ((k, 288), (v, 288)),
+                layer_id,
+            )
+        draft = binding.token_to_kv_pool.layer_router
+        for layer_id, k, v in ((0, 128, 176), (1, 208, 256)):
+            layer = draft.layer(layer_id)
+            self.assertEqual(
+                (_at(layer.key(), raw), _at(layer.value(), raw)),
+                ((k, 288), (v, 288)),
+                layer_id,
+            )
+
+    def test_replicas_balance_the_target_over_their_prefixes(self):
+        """`replicas2_two_mha_layers`: two replicas of a draft over DCP ranks.
+        The target's four 64 B rows go largest first, ties by family then
+        layer, to the replica prefix holding fewest bytes: K0 to replica 0 at
+        0, K1 to replica 1 at 0, V0 to replica 0 at 64, V1 to replica 1 at
+        64, so 128 B prefixes. The draft's 32 B K and V rows follow at 128
+        and 160, padding a replica's stride to 192 B; an owner token's entry
+        is both strides, 384 B, and its draft rows lie one stride apart. Ties
+        broken by layer first (K1 at 64, V0 at 192), or the draft before the
+        prefix, turn this red."""
+        bundle, _, (binding,) = build_fused_case("replicas2_two_mha_layers")
+        raw = bundle.arena.raw
+        target = bundle.token_to_kv_pool.layer_router
+        for layer_id, k, v in ((0, 0, 64), (1, 192, 256)):
+            layer = target.layer(layer_id)
+            self.assertEqual(
+                (_at(layer.key(), raw), _at(layer.value(), raw)),
+                ((k, 384), (v, 384)),
+                layer_id,
+            )
+        layer = binding.token_to_kv_pool.layer_router.layer(0)
+        self.assertEqual(
+            (_at(layer.key(), raw), _at(layer.value(), raw), layer.view.token_replicas),
+            ((128, 192), (160, 192), 2),
+        )
+
+    def test_a_layer_major_page_packs_its_regions_in_order(self):
+        """`plain_dsa`, 16 tokens a page. Per layer (1, 3) a region of 16 FP8
+        latent rows of 160 B, at 0 and 2,560; then per indexer layer its 16
+        key rows of 128 B and its 16 scale rows of 4 B: keys at 5,120 and
+        scales at 7,168 for layer 1, keys at 7,232 and scales at 9,280 for
+        layer 3, which end at 9,344; the page rounds up to 9,440 B, the next
+        multiple of the 160 B row grid. The index kernels take a layer's blob
+        from its first key and its scales 16 x 128 = 2,048 B into it. Scales
+        moved off their keys, index keys moved before the latents, or a page
+        off the row grid turns this red."""
+        bundle, _, _ = build_fused_case("plain_dsa")
+        raw = bundle.arena.raw
+        router = bundle.token_to_kv_pool.layer_router
+        self.assertEqual(bundle.arena.band("full").unit_bytes, 9440)
+        for layer_id, latent, keys, scales in (
+            (1, 0, 5120, 7168),
+            (3, 2560, 7232, 9280),
+        ):
+            rows = router.layer(layer_id).key()
+            self.assertEqual(
+                (rows.data_ptr() - raw.data_ptr(), rows.shape[1:], rows.stride()),
+                (latent, (16, 1, 160), (9440, 160, 160, 1)),
+                layer_id,
+            )
+            index = router.layer(layer_id, INDEX_K_PART)
+            blob = index.view.get_index_k_with_scale_buffer(index.view_layer_id)
+            self.assertEqual(
+                (blob.data_ptr() - raw.data_ptr(), blob.shape[1], blob.stride()),
+                (keys, 16 * 132, (9440, 1)),
+                layer_id,
+            )
+            # The bytes at the scales' offset in page 1 are the ones the kernel
+            # reads 2,048 B into the blob, and no key byte.
+            raw.zero_()
+            raw[9440 + scales : 9440 + scales + 64] = 0xA5
+            self.assertTrue(bool((blob[1, 2048:] == 0xA5).all()), layer_id)
+            self.assertEqual(int(blob[1, :2048].count_nonzero()), 0, layer_id)
+
+    def test_a_state_slot_keeps_each_draft_runners_block_after_the_targets(self):
+        """`state_per_depth`. A slot holds the target's conv streams (3 x 16
+        bf16, 96 B a layer) of layers 0 and 2 stream by stream: stream s at
+        192 s, layer 2 96 B on; then their temporal states (2 x 8 x 8 fp32,
+        512 B, on a 64 B grid) at 576 and 1,088. The target's block ends at
+        1,600, where the draft's starts, laid out alike over its two lanes,
+        one per runner: stream s of runner r at 1,600 + 192 s + 96 r, its
+        temporal state at 2,176 + 512 r. A slot is 3,200 B. A draft block
+        placed elsewhere, or lanes given to other runners, turns this red."""
+        bundle, _, bindings = build_fused_case("state_per_depth")
+        raw = bundle.arena.raw
+        cache = bundle.token_to_kv_pool_allocator.state.pool.mamba_cache
+        for stream, conv in enumerate(cache.conv):
+            for layer, offset in enumerate((192 * stream, 192 * stream + 96)):
+                self.assertEqual(_at(conv[layer], raw), (offset, 3200), (stream, layer))
+        for layer, offset in enumerate((576, 1088)):
+            self.assertEqual(_at(cache.temporal[layer], raw), (offset, 3200), layer)
+        for runner, binding in enumerate(bindings):
+            draft = binding.state.pool.mamba_cache
+            self.assertEqual(
+                [_at(conv[0], raw) for conv in draft.conv],
+                [(1600 + 192 * stream + 96 * runner, 3200) for stream in range(3)],
+                runner,
+            )
+            self.assertEqual(
+                _at(draft.temporal[0], raw), (2176 + 512 * runner, 3200), runner
+            )
 
 
 if __name__ == "__main__":
