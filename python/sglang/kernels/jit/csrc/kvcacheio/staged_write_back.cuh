@@ -40,14 +40,8 @@ inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
         dlclose(handle);
       }
     }
-    if (get_rt_ver == nullptr) {
-      get_rt_ver = reinterpret_cast<RuntimeGetVersionFn>(dlsym(RTLD_DEFAULT, "cudaRuntimeGetVersion"));
-    }
-    if (get_rt_ver == nullptr) {
-      get_rt_ver = &cudaRuntimeGetVersion;
-    }
     int ver = 0;
-    if (get_rt_ver(&ver) == cudaSuccess) {
+    if (get_rt_ver != nullptr && get_rt_ver(&ver) == cudaSuccess) {
       result.runtime_version = ver;
     }
     return result;
