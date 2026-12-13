@@ -743,6 +743,115 @@ pub fn lower_chat_with_prompt(
     Ok((lowered, responder))
 }
 
+fn is_tool_host_role(message: &Value) -> bool {
+    message["role"].as_str().is_some_and(|role| {
+        role.eq_ignore_ascii_case("root")
+            || role.eq_ignore_ascii_case("system")
+            || role.eq_ignore_ascii_case("developer")
+    })
+}
+
+fn effective_tool_definitions(
+    raw: &Map<String, Value>,
+) -> Result<(Option<Vec<Value>>, bool), Unsupported> {
+    let mut definitions = match raw.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(tools)) => Some(tools.clone()),
+        Some(_) => return Err(Unsupported("invalid_request")),
+    };
+    let mut has_message_tools = false;
+    if let Some(messages) = raw.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if !is_tool_host_role(message) {
+                continue;
+            }
+            let msg_tools = match message.get("tools") {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(items)) => items,
+                Some(_) => return Err(Unsupported("invalid_request")),
+            };
+            if msg_tools.is_empty() {
+                continue;
+            }
+            has_message_tools = true;
+            definitions
+                .get_or_insert_with(Vec::new)
+                .extend(msg_tools.iter().cloned());
+        }
+    }
+    Ok((definitions, has_message_tools))
+}
+
+fn ensure_unique_tool_names(names: &[String], has_message_tools: bool) -> Result<(), &'static str> {
+    if has_message_tools {
+        let unique: HashSet<&str> = names.iter().map(String::as_str).collect();
+        if unique.len() != names.len() {
+            return Err("Tool names must be unique across request and message tools.");
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_defs(
+    tools: &[Value],
+    has_message_tools: bool,
+    allow_defer_loading: bool,
+) -> Result<Vec<String>, &'static str> {
+    let mut names = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let Some(function) = tool.get("function").and_then(Value::as_object) else {
+            return Err("invalid tool definition");
+        };
+        let defer_ok = |v: Option<&Value>| {
+            v.is_none_or(|d| {
+                d.is_null() || (allow_defer_loading && crate::py::parse_pydantic_bool(d).is_some())
+            })
+        };
+        let params = function.get("parameters");
+        let params_ok = params.is_none_or(Value::is_null)
+            || params.is_some_and(|p| p.is_object() || p.is_boolean());
+        let well_formed = tool.get("type").is_none_or(Value::is_string)
+            && defer_ok(tool.get("defer_loading"))
+            && defer_ok(function.get("defer_loading"))
+            && function
+                .get("strict")
+                .is_none_or(|s| s.is_null() || crate::py::parse_pydantic_bool(s).is_some())
+            && function
+                .get("description")
+                .is_none_or(|d| d.is_string() || d.is_null())
+            && params_ok;
+        let (true, Some(name)) = (well_formed, function.get("name").and_then(Value::as_str)) else {
+            return Err("invalid tool definition");
+        };
+        names.push(name.to_owned());
+    }
+    ensure_unique_tool_names(&names, has_message_tools)?;
+    Ok(names)
+}
+
+/// Validate `tool_choice` and effective top-level + `root`/`system`/`developer`
+/// message-scoped tools on a `/v1/tokenize` chat request (`serving_chat._validate_request`).
+pub fn validate_tokenize_chat_request(body: &Value) -> Result<(), String> {
+    let Some(raw) = body.as_object() else {
+        return Err("request body must be an object".into());
+    };
+    if raw
+        .get("parallel_tool_calls")
+        .is_some_and(|p| !is_pydantic_bool(p))
+    {
+        return Err("parallel_tool_calls must be a boolean".into());
+    }
+    let beam_choice =
+        beam::parse_tool_choice(raw.get("tool_choice")).map_err(|_| "invalid tool_choice")?;
+    let (definitions, has_message_tools) =
+        effective_tool_definitions(raw).map_err(|_| "tools must be a list of tool definitions")?;
+    let Some(definitions) = definitions.as_deref() else {
+        return beam::validate_tool_choice_msg(&beam_choice, None);
+    };
+    let names = validate_tool_defs(definitions, has_message_tools, true)?;
+    beam::validate_tool_choice_msg(&beam_choice, Some(&names))
+}
+
 const SCHEMA_TYPES: &[&str] = &[
     "string", "number", "integer", "boolean", "object", "array", "null",
 ];
@@ -1031,15 +1140,7 @@ fn valid_tool_call(call: &Value) -> bool {
 }
 
 fn is_pydantic_bool(value: &Value) -> bool {
-    match value {
-        Value::Bool(_) => true,
-        Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
-        Value::String(s) => matches!(
-            s.to_ascii_lowercase().as_str(),
-            "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
-        ),
-        _ => false,
-    }
+    crate::py::parse_pydantic_bool(value).is_some()
 }
 
 fn valid_tool_definition(tool: &Value) -> bool {

@@ -61,6 +61,8 @@ pub use parser::{
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
     split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
+pub use py::parse_pydantic_bool;
 #[cfg(feature = "render")]
 pub use render::{
     ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,

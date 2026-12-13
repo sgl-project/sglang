@@ -28,7 +28,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
     add_generation_prompt: Option<bool>,
 ) -> Result<(String, String), RenderError> {
-    let (messages, continuing) = extract_messages(&mut request, add_generation_prompt)?;
+    let (messages, continuing) = extract_messages(&mut request)?;
     let mut args = build_template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
@@ -59,10 +59,7 @@ pub(crate) fn render(
     Ok((prompt, prefix))
 }
 
-fn extract_messages(
-    request: &mut Value,
-    add_generation_prompt: Option<bool>,
-) -> Result<(Vec<Value>, bool), RenderError> {
+fn extract_messages(request: &mut Value) -> Result<(Vec<Value>, bool), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -70,11 +67,6 @@ fn extract_messages(
         return Err("Messages cannot be empty.".into());
     }
     let continuing = continues_final_message(request)?;
-    if continuing && add_generation_prompt == Some(false) {
-        return Err(
-            "continue_final_message cannot be combined with add_generation_prompt=False".into(),
-        );
-    }
     if request["chat_template_kwargs"]
         .as_object()
         .is_some_and(|kwargs| kwargs.contains_key("chat_template"))

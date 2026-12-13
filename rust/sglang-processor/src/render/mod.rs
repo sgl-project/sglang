@@ -68,10 +68,16 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
+        /// Private context key for Jinja templates, chosen not to collide with template variables.
+        message_context: Option<String>,
+        /// Python's content format; unknown formats decline parts-list overrides.
+        content_parts: Option<bool>,
     },
     KimiK25 {
         formatter: PromptFormatter,
         thinking: ThinkingTemplates,
+        message_context: Option<String>,
+        content_parts: Option<bool>,
     },
     /// Beam's Jinja template, which `render_request` renders as SGLang does.
     Beam {
@@ -131,6 +137,27 @@ impl ChatFormatter {
         &self,
         request: &dyn OAIChatLikeRequest,
     ) -> Result<RenderedPrompt, TemplateError> {
+        if let Some(context_key) = self.message_context()
+            && let Some(caller_args) = request.chat_template_args()
+            && caller_args.contains_key(context_key)
+        {
+            let mut args = caller_args.clone();
+            args.remove(context_key);
+            return self.render_prompt_inner(&TemplateArgsRequest {
+                request,
+                args,
+                messages: None,
+                tools: None,
+                add_generation_prompt: None,
+            });
+        }
+        self.render_prompt_inner(request)
+    }
+
+    pub(super) fn render_prompt_inner(
+        &self,
+        request: &dyn OAIChatLikeRequest,
+    ) -> Result<RenderedPrompt, TemplateError> {
         match self {
             ChatFormatter::HuggingFace {
                 formatter,
@@ -175,6 +202,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        add_generation_prompt: None,
                     },
                 )
             }
@@ -222,6 +250,18 @@ impl ChatFormatter {
         self.render_request_with_generation_prompt(request, default_kwargs, None)
     }
 
+    /// Whether this formatter renders a Jinja chat template that honors
+    /// `add_generation_prompt`.
+    pub fn supports_add_generation_prompt(&self) -> bool {
+        !matches!(
+            self,
+            ChatFormatter::Legacy(_)
+                | ChatFormatter::DeepSeekV4(_)
+                | ChatFormatter::DeepSeekV41(_)
+                | ChatFormatter::KimiK3
+        )
+    }
+
     /// [`Self::render_request`], with an optional `add_generation_prompt` override.
     pub fn render_request_with_generation_prompt(
         &self,
@@ -229,6 +269,22 @@ impl ChatFormatter {
         default_kwargs: &HashMap<String, Value>,
         add_generation_prompt: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
+        if add_generation_prompt == Some(false)
+            && continues_final_message(&request)
+                .map_err(|message| TemplateError::Renderer { message })?
+        {
+            return Err(TemplateError::Renderer {
+                message:
+                    "continue_final_message needs add_generation_prompt to open the assistant turn."
+                        .into(),
+            });
+        }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {
@@ -256,7 +312,7 @@ impl ChatFormatter {
                     .map_err(RenderError::Failed)
             }
             ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+                render_glm53(formatter, request, default_kwargs, add_generation_prompt).map(text)
             }
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -271,13 +327,21 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             ChatFormatter::Qwen38 {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(
+                formatter,
+                *content_parts,
+                request,
+                default_kwargs,
+                add_generation_prompt,
+            )
+            .map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -289,6 +353,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
@@ -383,6 +448,39 @@ impl ChatFormatter {
     /// Whether this formatter bypasses typed `ChatRequest` parsing and renders raw JSON directly.
     pub fn renders_raw_request(&self) -> bool {
         matches!(self, ChatFormatter::Beam { .. })
+    }
+
+    pub(super) fn message_context(&self) -> Option<&str> {
+        match self {
+            ChatFormatter::HuggingFace {
+                message_context, ..
+            }
+            | ChatFormatter::KimiK25 {
+                message_context, ..
+            } => message_context.as_deref(),
+            ChatFormatter::Beam {
+                message_context, ..
+            }
+            | ChatFormatter::MiniMaxM3 {
+                message_context, ..
+            }
+            | ChatFormatter::Step3p5 {
+                message_context, ..
+            } => Some(message_context.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn content_parts(&self) -> Option<bool> {
+        match self {
+            ChatFormatter::HuggingFace { content_parts, .. }
+            | ChatFormatter::KimiK25 { content_parts, .. }
+            | ChatFormatter::MiniMaxM3 { content_parts, .. }
+            | ChatFormatter::Step3p5 { content_parts, .. } => *content_parts,
+            ChatFormatter::Qwen38 { content_parts, .. } => Some(*content_parts),
+            ChatFormatter::Beam { .. } => Some(false),
+            _ => None,
+        }
     }
 
     /// Whether the template always reasons (Beam, GLM-5.3, and detected Jinja
@@ -482,6 +580,7 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    add_generation_prompt: Option<bool>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -527,7 +626,8 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        self.request.should_add_generation_prompt()
+        self.add_generation_prompt
+            .unwrap_or_else(|| self.request.should_add_generation_prompt())
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

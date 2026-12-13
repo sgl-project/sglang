@@ -722,6 +722,7 @@ pub struct RenderedChat {
     /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
     /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
     pub ids: Option<Vec<u32>>,
+    pub add_special_tokens: bool,
 }
 
 impl RenderedChat {
@@ -739,7 +740,11 @@ impl RenderedChat {
                 true,
             )]
         });
-        tokenizer.encode_chat(&segments, &self.continuation)
+        tokenizer.encode_chat_with_special_tokens(
+            &segments,
+            &self.continuation,
+            self.add_special_tokens,
+        )
     }
 
     #[cfg(test)]

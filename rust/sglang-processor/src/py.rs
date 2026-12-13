@@ -83,6 +83,24 @@ fn write_python_str(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
 }
 
+/// Pydantic's lax boolean coercion (`bool`, `0`/`1`, case-insensitive bool strings).
+pub fn parse_pydantic_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => match n.as_f64() {
+            Some(0.0) => Some(false),
+            Some(1.0) => Some(true),
+            _ => None,
+        },
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
+            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Python's `bool(value)` for a JSON value.
 pub(crate) fn py_truthy(value: &Value) -> bool {
     match value {
