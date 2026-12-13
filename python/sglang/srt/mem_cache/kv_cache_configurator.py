@@ -2858,6 +2858,12 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        if self.post_capture_kv_active:
+            if PoolCls is not dsa_pool_class:
+                raise ValueError(
+                    f"Post-capture KV sizing does not support {PoolCls.__name__}."
+                )
+            pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2972,6 +2978,13 @@ class KVCacheConfigurator:
             mla_pool_class = PageInterleaveMLATokenToKVPool
             mla_pool_kwargs["shard_spec"] = self.kv_shard_spec
             mla_pool_kwargs["shard_group"] = self.kv_shard_group
+        if self.post_capture_kv_active:
+            if mla_pool_class is not MLATokenToKVPool:
+                raise ValueError(
+                    "Post-capture KV sizing does not support "
+                    f"{mla_pool_class.__name__}."
+                )
+            mla_pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
