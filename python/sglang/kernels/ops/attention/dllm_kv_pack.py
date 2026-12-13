@@ -5,6 +5,12 @@
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import (
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+)
+
 
 @triton.jit
 def _pack_kv(
@@ -28,7 +34,10 @@ def _pack_kv(
     KBH: tl.constexpr,
     VBS: tl.constexpr,
     VBH: tl.constexpr,
+    KBP: tl.constexpr,
+    VBP: tl.constexpr,
     TILE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
     qs = tl.load(QO + row).to(tl.int64)
@@ -41,8 +50,10 @@ def _pack_kv(
     offsets = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
     token, head, channel = offsets // (H * D), offsets // D % H, offsets % D
     slot = tl.load(IDS + ps + token, token < prefix, other=0).to(tl.int64)
-    kp = tl.load(KB + slot * KBS + head * KBH + channel, token < prefix, other=0)
-    vp = tl.load(VB + slot * VBS + head * VBH + channel, token < prefix, other=0)
+    k_row = paged_row_offset(slot, KBP, KBS, PAGE_SIZE)
+    v_row = paged_row_offset(slot, VBP, VBS, PAGE_SIZE)
+    kp = tl.load(KB + k_row + head * KBH + channel, token < prefix, other=0)
+    vp = tl.load(VB + v_row + head * VBH + channel, token < prefix, other=0)
     current = qs + token - prefix
     kc = tl.load(
         K + current * KS + head * KH + channel,
@@ -67,7 +78,12 @@ def _pack_kv(
 
 
 def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
+    """``kb`` / ``vb``: the cache, ``[slots, heads, dim]`` or
+    ``[pages, page_size, heads, dim]``."""
     h, d = k.shape[1:]
+    page_size = kernel_page_size(kb, vb)
+    kb_page_stride, kb_row_stride = page_and_row_stride(kb, page_size)
+    vb_page_stride, vb_row_stride = page_and_row_stride(vb, page_size)
     _pack_kv[(qo.numel() - 1, triton.cdiv(max_length * h * d, 1024))](
         k,
         v,
@@ -85,9 +101,12 @@ def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
         k.stride(1),
         v.stride(0),
         v.stride(1),
-        kb.stride(0),
-        kb.stride(1),
-        vb.stride(0),
-        vb.stride(1),
+        kb_row_stride,
+        kb.stride(-2),
+        vb_row_stride,
+        vb.stride(-2),
+        kb_page_stride,
+        vb_page_stride,
         TILE=1024,
+        PAGE_SIZE=page_size,
     )

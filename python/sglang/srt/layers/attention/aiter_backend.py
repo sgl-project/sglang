@@ -27,6 +27,7 @@ from sglang.kernels.ops.attention.kv_indices import (
     spec_kv_index_token_blocks,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.kvcache.paged_rows import kernel_page_size
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -5567,13 +5568,14 @@ class AiterAttnBackend(AttentionBackend):
                 if self.kv_cache_dtype == fp8_dtype and layer.k_scale is not None:
                     k_scale, v_scale = layer.k_scale_float, layer.v_scale_float
 
+                k_rows, v_rows = self.kv_layers.read(layer.layer_id).kv_rows()
                 self.extend_attention_fwd(
                     q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k.contiguous(),
                     v.contiguous(),
                     o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                    self.kv_layers.read(layer.layer_id).key(),
-                    self.kv_layers.read(layer.layer_id).value(),
+                    k_rows,
+                    v_rows,
                     self.forward_metadata.qo_indptr,
                     self.forward_metadata.kv_indptr,
                     self.forward_metadata.kv_indices,
@@ -5585,6 +5587,8 @@ class AiterAttnBackend(AttentionBackend):
                     v_scale,
                     layer.scaling,
                     logit_cap=layer.logit_cap,
+                    # Flat rows keep the flat path; an HND pool reads by page.
+                    page_size=kernel_page_size(k_rows, v_rows),
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 

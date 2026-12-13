@@ -1,3 +1,4 @@
+import dataclasses
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, List
@@ -9,7 +10,7 @@ from torch import nn
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -22,6 +23,10 @@ from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.kits.attention_unittest.pool_layouts import (
+    POOL_LAYOUTS,
+    make_mha_pool,
+)
 
 # Use single-rank attention without distributed initialization.
 _parallel_override = get_parallel().override(attn_tp_size=1, attn_dcp_rank=0)
@@ -78,6 +83,11 @@ class DenseAttentionCase:
     prefix_lens: tuple[int, ...]
     extend_lens: tuple[int, ...] = ()
     sliding_window_size: int | None = None
+    # Where the pool keeps its K and V rows (`pool_layouts.POOL_LAYOUTS`).
+    pool_layout: str = "flat"
+    deterministic: bool = False
+    # --speculative-eagle-topk; at 1 a Triton target verify takes its split-KV kernel.
+    speculative_eagle_topk: int = 0
 
     @property
     def batch_size(self) -> int:
@@ -368,7 +378,7 @@ class MockModelRunner(ModelRunner):
             dllm_algorithm=None,
             dllm_algorithm_config=None,
             dp_size=1,
-            enable_deterministic_inference=False,
+            enable_deterministic_inference=case.deterministic,
             enable_mis=False,
             is_embedding=False,
             kv_cache_dtype="auto",
@@ -376,7 +386,7 @@ class MockModelRunner(ModelRunner):
             pp_size=1,
             revision=None,
             speculative_algorithm=None,
-            speculative_eagle_topk=0,
+            speculative_eagle_topk=case.speculative_eagle_topk,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_num_steps=max(0, speculative_num_draft_tokens - 1),
             tp_size=1,
@@ -391,7 +401,7 @@ class MockModelRunner(ModelRunner):
             enable_memory_saver=False,
         )
         max_token_loc = case.page_size + pool_batch_size * max_context_len
-        self.token_to_kv_pool = MHATokenToKVPool(
+        pool_kwargs = dict(
             size=max_token_loc + case.page_size,
             page_size=case.page_size,
             dtype=dtype,
@@ -402,6 +412,7 @@ class MockModelRunner(ModelRunner):
             enable_memory_saver=False,
             enable_alt_stream=False,
         )
+        self.token_to_kv_pool = make_mha_pool(case.pool_layout, **pool_kwargs)
         # A static allocator: ids index the pools as they are.
         self.token_to_kv_pool_allocator = SimpleNamespace(
             page_size=case.page_size,
@@ -1108,16 +1119,8 @@ def make_dense_case_with_prefix_lens(
                 len(prefix_lens) - len(case.input_lens)
             )
 
-    return DenseAttentionCase(
-        name=name,
-        backend=case.backend,
-        forward_mode=case.forward_mode,
-        num_heads=case.num_heads,
-        num_kv_heads=case.num_kv_heads,
-        page_size=case.page_size,
-        prefix_lens=prefix_lens,
-        extend_lens=extend_lens,
-        sliding_window_size=case.sliding_window_size,
+    return dataclasses.replace(
+        case, name=name, prefix_lens=prefix_lens, extend_lens=extend_lens
     )
 
 
@@ -1295,3 +1298,45 @@ def run_dense_attention_case(
     expected = expected_dense_fixture_output(fixture)
 
     torch.testing.assert_close(actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL)
+
+
+def _attention_from_cache(fixture: DenseAttentionFixture):
+    """The layer's attention output from its new K and V, then from the same
+    rows read back from the cache, as a layer that shares another's KV reads
+    them (``k = v = None``)."""
+    module = fixture.actual_module
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(fixture.forward_batch)
+        q, k, v = module.project_qkv(fixture.input_hidden)
+        written = module.attn(q, k, v, fixture.forward_batch)
+        read_back = module.attn(q, None, None, fixture.forward_batch)
+    return written, read_back
+
+
+def run_dense_pool_layout_case(testcase, case: DenseAttentionCase) -> None:
+    """Runs ``case`` with the pool's rows in each of `POOL_LAYOUTS`. Each layout
+    gives the flat pool's output bit for bit; in an extend, a layer that reads
+    its new rows back from the cache gets the output they were written with."""
+    outputs = {}
+    for layout in POOL_LAYOUTS:
+        fixture = build_dense_attention_fixture(
+            testcase, dataclasses.replace(case, pool_layout=layout)
+        )
+        outputs[layout] = run_dense_fixture_eager(fixture)
+        torch.testing.assert_close(
+            outputs[layout],
+            expected_dense_fixture_output(fixture),
+            atol=DENSE_ATOL,
+            rtol=DENSE_RTOL,
+        )
+        if not case.forward_mode.is_decode():
+            written, read_back = _attention_from_cache(fixture)
+            testcase.assertTrue(
+                torch.equal(written, read_back),
+                f"{case.name}: rows read back from the {layout} pool differ",
+            )
+    for layout in POOL_LAYOUTS[1:]:
+        testcase.assertTrue(
+            torch.equal(outputs[layout], outputs["flat"]),
+            f"{case.name}: the {layout} pool's output differs from the flat pool's",
+        )

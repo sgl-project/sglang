@@ -12,6 +12,12 @@ import abc
 class KVLayoutView(abc.ABC):
     """Per-layer token KV storage."""
 
+    # True for a layout whose rows are a region of each page. Such a view has no
+    # flat rows for `get_key_buffer` and `get_value_buffer` to give; it gives
+    # them as ``[pages, page_size, heads, dim]`` views through
+    # `get_paged_key_buffer` and `get_paged_value_buffer` instead.
+    paged_kv_only = False
+
 
 class MHAKVView(KVLayoutView):
     """Separate K and V buffers per layer."""

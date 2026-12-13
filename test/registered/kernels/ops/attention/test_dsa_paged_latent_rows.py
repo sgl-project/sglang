@@ -19,7 +19,10 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     fused_store_index_k_cache,
 )
-from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton
+from sglang.kernels.ops.kvcache.mla_buffer import (
+    set_mla_kv_buffer_naive,
+    set_mla_kv_buffer_triton,
+)
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
@@ -170,6 +173,38 @@ class TestPagedWrites(CustomTestCase):
                     buf, ids, nope, rope
                 )
             )
+
+    def test_packed_pages_write_the_token_rows(self):
+        """A paged view whose pages are packed is one run of token rows: every
+        writer must put token t's row at t, not at page t."""
+        ids = _token_ids(300, seed=2)
+        nope, rope = _packed_latents(300, seed=2)
+        flat = torch.zeros(PAGES * PAGE, 1, ROW, dtype=torch.uint8, device="cuda")
+        set_mla_kv_buffer_triton(flat, ids, nope, rope)
+        writers = {
+            "jit": lambda buf: set_mla_kv_buffer_triton(buf, ids, nope, rope),
+            "naive": lambda buf: set_mla_kv_buffer_naive(
+                buf,
+                ids,
+                nope,
+                rope,
+                reserved_skip_index=0,
+                dcp_world_size=1,
+                dcp_rank=0,
+            ),
+        }
+        for name, write in writers.items():
+            with self.subTest(writer=name):
+                packed = torch.zeros_like(flat)
+                write(packed.view(PAGES, PAGE, 1, ROW))
+                torch.testing.assert_close(packed, flat, rtol=0, atol=0)
+        with patch(
+            "sglang.kernels.ops.kvcache.mla_buffer.is_arch_support_pdl",
+            return_value=False,
+        ):
+            packed = torch.zeros_like(flat)
+            set_mla_kv_buffer_triton(packed.view(PAGES, PAGE, 1, ROW), ids, nope, rope)
+            torch.testing.assert_close(packed, flat, rtol=0, atol=0)
 
     def test_norope_writer(self):
         """NoPE-only rows (no RoPE tail) through the paged addressing."""

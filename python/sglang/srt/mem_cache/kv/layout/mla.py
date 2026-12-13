@@ -251,7 +251,12 @@ class MLAView(MLAKVView):
             cache_k = cache_k.to(self.dtype)
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
-        self.kv_buffer[layer_id][loc] = cache_k
+        if cache_k.stride(-1) != 1:
+            cache_k = cache_k.contiguous()
+        # Every loc is written, the padding sink included.
+        set_mla_kv_buffer_triton(
+            self.kv_buffer[layer_id], loc, cache_k, None, reserved_skip_index=-1
+        )
 
     def set_mla_kv_buffer(
         self,

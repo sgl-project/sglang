@@ -2,6 +2,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+)
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
@@ -20,13 +26,17 @@ def set_kv_buffer_prefix_valid_tiled(
     commit_len_ptr,
     src_k_row_stride,
     src_v_row_stride,
-    dst_k_row_stride,
-    dst_v_row_stride,
+    dst_k_page_stride,
+    dst_v_page_stride,
     block_size,
     ROW_BYTES: tl.constexpr,
     BYTES_PER_TILE: tl.constexpr,
+    # Token loc's head h lands at (loc // PAGE) * page_stride
+    # + (loc % PAGE) * TOKEN_STRIDE + h * HEAD_STRIDE, in bytes.
     PAGE: tl.constexpr = 1,
+    TOKEN_STRIDE: tl.constexpr = 0,
     HEAD_BYTES: tl.constexpr = 1,
+    HEAD_STRIDE: tl.constexpr = 1,
 ):
     bid = tl.program_id(0)
     row = tl.program_id(1)
@@ -40,7 +50,8 @@ def set_kv_buffer_prefix_valid_tiled(
     mask_byte = byte_off < ROW_BYTES
     tl.multiple_of(byte_off, 16)
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    # int64: a page id times a page stride in bytes can pass 2**31.
+    loc = tl.load(loc_2d_ptr + bid * block_size + row).to(tl.int64)
     src_row = bid * block_size + row
 
     src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
@@ -48,18 +59,17 @@ def set_kv_buffer_prefix_valid_tiled(
     dst_k_ptr = tl.cast(dst_k_ptr, tl.pointer_type(tl.uint8))
     dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
 
-    # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (
-        (byte_off // HEAD_BYTES) * (PAGE * HEAD_BYTES)
+        head_offset(byte_off // HEAD_BYTES, HEAD_STRIDE)
         + byte_off % HEAD_BYTES
-        + (loc % PAGE) * HEAD_BYTES
+        + (loc % PAGE) * TOKEN_STRIDE
     )
     loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + byte_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + byte_off
-    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
-    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_page_stride + dst_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_page_stride + dst_off
 
     k_val = tl.load(src_k_row_ptr, mask=mask_byte, other=0)
     v_val = tl.load(src_v_row_ptr, mask=mask_byte, other=0)
@@ -98,16 +108,19 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     v_scale,
     src_k_row_stride,
     src_v_row_stride,
-    dst_k_row_stride,
-    dst_v_row_stride,
+    dst_k_page_stride,
+    dst_v_page_stride,
     block_size,
     ROW_ELEMS: tl.constexpr,
     ELEMS_PER_TILE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr = False,
     V_SCALE_IS_TENSOR: tl.constexpr = False,
+    # As set_kv_buffer_prefix_valid_tiled's address, in elements.
     PAGE: tl.constexpr = 1,
+    TOKEN_STRIDE: tl.constexpr = 0,
     HEAD_ELEMS: tl.constexpr = 1,
+    HEAD_STRIDE: tl.constexpr = 1,
 ):
     bid = tl.program_id(0)
     row = tl.program_id(1)
@@ -120,21 +133,21 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     elem_off = tid * ELEMS_PER_TILE + tl.arange(0, ELEMS_PER_TILE)
     mask_elem = elem_off < ROW_ELEMS
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    # int64: a page id times a page stride can pass 2**31.
+    loc = tl.load(loc_2d_ptr + bid * block_size + row).to(tl.int64)
     src_row = bid * block_size + row
 
-    # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (
-        (elem_off // HEAD_ELEMS) * (PAGE * HEAD_ELEMS)
+        head_offset(elem_off // HEAD_ELEMS, HEAD_STRIDE)
         + elem_off % HEAD_ELEMS
-        + (loc % PAGE) * HEAD_ELEMS
+        + (loc % PAGE) * TOKEN_STRIDE
     )
     loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + elem_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + elem_off
-    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
-    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_page_stride + dst_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_page_stride + dst_off
 
     # Tensor division rounds the divisor first and uses correctly rounded division.
     k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0).to(tl.float32)
@@ -226,4 +239,104 @@ def copy_all_layer_kv_cache_func(
         BYTES_PER_TILE=kv_copy_config["bytes_per_tile"],
         num_warps=kv_copy_config["num_warps"],
         num_stages=2,
+    )
+
+
+@triton.jit
+def masked_set_kv_buffer_kernel(
+    k_ptr,
+    v_ptr,
+    k_buffer_ptr,
+    v_buffer_ptr,
+    loc_ptr,
+    mask_ptr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    CHUNK: tl.constexpr,
+    k_stride_B: tl.constexpr,
+    k_stride_H: tl.constexpr,
+    v_stride_B: tl.constexpr,
+    v_stride_H: tl.constexpr,
+    k_buffer_stride: tl.constexpr,
+    v_buffer_stride: tl.constexpr,
+    # Head h of token loc lands at paged_row_offset(loc, ...) + h * head_stride.
+    k_buffer_head_stride: tl.constexpr,
+    v_buffer_head_stride: tl.constexpr,
+    k_buffer_page_stride: tl.constexpr,
+    v_buffer_page_stride: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= N:
+        return
+
+    do_write = tl.load(mask_ptr + pid) != 0
+    if not do_write:
+        return
+
+    loc = tl.load(loc_ptr + pid)
+    k_row_ptr = k_buffer_ptr + paged_row_offset(
+        loc, k_buffer_page_stride, k_buffer_stride, PAGE_SIZE
+    )
+    v_row_ptr = v_buffer_ptr + paged_row_offset(
+        loc, v_buffer_page_stride, v_buffer_stride, PAGE_SIZE
+    )
+    total = H * D
+    num_chunks = tl.cdiv(total, CHUNK)
+
+    for c in range(num_chunks):
+        offs = tl.arange(0, CHUNK)
+        idx = c * CHUNK + offs
+        mask = idx < total
+        row = idx // D
+        col = idx % D
+
+        key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
+        k_head = head_offset(row, k_buffer_head_stride)
+        tl.store(k_row_ptr + k_head + col, key, mask=mask)
+
+        value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
+        v_head = head_offset(row, v_buffer_head_stride)
+        tl.store(v_row_ptr + v_head + col, value, mask=mask)
+
+
+def masked_set_kv_buffer(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    mask: torch.Tensor,
+) -> None:
+    """Store ``cache_k[i]`` and ``cache_v[i]`` (``[n, heads, dim]``) at token
+    ``loc[i]`` of ``k_buffer`` and ``v_buffer`` where ``mask[i]`` is set. The
+    buffers are ``[slots, heads, dim]`` or ``[pages, page_size, heads, dim]``,
+    their heads any stride apart (an HND pool's pages in token order)."""
+    n, h, d = cache_k.shape
+    page_size = kernel_page_size(k_buffer, v_buffer)
+    k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
+    v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
+    masked_set_kv_buffer_kernel[(n,)](
+        cache_k,
+        cache_v,
+        k_buffer,
+        v_buffer,
+        loc,
+        mask,
+        n,
+        h,
+        d,
+        128,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        k_row_stride,
+        v_row_stride,
+        k_buffer.stride(-2),
+        v_buffer.stride(-2),
+        k_page_stride,
+        v_page_stride,
+        PAGE_SIZE=page_size,
     )
