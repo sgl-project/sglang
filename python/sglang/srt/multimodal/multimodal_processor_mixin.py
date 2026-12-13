@@ -1,11 +1,14 @@
-import asyncio
 import concurrent.futures
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    wait_for_all,
+    worker_result,
+)
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -17,6 +20,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils import logger
 
 
@@ -206,7 +210,7 @@ class MultimodalProcessorMixin:
                 if feature_name in result and isinstance(
                     result[feature_name], torch.Tensor
                 ):
-                    result[feature_name] = result[feature_name].to("cpu")
+                    result[feature_name] = copy_to_host(result[feature_name])
 
     @classmethod
     def _load_single_item(
@@ -417,9 +421,11 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
+        group = [future for _, _, future in futures]
+        await wait_for_all(group)
         for modality, idx, future in futures:
             try:
-                result = await asyncio.wrap_future(future)
+                result = await worker_result(future, group)
             except ValueError as e:
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
