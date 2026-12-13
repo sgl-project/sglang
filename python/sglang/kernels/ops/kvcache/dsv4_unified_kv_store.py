@@ -11,13 +11,20 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.layout import (
     check_two_pool_pair,
 )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "n_rows",
+        "ring_stride",
+        "src_stride_0",
+        "dst_stride_0",
+        "n_pool_rows",
+    ]
+)
 def _swa_scatter_kernel(
     kv_ptr,  # [T, D] bf16
     state_slot_ptr,  # [T] int
@@ -26,6 +33,9 @@ def _swa_scatter_kernel(
     unified_ptr,  # [pages, D] bf16
     n_rows,
     ring_stride,  # SWA ring per-slot stride
+    src_stride_0,
+    dst_stride_0,
+    n_pool_rows,
     win: tl.constexpr,
     D: tl.constexpr,
     HAS_FINAL: tl.constexpr,
@@ -34,17 +44,26 @@ def _swa_scatter_kernel(
     row = tl.program_id(0)
     if row >= n_rows:
         return
-    pos = tl.load(positions_ptr + row)
+    pos = tl.load(positions_ptr + row).to(tl.int64)
+    if pos < 0:
+        return
     if HAS_FINAL:
-        fp = tl.load(final_pos_ptr + row)
+        fp = tl.load(final_pos_ptr + row).to(tl.int64)
         if pos <= fp - win:
             return
-    s = tl.load(state_slot_ptr + row)
+    s = tl.load(state_slot_ptr + row).to(tl.int64)
+    if s < 0:
+        return
     loc = s * ring_stride + (pos % ring_stride)
+    if loc < 0 or loc >= n_pool_rows:
+        return
+    row_i64 = row.to(tl.int64)
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
-    vals = tl.load(kv_ptr + row * D + offs, mask=mask, other=0.0)
-    tl.store(unified_ptr + loc * D + offs, vals, mask=mask)
+    vals = tl.load(
+        kv_ptr + row_i64 * src_stride_0 + offs.to(tl.int64), mask=mask, other=0.0
+    )
+    tl.store(unified_ptr + loc * dst_stride_0 + offs.to(tl.int64), vals, mask=mask)
 
 
 def store_swa_into_unified(
@@ -74,22 +93,39 @@ def store_swa_into_unified(
     a pair, so the pair goes through ``check_two_pool_pair`` before the first launch
     -- shared with the fused store, which has the same coupling.
     """
+    assert ring_stride > 0, f"ring_stride must be positive, got {ring_stride}"
+    assert kv.ndim == 2 and unified_kv.ndim == 2, (
+        f"kv and unified_kv must be 2D, got {kv.ndim}D and {unified_kv.ndim}D"
+    )
     n_rows = kv.shape[0]
     if n_rows == 0:
         return
 
     has_final = final_pos is not None
     fp_arg = final_pos if has_final else positions
-    assert kv.is_contiguous() and kv.dtype == unified_kv.dtype
+    assert kv.stride(1) == 1 and unified_kv.stride(1) == 1, (
+        f"inner dim must be contiguous, got kv.stride={kv.stride()}, "
+        f"unified_kv.stride={unified_kv.stride()}"
+    )
+    assert kv.dtype == unified_kv.dtype
     assert state_slot.is_contiguous() and positions.is_contiguous()
     assert fp_arg.is_contiguous()
+    assert state_slot.shape == (n_rows,) and positions.shape == (n_rows,), (
+        f"state_slot/positions must have shape ({n_rows},), got "
+        f"{tuple(state_slot.shape)} and {tuple(positions.shape)}"
+    )
+    if has_final:
+        assert fp_arg.shape == (n_rows,), (
+            f"final_pos must have shape ({n_rows},), got {tuple(fp_arg.shape)}"
+        )
     two_pool = kv_rope is not None
     assert two_pool == (unified_kv_rope is not None), (
         "kv_rope and unified_kv_rope come together"
     )
     if two_pool:
-        assert kv_rope.is_contiguous(), (
-            f"kv_rope must be contiguous, got strides {kv_rope.stride()}"
+        assert kv_rope.ndim == 2 and kv_rope.stride(1) == 1, (
+            f"kv_rope must be 2D with stride(1)==1, got shape={tuple(kv_rope.shape)}, "
+            f"strides={kv_rope.stride()}"
         )
         assert kv_rope.shape[0] == n_rows, (
             f"kv_rope holds {kv_rope.shape[0]} rows, kv holds {n_rows}"
@@ -104,6 +140,11 @@ def store_swa_into_unified(
     def _scatter(src: torch.Tensor, dst: torch.Tensor) -> None:
         D = src.shape[1]
         assert dst.shape[1] == D, f"row width {D} does not fit pool {dst.shape[1]}"
+        assert dst.stride(1) == 1, (
+            f"pool inner dim must be contiguous, got {dst.stride()}"
+        )
+        if D == 0 or dst.shape[0] == 0:
+            return
         _swa_scatter_kernel[(n_rows,)](
             src,
             state_slot,
@@ -112,6 +153,9 @@ def store_swa_into_unified(
             dst,
             n_rows,
             ring_stride,
+            src.stride(0),
+            dst.stride(0),
+            dst.shape[0],
             win=win,
             D=D,
             HAS_FINAL=has_final,
@@ -122,7 +166,6 @@ def store_swa_into_unified(
     if kv.element_size() == 1:
         # single-byte rows (any fp8 variant) are a pure byte move, and the E8M0
         # scale bytes aren't floats -- uint8 avoids a triton convert for `other=`
-        assert unified_kv.is_contiguous()
         _scatter(kv.view(torch.uint8), unified_kv.view(torch.uint8))
     else:
         _scatter(kv, unified_kv)
@@ -131,12 +174,15 @@ def store_swa_into_unified(
         _scatter(kv_rope, unified_kv_rope)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "src_stride_0", "dst_stride_0", "n_pool_rows"])
 def _scatter_loc_kernel(
     kv_ptr,  # [T, D] bf16
     loc_ptr,  # [T] int (unified row index; <0 => skip)
     unified_ptr,  # [pages, D] bf16
     n_rows,
+    src_stride_0,
+    dst_stride_0,
+    n_pool_rows,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -144,12 +190,15 @@ def _scatter_loc_kernel(
     if row >= n_rows:
         return
     loc = tl.load(loc_ptr + row).to(tl.int64)
-    if loc < 0:
+    if loc < 0 or loc >= n_pool_rows:
         return
+    row_i64 = row.to(tl.int64)
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
-    vals = tl.load(kv_ptr + row * D + offs, mask=mask, other=0.0)
-    tl.store(unified_ptr + loc * D + offs, vals, mask=mask)
+    vals = tl.load(
+        kv_ptr + row_i64 * src_stride_0 + offs.to(tl.int64), mask=mask, other=0.0
+    )
+    tl.store(unified_ptr + loc * dst_stride_0 + offs.to(tl.int64), vals, mask=mask)
 
 
 def scatter_bf16_into_unified(
@@ -165,17 +214,31 @@ def scatter_bf16_into_unified(
     draft forward, or the commit-inject layout for target-hidden injection) and
     need per-row commit masking expressed as ``loc == -1``.
     """
+    assert kv.ndim == 2 and unified_kv.ndim == 2, (
+        f"kv and unified_kv must be 2D, got {kv.ndim}D and {unified_kv.ndim}D"
+    )
     n_rows, D = kv.shape
-    if n_rows == 0:
+    assert unified_kv.shape[1] == D, (
+        f"row width {D} does not fit pool {unified_kv.shape[1]}"
+    )
+    assert kv.dtype == unified_kv.dtype
+    assert kv.stride(1) == 1 and unified_kv.stride(1) == 1, (
+        f"inner dim must be contiguous, got kv.stride={kv.stride()}, "
+        f"unified_kv.stride={unified_kv.stride()}"
+    )
+    assert loc.is_contiguous() and loc.shape == (n_rows,), (
+        f"loc must be contiguous with shape ({n_rows},), got {tuple(loc.shape)}"
+    )
+    if n_rows == 0 or D == 0 or unified_kv.shape[0] == 0:
         return
-    assert kv.is_contiguous() and kv.dtype == unified_kv.dtype
-    assert loc.is_contiguous()
-    assert unified_kv.is_contiguous()
     _scatter_loc_kernel[(n_rows,)](
         kv,
         loc,
         unified_kv,
         n_rows,
+        kv.stride(0),
+        unified_kv.stride(0),
+        unified_kv.shape[0],
         D=D,
         BLOCK_D=triton.next_power_of_2(D),
         num_warps=8,
