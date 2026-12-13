@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import torch
 from llguidance import LLTokenizer, grammar_from
 
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
@@ -20,7 +20,7 @@ from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestPrebuiltLLGuidance(unittest.TestCase):
+class TestPrebuiltLLGuidance(CustomTestCase):
     def test_reentry_does_not_accept_transferred_token_twice(self):
         self._check_reentry(decode_before_reentry=False)
 
