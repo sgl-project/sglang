@@ -40,11 +40,7 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.cache_report import (
-    CacheReport,
-    calculate_cache_report,
-    print_cache_report,
-)
+from sglang.benchmark.cache_report import calculate_cache_report, print_cache_report
 from sglang.benchmark.datasets import DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import (
     get_mooncake_request_over_time,
@@ -571,7 +567,7 @@ async def benchmark(
         result["steady_state"] = asdict(steady_state)
 
     if cache_report is not None:
-        result["cache_report"] = cache_report.as_result()
+        result["cache_report"] = cache_report
 
     # Determine output file name
     if args.output_file:
@@ -638,7 +634,7 @@ def print_traffic_result(
     benchmark_duration: float,
     accept_length: Optional[float],
     goodput: Optional[GoodputMetrics],
-    cache_report: Optional[CacheReport],
+    cache_report: Optional[Dict[str, Any]],
 ) -> None:
     generates = args.backend not in EMBEDDING_BACKENDS
     rows = [
