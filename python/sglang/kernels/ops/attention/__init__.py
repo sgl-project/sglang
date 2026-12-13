@@ -573,6 +573,15 @@ register_kernel(
         ),
     )
 )
+for _fn in ("mla_v_absorb", "mla_reduce_v_absorb"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsa.mla_v_absorb:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
 register_kernel(
     KernelSpec(
         op="attention.topk_index_reduce",
