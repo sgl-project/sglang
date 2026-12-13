@@ -4,6 +4,7 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
@@ -184,6 +185,90 @@ def zimage_native_qk_rmsnorm(
     if q_out is None or k_out is None:
         return None
     return q_out, k_out
+
+
+_ZIMAGE_STRIDED_QK_ROPE = BitExactFusionGate(
+    "Z-Image strided QK norm+RoPE", per_signature=True
+)
+
+
+def zimage_fused_qknorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: ZImageRMSNorm,
+    norm_k: ZImageRMSNorm,
+    head_dim: int,
+    rotary_emb: RotaryEmbedding,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor | None,
+    complex_freqs: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fuse native Q/K normalization and the CUDA FlashInfer rotary path."""
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import (
+        flashinfer_apply_rope_inplace,
+    )
+
+    if (
+        head_dim != 128
+        or cos_sin_cache is None
+        or not rotary_emb.use_flashinfer
+        or flashinfer_apply_rope_inplace is None
+    ):
+        return None
+
+    from sglang.kernels.ops.diffusion import (
+        can_use_qk_rmsnorm_native,
+        can_use_zimage_strided_qknorm_rope,
+        zimage_strided_qknorm_rope,
+    )
+
+    if (
+        norm_q.variance_epsilon != norm_k.variance_epsilon
+        or not can_use_zimage_strided_qknorm_rope(
+            q, k, norm_q.weight, norm_k.weight, cos_sin_cache, positions
+        )
+        or not can_use_qk_rmsnorm_native(q, norm_q.weight, head_dim)
+        or not can_use_qk_rmsnorm_native(k, norm_k.weight, head_dim)
+    ):
+        return None
+
+    def reference():
+        normed = zimage_native_qk_rmsnorm(q, k, norm_q, norm_k, head_dim)
+        assert normed is not None
+        return rotary_emb(
+            query=normed[0],
+            key=normed[1],
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+            complex_freqs=complex_freqs.unsqueeze(-2)
+            if complex_freqs is not None
+            else None,
+        )
+
+    return _ZIMAGE_STRIDED_QK_ROPE.run(
+        lambda: zimage_strided_qknorm_rope(
+            q,
+            k,
+            norm_q.weight,
+            norm_k.weight,
+            cos_sin_cache,
+            norm_q.variance_epsilon,
+            positions,
+        ),
+        reference,
+        sig=(
+            q.device,
+            q.shape,
+            q.stride(),
+            cos_sin_cache.stride(),
+            norm_q.variance_epsilon,
+            positions is None,
+        ),
+        equal=lambda a, b: all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b)
+        ),
+        logger=logger,
+    )
 
 
 class TimestepEmbedder(nn.Module):
@@ -466,16 +551,31 @@ class ZImageAttention(nn.Module):
         v = v.view(*v.shape[:-1], self.local_num_kv_heads, self.head_dim)
 
         fused_qk = None
+        fused_qk_rope = None
         if try_native_qk_norm:
-            fused_qk = zimage_native_qk_rmsnorm(
-                q, k, self.norm_q, self.norm_k, self.head_dim
+            fused_qk_rope = zimage_fused_qknorm_rope(
+                q,
+                k,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                self.rotary_emb,
+                rope_cos_sin_cache,
+                rope_positions,
+                rope_freqs_complex,
             )
+            if fused_qk_rope is None:
+                fused_qk = zimage_native_qk_rmsnorm(
+                    q, k, self.norm_q, self.norm_k, self.head_dim
+                )
 
         # Off CUDA only the batched 3D table (the one with positions) may take the
         # fused QKNorm+RoPE kernels; a 2D table gets qk-norm, then the class.
         # Eligible XPU 2D tables with matching Q/K shapes may also fuse.
         rope_in_qk_norm = _is_cuda or _is_xpu or rope_positions is not None
-        if self.qk_norm and fused_qk is None and rope_in_qk_norm:
+        if fused_qk_rope is not None:
+            q, k = fused_qk_rope
+        elif self.qk_norm and fused_qk is None and rope_in_qk_norm:
             q, k = apply_qk_norm_with_optional_rope(
                 q=q.contiguous(),
                 k=k.contiguous(),
