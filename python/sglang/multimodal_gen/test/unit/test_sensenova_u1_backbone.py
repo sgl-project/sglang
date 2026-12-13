@@ -88,6 +88,68 @@ def test_sensenova_backbone_prefix_cache_and_generation(moe, dtype):
         model.model(**kwargs)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_prefix_graph_replays_current_inputs_and_owns_its_cache():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        NEOChatModel,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    config = NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    chat = SimpleNamespace(language_model=model)
+    runner = model.model.generation_graph_for_request(warmup=True)
+
+    def prefill(tokens, graph):
+        t = torch.arange(len(tokens), device="cuda")
+        zeros = torch.zeros_like(t)
+        cache, hidden = NEOChatModel._t2i_prefix_forward(
+            chat,
+            torch.tensor([tokens], device="cuda"),
+            torch.stack((t, zeros, zeros)),
+            {"full_attention": create_block_causal_mask(t[None])},
+            graph=graph,
+        )
+        return hidden, [(layer.keys, layer.values) for layer in cache.layers]
+
+    live = (runner, False)
+    first = [1, 2, 3]
+    saved = prefill(first, (runner, True))
+    (entry,) = runner.prefix.entries.values()
+    assert entry.num_segments == 1
+    with patch.object(runner.prefix, "replay", wraps=runner.prefix.replay) as replay:
+        for tokens in ([3, 2, 1], [8, 9, 7, 4, 1]):
+            torch.testing.assert_close(
+                prefill(tokens, live), prefill(tokens, None), rtol=0, atol=0
+            )
+        chat._layer_offload_phase_callback = lambda phase: None
+        prefill(first, live)
+        assert replay.call_count == 1
+    torch.testing.assert_close(saved, prefill(first, None), rtol=0, atol=0)
+    model.model.release_cuda_graphs()
+    assert not runner.prefix.entries
+
+
 @torch.inference_mode()
 def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     """Checkpoints with fm_head_layers > 2 build FlowMatchingHead, which must

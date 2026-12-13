@@ -3,12 +3,14 @@ from contextvars import ContextVar
 
 import torch
 from torch import nn
+from transformers.cache_utils import DynamicCache
 
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
+    is_in_breakable_cuda_graph,
 )
 
 generation_graph = ContextVar("sensenova_generation_graph", default=None)
@@ -69,9 +71,57 @@ class _GenerationStack(nn.Module):
         return hidden_states
 
 
+class _Prefix(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids, indexes, attention_mask):
+        out = self.model(
+            input_ids=input_ids,
+            indexes=indexes,
+            attention_mask=attention_mask,
+            use_cache=True,
+        )
+        if not is_in_breakable_cuda_graph():
+            return out.last_hidden_state, out.past_key_values
+
+        # Let the runner clone the tensors before the next replay. The mutable
+        # request cache and its flash buffers must stay outside the graph.
+        states = tuple(
+            (layer.keys, layer.values) for layer in out.past_key_values.layers
+        )
+        return out.last_hidden_state, states
+
+
 class GenerationGraph(BaseBreakableCudaGraphRunner):
     def __init__(self, model):
         super().__init__(_GenerationStack(model), next(model.parameters()).device)
+        attn = model.layers[0].self_attn
+        self.supports_prefix = not model.has_sliding_layers and all(
+            rope.rope_type in (None, "default")
+            for rope in (attn.rotary_emb, attn.rotary_emb_hw)
+        )
+        self.prefix = BaseBreakableCudaGraphRunner(_Prefix(model), self.device)
+
+    def reset(self, *, disabled_reason=None):
+        self.prefix.reset(disabled_reason=disabled_reason)
+        super().reset(disabled_reason=disabled_reason)
+
+    def prefill(self, input_ids, indexes, attention_mask, warmup):
+        inputs = dict(
+            input_ids=input_ids, indexes=indexes, attention_mask=attention_mask
+        )
+        if warmup:
+            self.prefix.capture(**inputs)
+        hidden, states = self.prefix(**inputs)
+        if isinstance(states, DynamicCache):
+            return states, hidden
+
+        cache = DynamicCache(config=self.transformer.model.config)
+        for i, (key, value) in enumerate(states):
+            cache.update(key, value, i)
+        return cache, hidden
 
     def predict(self, hidden_states, indexes, cache, warmup):
         inputs = dict(hidden_states=hidden_states, indexes=indexes)
