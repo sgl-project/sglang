@@ -221,10 +221,14 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
-        propose without a draft model of their own."""
+        """Whether the worker builds a draft model runner. NGRAM, UNO, DFLY,
+        and CLOVER propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self.is_clover()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:

@@ -10,26 +10,27 @@ class CloverPenaltyState:
     def __init__(self):
         self._histories = {}
 
+    def clear(self):
+        self._histories.clear()
+
+    def discard(self, rid):
+        self._histories.pop(rid, None)
+
     def retain(self, reqs):
-        active = {id(req) for req in reqs}
+        active = {req.rid for req in reqs}
         self._histories = {
             key: value for key, value in self._histories.items() if key in active
         }
 
     def history(self, req, vocab_size):
-        previous = self._histories.get(id(req))
+        previous = self._histories.get(req.rid)
         output = req.output_ids
-        if (
-            previous is None
-            or previous[0] is not req
-            or previous[1] is not output
-            or previous[2] > len(output)
-        ):
+        if previous is None or previous[0] is not output or previous[1] > len(output):
             old_len, seen = 0, set()
         else:
-            old_len, seen = previous[2:]
+            old_len, seen = previous[1:]
         seen.update(t for t in output[old_len:] if 0 <= t < vocab_size)
-        self._histories[id(req)] = (req, output, len(output), seen)
+        self._histories[req.rid] = (output, len(output), seen)
         return seen
 
 

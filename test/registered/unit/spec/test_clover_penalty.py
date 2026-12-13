@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Clover penalty history, row alignment and request validation contracts."""
 
+import gc
+import itertools
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -49,8 +53,12 @@ def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs
     )
 
 
-def request(history=(), **params):
+_REQ_IDS = itertools.count(1)
+
+
+def request(history=(), *, rid=None, **params):
     return SimpleNamespace(
+        rid=rid or f"req-{next(_REQ_IDS)}",
         sampling_params=SamplingParams(**params),
         output_ids=list(history),
         origin_input_ids=[5, 5, 5],
@@ -353,6 +361,70 @@ class TestCloverPenalties(CustomTestCase):
         additive, _ = next_rows.logit_penalties()
         self.assertEqual(additive[0, 3].item(), -0.5)
         self.assertEqual(additive[0, 5].item(), -0.5)
+
+    def test_worker_finish_and_flush_release_penalty_history(self):
+        custom = {
+            "dllm_think_end_bias": 4.0,
+            "dllm_think_end_start": 0,
+            "dllm_think_end_window": 1,
+            "dllm_think_end_token_id": 6,
+        }
+        finished_req = Req(
+            rid="clover-finished",
+            origin_input_text="hi",
+            origin_input_ids=[1, 2],
+            sampling_params=SamplingParams(custom_params=dict(custom)),
+            eos_token_ids={7},
+            vocab_size=8,
+        )
+        finished_req.output_ids = [1]
+        active_req = Req(
+            rid="clover-active",
+            origin_input_text="hi",
+            origin_input_ids=[1, 2],
+            sampling_params=SamplingParams(custom_params=dict(custom)),
+            eos_token_ids={7},
+            vocab_size=8,
+        )
+        active_req.output_ids = [1, 6]
+        finished_ref = weakref.ref(finished_req)
+        active_ref = weakref.ref(active_req)
+        worker = object.__new__(CloverWorker)
+        worker._penalty_state = CloverPenaltyState()
+        logits = torch.zeros(2, 2, 8)
+        visible = torch.tensor([[1, 2], [1, 2]])
+        _apply_clover_penalties(
+            logits,
+            [finished_req, active_req],
+            visible,
+            state=worker._penalty_state,
+        )
+        self.assertEqual(logits[0, 0, 6].item(), 4.0)
+        self.assertEqual(logits[1, 0, 6].item(), 0.0)
+        self.assertIn("clover-finished", worker._penalty_state._histories)
+        self.assertIn("clover-active", worker._penalty_state._histories)
+
+        worker.note_request_finished(rid=finished_req.rid, natural_stop=True)
+        del finished_req
+        gc.collect()
+        self.assertIsNone(finished_ref())
+        self.assertNotIn("clover-finished", worker._penalty_state._histories)
+        self.assertIn("clover-active", worker._penalty_state._histories)
+
+        active_logits = torch.zeros(1, 2, 8)
+        _apply_clover_penalties(
+            active_logits,
+            [active_req],
+            torch.tensor([[1, 2]]),
+            state=worker._penalty_state,
+        )
+        self.assertEqual(active_logits[0, 0, 6].item(), 0.0)
+
+        worker.clear_cache_pool()
+        del active_req
+        gc.collect()
+        self.assertIsNone(active_ref())
+        self.assertEqual(worker._penalty_state._histories, {})
 
 
 if __name__ == "__main__":

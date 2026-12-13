@@ -596,9 +596,6 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
-    "speculative_clover_accept_rule",
-    "speculative_clover_accept_ratio",
-    "speculative_clover_accept_delta",
     "prefill_delayer_mode",
     "prefill_delayer_fill_ratio",
     "prefill_delayer_stall_ticks",
@@ -611,5 +608,8 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "speculative_clover_accept_rule",
+    "speculative_clover_accept_ratio",
+    "speculative_clover_accept_delta",
 )
 # fmt: on

@@ -82,6 +82,12 @@ class CloverWorker(BaseSpecWorker):
             self.block_size, device=self.device, dtype=torch.int64
         )
 
+    def clear_cache_pool(self):
+        self._penalty_state.clear()
+
+    def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
+        self._penalty_state.discard(rid)
+
     def init_attention_backends(self):
         self.draft_backend = CloverPreviewBackend(self.model_runner, self.block_size)
 
