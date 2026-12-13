@@ -2869,6 +2869,9 @@ class _FakeLayerwiseManager:
         self.residency_policy = residency_policy
         return previous
 
+    def set_use_dtype(self, dtype):
+        self.use_dtype = dtype
+
     def load_all_layers(self):
         self.load_all_layers_calls += 1
         if self._event_log is not None:
@@ -4299,6 +4302,7 @@ class TestApplyAndRollback:
 
     def test_layerwise_promotion_loads_all_layers_and_rollback_rearms(self):
         manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        manager.set_use_dtype(torch.float16)
         module = _FakeLayerwiseDit([manager])
         args = _StubResidencyArgs()
         candidate = _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1)
@@ -4308,6 +4312,7 @@ class TestApplyAndRollback:
             modules={"transformer": module},
             server_args=args,
         )
+        assert manager.use_dtype is None
         assert manager.load_all_layers_calls == 1
         assert manager.remove_hooks_calls == 1
         assert manager.enabled is False
