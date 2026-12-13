@@ -21,6 +21,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+    select_partials,
     simulated_bonus_select_partials,
 )
 
@@ -70,12 +71,10 @@ def _static_accept_tail_kernel(
     else:
         correct = num_correct.to(tl.int32)
     if HAS_PARTS:
-        # _simulated_bonus_row_select_kernel's reduction.
         s = tl.arange(0, NSPLIT)
         val = tl.load(part_val_ptr + row * NSPLIT + s)
         idx = tl.load(part_idx_ptr + row * NSPLIT + s)
-        top = tl.max(val, axis=0)
-        bonus = tl.min(tl.where(val == top, idx, vocab), axis=0).to(tl.int64)
+        bonus = select_partials(val, idx, vocab).to(tl.int64)
     else:
         bonus = tl.load(target_ptr + row * T + correct).to(tl.int64)
     commit = correct + 1

@@ -167,14 +167,25 @@ class TestFusedStaticAcceptTail(CustomTestCase):
     """SGLANG_DSPARK_FUSED_ACCEPT_TAIL: the one-launch accept tail (the Triton kernel on
     CUDA) writes what the static epilogue's separate ops write."""
 
-    def _static_accept(self, *, fused, simulated, tp_sync, device="cpu"):
+    def _static_accept(
+        self,
+        *,
+        fused,
+        simulated,
+        tp_sync,
+        device="cpu",
+        nan_rows=(),
+        simulate_fold=False,
+    ):
         candidates, logits, prefix_lens = (t.to(device) for t in _greedy_inputs())
+        logits[list(nan_rows)] = float("nan")
         epilogue = DsparkVerifyEpilogue(
             max_bs=BS + 1,
             verify_num_draft_tokens=STRIDE,
             device=device,
             tp_sync=tp_sync,
             simulated_num_correct_drafts=simulated,
+            simulate_fold=simulate_fold,
             fused_accept_tail=fused,
         )
         epilogue._static_epilogue(
@@ -199,6 +210,26 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_nan_bonus_row_commits_a_vocab_id(self):
+        # simulate_fold with one simulated correct draft: requests 0 and 1 draw their
+        # bonus (temperature 0) from an all-NaN target row through the simulated-bonus
+        # select, which picks id 0 (the lowest NaN, as torch.argmax), not VOCAB.
+        device = "cuda"
+        for fused in (True, False):
+            with self.subTest(fused=fused):
+                epilogue = self._static_accept(
+                    fused=fused,
+                    simulated=torch.tensor([1], device=device),
+                    tp_sync=_NoSiteTpSync(),
+                    device=device,
+                    nan_rows=(1, STRIDE + 1),
+                    simulate_fold=True,
+                )
+                bonus = epilogue.read_accept(BS).bonus_tokens.cpu()
+                self.assertEqual(bonus[:2].tolist(), [0, 0])
+                self.assertTrue(0 <= int(bonus[2]) < VOCAB)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

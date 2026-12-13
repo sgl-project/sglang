@@ -290,7 +290,12 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         self.vocab_shard = VocabShard(start=start, width=end - start, gather=gather)
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
-        return self.markov_w1(token_ids.long())
+        # An id outside the vocab (a sampler's no-winner sentinel on a NaN logits row)
+        # embeds to zeros, as in the target's VocabParallelEmbedding, not a device assert.
+        token_ids = token_ids.long()
+        in_vocab = token_ids.clamp(0, self.vocab_size - 1)
+        embeddings = self.markov_w1(in_vocab)
+        return embeddings.masked_fill((in_vocab != token_ids).unsqueeze(-1), 0)
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
         return self.markov_w2(latent_states)
