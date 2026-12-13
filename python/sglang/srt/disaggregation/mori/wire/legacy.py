@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.common.messages import (
 )
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
 from sglang.srt.disaggregation.mori.peer_info import (
+    MAX_REGISTRATION_DESCRIPTORS,
     KVArgsRegisterInfo,
     TransferInfo,
 )
@@ -78,9 +79,33 @@ def _pack_mem_desc_list(packed_descs: List[Optional[bytes]]) -> bytes:
     return msgspec.msgpack.encode(packed_descs)
 
 
+def _declared_length(blob: bytes) -> Optional[int]:
+    """Element count from a msgpack array header, or None when the blob does not
+    start with an array -- reading it costs nothing, decoding the elements does,
+    so the count is checked first."""
+    head = blob[0]
+    if 0x90 <= head <= 0x9F:
+        return head & 0x0F
+    if head == 0xDC:
+        return int.from_bytes(blob[1:3], "big") if len(blob) >= 3 else None
+    if head == 0xDD:
+        return int.from_bytes(blob[1:5], "big") if len(blob) >= 5 else None
+    return None
+
+
+def _check_declared_length(blob: bytes, what: str) -> None:
+    declared = _declared_length(blob)
+    if declared is not None and declared > MAX_REGISTRATION_DESCRIPTORS:
+        raise ValueError(
+            f"REGISTER declares {declared} {what} descriptors, "
+            f"limit {MAX_REGISTRATION_DESCRIPTORS}"
+        )
+
+
 def _unpack_mem_desc_list(blob: bytes) -> List[bytes]:
     if not blob:
         return []
+    _check_declared_length(blob, "memory")
     return _mem_desc_list_decoder.decode(blob)
 
 
@@ -93,7 +118,15 @@ def _pack_mem_desc_lists(packed_descs_per_comp: List[List[Optional[bytes]]]) -> 
 def _unpack_mem_desc_lists(blob: bytes) -> List[List[Optional[bytes]]]:
     if not blob:
         return []
-    return _mem_desc_lists_decoder.decode(blob)
+    _check_declared_length(blob, "state component")
+    nested = _mem_desc_lists_decoder.decode(blob)
+    num_descs = sum(len(comp) for comp in nested)
+    if num_descs > MAX_REGISTRATION_DESCRIPTORS:
+        raise ValueError(
+            f"REGISTER declares {num_descs} state descriptors, "
+            f"limit {MAX_REGISTRATION_DESCRIPTORS}"
+        )
+    return nested
 
 
 # ======== REGISTER ========

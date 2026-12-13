@@ -3,9 +3,11 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from queue import Full, Queue
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -43,6 +45,7 @@ from sglang.srt.disaggregation.mori.buffers import (
     copy_ranges,
 )
 from sglang.srt.disaggregation.mori.peer_info import (
+    MAX_REGISTRATION_DESCRIPTORS,
     KVArgsRegisterInfo,
     TransferInfo,
 )
@@ -72,6 +75,19 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
+
+# Rooms whose TRANSFER metadata arrived before their sender existed accumulate
+# until that sender claims them -- which is what a forged TRANSFER frame
+# creates -- so the table is bounded and the oldest unclaimed entries go first.
+MAX_UNTRACKED_ROOMS = 4096
+
+# init_engine() hands out this key, and prefill sends a room's KV to the
+# endpoint its registration names. A registration that names a host other than
+# the one in its own engine key is inconsistent, so refuse it before any room
+# can be written there.
+_DECODE_ENGINE_KEY_RE = re.compile(
+    r"^io-decode-dp\d+-tp\d+-pid\d+-(?P<host>.+)-[0-9a-f]{8}$"
+)
 
 
 def _normalize_state_indices_per_component(
@@ -177,6 +193,53 @@ class _SubmissionLocal(threading.local):
     statuses: Optional[List[MoriHandle]] = None
 
 
+def _check_register_identity(register_info: KVArgsRegisterInfo) -> None:
+    """Refuse a registration whose engine key names a different host than the
+    endpoint it asks this rank to send KV to."""
+    match = _DECODE_ENGINE_KEY_RE.match(register_info.engine_key)
+    if match is None:
+        # A key minted by another Mori build names no host, so there is nothing
+        # to compare; keep accepting the peer rather than break a deployment.
+        logger.warning(
+            "Cannot check the endpoint of decode peer %r: its engine key does "
+            "not name a host",
+            register_info.engine_key,
+        )
+        return
+    if match.group("host") != register_info.endpoint:
+        raise ValueError(
+            f"decode engine key {register_info.engine_key!r} names host "
+            f"{match.group('host')!r} but the registration declares endpoint "
+            f"{register_info.endpoint!r}"
+        )
+
+
+def _check_register_descriptors(register_info: KVArgsRegisterInfo) -> None:
+    """The wire codecs bound what a frame may declare; re-check here so every
+    frame version is covered before the descriptors become buffer keys."""
+    for name, descs in (
+        ("memory", register_info.dst_kv_mem_descs),
+        ("metadata", register_info.dst_aux_mem_descs),
+    ):
+        if len(descs) > MAX_REGISTRATION_DESCRIPTORS:
+            raise ValueError(
+                f"registration declares {len(descs)} {name} descriptors, "
+                f"limit {MAX_REGISTRATION_DESCRIPTORS}"
+            )
+    num_state = sum(len(comp) for comp in register_info.dst_state_mem_descs)
+    if num_state > MAX_REGISTRATION_DESCRIPTORS:
+        raise ValueError(
+            f"registration declares {num_state} state descriptors, "
+            f"limit {MAX_REGISTRATION_DESCRIPTORS}"
+        )
+    if not (
+        register_info.dst_kv_mem_descs or register_info.dst_aux_mem_descs or num_state
+    ):
+        # Nothing to import: such a peer can neither receive nor acknowledge
+        # anything, so it would only occupy the peer table.
+        raise ValueError("registration carries no memory descriptors")
+
+
 class MoriKVManager(CommonKVManager):
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -204,6 +267,9 @@ class MoriKVManager(CommonKVManager):
         )
         # Prefill only: decode peers by engine key.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Rooms whose TRANSFER metadata arrived before their sender existed, in
+        # arrival order, so the oldest can be dropped when the table is full.
+        self._untracked_rooms: OrderedDict[int, None] = OrderedDict()
         self.transfer_lock = threading.Lock()
         self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
@@ -630,6 +696,8 @@ class MoriKVManager(CommonKVManager):
                 return
             infos = self.transfer_infos.setdefault(transfer_info.room, {})
             infos[transfer_info.engine_key] = transfer_info
+            if transfer_info.room not in self.request_status:
+                self._remember_untracked_room(transfer_info.room)
 
             if len(infos) >= transfer_info.required_dst_info_num:
                 chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
@@ -650,6 +718,28 @@ class MoriKVManager(CommonKVManager):
                         transfer_info.room,
                         len(infos),
                     )
+
+    def _remember_untracked_room(self, room: int) -> None:
+        """Bound the wait for a late sender. A room's entry leaves
+        `transfer_infos` when its sender claims it, so only rooms whose request
+        never arrives accumulate -- which is exactly what a forged TRANSFER
+        frame creates. Drop the oldest unclaimed ones instead."""
+        self._untracked_rooms[room] = None
+        dropped = 0
+        while len(self._untracked_rooms) > MAX_UNTRACKED_ROOMS:
+            victim, _ = self._untracked_rooms.popitem(last=False)
+            if victim in self.request_status:
+                continue
+            if victim in self.transfer_infos:
+                self.transfer_infos.pop(victim)
+                dropped += 1
+        if dropped:
+            logger.warning(
+                "Dropped TRANSFER metadata for %d room(s) with no sender: more "
+                "than %d rooms were waiting for their request",
+                dropped,
+                MAX_UNTRACKED_ROOMS,
+            )
 
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
@@ -857,6 +947,8 @@ class MoriKVManager(CommonKVManager):
             register_info.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
                 dst_item_lens, register_info.dst_dcp_size
             )
+        _check_register_descriptors(register_info)
+        _check_register_identity(register_info)
         self._peers[engine_key] = self._import_peer(register_info)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.check_peer_aux_buffer_count(
