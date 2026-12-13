@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import uuid
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -477,6 +478,10 @@ class KVCacheConfigurator:
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
+    # The version of the weights the draft's loader selected
+    # (`BaseModelLoader.weights_version`): a fused draft's L3 producer.
+    draft_weights_version: Optional[str] = None
+    _draft_load_producer: Optional[str] = field(init=False, default=None)
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
     draft_model_idx: Optional[int] = None
@@ -1749,14 +1754,26 @@ class KVCacheConfigurator:
                     f"sliding-window sub-pools; {refusal}"
                 )
             )
-        draft = aux.draft_model_config
         return msgspec.structs.replace(
             decision,
             placement=msgspec.structs.replace(
-                decision.placement,
-                source=(draft.model_path, draft.revision),
+                decision.placement, source=self._draft_producer()
             ),
         )
+
+    def _draft_producer(self) -> str:
+        """A fused draft's L3 producer: the version of the weights its loader
+        selected or, when the loader could not name them, a name of this load
+        alone, so nothing it persists is reused by another load."""
+        if self.draft_weights_version is not None:
+            return self.draft_weights_version
+        if self._draft_load_producer is None:
+            logger.warning(
+                "The draft's loader names no immutable version of its weights: "
+                "the fused draft's L3 pages are reused by this load only."
+            )
+            self._draft_load_producer = f"load-{uuid.uuid4().hex}"
+        return self._draft_load_producer
 
     def _replayssm_spec_model(self) -> bool:
         if not get_exec().mamba.enable_linear_replayssm_spec:

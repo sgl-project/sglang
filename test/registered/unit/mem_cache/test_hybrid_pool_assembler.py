@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
@@ -665,8 +666,9 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                 draft = DraftMHAView(
                     arena=bundle.arena,
                     host_spec=bundle.storage.plan.sub_pool(host).spec,
+                    layout=bundle.storage.plan.unit_layout(host),
+                    owner=draft_owner(0),
                     layer_lanes={0: 0},
-                    page_size=bundle.token_to_kv_pool.page_size,
                 )
                 validate_fused_hicache_draft(draft_device_pools=(draft,))
                 layout = bundle.storage.host_layout(host)
@@ -799,8 +801,9 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         draft = DraftMHAView(
             arena=bundle.arena,
             host_spec=bundle.storage.plan.sub_pool("full").spec,
+            layout=bundle.storage.plan.unit_layout("full"),
+            owner=draft_owner(0),
             layer_lanes={0: 0},
-            page_size=bundle.token_to_kv_pool.page_size,
         )
         (info,) = draft.get_device_pool_infos()
         self.assertIsNone(info.buffer_info.page_envelope)

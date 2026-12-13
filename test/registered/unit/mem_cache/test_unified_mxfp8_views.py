@@ -46,7 +46,7 @@ def _view(spec):
     return MHAView(
         arena=arena,
         spec=spec,
-        page_size=2,
+        layout=arena.unit_layout("full"),
         model_layer_ids=(0, 1),
         enable_alt_stream=False,
     )

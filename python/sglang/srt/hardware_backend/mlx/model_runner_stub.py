@@ -131,6 +131,11 @@ class MlxModelRunnerStub(ModelRunner):
         """
         return 0
 
+    @property
+    def weights_version(self) -> None:
+        """No Torch ``ModelLoader`` selected the weights: none to name."""
+        return None
+
     @staticmethod
     def validate_startup_weight_load_mode() -> None:
         if get_model().is_startup_weight_load_overlap:
@@ -341,7 +346,13 @@ class MlxModelRunnerStub(ModelRunner):
             f"zero GPU KV cache allocation)"
         )
 
-    def alloc_memory_pool(self, memory_pool_config=None, *, draft_parallel_layout=None):
+    def alloc_memory_pool(
+        self,
+        memory_pool_config=None,
+        *,
+        draft_parallel_layout=None,
+        draft_weights_version=None,
+    ):
         """No-op: MLX manages its own KV cache."""
         pass
 

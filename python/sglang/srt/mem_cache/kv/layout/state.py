@@ -12,16 +12,16 @@ import torch
 
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
-from sglang.srt.mem_cache.kv.decl import StateReplay, TensorPartDecl
+from sglang.srt.mem_cache.kv.decl import STATE_PART, StateReplay, TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions, SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+from sglang.srt.mem_cache.kv.layout.unit import SLOTS, UnitLayout
 from sglang.srt.mem_cache.layout.fused_draft import DraftStateRegion
 from sglang.srt.mem_cache.layout.token_major import (
     align_entry_bytes,
     align_part_offset,
 )
 from sglang.srt.mem_cache.memory_pool import MambaPool
-from sglang.srt.platforms import current_platform
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -176,6 +176,23 @@ class MambaSubPoolSpec(SubPoolSpec):
 
     def get_dtype(self) -> torch.dtype:
         return self.conv_dtype  # representative state dtype; matches MambaPool.dtype
+
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        """One slot: the state's parts, then a fused draft's state block. A
+        band without target layers holds no target rows."""
+        assert page_size == 1, "a state sub-pool's unit is one slot"
+        entry = self.entry_bytes()
+        types = ()
+        if self.layer_num:
+            types = self.entry_layout().unit_types(part=STATE_PART, entry_bytes=entry)
+        if self.draft_region is not None:
+            types += self.draft_entry_layout().unit_types(
+                part=STATE_PART,
+                entry_bytes=entry,
+                offset=self.draft_offset_in_entry(),
+                owner="draft",
+            )
+        return UnitLayout(strategy=SLOTS, page_size=1, page_bytes=entry, types=types)
 
     def part_views(self, arena):
         views = self.entry_layout().views(
@@ -412,41 +429,6 @@ class StateView:
         sink = torch.zeros(2, dtype=torch.int32, device=self.device)
         self._arena.move_units(self._sub_pool_name, sink, sink)
 
-    def get_cpu_copy(self, indices):
-        current_platform.synchronize()
-        conv_cpu = [
-            conv[:, indices].to("cpu", non_blocking=True)
-            for conv in self.mamba_cache.conv
-        ]
-        temporal_cpu = self.mamba_cache.temporal[:, indices].to(
-            "cpu", non_blocking=True
-        )
-        extra_cpu = [
-            buffer[indices].to("cpu", non_blocking=True)
-            for buffer in self._checkpoint_extra_buffers
-        ]
-        current_platform.synchronize()
-        return conv_cpu, temporal_cpu, extra_cpu
-
-    def load_cpu_copy(self, mamba_cache_cpu, indices) -> None:
-        if len(mamba_cache_cpu) == 3:
-            conv_cpu, temporal_cpu, extra_cpu = mamba_cache_cpu
-        else:
-            conv_cpu, temporal_cpu = mamba_cache_cpu
-            extra_cpu = []
-        if len(extra_cpu) != len(self._checkpoint_extra_buffers):
-            raise ValueError("checkpoint copy omits declared state parts")
-        current_platform.synchronize()
-        for i, conv in enumerate(self.mamba_cache.conv):
-            conv[:, indices] = conv_cpu[i].to(conv.device, non_blocking=True)
-        self.mamba_cache.temporal[:, indices] = temporal_cpu.to(
-            self.mamba_cache.temporal.device, non_blocking=True
-        )
-        for buffer, saved in zip(self._checkpoint_extra_buffers, extra_cpu):
-            buffer[indices] = saved.to(buffer.device, non_blocking=True)
-
-        current_platform.synchronize()
-
     # -- host transfer and PD --
 
     def host_layout(self):
@@ -589,12 +571,6 @@ class DraftStateView(StateView):
         raise NotImplementedError(
             "fused draft state has no region of its own; state transfer is unsupported"
         )
-
-    def get_cpu_copy(self, indices):
-        raise NotImplementedError("CPU offloading is unsupported for fused draft state")
-
-    def load_cpu_copy(self, mamba_cache_cpu, indices) -> None:
-        raise NotImplementedError("CPU offloading is unsupported for fused draft state")
 
 
 class StateHostLayout(msgspec.Struct, frozen=True, kw_only=True):

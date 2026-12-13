@@ -8,6 +8,7 @@ import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
@@ -129,8 +130,9 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                 pool = DraftMHAView(
                     arena=arena,
                     host_spec=host,
+                    layout=arena.unit_layout("full"),
+                    owner=draft_owner(0),
                     layer_lanes={10: 1, 11: 0},
-                    page_size=4,
                 )
                 arena.raw.fill_(0x5A)
                 before = arena.raw.clone()

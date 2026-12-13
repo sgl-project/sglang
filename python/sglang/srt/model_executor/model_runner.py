@@ -784,7 +784,9 @@ class ModelRunner:
         )
 
     def init_kv_cache_configurator(
-        self, draft_parallel_layout: DraftParallelLayout | None = None
+        self,
+        draft_parallel_layout: DraftParallelLayout | None = None,
+        draft_weights_version: Optional[str] = None,
     ):
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
@@ -814,6 +816,7 @@ class ModelRunner:
             ),
             spec_aux_config=self.spec_aux_config,
             draft_parallel_layout=draft_parallel_layout,
+            draft_weights_version=draft_weights_version,
             is_hybrid_swa=self.is_hybrid_swa,
             is_hybrid_swa_compress=self.is_hybrid_swa_compress,
             use_mla_backend=self.use_mla_backend,
@@ -1092,6 +1095,10 @@ class ModelRunner:
         return max_rows
 
     @property
+    def weights_version(self) -> Optional[str]:
+        return self.loader.weights_version
+
+    @property
     def preloaded_weights_bytes(self) -> int:
         value = self.loader.preloaded_weights_bytes
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -1135,12 +1142,13 @@ class ModelRunner:
         memory_pool_config: Optional[MemoryPoolConfig] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        draft_weights_version: Optional[str] = None,
     ):
         """Allocate KV cache memory pools only (no backends or cuda graphs)."""
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
-        self.init_kv_cache_configurator(draft_parallel_layout)
+        self.init_kv_cache_configurator(draft_parallel_layout, draft_weights_version)
         expert_slots = None
         if get_exec().moe.enable_paged_experts and (
             get_exec().moe.paged_experts_num_resident in (None, "auto")
