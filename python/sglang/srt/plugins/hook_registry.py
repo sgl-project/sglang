@@ -21,6 +21,7 @@ Usage:
     )
 """
 
+import contextlib
 import contextvars
 import functools
 import logging
@@ -28,7 +29,7 @@ import pkgutil
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from enum import Enum
 from typing import NamedTuple
 
@@ -70,9 +71,11 @@ class HookRegistry:
     """
     Global registry for function/method/class hooks.
 
-    Thread safety: All registration should happen during load_plugins()
-    phase (single-threaded). apply_hooks() should be called once before the
-    engine starts serving requests.
+    Thread safety: registration is single-threaded and happens before any
+    worker or model is built: during load_plugins(), and in each model process
+    for the NVIDIA megakernel spec's hooks once the server arguments are known
+    (binding.install_megakernel_hooks). apply_hooks() runs after each phase;
+    it skips targets it has already patched.
     """
 
     _hooks: dict[str, list[tuple[HookType, Callable, HookSource | None]]] = defaultdict(
@@ -103,8 +106,8 @@ class HookRegistry:
                 - REPLACE: fn(*args, **kwargs) -> result   (function replacement)
                            MyClass                         (class replacement)
             hook_type: Type of hook (default: AFTER).
-            source: Optional source info. If None, auto-read from context var
-                set by ``load_plugins()``.
+            source: Optional source info. If None, the source of the enclosing
+                ``registering_as()`` block, or the one ``load_plugins()`` sets.
 
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
@@ -309,6 +312,26 @@ class HookRegistry:
             target,
             ", ".join(sources),
         )
+
+    @classmethod
+    @contextlib.contextmanager
+    def registering_as(cls, source: HookSource) -> Iterator[None]:
+        """Attribute the hooks registered inside the block to ``source``."""
+        token = _current_plugin_source.set(source)
+        try:
+            yield
+        finally:
+            _current_plugin_source.reset(token)
+
+    @classmethod
+    def hook_counts(cls) -> dict[str, int]:
+        """The number of hooks registered on each target."""
+        return {target: len(hooks) for target, hooks in cls._hooks.items()}
+
+    @classmethod
+    def is_applied(cls, target: str) -> bool:
+        """Whether apply_hooks() has patched the target; later hooks on it never apply."""
+        return target in cls._patched
 
     @classmethod
     def reset(cls):
