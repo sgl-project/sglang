@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -98,7 +99,6 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 if _use_aiter:
@@ -466,39 +466,6 @@ def rocm_absorb_v_bmm(
     return attn_bmm_output
 
 
-def _indexer_front_mla_rows(
-    attn: DeepseekV2AttentionMLA,
-    forward_batch: ForwardBatch,
-    k_nope: torch.Tensor,
-    latent_cache: torch.Tensor,
-    pack_q8_for_asm: bool,
-) -> Optional[Fp8DsMlaRows]:
-    """Offer unmodified KV rows only when DSA would write at the indexer's loc."""
-    mode = forward_batch.forward_mode
-    if not (
-        _use_aiter_gfx95
-        and attn.save_kv_cache
-        and attn.rotary_emb is None
-        and attn.current_attention_backend == "dsa"
-        and not pack_q8_for_asm
-        and (mode.is_decode_or_idle() or mode.is_target_verify())
-    ):
-        return None
-    layer = (
-        attn.attn_mqa_for_dcp_decode
-        if attn.is_dcp_mla_decode_phase(forward_batch)
-        else attn.attn_mqa
-    )
-    loc = KVWriteLoc.for_layer(forward_batch, layer)
-    if loc.loc is not forward_batch.out_cache_loc or (
-        loc.full_loc is not None and loc.full_loc is not loc.loc
-    ):
-        return None
-    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
-
-    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
-
-
 def _fused_rope_cat_and_cache(
     attn: DeepseekV2AttentionMLA,
     q_nope_out: torch.Tensor,
@@ -551,6 +518,37 @@ def _fused_rope_cat_and_cache(
         attn.rotary_emb.is_neox_style,
         q_out_dtype=q_out_dtype,
     )
+
+
+def _indexer_front_mla_rows(
+    attn: DeepseekV2AttentionMLA,
+    forward_batch: ForwardBatch,
+    k_nope: torch.Tensor,
+    latent_cache: torch.Tensor,
+    pack_q8_for_asm: bool,
+) -> Optional[Fp8DsMlaRows]:
+    """Offer unmodified KV rows only when DSA would write at the indexer's loc."""
+    mode = forward_batch.forward_mode
+    if not (
+        _use_aiter_gfx95
+        and attn.save_kv_cache
+        and attn.rotary_emb is None
+        and attn.current_attention_backend == "dsa"
+        and not pack_q8_for_asm
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+    ):
+        return None
+    layer = (
+        attn.attn_mqa_for_dcp_decode
+        if attn.is_dcp_mla_decode_phase(forward_batch)
+        else attn.attn_mqa
+    )
+    loc = KVWriteLoc.for_layer(forward_batch, layer)
+    if loc.loc is not forward_batch.out_cache_loc or (
+        loc.full_loc is not None and loc.full_loc is not loc.loc
+    ):
+        return None
+    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
 
 
 def _dcp_fused_kv_write_matches_pool() -> bool:
