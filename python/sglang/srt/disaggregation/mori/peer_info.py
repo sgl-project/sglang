@@ -11,6 +11,11 @@ from typing import List, Optional
 import numpy as np
 import numpy.typing as npt
 
+# A REGISTER frame decides how many descriptors and buffer keys this rank
+# builds, so the counts it declares are bounded before they are materialized:
+# one frame used to turn 26 MB on the wire into hundreds of MB of live objects.
+MAX_REGISTRATION_DESCRIPTORS = 4096
+
 
 @dataclasses.dataclass
 class TransferInfo:
