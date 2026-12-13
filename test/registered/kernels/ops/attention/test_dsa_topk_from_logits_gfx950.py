@@ -9,12 +9,12 @@ import torch
 
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.kernels.dsa_topk_select import TOPK, assert_topk_set, slot_table
 from sglang.test.test_utils import CustomTestCase
 
 # backend-specific: raw gfx950 wave64 kernel
 register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
-TOPK = 2048
 # cand_idx/cand_val are as wide as the widest row, as the srt workspace makes them
 MAX_COLS = 1 << 20
 
@@ -68,41 +68,6 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         self.assertEqual(int(self.cursor.count_nonzero()), 0)
         return out
 
-    @staticmethod
-    def _tables(rows, width, seed):
-        """Row-distinct slot tables, so a slot names its row and position."""
-        g = torch.Generator(device="cuda").manual_seed(seed)
-        perm = torch.randperm(rows * width, device="cuda", generator=g)
-        return perm.to(torch.int32).view(rows, width)
-
-    def _check_set(self, logits, lengths, page_table, out):
-        """Every key above the 2048th largest value, then keys equal to it up to
-        2048; rows up to 2048 long exactly their positions; -1 after."""
-        slots = page_table.reshape(-1).long()
-        # a slot's index in the table, and -1 (the last entry) for any other
-        inverse = torch.full((int(slots.max()) + 2,), -1, device="cuda")
-        inverse[slots] = torch.arange(slots.numel(), device="cuda")
-        width = page_table.shape[1]
-        for r, n in enumerate(lengths.tolist()):
-            k = min(TOPK, n)
-            got = out[r]
-            self.assertTrue(bool((got[k:] == -1).all()), f"row {r}: padding")
-            idx = got[:k].long()
-            flat = inverse[torch.where((idx >= 0) & (idx < inverse.numel()), idx, -1)]
-            self.assertTrue(bool((flat // width == r).all()), f"row {r}: table row")
-            pos = flat % width
-            self.assertEqual(int(pos.unique().numel()), k, f"row {r}: repeats")
-            self.assertTrue(bool((pos < n).all()), f"row {r}: past its length")
-            if n <= TOPK:
-                continue
-            row = logits[r, :n]
-            kth = torch.topk(row, TOPK).values[-1]
-            sel = row[pos]
-            self.assertTrue(bool((sel >= kth).all()), f"row {r}: below the 2048th")
-            self.assertEqual(
-                int((sel > kth).sum()), int((row > kth).sum()), f"row {r}: a larger key"
-            )
-
     def test_long_rows_select_torch_topk_set_and_legacy_slots(self):
         from sgl_kernel import fast_topk_transform_fused
 
@@ -124,10 +89,10 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             for r, n in enumerate(lens):
                 # past a row's length: never read, so never selected
                 logits[r, n:] = float("inf")
-            tables = self._tables(rows, width, seed)
+            tables = slot_table(rows, width, seed)
             for blocks_per_row in (32, 64):
                 out = self._run(logits, lengths, tables, blocks_per_row)
-                self._check_set(logits, lengths, tables, out)
+                assert_topk_set(logits, lengths, tables, out)
             legacy = fast_topk_transform_fused(
                 score=logits,
                 lengths=lengths,
@@ -136,7 +101,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 topk=TOPK,
                 row_starts=None,
             )
-            self._check_set(logits, lengths, tables, legacy)
+            assert_topk_set(logits, lengths, tables, legacy)
             # Which keys equal to the 2048th value fill a row is not defined:
             # legacy takes them in arrival order, a different subset run to run.
             # Rows without such a tie must match it slot for slot.
@@ -153,9 +118,9 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         rows, width = len(lens), max(lens)
         logits = torch.randn(rows, width, device="cuda")
         lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, width, 7)
+        tables = slot_table(rows, width, 7)
         out = self._run(logits, lengths, tables)
-        self._check_set(logits, lengths, tables, out)
+        assert_topk_set(logits, lengths, tables, out)
 
     def test_threshold_ties_never_displace_a_larger_key(self):
         """Over 2048 keys in the threshold's fp16 bin take the global radix
@@ -166,10 +131,10 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         clustered = 1.0 + torch.rand(rows, n, device="cuda") * 1e-3
         integers = torch.randint(0, 7, (rows, n), device="cuda").float()
         lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, n, 3)
+        tables = slot_table(rows, n, 3)
         for logits in (clustered, integers):
             out = self._run(logits, lengths, tables)
-            self._check_set(logits, lengths, tables, out)
+            assert_topk_set(logits, lengths, tables, out)
 
     def test_crowded_threshold_bin_selects_the_torch_topk_set(self):
         """Over 2048 distinct keys in the threshold's fp16 bin, as one layer's
@@ -185,9 +150,9 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
         for r, n in enumerate(lens):
             logits[r, n:] = float("inf")
-        tables = self._tables(rows, width, 13)
+        tables = slot_table(rows, width, 13)
         out = self._run(logits, lengths, tables, 64)
-        self._check_set(logits, lengths, tables, out)
+        assert_topk_set(logits, lengths, tables, out)
 
     def test_out_must_hold_exactly_the_rows(self):
         """The result is [rows, 2048]: a larger out would come back with rows the
@@ -195,7 +160,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         for rows in (0, 1):
             logits = torch.randn(rows, 4096, device="cuda")
             lengths = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
-            tables = self._tables(max(rows, 1), 4096, 5)[:rows]
+            tables = slot_table(max(rows, 1), 4096, 5)[:rows]
             with self.assertRaisesRegex(ValueError, "out must be"):
                 self._run(
                     logits,
@@ -214,9 +179,9 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         logits = torch.randn(rows, n, device="cuda")
         logits[0::2] = 64.0 + 64.0 * torch.rand(rows // 2, n, device="cuda")
         lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, n, 17)
+        tables = slot_table(rows, n, 17)
         out = self._run(logits, lengths, tables, 1024)
-        self._check_set(logits, lengths, tables, out)
+        assert_topk_set(logits, lengths, tables, out)
 
     def test_views_select_what_their_contiguous_copies_do(self):
         """Logits off a 16-byte boundary (base[:, 1:]) or with an odd row stride,
@@ -225,7 +190,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         (+inf logits here) are never read."""
         rows, n, extra = 8, 100_000, 4096
         torch.manual_seed(23)
-        wide = self._tables(rows, n + extra, 23)
+        wide = slot_table(rows, n + extra, 23)
         tables = wide[:, :n]
         lengths = torch.full((rows,), n + extra, dtype=torch.int32, device="cuda")
         for offset, base_cols in ((1, n + 4), (0, n + 3)):
@@ -237,8 +202,8 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 want = self._run(
                     logits.contiguous(), lengths, tables.contiguous(), blocks_per_row
                 )
-                self._check_set(logits, lengths.clamp(max=n), tables, want)
-                self._check_set(logits, lengths.clamp(max=n), tables, out)
+                assert_topk_set(logits, lengths.clamp(max=n), tables, want)
+                assert_topk_set(logits, lengths.clamp(max=n), tables, out)
 
     def test_masked_keys_fill_the_row_last(self):
         n = 100_000
@@ -246,9 +211,9 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         finite = torch.randperm(n, device="cuda")[:1500]
         logits[0, finite] = torch.randn(1500, device="cuda")
         lengths = torch.tensor([n], dtype=torch.int32, device="cuda")
-        tables = self._tables(1, n, 5)
+        tables = slot_table(1, n, 5)
         out = self._run(logits, lengths, tables)
-        self._check_set(logits, lengths, tables, out)
+        assert_topk_set(logits, lengths, tables, out)
 
     def test_replays_over_crowded_short_and_long_rows_without_clearing_scratch(self):
         """One captured graph replayed over crowded, short and long rows, mixed
@@ -257,7 +222,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         rows, width = 8, 300_000
         logits = torch.randn(rows, width, device="cuda")
         lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, width, 29)
+        tables = slot_table(rows, width, 29)
         self._run(logits, lengths, tables, 64)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -291,13 +256,13 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             torch.cuda.synchronize()
             self.assertEqual(int(self.ghist.count_nonzero()), 0, step)
             self.assertEqual(int(self.cursor.count_nonzero()), 0, step)
-            self._check_set(logits, lengths, tables, out)
+            assert_topk_set(logits, lengths, tables, out)
 
     def test_graph_replay_matches_eager(self):
         rows, width = 8, 200_000
         logits = torch.randn(rows, width, device="cuda")
         lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, width, 11)
+        tables = slot_table(rows, width, 11)
         self._run(logits, lengths, tables)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -315,8 +280,8 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         lengths.copy_(torch.arange(150_000, 150_000 + rows, device="cuda"))
         graph.replay()
         eager = self._run(logits, lengths, tables)
-        self._check_set(logits, lengths, tables, captured)
-        self._check_set(logits, lengths, tables, eager)
+        assert_topk_set(logits, lengths, tables, captured)
+        assert_topk_set(logits, lengths, tables, eager)
 
     def test_mixed_device_lengths_is_rejected_before_launch(self):
         """CPU lengths paired with GPU logits must raise instead of launching with a host pointer."""
@@ -368,9 +333,9 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 dtype=torch.int32,
                 device="cuda",
             )
-            tables = self._tables(rows, width, seed=width)
+            tables = slot_table(rows, width, seed=width)
             out = self._run(logits, lengths, tables)
-            self._check_set(logits, lengths, tables, out)
+            assert_topk_set(logits, lengths, tables, out)
             self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
 
     def test_all_equal_single_block_repeats_without_racing(self):
@@ -379,15 +344,15 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         rows, width = 2, 8192
         logits = torch.full((rows, width), 1.25, dtype=torch.float32, device="cuda")
         lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-        tables = self._tables(rows, width, seed=7)
+        tables = slot_table(rows, width, seed=7)
         for _ in range(25):
             out = self._run(logits, lengths, tables)
-            self._check_set(logits, lengths, tables, out)
+            assert_topk_set(logits, lengths, tables, out)
 
     def test_crowded_same_half_distinct_fp32_and_alternating_publication(self):
         """Distinct fp32 scores sharing one fp16 bin + alternating candidate publication."""
         rows, width = 4, 32_768
-        tables = self._tables(rows, width, seed=101)
+        tables = slot_table(rows, width, seed=101)
         lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
         for step in range(8):
             offsets = torch.arange(width, dtype=torch.float32, device="cuda") * 1e-7
@@ -395,7 +360,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 offsets = offsets.flip(0)
             logits = (1.0 + offsets).unsqueeze(0).expand(rows, -1).contiguous()
             out = self._run(logits, lengths, tables, blocks_per_row=128)
-            self._check_set(logits, lengths, tables, out)
+            assert_topk_set(logits, lengths, tables, out)
             self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
 
 

@@ -8,12 +8,12 @@ import torch
 
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.kernels.dsa_topk_select import TOPK, assert_topk_set, slot_table
 from sglang.test.test_utils import CustomTestCase
 
 # backend-specific: raw gfx950 wave64 kernels, checked against AITER FlyDSL
 register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
-TOPK = 2048
 PAGE = 64
 HEADS = 32
 # the longest row, as wide as the srt workspace makes the candidate buffers
@@ -98,13 +98,6 @@ def _flydsl_logits(c):
     )
 
 
-def _slot_table(rows, width, seed):
-    """Row-distinct slot tables, so a slot names its row and position."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
-    perm = torch.randperm(rows * width, device="cuda", generator=g)
-    return perm.to(torch.int32).view(rows, width)
-
-
 def _order_bins(x, hist_bits):
     """topk_select.cuh's order_key16(x) >> (16 - hist_bits)."""
     h = x.half().view(torch.int16).int() & 0xFFFF
@@ -152,34 +145,6 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             self.cand_idx,
             self.cand_val,
         )
-
-    def _check_set(self, logits, lengths, page_table, out):
-        """Every key above the 2048th largest value, then keys equal to it up to
-        2048; rows up to 2048 long exactly their positions; -1 after."""
-        slots = page_table.reshape(-1).long()
-        # a slot's index in the table, and -1 (the last entry) for any other
-        inverse = torch.full((int(slots.max()) + 2,), -1, device="cuda")
-        inverse[slots] = torch.arange(slots.numel(), device="cuda")
-        width = page_table.shape[1]
-        for r, n in enumerate(lengths.tolist()):
-            k = min(TOPK, n)
-            got = out[r]
-            self.assertTrue(bool((got[k:] == -1).all()), f"row {r}: padding")
-            idx = got[:k].long()
-            flat = inverse[torch.where((idx >= 0) & (idx < inverse.numel()), idx, -1)]
-            self.assertTrue(bool((flat // width == r).all()), f"row {r}: table row")
-            pos = flat % width
-            self.assertEqual(int(pos.unique().numel()), k, f"row {r}: repeats")
-            self.assertTrue(bool((pos < n).all()), f"row {r}: past its length")
-            if n <= TOPK:
-                continue
-            row = logits[r, :n]
-            kth = torch.topk(row, TOPK).values[-1]
-            sel = row[pos]
-            self.assertTrue(bool((sel >= kth).all()), f"row {r}: below the 2048th")
-            self.assertEqual(
-                int((sel > kth).sum()), int((row > kth).sum()), f"row {r}: a larger key"
-            )
 
     def test_logits_and_histogram_match_flydsl(self):
         """Rows longer than 2048 match FlyDSL bit for bit and bin every key; the
@@ -261,11 +226,11 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         for seed, (rows_per_seq, seq_lens) in enumerate(cases):
             c = _case(rows_per_seq, seq_lens, seed)
             rows = c["lengths"].numel()
-            page_table_1 = _slot_table(rows, c["width"], seed)
+            page_table_1 = slot_table(rows, c["width"], seed)
             out = self._topk(c, page_table_1)
             self._assert_workspace_zero()
             ref = _flydsl_logits(c)
-            self._check_set(ref, c["lengths"], page_table_1, out)
+            assert_topk_set(ref, c["lengths"], page_table_1, out)
             legacy = self.topk.topk_from_logits(
                 ref,
                 c["lengths"],
@@ -277,7 +242,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 # srt's blocks a row
                 64 if rows <= 8 else 32,
             )
-            self._check_set(ref, c["lengths"], page_table_1, legacy)
+            assert_topk_set(ref, c["lengths"], page_table_1, legacy)
             for r, n in enumerate(c["lengths"].tolist()):
                 if n > TOPK:
                     top = torch.topk(ref[r, :n], TOPK + 1).values
@@ -297,10 +262,10 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         c = _case(8, [200_000, 150_000], 25)
         rows = c["lengths"].numel()
         cut = 120_000
-        page_table_1 = _slot_table(rows, c["width"], 25)[:, :cut]
+        page_table_1 = slot_table(rows, c["width"], 25)[:, :cut]
         out = self._topk(c, page_table_1)
         self._assert_workspace_zero()
-        self._check_set(
+        assert_topk_set(
             _flydsl_logits(c)[:, :cut], c["lengths"].clamp(max=cut), page_table_1, out
         )
 
@@ -308,10 +273,10 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         """Every key of a row ties: the threshold bin holds the whole row."""
         c = _case(8, [200_000, 90_000], 21, same_keys=True)
         rows = c["lengths"].numel()
-        page_table_1 = _slot_table(rows, c["width"], 21)
+        page_table_1 = slot_table(rows, c["width"], 21)
         out = self._topk(c, page_table_1)
         self._assert_workspace_zero()
-        self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
+        assert_topk_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
     def test_takes_exactly_what_the_kernel_scores(self):
         """srt dispatches by takes(): 16-, 48- and 64-head queries and weights off
@@ -319,7 +284,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
         c = _case(8, [5_000], 41)
-        page_table_1 = _slot_table(8, c["width"], 41)
+        page_table_1 = slot_table(8, c["width"], 41)
         misaligned = torch.zeros(8 * HEADS + 1, device="cuda")[1:].view(8, HEADS)
         cases = [(h, torch.zeros(8, h, device="cuda")) for h in (16, 32, 48, 64)]
         for heads, weights in cases + [(HEADS, misaligned)]:
@@ -351,7 +316,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         # not split
         logits[0::2] = 64.0 + 64.0 * torch.rand(rows // 2, width, device="cuda")
         lengths = torch.tensor(lens, dtype=torch.int32, device="cuda")
-        page_table_1 = _slot_table(rows, width, 13)
+        page_table_1 = slot_table(rows, width, 13)
         # without its coarse summary the threshold comes from the flat bins
         for summary in (True, False):
             # the scorer's bins, all in the first of a row's copies
@@ -377,7 +342,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 1,
             )
             self._assert_workspace_zero()
-            self._check_set(logits, lengths, page_table_1, out)
+            assert_topk_set(logits, lengths, page_table_1, out)
 
     def test_replays_over_crowded_short_and_long_rows_without_clearing_scratch(self):
         """One captured graph replayed over all-tied (crowded), mixed short and
@@ -386,7 +351,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         seq_lens = [250_000, 180_000]
         c = _case(8, seq_lens, 33)
         rows = c["lengths"].numel()
-        page_table_1 = _slot_table(rows, c["width"], 33)
+        page_table_1 = slot_table(rows, c["width"], 33)
         self._topk(c, page_table_1)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -407,12 +372,12 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 c["lengths"][::2] = torch.arange(1, rows + 1, 2, device="cuda") * 400
             graph.replay()
             self._assert_workspace_zero()
-            self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
+            assert_topk_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
     def test_graph_replay_matches_eager(self):
         c = _case(8, [250_000, 180_000], 31)
         rows = c["lengths"].numel()
-        page_table_1 = _slot_table(rows, c["width"], 31)
+        page_table_1 = slot_table(rows, c["width"], 31)
         self._topk(c, page_table_1)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -424,8 +389,8 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         eager = self._topk(c, page_table_1)
         self._assert_workspace_zero()
         ref_logits = _flydsl_logits(c)
-        self._check_set(ref_logits, c["lengths"], page_table_1, captured)
-        self._check_set(ref_logits, c["lengths"], page_table_1, eager)
+        assert_topk_set(ref_logits, c["lengths"], page_table_1, captured)
+        assert_topk_set(ref_logits, c["lengths"], page_table_1, eager)
 
     def test_flydsl_logits_then_selector_on_the_batches_the_scorer_declines(self):
         """What fp4_decode_topk runs for several requests and for 17..32 rows: FlyDSL's
@@ -453,7 +418,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             rows = c["lengths"].numel()
             self.assertGreater(rows, 16)
             blocks = 64 if rows <= 8 else (32 if rows <= 16 else 16)
-            page_table_1 = _slot_table(rows, c["width"], 70 + seed)
+            page_table_1 = slot_table(rows, c["width"], 70 + seed)
             for step in range(3):
                 if step:
                     # new queries and lengths over the scratch the last step used
@@ -474,13 +439,13 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
                 torch.cuda.synchronize()
                 self.assertEqual(int(ghist.count_nonzero()), 0)
                 self.assertEqual(int(cursor.count_nonzero()), 0)
-                self._check_set(logits, c["lengths"], page_table_1, out)
+                assert_topk_set(logits, c["lengths"], page_table_1, out)
 
     def test_out_must_hold_exactly_the_rows(self):
         """The result is [rows, 2048]: a larger out would come back with rows the
         kernel never wrote, so it is refused."""
         c = _case(1, [4096], 9)
-        page_table_1 = _slot_table(1, c["width"], 9)
+        page_table_1 = slot_table(1, c["width"], 9)
         with self.assertRaisesRegex(ValueError, "out must be"):
             self.fp4_logits.fp4_paged_mqa_topk(
                 c["query"],
@@ -510,7 +475,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         ):
             c = _case(rows_per_seq, seq_lens, seed)
             rows = c["lengths"].numel()
-            page_table_1 = _slot_table(rows, c["width"], seed)
+            page_table_1 = slot_table(rows, c["width"], seed)
             ghist = torch.zeros(
                 (rows, fp4_logits.hist_stride()), dtype=torch.int32, device="cuda"
             )
@@ -543,7 +508,7 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
             self.assertEqual(out.data_ptr(), padded.data_ptr())
             self.assertTrue((padded[rows:] == -7).all())
             self.assertTrue((ghist == 0).all() and (cursor == 0).all())
-            self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
+            assert_topk_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
 
 if __name__ == "__main__":
