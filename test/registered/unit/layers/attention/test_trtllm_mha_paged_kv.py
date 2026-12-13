@@ -215,18 +215,26 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
         runner.is_draft_worker = True
-        pool = object.__new__(MHATokenToKVPool)
-        pool.use_hnd = True
         for unsupported_pool in (
-            pool,
             object.__new__(SWAKVPool),
             object.__new__(MHAView),
             SimpleNamespace(),
         ):
             with self.subTest(pool_type=type(unsupported_pool).__name__):
                 runner.token_to_kv_pool = unsupported_pool
-                with self.assertRaisesRegex(ValueError, "slot-major"):
+                with self.assertRaisesRegex(
+                    ValueError, "plain, non-NVFP4 MHA KV cache"
+                ):
                     _construct_backend(runner, xqa=True)
+
+    def test_draft_rejects_splitting_hnd_pages(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
+        runner.token_to_kv_pool.use_hnd = True
+        with self.assertRaisesRegex(ValueError, "needs the NHD KV layout"):
+            _construct_backend(runner, xqa=True)
 
     def test_draft_rejects_splitting_translated_pages(self):
         runner = _fake_runner(req_to_token_row_width=512)
@@ -235,7 +243,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner.runner_ids.is_translating = True
         runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
         runner.token_to_kv_pool.use_hnd = False
-        with self.assertRaisesRegex(ValueError, "untranslated page IDs"):
+        with self.assertRaisesRegex(ValueError, "Drop --enable-unified-memory"):
             _construct_backend(runner, xqa=True)
 
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):

@@ -667,15 +667,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
         if model_runner.is_draft_worker:
             pool = model_runner.token_to_kv_pool
-            if (
-                self.is_nvfp4_kvcache
-                or self.runner_ids.is_translating
-                or not isinstance(pool, MHATokenToKVPool)
-                or pool.use_hnd
-            ):
+            if self.is_nvfp4_kvcache or not isinstance(pool, MHATokenToKVPool):
                 raise ValueError(
-                    "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache "
-                    "with untranslated page IDs to read "
+                    "trtllm_mha needs a plain, non-NVFP4 MHA KV cache to read "
                     f"{page_size}-token draft pages as 64-token pages."
                 )
         if model_runner.runner_ids.is_translating:
