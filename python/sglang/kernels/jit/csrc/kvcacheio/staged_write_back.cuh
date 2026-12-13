@@ -185,6 +185,10 @@ inline bool try_copy_page_first_pages_batch(
   return false;
 #else
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+  // cudaMemcpyBatchAsync forbids the legacy default stream. Use cudaMemcpyAsync on the same stream instead.
+  if (stream == nullptr || stream == cudaStreamLegacy) {
+    return false;
+  }
   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;

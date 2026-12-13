@@ -302,6 +302,18 @@ def test_page_first_staged_write_back_mha(element_dim: int, page_count: int) -> 
     _run_mha(element_dim, page_count)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA batch copy stream restrictions")
+@pytest.mark.parametrize("default_stream", [True, False])
+def test_page_first_large_mha_write_back_stream(
+    monkeypatch: pytest.MonkeyPatch, default_stream: bool
+) -> None:
+    # 64 tokens x 2 layers x 512 bf16 elements reaches the 128 KiB batch threshold.
+    monkeypatch.setattr(sys.modules[__name__], "PAGE_SIZE", 64)
+    stream = torch.cuda.default_stream() if default_stream else torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _run_mha(element_dim=512, page_count=3)
+
+
 @pytest.mark.parametrize("element_dim", MLA_ELEMENT_DIMS)
 @pytest.mark.parametrize("page_count", PAGE_COUNTS)
 def test_page_first_staged_write_back_mla(element_dim: int, page_count: int) -> None:
