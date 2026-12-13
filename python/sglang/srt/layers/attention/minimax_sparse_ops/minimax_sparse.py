@@ -166,6 +166,8 @@ def minimax_sparse_prefill(
     # without a plan the call takes the generic path.
     sm90_prefill_plan: Optional[UnionTileFp8Plan] = None,
     sm90_prefill_scratch: Optional[UnionTileFp8Scratch] = None,
+    # The caller already ran sm90_prefill_admits for this layer.
+    sm90_prefill_admitted: bool = False,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -186,19 +188,22 @@ def minimax_sparse_prefill(
     per request) is only consumed by the env-gated Gluon prefill path for
     sync-free scratch-page sizing; ``None`` disables that path.
     """
-    if sm90_prefill_plan is not None and sm90_prefill_admits(
-        q=q,
-        idx_q=idx_q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        idx_k_cache=idx_k_cache,
-        cached_topk_idx=cached_topk_idx,
-        disable_index_value=disable_index_value,
-        sink=sink,
-        idx_sink=idx_sink,
-        loc_mapping=loc_mapping,
-        use_msa=use_msa,
-        scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
+    if sm90_prefill_plan is not None and (
+        sm90_prefill_admitted
+        or sm90_prefill_admits(
+            q=q,
+            idx_q=idx_q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            idx_k_cache=idx_k_cache,
+            cached_topk_idx=cached_topk_idx,
+            disable_index_value=disable_index_value,
+            sink=sink,
+            idx_sink=idx_sink,
+            loc_mapping=loc_mapping,
+            use_msa=use_msa,
+            scales=(q_scale, k_scale, v_scale, idx_q_scale, idx_k_scale),
+        )
     ):
         o, topk_idx = flash_prefill_union_tile_fp8_sm90(
             q=q,

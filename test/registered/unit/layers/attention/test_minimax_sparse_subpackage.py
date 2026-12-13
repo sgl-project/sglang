@@ -127,8 +127,37 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             fused = plan is not None and admitted
             for call in prefill.call_args_list:
                 self.assertIs(call.kwargs["sm90_prefill_plan"], plan if fused else None)
+                self.assertIs(call.kwargs["sm90_prefill_admitted"], fused)
                 passed = call.kwargs["cu_seqblocks_q"]
                 self.assertIs(passed, None if fused else layout[0])
+
+    def test_prefill_skips_the_layer_check_the_backend_already_ran(self):
+        """The backend passes ``sm90_prefill_admitted`` for a layer it checked;
+        a direct caller with a plan still gets the per-layer check."""
+        from sglang.srt.layers.attention.minimax_sparse_ops import minimax_sparse
+
+        q = torch.zeros(8, 8, 128)
+        args = (q, None, None, None, q, None, None, None, None, None)
+        args += (None, None, None, 8, 8, 1, 128, 16, 0, 1)
+        for admitted, checks in ((True, 0), (False, 1)):
+            with (
+                patch.object(
+                    minimax_sparse, "sm90_prefill_admits", return_value=True
+                ) as check,
+                patch.object(
+                    minimax_sparse,
+                    "flash_prefill_union_tile_fp8_sm90",
+                    return_value=(q, None),
+                ) as fused,
+            ):
+                out = minimax_sparse.minimax_sparse_prefill(
+                    *args,
+                    sm90_prefill_plan=object(),
+                    sm90_prefill_admitted=admitted,
+                )
+            self.assertEqual(check.call_count, checks)
+            fused.assert_called_once()
+            self.assertIs(out[1], q)
 
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,
