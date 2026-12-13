@@ -306,13 +306,39 @@ class _MediaHTTPSConnection(_MediaConnection, HTTPSConnection):
     pass
 
 
+class _MediaProxyHTTPSConnection(_MediaHTTPSConnection):
+    _new_conn = HTTPSConnection._new_conn
+    media_origin_ip = None
+
+    def _tunnel(self):
+        origin = self._tunnel_host
+        headers = self._tunnel_headers
+        address = approved_media_addresses(origin)[0]
+        authority = f"[{address}]" if address.version == 6 else str(address)
+
+        self._tunnel_host = authority
+        self._tunnel_headers = {
+            name: value for name, value in headers.items() if name.lower() != "host"
+        }
+        self._tunnel_headers["Host"] = f"{authority}:{self._tunnel_port}"
+        try:
+            super()._tunnel()
+            self.media_origin_ip = address
+        finally:
+            self._tunnel_host = origin
+            self._tunnel_headers = headers
+
+
 class _MediaPool:
+    def _origin_ip(self, connection):
+        return ipaddress.ip_address(connection.sock.getpeername()[0])
+
     def _get_conn(self, timeout=None):
         connection = super()._get_conn(timeout)
         if connection.sock is not None:
             # Reuse only while this peer is still an approved address for this origin.
             try:
-                peer = ipaddress.ip_address(connection.sock.getpeername()[0])
+                peer = self._origin_ip(connection)
                 if peer not in approved_media_addresses(self.host):
                     connection.close()
             except OSError:
@@ -332,6 +358,13 @@ class _MediaHTTPSPool(_MediaPool, HTTPSConnectionPool):
     ConnectionCls = _MediaHTTPSConnection
 
 
+class _MediaProxyHTTPSPool(_MediaHTTPSPool):
+    ConnectionCls = _MediaProxyHTTPSConnection
+
+    def _origin_ip(self, connection):
+        return connection.media_origin_ip
+
+
 class _MediaAdapter(requests.adapters.HTTPAdapter):
     def init_poolmanager(self, *args, **kwargs):
         super().init_poolmanager(*args, **kwargs)
@@ -344,6 +377,15 @@ class _MediaAdapter(requests.adapters.HTTPAdapter):
         raise ValueError(
             "Pinned media connections require a direct route; configure NO_PROXY for the media origin"
         )
+
+
+class _MediaHTTPSAdapter(_MediaAdapter):
+    def proxy_manager_for(self, proxy, **kwargs):
+        if urlparse(proxy).scheme != "http":
+            return super().proxy_manager_for(proxy, **kwargs)
+        manager = requests.adapters.HTTPAdapter.proxy_manager_for(self, proxy, **kwargs)
+        manager.pool_classes_by_scheme = {"https": _MediaProxyHTTPSPool}
+        return manager
 
 
 def check_remote_media_url(url: str) -> str:
@@ -588,9 +630,8 @@ def get_mm_http_session() -> requests.Session:
     session = getattr(_mm_http_session, "session", None)
     if session is None or getattr(_mm_http_session, "pid", None) != pid:
         session = requests.Session()
-        adapter = _MediaAdapter()
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        session.mount("http://", _MediaAdapter())
+        session.mount("https://", _MediaHTTPSAdapter())
         _mm_http_session.session = session
         _mm_http_session.pid = pid
     return session
