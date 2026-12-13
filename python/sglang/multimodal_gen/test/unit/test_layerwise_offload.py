@@ -53,8 +53,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_FORWARD,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
@@ -229,7 +229,7 @@ def _server_args(**kwargs):
         dit_offload_prefetch_size=1,
         dit_layerwise_resident_layers=0.0,
         dit_layerwise_residency_policy=RESIDENCY_POLICY_LEADING,
-        dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_FORWARD,
+        dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_STAGE,
         layerwise_prefetch_size={},
         layerwise_resident_layers={},
         layerwise_residency_policy={},
@@ -1260,7 +1260,7 @@ def _resident_manager(
     prefetch_size=1,
     resident_layers=0,
     residency_policy=RESIDENCY_POLICY_LEADING,
-    residency_lifetime=RESIDENCY_LIFETIME_FORWARD,
+    residency_lifetime=RESIDENCY_LIFETIME_STAGE,
 ):
     return LayerwiseOffloadManager(
         model=model,
@@ -1518,11 +1518,11 @@ def test_configure_logs_component_start_and_completion(monkeypatch):
         "Configuring layerwise offload for transformer (_ResidentComponent): "
         "blocks (8 layers)"
     )
-    # The lifetime in parentheses is the point of this line: `forward` says the
-    # set is re-established every request, not pinned for the server's lifetime.
+    # The lifetime in parentheses is the point of this line: `stage` says the
+    # set is placed again every request, not kept for the server's lifetime.
     assert logs[-1] == (
         "Layerwise offload ready for transformer (_ResidentComponent) in 2.35s: "
-        "groups=1, layers=8, prefetch/group=2, resident=3/8 (forward), policy=leading"
+        "groups=1, layers=8, prefetch/group=2, resident=3/8 (stage), policy=leading"
     )
 
 
@@ -2342,13 +2342,13 @@ def test_layerwise_tuning_defaults_match_the_group():
         3.0,
         20.0,
         RESIDENCY_POLICY_STRIDED,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     assert args.layerwise_tuning_for("text_encoder", dit_group=False) == (
         0.0,
         0.0,
         RESIDENCY_POLICY_LEADING,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
 
 
@@ -2365,14 +2365,14 @@ def test_layerwise_tuning_per_component_entry_wins():
         2.0,
         4.0,
         RESIDENCY_POLICY_STRIDED,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     # an entry for one component leaves every other component alone
     assert args.layerwise_tuning_for("vae", dit_group=False) == (
         0.0,
         0.0,
         RESIDENCY_POLICY_LEADING,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     assert args.layerwise_tuning_for("transformer", dit_group=True)[:2] == (3.0, 20.0)
 
@@ -3087,12 +3087,12 @@ def test_unknown_residency_lifetime_is_rejected(monkeypatch):
         )
 
 
-def test_forward_lifetime_is_the_default_and_unchanged(monkeypatch):
+def test_stage_lifetime_is_the_default_and_unchanged(monkeypatch):
     _patch_fake_device(monkeypatch)
     manager = _resident_manager(
         _MultiBlockModel(4), num_layers=4, prefetch_size=1, resident_layers=2
     )
-    assert manager.residency_lifetime == RESIDENCY_LIFETIME_FORWARD
+    assert manager.residency_lifetime == RESIDENCY_LIFETIME_STAGE
     assert manager._permanent_set == frozenset()
     assert manager._residency_active is False
     for i in range(4):
@@ -3103,7 +3103,7 @@ def test_layerwise_tuning_returns_the_lifetime():
     args = _server_args(
         dit_layerwise_resident_layers=20,
         dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
-        layerwise_residency_lifetime="video_vae=forward",
+        layerwise_residency_lifetime="video_vae=stage",
     )
     assert (
         args.layerwise_tuning_for("transformer", dit_group=True)[3]
@@ -3111,12 +3111,28 @@ def test_layerwise_tuning_returns_the_lifetime():
     )
     assert (
         args.layerwise_tuning_for("video_vae", dit_group=False)[3]
-        == RESIDENCY_LIFETIME_FORWARD
+        == RESIDENCY_LIFETIME_STAGE
     )
     # the DiT-group default is not the auxiliary default
     assert (
         args.layerwise_tuning_for("text_encoder", dit_group=False)[3]
-        == RESIDENCY_LIFETIME_FORWARD
+        == RESIDENCY_LIFETIME_STAGE
+    )
+
+
+def test_forward_is_accepted_as_the_old_name_of_stage(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    manager = _resident_manager(
+        _MultiBlockModel(4),
+        num_layers=4,
+        resident_layers=2,
+        residency_lifetime="forward",
+    )
+    assert manager.residency_lifetime == RESIDENCY_LIFETIME_STAGE
+    args = _server_args(layerwise_residency_lifetime="video_vae=forward")
+    assert (
+        args.layerwise_tuning_for("video_vae", dit_group=False)[3]
+        == RESIDENCY_LIFETIME_STAGE
     )
 
 
