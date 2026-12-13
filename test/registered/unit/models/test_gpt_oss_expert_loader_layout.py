@@ -96,7 +96,9 @@ def quark_config():
     )
 
 
-def build_model(kind, intermediate=384, original=None, device="cuda"):
+def build_model(
+    kind, intermediate=384, original=None, device="cuda", dtype=torch.bfloat16
+):
     config = SimpleNamespace(
         hidden_size=128,
         intermediate_size=intermediate,
@@ -132,7 +134,7 @@ def build_model(kind, intermediate=384, original=None, device="cuda"):
             gemm1_alpha=1.702,
             gemm1_clamp_limit=10.0,
             quant_config=model.quant_config,
-            params_dtype=torch.bfloat16,
+            params_dtype=dtype,
             with_bias=True,
             use_weight_loader_fused=kind == "unquantized",
             reduce_results=False,
@@ -471,8 +473,10 @@ class TestGptOssCpuAmxShardFallback(CustomTestCase):
         )
         return scope
 
-    def loaded_layer(self, blocks):
-        model, module = build_model("mxfp4", self.INTERMEDIATE, device="cpu")
+    def loaded_layer(self, blocks, dtype=torch.bfloat16):
+        model, module = build_model(
+            "mxfp4", self.INTERMEDIATE, device="cpu", dtype=dtype
+        )
         load_experts(model, "mxfp4", blocks=blocks)
         self.assertIsInstance(module.quant_method, Mxfp4MoEMethod)
         return module
@@ -579,6 +583,20 @@ class TestGptOssCpuAmxShardFallback(CustomTestCase):
                 "dequantized fallback",
                 _unsupported_derived_weight_cache_error(module),
             )
+
+    def test_tp4_fallback_refuses_fp16(self):
+        # tp=4 rejects w2's packed K of 368 on any host, and a legal MXFP4 weight
+        # (E2M1 6 under an E8M0 scale byte of 141) is 98304, past the fp16 max,
+        # so the fallback refuses fp16 instead of dequantizing the block to Inf.
+        blocks = whole_block_blocks(self.INTERMEDIATE, self.HIDDEN)
+        with torch.inference_mode(), self.rank_scope(4, 0):
+            module = self.loaded_layer(blocks, dtype=torch.float16)
+            self.assertTrue(self.tiles(module.w13_weight))
+            self.assertFalse(self.tiles(module.w2_weight))
+            calls = []
+            with self.assertRaisesRegex(ValueError, "bfloat16"):
+                self.process(module, amx=True, calls=calls)
+            self.assertEqual(calls, [])
 
     def test_tp8_aligned_shard_still_reaches_the_amx_packer(self):
         # At TP8, w2 is (4, 128, 192), so its packed K is a multiple of 32.

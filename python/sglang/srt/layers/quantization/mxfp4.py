@@ -314,21 +314,29 @@ def _amx_packs_weight(weight: torch.Tensor) -> bool:
     )
 
 
-def _dequantize_moe_weights_to_native_dtype(layer: torch.nn.Module) -> None:
+def _dequantize_moe_weights_to_bf16(layer: torch.nn.Module) -> None:
     """Run the whole MXFP4 expert block on the native ``F.linear`` path.
 
-    ``F.linear`` takes the input dtype, so the dequantized weights follow
-    ``layer.params_dtype`` rather than always being bf16.
+    The block runs in bf16, which holds every legal MXFP4 weight: E2M1 tops out
+    at 6 and the E8M0 scale reaches 2**127, so a narrower dtype would store Inf.
     """
     dtype = getattr(layer, "params_dtype", torch.bfloat16)
+    if dtype != torch.bfloat16:
+        raise ValueError(
+            "The MXFP4 dequantized fallback runs the expert block in bf16, but "
+            f"this model's parameters are {dtype}. A legal MXFP4 weight can "
+            "exceed the fp16 range (E2M1 6 under an E8M0 scale above 2**13), so "
+            "the fallback is not stored in a narrower dtype; start the server "
+            "with --dtype bfloat16."
+        )
     w13_weight = _dequant_mxfp4_to_bf16(layer.w13_weight, layer.w13_weight_scale)
     w2_weight = _dequant_mxfp4_to_bf16(layer.w2_weight, layer.w2_weight_scale)
     del layer.w13_weight
     del layer.w2_weight
     del layer.w13_weight_scale
     del layer.w2_weight_scale
-    layer.w13_weight = Parameter(w13_weight.data.to(dtype), requires_grad=False)
-    layer.w2_weight = Parameter(w2_weight.data.to(dtype), requires_grad=False)
+    layer.w13_weight = Parameter(w13_weight.data, requires_grad=False)
+    layer.w2_weight = Parameter(w2_weight.data, requires_grad=False)
     # A reload writes the checkpoint's packed e2m1 shards into the parameters
     # this fallback has just replaced, so refuse the online update instead of
     # failing partway through it.
@@ -1313,9 +1321,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                             layer.w2_weight_bias.float(), requires_grad=False
                         )
                     return
-            # F.linear needs the model dtype, not packed uint8: dequantize both.
+            # F.linear needs bf16, not packed uint8: dequantize both projections.
             layer.use_intel_amx_backend = False
-            _dequantize_moe_weights_to_native_dtype(layer)
+            _dequantize_moe_weights_to_bf16(layer)
             return
         elif _is_xpu:
             # sgl-kernel-xpu's W4A16 grouped GEMM consumes the checkpoint MXFP4
@@ -1383,7 +1391,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
             layer._mxfp4_backend = "deep_gemm"
         else:
-            _dequantize_moe_weights_to_native_dtype(layer)
+            _dequantize_moe_weights_to_bf16(layer)
         torch.cuda.empty_cache()
 
     def _process_weights_for_sm90_cutlass(self, layer):
