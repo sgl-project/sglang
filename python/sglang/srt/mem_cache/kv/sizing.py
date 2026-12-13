@@ -193,11 +193,14 @@ def _state_targets(plan, inp, chain, running, states, frozen, strategy):
     return units
 
 
-def _token_targets(plan, inp, chain, running, states, windows, units, frozen):
+def _token_targets(
+    plan, inp, chain, running, states, windows, units, frozen, reserve=0
+):
     tokens_budget = (
         chain
         - plan.sink_bytes()
         - sum(units[s.name] * s.spec.entry_bytes() for s in (*states, *plan.requests()))
+        - reserve
     )
     owner = plan.owner()
     page = plan.page_size
@@ -229,6 +232,21 @@ def _token_targets(plan, inp, chain, running, states, windows, units, frozen):
         (_window_units(s, full, inp, running, page) for s in windows), default=0
     )
     return full, window
+
+
+def _share_remainder(inp, chain, units, states, frozen):
+    """The bytes of the state share that whole state slots leave unused.
+
+    The slot count steps down as the chain shrinks, so FULL steps back up as
+    requests grow; charging the remainder makes FULL fall monotonically."""
+    if frozen is not None or inp.state_slots is not None:
+        return 0
+    share = int(chain * inp.state_share)
+    return sum(
+        max(0, share - units[s.name] * s.spec.entry_bytes())
+        for s in states
+        if units[s.name] >= share // s.spec.entry_bytes()
+    )
 
 
 def _targets_for_running(
@@ -298,10 +316,11 @@ def size_plan(
     # may not shrink FULL, the longest prompt served, below the context length
     # or below what the same plan without them serves at its estimated
     # concurrency, whichever is less: that plan's request table already trades
-    # rows for tokens. Capture freezes addresses/extents, not the number of
+    # rows for tokens. A frozen resize keeps the request rows the boot sized
+    # under that floor. Capture freezes addresses/extents, not the number of
     # active requests.
     longest = None
-    if inp.context_len is not None and plan.requests():
+    if inp.context_len is not None and plan.requests() and frozen is None:
         without = size_plan(
             msgspec.structs.replace(plan, sub_pools=plan.cached_sub_pools()),
             msgspec.structs.replace(inp, max_running_requests=None),
@@ -323,6 +342,13 @@ def size_plan(
             explicit_chain,
             frozen,
         )
+        # Feasibility must be monotone for the search: judge FULL with the
+        # state share's whole bytes, not its rounding to slots.
+        remainder = _share_remainder(inp, chain, units, states, frozen)
+        if remainder:
+            full = _token_targets(
+                plan, inp, chain, candidate, states, windows, units, frozen, remainder
+            )[0]
         capacity = min(
             [full // 2]
             + [
