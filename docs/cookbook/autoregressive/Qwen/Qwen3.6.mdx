@@ -110,17 +110,16 @@ Select **RTX Spark** in the generator above to use the single-node, single-GPU r
 [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4)
 on [NVIDIA RTX Spark](https://www.nvidia.com/en-us/products/rtx-spark/), which
 pairs a Blackwell RTX GPU with a Grace CPU and offers up to 128GB of unified
-memory. The contributor tested this command on SGLang `main`. The recipe uses
-the FlashInfer CUTLASS MoE runner,
-`extra_buffer` Mamba radix caching, and a static memory fraction of `0.8`.
-Speculative decoding is not enabled.
+memory. This checkpoint uses ModelOpt `MIXED_PRECISION` quantization with
+`W4A16_NVFP4` MoE layers (`mlp.experts` and `mlp.shared_expert`), so the
+recommended backend is `--moe-runner-backend marlin` to preserve 16-bit MoE
+activations, paired with `extra_buffer` Mamba radix caching and
+`--mem-fraction-static 0.8`. Speculative decoding is not enabled.
 
-The contributor reported **75 output tokens/s for a single request** on SGLang
-`main`. The exact commit, OS/runtime, memory configuration, input/output lengths,
-and timing method were not provided. This is a reported generation speed, not
-an input-plus-output throughput measurement or a measured P50 TPOT. The Docker
-selector uses the nightly `dev` fallback; that image was not the reported test
-environment.
+Users can also opt into `--moe-runner-backend flashinfer_cutlass` on RTX Spark
+to quantize `W4A16_NVFP4` MoE activations down to FP4 (SGLang emits a startup
+warning), which may offer better performance at the cost of potential accuracy
+loss.
 
 ### 3.2 Configuration Tips
 
@@ -265,13 +264,6 @@ The TPOT values below are reproduced from the linked Ascend best-practice pages.
       <td>BF16</td>
       <td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b#qwen3-6-27b-1p-in64k-out1k-prefix90-50ms">64k+1k (90% prefix cache hit rate)</a></td>
       <td>50ms</td>
-    </tr>
-    <tr>
-      <td>Qwen3.6-35B-A3B</td>
-      <td>1</td>
-      <td>BF16</td>
-      <td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b#qwen3-6-35b-a3b-1p-in254k-out1k-16-1ms">254k+1k</a></td>
-      <td>16.1ms</td>
     </tr>
     <tr>
       <td>Qwen3.6-35B-A3B</td>

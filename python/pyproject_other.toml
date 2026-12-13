@@ -64,7 +64,7 @@ runtime_base = [
   "scipy",
   "sentencepiece==0.2.1",  # 0.2.2 rejects null pieces in InternVL tokenizers.
   "setproctitle",
-  "sgl-deepseek-recipe==0.2.2 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
+  "sgl-deepseek-recipe==0.2.3 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
   "soundfile==0.13.1",
   "tiktoken",
   "tqdm",
@@ -124,7 +124,7 @@ fastokens = [
 
 # Monokernels for gfx950 (--enable-amd-monokernel); the ROCm image checks out this pin too.
 monokernels_hip = [
-  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@48b650ef3c794c4872a83048d5158932e9ac0356",
+  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@db7d660600d631c1c8870a698f878ee071b9dd78",
 ]
 
 # HIP (Heterogeneous-computing Interface for Portability) for AMD
@@ -178,17 +178,19 @@ srt_hpu = ["sglang[runtime_common]"]
 
 # https://docs.sglang.io/hardware-platforms/sail
 srt_sail = [
-  "flash-attention-for-sail",
-  "flashinfer-for-sail",
-  "flashmla-for-sail",
+  "deep_gemm>=1.1.0",
+  "flash-attn",
+  "flashinfer-python",
+  "flash-mla",
   "sailify==1.0.0",
   "sglang[runtime_common]",
-  "torch-for-sail",
-  "triton-for-sail",
+  "torch",
+  "triton",
 ]
 
 # Keep vendor pins in sync with scripts/ci/mlu/component_versions.properties.
 srt_mlu = [
+  "torch_memory_saver @ git+https://github.com/fzyzcjy/torch_memory_saver.git@f67956841b39ffc1ab3103f23a717d7fcdc36222",
   "sglang[runtime_common]",
   "torch-mlu==1.35.1+torch2.14.0",
   "torch-mlu-ops==1.15.1+torch2.14.0",

@@ -15,7 +15,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=4, stage="base-a", runner_config="cpu")
 
 _GIB = 1 << 30
 
@@ -55,6 +55,11 @@ class TestCanaryHeadroom(CustomTestCase):
             gpu_id=0,
             pre_model_load_memory=32,
             mem_fraction_static=0.875,
+            # An explicit fraction keeps the fraction-based headroom these
+            # canary tests are written against.
+            server_args=SimpleNamespace(_raw_input={"mem_fraction_static": 0.875}),
+            post_capture_transient_bytes=0,
+            post_capture_unreplayable_shapes=[],
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),

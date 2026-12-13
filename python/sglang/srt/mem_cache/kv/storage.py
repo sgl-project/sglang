@@ -134,7 +134,6 @@ class KVStorage:
         allocator,
         start_layer: int,
         requests=None,
-        scratch=None,
     ):
         self._plan = plan
         self.sized = sized
@@ -144,7 +143,6 @@ class KVStorage:
         self.start_layer = start_layer
         # The request table: rows, who holds each, and the ids they hold.
         self.requests = requests
-        self.scratch = scratch
         # Keyed by request identity (`_lifetime`), never ``rid``: a retry may
         # reuse a ``rid`` while the earlier request is in deferred release.
         # Network transfers in flight, per request, one per send or receive:
@@ -371,6 +369,7 @@ class KVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        reprefill_tail_tokens: int = 0,
     ) -> None:
         """Apply checkpoint tracking and retire rows outside the read window.
 
@@ -398,6 +397,7 @@ class KVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
+            reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=sub_pool,
             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
                 sub_pool, ids, start_pos=start_pos
@@ -940,15 +940,6 @@ class KVStorage:
         )
 
     def regions(self, sub_pool: str, *, part: Optional[str] = None) -> Region:
-        derived = [
-            d.part
-            for d in self._plan.derived_parts
-            if d.sub_pool == sub_pool
-            and (d.part.name == part or d.wire == part)
-            and part is not None
-        ]
-        if derived:
-            return self._allocator.arena.page_parts[sub_pool].regions(derived)
         if part not in (None, "kv", "state"):
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]
