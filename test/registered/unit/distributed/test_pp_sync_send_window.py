@@ -30,7 +30,7 @@ def _round(window: PPSyncSendWindow, sends: int) -> list[_FakeWork]:
     """One scheduler round: open it, then issue this round's sends."""
     window.begin_round()
     works = [_FakeWork() for _ in range(sends)]
-    window.add(works)
+    window.issue(lambda: works)
     return works
 
 

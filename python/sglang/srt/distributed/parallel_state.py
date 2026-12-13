@@ -147,14 +147,81 @@ class GraphCaptureContext:
     stream: torch.Stream
 
 
-@dataclass
+@dataclass(eq=False)
 class P2PWork:
+    """An async send. Wait it through ``wait()``, never ``work.wait()``.
+
+    A gloo send must be waited exactly once: a second ``wait()`` blocks until the
+    gloo timeout and then closes every pair of the context.
+    """
+
     work: Optional[torch.distributed.Work]
     payload: Optional[torch.Tensor]
 
+    def __post_init__(self) -> None:
+        # Only a recorded send can outlive the session that recorded it: a gloo
+        # Work ends the RecordFunction opened at isend in wait(), and that write
+        # lands in the session's freed event buffer. A device send's
+        # RecordFunction ends at enqueue, and an unrecorded send holds none, so
+        # neither has to be waited before a session stops.
+        if (
+            self.work is not None
+            and (self.payload is None or self.payload.is_cpu)
+            and _cpu_sends_are_recorded()
+        ):
+            _pending_cpu_sends[self] = None
+
     def wait(self) -> None:
-        if self.work is not None:
-            self.work.wait()
+        if self.work is None:
+            return
+        self.work.wait()
+        self.work = None
+        _pending_cpu_sends.pop(self, None)
+
+
+# Recorded CPU sends of this process still un-waited. Scheduler thread only.
+_pending_cpu_sends: Dict[P2PWork, None] = {}
+# Depth of the active record-function suspensions of this thread.
+_record_function_suspensions = 0
+
+
+def _cpu_sends_are_recorded() -> bool:
+    return _record_function_suspensions == 0 and torch.autograd._profiler_enabled()
+
+
+def recorded_cpu_sends_pending() -> bool:
+    """Whether a CPU send the live profiler session recorded is still un-waited.
+
+    A profiler session stops only once this is False: a profiled gloo Work
+    waited after its session stopped writes into that session's freed event
+    buffer.
+    """
+    return bool(_pending_cpu_sends)
+
+
+def suspend_record_function() -> None:
+    """Stop recording this thread's ops, nesting with the other suspensions."""
+    global _record_function_suspensions
+    if _record_function_suspensions == 0:
+        torch._C._autograd._enable_record_function(False)
+    _record_function_suspensions += 1
+
+
+def resume_record_function() -> None:
+    global _record_function_suspensions
+    assert _record_function_suspensions > 0
+    _record_function_suspensions -= 1
+    if _record_function_suspensions == 0:
+        torch._C._autograd._enable_record_function(True)
+
+
+@contextmanager
+def record_function_suspended():
+    suspend_record_function()
+    try:
+        yield
+    finally:
+        resume_record_function()
 
 
 def _split_tensor_dict(

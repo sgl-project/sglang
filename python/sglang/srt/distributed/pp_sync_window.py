@@ -10,6 +10,8 @@ from typing import Any, Callable, Iterable, Protocol
 
 import msgspec
 
+from sglang.srt.distributed.parallel_state import record_function_suspended
+
 
 class _Waitable(Protocol):
     def wait(self) -> None: ...
@@ -42,8 +44,16 @@ class PPSyncSendWindow:
             for work in self._outstanding.popleft():
                 work.wait()
 
-    def add(self, works: Iterable[_Waitable]) -> None:
-        """Record this round's sends, waited once the window moves past the round."""
+    def issue(self, send: Callable[[], Iterable[_Waitable]]) -> None:
+        """Issue this round's sends, waited once the window moves past the round.
+
+        A round opens only when the channel's own traffic runs, so a send can sit
+        here for an unbounded time. It is issued with recording suspended: a
+        profiled gloo send is waited only after its RecordFunction's session has
+        been freed, and a deferred profiler stop would wait for it forever.
+        """
+        with record_function_suspended():
+            works = send()
         self._outstanding[-1].extend(works)
 
     def __len__(self) -> int:

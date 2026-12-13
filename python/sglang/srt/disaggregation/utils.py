@@ -96,8 +96,8 @@ def pp_sync_polls(
             tag=p2p_tag,
         )
     if pp_rank + 1 < pp_size:
-        send_window.add(
-            pp_group.send_object(
+        send_window.issue(
+            lambda: pp_group.send_object(
                 data,
                 dst=pp_rank + 1,
                 async_send=True,
