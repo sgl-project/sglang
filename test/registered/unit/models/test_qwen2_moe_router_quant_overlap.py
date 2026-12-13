@@ -600,6 +600,36 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
             self.assertEqual(len(eligibility), calls)
 
+        # The existing Qwen3.8 shape follows the upstream switch even in mode 0.
+        moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
+        moe.supports_deferred_finalize = True
+        moe.topk = SimpleNamespace(
+            topk_config=SimpleNamespace(
+                top_k=10, output_format=qwen2_moe.TopKOutputFormat.BYPASSED
+            )
+        )
+        moe._forward_shared_experts = lambda *a, **k: None
+        hs = torch.zeros(2, 2560, dtype=torch.bfloat16)
+        for enabled in (True, False):
+            observed = []
+
+            def routed(hidden_states, *, defer_finalize):
+                observed.append(defer_finalize)
+                raise _Stop
+
+            moe._forward_router_experts = routed
+            with (
+                patch.object(qwen2_moe, "_is_cuda", True),
+                patch.object(
+                    qwen2_moe.envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION,
+                    "get",
+                    return_value=enabled,
+                ),
+                self.assertRaises(_Stop),
+            ):
+                qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
+            self.assertEqual(observed, [enabled])
+
     def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe._gated_gate_up_weight = None

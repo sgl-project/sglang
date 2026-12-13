@@ -30,19 +30,20 @@ def _moe_finalize_gate_add_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_dim
 
-    # Gate inputs are ready before the routed GEMM; shared_output and routed gathers wait on PDL.
+    # Match the standalone gate kernel: only the constant weight precedes the wait.
     w = tl.load(gate_weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    h = tl.load(hidden_states_ptr + row_offset + offsets, mask=mask, other=0.0).to(
-        tl.float32
-    )
-    gate_val = tl.sigmoid(tl.sum(h * w, axis=0))
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
+    h = tl.load(hidden_states_ptr + row_offset + offsets, mask=mask, other=0.0).to(
+        tl.float32
+    )
     s = tl.load(shared_output_ptr + row_offset + offsets, mask=mask, other=0.0).to(
         tl.float32
     )
+    gate_val = tl.sigmoid(tl.sum(h * w, axis=0))
+
     acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         p = tl.load(perm_ptr + pid * TOP_K + k)
@@ -54,14 +55,13 @@ def _moe_finalize_gate_add_kernel(
         ).to(tl.float32)
         acc = tl.where(p >= 0, acc + ew * x, acc)
 
-    # Round routed sum to output dtype before adding gated shared output to match two-kernel order.
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
     f = acc.to(output_ptr.dtype.element_ty).to(tl.float32)
     result = gate_val * s
     result += f
     tl.store(output_ptr + row_offset + offsets, result, mask=mask)
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
 
 
 def moe_finalize_gate_add(
@@ -85,7 +85,7 @@ def moe_finalize_gate_add(
         )
 
         out = moe_finalize_fuse_shared(
-            gemm2_out,
+            gemm2_out.contiguous(),
             expanded_idx_to_permuted_idx,
             expert_weights,
             None,

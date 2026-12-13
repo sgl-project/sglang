@@ -141,6 +141,10 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
+
+# Only enable the measured Qwen3.8 shape; other shapes have not been validated.
+_FUSED_FINALIZE_GATE_HIDDEN_DIM = 2560
+_FUSED_FINALIZE_GATE_TOP_K = 10
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
@@ -1018,14 +1022,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             use_fused_gate
             and _is_cuda
             and hidden_states.dtype == torch.bfloat16
-            and (
-                (hidden_dim == 2560 and self.topk.topk_config.top_k == 10)
-                or (
-                    hidden_dim == 2048
-                    and self.num_experts == 256
-                    and self.topk.topk_config.top_k == 8
-                )
-            )
+            and hidden_dim == 2048
+            and self.num_experts == 256
+            and self.topk.topk_config.top_k == 8
             and not defer_finalize
             and num_tokens > 0
             and self.moe_a2a_backend.is_none()
@@ -1195,7 +1194,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
-        fused_finalize_gate = self._finalize_gate_mode in (
+        qwen38_finalize_gate = (
+            hidden_dim == _FUSED_FINALIZE_GATE_HIDDEN_DIM
+            and use_fused_gate
+            and _is_cuda
+            and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
+            and hidden_states.dtype == torch.bfloat16
+            and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
+            and not defer_finalize
+            and num_tokens > 0
+            and self.supports_deferred_finalize
+            and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
+        )
+        qwen4_finalize_gate = self._finalize_gate_mode in (
             QwenMoeFinalizeGateMode.TRITON,
             QwenMoeFinalizeGateMode.CUDA,
         ) and self._can_fuse_finalize_gate(
@@ -1203,8 +1214,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             use_fused_gate=use_fused_gate,
             defer_finalize=defer_finalize,
         )
+        fused_finalize_gate = qwen38_finalize_gate or qwen4_finalize_gate
         finalize_gated_shared = (
-            fused_finalize_gate
+            qwen4_finalize_gate
             and self._finalize_gate_mode == QwenMoeFinalizeGateMode.CUDA
         )
         fold_shared_gate = finalize_gated_shared and self._gated_shared_expert_ready()
@@ -1257,7 +1269,32 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states, defer_finalize=defer_finalize or fused_finalize_gate
             )
 
-        if fused_finalize_gate:
+        if qwen38_finalize_gate:
+            deferred = final_hidden_states
+            if deferred.expert_weights.dtype == torch.bfloat16:
+                from sglang.kernels.ops.moe.moe_finalize_gate_add import (
+                    moe_finalize_gate_add,
+                )
+
+                final_hidden_states = moe_finalize_gate_add(
+                    deferred.gemm2_out.view(-1, deferred.gemm2_out.shape[-1]),
+                    deferred.expanded_idx_to_permuted_idx,
+                    deferred.expert_weights,
+                    hidden_states,
+                    self.shared_expert_gate.weight.squeeze(),
+                    shared_output,
+                    deferred.top_k,
+                )
+                shared_output = None
+            else:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    finalize_flashinfer_trtllm_deferred_output,
+                )
+
+                final_hidden_states = finalize_flashinfer_trtllm_deferred_output(
+                    deferred, shared_output=None
+                )
+        elif fused_finalize_gate:
             final_hidden_states = self._apply_fused_finalize_gate(
                 hidden_states,
                 final_hidden_states,

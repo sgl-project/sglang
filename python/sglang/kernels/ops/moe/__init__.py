@@ -32,6 +32,15 @@ del _ep_op
 
 register_kernel(
     KernelSpec(
+        op="moe.moe_finalize_gate_add",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_finalize_gate_add:moe_finalize_gate_add",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",
@@ -338,6 +347,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.megamoe_route_stage_nvfp4",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.silu_and_mul_masked_post_quant",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:silu_and_mul_masked_post_quant",
@@ -473,14 +490,6 @@ for _fn in (
         )
     )
 del _fn
-register_kernel(
-    KernelSpec(
-        op="moe.moe_finalize_gate_add",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.moe.moe_finalize_gate_add:moe_finalize_gate_add",
-        capabilities=CUDA_ONLY,
-    )
-)
 register_kernel(
     KernelSpec(
         op="moe.silu_and_mul_sigmoid_gate",

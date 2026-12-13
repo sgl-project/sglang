@@ -3,6 +3,7 @@ title: Vidu S3
 description: Generate offline Avatar and Editing videos with the Vidu S3 backbone and high-resolution refiner.
 tag: NEW
 modalities: [video, audio]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
