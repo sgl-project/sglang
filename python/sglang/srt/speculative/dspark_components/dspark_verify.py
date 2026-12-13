@@ -181,6 +181,10 @@ class TargetVerifyExecutor:
         self._commit_proj_done: Optional[torch.cuda.Event] = None
         self._pending_commit_kv: Optional[tuple] = None
         self._num_commit_proj_overlapped = 0
+        # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: the projected (fc + hidden_norm)
+        # rows the side stream computed for this step's eager commit.
+        self._pending_commit_hidden: Optional[torch.Tensor] = None
+        self._num_commit_hidden_overlapped = 0
 
     @in_draft_model_scope
     def begin_commit_projection(
@@ -190,9 +194,15 @@ class TargetVerifyExecutor:
         verify_window: VerifyWindow,
         bs: int,
         run_compact: bool,
+        eager_commit: bool = False,
     ) -> None:
         """SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: right after the verify launch, run the
         draft's projection of the verify hidden on a side stream.
+
+        ``eager_commit``: the caller expects this step's accept and commit to run
+        eagerly (no graph accept); with SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP a
+        static verify step, or a draft with the fused K/V-write bundle, then projects
+        the target hidden (fc + hidden_norm) on the side stream instead.
 
         The projection (fc, hidden_norm, stacked K/V projection, K norm, RoPE) reads
         only the verify's hidden and positions, not the accept result; commit_hidden
@@ -200,13 +210,21 @@ class TargetVerifyExecutor:
         commit_hidden. No-op (the commit projects inline) wherever the inline path is
         not the plain eager DSpark one."""
         self._pending_commit_kv = None
+        self._pending_commit_hidden = None
         if (
             run_compact
             or self.kv_injector is None
             or not envs.SGLANG_DSPARK_OVERLAP_COMMIT_PROJ.get()
         ):
             return
+        static_overlap = (
+            eager_commit and envs.SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP.get()
+        )
         if self.verify_epilogue is not None:
+            if static_overlap:
+                self._begin_commit_hidden_projection(
+                    logits_output=logits_output, verify_window=verify_window, bs=bs
+                )
             return
         injector = self.kv_injector
         model = injector.draft_model
@@ -250,6 +268,12 @@ class TargetVerifyExecutor:
             )
             self._commit_proj_done.record(side)
         if kv is None:
+            if static_overlap:
+                # The fused K/V-write bundle path: precompute_ctx_kv declined before
+                # launching anything on the side stream; project the hidden instead.
+                self._begin_commit_hidden_projection(
+                    logits_output=logits_output, verify_window=verify_window, bs=bs
+                )
             return
         hidden.record_stream(side)
         positions.record_stream(side)
@@ -259,6 +283,59 @@ class TargetVerifyExecutor:
             logger.info(
                 "DSpark commit projection runs on a side stream, overlapping the "
                 "accept (first step)."
+            )
+
+    def _begin_commit_hidden_projection(
+        self,
+        *,
+        logits_output,
+        verify_window: VerifyWindow,
+        bs: int,
+    ) -> None:
+        """SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: run the draft's
+        ``project_target_hidden`` (fc + hidden_norm) of the rows commit_hidden injects on
+        the side stream; commit_hidden joins it and hands the projected rows to the
+        injector (target_hidden_is_projected), which then runs the K/V projection and
+        the stores as before. Same kernel calls on the same rows: bit-identical."""
+        injector = self.kv_injector
+        model = injector.draft_model
+        hidden = logits_output.hidden_states
+        pool = injector.draft_model_runner.token_to_kv_pool
+        if (
+            hidden is None
+            or not hidden.is_cuda
+            or not hasattr(model, "project_target_hidden")
+            # The MLA injection path does not take projected rows.
+            or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+            # A TP-split or quantized fc runs a collective / non-plain GEMM: keep it on
+            # the main stream, in order with the other ranks' collectives.
+            or getattr(model, "fc_tp_columns", None) is not None
+            or getattr(model, "quantizable", False)
+            or not getattr(
+                type(model).write_target_hidden_kv, "__qualname__", ""
+            ).startswith("DSparkDraftMixin.")
+        ):
+            return
+        # The rows commit_hidden -> inject_target_hidden project (its n_real trim).
+        stride = self.verify_num_draft_tokens
+        hidden = hidden.view(bs, stride, -1).reshape(-1, hidden.shape[-1])
+        n_real = verify_window.positions_2d.numel()
+        if hidden.shape[0] > n_real:
+            hidden = hidden[:n_real]
+        main = torch.cuda.current_stream()
+        side = self._commit_side_stream(hidden.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode():
+            projected = model.project_target_hidden(hidden)
+            self._commit_proj_done.record(side)
+        hidden.record_stream(side)
+        self._pending_commit_hidden = projected
+        self._num_commit_hidden_overlapped += 1
+        if self._num_commit_hidden_overlapped == 1:
+            logger.info(
+                "DSpark commit's target-hidden projection runs on a side stream, "
+                "overlapping the eager accept (SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_"
+                "OVERLAP, first step)."
             )
 
     def _commit_side_stream(self, device: torch.device) -> torch.cuda.Stream:
@@ -511,6 +588,15 @@ class TargetVerifyExecutor:
             )
         cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
         extra = {}
+        target_hidden = hidden.reshape(-1, hidden.shape[-1])
+        projected, self._pending_commit_hidden = self._pending_commit_hidden, None
+        if projected is not None:
+            # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: join the side-stream
+            # projection and inject the projected rows.
+            torch.cuda.current_stream().wait_event(self._commit_proj_done)
+            projected.record_stream(torch.cuda.current_stream())
+            target_hidden = projected
+            extra["target_hidden_is_projected"] = True
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
             # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: join the side-stream projection; its
@@ -521,7 +607,7 @@ class TargetVerifyExecutor:
                 t.record_stream(main)
             extra["precomputed_ctx_kv"] = pending
         self.kv_injector.inject_target_hidden(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=target_hidden,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_window.verify_cache_loc_2d.shape),
             positions=verify_window.positions_2d.reshape(-1),

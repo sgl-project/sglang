@@ -647,6 +647,13 @@ class Envs:
     # after the verify graph, overlapping the eager sampling/accept chain; the commit
     # then only stores. Same kernels, same inputs: bit-identical results.
     SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
+    # With SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: also on static verify steps whose accept and
+    # commit run eagerly (sampled with top-p / top-k, grammar; no graph accept), and with
+    # the fused K/V-write bundle, project the verify's target hidden (fc + hidden_norm,
+    # the replicated fc reads the whole [hidden, K x hidden] weight) on the side stream
+    # right after the verify graph; the commit takes the projected rows. Same kernels,
+    # same inputs: bit-identical.
+    SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
