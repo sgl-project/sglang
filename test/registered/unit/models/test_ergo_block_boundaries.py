@@ -4,6 +4,7 @@ CUDA, or on CPU under TRITON_INTERPRET=1."""
 
 import os
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -20,6 +21,43 @@ _DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 class TestErgoBoundaryKnobs(CustomTestCase):
     def test_defaults_off(self):
         self.assertFalse(envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get())
+        self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get(), 16)
+        self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get(), 0)
+
+
+def _mode(decode=False, verify=False):
+    return SimpleNamespace(
+        is_decode=lambda: decode,
+        is_target_verify=lambda: verify,
+        is_decode_or_idle=lambda: decode,
+    )
+
+
+class TestErgoArNormComm(CustomTestCase):
+    def _comm(self, rows, lease=True, **mode):
+        from sglang.srt.models import ergo
+
+        lease_ = SimpleNamespace(
+            request=SimpleNamespace(push_slot_bytes=4 << 20),
+            get_communicator=lambda: "comm",
+        )
+        model = SimpleNamespace(
+            ar_norm_lease=lease_ if lease else None,
+            config=SimpleNamespace(hidden_size=8192),
+        )
+        fb = SimpleNamespace(forward_mode=_mode(**mode))
+        return ergo.ErgoModel._ar_norm_comm(model, fb, rows)
+
+    def test_decode_and_verify_up_to_the_row_cap(self):
+        self.assertEqual(self._comm(1, decode=True), "comm")
+        self.assertEqual(self._comm(16, verify=True), "comm")
+        self.assertIsNone(self._comm(17, verify=True))  # default cap 16
+        self.assertIsNone(self._comm(0, decode=True))
+
+    def test_not_in_extend_or_without_a_lease(self):
+        self.assertIsNone(self._comm(4))
+        self.assertIsNone(self._comm(4, lease=False, decode=True))
 
 
 @unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")

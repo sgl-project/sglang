@@ -2194,6 +2194,25 @@ class Envs:
     # norm-blend-norm in one launch (two today); bit-identical (same per-row
     # reductions and roundings).
     SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS = EnvBool(False)
+    # TP decode and target verify (no DP attention): each layer's two TP all-reduces
+    # fused with the norm-blend-norm after them, as one push kernel over the TP group's
+    # symmetric workspace (multicast where the plane has it; FP32 rank-order sum
+    # rounded to bf16, the custom all-reduce's bits): wo's all-reduce + the
+    # post-attention boundary, and (all-reduce EP) the shared + routed all-reduce (no
+    # pack kernel) + the MoE output norm and post-FFN boundary. The row norms sum in
+    # another order (fp32 residual within ~1 ulp, bf16 next input within a few ulp at
+    # rounding ties).
+    SGLANG_OPT_ERGO_AR_NORM_FUSION = EnvBool(False)
+    # Most rows (decode / verify) that take the fused boundaries: 16 by default (the
+    # c1 / c8 tuning); up to 128 (values outside 1..128 clamp). The MoE boundary's
+    # 2 * hidden row (32 KiB at hidden 8192) must also fit the push slot, checked per
+    # batch: 64 rows on GB300 (2 MiB slot), 128 on VR (4 MiB).
+    SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS = EnvInt(16)
+    # The attention boundary's 2-shot push from this many rows up (0 = never): each
+    # row's owner rank (row % world) sums the ranks' partials in rank order and returns
+    # the bf16 sum, so every rank runs the norms on the 1-shot kernel's bits (only the
+    # sign of exact zeros may differ, the -0 Lamport remap). Unicast only.
+    SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN = EnvInt(0)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

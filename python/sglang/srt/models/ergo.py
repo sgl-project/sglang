@@ -118,6 +118,67 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
 _PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
 # The same outside sequence-parallel extends (decode, verify, other extends).
 _FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS.get()
+# Each layer's TP all-reduces fused with the boundary norms after them, in decode and
+# target verify of at most _AR_NORM_MAX_TOKENS rows (SGLANG_OPT_ERGO_AR_NORM_FUSION).
+# The push kernels sum the ranks' bf16 partials in fp32, in rank order.
+_AR_NORM_FUSION = envs.SGLANG_OPT_ERGO_AR_NORM_FUSION.get()
+_AR_NORM_MAX_TOKENS = max(
+    1, min(128, envs.SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS.get())
+)
+# The attention boundary's 2-shot push from these many rows up (0 = never).
+_AR_NORM_TWO_SHOT_ATTN = envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN.get()
+
+
+def _ar_norm_cluster(hidden_size: int) -> int:
+    """CTAs per row of a fused boundary (the MoE row is 2 * hidden wide: twice the
+    threads per CTA)."""
+    from sglang.srt.layers.communication.ar_fusion import get_cluster_size
+
+    return get_cluster_size(hidden_size)
+
+
+def _request_ar_norm_workspace(hidden_size: int):
+    """The fused TP boundaries' lease on the TP group's symmetric workspace (the
+    custom all-reduce's push slot), or None when they cannot run."""
+    if not _AR_NORM_FUSION or not torch.cuda.is_available():
+        return None
+    p = get_parallel()
+    if (
+        p.tp_size not in (2, 4, 8)
+        or is_dp_attention_enabled()
+        or p.attn_tp_size != p.tp_size
+        or not current_arch().is_sm_at_least(9)
+    ):
+        return None
+    try:
+        cluster = _ar_norm_cluster(hidden_size)
+    except ValueError:
+        return None
+    if 2 * (hidden_size // 8 // cluster) > 1024:
+        return None
+    from sglang.srt.distributed.device_communicators import symm_workspace as sw
+
+    req = sw.WorkspaceRequest(
+        owner="ergo_all_reduce_norm", push_slot_bytes=sw.V2_PUSH_SLOT
+    )
+    lease = sw.request_group_workspace(p.tp_group, req)
+    if lease is None:
+        logger.warning(
+            "SGLANG_OPT_ERGO_AR_NORM_FUSION: the TP group cannot host a symmetric "
+            "workspace; keeping the unfused all-reduce and norms"
+        )
+        return None
+    logger.info(
+        "Ergo all-reduce + norm fusion on (SGLANG_OPT_ERGO_AR_NORM_FUSION): tp=%d, "
+        "cluster=%d, multicast=%s, slot=%d B, max_tokens=%d, two_shot_min_rows attn=%d",
+        lease.world_size,
+        cluster,
+        lease.has_multicast,
+        lease.request.push_slot_bytes,
+        _AR_NORM_MAX_TOKENS,
+        _AR_NORM_TWO_SHOT_ATTN,
+    )
+    return lease
 
 
 def _draft_fc_rows_mode() -> int:
@@ -172,6 +233,8 @@ class ErgoModel(nn.Module):
         # SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: the DSpark draft's context
         # projection (set by the DSpark worker through ErgoForCausalLM).
         self.draft_projector = None
+        # Set after loading (SGLANG_OPT_ERGO_AR_NORM_FUSION).
+        self.ar_norm_lease = None
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -180,10 +243,14 @@ class ErgoModel(nn.Module):
         res = self._embed(input_ids, input_embeds, forward_batch, sp)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
+        # SGLANG_OPT_ERGO_AR_NORM_FUSION: the push communicator and the attention
+        # boundary's algorithm, once per forward (not in sequence-parallel extends)
+        ar_comm = self._ar_norm_comm(forward_batch, n) if sp is None else None
+        ar = {"ar_comm": ar_comm, "ar_two_shot": 0 < _AR_NORM_TWO_SHOT_ATTN <= n}
         aux = []
         for lid, layer in enumerate(self.layers):
             res, hidden = layer(
-                res, hidden, next_norms[lid], positions, forward_batch, sp
+                res, hidden, next_norms[lid], positions, forward_batch, sp, **ar
             )
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
@@ -201,6 +268,19 @@ class ErgoModel(nn.Module):
             # A replicated extend projects every row here, as the draft would.
             return hidden, self.draft_projector(pack_aux_hidden_states(aux))
         return hidden, aux or None
+
+    def _ar_norm_comm(self, fb, num_tokens: int):
+        """The push communicator of the fused TP boundaries for this batch, or None
+        (SGLANG_OPT_ERGO_AR_NORM_FUSION). The same on every rank."""
+        lease = self.ar_norm_lease
+        if lease is None or not 1 <= num_tokens <= _AR_NORM_MAX_TOKENS:
+            return None
+        if not (fb.forward_mode.is_decode() or fb.forward_mode.is_target_verify()):
+            return None
+        # The MoE boundary stages shared and routed rows: 2 * hidden bf16 a token.
+        if num_tokens * 4 * self.config.hidden_size > lease.request.push_slot_bytes:
+            return None
+        return lease.get_communicator()
 
     def _seq_shard(self, forward_batch, num_tokens: int) -> _sp.SeqShard | None:
         """This pass's rows under a sequence-parallel extend, else None."""
@@ -317,6 +397,9 @@ class ErgoForCausalLM(nn.Module):
     def precompile_kernels_after_loading(self) -> None:
         if _embed_gather_mode() == 2 and self.model.peer_embedding is None:
             self.model.setup_peer_embedding()
+        if _AR_NORM_FUSION and self.model.ar_norm_lease is None:
+            lease = _request_ar_norm_workspace(self.config.hidden_size)
+            self.model.ar_norm_lease = lease
         _precompile_dense_gemm_kernels(self)
 
     def post_load_weights(self) -> None:
@@ -404,13 +487,26 @@ class ErgoBlock(nn.Module):
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
 
-    def forward(self, res, x, next_norm, pos, fb, sp=None):
-        # With `sp` (a sequence-parallel extend), res, x and both outputs hold
-        # this rank's rows only.
+    def forward(
+        self, res, x, next_norm, pos, fb, sp=None, ar_comm=None, ar_two_shot=False
+    ):
+        """With `sp` (a sequence-parallel extend), res, x and both outputs hold
+        this rank's rows only. With `ar_comm` (SGLANG_OPT_ERGO_AR_NORM_FUSION;
+        never with `sp`), the TP all-reduces run fused with the boundary norms
+        after them; `ar_two_shot` picks the attention boundary's 2-shot push."""
         an, ar = self.post_attention_norm, self.post_attention_residual
-        res, ffn_in = _blend(self.attention(x, pos, fb, sp), res, an, ar, self.ffn_norm)
         fn, fr = self.post_ffn_norm, self.post_ffn_residual
         moe = isinstance(self.feed_forward, ErgoMoEFeedForward)
+        if ar_comm is not None:
+            partial = self.attention(x, pos, fb, skip_all_reduce=True)
+            bd = (an, ar, self.ffn_norm)
+            res, ffn_in = _ar_norm_boundary(ar_comm, partial, res, *bd, ar_two_shot)
+            parts = self.feed_forward.forward_partials(ffn_in, fb) if moe else None
+            if parts is not None:
+                return self._ar_norm_moe_boundary(ar_comm, *parts, res, next_norm)
+        else:
+            attn = self.attention(x, pos, fb, sp)
+            res, ffn_in = _blend(attn, res, an, ar, self.ffn_norm)
         if sp is not None and moe and _PREFILL_FUSE_FFN_OUT_NORMS:
             return self._seq_parallel_moe_blend(ffn_in, res, next_norm, sp)
         if sp is None and moe and _FUSE_FFN_OUT_NORMS and ffn_in.shape[0]:
@@ -444,6 +540,26 @@ class ErgoBlock(nn.Module):
             )
         out = ff.moe_output(sh, routed, dtype)
         return _blend(out, res, fn, fr, next_norm)
+
+    def _ar_norm_moe_boundary(self, comm, shared, routed, res, next_norm):
+        """`ergo_moe_out_norm_residual_norm` of the all-reduced shared and routed
+        partials as one push kernel (no pack kernel), 1-shot."""
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
+        return push.ergo_moe_out_all_reduce_norm_residual_norm(
+            comm,
+            shared.contiguous(),
+            routed.contiguous(),
+            res.contiguous(),
+            shared_norm_weight=ff.shared_expert_output_norm.scale,
+            branch_norm_weight=fn.weight,
+            branch_coefficient=fr.branch_coefficient,
+            residual_coefficient=fr.residual_coefficient,
+            next_norm_weight=next_norm.weight,
+            eps=fn.eps,
+            cluster_size=_ar_norm_cluster(shared.shape[1]),
+        )
 
 
 # SGLANG_ERGO_FUSE_QK_NORM: the q and k head norms read the strided QKV output in
@@ -528,7 +644,11 @@ class ErgoAttention(nn.Module):
             get_parallel().attn_tp_group.device_group,
         )
 
-    def forward(self, hidden_states, positions, forward_batch, sp=None):
+    def forward(
+        self, hidden_states, positions, forward_batch, sp=None, skip_all_reduce=False
+    ):
+        """With `skip_all_reduce` (SGLANG_OPT_ERGO_AR_NORM_FUSION; not with `sp`),
+        this rank's partial of `wo`, for a caller that all-reduces it."""
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -536,7 +656,7 @@ class ErgoAttention(nn.Module):
             q = self._qkv_norm_rope_store_kv(hidden_states, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self.wo(out)[0]
+                return self.wo(out, skip_all_reduce=skip_all_reduce)[0]
         qkv = self._project_qkv(hidden_states, sp)
         qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
         if (
@@ -551,12 +671,12 @@ class ErgoAttention(nn.Module):
             q = self._prefill_norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp)
+                return self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM_ROPE_KV:
             q = self._norm_rope_store_kv(qkv, positions, forward_batch)
             if q is not None:
                 out = self.attn(q, None, None, forward_batch, save_kv_cache=False)
-                return self._project_out(out, sp)
+                return self._project_out(out, sp, skip_all_reduce)
         if _FUSE_QK_NORM:
             qn, kn = self.q_norm, self.k_norm
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -574,7 +694,8 @@ class ErgoAttention(nn.Module):
             q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
-        return self._project_out(self.attn(q, k, v, forward_batch), sp)
+        out = self.attn(q, k, v, forward_batch)
+        return self._project_out(out, sp, skip_all_reduce)
 
     def _project_qkv(self, hidden_states, sp) -> torch.Tensor:
         """wqkv of every token of the pass. Under a sequence-parallel extend
@@ -592,9 +713,10 @@ class ErgoAttention(nn.Module):
             hidden_states = sp.gather(hidden_states)[: sp.num_tokens]
         return self.wqkv(hidden_states)[0]
 
-    def _project_out(self, attn_out, sp) -> torch.Tensor:
+    def _project_out(self, attn_out, sp, skip_all_reduce=False) -> torch.Tensor:
         """wo summed over TP; under a sequence-parallel extend, this rank's
-        rows of that sum (reduce-scattered instead of all-reduced)."""
+        rows of that sum (reduce-scattered instead of all-reduced). With
+        `skip_all_reduce` (never with `sp`), this rank's partial."""
         hp = sp is not None and sp.head_parallel is not None
         if hp and self.prefill_wo_full is not None:
             # Every head of this rank's rows exchanged, then the whole wo.
@@ -602,7 +724,7 @@ class ErgoAttention(nn.Module):
             return _sp.head_parallel_out(attn_out, n, w, sp.head_parallel)
         if sp is not None:
             return sp.row_parallel(self.wo, attn_out)
-        return self.wo(attn_out)[0]
+        return self.wo(attn_out, skip_all_reduce=skip_all_reduce)[0]
 
     def _fused_kv_write_target(self, forward_batch, extend: bool = False):
         """The backend's fused K/V store target for this layer, or None when it has
@@ -1015,6 +1137,31 @@ class ErgoMoEFeedForward(nn.Module):
             routed = grp.all_reduce(routed)
         return sh, routed
 
+    def forward_partials(self, x: torch.Tensor, fb):
+        """This rank's unreduced shared-expert and routed-expert partials, [T, H] bf16
+        each, for a caller that all-reduces them together fused with the boundary
+        norms (SGLANG_OPT_ERGO_AR_NORM_FUSION); None, with nothing run, where
+        `_allreduce_ep_forward` would not pack both into one all-reduce, and for
+        the persistent experts kernel's rows (it all-reduces them itself)."""
+        mode = fb.forward_mode
+        if not (
+            self.allreduce_ep
+            and self.shard_shared_expert
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and (mode.is_decode_or_idle() or mode.is_target_verify())
+            and not self._use_persistent_experts(x, fb)
+        ):
+            return None
+        side = None
+        if _ROUTER_SIDE_STREAM_EP and x.is_cuda:
+            tk = self.topk_router if _ROUTER_SIDE_STREAM_EP_TOPK else None
+            side = _SideRouterLogits(x, self.gate_kernel, topk=tk)
+        sh = _up_relu2(self.shared_up_proj, x)
+        sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
+        # The pack kernel casts the routed rows to the shared rows' dtype too.
+        return sh, self._run_routed_experts(x, side=side).to(sh.dtype)
+
     def _use_persistent_experts(self, x: torch.Tensor, fb) -> bool:
         if self.persistent_experts is None or not 1 <= x.shape[0] <= 8:
             return False
@@ -1258,6 +1405,25 @@ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
         return res, nn_(res).to(br.dtype)
     bc, rc = blend.branch_coefficient, blend.residual_coefficient
     return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
+
+
+def _ar_norm_boundary(comm, partial, res, bn, blend, nn_, two_shot: bool):
+    """`_blend(allreduce(partial), res, bn, blend, nn_)` as one push kernel (2-shot
+    with `two_shot`; SGLANG_OPT_ERGO_AR_NORM_FUSION)."""
+    from sglang.kernels.ops.communication.fused_all_reduce import push
+
+    return push.all_reduce_ergo_norm_residual_norm(
+        comm,
+        partial.contiguous(),
+        res.contiguous(),
+        branch_norm_weight=bn.weight,
+        branch_coefficient=blend.branch_coefficient,
+        residual_coefficient=blend.residual_coefficient,
+        next_norm_weight=nn_.weight,
+        eps=bn.eps,
+        cluster_size=_ar_norm_cluster(partial.shape[1]),
+        two_shot=two_shot,
+    )
 
 
 class _SideRouterLogits:

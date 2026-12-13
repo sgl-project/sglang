@@ -13,6 +13,8 @@ most 1024 threads.
 - Kimi K3: :func:`all_reduce_norm_prefix`, :func:`moe_finalize_all_reduce_norm`
 - Beam 1.0: :func:`all_reduce_sandwich_norm`, :func:`topk_sum_all_reduce_sandwich_norm` (multicast when the plane has
   a multicast VA)
+- Ergo: :func:`all_reduce_ergo_norm_residual_norm` (1-shot, multicast when the plane has a multicast VA, or 2-shot),
+  :func:`ergo_moe_out_all_reduce_norm_residual_norm` (1-shot)
 
 The reduce is an fp32 sum of the ranks' bf16 partials in rank order, rounded to bf16; every epilogue starts from that
 bf16 row. An empty batch returns empty outputs without a launch where the op allows it (every rank of an idle batch
@@ -544,3 +546,102 @@ def topk_sum_all_reduce_sandwich_norm(
         cluster_size,
         float(routed_scale),
     )
+
+
+# Ergo (SGLANG_OPT_ERGO_AR_NORM_FUSION)
+
+
+def all_reduce_ergo_norm_residual_norm(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+    two_shot: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``ergo_norm_residual_norm(allreduce(partial), residual, ...)``: ``partial
+    [T, H]`` bf16, ``residual [T, H]`` fp32, the weights and coefficients fp32
+    ``[H]``. Multicast push when the plane has a multicast VA; ``two_shot``: the
+    unicast 2-shot push (the row's owner sums and returns the bf16 sum).
+
+    :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
+    """
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(partial)
+    if partial.shape[0] == 0:
+        return residual_out, next_input
+    _module(
+        "ergo_norm",
+        "all_reduce_ergo_norm_residual_norm",
+        comm.world_size,
+        partial.shape[1],
+        cluster_size,
+        # the 1-shot instantiation takes no kTwoShot argument (its default)
+        *((True,) if two_shot else ()),
+    ).run(
+        comm,
+        partial,
+        residual,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input
+
+
+def ergo_moe_out_all_reduce_norm_residual_norm(
+    comm: Communicator,
+    shared: torch.Tensor,
+    routed: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``ergo_moe_out_norm_residual_norm(allreduce(shared), allreduce(routed),
+    residual, ...)`` with one AR row of ``2 * H`` per token (no pack kernel):
+    ``shared``/``routed [T, H]`` bf16 partials, ``residual [T, H]`` fp32.
+    ``H / 8 / cluster_size`` must be whole warps (the AR row runs twice as many
+    threads).
+
+    :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
+    """
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(shared)
+    if shared.shape[0] == 0:
+        return residual_out, next_input
+    _module(
+        "ergo_norm",
+        "ergo_moe_out_all_reduce_norm_residual_norm",
+        comm.world_size,
+        shared.shape[1],
+        cluster_size,
+    ).run(
+        comm,
+        shared,
+        routed,
+        residual,
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input
