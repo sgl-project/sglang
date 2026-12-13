@@ -583,10 +583,9 @@ def _fp4_topk_selector_reachable() -> bool:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
     from sglang.srt.runtime_context import get_exec, get_spec
 
-    names = (
-        get_exec().kernel.dsa_topk_backend,
-        get_spec().speculative_dsa_topk_backend,
-    )
+    names = [get_exec().kernel.dsa_topk_backend]
+    if get_spec().speculative_algorithm is not None:
+        names.append(get_spec().speculative_dsa_topk_backend)
     for name in names:
         backend = DSATopKBackend(name)
         if backend.is_sgl_kernel() and not backend.should_use_topk_v2():

@@ -538,11 +538,12 @@ class TestFp4DecodeTopkGate(CustomTestCase):
 
         config = SimpleNamespace(max_position_embeddings=4096)
         indexer = SimpleNamespace(fp4_index_k=True, index_topk=2048, n_heads=32)
-        for target, draft, v2, reserved in (
-            ("sgl-kernel", "torch", False, True),
-            ("torch", "torch", False, False),
-            ("torch", "sgl-kernel", False, True),
-            ("sgl-kernel", "sgl-kernel", True, False),
+        for target, draft, algorithm, v2, reserved in (
+            ("sgl-kernel", "torch", None, False, True),
+            ("torch", "torch", None, False, False),
+            ("torch", "sgl-kernel", "EAGLE", False, True),
+            ("torch", "sgl-kernel", None, False, False),
+            ("sgl-kernel", "sgl-kernel", "EAGLE", True, False),
         ):
             with (
                 get_parallel().override(attn_dcp_size=1),
@@ -556,7 +557,10 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 ),
                 patch(
                     "sglang.srt.runtime_context.get_spec",
-                    return_value=SimpleNamespace(speculative_dsa_topk_backend=draft),
+                    return_value=SimpleNamespace(
+                        speculative_algorithm=algorithm,
+                        speculative_dsa_topk_backend=draft,
+                    ),
                 ),
                 patch(
                     "sglang.srt.runtime_context.get_resources",
@@ -586,8 +590,37 @@ class TestFp4DecodeTopkGate(CustomTestCase):
                 ) as new_workspace,
             ):
                 lanes = dsa_indexer_hip.fp4_topk_lanes(indexer, config)
-            self.assertEqual(lanes is not None, reserved, (target, draft, v2))
-            self.assertEqual(new_workspace.called, reserved, (target, draft, v2))
+            case = (target, draft, algorithm, v2)
+            self.assertEqual(lanes is not None, reserved, case)
+            self.assertEqual(new_workspace.called, reserved, case)
+
+    def test_fp4_paged_mqa_topk_refuses_more_rows_than_the_selector_before_scoring(
+        self,
+    ):
+        """65536 rows (8192 requests x 8) would score and then fail in the selector, leaving ghist dirty."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader
+
+        with (
+            patch.object(loader, "require_gfx950", lambda: None),
+            patch.object(loader, "fp4_logits_module") as scorer_module,
+            self.assertRaisesRegex(ValueError, "selector's 65535-row limit"),
+        ):
+            fp4_logits.fp4_paged_mqa_topk(
+                SimpleNamespace(shape=(65536,)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        scorer_module.assert_not_called()
 
     def test_fp4_paged_mqa_topk_validates_scratch_before_scoring(self):
         """Malformed cursor/candidate scratch must fail before fp4_logits_hist writes ghist."""

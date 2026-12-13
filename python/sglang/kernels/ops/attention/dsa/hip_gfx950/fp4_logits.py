@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 # b % HIST_COPIES: a row's blocks all flush the same bins at about one time.
 HIST_COPIES = 4
 MAX_ROWS_PER_SEQ = 8
+# the selector's host check on its row count, enforced before the scorer runs
+SELECTOR_MAX_ROWS = 65535
 # one block a CU, shared out between the requests
 SCORER_BLOCKS = 256
 TOPK_BLOCKS_PER_ROW = 64
@@ -83,6 +85,10 @@ def fp4_paged_mqa_topk(
     """
     loader.require_gfx950()
     rows = query.shape[0]
+    if rows > SELECTOR_MAX_ROWS:
+        raise ValueError(
+            f"{rows} rows exceed the selector's {SELECTOR_MAX_ROWS}-row limit"
+        )
     dev = payload.device
     if out is None:
         out = torch.empty((rows, TOPK), dtype=torch.int32, device=dev)
