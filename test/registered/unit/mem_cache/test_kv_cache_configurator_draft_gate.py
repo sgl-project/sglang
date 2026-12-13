@@ -354,9 +354,7 @@ class TestDraftBindingDispatch(CustomTestCase):
                 max_total_num_tokens=bf16.size_full,
                 kv_dtype=torch.float8_e4m3fn,
             )
-        alloc = self._swa_allocator(
-            with_draft_part=True, kv_dtype=torch.float8_e4m3fn
-        )
+        alloc = self._swa_allocator(with_draft_part=True, kv_dtype=torch.float8_e4m3fn)
         pools = self._run(
             algorithm=SpeculativeAlgorithm.EAGLE3,
             alloc=alloc,
