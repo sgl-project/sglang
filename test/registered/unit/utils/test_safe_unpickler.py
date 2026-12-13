@@ -3,9 +3,12 @@ import unittest
 from collections import OrderedDict, defaultdict, deque
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+from torch.multiprocessing import reductions
 
+from sglang.srt.utils.patch_torch import _rebuild_cuda_tensor_modified
 from sglang.srt.utils.serialization import (
     MultiprocessingSerializer,
     SafeUnpickler,
@@ -15,6 +18,34 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class _CudaTensorAsSent:
+    """Pickles as reduce_tensor writes a CUDA tensor, without a GPU."""
+
+    def __init__(self, rebuild, *, storage_handle, ref_counter_offset):
+        self.rebuild = rebuild
+        self.storage_handle = storage_handle
+        self.ref_counter_offset = ref_counter_offset
+
+    def __reduce__(self):
+        return self.rebuild, (
+            torch.Tensor,
+            torch.Size([2]),
+            (1,),
+            0,
+            torch.storage.TypedStorage,
+            torch.float32,
+            0,
+            self.storage_handle,
+            8,
+            0,
+            False,
+            b"/torch_ref_counter",
+            self.ref_counter_offset,
+            b"",
+            False,
+        )
 
 
 class TestSafeUnpickler(CustomTestCase):
@@ -128,6 +159,47 @@ class TestSafeUnpickler(CustomTestCase):
                         payload = pickle.dumps(modality, protocol=protocol)
                         self.assertNotIn(b"getattr", payload)
                         self.assertIs(safe_pickle_loads(payload), modality)
+
+
+class TestMultiprocessingSerializerRelease(CustomTestCase):
+    def test_release_returns_each_cuda_reference_without_opening_the_tensor(self):
+        """release gives back the sender's reference to each CUDA tensor unopened;
+        an empty storage is sent without one."""
+        payload = MultiprocessingSerializer.serialize(
+            [
+                _CudaTensorAsSent(
+                    reductions.rebuild_cuda_tensor,
+                    storage_handle=b"handle",
+                    ref_counter_offset=1,
+                ),
+                _CudaTensorAsSent(
+                    _rebuild_cuda_tensor_modified,
+                    storage_handle=b"handle",
+                    ref_counter_offset=2,
+                ),
+                # an empty storage is sent without a reference
+                _CudaTensorAsSent(
+                    reductions.rebuild_cuda_tensor,
+                    storage_handle=None,
+                    ref_counter_offset=3,
+                ),
+            ]
+        )
+
+        with patch.object(torch.UntypedStorage, "_release_ipc_counter_cuda") as release:
+            MultiprocessingSerializer.release(payload)
+
+        self.assertEqual(
+            [call.args for call in release.call_args_list],
+            [(b"/torch_ref_counter", 1), (b"/torch_ref_counter", 2)],
+        )
+
+    def test_release_blocks_the_globals_deserialize_blocks(self):
+        """release reads untrusted bytes, so it must block what deserialize blocks."""
+        with self.assertRaisesRegex(
+            RuntimeError, r"Blocked unsafe global \(builtins\.eval\)"
+        ):
+            MultiprocessingSerializer.release(b"cbuiltins\neval\n.")
 
 
 if __name__ == "__main__":

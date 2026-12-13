@@ -66,6 +66,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    release_local_serialized_tensors,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
@@ -309,15 +310,15 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
         if self._session is None:
-            return UpdateWeightsFromTensorReqOutput(
-                success=False,
+            return self._refuse_tensor_update(
+                recv_req,
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
         if error := self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
         ):
-            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
+            return self._refuse_tensor_update(recv_req, message=error)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
@@ -325,7 +326,11 @@ class SchedulerWeightUpdaterManager:
             )
             runners = self._select_runners(recv_req.selector)
             # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
+            if not runners:
+                self._release_unloaded_copies(
+                    named_tensors=named_tensors, load_format=recv_req.load_format
+                )
+            elif recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
                     named_tensors, device=self.tp_worker.model_runner.device
                 )
@@ -351,6 +356,27 @@ class SchedulerWeightUpdaterManager:
                 logger.error(message)
             control_request_barrier()
             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+
+    def _refuse_tensor_update(
+        self, recv_req: UpdateWeightsFromTensorReqInput, *, message: str
+    ) -> UpdateWeightsFromTensorReqOutput:
+        # the sender keeps each tensor until the copy sent to this rank is released
+        self._release_unloaded_copies(
+            named_tensors=self.tp_worker.deserialize_own_rank(
+                recv_req.serialized_named_tensors
+            ),
+            load_format=recv_req.load_format,
+        )
+        return UpdateWeightsFromTensorReqOutput(success=False, message=message)
+
+    def _release_unloaded_copies(
+        self, *, named_tensors, load_format: Optional[str]
+    ) -> None:
+        # a flattened bucket's tensor was already opened by deserialize_own_rank
+        if load_format != "flattened_bucket":
+            release_local_serialized_tensors(
+                named_tensors, device=self.tp_worker.model_runner.device
+            )
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
