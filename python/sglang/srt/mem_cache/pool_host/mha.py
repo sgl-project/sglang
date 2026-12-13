@@ -7,6 +7,7 @@ from typing import Sequence
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    calibrate_hicache_tma_placement,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
@@ -34,6 +35,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_page_unified_lf as jit_transfer_hicache_one_layer_page_unified_lf,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
@@ -373,7 +375,46 @@ class MHATokenToKVPoolHost(HostKVCache):
             else None
         )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
+        self._calibrate_tma_placement()
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
+
+    # The per-die limit depends on the host address range read: on B200 with
+    # 1 KiB rows it showed over 64K tokens (8.5 GB) and not over 32K.
+    _TMA_CALIBRATION_TOKENS = 131072
+
+    def _calibrate_tma_placement(self) -> None:
+        if not (
+            envs.SGLANG_HICACHE_TMA_DIE_PLACEMENT.get()
+            and self.layout == "page_first"
+            and self.can_use_jit
+            and self.pin_memory
+            and _is_cuda
+            and self.device_rows_packed
+        ):
+            return
+        device_k, device_v = self.device_k_buffers[0], self.device_v_buffers[0]
+        tokens = min(self.size, device_k.shape[0], self._TMA_CALIBRATION_TOKENS)
+        tokens -= tokens % self.page_size
+        if tokens <= 0:
+            return
+        # The device rows are overwritten; the pool holds no KV yet.
+        indices = torch.arange(tokens, dtype=torch.int64, device=device_k.device)
+        enabled = calibrate_hicache_tma_placement(
+            device_k,
+            device_v,
+            indices,
+            self.k_data_refs[0],
+            self.v_data_refs[0],
+            indices,
+            element_dim=self.element_dim,
+            page_size=self.page_size,
+        )
+        logger.info(
+            "HiCache TMA die placement %s on %s (%d tokens measured)",
+            "on" if enabled else "off",
+            device_k.device,
+            tokens,
+        )
 
     def get_size_per_token(self):
         return (

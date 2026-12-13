@@ -171,3 +171,74 @@ def test_mla_single_buffer() -> None:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
+
+
+@pytest.mark.parametrize("host_layout", ["layer_first", "page_first"])
+@pytest.mark.parametrize("page_size", [128, 1])
+def test_die_placement_roundtrip(host_layout: str, page_size: int) -> None:
+    """With a die map set, one CTA per SM is launched and two per die claim the
+    chunks from a shared counter; the copy must not depend on which SMs kept."""
+    module = _jit_hicache_tma_module(block_quota=4)
+    device_id = torch.cuda.current_device()
+    num_sms = torch.cuda.get_device_properties(device_id).multi_processor_count
+    # Any split exercises the path: the kernel only needs each SM's side.
+    sm_die = (torch.arange(num_sms) % 2).to(torch.uint8)
+    num_tokens = 2048 + (96 if page_size == 1 else 0)
+    k_host, v_host = _host_view(host_layout, 1), _host_view(host_layout, 2)
+    _fill(k_host, 1)
+    _fill(v_host, 2)
+    host_idx = _token_indices(num_tokens, page_size, torch.int64, seed=3)
+    dev_idx = _token_indices(num_tokens, page_size, torch.int64, seed=4)
+    assert module.set_sm_dies(device_id, sm_die)
+    try:
+        for _ in range(8):  # CTA start order differs between launches
+            k_dev = torch.zeros(
+                POOL_TOKENS, ROW_DIM, dtype=torch.bfloat16, device="cuda"
+            )
+            v_dev = torch.zeros_like(k_dev)
+            module.launch_one(k_dev, v_dev, dev_idx, k_host, v_host, host_idx)
+            torch.cuda.synchronize()
+            assert torch.equal(
+                k_dev[dev_idx.long()].cpu(), k_host[host_idx.cpu().long()]
+            )
+            assert torch.equal(
+                v_dev[dev_idx.long()].cpu(), v_host[host_idx.cpu().long()]
+            )
+            untouched = torch.ones(POOL_TOKENS, dtype=torch.bool, device="cuda")
+            untouched[dev_idx.long()] = False
+            assert not k_dev[untouched].any() and not v_dev[untouched].any()
+
+            # D2H through the same placed launch.
+            k_back, v_back = _host_view(host_layout, 1), _host_view(host_layout, 2)
+            k_back.zero_()
+            v_back.zero_()
+            module.launch_one(k_back, v_back, host_idx, k_dev, v_dev, dev_idx)
+            torch.cuda.synchronize()
+            assert torch.equal(
+                k_back[host_idx.cpu().long()], k_host[host_idx.cpu().long()]
+            )
+            assert torch.equal(
+                v_back[host_idx.cpu().long()], v_host[host_idx.cpu().long()]
+            )
+    finally:
+        assert not module.set_sm_dies(device_id, torch.empty(0, dtype=torch.uint8))
+
+
+def test_die_calibration_small_range() -> None:
+    """Calibration on a host range too small to show a per-die limit (or on a
+    one-die GPU) must leave placement off and the transfer correct."""
+    module = _jit_hicache_tma_module(block_quota=4)
+    k_host, v_host = _host_view("page_first", 1), _host_view("page_first", 2)
+    _fill(k_host, 1)
+    _fill(v_host, 2)
+    k_dev = torch.zeros(POOL_TOKENS, ROW_DIM, dtype=torch.bfloat16, device="cuda")
+    v_dev = torch.zeros_like(k_dev)
+    idx = torch.arange(POOL_TOKENS, dtype=torch.int64, device="cuda")
+    enabled = module.calibrate_one(k_dev, v_dev, idx, k_host, v_host, idx)
+    try:
+        assert torch.equal(k_dev.cpu(), k_host) and torch.equal(v_dev.cpu(), v_host)
+        assert not enabled
+    finally:
+        module.set_sm_dies(
+            torch.cuda.current_device(), torch.empty(0, dtype=torch.uint8)
+        )

@@ -37,10 +37,15 @@
 #include <dlpack/dlpack.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <limits>
+#include <mutex>
+#include <vector>
 
 namespace sglang {
 
@@ -113,6 +118,12 @@ struct HicacheTmaParams {
   uint32_t src_page_size = 0;
   int64_t src_page_stride = 0;
   int64_t src_group_stride = 0;
+  // Die-spanning placement (null = off). `place` is {next chunk, CTAs kept on
+  // die 0, CTAs kept on die 1}, zeroed before each launch; `sm_die` maps %smid
+  // to its die.
+  uint32_t* place = nullptr;
+  const uint8_t* sm_die = nullptr;
+  uint32_t ctas_per_die = 0;
 };
 
 // Rows of one chunk are spread over the loader lanes; each lane prefetches at
@@ -142,6 +153,8 @@ hicache_tma_page_unified_rows_per_chunk(uint32_t stage_bytes, uint32_t row_bytes
   return rows;
 }
 
+inline constexpr uint32_t kHicacheTmaNoChunk = ~0u;
+
 template <uint32_t kStageBytes, uint32_t kNumStages>
 struct HicacheTmaSmem {
   alignas(128) uint8_t stages[kNumStages][kStageBytes];
@@ -149,6 +162,8 @@ struct HicacheTmaSmem {
   uint32_t dst_run[kNumStages];                     // destination rows form one contiguous span
   uint64_t full[kNumStages];                        // loader -> storers: stage filled (count 1)
   uint64_t empty[kNumStages];                       // storers -> loader: stage drained (count kStoreWarps)
+  uint32_t chunk_id[kNumStages];                    // placed mode: chunk staged here; kHicacheTmaNoChunk ends the CTA
+  uint32_t keep;                                    // placed mode: this CTA is one of the kept ones
 };
 
 template <typename T, uint32_t kStageBytes, uint32_t kNumStages, uint32_t kStoreWarps, bool kPageUnified = false>
@@ -169,8 +184,18 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
       ptx::mbar_init(&smem.empty[s], kStoreWarps);
     }
     ptx::fence_barrier_init();
+    smem.keep = 1;
+    if (p.place != nullptr) {
+      // One CTA is launched per SM; the first `ctas_per_die` to start on each die
+      // do the transfer and the others return.
+      uint32_t smid;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+      smem.keep = atomicAdd(p.place + 1 + (p.sm_die[smid] & 1), 1u) < p.ctas_per_die;
+    }
   }
   __syncthreads();
+  const bool placed = p.place != nullptr;
+  if (!smem.keep) return;
 
   const uint32_t rows_per_chunk =
       kPageUnified ? hicache_tma_page_unified_rows_per_chunk(kStageBytes, p.row_bytes, p.src_page_size)
@@ -229,12 +254,34 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
       return pf;
     };
 
-    uint32_t chunk = blockIdx.x;
+    // Placed mode: the kept CTAs take chunks off a shared counter, since which
+    // blocks are kept is not known at launch.
+    auto claim = [&](uint32_t prev, bool first) -> uint32_t {
+      if (!placed) return first ? blockIdx.x : prev + gridDim.x;
+      uint32_t got = 0;
+      if (lane == 0) got = atomicAdd(p.place, 1u);
+      return __shfl_sync(warp::kFullMask, got, 0);
+    };
+    uint32_t chunk = claim(0, true);
     Prefetch next = chunk < num_chunks ? prefetch(chunk) : Prefetch{};
-    for (uint32_t it = 0; chunk < num_chunks; chunk += gridDim.x, ++it) {
+    for (uint32_t it = 0;; ++it) {
+      if (chunk >= num_chunks) {
+        if (placed) {
+          // Tell the storers, which cannot derive the chunk list, to stop.
+          const uint32_t s = it % kNumStages;
+          ptx::mbar_wait_parity(&smem.empty[s], ((it / kNumStages) & 1) ^ 1);
+          if (lane == 0) {
+            smem.chunk_id[s] = kHicacheTmaNoChunk;
+            ptx::mbar_arrive(&smem.full[s]);
+          }
+        }
+        break;
+      }
       const ChunkInfo c = describe(chunk);
       const Prefetch cur = next;
-      if (chunk + gridDim.x < num_chunks) next = prefetch(chunk + gridDim.x);
+      const uint32_t this_chunk = chunk;
+      chunk = claim(chunk, false);
+      if (chunk < num_chunks) next = prefetch(chunk);
 
       // A run: every row sits at first + r (whole pages in order), on either side.
       const T first = __shfl_sync(warp::kFullMask, cur.src[0], 0);
@@ -265,7 +312,10 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
         const uint32_t r = lane + k * kWarpThreads;
         if (r < c.rows) smem.dst_idx[s][r] = static_cast<int64_t>(cur.dst[k]);
       }
-      if (lane == 0) smem.dst_run[s] = run_dst && p.dst_stride == p.row_bytes;
+      if (lane == 0) {
+        smem.dst_run[s] = run_dst && p.dst_stride == p.row_bytes;
+        smem.chunk_id[s] = this_chunk;
+      }
       // A box always lands rows_per_chunk rows (out-of-range rows are zero-filled).
       const uint32_t tx_bytes = (boxed ? rows_per_chunk : c.rows) * p.row_bytes;
       if (lane == 0) ptx::mbar_arrive_expect_tx(&smem.full[s], tx_bytes);
@@ -323,7 +373,13 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
     constexpr uint32_t kNoStage = ~0u;
     uint32_t bulk_pending = kNoStage;  // stage of the last bulk store not yet released (warp 0)
     uint32_t it = 0;
-    for (uint32_t chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x, ++it) {
+    for (uint32_t chunk = blockIdx.x;; chunk += gridDim.x, ++it) {
+      const uint32_t s = it % kNumStages;
+      if (placed) {
+        ptx::mbar_wait_parity(&smem.full[s], (it / kNumStages) & 1);
+        chunk = smem.chunk_id[s];
+      }
+      if (chunk >= num_chunks) break;
       const ChunkInfo c = describe(chunk);
       void* dst_base;
       if constexpr (kPageUnified) {
@@ -331,13 +387,12 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
       } else {
         dst_base = const_cast<void*>(base_ptr(c.is_v ? p.v_dst : p.k_dst, p.dst_is_table, c.layer));
       }
-      const uint32_t s = it % kNumStages;
       const uint32_t n_units = c.rows * units_per_row;
       const uint32_t n_full = n_units - n_units % kUnitsPerIter;
       const uint4* stage = reinterpret_cast<const uint4*>(smem.stages[s]);
       const int64_t* dst_idx = smem.dst_idx[s];
 
-      ptx::mbar_wait_parity(&smem.full[s], (it / kNumStages) & 1);
+      if (!placed) ptx::mbar_wait_parity(&smem.full[s], (it / kNumStages) & 1);
       if (smem.dst_run[s]) {
         // Contiguous span: one bulk store from store warp 0 runs at the SM's write
         // port; it releases the previous bulk stage once that stage's smem read is
@@ -387,6 +442,32 @@ __global__ void __launch_bounds__((1 + kStoreWarps) * device::kWarpThreads, 1)
     (void)bulk_pending;                        // the final stage is never reused
   }
 #endif
+}
+
+// Calibration helpers. Both ask for enough shared memory that an SM holds one
+// block, so a grid of one block per SM covers every SM. The blocker keeps its SM
+// until `release` is set, except on the SMs marked free.
+__global__ void hicache_tma_blocker_kernel(const uint32_t* release, const uint8_t* sm_free, uint32_t* started) {
+  extern __shared__ uint8_t smem_raw[];
+  uint32_t smid;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+  smem_raw[0] = 1;
+  atomicAdd(started, 1u);
+  if (sm_free[smid]) return;
+  while (*static_cast<const volatile uint32_t*>(release) == 0)
+    __nanosleep(20000);
+}
+
+__global__ void hicache_tma_clock_kernel(uint64_t* clock_of_sm) {
+  extern __shared__ uint8_t smem_raw[];
+  uint32_t smid;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+  uint64_t clock;
+  asm volatile("mov.u64 %0, %%clock64;" : "=l"(clock));
+  smem_raw[0] = 1;
+  clock_of_sm[smid] = clock;
+  for (int i = 0; i < 200; ++i)
+    __nanosleep(100000);  // hold the SM until every block has started
 }
 
 template <uint32_t kStageBytes, uint32_t kNumStages, uint32_t kStoreWarps, uint32_t kBlockQuota>
@@ -454,9 +535,194 @@ struct HiCacheTmaKernel {
     host::RuntimeCheck(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
   }
 
-  template <bool kPageUnified = false>
-  static void launch(const HicacheTmaParams& params, bool use_int32, DLDevice device) {
+  // ---- die-spanning placement
+  //
+  // Measured on B200 (two dies): the SMs of one die together read strided pinned
+  // host rows at ~37-45 GB/s whatever their number, while CTAs on both dies reach
+  // the host link (~52 GB/s). The scheduler usually puts the first few CTAs of a
+  // launch on one die, so with a placement the launch is spread over both.
+
+  struct Placement {
+    uint32_t* ring = nullptr;  // kPlaceSlots x 4 words; one slot per launch
+    const uint8_t* sm_die = nullptr;
+    uint32_t num_sms = 0;
+  };
+  // Arbitrary: a slot is reused after this many launches, far more than a stream queues.
+  static constexpr uint32_t kPlaceSlots = 4096;
+
+  struct PlacementTable {
+    std::mutex mu;
+    std::array<Placement, host::runtime::kNumStaticMaxDevice> tab;
+    std::array<std::atomic<bool>, host::runtime::kNumStaticMaxDevice> on{};
+  };
+  static PlacementTable& placement_table() {
+    static PlacementTable t;
+    return t;
+  }
+
+  static Placement placement(DLDevice device) {
+    auto& t = placement_table();
+    const auto id = static_cast<std::size_t>(device.device_id);
+    if (id >= t.tab.size() || !t.on[id].load(std::memory_order_acquire)) return {};
+    std::lock_guard<std::mutex> lock(t.mu);
+    return t.tab[id];
+  }
+
+  // Empty `host_die` turns placement off. Earlier device buffers are kept: a
+  // launch in flight may still read them.
+  static bool set_placement(int device_id, const std::vector<uint8_t>& host_die) {
+    auto& t = placement_table();
+    const auto id = static_cast<std::size_t>(device_id);
+    if (id >= t.tab.size()) return false;
+    Placement made;
+    if (!host_die.empty()) {
+      void* sm_die = nullptr;
+      void* ring = nullptr;
+      host::RuntimeDeviceCheck(cudaMalloc(&sm_die, host_die.size()));
+      host::RuntimeDeviceCheck(cudaMemcpy(sm_die, host_die.data(), host_die.size(), cudaMemcpyHostToDevice));
+      host::RuntimeDeviceCheck(cudaMalloc(&ring, kPlaceSlots * 4 * sizeof(uint32_t)));
+      made = Placement{
+          static_cast<uint32_t*>(ring), static_cast<const uint8_t*>(sm_die), static_cast<uint32_t>(host_die.size())};
+    }
+    std::lock_guard<std::mutex> lock(t.mu);
+    t.tab[id] = made;
+    t.on[id].store(made.ring != nullptr, std::memory_order_release);
+    return made.ring != nullptr;
+  }
+
+  // Die of each SM, measured with the transfer `params` (empty when it shows no
+  // per-die limit). SMs are grouped by their %clock64 counter. The transfer is
+  // timed with its CTAs pinned to 2 SMs of the first group plus 2 SMs of another
+  // one: a group on the first group's die stays at the rate of 4 SMs of the
+  // first group alone.
+  static std::vector<uint8_t> measure_dies(int device_id, const HicacheTmaParams& params, bool use_int32) {
     using namespace host;
+    using Clock = std::chrono::steady_clock;
+    cudaDeviceProp prop;
+    RuntimeDeviceCheck(cudaGetDeviceProperties(&prop, device_id));
+    int max_smem = 0;
+    RuntimeDeviceCheck(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_id));
+    const auto num_sms = static_cast<uint32_t>(prop.multiProcessorCount);
+    // One blocker per SM, and no room for a transfer CTA beside it.
+    const std::size_t blocker_smem =
+        std::max<std::size_t>(max_smem / 2 + 1024, static_cast<std::size_t>(max_smem) - sizeof(Smem) + 1024);
+    if (blocker_smem > static_cast<std::size_t>(max_smem)) return {};
+    runtime::set_max_dynamic_smem(hicache_tma_blocker_kernel, blocker_smem);
+    runtime::set_max_dynamic_smem(hicache_tma_clock_kernel, blocker_smem);
+    runtime::set_max_dynamic_smem(kernel<int32_t>, sizeof(Smem));
+    runtime::set_max_dynamic_smem(kernel<int64_t>, sizeof(Smem));
+
+    cudaStream_t s_blocker, s_copy, s_ctl;
+    RuntimeDeviceCheck(cudaStreamCreateWithFlags(&s_blocker, cudaStreamNonBlocking));
+    RuntimeDeviceCheck(cudaStreamCreateWithFlags(&s_copy, cudaStreamNonBlocking));
+    RuntimeDeviceCheck(cudaStreamCreateWithFlags(&s_ctl, cudaStreamNonBlocking));
+    auto dev_alloc = [](std::size_t bytes) {
+      void* ptr = nullptr;
+      RuntimeDeviceCheck(cudaMalloc(&ptr, bytes));
+      RuntimeDeviceCheck(cudaMemset(ptr, 0, bytes));
+      return ptr;
+    };
+    auto* clock_dev = static_cast<uint64_t*>(dev_alloc(num_sms * sizeof(uint64_t)));
+    auto* sm_free_dev = static_cast<uint8_t*>(dev_alloc(num_sms));
+    auto* flags = static_cast<uint32_t*>(dev_alloc(2 * sizeof(uint32_t)));  // {release, blockers started}
+
+    // Groups: the SMs of a group read the same counter to within a few hundred
+    // ticks, and the groups are far apart.
+    LaunchKernel(num_sms, 1, s_ctl, blocker_smem)(hicache_tma_clock_kernel, clock_dev);
+    std::vector<uint64_t> clock(num_sms);
+    RuntimeDeviceCheck(
+        cudaMemcpyAsync(clock.data(), clock_dev, num_sms * sizeof(uint64_t), cudaMemcpyDeviceToHost, s_ctl));
+    RuntimeDeviceCheck(cudaStreamSynchronize(s_ctl));
+    std::vector<uint32_t> order(num_sms);
+    for (uint32_t i = 0; i < num_sms; ++i)
+      order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return clock[a] < clock[b]; });
+    std::vector<std::vector<uint32_t>> groups;
+    bool usable = true;
+    for (uint32_t i = 0; i < num_sms; ++i) {
+      usable &= clock[order[i]] != 0;  // zero: the SM was not reached
+      if (i == 0 || clock[order[i]] - clock[order[i - 1]] > (uint64_t{1} << 20)) groups.emplace_back();
+      groups.back().push_back(order[i]);
+    }
+    usable &= groups.size() >= 2;
+    for (const auto& g : groups)
+      usable &= g.size() >= 4;
+
+    std::vector<uint8_t> sm_die;
+    if (usable) {
+      const double launch_bytes =
+          static_cast<double>(params.length) * params.row_bytes * params.num_layers * (params.has_v ? 2 : 1);
+      // Arbitrary: about 0.4 GB per timing, a few milliseconds at link speed.
+      const auto launches = static_cast<uint32_t>(std::max(1.0, 0.4e9 / launch_bytes));
+      const auto fn = use_int32 ? kernel<int32_t> : kernel<int64_t>;
+      auto copy_once = [&] { LaunchKernel(std::min(4u, kBlockQuota), kThreads, s_copy, sizeof(Smem))(fn, params); };
+      // The first launch loads the kernel; that must not happen with every SM blocked.
+      copy_once();
+      RuntimeDeviceCheck(cudaStreamSynchronize(s_copy));
+
+      auto pinned_rate = [&](const std::vector<uint32_t>& free_sms) -> double {
+        std::vector<uint8_t> sm_free(num_sms, 0);
+        for (uint32_t sm : free_sms)
+          sm_free[sm] = 1;
+        const uint32_t zero[2] = {0, 0};
+        RuntimeDeviceCheck(cudaMemcpyAsync(sm_free_dev, sm_free.data(), num_sms, cudaMemcpyHostToDevice, s_ctl));
+        RuntimeDeviceCheck(cudaMemcpyAsync(flags, zero, sizeof(zero), cudaMemcpyHostToDevice, s_ctl));
+        RuntimeDeviceCheck(cudaStreamSynchronize(s_ctl));
+        LaunchKernel(num_sms, 32, s_blocker, blocker_smem)(hicache_tma_blocker_kernel, flags, sm_free_dev, flags + 1);
+        for (uint32_t started = 0; started < num_sms;) {
+          RuntimeDeviceCheck(cudaMemcpyAsync(&started, flags + 1, sizeof(started), cudaMemcpyDeviceToHost, s_ctl));
+          RuntimeDeviceCheck(cudaStreamSynchronize(s_ctl));
+        }
+        double best = 0;
+        for (int rep = 0; rep < 3; ++rep) {
+          const auto t0 = Clock::now();
+          for (uint32_t i = 0; i < launches; ++i)
+            copy_once();
+          RuntimeDeviceCheck(cudaStreamSynchronize(s_copy));
+          const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+          best = std::max(best, launches * launch_bytes / sec);
+        }
+        const uint32_t one = 1;
+        RuntimeDeviceCheck(cudaMemcpyAsync(flags, &one, sizeof(one), cudaMemcpyHostToDevice, s_ctl));
+        RuntimeDeviceCheck(cudaStreamSynchronize(s_ctl));
+        RuntimeDeviceCheck(cudaStreamSynchronize(s_blocker));
+        return best;
+      };
+
+      const auto& g0 = groups[0];
+      const double same = pinned_rate({g0[0], g0[1], g0[2], g0[3]});
+      std::vector<double> rate(groups.size(), same);
+      double top = same;
+      for (std::size_t g = 1; g < groups.size(); ++g) {
+        rate[g] = pinned_rate({g0[0], g0[1], groups[g][0], groups[g][1]});
+        top = std::max(top, rate[g]);
+      }
+      // Margin: the two levels measured on B200 are 37-45 and 52 GB/s, each
+      // repeatable to 0.5%.
+      if (top > 1.08 * same) {
+        sm_die.assign(num_sms, 0);
+        for (std::size_t g = 1; g < groups.size(); ++g) {
+          if (rate[g] > 0.5 * (same + top)) {
+            for (uint32_t sm : groups[g])
+              sm_die[sm] = 1;
+          }
+        }
+      }
+    }
+
+    RuntimeDeviceCheck(cudaFree(clock_dev));
+    RuntimeDeviceCheck(cudaFree(sm_free_dev));
+    RuntimeDeviceCheck(cudaFree(flags));
+    RuntimeDeviceCheck(cudaStreamDestroy(s_blocker));
+    RuntimeDeviceCheck(cudaStreamDestroy(s_copy));
+    RuntimeDeviceCheck(cudaStreamDestroy(s_ctl));
+    return sm_die;
+  }
+
+  template <bool kPageUnified = false>
+  static void launch(const HicacheTmaParams& params_in, bool use_int32, DLDevice device) {
+    using namespace host;
+    HicacheTmaParams params = params_in;
     RuntimeCheck(params.row_bytes > 0 && params.row_bytes % 16 == 0, "HiCache TMA: row bytes must be a multiple of 16");
     RuntimeCheck(params.row_bytes <= kStageBytes, "HiCache TMA: row bytes exceed the smem stage");
     RuntimeCheck(
@@ -474,6 +740,19 @@ struct HiCacheTmaKernel {
       runtime::set_max_dynamic_smem(kernel<int64_t, kPageUnified>, kSmemBytes);
     });
     const auto fn = use_int32 ? kernel<int32_t, kPageUnified> : kernel<int64_t, kPageUnified>;
+    if (!kPageUnified && kBlockQuota >= 2 && chunks >= kBlockQuota) {
+      const Placement place = placement(device);
+      if (place.ring != nullptr) {
+        static std::atomic<uint32_t> s_slot{0};
+        params.place = place.ring + 4 * (s_slot.fetch_add(1) % kPlaceSlots);
+        params.sm_die = place.sm_die;
+        params.ctas_per_die = kBlockQuota / 2;
+        RuntimeDeviceCheck(
+            cudaMemsetAsync(params.place, 0, 4 * sizeof(uint32_t), LaunchKernel::resolve_device(device)));
+        LaunchKernel(place.num_sms, kThreads, device, kSmemBytes)(fn, params);
+        return;
+      }
+    }
     LaunchKernel(std::min(chunks, kBlockQuota), kThreads, device, kSmemBytes)(fn, params);
   }
 
@@ -584,14 +863,15 @@ struct HiCacheTmaKernel {
   }
 
   // One layer, direct pointers. `v_*` are ignored when `has_v == false`.
-  static void run_one_impl(
+  static bool run_one_impl(
       const tvm::ffi::TensorView k_cache_dst,
       const tvm::ffi::TensorView v_cache_dst,
       const tvm::ffi::TensorView indices_dst,
       const tvm::ffi::TensorView k_cache_src,
       const tvm::ffi::TensorView v_cache_src,
       const tvm::ffi::TensorView indices_src,
-      bool has_v) {
+      bool has_v,
+      bool calibrate_only = false) {
     using namespace host;
     auto D = SymbolicSize{"row dim"};
     auto N = SymbolicSize{"src stride"};
@@ -635,7 +915,13 @@ struct HiCacheTmaKernel {
       encode_src_map(&params.src_map[0], params.k_src, k_cache_src.shape()[0], row_bytes, src_stride);
       if (has_v) encode_src_map(&params.src_map[1], params.v_src, v_cache_src.shape()[0], row_bytes, src_stride);
     }
-    launch(params, indices_dtype.unwrap().bits == 32, indices_device.unwrap());
+    const DLDevice device = indices_device.unwrap();
+    if (calibrate_only) {
+      if (kBlockQuota < 2 || params.length == 0) return false;
+      return set_placement(device.device_id, measure_dies(device.device_id, params, indices_dtype.unwrap().bits == 32));
+    }
+    launch(params, indices_dtype.unwrap().bits == 32, device);
+    return false;
   }
 
   // All layers through device-side pointer tables; strides and row bytes explicit.
@@ -696,6 +982,33 @@ struct HiCacheTmaKernel {
       const tvm::ffi::TensorView v_cache_src,
       const tvm::ffi::TensorView indices_src) {
     run_one_impl(k_cache_dst, v_cache_dst, indices_dst, k_cache_src, v_cache_src, indices_src, true);
+  }
+
+  /// \brief Measure which SMs share a die's host-read limit, using this transfer,
+  /// and spread the device's later launches over the dies. Takes the arguments of
+  /// `run_one` and overwrites the destination rows. Holds every SM while it runs.
+  /// \return Whether placement is now on for the device.
+  static bool calibrate_one(
+      const tvm::ffi::TensorView k_cache_dst,
+      const tvm::ffi::TensorView v_cache_dst,
+      const tvm::ffi::TensorView indices_dst,
+      const tvm::ffi::TensorView k_cache_src,
+      const tvm::ffi::TensorView v_cache_src,
+      const tvm::ffi::TensorView indices_src) {
+    return run_one_impl(k_cache_dst, v_cache_dst, indices_dst, k_cache_src, v_cache_src, indices_src, true, true);
+  }
+
+  /// \brief Set the die (0 or 1) of each SM of a device directly; an empty
+  /// tensor turns placement off. `sm_die` is a CPU uint8 tensor indexed by %smid.
+  static bool set_sm_dies(const int64_t device_id, const tvm::ffi::TensorView sm_die) {
+    using namespace host;
+    auto S = SymbolicSize{"SMs"};
+    TensorMatcher({S}).with_dtype<uint8_t>().with_device<kDLCPU>().verify(sm_die);
+    int num_sms = 0;
+    RuntimeDeviceCheck(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, static_cast<int>(device_id)));
+    RuntimeCheck(S.unwrap() == 0 || S.unwrap() == num_sms, "HiCache TMA: one die entry per SM expected");
+    const auto* data = static_cast<const uint8_t*>(sm_die.data_ptr());
+    return set_placement(static_cast<int>(device_id), std::vector<uint8_t>(data, data + S.unwrap()));
   }
 
   static void run_one_mla(

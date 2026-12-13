@@ -116,6 +116,8 @@ def _jit_hicache_tma_module(*, block_quota: int) -> Module:
                 f"&HiCacheTmaKernel<{args}>::run_one_page_unified<true>",
             ),
             ("fits_device", f"&HiCacheTmaKernel<{args}>::fits_device"),
+            ("calibrate_one", f"&HiCacheTmaKernel<{args}>::calibrate_one"),
+            ("set_sm_dies", f"&HiCacheTmaKernel<{args}>::set_sm_dies"),
         ],
     )
 
@@ -281,6 +283,45 @@ def transfer_hicache_one_layer(
         k_cache_src,
         v_cache_src,
         indices_src,
+    )
+
+
+def calibrate_hicache_tma_placement(
+    k_cache_dst: torch.Tensor,
+    v_cache_dst: torch.Tensor,
+    indices_dst: torch.Tensor,
+    k_cache_src: torch.Tensor,
+    v_cache_src: torch.Tensor,
+    indices_src: torch.Tensor,
+    *,
+    element_dim: int | None = None,
+    block_quota: int | None = None,
+    page_size: int | None = None,
+) -> bool:
+    """Measure on this host -> device transfer which SMs share a die's host-read
+    limit, and spread the device's later TMA transfers over the dies.
+
+    Takes the tensors of `transfer_hicache_one_layer` and overwrites the
+    destination rows. Holds every SM while it runs (0.2 s on B200), so call it
+    before the device serves. Returns whether placement is now on (False: no
+    per-die limit seen, or these rows do not go through the TMA kernel).
+    """
+    element_dim = element_dim or k_cache_dst.size(-1)
+    element_size = element_dim * k_cache_dst.element_size()
+    tma_quota = block_quota or TMA_BLOCK_QUOTA
+    if not use_hicache_tma_kernel(
+        element_size=element_size, block_quota=tma_quota, page_size=page_size
+    ):
+        return False
+    return bool(
+        _jit_hicache_tma_module(block_quota=tma_quota).calibrate_one(
+            k_cache_dst.view(-1, element_dim),
+            v_cache_dst.view(-1, element_dim),
+            indices_dst,
+            k_cache_src.view(-1, element_dim),
+            v_cache_src.view(-1, element_dim),
+            indices_src,
+        )
     )
 
 
