@@ -509,6 +509,17 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     return declared
 
 
+def _use_hy4_flash_triton(
+    view: Any, model_arch: str, capability: tuple[int, int]
+) -> bool:
+    return (
+        model_arch == "HYV4FlashForConditionalGeneration"
+        and capability in ((12, 0), (12, 1))
+        and get_platform().is_cuda
+        and "triton_sparse_mla" in (view.dsa_prefill_backend, view.dsa_decode_backend)
+    )
+
+
 @register_post_process
 def _dsa_kv_cache_dtype_default(view: Any) -> dict:
     """Default DSA KV-cache dtype before resolving split attention backends."""
@@ -539,7 +550,7 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
 
     # If user specified a backend but didn't explicitly set kv_cache_dtype,
     # suggest them to be explicit about kv_cache_dtype to avoid surprises
@@ -554,7 +565,14 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    if (
+        has_attention_sinks
+        and kv_cache_dtype not in ("auto", "bf16", "bfloat16")
+        and not (
+            kv_cache_dtype == "fp8_e4m3"
+            and _use_hy4_flash_triton(view, hf_config.architectures[0], (major, minor))
+        )
+    ):
         raise ValueError(
             "Learnable DSA attention sinks require a bfloat16 KV cache; "
             f"got kv_cache_dtype={kv_cache_dtype}."
@@ -717,7 +735,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
         return _kimi_k31_dsa_backends(view)
 
@@ -735,6 +753,18 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     if getattr(hf_config, "learnable_sink", False):
         backend = "flashmla_sparse"
+        if _use_hy4_flash_triton(view, model_arch, (major, minor)):
+            if kv_cache_dtype not in ("bf16", "bfloat16", "fp8_e4m3"):
+                raise ValueError("Hy4-Flash SM120 sparse MLA requires BF16 or FP8 KV.")
+            if view.dsa_triton_union:
+                raise ValueError(
+                    "Hy4-Flash sparse MLA does not support --dsa-triton-union."
+                )
+            if view.speculative_algorithm is not None:
+                raise ValueError(
+                    "Hy4-Flash triton_sparse_mla does not support speculative decoding."
+                )
+            backend = "triton_sparse_mla"
         declared = _pin_dsa_backends(
             view,
             backend,

@@ -393,7 +393,15 @@ GDN models are hybrid: the full-attention layers still require a standard `--att
 
 DSA (DeepSeek Sparse Attention) is a native sparse attention mechanism used by [DeepSeek V3.2](https://lmsys.org/blog/2025-09-29-deepseek-V32/). It is activated automatically when the model architecture requires it and is selected via `--attention-backend dsa`. The old name `nsa` was removed in SGLang 1.0.
 
-Internally, the DSA backend dispatches to different sub-backends for prefill and decode phases. You can override these with `--dsa-prefill-backend` and `--dsa-decode-backend`:
+Internally, the DSA backend dispatches to different sub-backends for prefill and decode phases. You can override these with `--dsa-prefill-backend` and `--dsa-decode-backend`.
+
+On NVIDIA SM12x, `triton_sparse_mla` can read the packed 656-byte FP8 KV cache directly.
+For larger batches, it also quantizes the query to FP8 for Tensor Core attention.
+SM90 and SM100 keep the BF16 prefill path with FP8 KV caches.
+
+For Hy4-flash on SM120 or SM121, set `--dsa-prefill-backend triton_sparse_mla` to use Triton for both phases.
+Choose `--kv-cache-dtype bfloat16` or `--kv-cache-dtype fp8_e4m3`.
+This configuration supports learnable attention sinks and excludes speculative decoding and `--dsa-triton-union`.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -426,8 +434,8 @@ Internally, the DSA backend dispatches to different sub-backends for prefill and
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>triton_sparse_mla</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fused Triton sparse prefill that works on the post-TP head count instead of padding heads to 64/128; opt-in. CUDA SM90+ (tiles tuned on SM90 and SM120; other architectures run an untuned tile and log a warning at startup), at most 32 query heads per rank, not with <code>index_kpool</code>. <code>--dsa-triton-union 2|4</code> lets adjacent query tokens share one gathered index set (exact; <code>num_q_heads * union</code> must be a power of two in [16, 32])</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 on SM90+, FP8 on SM12x</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt-in Triton sparse MLA on CUDA SM90+ with up to 128 query heads per rank. SM90, SM120 and SM121 use pinned tiles. Other architectures use a fallback tile. Requires <code>index_kpool</code> of 1. With no attention sinks, <code>--dsa-triton-union 2|4</code> lets adjacent prefill tokens share a gathered index set. The product of the local query head count and the union group size must be 16 or 32.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>flashmla_kv</strong></td>
