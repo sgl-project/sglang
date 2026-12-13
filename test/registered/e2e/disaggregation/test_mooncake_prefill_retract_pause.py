@@ -42,6 +42,7 @@ class TestMooncakePrefillRetractPause(PDDisaggregationServerBase):
             num_hidden_layers=2,
             num_attention_heads=1,
             num_key_value_heads=1,
+            max_position_embeddings=4096,
             tie_word_embeddings=True,
         )
         for seed, checkpoint in enumerate((cls.model, cls.new_model)):
