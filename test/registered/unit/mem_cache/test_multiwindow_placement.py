@@ -10,9 +10,9 @@ import torch
 from sglang.srt.mem_cache.capacity import create_prefill_budget, reclaim_for_prealloc
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -42,7 +42,7 @@ def _build(*, state, lazy, draft_dim, device="cpu"):
                 store_dtype=torch.bfloat16,
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=12)},
+        lifetimes={"draft_swa": WindowLifetime(window=12)},
     )
     return build_unified_bundle(
         UnifiedGeometry(
@@ -146,7 +146,7 @@ class TestMultiwindowPlacement(unittest.TestCase):
                             store_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={"draft_swa": DraftBand(kind="window", window=12)},
+                    lifetimes={"draft_swa": WindowLifetime(window=12)},
                 )
                 allocator = build_unified_bundle(
                     UnifiedGeometry(
@@ -201,6 +201,7 @@ class TestMultiwindowPlacement(unittest.TestCase):
                     window_evictable_size=lambda component: 0,
                     supports_prefix_sharing=lambda: True,
                     window_checkpoint_interval=lambda: 0,
+                    window_reprefill_tail_tokens=lambda req=None: 0,
                     transfers_in_flight=lambda: False,
                     supports_mamba=lambda: True,
                     mamba_evictable_size=lambda: 0,
