@@ -127,7 +127,8 @@ def prepare_first_request_state(
     draft_parallel_layout: Optional[DraftParallelLayout],
 ) -> None:
     """Build what the first request otherwise creates lazily under CUDA graph persistence,
-    where LOAD runs no forward: the drafts' logits all-gather state and the lm_head GEMM."""
+    where LOAD runs no forward: the drafts' logits all-gather state, the lm_head GEMM and
+    the kernels of the model's eager prefill parts."""
     if not get_foundry_adapter().enabled:
         return
     from sglang.srt.layers.logits_processor import (
@@ -148,11 +149,30 @@ def prepare_first_request_state(
     num_gemms = prewarm_lm_head(model, dtype=dtype) + sum(
         prewarm_lm_head(runner.model, dtype=runner.dtype) for runner in draft_runners
     )
+    num_kernels = _prebuild_eager_prefill(model)
     # A gatherer resolved without being built fell back to NCCL (e.g. no multicast).
     log_info_on_rank0(
         logger,
         f"Prebuilt first-request state: {num_resolved} draft logits gatherers resolved "
-        f"({num_built} built), {num_gemms} lm_head GEMMs.",
+        f"({num_built} built), {num_gemms} lm_head GEMMs, "
+        f"{num_kernels} eager prefill kernels.",
+    )
+
+
+def _prebuild_eager_prefill(model: nn.Module) -> int:
+    # Only a Muse Spark model has imported its module; otherwise nothing to build.
+    muse_spark = sys.modules.get("sglang.srt.models.muse_spark")
+    if muse_spark is None:
+        return 0
+    return sum(
+        muse_spark.prebuild_eager_prefill(
+            layers=module.layers,
+            embed_tokens=module.embed_tokens,
+            embed_norm=module.embed_norm,
+            hopper_kernels=module.hopper_kernels,
+        )
+        for module in model.modules()
+        if isinstance(module, muse_spark.MuseSpark1xModel)
     )
 
 

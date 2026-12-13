@@ -519,6 +519,41 @@ class TestFoundryAdapter(CustomTestCase):
         finally:
             verify_sm90._FREQ.pop(theta, None)
 
+    def test_muse_spark_eager_prefill_kernels_are_built_before_serving(self):
+        """A restored start runs no eager prefill before its first request: the
+        extend attention module and the embedding norm's kernel are built in the
+        first-request step, on the Hopper path only."""
+        from sglang.kernels.ops.attention import muse_spark_extend_sm90 as extend_sm90
+        from sglang.srt.models import muse_spark
+
+        layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(_fused_attn=fused))
+            for fused in (True, True, False)
+        ]
+        embed_tokens = SimpleNamespace(weight=torch.zeros(2, 8))
+        embed_norm = mock.Mock(hidden_size=8)
+        for hopper, expected in ((False, 0), (True, 2)):
+            with self.subTest(hopper=hopper):
+                embed_norm.reset_mock()
+                with (
+                    mock.patch.object(torch.cuda, "current_device", return_value=0),
+                    mock.patch.object(extend_sm90, "prebuild") as prebuild,
+                ):
+                    built = muse_spark.prebuild_eager_prefill(
+                        layers=layers,
+                        embed_tokens=embed_tokens,
+                        embed_norm=embed_norm,
+                        hopper_kernels=hopper,
+                    )
+                self.assertEqual(built, expected)
+                if expected:
+                    prebuild.assert_called_once_with(torch.device("cuda", 0))
+                    (row,), _ = embed_norm.call_args
+                    self.assertEqual(tuple(row.shape), (1, 8))
+                else:
+                    prebuild.assert_not_called()
+                    embed_norm.assert_not_called()
+
 
 # (file, function, first, then): in the function's source, ``then`` follows ``first``.
 
