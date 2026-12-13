@@ -511,6 +511,23 @@ class MuseSpark1xBf16Experts(nn.Module):
         )
         return FlashinferCombineInput(combine_payload)
 
+    def finalize_deferred_output(
+        self,
+        deferred_output,
+        *,
+        num_tokens: int,
+        post_expert_norm: Optional[nn.Module],
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """The post-expert norm and top-k combine of the per-expert outputs
+        ``deferred_output``."""
+        return self._finalize_deferred_output(
+            deferred_output,
+            num_tokens=num_tokens,
+            post_expert_norm=post_expert_norm,
+            out_dtype=out_dtype,
+        )
+
     def _finalize_deferred_output(
         self,
         deferred_output,

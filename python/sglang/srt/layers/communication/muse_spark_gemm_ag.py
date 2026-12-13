@@ -75,7 +75,7 @@ def reserve_projection_workspace(n: int) -> None:
     tp_group = get_parallel().tp_group
     # Only the shapes gemm_ag_supported routes past the small-projection bound.
     if (
-        get_parallel().tp_size in (4, 8)
+        get_parallel().tp_size in (4, 8, 16)
         and n in (4096, 8192)
         and is_multicast_supported(tp_group.cpu_group, tp_group.device)
     ):

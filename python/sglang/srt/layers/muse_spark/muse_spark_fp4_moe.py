@@ -296,6 +296,11 @@ class MuseSpark1xFp4Experts(nn.Module):
         """
         relocate_local_expert_parameters(self, stacks)
 
+    def pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
+        """``pre_expert_norm``'s effective weight in BF16, as the fused norm + FP4
+        quantization reads it."""
+        return self._pre_norm_weight(pre_expert_norm)
+
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
         cached = getattr(self, "_pre_norm_weight_cache", (None, None))
@@ -370,6 +375,25 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=torch.bfloat16,
         )
         return FlashinferCombineInput(combine_payload)
+
+    def finalize_deferred_output(
+        self,
+        deferred_output,
+        *,
+        num_tokens: int,
+        post_expert_norm: Optional[nn.Module],
+        out_dtype: torch.dtype,
+        ar_workspace: FinalizePushWorkspace | None = None,
+    ) -> torch.Tensor:
+        """The post-expert norm and top-k combine of the per-expert outputs
+        ``deferred_output``, fused with the TP all-reduce when ``ar_workspace``."""
+        return self._finalize_deferred_output(
+            deferred_output,
+            num_tokens=num_tokens,
+            post_expert_norm=post_expert_norm,
+            out_dtype=out_dtype,
+            ar_workspace=ar_workspace,
+        )
 
     def _finalize_deferred_output(
         self,
