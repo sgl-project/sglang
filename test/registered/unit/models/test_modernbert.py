@@ -560,6 +560,43 @@ class TestModernBertRopeOverride(_LayerParityCase):
             with self.assertRaisesRegex(ValueError, "full_attention.*rope_type"):
                 ModernBertModel(model_config.hf_config)
 
+    def test_a_type_switch_drops_the_previous_types_fields(self):
+        """Naming a new rope_type drops the YaRN fields and the model builds."""
+        yarn = {
+            "rope_type": "yarn",
+            "factor": 2.0,
+            "rope_theta": 160000.0,
+            "original_max_position_embeddings": 64,
+        }
+        config = _config(
+            rope_parameters={
+                "full_attention": dict(yarn),
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            }
+        )
+        config.architectures = ["ModernBertForMaskedLM"]
+        with tempfile.TemporaryDirectory() as model_path:
+            config.save_pretrained(model_path)
+            override = {
+                "rope_parameters": {
+                    "full_attention": {
+                        "rope_type": "default",
+                        "rope_theta": 160000.0,
+                    }
+                }
+            }
+            model_config = ModelConfig(
+                model_path, model_override_args=json.dumps(override)
+            )
+            self.assertEqual(
+                model_config.hf_config.rope_parameters["full_attention"],
+                {"rope_type": "default", "rope_theta": 160000.0},
+            )
+            model = ModernBertModel(model_config.hf_config)
+            self.assertEqual(
+                float(model.encoder.layers[0].attention.rotary_emb.base), 160000.0
+            )
+
 
 class TestModernBertContextLength(_LayerParityCase):
     """A longer resolved context reaches the layer's rope table."""

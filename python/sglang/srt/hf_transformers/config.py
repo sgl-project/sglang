@@ -161,12 +161,15 @@ def _apply_gemma4_attention_overrides(config):
 
 
 def _modernbert_rope_override(current: dict, override: dict) -> dict:
-    """Merge a ModernBERT rope override into the checkpoint's per-kind dicts.
+    """Apply a ModernBERT rope override to the checkpoint's per-kind dicts.
 
     Both `rope_parameters` and the legacy `rope_scaling` name a dict per layer
-    kind, and the flat merge would replace a kind's whole dict and drop the
-    rope_type the checkpoint carries. A flat override names no kind, so it keeps
-    the flat merge, which transformers' own field check refuses.
+    kind, and a flat merge would replace a kind's whole dict and drop the
+    rope_type the checkpoint carries. An override that names a type replaces
+    that kind's dict, so switching a kind away from YaRN drops the fields the
+    old type left; one that names only a theta is merged into the kind's dict. A
+    flat override names no kind, so it keeps the flat merge, which transformers'
+    own field check refuses.
     """
     if not set(override) <= {"full_attention", "sliding_attention"} or not all(
         isinstance(params, dict) for params in override.values()
@@ -174,7 +177,10 @@ def _modernbert_rope_override(current: dict, override: dict) -> dict:
         return override
     merged = dict(current)
     for kind, params in override.items():
-        merged[kind] = {**current.get(kind, {}), **params}
+        if "rope_type" in params or "type" in params:
+            merged[kind] = dict(params)
+        else:
+            merged[kind] = {**current.get(kind, {}), **params}
     return merged
 
 
