@@ -654,6 +654,16 @@ class Envs:
     # right after the verify graph; the commit takes the projected rows. Same kernels,
     # same inputs: bit-identical.
     SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP = EnvBool(False)
+    # The commit-projection side stream of SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP
+    # on a CUDA green context of SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS SMs. The replicated
+    # fc GEMM (~110 us on GB300, HBM-bound) otherwise holds every SM, so the eager accept
+    # chain on the main stream starts only after it. On fewer SMs the fc runs longer but
+    # next to the chain; the SM count trades the two (GB300 TP8 c1: 24 SMs -50.7 us per
+    # step, 64 SMs ~0, 16 SMs worse). Retune per GPU. Same kernel, same grid, same inputs
+    # on fewer SMs: bit-identical. Read per step; falls back to the plain side stream
+    # when a green context cannot be created.
+    SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
+    SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)

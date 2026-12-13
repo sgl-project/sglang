@@ -185,6 +185,9 @@ class TargetVerifyExecutor:
         # rows the side stream computed for this step's eager commit.
         self._pending_commit_hidden: Optional[torch.Tensor] = None
         self._num_commit_hidden_overlapped = 0
+        # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
+        # creating it failed).
+        self._commit_proj_green_stream = None
 
     @in_draft_model_scope
     def begin_commit_projection(
@@ -260,7 +263,7 @@ class TargetVerifyExecutor:
         # (prefill commits) would have no ordering against that build.
         model._fused_kv_write_bundle(pool)
         model._stacked_ctx_kv_params()
-        side = self._commit_side_stream(hidden.device)
+        side = self._commit_side_stream(hidden.device, allow_green=False)
         side.wait_stream(main)
         with torch.cuda.stream(side), torch.inference_mode():
             kv = model.precompute_ctx_kv(
@@ -338,10 +341,43 @@ class TargetVerifyExecutor:
                 "OVERLAP, first step)."
             )
 
-    def _commit_side_stream(self, device: torch.device) -> torch.cuda.Stream:
-        """The commit projection's side stream (and its done event)."""
+    def _commit_side_stream(
+        self, device: torch.device, allow_green: bool = True
+    ) -> torch.cuda.Stream:
+        """The commit projection's side stream (and its done event): the plain stream, or
+        with SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN a stream of a CUDA green context of
+        SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS SMs. The main stream still sees every SM.
+        allow_green=False (the precompute_ctx_kv path, whose K/V, norm and RoPE kernels
+        were not validated on a green-context stream) keeps the plain stream."""
         if self._commit_proj_done is None:
             self._commit_proj_done = torch.cuda.Event()
+        if allow_green and envs.SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN.get():
+            if self._commit_proj_green_stream is None:
+                sms = int(envs.SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS.get())
+                try:
+                    from torch.cuda.green_contexts import GreenContext
+
+                    self._commit_proj_green_ctx = GreenContext(
+                        num_sms=sms, device_id=device.index
+                    )
+                    self._commit_proj_green_stream = (
+                        self._commit_proj_green_ctx.Stream()
+                    )
+                    logger.info(
+                        "DSpark commit projection side stream on a green context of %d "
+                        "SMs (SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN).",
+                        sms,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    self._commit_proj_green_stream = False
+                    logger.warning(
+                        "SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: no green context of %d SMs "
+                        "(%s); the plain side stream is used.",
+                        sms,
+                        e,
+                    )
+            if self._commit_proj_green_stream is not False:
+                return self._commit_proj_green_stream
         if self._commit_proj_stream is None:
             self._commit_proj_stream = torch.cuda.Stream(device=device)
         return self._commit_proj_stream
