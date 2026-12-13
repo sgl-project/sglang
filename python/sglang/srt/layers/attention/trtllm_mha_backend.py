@@ -305,6 +305,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
     _swa_tg_spec: str = ""
     _prims_ts_padded_rows: bool = False
+    # SGLANG_OPT_BQV_VERIFY: (kernel module, KV heads per rank) when on (_init_bqv).
+    _bqv: Optional[tuple] = None
+    _bqv_served: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -608,6 +611,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS.get()
         )
         self._prims_ts = self._init_prims_ts(model_runner)
+        self._bqv = self._init_bqv(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
         """KV cache dtype of ``layer``'s sub-pool: the window sub-pool's
@@ -1005,6 +1009,128 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             + (f"; early PDL release: {early_mode}" if early_mode else "")
         )
         return prims_ts
+
+    def _bf16q_fp8kv_k_only(self) -> bool:
+        """Whether BF16 Q over FP8 K/V runs with k_only semantics (P E4M3 x V E4M3), the
+        only transform the bqv kernel implements: SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM of the
+        BF16-Q attention policy (``_bf16q_fp8kv_transform``, default k_only)."""
+        return getattr(self, "_bf16q_fp8kv_transform", "k_only") == "k_only"
+
+    def _init_bqv(self, model_runner: ModelRunner):
+        """SGLANG_OPT_BQV_VERIFY: (kernel module, KV heads per rank) for the target
+        runner's global-layer verify, or None (off / not applicable)."""
+        if not envs.SGLANG_OPT_BQV_VERIFY.get() or self.is_draft_runner:
+            return None
+        cc = tuple(torch.cuda.get_device_capability(self.device))
+        config = model_runner.model_config
+        attn_tp_size = get_parallel().attn_tp_size
+        kv_heads = config.get_num_kv_heads(attn_tp_size)
+        why = None
+        if cc not in ((10, 0), (10, 3), (10, 7)):
+            why = f"compute capability {cc}"
+        elif self.data_type != torch.float8_e4m3fn:
+            why = f"global-layer KV cache {self.data_type}"
+        elif self.q_data_type != torch.bfloat16:
+            why = "attention query is not BF16"
+        elif not self._bf16q_fp8kv_k_only():
+            why = "SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM is not k_only (the kernel's P is E4M3)"
+        elif self.page_size != 64 or config.head_dim != 128 or kv_heads not in (1, 2):
+            why = f"page {self.page_size}, head dim {config.head_dim}, {kv_heads} KV heads"
+        elif config.num_attention_heads // attn_tp_size != 8 * kv_heads:
+            why = "the kernel needs 8 q heads per KV head"
+        if why is not None:
+            logger.warning("SGLANG_OPT_BQV_VERIFY ignored: %s.", why)
+            return None
+        from sglang.srt.layers.attention.bf16q_fp8kv_verify import verify_attention
+
+        logger.info(
+            "SGLANG_OPT_BQV_VERIFY: global-layer target verify on the bqv BF16-Q x FP8-KV "
+            "kernel (k_only: P E4M3 x V E4M3, batches all, %d KV heads per rank).",
+            kv_heads,
+        )
+        return verify_attention, kv_heads
+
+    def _bqv_precompile(self, q_tokens: int) -> None:
+        """Compile the bqv variants a target-verify graph of width q_tokens can launch
+        (one work item, several, many) before CUDA graph capture."""
+        mod, kv_heads = self._bqv
+        if not 1 <= q_tokens <= mod.MAX_QT:
+            return
+        for reqs in sorted({1, 2, -(-mod.MERGE_ROWS_MIN_ITEMS // kv_heads)}):
+            mod.compile_verify(q_tokens, reqs, kv_heads)
+
+    def _run_bqv_verify(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        layer: RadixAttention,
+        bmm1_scale,
+        bmm2_scale,
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_OPT_BQV_VERIFY: a global layer's fixed-q-len target verify with BF16 Q
+        over FP8 K/V on the bqv kernel, [tokens, q heads * dim] BF16. None: not covered
+        (the caller's verify path runs)."""
+        metadata = self.forward_metadata
+        if (
+            metadata.is_ragged_verify
+            or layer.attn_type != AttentionType.DECODER
+            or layer.sliding_window_size >= 0
+            or q.dtype != torch.bfloat16
+            or k_cache.dtype != torch.float8_e4m3fn
+            or not isinstance(bmm1_scale, float)
+            or not isinstance(bmm2_scale, float)
+        ):
+            return None
+        mod, _ = self._bqv
+        seq_lens = metadata.cache_seqlens_int32
+        bs = seq_lens.shape[0]
+        q2 = q.reshape(-1, layer.tp_q_head_num * layer.head_dim)
+        # bqv derives the verify width from rows // bs. Serve only when that is the
+        # metadata's width: an eager verify Q may carry MLP-sync pad rows (rows > bs *
+        # q_len), and below attn_tp requests rows // bs would overstate q_len and shift
+        # the causal window.
+        q_len = metadata.max_seq_len_q
+        try:
+            k4 = mod.paged_view(k_cache, layer.tp_k_head_num)
+            v4 = mod.paged_view(v_cache, layer.tp_v_head_num)
+            why = (
+                mod.unsupported(k4, v4, q_len, layer.tp_q_head_num, bs)
+                if q2.shape[0] == bs * q_len
+                else f"{q2.shape[0]} verify tokens for {bs} requests x q_len {q_len}"
+            )
+        except ValueError as e:
+            why = str(e)
+        if why is None and page_table.stride(-1) != 1:
+            why = "page table rows not contiguous"
+        if why is not None:
+            logger.warning_once("SGLANG_OPT_BQV_VERIFY: call not covered (%s).", why)
+            return None
+        if not q2.is_contiguous() or q2.data_ptr() % 32:
+            q2 = q2.clone(memory_format=torch.contiguous_format)
+        out = torch.empty_like(q2)
+        if not self._bqv_served:
+            self._bqv_served = True
+            logger.info(
+                "SGLANG_OPT_BQV_VERIFY: serving global-layer target verify (first call: "
+                "%d requests x %d tokens, %d KV heads, k_only).",
+                bs,
+                q2.shape[0] // bs,
+                layer.tp_k_head_num,
+            )
+        # Scale = q * k descale * layer scaling (bmm1), output scale = v descale (bmm2).
+        return mod.vs_verify_attn(
+            q2,
+            k4,
+            v4,
+            page_table[:bs],
+            seq_lens,
+            out,
+            bmm1_scale,
+            1.0,
+            bmm2_scale,
+        )
 
     def _init_full_attn_kv_splits(self, *, v_head_dim: int) -> None:
         self._full_attn_kv_split_min_bs = max(
@@ -1569,6 +1695,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ),
                 "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
             }
+            if self._bqv is not None:
+                # The graph width (max_num_tokens // max_bs) is this runner's verify q_len.
+                for q_len in {
+                    max_num_tokens // max_bs,
+                    self.speculative_num_draft_tokens,
+                }:
+                    self._bqv_precompile(q_len or 0)
         if self._prims_ts is not None:
             # One zeroed scratch for every per-batch plan (they run on one
             # stream); an eager batch above max_bs plans its own. The graph
@@ -2884,6 +3017,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # sets ``o`` here, ahead of Prims-TS and trtllm-gen.
         o = None
         if (
+            self._bqv is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and not uses_native_fp4
+            and attention_sink is None
+        ):
+            # SGLANG_OPT_BQV_VERIFY: BF16-Q global-layer verify on the bqv kernel.
+            o = self._run_bqv_verify(
+                q, k_cache, v_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+        if (
             o is None
             and uses_decode_kernel
             and self._prims_ts is not None
@@ -2896,7 +3039,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
 
         if o is not None:
-            pass  # Prims-TS served this verify call
+            pass  # bqv or Prims-TS served this verify call
         elif uses_decode_kernel:
             if (
                 forward_batch.forward_mode.is_target_verify()

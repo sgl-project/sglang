@@ -1781,6 +1781,13 @@ class Envs:
     # ruling of 12-11) or "separate_kv" (FlashInfer's own default: K and V converted to
     # BF16 in SMEM, BF16 P).
     SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM = EnvStr("k_only")
+    # bqv: trtllm_mha target verify of the global (FP8 K/V) layers with BF16 Q on the
+    # CuTe DSL kernel in layers/attention/bf16q_fp8kv_verify (vLLM-derived; SM100/103/107,
+    # 64-token pages, 128-dim heads, 8 q heads per KV head, 1-2 KV heads per rank, verify
+    # width <= 10, B <= 256). k_only semantics (SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM=k_only):
+    # BF16 Q x BF16-widened K, P E4M3 x V E4M3 (tcgen05 kind::f8f6f4), FP32 accumulation
+    # and split partials, Q never converted. Any call it does not cover runs as before.
+    SGLANG_OPT_BQV_VERIFY = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
