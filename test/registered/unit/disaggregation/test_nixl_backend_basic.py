@@ -29,7 +29,6 @@ from sglang.srt.disaggregation.nixl.buffers import (
 from sglang.srt.disaggregation.nixl.conn import (
     _KV_LAYOUT,
     _STATE_LAYOUT,
-    GUARD,
     NixlKVManager,
     num_kv_slots,
 )

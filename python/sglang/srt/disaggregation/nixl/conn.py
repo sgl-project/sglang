@@ -2180,15 +2180,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self.get_mla_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
                 )
                 mapped_dst_lens = None
+                allow_dst = allows_dst_elision(
+                    state_type,
+                    is_mla_backend=self.is_mla_backend,
+                    is_hybrid_mla_backend=self.is_hybrid_mla_backend,
+                )
                 if dst_item_lens is not None:
                     _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
                         item_lens, dst_item_lens, state_type
                     )
-                    if allows_dst_elision(
-                        state_type,
-                        is_mla_backend=self.is_mla_backend,
-                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
-                    ):
+                    if allow_dst:
                         for i in range(layers_current_pp_stage):
                             if is_elided_entry(item_lens[i], mapped_dst_lens, i):
                                 continue
@@ -2209,7 +2210,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         item_lens[layer_id],
                         mapped_dst_lens,
                         layer_id,
-                        allow_dst_elision=state_type == StateType.DSA,
+                        allow_dst_elision=allow_dst,
                     )
                 ]
         else:
