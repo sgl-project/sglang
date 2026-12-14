@@ -40,12 +40,16 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
+    dp_reduce_scatter_tensor,
     dp_scatter,
+    get_dp_global_num_tokens,
     get_global_dp_buffer,
     get_local_dp_buffer,
     is_dp_attention_enabled,
+    is_dp_max_padding,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -517,11 +521,19 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
+        # Under attention DP, gather only the routed input and reduce-scatter the
+        # routed latent back; fc2 and the shared expert then run on each rank's own
+        # rows (the shared expert shards over the attention TP group).
+        self.dp_reduce_scatter = (
+            get_parallel().attn_dp_size > 1
+            and envs.SGLANG_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER.get()
+        )
         self.shared_experts = NemotronShortcutMLP(
             config,
             intermediate_size=config.moe_shared_expert_intermediate_size,
             quant_config=quant_config,
             prefix=add_prefix("shared_experts", prefix),
+            parallel_group="attn_tp" if self.dp_reduce_scatter else None,
         )
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = get_parallel().tp_size > 1
@@ -537,6 +549,10 @@ class NemotronShortcutMoE(nn.Module):
     ) -> torch.Tensor:
         if not self.gather_tokens:
             return self._forward(routed_input, shared_input)
+        if self.dp_reduce_scatter:
+            return self._forward_dp_reduce_scatter(
+                routed_input, shared_input, forward_batch
+            )
         same_input = shared_input is routed_input
         routed_input = _gather_dp_tokens(routed_input, forward_batch)
         shared_input = (
@@ -549,20 +565,69 @@ class NemotronShortcutMoE(nn.Module):
         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
         return local
 
-    def _forward(
-        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+    def _forward_dp_reduce_scatter(
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        """One gather (routed input) and one reduce-scatter (latent) per block."""
+        rows = routed_input.shape[0]
+        global_input = _gather_dp_tokens(routed_input, forward_batch)
+        partial = self._routed_latent(global_input)
+        local = get_local_dp_buffer(
+            get_parallel().tp_group, hidden_size=partial.shape[-1]
+        )
+        _reduce_scatter_dp_latent(local, partial, forward_batch)
+        if rows == 0:  # idle DP rank: joined the collectives, nothing to compute
+            return routed_input.new_empty((0, routed_input.shape[-1]))
+        out, _ = self.fc2_latent_proj(self.fc2_norm(local[:rows]))
+        return out + self.shared_experts(shared_input)
+
+    def _routed_latent(self, routed_input: torch.Tensor) -> torch.Tensor:
+        """This rank's partial latent sum over its experts, before the TP reduce."""
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         router_logits = torch.mm(
             routed_input, self.gate.weight.t(), out_dtype=torch.float32
         )
         topk_output = self.topk(routed_input, router_logits)
         latent, _ = self.fc1_latent_proj(routed_input)
-        routed = self.experts(latent, topk_output)
+        return self.experts(latent, topk_output)
+
+    def _forward(
+        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+    ) -> torch.Tensor:
+        routed = self._routed_latent(routed_input)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
         return out + self.shared_experts(shared_input)
+
+
+def _reduce_scatter_dp_latent(
+    local: torch.Tensor, partial: torch.Tensor, forward_batch: ForwardBatch
+) -> None:
+    """Sum the partial latent over the TP group and hand each DP rank its rows.
+
+    The gathered buffer holds the ranks' rows back to back (SUM_LEN) or in equal
+    padded slots (MAX_LEN); an equal split only fits the second, or a SUM_LEN
+    batch whose ranks all have the same row count. Otherwise the split follows
+    the per-rank counts. Idle ranks (0 rows) join the collective all the same.
+    """
+    parallel = get_parallel()
+    sizes = get_dp_global_num_tokens()
+    if is_dp_max_padding() or (parallel.attn_tp_size == 1 and len(set(sizes)) == 1):
+        dp_reduce_scatter_tensor(local, partial)
+    elif parallel.attn_tp_size == 1:
+        parallel.tp_group.reduce_scatterv(
+            partial, output=local[: sizes[parallel.attn_dp_rank]], sizes=sizes
+        )
+    else:  # a DP shard spans several TP ranks: reduce fully, then take our slot
+        dp_scatter(
+            local_tokens=local,
+            global_tokens=parallel.tp_group.all_reduce(partial),
+            forward_batch=forward_batch,
+        )
 
 
 def _gather_dp_tokens(
