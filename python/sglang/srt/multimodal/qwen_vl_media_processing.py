@@ -15,7 +15,6 @@ from sglang.srt.multimodal.serving_preprocessing import (
 from sglang.srt.multimodal.serving_preprocessing import (
     retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
 )
-from sglang.srt.utils import is_cpu
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -282,8 +281,6 @@ def preprocess_video_sync(
         retry_on_cpu_after_gpu_oom,
         interpolation=InterpolationMode.BILINEAR,
     )
-    if not is_cpu() and video.device.type == "cpu":
-        video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,
         "duration": total_frames / video_fps,
