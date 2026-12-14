@@ -153,6 +153,9 @@ class Qwen4ExpConfig(PretrainedConfig):
             and "num_hidden_layers" in kwargs
             else {}
         )
+        if text_kwargs and rope_parameters is not None:
+            # The explicit argument is absent from kwargs for flat checkpoints.
+            text_kwargs["rope_parameters"] = rope_parameters
         if isinstance(vision_config, dict):
             self.vision_config = self.sub_configs["vision_config"](**vision_config)
         elif vision_config is None:
