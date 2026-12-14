@@ -155,10 +155,22 @@ try:
 except Exception:
     _is_gfx1250 = False
 
-if _use_aiter and _is_gfx1250:
-    from aiter.ops.triton.gemm.basic.gemm_a16w16 import (
-        gemm_a16w16_ as _aiter_gemm_a16w16,
-    )
+_aiter_gemm_a16w16 = None
+_aiter_gemm_a16w16_checked = False
+
+
+def _get_aiter_gemm_a16w16():
+    global _aiter_gemm_a16w16, _aiter_gemm_a16w16_checked
+    if not _aiter_gemm_a16w16_checked:
+        _aiter_gemm_a16w16_checked = True
+        try:
+            from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16_ as _fn
+
+            _aiter_gemm_a16w16 = _fn
+        except Exception:
+            _aiter_gemm_a16w16 = None
+    return _aiter_gemm_a16w16
+
 
 # gfx1250 BF16 GEMMs with the hipBLASLt / rocBLAS solution torch TunableOp picked for them, a row only where it beat
 # the default heuristic: the SP prefill shard widths (QKV+gate, O, unpooler) and the _GFX1250_HIPBLASLT_ROWS widths
@@ -173,16 +185,20 @@ _GFX1250_TUNABLEOP_CSV = os.path.normpath(
         "gfx1250_gemm_tunableop.csv",
     )
 )
+_GFX1250_TUNABLEOP_LOADED = False
 
 
 @contextlib.contextmanager
 def gfx1250_tuned_gemms():
     """TunableOp lookups in _GFX1250_TUNABLEOP_CSV for the GEMMs launched inside; restores the enclosing state."""
+    global _GFX1250_TUNABLEOP_LOADED
     tunable = torch.cuda.tunable
-    if tunable.get_filename() != _GFX1250_TUNABLEOP_CSV:
-        tunable.tuning_enable(False)
-        tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
-        tunable.read_file(_GFX1250_TUNABLEOP_CSV)
+    if not _GFX1250_TUNABLEOP_LOADED:
+        _GFX1250_TUNABLEOP_LOADED = True
+        if not os.environ.get("PYTORCH_TUNABLEOP_FILENAME"):
+            tunable.tuning_enable(False)
+            tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
+            tunable.read_file(_GFX1250_TUNABLEOP_CSV)
     enabled = tunable.is_enabled()
     tunable.enable(True)
     try:
@@ -1176,7 +1192,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tlx_gemm.mm_supported(x, layer.weight)
         ):
             return tlx_gemm.linear(x, layer.weight)
-        if _use_aiter and _is_gfx1250:
+        if (
+            _use_aiter
+            and _is_gfx1250
+            and not _skip_aiter_unquant
+            and not is_batch_invariant_mode_enabled()
+            and type(layer.weight.data) is torch.Tensor
+        ):
             gluon = _GFX1250_GLUON_A16W16.get(tuple(layer.weight.shape))
             if (
                 gluon is not None
@@ -1187,9 +1209,15 @@ class UnquantizedLinearMethod(LinearMethodBase):
             ):
                 config = next((c for rows, c in gluon if x.shape[0] in rows), None)
                 if config is not None:
-                    return _aiter_gemm_a16w16(
-                        x, layer.weight, dtype=x.dtype, config=config, backend="gluon"
-                    )
+                    fn = _get_aiter_gemm_a16w16()
+                    if fn is not None:
+                        return fn(
+                            x,
+                            layer.weight,
+                            dtype=x.dtype,
+                            config=config,
+                            backend="gluon",
+                        )
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None

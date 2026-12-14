@@ -441,6 +441,7 @@ def _muse_verify_attention(
         fly_splits = 16 if num_seqs <= 8 else (8 if num_seqs <= 16 else 4)
         if (
             sliding_window == 0
+            and "full_v2" in kernels
             and "full_v2_fp8" in kernels
             and num_seqs <= 32
             and muse_verify_fly_gfx1250 is not None

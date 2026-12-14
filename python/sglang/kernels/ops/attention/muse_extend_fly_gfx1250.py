@@ -2839,7 +2839,7 @@ def _pick_one_kv_tile(max_seqlen_k, qk_hdim, v_hdim, kv_dtype_str):
     return int(max_seqlen_k) <= n_block
 
 
-@functools.cache
+@functools.lru_cache(maxsize=256)
 def _pick_thd_num_q_tiles(
     nheads_k, batch, max_seqlen_q, gqa_ratio, qk_hdim, v_hdim, q_dtype_str, kv_dtype_str
 ):

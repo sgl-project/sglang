@@ -42,7 +42,16 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
 )
 from sglang.kernels.ops.gemm.router_gemm_fp32 import _router_partial_kernel
 from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
-from sglang.srt.rocm_muse_spark.sequence_parallel import _side_words
+
+
+@triton.jit
+def _side_words(w):
+    # 32-bit words -> two words of 16-bit 0x01XX halves, one byte each: no pushed word is zero (the Lamport marker)
+    b0, b1, b2, b3 = w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, (w >> 24) & 0xFF
+    return (
+        tl.reshape(tl.join(b0 | (b1 << 16), b2 | (b3 << 16)), (2 * w.shape[0],))
+        | 0x01000100
+    )
 
 
 @triton.jit

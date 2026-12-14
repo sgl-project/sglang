@@ -60,10 +60,13 @@ def _tile(
     FP8_DOT: tl.constexpr,
 ):
     d = tl.max_contiguous(tl.multiple_of(tl.arange(0, D), 16), D)
-    if MASKED:
+    if MASKED or PAGE > TILE:
         kpos = j * TILE + tl.arange(0, TILE)
-        live = (kpos < seq_len) & (kpos >= lo)
-        page = tl.load(bt + kpos // PAGE, mask=live, other=0).to(tl.int64)
+        if MASKED:
+            live = (kpos < seq_len) & (kpos >= lo)
+            page = tl.load(bt + kpos // PAGE, mask=live, other=0).to(tl.int64)
+        else:
+            page = tl.load(bt + kpos // PAGE).to(tl.int64)
         off = kpos % PAGE
     else:
         NP: tl.constexpr = TILE // PAGE
@@ -536,6 +539,8 @@ try:
                 _async_copy.wait_group(1)
             else:
                 _async_copy.wait_group(0)
+            # Cross-warp barrier: wait_group only synchronizes the issuing warp's copies.
+            _gl.barrier()
 
             k_cur = k_buf.index(cur).permute([1, 0]).load(layout=k_layout)
             qk = _gl.amd.cdna5.wmma(
@@ -557,6 +562,8 @@ try:
             p_fp8 = _gl.convert_layout(p_f32.to(_gl.float8e4nv), p_layout)
             v_cur = v_buf.index(cur).load(layout=v_layout)
             acc = _gl.amd.cdna5.wmma(p_fp8, v_cur, acc)
+            # Ensure all warps finish reading `cur` before the next iteration refills it as `nxt`.
+            _gl.barrier()
 
         o = acc * (_gl.load(VD) / l_i)[:, None]
         o_gmem = _gl.convert_layout(o.to(OUT.dtype.element_ty), gmem_layout)
@@ -590,9 +597,6 @@ def muse_extend_attention_gfx1250(
 ):
     """Same contract as muse_extend_gluon.muse_extend_attention: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q``
     and the paged FP8 cache; ``window`` > 0 = sliding (key visible when q - window < key <= q)."""
-    cfg = dict(
-        CONFIG, **(CONFIG_WINDOW if window and window > 0 else {}), **(cfg or {})
-    )
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
@@ -636,6 +640,9 @@ def muse_extend_attention_gfx1250(
             waves_per_eu=2,
         )
         return out
+    cfg = dict(
+        CONFIG, **(CONFIG_WINDOW if window and window > 0 else {}), **(cfg or {})
+    )
     bq = cfg["BLOCK_Q"]
     _muse_extend_gfx1250_kernel[(hk, n // bq + bs)](
         out,

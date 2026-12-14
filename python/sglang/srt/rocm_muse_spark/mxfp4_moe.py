@@ -328,36 +328,37 @@ def _install_gfx1250_gather_hook():
             else None
         )
 
+    # Private aiter hook names verified against aiter 58b43527.
     # A deferred dispatch (sequence_parallel.RoutedDispatch) launches nothing for aiter's EP route: the LUT, route
     # and psum calls hand back the buffers dispatch_routed_mx fills in the input scatter, which aiter runs after them
     # and before anything reads them.
-    def build_g2l_lut(expert_mask, E, device, nvt=None, topk=None):
+    def build_g2l_lut(expert_mask, E, device, nvt=None, topk=None, **kw):
         d = _deferred()
         if d is None:
-            return orig_lut(expert_mask, E, device, nvt=nvt, topk=topk)
+            return orig_lut(expert_mask, E, device, nvt=nvt, topk=topk, **kw)
         return d.ids, None, nvt
 
     def topids_to_rows(topk_ids, E, max_m, **kw):
         d = _deferred()
-        if (
-            d is None
-            or kw.get("ep_rowmap") is not None
-            or kw.get("expert_mask") is not None
-        ):
+        if d is None:
             return orig_route(topk_ids, E, max_m, **kw)
+        if kw.get("ep_rowmap") is not None or kw.get("expert_mask") is not None:
+            raise RuntimeError(
+                "Deferred gfx1250 routed dispatch does not support ep_rowmap or direct expert_mask"
+            )
         d.t2r = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         d.masked = torch.empty(E, dtype=torch.int32, device=topk_ids.device)
         return d.masked, d.t2r
 
     def psum_remap(masked_m, topids_to_rows, experts, route_max_m, tile_m, **kw):
         d = _deferred()
-        if (
-            d is None
-            or masked_m is not d.masked
-            or kw.get("ep_scatter_params") is not None
-        ):
+        if d is None:
             return orig_psum(
                 masked_m, topids_to_rows, experts, route_max_m, tile_m, **kw
+            )
+        if masked_m is not d.masked or kw.get("ep_scatter_params") is not None:
+            raise RuntimeError(
+                "Deferred gfx1250 routed dispatch hit unexpected psum_remap fallback"
             )
         d.starts = torch.empty_like(d.masked)
         d.psum = torch.empty_like(d.masked)

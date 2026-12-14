@@ -769,19 +769,26 @@ def local_routed_dispatch(
     """``routed_mx`` for ``mxfp4_moe.run_gfx1250_a8w4`` from this rank's own packed rows (``pack_routed_mx`` of
     the expert input with int32 ids / fp32 weights): dispatch_routed_mx routes and scatters them, rewriting
     ``topk_ids`` / ``topk_scores`` with their own values."""
+    k = 4096
+    topk = topk_ids.shape[1]
+    assert topk == 8, f"expected topk=8, got {topk}"
+    expected_w = k // 4 + k // 128 + 8 * topk
+    assert packed.dim() == 2 and packed.shape[1] == expected_w, (
+        f"expected packed shape [rows, {expected_w}], got {tuple(packed.shape)}"
+    )
     d = RoutedDispatch(
         packed,
-        4096,
+        k,
         topk_ids,
         topk_scores,
         packed.shape[0],
-        8,
-        8,
+        topk,
+        topk,
         local_start,
         num_local,
         None,
     )
-    return packed, 8, 8, d
+    return packed, topk, topk, d
 
 
 def dispatch_routed_mx(
