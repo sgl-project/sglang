@@ -324,6 +324,9 @@ void _float8_linear_impl(
   const at::Float8_e4m3fn* b_ptr = weight.data_ptr<at::Float8_e4m3fn>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
   out_dtype* c_ptr = output.data_ptr<out_dtype>();
+  if (bias.has_value()) {
+    TORCH_CHECK(bias.value().dim() == 1 && bias.value().numel() == N, "Float8 linear: bias must have shape [N]");
+  }
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
 
   int64_t block_size = block_m * block_n;
