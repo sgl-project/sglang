@@ -114,7 +114,6 @@ PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 
 def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
-    """Return ``(has_standalone_q_proj, has_standalone_kv_a)`` by checking the model."""
     if base_model is None:
         return False, False
     has_q_proj = has_qkv_proj = False
@@ -152,12 +151,10 @@ def resolve_regex_target_modules(
     targets_routed_moe = False
 
     def _matches(mod_name: str) -> bool:
-        if regex.fullmatch(mod_name) is not None or regex.search(mod_name) is not None:
+        if regex.search(mod_name) is not None:
             return True
         if mod_name.startswith("language_model."):
-            stripped = mod_name[len("language_model.") :]
-            if regex.fullmatch(stripped) is not None or regex.search(stripped) is not None:
-                return True
+            return regex.search(mod_name[len("language_model.") :]) is not None
         return False
 
     for name, module in base_model.named_modules():
@@ -174,7 +171,8 @@ def resolve_regex_target_modules(
             continue
         leaf = name.rsplit(".", 1)[-1]
         if _matches(name):
-            matched_raw.add(".".join(name.split(".")[-2:]) if ".".join(name.split(".")[-2:]) in PRESERVED_LORA_TARGET_NAMES else leaf)
+            qualified = ".".join(name.split(".")[-2:])
+            matched_raw.add(qualified if qualified in PRESERVED_LORA_TARGET_NAMES else leaf)
         elif leaf == "gate_up_proj":
             prefix = name.rsplit(".", 1)[0]
             for virtual in ("gate_proj", "up_proj"):

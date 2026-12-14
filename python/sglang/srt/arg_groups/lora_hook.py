@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -202,8 +203,6 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
 
 
 def _regex_matches_routed_experts(pattern: str) -> bool:
-    import re
-
     try:
         rx = re.compile(pattern)
     except re.error:
@@ -220,17 +219,16 @@ def _regex_matches_routed_experts(pattern: str) -> bool:
 
 
 def _targets_routed_experts(cfg: Any) -> bool:
-    if cfg.lora_target_modules:
-        target = cfg.lora_target_modules
-        if isinstance(target, str) and target not in ("all", "all-linear"):
-            return _regex_matches_routed_experts(target)
-        names = get_normalized_target_modules(target)
-        return "all" in names or {"gate_up_proj", "down_proj"} <= names
-
+    targets = (
+        [cfg.lora_target_modules]
+        if cfg.lora_target_modules
+        else [
+            load_adapter_config(path).get("target_modules") or []
+            for path in _adapter_paths(cfg.lora_paths)
+        ]
+    )
     names: set[str] = set()
-    for path in _adapter_paths(cfg.lora_paths):
-        # The LoRA manager reports an adapter without a target list.
-        target = load_adapter_config(path).get("target_modules") or []
+    for target in targets:
         if isinstance(target, str) and target not in ("all", "all-linear"):
             if _regex_matches_routed_experts(target):
                 return True

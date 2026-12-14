@@ -22,7 +22,11 @@ from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
-from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
+from sglang.srt.lora.layers import (
+    BaseLayerWithLoRA,
+    FusedMoEWithLoRA,
+    unwrap_lora_layer,
+)
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_registry import LoRARef
@@ -652,8 +656,6 @@ class LoRAMemoryPool:
                 hasattr(cfg, "shared_expert_intermediate_size")
                 and cfg.shared_expert_intermediate_size > 0
             ) or (getattr(cfg, "n_shared_experts", 0) or 0) > 0
-            from sglang.srt.lora.layers import FusedMoEWithLoRA
-
             has_moe = self._has_moe_module(base_model)
             has_wrapped_moe = any(
                 isinstance(m, FusedMoEWithLoRA) for m in base_model.modules()

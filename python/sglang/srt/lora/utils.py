@@ -193,6 +193,16 @@ def get_hidden_dim(
         )
 
 
+def _is_nope_layer(config: AutoConfig, layer_idx: int) -> bool:
+    nope_flags = getattr(config, "nope_layer_flags", None)
+    if nope_flags is not None:
+        return bool(nope_flags[layer_idx])
+    no_rope_layers = getattr(config, "no_rope_layers", None)
+    if no_rope_layers is not None:
+        return not bool(no_rope_layers[layer_idx])
+    return False
+
+
 def get_default_hidden_dim(
     module_name: str,
     config: AutoConfig,
@@ -250,12 +260,7 @@ def get_default_hidden_dim(
         qk_dim = (qk_nope + qk_rope) if (qk_nope is not None and qk_rope is not None) else head_dim
         return config.hidden_size, config.num_attention_heads * qk_dim
     elif module_name == "kv_a_proj_with_mqa":
-        nope_flags = getattr(config, "nope_layer_flags", None)
-        if nope_flags is not None:
-            is_nope = bool(nope_flags[layer_idx])
-        else:
-            no_rope_layers = getattr(config, "no_rope_layers", None)
-            is_nope = (not bool(no_rope_layers[layer_idx])) if no_rope_layers is not None else False
+        is_nope = _is_nope_layer(config, layer_idx)
         out_dim = config.kv_lora_rank if is_nope else config.kv_lora_rank + config.qk_rope_head_dim
         return config.hidden_size, out_dim
     elif module_name == "fused_qkv_a_proj_with_mqa":
@@ -273,12 +278,7 @@ def get_default_hidden_dim(
             * (config.qk_nope_head_dim + config.qk_rope_head_dim),
         )
     elif module_name == "kv_b_proj":
-        nope_flags = getattr(config, "nope_layer_flags", None)
-        if nope_flags is not None:
-            is_nope = bool(nope_flags[layer_idx])
-        else:
-            no_rope_layers = getattr(config, "no_rope_layers", None)
-            is_nope = (not bool(no_rope_layers[layer_idx])) if no_rope_layers is not None else False
+        is_nope = _is_nope_layer(config, layer_idx)
         qk_nope = (
             config.qk_nope_head_dim + config.qk_rope_head_dim
             if is_nope

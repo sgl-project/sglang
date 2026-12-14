@@ -1,4 +1,3 @@
-import types
 import unittest
 from types import SimpleNamespace
 

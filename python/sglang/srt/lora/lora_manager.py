@@ -72,6 +72,8 @@ logger = logging.getLogger(__name__)
 
 
 class LoRAManager:
+    target_routed_moe: bool = True
+
     def __init__(
         self,
         base_model: torch.nn.Module,
@@ -796,35 +798,30 @@ class LoRAManager:
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
                 "down lora_B will be shared across experts (expert_dim=1)."
             )
-        if self.loras and not (
+        if not (
             self.moe_lora_runner_backend is not None
             and self.moe_lora_runner_backend.is_lora()
         ):
-            self.target_routed_moe = self._detect_routed_moe_loras()
-            if not self.target_routed_moe:
-                logger.info(
-                    "No loaded LoRA adapter targets routed MoE experts; "
-                    "preserving native FusedMoE execution."
+            if self.loras:
+                self.target_routed_moe = self._detect_routed_moe_loras()
+                if not self.target_routed_moe:
+                    logger.info(
+                        "No loaded LoRA adapter targets routed MoE experts; "
+                        "preserving native FusedMoE execution."
+                    )
+            elif isinstance(target_modules, str) and target_modules not in (
+                "all",
+                "all-linear",
+            ):
+                _, self.target_routed_moe = resolve_regex_target_modules(
+                    target_modules, self.base_model
                 )
-        elif (
-            not self.loras
-            and isinstance(target_modules, str)
-            and target_modules not in ("all", "all-linear")
-            and not (
-                self.moe_lora_runner_backend is not None
-                and self.moe_lora_runner_backend.is_lora()
-            )
-        ):
-            _, matched_routed_moe = resolve_regex_target_modules(
-                target_modules, self.base_model
-            )
-            self.target_routed_moe = matched_routed_moe
-            if not self.target_routed_moe:
-                logger.info(
-                    "Regex target_modules '%s' does not match routed MoE experts; "
-                    "preserving native FusedMoE execution.",
-                    target_modules,
-                )
+                if not self.target_routed_moe:
+                    logger.info(
+                        "Regex target_modules '%s' does not match routed MoE experts; "
+                        "preserving native FusedMoE execution.",
+                        target_modules,
+                    )
 
         self.init_lora_modules()
         self.init_memory_pool()
@@ -852,13 +849,12 @@ class LoRAManager:
                     )
 
     def _detect_routed_moe_loras(self) -> bool:
-        """Return True iff at least one loaded adapter contains routed MoE expert weights."""
         for adapter in self.loras.values():
             for layer in adapter.layers:
                 for name, weight in layer.weights.items():
                     if weight.dim() == 3 and "shared_experts." not in name:
                         return True
-                    if re.search(r"(?:^|\.)experts\.", name) and "shared_experts." not in name:
+                    if re.search(r"(?:^|\.)experts\.", name):
                         return True
         return False
 
@@ -955,31 +951,17 @@ class LoRAManager:
                             "Please use a list of module name suffixes in the adapter's PEFT "
                             "config, or explicitly specify --lora-target-modules during server startup."
                         )
-                    if target_modules is not None:
-                        if not adapter_target_modules.issubset(self.target_modules):
-                            unsupported_modules = (
-                                adapter_target_modules - self.target_modules
-                            )
-                            lora_name = self.lora_refs[lora_id].lora_name
-                            raise ValueError(
-                                f"LoRA adapter '{lora_name}' contains target modules {sorted(unsupported_modules)} "
-                                f"that are not included in the specified --lora-target-modules {sorted(self.target_modules)}."
-                            )
-                    else:
-                        self.target_modules.update(adapter_target_modules)
-                    continue
-
-            if not isinstance(config.target_modules, list):
+            elif isinstance(config.target_modules, list):
+                adapter_target_modules = get_normalized_target_modules(
+                    config.target_modules, base_model=self.base_model
+                )
+            else:
                 raise ValueError(
                     f"SGLang currently only supports inferring LoRA target modules when a list of "
                     "suffixes is provided in `target_modules` field of PEFT config. Please explicitly "
                     "specify `--lora-target-modules` during server startup. You can specify `all` to "
                     "enable all support modules types. "
                 )
-
-            adapter_target_modules = get_normalized_target_modules(
-                config.target_modules, base_model=self.base_model
-            )
 
             if target_modules is not None:
                 # When `--lora-target-modules` is provided, validate adapter target modules is a subset of the specified target modules.
@@ -1295,7 +1277,7 @@ class LoRAManager:
                 continue
 
             if (
-                getattr(self, "target_routed_moe", True)
+                self.target_routed_moe
                 and isinstance(module, (FusedMoE, InklingBatchDenseMLP))
                 and all(x in self.target_modules for x in ["gate_up_proj", "down_proj"])
             ):
