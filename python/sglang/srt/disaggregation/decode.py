@@ -253,6 +253,7 @@ class DecodeReqToTokenPool:
     #running <= 8, #pre-allocated + #transfer <= pre_alloc_size, so we can use the free memory to pre-allocate requests to unblock prefill.
     """
 
+    primts_faults: Optional[torch.Tensor] = None
     # Mirrors ReqToTokenPool.register_on_alloc_rows.
     _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
     resident_row_lifecycle: Optional[ResidentRowLifecycle] = None

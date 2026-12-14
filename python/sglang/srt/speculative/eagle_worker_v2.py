@@ -1827,6 +1827,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     self.draft_worker._draft_extend_for_decode(
                         batch, batch_output, iteration_ids=verify_input.iteration_ids
                     )
+            faults = self.req_to_token_pool.primts_faults
+            if faults is not None and 0 < batch.req_pool_indices.numel() <= 8:
+                from sglang.kernels.ops.speculative.qsa_primts import mark_copy_lengths
+
+                batch_output.primts_copy_lens = mark_copy_lengths(
+                    faults, batch.req_pool_indices, batch_output.accept_lens
+                )
             if self._post_verify_graphs is not None:
                 # The mamba state commit may still run on a side stream.
                 self._post_verify_graphs.join()

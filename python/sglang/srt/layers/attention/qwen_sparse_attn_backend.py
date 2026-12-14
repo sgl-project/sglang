@@ -37,6 +37,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.primts_storage import PageLayout
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -322,7 +323,7 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     # token_slot_table translated to rows of the KV-shard scratch, during a
     # KV-sharded extend.
     kv_shard_slot_table: Optional[torch.Tensor] = None
-    primts_layout: Optional[object] = None
+    primts_layout: Optional[PageLayout] = None
 
 
 class QSAMTPSharedSparseIndices:
@@ -485,6 +486,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             from sglang.srt.layers.attention.qsa.primts import PrimTSReader
 
             self.primts = PrimTSReader.for_runner(runner, self.qsa_profile)
+            if self.primts is not None and self.primts.phase != "prefill":
+                from sglang.srt.layers.attention.qsa.primts_compact import CompactGraph
+
+                self._compact_graph = CompactGraph.for_runner(
+                    runner, self.req_to_token, self.req_to_token_pool
+                )
+                if (
+                    self._compact_graph is not None
+                    and not envs.SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION.is_set()
+                ):
+                    self.primts.late_admission = True
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
@@ -821,6 +833,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             prefix_lens=prefix_lens,
         )
 
+    primts = None
+    _compact_graph = None
+
+    def _compact_selected(self, mode):
+        return (
+            self._compact_graph is not None
+            and self._is_speculative_paged_mode(mode)
+            and self._primts_selected(mode)
+        )
+
     def _primts_selected(self, mode):
         if self.primts is None or self._mtp_shared_sparse_indices is not None:
             return False
@@ -863,6 +885,10 @@ class QwenSparseAttnBackend(AttentionBackend):
     def primts_graph_pages_representable(self, batch):
         if not self._primts_selected(batch.forward_mode):
             return True
+        if self._compact_selected(batch.forward_mode):
+            # The captured reader gathers by token; its page table addresses only
+            # graph-owned scratch. Device contents are checked on every replay.
+            return self._compact_graph.compatible(self, batch)
         if not 0 < batch.req_pool_indices.numel() <= 8:
             return True  # The captured bucket uses the ordinary reader.
         allowed = self._primts_pages(
@@ -877,6 +903,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         return bool(allowed)
 
     def _read_primts(self, q, layer, batch, blocks, metadata, fp4):
+        if metadata.is_cuda_graph and self._compact_selected(batch.forward_mode):
+            return self._compact_graph.attend(
+                self.primts, q, fp4, blocks, metadata, layer.scaling
+            )
         layout = metadata.primts_layout
         if layout is None or fp4 is None or not self._uses_block_indices(blocks):
             return None
@@ -1349,9 +1379,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             self._graph_prefix_lengths[:bs].copy_(
                 (seq_lens[:bs] - 1).clamp_min(0).to(torch.int32)
             )
-        primts_layout = self._primts_pages(
-            req_pool_indices[:bs], seq_lens[:bs], forward_mode, spec_info, graph=True
-        )
+        compact = self._compact_selected(forward_mode)
+        primts_layout = None
+        if not compact:
+            primts_layout = self._primts_pages(
+                req_pool_indices[:bs],
+                seq_lens[:bs],
+                forward_mode,
+                spec_info,
+                graph=True,
+            )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=self._graph_seq_lens[:metadata_rows],
             token_to_batch_idx=self._graph_token_to_batch[:metadata_rows],
@@ -1371,7 +1408,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             decode_logical_positions=self._graph_logical_positions[:metadata_rows],
             pending_ring_slots=self._graph_state_slots[:metadata_rows],
             graph_ring_group_locs=self._graph_ring_group_locs[:metadata_rows],
-            defer_block_expansion=primts_layout is not None
+            defer_block_expansion=compact
+            or primts_layout is not None
             or self._can_defer_block_expansion(forward_mode),
         )
         metadata = QwenSparseAttnMetadata(
@@ -1444,7 +1482,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     forward_mode,
                     spec_info,
                     num_padding=num_padding or 0,
-                    reserve_pad_request=metadata.primts_layout is not None,
+                    reserve_pad_request=self._compact_selected(forward_mode)
+                    or metadata.primts_layout is not None,
                 )
             )
             metadata.sequence_lengths.copy_(row_lengths.to(device=self.device))
@@ -1541,6 +1580,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             mode = 0
             extend_lens = None
             extend_len = 0
+        compact = self._compact_selected(forward_mode)
         launch_graph_metadata(
             mode=mode,
             bs=bs,
@@ -1554,6 +1594,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_to_token=self.req_to_token,
             pool=pool,
             seq_offset=seq_offset,
+            combine_rows=mode == 2 and compact,
+            primts_faults=self._compact_graph.faults if compact else None,
         )
         if metadata.primts_layout is not None:
             metadata.primts_layout.prepare_paged_rows(

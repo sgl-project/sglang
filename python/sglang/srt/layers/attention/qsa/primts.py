@@ -1,9 +1,10 @@
-"""Optional FlashInfer QToken PrimTS reader for the released Qwen4 SM103 FP4 recipe."""
+"""FlashInfer QToken attention for Qwen4 with split FP4 KV storage."""
 
 from __future__ import annotations
 
 import inspect
 import logging
+import math
 import threading
 from collections import OrderedDict
 from functools import lru_cache
@@ -19,24 +20,21 @@ logger = logging.getLogger(__name__)
 @lru_cache(maxsize=1)
 def _api():
     try:
-        import flashinfer
-
-        if flashinfer.__version__.split("+")[0] != "0.7.6":
-            return None
         from flashinfer.attention.prims_ts import (
-            QTokenKvBlockSparsePagedTSWrapper,
-            get_q_token_kv_block_sparse_workspace_size,
+            QTokenKvBlockSparsePagedTSWrapper as Wrapper,
+        )
+        from flashinfer.attention.prims_ts import (
+            get_q_token_kv_block_sparse_workspace_size as workspace_size,
         )
 
         if (
-            "kv_scale_factors"
-            in inspect.signature(QTokenKvBlockSparsePagedTSWrapper.run).parameters
+            "kv_scale_factors" in inspect.signature(Wrapper.run).parameters
+            and {"strict_softmax_max", "fp32_partial_o"}
+            <= inspect.signature(Wrapper.plan).parameters.keys()
+            and "fp32_partial_o" in inspect.signature(workspace_size).parameters
         ):
-            return (
-                QTokenKvBlockSparsePagedTSWrapper,
-                get_q_token_kv_block_sparse_workspace_size,
-            )
-    except (ImportError, AttributeError):
+            return Wrapper, workspace_size
+    except (ImportError, AttributeError, TypeError, ValueError):
         pass
     return None
 
@@ -49,13 +47,10 @@ def written_offset(mode, spec):
 
 
 def prefill_capacity_bound(length):
-    """Cover a 512-token chunked prefill with at most four warm widths through 8K."""
+    """Bucket eager prefill plans by page capacity, preserving live lengths."""
     pages = (length + 63) // 64
-    if pages <= 8 or pages > 128:
+    if pages <= 8 or pages > 256:
         return length
-    # The 8K workload uses 8/32/64/128 pages across ten target layers.
-    # Forty bindings fit the existing 48-entry LRU. Short requests keep their
-    # exact capacity; larger contexts keep the previously validated policy.
     return max(32, 1 << (pages - 1).bit_length()) * 64
 
 
@@ -113,7 +108,8 @@ class _Execution:
 
 
 class PrimTSReader:
-    def __init__(self, phase="all", *, late_admission=False):
+    def __init__(self, phase="all", *, late_admission=False, split_kv=True):
+        self.split_kv = split_kv
         if phase not in ("all", "prefill", "paged"):
             raise ValueError(f"Unknown QSA PrimTS phase: {phase!r}")
         self.phase = phase
@@ -157,14 +153,24 @@ class PrimTSReader:
             or runner.page_size != 64
             # Prefill graph capture requires a fixed indexer output width.
             or not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
-            or _api() is None
         ):
             logger.warning_once(
-                "QSA PrimTS unavailable for this configuration; using the existing reader"
+                "QSA PrimTS unavailable for this configuration, using the default reader"
             )
             return None
-        storage = getattr(runner.token_to_kv_pool, "full_kv_pool", None)
-        if storage is None or getattr(storage, "k_scale_buffer", None) is None:
+        if _api() is None:
+            logger.warning_once(
+                "QSA PrimTS requires FlashInfer QToken with KV scale factors, "
+                "strict_softmax_max and fp32_partial_o support. Using the default reader."
+            )
+            return None
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+        if not isinstance(runner.token_to_kv_pool, QSATokenToKVPool):
+            return None
+        storage = runner.token_to_kv_pool.full_kv_pool
+        if not isinstance(storage, MHATokenToKVPool) or storage.k_scale_buffer is None:
             return None
         buffers = (
             storage.k_buffer,
@@ -182,6 +188,7 @@ class PrimTSReader:
         return cls(
             envs.SGLANG_QSA_FP4_PRIMTS_PHASE.get(),
             late_admission=envs.SGLANG_QSA_FP4_PRIMTS_LATE_ADMISSION.get(),
+            split_kv=envs.SGLANG_QSA_FP4_PRIMTS_SPLIT_KV.get(),
         )
 
     @staticmethod
@@ -258,6 +265,14 @@ class PrimTSReader:
                 state.done.record(stream)
                 state.stream_id = stream.cuda_stream
 
+    def prepare_math(self, q, scale, *, prefill):
+        # Q is rounded before the dot product. FlashInfer multiplies sm_scale
+        # by log2(e) internally, so ln(2) leaves these scores in base two.
+        if type(scale) is not float or scale != 0.0625:
+            raise ValueError("QSA PrimTS expects a head dimension of 256")
+        query = ((q.float() * scale) * math.log2(math.e)).bfloat16()
+        return query, math.log(2.0), self.split_kv and not prefill
+
     def attend(
         self,
         q,
@@ -276,6 +291,8 @@ class PrimTSReader:
         """Ungated BF16 output. SGLang applies its usual output gate exactly once."""
         if (
             layout is None
+            or type(scale) is not float
+            or scale != 0.0625
             or blocks.ndim != 2
             or blocks.shape != (q.shape[0], 512)
             or q.dtype != torch.bfloat16
@@ -317,6 +334,7 @@ class PrimTSReader:
                 if group > 1
                 else q.shape[0]
             )
+            q, scale, split_kv = self.prepare_math(q, scale, prefill=prefill)
             query = _aligned_query(q)
             if group == 1:
                 query = query.view(-1, 1, 1, 16, 256)
@@ -335,7 +353,7 @@ class PrimTSReader:
                 v.data_ptr(),
                 ks.data_ptr(),
                 state.v_scale.data_ptr(),
-                scale if type(scale) is float else None,
+                scale,
                 tuple(lengths) if group > 1 else (),
                 q.shape[0],
                 table.shape,
@@ -344,6 +362,7 @@ class PrimTSReader:
                 tuple(t.stride() for t in (query, output, ids, table, rid, pos)),
                 group,
                 prefill,
+                split_kv,
             )
             item = state.plans.get(key)
             needs_validation = item is None
@@ -376,7 +395,8 @@ class PrimTSReader:
                     qo_indptr=indptr,
                     group_size=group,
                     kv_block_size=4,
-                    split_kv=not prefill,
+                    split_kv=split_kv,
+                    fp32_partial_o=split_kv,
                 )
                 size = (size + 255) // 256 * 256
                 if state.workspace is None or state.workspace.numel() < size:
@@ -401,10 +421,12 @@ class PrimTSReader:
                     workspace_buffer=state.workspace[-size:],
                     group_size=group,
                     packed_query=indptr is not None,
-                    split_kv=not prefill,
+                    split_kv=split_kv,
+                    fp32_partial_o=split_kv,
                     q_dtype=q.dtype,
                     kv_dtype=k.dtype,
                     out_dtype=q.dtype,
+                    strict_softmax_max=True,
                 )
                 item = (wrapper, indptr)
             else:
@@ -423,21 +445,22 @@ class PrimTSReader:
                 v_scale=1.0,
                 kv_scale_factors=(k_sf, state.v_scale),
                 out=output,
-                validate=needs_validation or capturing or type(scale) is not float,
+                validate=needs_validation or capturing,
             )
             if needs_validation:
                 # Publish only after FI has checked and retained the entire binding.
                 state.plans[key] = item
-                if not graph and len(state.plans) > 48:
+                # Five widths across ten layers cover 512-token chunks through 16K.
+                if not graph and len(state.plans) > 64:
                     state.plans.popitem(last=False)
             if not graph:
                 state.done.record(stream)
                 state.retirable = True
-            signature = (prefill, graph, capturing, group)
+            signature = (prefill, graph, capturing, group, split_kv)
             if signature not in self.reported:
                 self.reported.add(signature)
                 logger.info(
-                    "QSA PrimTS split FP4: prefill=%s graph=%s capturing=%s group=%d workspace_bytes=%d derived_scale_bytes=%d",
+                    "QSA PrimTS FP4 prefill=%s graph=%s capturing=%s group=%d split_kv=%s workspace_bytes=%d derived_scale_bytes=%d",
                     *signature,
                     state.workspace.numel(),
                     state.v_scale.numel(),

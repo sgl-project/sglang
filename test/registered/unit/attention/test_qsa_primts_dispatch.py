@@ -1,5 +1,7 @@
 """A 512-column QSA selection can name four- or eight-token blocks."""
 
+import math
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,7 +20,7 @@ class TestPrimTSSparseDispatch(CustomTestCase):
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             QwenSparseAttnBackend,
         )
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
         cfg = SimpleNamespace(
             indexer_n_heads=32,
@@ -68,7 +70,9 @@ class TestPrimTSSparseDispatch(CustomTestCase):
             (4097, 8192),
             (8128, 8192),
             (8192, 8192),
-            (8193, 8193),
+            (8193, 16384),
+            (16384, 16384),
+            (16385, 16385),
             (16512, 16512),
         ):
             with self.subTest(length=length):
@@ -90,12 +94,137 @@ class TestPrimTSSparseDispatch(CustomTestCase):
             torch.equal(prepared.view(torch.int16), shifted.view(torch.int16))
         )
 
+    def test_incomplete_qtoken_api_does_not_enable_primts(self):
+        from sglang.srt.layers.attention.qsa.primts import _api
+
+        def plan(*, strict_softmax_max, fp32_partial_o):
+            pass
+
+        def workspace(*, fp32_partial_o):
+            pass
+
+        def run(*, kv_scale_factors):
+            pass
+
+        wrapper = SimpleNamespace(plan=plan, run=run)
+        api = SimpleNamespace(
+            QTokenKvBlockSparsePagedTSWrapper=wrapper,
+            get_q_token_kv_block_sparse_workspace_size=workspace,
+        )
+        self.addCleanup(_api.cache_clear)
+        with patch.dict(sys.modules, {"flashinfer.attention.prims_ts": api}):
+            _api.cache_clear()
+            self.assertEqual(_api(), (wrapper, workspace))
+            for obj, name, incomplete in (
+                (wrapper, "plan", lambda *, strict_softmax_max: None),
+                (wrapper, "plan", lambda *, fp32_partial_o: None),
+                (wrapper, "run", lambda: None),
+                (api, "get_q_token_kv_block_sparse_workspace_size", lambda: 0),
+            ):
+                with self.subTest(name=name), patch.object(obj, name, incomplete):
+                    _api.cache_clear()
+                    self.assertIsNone(_api())
+
+    def test_prescale_rounds_before_the_dot_product(self):
+        from sglang.srt.layers.attention.qsa.primts import PrimTSReader
+
+        # [1, 3] dot [3, -1] cancels exactly before the BF16 rounding.
+        q = torch.tensor([1, 3], dtype=torch.bfloat16).repeat(1, 16, 128)
+        k = torch.tensor([3, -1], dtype=torch.float32).repeat(128)
+        for enabled in (True, False):
+            reader = PrimTSReader(split_kv=enabled)
+            for prefill in (True, False):
+                scaled, scale, split = reader.prepare_math(q, 1 / 16, prefill=prefill)
+                self.assertEqual(scaled.dtype, torch.bfloat16)
+                self.assertEqual(scaled.shape, q.shape)
+                self.assertEqual(torch.dot(scaled[0, 0].float(), k).item(), 0.1875)
+                self.assertEqual(scale, math.log(2))
+                self.assertIs(split, enabled and not prefill)
+        self.assertEqual(torch.dot(q[0, 0].float(), k).item(), 0)
+        with self.assertRaises(ValueError):
+            reader.prepare_math(q, 1 / 8, prefill=False)
+
+    def test_workspace_and_plan_agree_on_partial_precision(self):
+        from sglang.srt.layers.attention.qsa import primts, primts_compact
+
+        plans = []
+        sizes = []
+        scales = []
+
+        def size(query, keys, table, **options):
+            sizes.append(options)
+            return 513 if options["fp32_partial_o"] else 255
+
+        class Wrapper:
+            def plan(self, *args, **options):
+                plans.append(options)
+
+            def run(self, query, *args, **options):
+                scales.append(options["sm_scale"])
+                options["out"].copy_(query)
+
+        api = (Wrapper, size)
+        q = torch.ones((8, 16, 256), dtype=torch.bfloat16)
+        planes = [
+            torch.zeros((64, 2, width), dtype=torch.uint8)
+            for width in (128, 128, 16, 16)
+        ]
+        blocks = torch.zeros((8, 512), dtype=torch.int32)
+        requests = torch.zeros(8, dtype=torch.int32)
+        positions = torch.arange(8, dtype=torch.int32)
+        layout = SimpleNamespace(
+            table=torch.zeros((1, 1), dtype=torch.int32),
+            owners=torch.zeros(1, dtype=torch.int32),
+            fill_v_scales=lambda src, dst: None,
+        )
+        with (
+            patch.object(primts_compact, "_api", return_value=api),
+            patch.object(primts, "_api", return_value=api),
+            patch.object(primts, "_supports_planes", return_value=True),
+            patch.object(
+                torch.cuda,
+                "current_stream",
+                return_value=SimpleNamespace(cuda_stream=1),
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "Event"),
+        ):
+            for split in (True, False):
+                reader = primts.PrimTSReader(split_kv=split)
+                for prefill in (True, False):
+                    y = reader.attend(
+                        q,
+                        (planes[0], planes[1], tuple(planes[2:])),
+                        layout,
+                        blocks,
+                        requests,
+                        positions,
+                        1 / 16,
+                        prefill=prefill,
+                        lengths=(8,) if prefill else (),
+                    )
+                    self.assertEqual(y[0, 0, 0].item(), 0.09033203125)
+                primts_compact._Binding(q.view(8, 1, 1, 16, 256), split_kv=split)
+
+        # Eager prefill, eager paged, compact graph for each split policy.
+        self.assertEqual(scales, [math.log(2)] * 4)
+        self.assertEqual(len(plans), 6)
+        self.assertEqual(len(sizes), 6)
+        for plan, workspace, expected in zip(
+            plans, sizes, (False, True, True, False, False, False)
+        ):
+            self.assertTrue(plan["strict_softmax_max"])
+            for options in (plan, workspace):
+                self.assertIs(options["split_kv"], expected)
+                self.assertIs(options["fp32_partial_o"], expected)
+            self.assertEqual(plan["workspace_buffer"].numel(), 768 if expected else 256)
+
     def test_phase_selection_precedes_layout_and_graph_admission(self):
         from sglang.srt.layers.attention.qsa.primts import PrimTSReader
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             QwenSparseAttnBackend,
         )
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
         backend = object.__new__(QwenSparseAttnBackend)
         backend._mtp_shared_sparse_indices = None

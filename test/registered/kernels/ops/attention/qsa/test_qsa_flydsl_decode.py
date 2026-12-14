@@ -92,6 +92,7 @@ def test_backend_decode_matches_triton_fallback(monkeypatch):
         rows, num_kv_heads, group
     )
     backend = qsa_module.QwenSparseAttnBackend.__new__(qsa_module.QwenSparseAttnBackend)
+    backend.primts = None
     backend.token_to_kv_pool = routed(
         SimpleNamespace(
             get_key_buffer=lambda layer_id: k, get_value_buffer=lambda layer_id: v

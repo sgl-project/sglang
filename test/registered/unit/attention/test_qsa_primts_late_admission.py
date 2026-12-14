@@ -7,11 +7,12 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestPrimTSLateAdmission(unittest.TestCase):
+class TestPrimTSLateAdmission(CustomTestCase):
     def test_only_one_step_eagle_without_a_plan_stream(self):
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
@@ -62,6 +63,45 @@ class TestPrimTSLateAdmission(unittest.TestCase):
                 self.assertFalse(selected())
             with patch.object(runner, "backend", object()):
                 self.assertFalse(selected())
+
+    def test_compact_admission_uses_identity_and_shape_without_host_readback(self):
+        from sglang.srt.layers.attention.qsa.primts import PrimTSReader
+        from sglang.srt.layers.attention.qsa.primts_compact import CompactGraph
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        slots = torch.arange(256, dtype=torch.int32).view(4, 64)
+        pool = SimpleNamespace(req_to_token=slots, primts_faults=None)
+        backend = object.__new__(QwenSparseAttnBackend)
+        backend.primts = PrimTSReader()
+        backend._mtp_shared_sparse_indices = None
+        backend.req_to_token = slots
+        backend.req_to_token_pool = pool
+        backend._compact_graph = CompactGraph(slots, pool)
+        self.assertIs(backend._compact_graph.faults, CompactGraph(slots, pool).faults)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=torch.tensor([1]),
+            seq_lens=torch.tensor([32]),
+            batch_size=1,
+        )
+        admitted = backend.primts_graph_pages_representable
+        with (
+            patch.object(torch.Tensor, "item", side_effect=AssertionError),
+            patch.object(torch.Tensor, "cpu", side_effect=AssertionError),
+            patch.object(backend, "_primts_pages", side_effect=AssertionError),
+        ):
+            for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
+                batch.forward_mode = mode
+                self.assertTrue(admitted(batch))
+                slots[1, 31] = 193
+                self.assertTrue(admitted(batch))
+                with patch.object(pool, "req_to_token", slots.clone()):
+                    self.assertFalse(admitted(batch))
+                with patch.object(batch, "seq_lens", torch.tensor([32, 33])):
+                    self.assertFalse(admitted(batch))
 
     def test_execution_rejection_prepares_eager_metadata_once(self):
         from sglang.srt.model_executor.forward_mode import ForwardMode

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Callable, List, Optional, Tuple
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -313,6 +313,33 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
             [("v0", 0, 3), ("v1", 3, 6)],
         )
         self.assertEqual(req.kv.kv_committed_len, 5)
+
+    def test_invalid_primts_row_aborts_without_losing_the_allocator_count(self):
+        from sglang.srt.managers import utils
+
+        bad = _make_running_req("bad", terminate_after=2)
+        valid = _make_running_req("valid", terminate_after=None)
+        retired = _make_running_req("retired", terminate_after=None)
+        proc = replace(_make_processor(), still_in_batch=lambda req: req is not retired)
+        batch = _FakeBatch([bad, valid, retired])
+        result = _make_result(2, [2, 1, 1], [10, 11, 20, 21, 30, 31])
+        device_lengths = result.accept_lens
+        result.primts_copy_lens = torch.tensor([-3, 1, -2])
+        result.copy_done = Mock()
+        with patch.object(utils, "_async_d2h", side_effect=torch.clone):
+            result.copy_to_cpu(return_logprob=False, return_hidden_states=False)
+
+        self.assertEqual(device_lengths.tolist(), [2, 1, 1])
+        self.assertEqual(result.accept_lens.tolist(), [-3, 1, -2])
+        outputs = proc.resolve_output_ids(result, batch)
+        self.assertEqual(outputs, [[], [20], []])
+        self.assertEqual(result.accept_lens_cpu, [2, 1, 1])
+        self.assertEqual(result.accept_lens.tolist(), [2, 1, 1])
+        self.assertIsInstance(bad.to_finish, FINISH_ABORT)
+        self.assertEqual(bad.grammar.accepted, [])
+        self.assertIsNone(valid.to_finish)
+        self.assertIsNone(retired.to_finish)
+        self.assertIs(proc.resolve_output_ids(result, batch), outputs)
 
     def test_resolve_truncates_after_grammar_completion(self):
         req = _make_req(terminate_after=2)

@@ -1,7 +1,6 @@
 """Page validation and derived V scales for split FP4 QToken attention."""
 
-from dataclasses import dataclass
-
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -154,8 +153,7 @@ def _route_query_rows(
     tl.store(missing + row, pad, row < nrows)
 
 
-@dataclass(eq=False)
-class PageLayout:
+class PageLayout(msgspec.Struct, eq=False):
     table: torch.Tensor
     table_with_padding: torch.Tensor
     owners: torch.Tensor
