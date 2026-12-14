@@ -64,10 +64,16 @@ def register_attention_backend(
 
     def decorator(fn):
         ATTENTION_BACKENDS[name] = fn
-        if page_major_kv_layout:
-            PAGE_MAJOR_KV_LAYOUT_BACKENDS.add(name)
-        if full_prefill_cuda_graph:
-            FULL_PREFILL_CUDA_GRAPH_BACKENDS.add(name)
+        # Re-registering a name replaces its flags too: a stale flag would let the
+        # new factory run on a layout or graph mode it never declared.
+        for flag, backends in (
+            (page_major_kv_layout, PAGE_MAJOR_KV_LAYOUT_BACKENDS),
+            (full_prefill_cuda_graph, FULL_PREFILL_CUDA_GRAPH_BACKENDS),
+        ):
+            if flag:
+                backends.add(name)
+            else:
+                backends.discard(name)
         return fn
 
     return decorator
