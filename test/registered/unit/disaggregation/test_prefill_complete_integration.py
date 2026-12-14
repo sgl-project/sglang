@@ -1223,6 +1223,7 @@ class TestAllocationIntegration(CustomTestCase):
             mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
         mgr.sends_in_flight = {}
+        mgr.stalled_send_done = threading.Condition(mgr.session_lock)
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
@@ -1702,6 +1703,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
         mgr.sends_in_flight = {}
+        mgr.stalled_send_done = threading.Condition(mgr.session_lock)
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()

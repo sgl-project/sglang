@@ -32,7 +32,7 @@ from sglang.test.test_utils import CustomTestCase
 
 FOREGROUND = TransferIntent.FOREGROUND
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestMooncakeTransferQueueSharding(CustomTestCase):
@@ -1079,17 +1079,28 @@ class _CountingQueue(FastQueue):
         return super().get()
 
 
+class _Clock:
+    """time.perf_counter() under test control; the rest of time stays real."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def perf_counter(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class TestMooncakeStalledSession(CustomTestCase):
     """A send stuck on a dead decode holds one worker: the other workers
-    re-queue that session's chunks instead of blocking on it as well."""
-
-    STALL = 0.1
+    re-queue that session's chunks instead of blocking on it as well. Send
+    deadlines read a test clock, so a send stalls only when a test moves it."""
 
     def setUp(self):
-        for name, value in (
-            ("_STALLED_SEND_MIN_S", self.STALL),
-            ("_STALLED_SEND_POLL_S", 0.05),
-        ):
+        self.clock = _Clock()
+        # The deadlines below assume the default 50 ms floor.
+        for name, value in (("time", self.clock), ("_STALLED_SEND_MIN_S", 0.05)):
             patcher = patch(f"sglang.srt.disaggregation.mooncake.conn.{name}", value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1131,15 +1142,17 @@ class TestMooncakeStalledSession(CustomTestCase):
         )
         return manager
 
-    def _room(self, manager, room, session, chunks=1, sizes=None):
-        """Register a room bound for session; return its chunks (one KV index
-        each, or sizes[i] indices), the last one with aux."""
+    def _room(self, manager, room, sessions, chunks=1, sizes=None):
+        """Register a room bound for sessions (one or a tuple); return its
+        chunks (one KV index each, or sizes[i] indices), the last with aux."""
+        sessions = (sessions,) if isinstance(sessions, str) else sessions
         sizes = sizes or [1] * chunks
         starts = np.cumsum([0, *sizes]).tolist()
         manager.request_status[room] = KVPoll.WaitingForInput
-        manager.decode_kv_args_table[session] = self.registration
-        manager.transfer_infos[room] = {
-            session: SimpleNamespace(
+        manager.transfer_infos[room] = {}
+        for session in sessions:
+            manager.decode_kv_args_table[session] = self.registration
+            manager.transfer_infos[room][session] = SimpleNamespace(
                 is_dummy=False,
                 endpoint="127.0.0.1",
                 dst_port=80,
@@ -1147,9 +1160,8 @@ class TestMooncakeStalledSession(CustomTestCase):
                 dst_device_kv_indices=None,
                 dst_kv_indices=list(range(starts[-1])),
                 room=room,
-                required_dst_info_num=1,
+                required_dst_info_num=len(sessions),
             )
-        }
         last = len(sizes) - 1
         return [
             TransferKVChunk(
@@ -1190,22 +1202,29 @@ class TestMooncakeStalledSession(CustomTestCase):
             time.sleep(0.005)
         return True
 
-    def _stall_worker_zero(self, manager, session):
-        """Run worker 0 into a send to session and hold it past the threshold."""
+    def _stall_worker_zero(self, manager, session, release):
+        """Run worker 0 into a send to session that the test holds until
+        release, and move the clock past its deadline."""
         self._start(manager, 0, self._room(manager, 10, session))
+        self.addCleanup(release.set)
         self.assertTrue(self._wait(lambda: self.active[session] == 1))
-        time.sleep(2 * self.STALL)
+        self.clock.now += 1
+
+    def _assert_deferred(self, queue, index):
+        """The worker re-queues its one chunk (twice) instead of sending it."""
+        self.assertTrue(self._wait(lambda: queue.gets >= 3))
+        self.assertNotIn(index, [send[1] for send in self.sends])
 
     def test_dead_session_holds_one_worker(self):
-        timeout = 1.0
+        release = Event()
 
         def dead(index):
-            time.sleep(timeout)
+            release.wait(10)
             return -1
 
         manager = self._harness({"dead": dead, "live": lambda index: 0})
-        stalled_at = time.monotonic()
-        self._stall_worker_zero(manager, "dead")
+        self._stall_worker_zero(manager, "dead", release)
+        held_at = time.monotonic()
         live, queues = [], []
         for i in (1, 2, 3):
             live += [20 + i, 30 + i]
@@ -1218,31 +1237,33 @@ class TestMooncakeStalledSession(CustomTestCase):
                     + self._room(manager, 30 + i, "live"),
                 )
             )
-        start = time.monotonic()
         status = manager.request_status
+        # The live rooms finish while the dead send still holds worker 0.
         self.assertTrue(
             self._wait(lambda: all(status[r] == KVPoll.Success for r in live))
         )
-        self.assertLess(time.monotonic() - start, timeout / 2)
+        time.sleep(0.3)
+        held = time.monotonic() - held_at
+        release.set()
         self.assertTrue(
             self._wait(lambda: all(status[10 + i] == KVPoll.Failed for i in range(4)))
         )
-        self.assertLess(time.monotonic() - stalled_at, timeout + 0.5)
         self.assertEqual(self.peak["dead"], 1)
         self.assertEqual([s for s in self.sends if s[0] == "dead"], [("dead", 1000)])
         self.assertTrue(self._wait(lambda: not manager._staging_outstanding))
         # Waiting out the stall polls the deferred chunk, it does not spin.
         for queue in queues:
-            self.assertLess(queue.gets, 4 * timeout / 0.05)
+            self.assertLess(queue.gets, 2 * held / 0.05 + 10)
 
     def test_slow_session_sends_deferred_chunks_in_order(self):
         release, waiting, go = Event(), Event(), Event()
+        ended = []
 
         def end_stall(index):
             # Ends the stall while room 11's later chunks are queued ahead
             # of its deferred first chunk.
             release.set()
-            self.assertTrue(self._wait(lambda: 0 not in manager.sends_in_flight))
+            ended.append(self._wait(lambda: 0 not in manager.sends_in_flight))
             return 0
 
         manager = self._harness(
@@ -1259,7 +1280,7 @@ class TestMooncakeStalledSession(CustomTestCase):
                 return super().wait(0)
 
         manager.stalled_send_done = Paused(manager.session_lock)
-        self._stall_worker_zero(manager, "slow")
+        self._stall_worker_zero(manager, "slow", release)
         first, *rest = self._room(manager, 11, "slow", chunks=3)
         queue = self._start(manager, 1, [first])
         # The worker holds the deferred first chunk while it waits.
@@ -1271,6 +1292,7 @@ class TestMooncakeStalledSession(CustomTestCase):
         self.assertTrue(
             self._wait(lambda: manager.request_status[11] == KVPoll.Success)
         )
+        self.assertEqual(ended, [True])
         self.assertEqual(manager.request_status[10], KVPoll.Success)
         self.assertEqual(
             [s for s in self.sends if s[1] in (11, 1100, 1101, 1102)],
@@ -1283,7 +1305,7 @@ class TestMooncakeStalledSession(CustomTestCase):
         manager = self._harness(
             {"slow": lambda index: int(index == 1000 and not release.wait(10))}
         )
-        self._stall_worker_zero(manager, "slow")
+        self._stall_worker_zero(manager, "slow", release)
         queue = self._start(manager, 1, self._room(manager, 11, "slow"))
         self.assertTrue(self._wait(lambda: queue.gets >= 3))
         self.assertEqual(manager._staging_outstanding[11], 1)
@@ -1298,71 +1320,123 @@ class TestMooncakeStalledSession(CustomTestCase):
         )
         self.assertNotIn(1100, [s[1] for s in self.sends])
 
-    def test_deadline_follows_the_workers_send_times(self):
-        """Sends as slow as the worker's first one are not taken for stalls."""
+    def _hold_after(self, durations, sizes=None):
+        """Worker 0 sends room 10's chunks to session "s": chunk i moves the
+        clock by durations[i], and the chunk after them is held. Returns the
+        manager and the held send's release once that send starts."""
         release = Event()
 
         def send(index):
-            if index == 1002:
-                return int(not release.wait(10))
-            time.sleep(0.15)
-            return 0
+            if index // 100 != 10:
+                return 0
+            if index - 1000 < len(durations):
+                self.clock.now += durations[index - 1000]
+                return 0
+            return int(not release.wait(10))
 
-        manager = self._harness({"slow": send})
-        # Two healthy sends of 3x the default 50 ms floor seed a 600 ms deadline.
-        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_MIN_S", 0.05):
-            self._start(manager, 0, self._room(manager, 10, "slow", chunks=3))
-            self.assertTrue(self._wait(lambda: ("slow", 1002) in self.sends))
-            time.sleep(0.1)
-            self._start(manager, 1, self._room(manager, 11, "slow"))
-            self.assertTrue(self._wait(lambda: ("slow", 1100) in self.sends, 1))
-            release.set()
-            self.assertTrue(
-                self._wait(lambda: manager.request_status[10] == KVPoll.Success)
-            )
-        self.assertEqual(self.peak["slow"], 2)
+        manager = self._harness({"s": send})
+        chunks = len(durations) + 1
+        self._start(manager, 0, self._room(manager, 10, "s", chunks, sizes))
+        self.addCleanup(release.set)
+        held = 1000 + len(durations)
+        self.assertTrue(self._wait(lambda: ("s", held) in self.sends))
+        return manager, release
+
+    def _check_deadline(self, manager, release, sends_at, defers_at):
+        """Worker 1 sends to "s" sends_at seconds into the held send, and
+        worker 2 defers its chunk defers_at seconds into it."""
+        start = self.clock.now
+        self.clock.now = start + sends_at
+        self._start(manager, 1, self._room(manager, 11, "s"))
+        self.assertTrue(self._wait(lambda: ("s", 1100) in self.sends))
+        self.clock.now = start + defers_at
+        queue = self._start(manager, 2, self._room(manager, 12, "s"))
+        self._assert_deferred(queue, 1200)
+        release.set()
+        self.assertTrue(
+            self._wait(lambda: manager.request_status[12] == KVPoll.Success)
+        )
+
+    def test_deadline_follows_the_workers_send_times(self):
+        """Sends as slow as the worker's earlier ones are not taken for
+        stalls; sends a few times slower are."""
+        # The first 150 ms send is clipped at the 50 ms floor; with the second
+        # the held send's deadline is 410 ms.
+        manager, release = self._hold_after([0.15, 0.15])
+        self._check_deadline(manager, release, sends_at=0.3, defers_at=0.5)
 
     def test_deadline_scales_with_the_chunk_size(self):
         """A healthy send of a chunk 8x larger than the worker's earlier ones
         is not taken for a stall."""
-        release = Event()
+        # 60 ms per 4-index chunk gives the 32-index chunk a 1.77 s deadline,
+        # where a per-send deadline would be 220 ms.
+        manager, release = self._hold_after([0.06, 0.06], sizes=[4, 4, 32])
+        self._check_deadline(manager, release, sends_at=0.3, defers_at=2.0)
 
-        def send(index):
-            if index == 1002:
-                return int(not release.wait(10))
-            time.sleep(0.06)
-            return 0
+    def test_deadline_weights_chunks_by_their_size(self):
+        """Per-send costs on small chunks do not inflate the deadline of a
+        large one: the time per KV index is a ratio of means."""
+        sizes = [32] * 9 + [8192, 8192]
+        # Sends cost 10 ms + 0.1 ms per index: the held 8192-index send's
+        # deadline is 3.5 s, where a mean of per-send ratios gives 12.5 s.
+        manager, release = self._hold_after(
+            [0.01 + 1e-4 * n for n in sizes[:-1]], sizes=sizes
+        )
+        self._check_deadline(manager, release, sends_at=2.0, defers_at=6.0)
 
-        manager = self._harness({"slow": send})
-        # 60 ms per 4-index chunk gives the 32-index chunk a ~1.9 s deadline,
-        # where a per-send mean would give 240 ms.
-        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_MIN_S", 0.02):
-            self._start(manager, 0, self._room(manager, 10, "slow", sizes=[4, 4, 32]))
-            self.assertTrue(self._wait(lambda: ("slow", 1002) in self.sends))
-            time.sleep(0.3)
-            self._start(manager, 1, self._room(manager, 11, "slow"))
-            self.assertTrue(self._wait(lambda: ("slow", 1100) in self.sends, 1))
-            release.set()
-            self.assertTrue(
-                self._wait(lambda: manager.request_status[10] == KVPoll.Success)
-            )
-        self.assertEqual(self.peak["slow"], 2)
+    def test_a_recovered_stall_moves_the_deadline_little(self):
+        """A send that ends long past its deadline is sampled at the deadline."""
+        # Clipped at 50 ms, the 10 s send leaves a 124 ms deadline (21 s if
+        # it were not clipped).
+        manager, release = self._hold_after([0.01, 10.0])
+        self._check_deadline(manager, release, sends_at=0.1, defers_at=1.0)
 
     def test_aux_only_chunk_is_not_sampled(self):
-        """An empty last chunk sends aux / state only: no per-index sample."""
+        """An empty chunk sends aux / state only: no per-index sample, even
+        as the worker's first send."""
         manager = self._harness({"live": lambda index: 0})
         self._start(
             manager,
             0,
-            self._room(manager, 10, "live", sizes=[1, 0])
+            self._room(manager, 10, "live", sizes=[0])
             + self._room(manager, 11, "live"),
         )
         status = manager.request_status
         self.assertTrue(self._wait(lambda: status[10] == status[11] == KVPoll.Success))
         self.assertIn(("aux", 10), self.sends)
 
+    def test_stall_end_wakes_the_waiting_worker(self):
+        release, waiting = Event(), Event()
+        manager = self._harness(
+            {"slow": lambda index: int(index == 1000 and not release.wait(10))}
+        )
+
+        class Waiting(Condition):
+            def wait(self, timeout=None):
+                waiting.set()
+                return super().wait(timeout)
+
+        manager.stalled_send_done = Waiting(manager.session_lock)
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_POLL_S", 10
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._stall_worker_zero(manager, "slow", release)
+        self._start(manager, 1, self._room(manager, 11, "slow"))
+        self.assertTrue(waiting.wait(10))
+        release.set()
+        # Well under the 10 s poll: the stalled send's end wakes worker 1.
+        self.assertTrue(
+            self._wait(lambda: manager.request_status[11] == KVPoll.Success, 2)
+        )
+
     def test_failed_send_does_not_defer_a_recovered_session(self):
-        behaviours = {"decode": lambda index: time.sleep(2 * self.STALL) or -1}
+        def fail(index):
+            self.clock.now += 1
+            return -1
+
+        behaviours = {"decode": fail}
         manager = self._harness(behaviours)
         self._start(manager, 0, self._room(manager, 10, "decode"))
         self.assertTrue(self._wait(lambda: manager.request_status[10] == KVPoll.Failed))
@@ -1374,6 +1448,68 @@ class TestMooncakeStalledSession(CustomTestCase):
         self.assertTrue(
             self._wait(lambda: manager.request_status[11] == KVPoll.Success, 2)
         )
+
+    def test_failed_session_is_not_taken_for_stalled(self):
+        """Once one of two stalled sends to a session fails, its chunks fail
+        at once instead of waiting on the other send."""
+        releases = {1000: Event(), 1200: Event()}
+
+        def dead(index):
+            releases[index].wait(10)
+            return -1
+
+        manager = self._harness({"dead": dead})
+        self._start(manager, 0, self._room(manager, 10, "dead"))
+        self._start(manager, 2, self._room(manager, 12, "dead"))
+        for release in releases.values():
+            self.addCleanup(release.set)
+        self.assertTrue(self._wait(lambda: self.active["dead"] == 2))
+        self.clock.now += 1
+        releases[1000].set()
+        status = manager.request_status
+        self.assertTrue(self._wait(lambda: status[10] == KVPoll.Failed))
+        self._start(manager, 1, self._room(manager, 11, "dead"))
+        self.assertTrue(self._wait(lambda: status[11] == KVPoll.Failed, 5))
+        self.assertEqual(self.active["dead"], 1)
+
+    def test_chunk_waits_for_any_of_its_sessions(self):
+        """A chunk bound for several decode ranks is re-queued when any of
+        them is stalled, before it sends to the others."""
+        release = Event()
+        manager = self._harness(
+            {
+                "a": lambda index: 0,
+                "b": lambda index: int(index == 1000 and not release.wait(10)),
+            }
+        )
+        self._stall_worker_zero(manager, "b", release)
+        queue = self._start(manager, 1, self._room(manager, 11, ("a", "b")))
+        self._assert_deferred(queue, 1100)
+        release.set()
+        self.assertTrue(
+            self._wait(lambda: manager.request_status[11] == KVPoll.Success)
+        )
+        self.assertEqual(
+            [s for s in self.sends if s[1] == 1100], [("a", 1100), ("b", 1100)]
+        )
+
+    def test_chunk_with_a_failed_session_fails_without_waiting(self):
+        """A chunk bound for a stalled session and a failed one fails at once
+        and sends nothing to the stalled one."""
+        release = Event()
+        manager = self._harness(
+            {
+                "a": lambda index: -1,
+                "b": lambda index: int(index == 1000 and not release.wait(10)),
+            }
+        )
+        self._stall_worker_zero(manager, "b", release)
+        self._start(manager, 2, self._room(manager, 12, "a"))
+        status = manager.request_status
+        self.assertTrue(self._wait(lambda: status[12] == KVPoll.Failed))
+        self._start(manager, 1, self._room(manager, 11, ("b", "a")))
+        self.assertTrue(self._wait(lambda: status[11] == KVPoll.Failed, 5))
+        self.assertNotIn(("b", 1100), self.sends)
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):

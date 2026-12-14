@@ -149,12 +149,16 @@ FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
     "Number of mooncake_session_ids un-blacklisted via probe.",
 )
+STALLED_SEND_DEFERRALS = Counter(
+    "sglang:stalled_send_deferrals_total",
+    "Number of KV chunk re-queues behind another worker's stalled send.",
+)
 
 _UINT64_MASK = (1 << 64) - 1
 
 # Only MC_TRANSFER_TIMEOUT (30 s) reveals a dead decode. A send past MIN_S and
-# FACTOR x its chunk's KV index count x its worker's mean healthy time per index
-# keeps its session to that worker until it ends.
+# FACTOR x its chunk's KV index count x its worker's healthy time per index keeps
+# its session to that worker until it ends.
 _STALLED_SEND_FACTOR = 4
 _STALLED_SEND_MIN_S = 0.05
 # Wait of a worker whose queue holds only chunks deferred by a stalled send.
@@ -3252,16 +3256,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # First chunk re-queued since one was sent or dropped: meeting it again
         # means every queued chunk is deferred.
         first_deferred = None
-        # This worker's mean healthy send time per KV index; 0 before the first.
-        index_s = 0.0
+        # Running means of this worker's healthy send time and KV index count;
+        # their ratio weights large chunks by their work (0 before the first).
+        sent_s = sent_n = index_s = 0.0
 
         def stalled(sessions):
-            # Caller holds session_lock.
+            # Caller holds session_lock. A chunk with a failed session is not
+            # deferred: its room fails anyway.
+            if not sessions.isdisjoint(self.failed_sessions):
+                return False
             now = time.perf_counter()
             return any(
-                now > deadline
-                and session in sessions
-                and session not in self.failed_sessions
+                now > deadline and session in sessions
                 for session, deadline in self.sends_in_flight.values()
             )
 
@@ -3353,7 +3359,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if defer and kv_chunk is first_deferred:
                         self.stalled_send_done.wait(_STALLED_SEND_POLL_S)
                         defer = head is not kv_chunk or stalled(sessions)
+                    if not defer and not sessions.isdisjoint(self.failed_sessions):
+                        # The room fails on its failed session: reach that one
+                        # before any send to a stalled session.
+                        reqs_to_be_processed.sort(
+                            key=lambda req: stalled({req.mooncake_session_id})
+                        )
                 if defer:
+                    STALLED_SEND_DEFERRALS.inc()
                     deferred_rooms.setdefault(kv_chunk.room, kv_chunk)
                     if first_deferred is None:
                         first_deferred = kv_chunk
@@ -3781,11 +3794,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             finally:
                 # After any failed_sessions update, so a dead session is always seen
-                # as stalled or failed. The first healthy sample seeds the mean, and
-                # later ones are clipped at the deadline: a recovered stall stays small.
+                # as stalled or failed. Samples are clipped at the deadline, so a
+                # stall that recovers moves the means little.
                 if send_start is not None:
-                    now = time.perf_counter()
                     with self.session_lock:
+                        now = time.perf_counter()
                         session, deadline = self.sends_in_flight.pop(worker_index)
                         if now > deadline:
                             self.stalled_send_done.notify_all()
@@ -3794,11 +3807,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             and session not in self.failed_sessions
                             and not staging_deferred
                         ):
-                            clipped = (min(now, deadline) - send_start) / send_n
-                            if index_s:
-                                index_s += 0.1 * (clipped - index_s)
-                            else:
-                                index_s = (now - send_start) / send_n
+                            sent_s += 0.1 * (min(now, deadline) - send_start - sent_s)
+                            sent_n += 0.1 * (send_n - sent_n)
+                            index_s = sent_s / sent_n
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:

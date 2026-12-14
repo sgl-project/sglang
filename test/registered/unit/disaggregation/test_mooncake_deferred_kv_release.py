@@ -156,6 +156,7 @@ class TestMooncakeAbortNotification(
         manager._staging_outstanding = defaultdict(int)
         manager.session_lock = threading.Lock()
         manager.sends_in_flight = {}
+        manager.stalled_send_done = threading.Condition(manager.session_lock)
         manager.session_failures = defaultdict(int)
         manager.failed_session_probes = {}
         manager.failed_sessions = set()
@@ -472,6 +473,8 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
             read_done.set()
             worker.join(timeout=10)
             self.assertFalse(worker.is_alive())
+            # It stopped at the sentinel, so it dequeued the chunk behind.
+            self.assertFalse(queue._buf)
             # The chunk queued behind it found the room cleared: never read.
             manager.send_kvcache.assert_called_once()
             self.assertFalse(manager.awaits_dequeued_chunk(ROOM))
