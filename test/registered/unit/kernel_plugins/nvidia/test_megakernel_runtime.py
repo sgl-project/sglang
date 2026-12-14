@@ -40,7 +40,7 @@ register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 class OtherBinding:
-    def __init__(self, *, model):
+    def __init__(self, *, model, role="target"):
         self.model = model
 
 
@@ -705,7 +705,6 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         worker = object.__new__(DSparkWorkerV2)
         worker._hosts_draft = True
         worker._runtime = runtime
-        worker._deferred_draft_kv = None
         worker._verify_epilogue = SimpleNamespace(capture_hook=print)
         worker.model_runner = SimpleNamespace(
             model=Lm(), decode_graph_runner_cls=None, capture_tail_hooks=[]
