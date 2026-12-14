@@ -391,6 +391,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -530,8 +539,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
