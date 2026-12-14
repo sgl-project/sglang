@@ -307,7 +307,6 @@ def _absorb_v(*, kv_b_lora, bmm_into_buffer):
             scale_name="weight_scale_inv",
             weight_block_size=[128, 128],
         ),
-        kv_b_proj=SimpleNamespace(set_lora=kv_b_lora),
     )
 
     def fused_quant(x, group_size, dtype_quant, transpose_scale):
@@ -336,7 +335,9 @@ def _absorb_v(*, kv_b_lora, bmm_into_buffer):
             ),
         ),
     ):
-        got = forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+        got = forward_mla_rocm.rocm_absorb_v_bmm(
+            attn, attn_output, kv_b_lora_active=kv_b_lora
+        )
     want = torch.bmm(attn_output.transpose(0, 1), attn.w_vc).transpose(0, 1)
     return got, want.flatten(1, 2)
 
