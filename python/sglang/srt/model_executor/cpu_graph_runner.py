@@ -1352,8 +1352,6 @@ class CPUGraphRunner:
     def _can_skip_guard_eval_for_batch(self, forward_batch: ForwardBatch) -> bool:
         if not self.skip_guard_eval_on_replay:
             return False
-        if getattr(forward_batch, "return_logprob", False):
-            return False
         if getattr(forward_batch, "return_pooled_hidden_states", False):
             return False
         lora_ids = getattr(forward_batch, "lora_ids", None)

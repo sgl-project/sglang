@@ -1337,7 +1337,7 @@ class TestCPUGraph(CustomTestCase):
         executed_with_skip_guard.clear()
         runner.skip_guard_eval_on_replay = True
         runner.execute(forward_batch)
-        self.assertEqual(executed_with_skip_guard, [False])
+        self.assertEqual(executed_with_skip_guard, [True])
 
         captured_forward_batch.return_logprob = False
         captured_forward_batch.lora_ids = [None, None]
