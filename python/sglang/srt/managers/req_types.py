@@ -34,6 +34,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
@@ -749,6 +750,8 @@ class MultimodalInputs:
         reconstruct_device = None
         try:
             for mm_item in mm_items:
+                # Only the encoder pins an item to a rank; drop a pin from the input.
+                mm_item.model_specific_data.pop(DP_ENCODER_RANK_KEY, None)
                 if (
                     mm_item.has_cuda_ipc_proxy()
                     and not mm_item.can_defer_cuda_ipc_feature_reconstruction()
