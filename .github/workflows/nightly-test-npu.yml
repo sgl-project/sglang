@@ -1,5 +1,12 @@
 name: Nightly Test (NPU)
 on:
+  # TEMP: allow the qwen3.5-397b w4a8 perf validation PR to trigger nightly. Remove before merging.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/nightly-test-npu.yml"
+      - "test/registered/npu/performance/qwen3_5_397b/test_npu_qwen3_5_397b_w4a8_8p_in3k5_out1k5_50ms.py"
   schedule:
     - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
   workflow_dispatch:
