@@ -263,9 +263,6 @@ class ErgoForCausalLM(nn.Module):
         self.vr_gemm_table = _register_vr_gemm_table()
         self.vr_qkv_wide_table = _register_vr_qkv_wide_table()
 
-    def precompile_kernels_after_loading(self) -> None:
-        _precompile_dense_gemm_kernels(self)
-
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         h, aux = self.model(input_ids, positions, forward_batch, input_embeds)
@@ -318,6 +315,7 @@ class ErgoForCausalLM(nn.Module):
     def precompile_kernels_after_loading(self) -> None:
         if _embed_gather_mode() == 2 and self.model.peer_embedding is None:
             self.model.setup_peer_embedding()
+        _precompile_dense_gemm_kernels(self)
 
     def post_load_weights(self) -> None:
         for layer in self.model.layers:
