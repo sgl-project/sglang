@@ -136,6 +136,7 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
+    is_rdna_supported,
     is_sail,
     is_xpu,
     log_info_on_rank0,
@@ -157,6 +158,9 @@ _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_sail = is_sail()
+# Consumer RDNA has no FP4 matrix units or FP4 MoE kernel; MXFP4 experts run as W4A16
+# in triton_kernels' matmul, which upcasts the packed weights with their E8M0 scales.
+_use_rdna_triton_w4a16 = _is_hip and is_rdna_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
@@ -1854,6 +1858,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.w2_weight_block_size: Optional[List[int]] = None
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
+        self.use_triton_w4a16 = (
+            self.is_fp4_expert and not self.dequant_fp4_to_fp8 and _use_rdna_triton_w4a16
+        )
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
         # they never call create_moe_runner, so moe_runner_config is unset.
@@ -2305,6 +2312,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             use_mxfp8=self.use_mxfp8,
             is_checkpoint_fp8_serialized=self.quant_config.is_checkpoint_fp8_serialized,
             is_fp4_expert=self.is_fp4_expert,
+            # triton_kernels consumes the checkpoint's 1-byte E8M0 scales as-is; float32
+            # storage would be 4x larger.
+            fp4_scale_dtype=torch.float8_e8m0fnu if self.use_triton_w4a16 else None,
             params_dtype=params_dtype,
             with_bias=with_bias,
             weight_block_size=self.weight_block_size,
@@ -2762,6 +2772,24 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     )
 
                     process_npu_fp4_expert_weights(layer)
+                    return
+
+                if self.use_triton_w4a16:
+                    from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                        prepare_triton_w4a16_experts,
+                    )
+
+                    self.triton_w4a16_experts = prepare_triton_w4a16_experts(
+                        w13_weight=layer.w13_weight.data,
+                        w2_weight=layer.w2_weight.data,
+                        w13_scale=layer.w13_weight_scale_inv.data,
+                        w2_scale=layer.w2_weight_scale_inv.data,
+                    )
+                    # The swizzled experts own the data now; free the loaded
+                    # tensors before KV cache sizing.
+                    del layer.w13_weight, layer.w2_weight
+                    del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+                    torch.cuda.empty_cache()
                     return
 
                 if get_moe_runner_backend().is_marlin():
@@ -3611,6 +3639,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             return
 
+        # apply() calls triton_kernels directly; there is no MoeRunner.
+        if self.use_triton_w4a16:
+            from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                check_triton_w4a16_supported,
+            )
+
+            check_triton_w4a16_supported(moe_runner_config)
+            self.runner = None
+            self._moe_runner_backend = None
+            return
+
         configured_backend = get_moe_runner_backend()
         moe_runner_backend = self._resolve_moe_runner_backend()
 
@@ -3736,6 +3775,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             quant_info = build_ascend_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
+
+        if self.use_triton_w4a16:
+            from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                apply_triton_w4a16_experts,
+            )
+
+            return apply_triton_w4a16_experts(
+                self.triton_w4a16_experts,
+                dispatch_output=dispatch_output,
+                swiglu_limit=moe_runner_config.swiglu_limit,
+            )
 
         if use_intel_amx_backend(layer):
             from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
