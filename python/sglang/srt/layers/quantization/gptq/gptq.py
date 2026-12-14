@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Unio
 import torch
 
 from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -20,6 +21,7 @@ from sglang.srt.layers.quantization.utils import (
     get_scalar_types,
     resolve_dynamic_fused_shards,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 
 from .schemes import (
@@ -171,9 +173,32 @@ def fused_moe_expert_counts(layer: torch.nn.Module) -> tuple[int, int]:
     """
     runner_config = layer.moe_runner_config
     num_shared = runner_config.num_fused_shared_experts or 0
-    if num_shared:
-        return layer.num_global_routed_experts, num_shared
-    return runner_config.num_experts, 0
+    if not num_shared:
+        return runner_config.num_experts, 0
+    num_routed = getattr(layer, "num_global_routed_experts", None)
+    if num_routed is None:
+        # ``FusedMoE.__init__`` subtracts the shared slots itself
+        # (fused_moe_triton/layer.py:486-492); mirror that for a layer without it.
+        num_shared_slots = num_shared * (
+            get_parallel().moe_ep_size
+            if has_per_rank_fused_shared_slots(num_shared)
+            else 1
+        )
+        num_routed = runner_config.num_experts - num_shared_slots
+    return num_routed, num_shared
+
+
+def unquantized_moe_runner_flags(layer: torch.nn.Module) -> tuple[bool, bool]:
+    """``(use_flashinfer_trtllm_moe, use_deep_gemm)`` for an unquantized MoE.
+
+    ``FusedMoE.__init__`` derives both from the configured runner backend
+    (fused_moe_triton/layer.py:521-528); a layer built without it has neither,
+    and ``UnquantizedFusedMoEMethod`` defaults both to False (unquant.py:1355).
+    """
+    return (
+        getattr(layer, "use_flashinfer_trtllm_moe", False),
+        getattr(layer, "use_deep_gemm", False),
+    )
 
 
 class _GPTQCheckpointMixin:
@@ -861,9 +886,7 @@ class GPTQMarlinConfig(_GPTQCheckpointMixin, QuantizationConfig):
                     UnquantizedFusedMoEMethod,
                 )
 
-                return UnquantizedFusedMoEMethod(
-                    layer.use_flashinfer_trtllm_moe, layer.use_deep_gemm
-                )
+                return UnquantizedFusedMoEMethod(*unquantized_moe_runner_flags(layer))
             return GPTQMarlinMoEMethod(self)
         handled, unquant_method = self._resolve_unquantized_linear_method(layer, prefix)
         if handled:

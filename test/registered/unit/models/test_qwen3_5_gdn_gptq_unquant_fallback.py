@@ -1697,6 +1697,69 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
                 )
                 self.assertIsInstance(cfg.get_quant_method(layer, "experts"), expected)
 
+    @staticmethod
+    def _shell_quant_method(cfg, num_experts, num_shared=0):
+        """Resolve ``cfg`` on the layer shape upstream's CPU tests build."""
+        layer = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(layer)
+        layer.moe_runner_config = MoeRunnerConfig(
+            num_experts=num_experts,
+            num_local_experts=num_experts,
+            num_fused_shared_experts=num_shared,
+        )
+        return cfg.get_quant_method(layer, "model.layers.0.mlp.experts")
+
+    def test_layer_built_without_init_resolves_a_dense_moe(self):
+        """A shell the evidence marks dense resolves, without its runner flags.
+
+        The shell carries neither ``use_flashinfer_trtllm_moe``/``use_deep_gemm``
+        nor ``num_global_routed_experts``, so the dense branch and the fused
+        shared-expert count both have to come from elsewhere.
+        """
+        dense_routed = {r"-:.*\.experts\.\d+\.": {}}
+        dense_both = {**dense_routed, r"-:.*shared_expert.*": {}}
+        for name, make_cfg in (
+            ("marlin", _make_gptq_marlin_config),
+            ("moe_wna16", self._moe_wna16_gptq),
+        ):
+            with self.subTest(config=name, case="dense"):
+                self.assertIsInstance(
+                    self._shell_quant_method(make_cfg(dense_routed), 2),
+                    UnquantizedFusedMoEMethod,
+                )
+            with self.subTest(config=name, case="dense with a fused shared expert"):
+                self.assertIsInstance(
+                    self._shell_quant_method(make_cfg(dense_both), 3, num_shared=1),
+                    UnquantizedFusedMoEMethod,
+                )
+            with self.subTest(config=name, case="packed fused shared expert"):
+                with self.assertRaisesRegex(ValueError, "shared expert"):
+                    self._shell_quant_method(make_cfg(dense_routed), 3, num_shared=1)
+            with self.subTest(config=name, case="per-rank shared slots"):
+                # Two routed experts plus one shared slot on each of two ranks.
+                parallel = dict(
+                    tp_size=2,
+                    attn_tp_size=2,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    attn_cp_size=1,
+                    attn_cp_rank=0,
+                    moe_ep_size=2,
+                    moe_dp_size=1,
+                    moe_tp_size=1,
+                )
+                with (
+                    get_parallel().override(**parallel),
+                    patch(
+                        "sglang.srt.layers.quantization.gptq.gptq.has_per_rank_fused_shared_slots",
+                        return_value=True,
+                    ),
+                ):
+                    self.assertIsInstance(
+                        self._shell_quant_method(make_cfg(dense_both), 4, num_shared=1),
+                        UnquantizedFusedMoEMethod,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
