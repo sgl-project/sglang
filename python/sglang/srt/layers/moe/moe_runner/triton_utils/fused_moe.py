@@ -495,6 +495,7 @@ def _prepare_fused_moe_run(
         block_shape=block_shape,
         per_channel_quant=per_channel_quant,
         return_down_config=True,
+        activation_dtype=hidden_states.dtype,
     )
     # Copy config to avoid mutating the lru_cached dict returned by
     # get_moe_configs; we pop USE_TMA below.
