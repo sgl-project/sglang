@@ -572,3 +572,10 @@ MPS and does not read them.
 | `SGLANG_PLATFORM` | Platform plugin name to load. | `""` |
 | `SGLANG_PLUGINS` | Comma-separated list of plugins to load. | `""` |
 | `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` | Read by the NVIDIA megakernel plugin, not by SGLang. A comma-separated slot list that replaces the plugin's default slot policy; an empty value runs the stock paths. Unset keeps the plugin default. | Unset (plugin default) |
+
+## Process Checkpointing
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `SGLANG_CHECKPOINT_STOP_DIR` | Directory of the stop point for an external process checkpointer (e.g. CRIU). When set, each scheduler process imports the modules that open no GPU device (no `/dev/nvidia*`, `/dev/kfd` or `/dev/dri/*` open), writes `scheduler.<pid>.stopped` there and waits until a file named `resume` exists; `KEY=VALUE` lines in it are applied to the environment (`SGLANG_*` keys must be registered variables). The imports that open the GPU driver run after that, so a variable read from then on (e.g. `CUDA_VISIBLE_DEVICES`) takes the resume value, while one a preloaded module read at import keeps the launch value. Only schedulers the engine starts itself stop: a start through the data parallel controller (data parallelism without DP attention, elastic EP) or through Ray fails while the variable is set. | Unset (no stop point) |
+| `SGLANG_CHECKPOINT_STOP_PRELOAD` | File with one module name per line, imported before the stop point in place of the built-in list. A listed module that opens a GPU device fails the start, naming the module. | Unset (built-in list) |

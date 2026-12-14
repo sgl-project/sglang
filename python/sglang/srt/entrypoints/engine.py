@@ -54,6 +54,10 @@ import msgspec
 import torch
 import uvloop
 
+from sglang._checkpoint_stop import (
+    mark_scheduler_subprocess,
+    reject_unmarked_scheduler_start,
+)
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -933,6 +937,8 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         prelaunched_schedulers = {}
         rust_listener_procs = []
+        if use_dp_controller and not prelaunch_dp_schedulers:
+            reject_unmarked_scheduler_start(start_path="the data parallel controller")
 
         # Foundry (--cuda-graph-persistence) is activated here at the latest;
         # it wraps every spawn below with its hook preload and environment pins.
@@ -973,6 +979,7 @@ class Engine(EngineScoreMixin, EngineBase):
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
                             numa_utils.configure_subprocess(server_args, gpu_id),
+                            mark_scheduler_subprocess(),
                         ):
                             proc.start()
                     writer.close()
