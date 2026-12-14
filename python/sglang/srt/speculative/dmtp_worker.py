@@ -1,10 +1,16 @@
 import logging
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import torch
 
-from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
+from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    draft_model_scope,
+    in_draft_model_scope,
+    resolve_model_execution_configs,
+)
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -184,6 +190,10 @@ class DMTPWorkerV2(DFlashWorkerV2):
         with get_spec().override(
             **{**self._mtp_spec, "speculative_num_draft_tokens": 2}
         ):
+            self._mtp_execution_configs = self._resolve_mtp_execution_configs(
+                server_args, target_worker
+            )
+        with self._mtp_build_scope(speculative_num_draft_tokens=2):
             self._mtp = EagleDraftWorker(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -248,10 +258,39 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 "shared draft KV and the stock verify."
             )
 
+    @staticmethod
+    def _resolve_mtp_execution_configs(server_args, target_worker):
+        mtp_config = ModelConfig.from_server_args(
+            server_args,
+            model_path=get_model().model_path,
+            model_revision=get_model().revision,
+            is_draft_model=True,
+        )
+        resolved = resolve_model_execution_configs(
+            {
+                ModelRole.TARGET: target_worker.model_runner.model_config,
+                ModelRole.DRAFT: mtp_config,
+            }
+        )
+        return MappingProxyType(
+            {
+                **get_model().execution_configs,
+                ModelRole.DRAFT: resolved[ModelRole.DRAFT],
+            }
+        )
+
+    @contextmanager
+    def _mtp_build_scope(self, **spec_overrides):
+        with (
+            get_spec().override(**{**self._mtp_spec, **spec_overrides}),
+            get_model().override(execution_configs=self._mtp_execution_configs),
+        ):
+            yield
+
     @contextmanager
     def _mtp_scope(self):
         with (
-            get_spec().override(**self._mtp_spec),
+            self._mtp_build_scope(),
             draft_tp_context(self._mtp.parallel_layout),
             draft_model_scope(),
         ):
@@ -288,7 +327,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             token_to_kv_pool_allocator,
             sampling_params_pool,
         )
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.alloc_memory_pool(
                 memory_pool_config,
                 req_to_token_pool,
@@ -319,7 +358,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
 
     def init_attention_backends(self):
         super().init_attention_backends()
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.init_attention_backends()
         if self._mtp.draft_runtime is not STOCK_EAGLE_DRAFT_RUNTIME:
             raise ValueError("DMTP needs the stock EAGLE draft runtime for native MTP.")
@@ -330,7 +369,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         hooks = self._mtp.draft_runner.capture_tail_hooks
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.init_cuda_graphs()
 
     def _split_target_hidden(self, hidden):
