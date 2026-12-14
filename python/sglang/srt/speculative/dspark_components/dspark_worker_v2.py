@@ -493,12 +493,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        from sglang.srt.models.dspark_mla import MLADSparkModel
+
         self._enable_ring_static_epilogue = (
             static_mode
             and not dsv41_static
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
-            and hasattr(self.draft_model, "project_context_latent_pe")
+            and isinstance(self.draft_model, MLADSparkModel)
             and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
         if self._enable_ring_static_epilogue:

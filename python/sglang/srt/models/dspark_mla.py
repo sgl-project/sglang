@@ -65,7 +65,7 @@ from sglang.srt.models.dspark import (
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
-def attn_tp_allreduce_add_rmsnorm(
+def _attn_tp_allreduce_add_rmsnorm(
     norm: RMSNorm,
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1030,7 +1030,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 residual = hidden_states
                 hidden_states = layer.input_layernorm(hidden_states)
             else:
-                hidden_states, residual = attn_tp_allreduce_add_rmsnorm(
+                hidden_states, residual = _attn_tp_allreduce_add_rmsnorm(
                     layer.input_layernorm,
                     hidden_states,
                     residual,
@@ -1041,14 +1041,14 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-            hidden_states, residual = attn_tp_allreduce_add_rmsnorm(
+            hidden_states, residual = _attn_tp_allreduce_add_rmsnorm(
                 layer.post_attention_layernorm,
                 attn_out,
                 residual,
                 use_ar_fusion=use_ar_fusion,
             )
             hidden_states = layer.mlp(hidden_states)
-        hidden_states, _ = attn_tp_allreduce_add_rmsnorm(
+        hidden_states, _ = _attn_tp_allreduce_add_rmsnorm(
             self.norm, hidden_states, residual, use_ar_fusion=use_ar_fusion
         )
         return LogitsProcessorOutput(
