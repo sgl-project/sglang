@@ -18,15 +18,15 @@ _FAST_TOPK_SUPPORTED_K = (512, 2048)
 
 
 @cache_once
-def _jit_fast_topk_module(topk: int) -> Module:
-    """Compile and cache the JIT fast top-k module for a given k."""
+def _jit_fast_topk_module(topk: int, deterministic: bool) -> Module:
+    """Compile and cache the JIT fast top-k module for a given k and mode."""
     # Checks on the compile key live here, not in `fast_topk`: `cache_once`
-    # keys on `topk`, so this runs once per specialisation.
+    # keys on (`topk`, `deterministic`), so this runs once per specialisation.
     if topk not in _FAST_TOPK_SUPPORTED_K:
         raise RuntimeError(
             f"Unsupported topk {topk}. Supported: {_FAST_TOPK_SUPPORTED_K}"
         )
-    args = make_cpp_args(topk, is_arch_support_pdl())
+    args = make_cpp_args(topk, is_arch_support_pdl(), deterministic)
     return load_jit(
         "fast_topk",
         *args,
@@ -40,6 +40,7 @@ def fast_topk(
     lengths: torch.Tensor,
     topk: int,
     row_starts: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """
     Per-row top-k selection over a fp32 score matrix.
@@ -47,7 +48,8 @@ def fast_topk(
     Row b selects the `topk` largest values in
     ``score[b, row_starts[b] : row_starts[b] + lengths[b]]`` and returns their
     indices relative to ``row_starts[b]``. Slots beyond ``lengths[b]`` are -1.
-    Output order within a row is unspecified (atomic collection order).
+    Output order within a row is unspecified (atomic collection order), unless
+    ``deterministic``.
 
     Parameters
     ----------
@@ -56,6 +58,10 @@ def fast_topk(
     topk       : number of indices per row; 512 or 2048
     row_starts : optional CUDA int32 tensor [B]; if omitted, every row starts at 0
                  and no tensor is allocated
+    deterministic : if True, indices are in ascending order, ties at the k-th value
+                 keep the lowest indices, and the selection stays exact when many
+                 scores share the threshold's fp16 bin. Scores are ordered by their
+                 bits: -0.0 ranks below +0.0. Slower than the default.
 
     Returns
     -------
@@ -64,6 +70,6 @@ def fast_topk(
     batch = score.shape[0]
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
-    module = _jit_fast_topk_module(topk)
+    module = _jit_fast_topk_module(topk, deterministic)
     module.fast_topk(score, row_starts, indices, lengths)
     return indices
