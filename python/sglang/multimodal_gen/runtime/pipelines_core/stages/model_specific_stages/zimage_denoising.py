@@ -8,19 +8,16 @@ from torch import nn
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_world_size
-from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    DENOISING_LOOP_STATE,
+    set_forward_context,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
 class ZImageDenoisingStage(DenoisingStage):
-    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        try:
-            return super().forward(batch, server_args)
-        finally:
-            batch.extra.pop("zimage_batched_cfg_conditioning", None)
-
     def _predict_noise_with_cfg(
         self,
         current_model: nn.Module,
@@ -73,7 +70,8 @@ class ZImageDenoisingStage(DenoisingStage):
         positive, negative = cfg_policy.branches
         sp_size = get_sp_world_size()
         sources = (positive, negative, sp_size)
-        cached = batch.extra.get("zimage_batched_cfg_conditioning")
+        loop_state = batch.extra.setdefault(DENOISING_LOOP_STATE, {})
+        cached = loop_state.get("zimage_batched_cfg_conditioning")
         if (
             cached is None
             or cached[0][0] is not positive
@@ -83,7 +81,7 @@ class ZImageDenoisingStage(DenoisingStage):
             conditioning = self._build_batched_cfg_conditioning(
                 positive, negative, stack_rope=sp_size > 1
             )
-            batch.extra["zimage_batched_cfg_conditioning"] = (sources, conditioning)
+            loop_state["zimage_batched_cfg_conditioning"] = (sources, conditioning)
         else:
             conditioning = cached[1]
         positive.configure_batch(batch)

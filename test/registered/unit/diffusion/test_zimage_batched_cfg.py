@@ -9,7 +9,9 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
 from sglang.multimodal_gen.configs.sample.zimage import ZImageSamplingParams
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch
+from sglang.multimodal_gen.runtime.managers.forward_context import DENOISING_LOOP_STATE
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.zimage_denoising import (
     ZImageDenoisingStage,
 )
@@ -88,15 +90,14 @@ class TestZImageBatchedCFG(CustomTestCase):
         result = self.stage._predict_noise_with_cfg(**self.kwargs)
         torch.testing.assert_close(result, torch.full_like(result, 15), rtol=0, atol=0)
         self.assertEqual(self.stage.forward_batches, [2])
-        conditioning = self.batch.extra["zimage_batched_cfg_conditioning"][1]
+        loop_state = self.batch.extra[DENOISING_LOOP_STATE]
+        conditioning = loop_state["zimage_batched_cfg_conditioning"][1]
         self.assertEqual(conditioning["caption_valid_lens"].tolist(), [11, 8])
         self.assertIs(
             conditioning["freqs_cis"], self.policy.branches[0].kwargs["freqs_cis"]
         )
         self.stage._predict_noise_with_cfg(**self.kwargs)
-        self.assertIs(
-            self.batch.extra["zimage_batched_cfg_conditioning"][1], conditioning
-        )
+        self.assertIs(loop_state["zimage_batched_cfg_conditioning"][1], conditioning)
         self.kwargs["cfg_policy"] = self.config.cfg_policy.build(
             self.batch, {}, self._branch(True, 3).kwargs, self.negative.kwargs
         )
@@ -104,40 +105,62 @@ class TestZImageBatchedCFG(CustomTestCase):
         torch.testing.assert_close(
             changed, torch.full_like(changed, 20), rtol=0, atol=0
         )
-        self.assertIsNot(
-            self.batch.extra["zimage_batched_cfg_conditioning"][1], conditioning
-        )
+        self.assertIsNot(loop_state["zimage_batched_cfg_conditioning"][1], conditioning)
 
     def test_exact_quality_keeps_serial_predictions(self):
         self.batch.sampling_params.quality = "exact"
         result = self.stage._predict_noise_with_cfg(**self.kwargs)
         torch.testing.assert_close(result, torch.full_like(result, 15), rtol=0, atol=0)
         self.assertEqual(self.stage.forward_batches, [1, 1])
-        self.assertNotIn("zimage_batched_cfg_conditioning", self.batch.extra)
+        self.assertNotIn(DENOISING_LOOP_STATE, self.batch.extra)
 
     def test_memory_mode_keeps_serial_predictions(self):
         self.args.performance_mode = "memory"
         result = self.stage._predict_noise_with_cfg(**self.kwargs)
         torch.testing.assert_close(result, torch.full_like(result, 15), rtol=0, atol=0)
         self.assertEqual(self.stage.forward_batches, [1, 1])
-        self.assertNotIn("zimage_batched_cfg_conditioning", self.batch.extra)
+        self.assertNotIn(DENOISING_LOOP_STATE, self.batch.extra)
 
     def test_request_conditioning_cleanup_on_success_and_failure(self):
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
-            DenoisingStage,
+        denoising = "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising"
+        ctx = SimpleNamespace(
+            image_kwargs={},
+            pos_cond_kwargs={},
+            neg_cond_kwargs={},
+            guidance=None,
+            latents=torch.zeros(1),
+            timesteps=torch.zeros(1),
         )
-
         for error in (None, RuntimeError("generation failed")):
             self.stage._predict_noise_with_cfg(**self.kwargs)
-            with patch.object(
-                DenoisingStage, "forward", return_value=self.batch, side_effect=error
+            with (
+                patch.object(
+                    DenoisingStage, "_prepare_denoising_loop", return_value=ctx
+                ),
+                patch.object(
+                    DenoisingStage,
+                    "_run_denoising_loop",
+                    return_value=torch.zeros(1),
+                    side_effect=error,
+                ),
+                patch.object(DenoisingStage, "_finalize_denoising_loop"),
+                patch(f"{denoising}.init_rollout_env_if_enabled"),
+                patch(f"{denoising}.finalize_rollout_if_enabled"),
             ):
                 if error is None:
-                    self.assertIs(self.stage.forward(self.batch, self.args), self.batch)
+                    self.assertIs(
+                        self.stage._denoise(self.batch, self.args), self.batch
+                    )
                 else:
                     with self.assertRaisesRegex(RuntimeError, "generation failed"):
-                        self.stage.forward(self.batch, self.args)
-            self.assertNotIn("zimage_batched_cfg_conditioning", self.batch.extra)
+                        self.stage._denoise(self.batch, self.args)
+            self.assertNotIn(DENOISING_LOOP_STATE, self.batch.extra)
+
+    def test_stage_keeps_the_shared_denoising_loop(self):
+        for name in ("forward", "_denoise", "_run_denoising_loop"):
+            self.assertIs(
+                getattr(ZImageDenoisingStage, name), getattr(DenoisingStage, name)
+            )
 
     def test_sp_conditioning_stacks_branch_rope(self):
         with patch(
@@ -145,7 +168,9 @@ class TestZImageBatchedCFG(CustomTestCase):
             return_value=8,
         ):
             self.stage._predict_noise_with_cfg(**self.kwargs)
-        conditioning = self.batch.extra["zimage_batched_cfg_conditioning"][1]
+        conditioning = self.batch.extra[DENOISING_LOOP_STATE][
+            "zimage_batched_cfg_conditioning"
+        ][1]
         self.assertEqual(conditioning["freqs_cis"][0][0].shape, (2, 32, 4))
 
     @patch(
