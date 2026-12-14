@@ -7,7 +7,10 @@ import torch
 
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.speculative import dflash_worker_v2 as dw
-from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
+from sglang.srt.speculative.dflash_aux_graph_runner import (
+    DFlashAuxGraphRunner,
+    DFlashSplitAuxGraphRunner,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -253,6 +256,104 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         self.assertEqual(len(eager), 4)
         self.assertEqual(len(logs.records), 1)
         self.assertIn("Logged once per worker", logs.records[0].getMessage())
+
+
+def _split_runner(*, capture_bs=(1, 2, 4, 8), with_corrector=True):
+    runner = DFlashSplitAuxGraphRunner(
+        lambda hidden, positions: None,
+        lambda **kwargs: None,
+        capture_bs=capture_bs,
+        block_size=_BLOCK,
+        hidden_width=_WIDTH,
+        hidden_dtype=torch.float32,
+        with_corrector=with_corrector,
+        device=torch.device("cpu"),
+    )
+    runner.graphs = {bs: (f"project{bs}", f"store{bs}") for bs in runner.capture_bs}
+    return runner
+
+
+def _store_batch(bs, *, seed, with_corrector=True):
+    gen = torch.Generator().manual_seed(seed)
+    cache_loc = torch.randint(1, 1000, (bs * _BLOCK,), generator=gen)
+    return dict(
+        cache_loc=cache_loc,
+        cache_loc_2d=cache_loc.view(bs, _BLOCK),
+        commit_lens=torch.randint(1, _BLOCK + 1, (bs,), generator=gen).int(),
+        corrector_rpi=(
+            torch.randint(1, 100, (bs,), generator=gen) if with_corrector else None
+        ),
+    )
+
+
+class TestDFlashSplitAuxGraphRunner(CustomTestCase):
+    def _projected(self, runner, bs):
+        # project() replays on a CUDA stream; the store reads only what it records.
+        runner._projected = (bs, runner.bucket_for(bs))
+
+    def test_store_replays_the_bucket_of_this_rounds_projection(self):
+        runner = _split_runner()
+        for bs, bucket in ((1, 1), (3, 4), (5, 8), (8, 8)):
+            with self.subTest(bs=bs):
+                self.assertTrue(runner.can_run(bs))
+                self._projected(runner, bs)
+                graph = runner.load_store(**_store_batch(bs, seed=bs))
+                self.assertEqual(graph, f"store{bucket}")
+        self.assertFalse(runner.can_run(0))
+        self.assertFalse(runner.can_run(9))
+
+    def test_padding_requests_commit_nothing_after_a_larger_batch(self):
+        for with_corrector in (True, False):
+            with self.subTest(with_corrector=with_corrector):
+                runner = _split_runner(with_corrector=with_corrector)
+                self._projected(runner, 8)
+                runner.load_store(
+                    **_store_batch(8, seed=0, with_corrector=with_corrector)
+                )
+                small = _store_batch(3, seed=1, with_corrector=with_corrector)
+                self._projected(runner, 3)
+                runner.load_store(**small)
+                rows = 3 * _BLOCK
+                self.assertTrue(
+                    torch.equal(runner.cache_loc[:rows], small["cache_loc"])
+                )
+                self.assertTrue(
+                    torch.equal(runner.commit_lens[:3], small["commit_lens"])
+                )
+                self.assertEqual(int(runner.commit_lens[3]), 0)
+                if with_corrector:
+                    self.assertTrue(
+                        torch.equal(runner.corrector_rpi[:3], small["corrector_rpi"])
+                    )
+                    self.assertEqual(int(runner.corrector_rpi[3]), 0)
+
+    def test_store_refuses_a_round_it_did_not_project(self):
+        runner = _split_runner()
+        with self.assertRaisesRegex(RuntimeError, "without this round's projection"):
+            runner.load_store(**_store_batch(2, seed=0))
+        self._projected(runner, 2)
+        runner.load_store(**_store_batch(2, seed=0))
+        # One store per projection.
+        with self.assertRaisesRegex(RuntimeError, "without this round's projection"):
+            runner.load_store(**_store_batch(2, seed=0))
+
+    def test_cleanup_releases_both_graphs_of_every_bucket(self):
+        runner = _split_runner(capture_bs=(1, 2))
+        reset = []
+        graph = lambda name: SimpleNamespace(reset=lambda: reset.append(name))
+        runner.graphs = {bs: (graph(f"p{bs}"), graph(f"s{bs}")) for bs in (1, 2)}
+        runner.cleanup()
+        self.assertEqual(sorted(reset), ["p1", "p2", "s1", "s2"])
+        self.assertEqual(runner.graphs, {})
+
+    def test_store_checks_rows_and_corrector_against_the_projection(self):
+        runner = _split_runner()
+        self._projected(runner, 2)
+        with self.assertRaisesRegex(ValueError, "cache_loc_2d"):
+            runner.load_store(**_store_batch(3, seed=0))
+        self._projected(runner, 2)
+        with self.assertRaisesRegex(ValueError, "corrector rows"):
+            runner.load_store(**_store_batch(2, seed=0, with_corrector=False))
 
 
 if __name__ == "__main__":
