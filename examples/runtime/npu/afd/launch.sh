@@ -58,6 +58,8 @@ print(json.dumps(dict(
     executor=os.getenv("AFD_EXECUTOR", "layered"), graph=os.getenv("AFD_FFN_GRAPH", "1") == "1",
     model_id=os.getenv("AFD_MODEL_ID", Path(os.environ["MODEL_PATH"]).name),
     expert_quant=os.getenv("AFD_EXPERT_QUANT", "w8a8"),
+    fused_activation=os.getenv("AFD_FUSED_ACTIVATION", "0") == "1",
+    submit_batch_size=int(os.getenv("AFD_SUBMIT_BATCH_SIZE", "1")),
     elastic_dir=os.getenv("AFD_ELASTIC_DIR", ""),
 )))
 PY

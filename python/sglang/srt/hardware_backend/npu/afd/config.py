@@ -19,6 +19,8 @@ class AFDConfig:
     timeout: int = 600
     model_id: str = ""
     expert_quant: str = "w8a8"
+    fused_activation: bool = False
+    submit_batch_size: int = 1
 
     @classmethod
     def parse(cls, raw):
@@ -44,8 +46,23 @@ class AFDConfig:
             raise ValueError("Mega requires a static W4A8 pool")
         if type(self.graph) is not bool:
             raise TypeError("graph must be a boolean")
+        if type(self.fused_activation) is not bool:
+            raise TypeError("fused_activation must be a boolean")
+        if self.fused_activation and self.expert_quant != "w8a8":
+            raise ValueError("Fused clipped activation requires W8A8")
         if self.graph and self.executor == "grouped":
             raise ValueError("FFN graph requires layered or mega execution")
+        if (
+            type(self.submit_batch_size) is not int
+            or not 1 <= self.submit_batch_size <= 64
+        ):
+            raise ValueError("submit_batch_size must be an integer in [1, 64]")
+        if self.submit_batch_size > 1 and (
+            self.elastic_dir or self.executor != "layered" or not self.graph
+        ):
+            # Resize must check for a drain before every receive. Mega checks
+            # the device status before allowing another transaction.
+            raise ValueError("Batched submission needs a static layered FFN graph")
         if self.elastic_dir and (
             not self.model_id or not Path(self.elastic_dir).is_absolute()
         ):

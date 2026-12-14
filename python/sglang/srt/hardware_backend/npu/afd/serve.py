@@ -24,7 +24,10 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
     graph = None
     if status is not None:
         status.phase = "serving"
-    print(f"FFN ready shard={shard} layers={len(bank.up.weights)}", flush=True)
+    print(
+        f"FFN ready shard={shard} layers={len(bank.up.weights)} submit_batch_size={cfg.submit_batch_size}",
+        flush=True,
+    )
     with torch.npu.stream(stream):
         step = 0
         while not steps or step < steps:
@@ -38,12 +41,20 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                     info = cam.transaction(bank)
             if graph is None:
                 info = cam.transaction(bank)
+                count = 1
             else:
-                graph.replay()
+                # One stream owns the receive, both projections and combine.
+                # The next replay can reuse its storage after the combine.
+                # Only the last transaction's metadata survives the batch.
+                count = cfg.submit_batch_size
+                if steps:
+                    count = min(count, steps - step)
+                for _ in range(count):
+                    graph.replay()
             stream.synchronize()
             if cfg.executor == "mega":
                 cam.check_status()
-            step += 1
+            step += count
             if status is not None:
                 status.completed = step
             if shard == 0 and (
@@ -53,7 +64,7 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                     and shape.layers <= step <= shape.layers + cfg.draft_layers + 1
                 )
                 or (cfg.attention > 1 and (step - 1) % shape.layers == 0)
-                or step % 256 == 0
+                or step % 256 < count
             ):
                 print(
                     f"FFN step={step} rows,source,layer={info[:3].tolist()}", flush=True

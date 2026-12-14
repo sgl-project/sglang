@@ -64,8 +64,8 @@ def main():
                     raise TimeoutError("replacement FFN workers failed to register")
                 time.sleep(0.1)
             request_resize(pool)
-        if i and args.sources > 1:
-            # The second source is idle while the group changes. A switch
+        if i:
+            # Every source is idle while the group changes. A switch
             # driven by the next dispatch alone would deadlock here.
             wait_for_pool(pool, 100)
         for _ in range(3):

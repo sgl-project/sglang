@@ -28,10 +28,17 @@ def read_workload(args):
         if args.max_input and item["metadata"]["input_length"] > args.max_input:
             continue
         rows.append((i, item["prompt"]))
-    required = args.offset + args.warmup + args.count * args.repeats * len(args.rates)
+    measured = args.count * args.repeats * len(args.rates)
+    if args.restart_after_warmup:
+        required = args.offset + max(args.warmup, measured)
+    else:
+        required = args.offset + args.warmup + measured
     if len(rows) < required:
         raise ValueError(f"Need {required} distinct rows, got {len(rows)}")
-    return digest, iter(rows[args.offset : required])
+    selected = rows[args.offset : required]
+    if args.restart_after_warmup:
+        selected = selected[: args.warmup] + selected[:measured]
+    return digest, iter(selected)
 
 
 def post(url, payload, stream):
@@ -134,6 +141,12 @@ def run(rows, args, pool, clients, rate, seed):
             results.append(task.result())
         else:
             failures.append({"index": index, "error": repr(error)[:256]})
+        if args.progress and (len(results) + len(failures)) % args.progress == 0:
+            elapsed = time.perf_counter() - start
+            print(
+                f"completed={len(results)} failed={len(failures)} elapsed={elapsed:.1f}s",
+                flush=True,
+            )
     duration = time.perf_counter() - start
     summary = {
         "completed": len(results),
@@ -164,6 +177,14 @@ def main():
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--warmup", type=int, default=16)
+    parser.add_argument(
+        "--restart-after-warmup",
+        action="store_true",
+        help="Restart at --offset to measure all rows. Disable the server prefix cache.",
+    )
+    parser.add_argument(
+        "--progress", type=int, default=0, help="Report every N collected results"
+    )
     parser.add_argument("--concurrency", type=int, default=64)
     parser.add_argument("--rates", nargs="+", default=["inf"])
     parser.add_argument("--repeats", type=int, default=1)
@@ -173,7 +194,7 @@ def main():
     args = parser.parse_args()
     if (
         min(args.count, args.repeats, args.concurrency, args.output_tokens) < 1
-        or min(args.warmup, args.offset) < 0
+        or min(args.warmup, args.offset, args.progress) < 0
     ):
         parser.error("Invalid workload size")
     if any(r != "inf" and not 0 < float(r) < math.inf for r in args.rates):

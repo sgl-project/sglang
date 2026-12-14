@@ -20,12 +20,18 @@ def main():
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--expert-quant", choices=("w4a8", "w8a8"), default="w8a8")
     parser.add_argument("--experts-per-shard", type=int, default=32)
+    parser.add_argument("--fused-activation", action="store_true")
     args = parser.parse_args()
     root = args.model_path
     torch.npu.set_device(0)
     torch.manual_seed(17)
     cfg = AFDConfig(
-        1, 8, "127.0.0.1:29480", executor="layered", expert_quant=args.expert_quant
+        1,
+        8,
+        "127.0.0.1:29480",
+        executor="layered",
+        expert_quant=args.expert_quant,
+        fused_activation=args.fused_activation,
     )
     n = args.experts_per_shard
     assert n >= 4

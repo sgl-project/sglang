@@ -26,7 +26,9 @@ class Projection:
 
     def append(self, weights, scales, compensation=None, *, down=False):
         # The GMM ABI is expert-major [E, K, N], packed to FRACTAL_NZ.
-        w = torch.stack(weights).transpose(1, 2).contiguous().npu()
+        # Transpose on the device instead of traversing each large expert
+        # projection with a strided copy on the host at startup.
+        w = torch.stack(weights).npu().transpose(1, 2).contiguous()
         w = torch_npu.npu_format_cast(w, 29)
         if compensation is not None:
             # ModelSlim packs two adjacent outputs into each byte. The A3
@@ -74,7 +76,12 @@ class ExpertBank:
     def __init__(self, path, cfg, shape, shard):
         from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
 
-        self.activate = _clipped_swiglu_quant
+        if cfg.fused_activation:
+            from .activation import clipped_swiglu_quant
+
+            self.activate = clipped_swiglu_quant
+        else:
+            self.activate = _clipped_swiglu_quant
         self.shape = shape
         self.layered = cfg.executor == "layered"
         self.int4 = cfg.expert_quant == "w4a8"

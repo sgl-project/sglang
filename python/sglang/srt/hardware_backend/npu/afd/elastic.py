@@ -81,6 +81,8 @@ def request_resize(cfg):
 
 
 def _submit(cfg, path):
+    if (path / "failed.json").exists():
+        raise RuntimeError("AFD switch failed. Restart the group")
     current = AFDConfig.parse((path / "current.json").read_text())
     if (
         replace(current, address=cfg.address, ffn=cfg.ffn) != cfg
@@ -132,17 +134,15 @@ class ElasticCAM:
                 raise RuntimeError("Use a fresh control directory for each elastic job")
             self.commit()
         self.link.source_fence("initial_pool")
-        # A P/D peer may have no requests while another peer blocks at the
-        # switch. All sources must still enter the new rendezvous.
-        self._watcher = None
-        if cfg.attention > 1:
-            self._watcher = threading.Thread(
-                target=self._watch,
-                args=(torch.npu.current_device(),),
-                name="afd-pool-watch",
-                daemon=True,
-            )
-            self._watcher.start()
+        # An idle source must join too, even when the controller scales an
+        # idle single-source service before admitting the next request.
+        self._watcher = threading.Thread(
+            target=self._watch,
+            args=(torch.npu.current_device(),),
+            name="afd-pool-watch",
+            daemon=True,
+        )
+        self._watcher.start()
 
     def _watch(self, device):
         torch.npu.set_device(device)
@@ -243,8 +243,7 @@ class ElasticCAM:
 
     def close(self):
         self._stop.set()
-        if self._watcher is not None:
-            self._watcher.join()
+        self._watcher.join()
         with self._lock:
             torch.npu.synchronize()
             self.link.source_fence("end_sources")

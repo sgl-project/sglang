@@ -89,10 +89,27 @@ class TestAFD(unittest.TestCase):
     def test_packed_experts(self):
         layered = replace(self.cfg, executor="layered")
         packed = replace(layered, expert_quant="w4a8")
+        with self.assertRaises(ValueError):
+            replace(packed, fused_activation=True)
+        with self.assertRaises(TypeError):
+            replace(layered, fused_activation="true")
         self.assertNotEqual(packed.signature(self.shape), layered.signature(self.shape))
         for bad in ("w4a8", "w4a16"):
             with self.assertRaises(ValueError):
                 replace(self.cfg, expert_quant=bad)
+
+    def test_bounded_submission(self):
+        graph = replace(self.cfg, executor="layered", graph=True, submit_batch_size=8)
+        for size in (False, 0, -1, 1.5, 65):
+            with self.assertRaises(ValueError):
+                replace(graph, submit_batch_size=size)
+        for options in (
+            {"graph": False},
+            {"executor": "mega", "expert_quant": "w4a8"},
+            {"elastic_dir": str(Path.cwd() / "ctrl"), "model_id": "test"},
+        ):
+            with self.assertRaisesRegex(ValueError, "Batched submission"):
+                replace(graph, **options)
 
     def test_mega(self):
         valid = replace(self.cfg, executor="mega", expert_quant="w4a8", graph=True)

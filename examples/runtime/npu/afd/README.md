@@ -93,6 +93,8 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 routed weights. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
 | `AFD_FFN_GRAPH` | 1 | Set to 0 to run the layered FFN eagerly. |
+| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
+| `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
 | `AFD_DBO` | 0 | Two-batch overlap on eager TP1 attention without speculation. |
 
@@ -101,6 +103,20 @@ full, SWA, C4 and C128 slot lists. Each layer sends one microbatch's routed
 work before starting the other microbatch's attention. Only one CAM
 transaction is outstanding per source. Single-token batches and splits
 inside a request at a non-C128 boundary stay unsplit.
+
+The fused activation requires Triton-Ascend (tested with
+`3.6.0+dev20261105160244`). It reads the current expert counts on device
+on every replay. It skips unused capacity, including uninitialized NaNs.
+The fast path takes contiguous BF16 gate/up rows of width 4096 and up to
+256 contiguous integer counts. Other shapes use SGLang's reference path.
+Small floating-point differences in per-token scales are possible.
+
+FFN graph submission batches are independent of model forwards. After the
+first eager transaction, a single stream queues the configured number of
+replays against the same buffers. The worker waits for the last combine
+before reporting progress. Logs sample the final metadata of a batch.
+If traffic stops mid-batch, a receive can remain blocked. Keep the default
+for online EP replacement or for per-transaction progress reporting.
 
 The layered path uses Push CAM and two grouped projections. Mega uses
 Pull CAM and a fused FFN transaction. It requires static EP, eager attention
@@ -163,12 +179,48 @@ python -m sglang.srt.hardware_backend.npu.afd.elastic --config "$NEW_CFG" --wait
 
 The controller checks the registered contracts and queues the change.
 Each source finishes its current combine and joins the new group. A watcher
-lets idle P/D peers join too. With one source the next dispatch initiates
-the switch, so keep traffic flowing when using `--wait`. After warmup, rank
+lets idle sources join without waiting for traffic. After warmup, rank
 0 drains the old workers, then publishes `current.json` after all sources
 have retired the old group. KV remains on the attention workers. A wait
 timeout leaves the switch pending. A failed switch needs a group restart.
 Automatic scaling decisions and rollback are outside this protocol.
+
+### On-demand local FFN workers
+
+Instead of preparing each replacement by hand, use the optional controller
+on a single host with loopback CAM. Start it after the initial elastic job
+writes `current.json`. The controller must inherit the same operator, model
+ID, HCCL and buffer settings. Reserve **only spare devices** for this process.
+For instance, if the active 2F pool uses 8 and 9, reserve four devices to
+grow to 4F and another two to return to 2F. Use a checkpoint that fits both.
+
+```bash
+source examples/runtime/npu/afd/env.sh
+ASCEND_RT_VISIBLE_DEVICES=10,11,12,13,14,15 \
+  python -m sglang.srt.hardware_backend.npu.afd.controller \
+  --control-dir "$AFD_ELASTIC_DIR" --model-path "$MODEL_PATH" \
+  --pool 10,11,12,13 --pool 14,15
+```
+
+Use a second shell for requests. The Unix socket is protected by the
+private control directory. No TCP listener is opened for the controller.
+
+```bash
+socket="$AFD_ELASTIC_DIR/scale.sock"
+curl --unix-socket "$socket" http://localhost/is_scaling_elastic_ep
+curl --unix-socket "$socket" -H 'Content-Type: application/json' \
+  -d '{"role":"ffn","new_data_parallel_size":4,"drain_timeout":180}' \
+  http://localhost/scale_elastic_ep
+```
+
+Here the size counts FFN shards. Repeat with size 2 to shrink. The deadline
+includes loading. A successful reply reports weight loading and switching
+separately. Requests continue on the old pool during loading. Read
+`ffn-<port>.log` for worker status ports. A post-publication timeout leaves
+the switch pending and blocks further changes. Restart the whole deployment
+on failure. Supervise the controller, original processes and child jobs
+together. Do not mix the HTTP and manual controllers. The controller does
+not discover free devices or scale attention workers.
 
 ## Standalone checks
 
@@ -176,8 +228,11 @@ Automatic scaling decisions and rollback are outside this protocol.
 source examples/runtime/npu/afd/env.sh
 python test/manual/npu/afd/test_config.py
 python test/manual/npu/afd/test_management.py
+python test/manual/npu/afd/test_controller.py
 python test/manual/npu/afd/test_overlap.py
 ASCEND_RT_VISIBLE_DEVICES=5 python test/manual/npu/afd/test_experts.py --model-path "$MODEL_PATH"
+ASCEND_RT_VISIBLE_DEVICES=5 python test/manual/npu/afd/test_experts.py --model-path "$MODEL_PATH" --fused-activation
+ASCEND_RT_VISIBLE_DEVICES=5 python test/manual/npu/afd/test_activation.py --benchmark
 ASCEND_RT_VISIBLE_DEVICES=12,13,14,15 torchrun --nproc-per-node 4 --master-port 29433 \
   -m sglang.srt.hardware_backend.npu.afd.probe \
   --config '{"attention":2,"ffn":2,"address":"127.0.0.1:29434","max_tokens":128}'
