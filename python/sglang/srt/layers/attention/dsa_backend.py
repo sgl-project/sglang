@@ -3158,18 +3158,26 @@ class DeepseekSparseAttnBackend(
                 # zero-copy view of it. `not _is_hip` keeps CUDA byte-identical.
                 if q_all is None or not _is_hip:
                     q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            topk_lengths = None
+            if (
+                self.use_tilelang_topk_lengths
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            ):
+                topk_lengths = metadata.dsa_cache_seqlens_int32
+                q_rows = q_all.shape[0]
+                if (
+                    topk_lengths.shape[0] > q_rows
+                    and metadata.dsa_seqlens_expanded.shape[0] == q_rows
+                ):
+                    # Only the clipped lengths have trailing zeros for MLP sync.
+                    topk_lengths = topk_lengths[:q_rows]
             return self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
-                topk_lengths=(
-                    metadata.dsa_cache_seqlens_int32
-                    if self.use_tilelang_topk_lengths
-                    and forward_batch.forward_mode == ForwardMode.EXTEND
-                    else None
-                ),
+                topk_lengths=topk_lengths,
                 use_split_topk_lengths=True,
             )
         elif dsa_impl == "triton":

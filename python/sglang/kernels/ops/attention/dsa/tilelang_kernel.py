@@ -1292,6 +1292,7 @@ def tilelang_sparse_fwd(
 ) -> torch.Tensor:
     assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
     num_heads = q.shape[1]
+    num_tokens = q.shape[0]
     dim = q.shape[2]
     tail_dim = dim - d_v
     topk = indices.shape[-1]
@@ -1299,14 +1300,16 @@ def tilelang_sparse_fwd(
 
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     use_cuda_bf16_split = not (_is_hip or is_fp8_kv) and _use_cuda_bf16_split(
-        num_tokens=q.shape[0], num_heads=num_heads
+        num_tokens=num_tokens, num_heads=num_heads
     )
     # The bounded split matches the fixed kernel's LSE contraction for the
-    # GLM TP8 geometry. The fixed split handles other head/latent layouts.
+    # GLM TP8 geometry. Keep the fixed kernel for single-row launches, where
+    # checking lengths costs latency when every CTA has work.
     split_lengths = (
         topk_lengths
         if use_split_topk_lengths
         and use_cuda_bf16_split
+        and num_tokens > 1
         and (num_heads, d_v, tail_dim) == (8, 512, 0)
         else None
     )

@@ -238,7 +238,17 @@ class TestTileLangDSAZeroRope(CustomTestCase):
             wraps=tilelang_kernel.sparse_mla_fwd_decode_partial,
         ) as partial_factory:
             bounded()
-        self.assertTrue(partial_factory.call_args.kwargs["use_topk_lengths"])
+            self.assertTrue(partial_factory.call_args.kwargs["use_topk_lengths"])
+            tilelang_kernel.tilelang_sparse_fwd(
+                q[-1:],
+                kv,
+                indices[-1:],
+                scale,
+                d_v,
+                lengths[-1:],
+                use_split_topk_lengths=True,
+            )
+            self.assertFalse(partial_factory.call_args.kwargs["use_topk_lengths"])
         bounded_partial(*partial_inputs, lengths)
 
         graph = torch.cuda.CUDAGraph()

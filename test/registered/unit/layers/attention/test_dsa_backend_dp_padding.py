@@ -131,18 +131,47 @@ class TestDSABackendDPPadding(CustomTestCase):
                     self._check_sparse_prefill_padding(implementation, real_rows)
 
     def test_tilelang_prefill_passes_lengths_to_split(self):
-        self._check_sparse_prefill_padding("tilelang", 34, use_topk_lengths=True)
+        lengths = torch.arange(1, 35, dtype=torch.int32)
+        self._check_sparse_prefill_padding(
+            "tilelang",
+            34,
+            expanded_lengths=lengths,
+            lengths=lengths,
+            expected_lengths=lengths,
+        )
+
+    def test_tilelang_prefill_trims_tp_padded_lengths(self):
+        """TileLang keeps the row bounds when attention trims MLP-sync padding."""
+        lengths = torch.arange(1, 130, dtype=torch.int32)
+        self._check_sparse_prefill_padding(
+            "tilelang",
+            129,
+            expanded_lengths=lengths,
+            lengths=torch.nn.functional.pad(lengths, (0, 3)),
+            expected_lengths=lengths,
+        )
+
+    def test_tilelang_prefill_drops_misaligned_lengths(self):
+        """A surplus that includes a real metadata row must fall back."""
+        lengths = torch.arange(1, 131, dtype=torch.int32)
+        self._check_sparse_prefill_padding(
+            "tilelang",
+            129,
+            expanded_lengths=lengths,
+            lengths=torch.nn.functional.pad(lengths, (0, 2)),
+        )
 
     def _check_sparse_prefill_padding(
-        self, implementation, real_rows, *, use_topk_lengths=False
+        self,
+        implementation,
+        real_rows,
+        *,
+        expanded_lengths=None,
+        lengths=None,
+        expected_lengths=None,
     ):
         rows = (real_rows + 3) // 4 * 4
         q = torch.arange(rows * 2 * 3, dtype=torch.float32).view(rows, 2, 3)
-        lengths = (
-            torch.arange(1, real_rows + 1, dtype=torch.int32)
-            if use_topk_lengths
-            else None
-        )
         layer = SimpleNamespace(
             layer_id=0,
             head_dim=3,
@@ -175,9 +204,13 @@ class TestDSABackendDPPadding(CustomTestCase):
         def fake_sparse_fwd(**kwargs):
             query = kwargs.get("q", kwargs.get("q_nope"))
             self.assertEqual(query.shape[0], real_rows)
-            if use_topk_lengths:
-                self.assertIs(kwargs["topk_lengths"], lengths)
+            if implementation == "tilelang":
+                self.assertEqual(kwargs["indices"].shape[0], real_rows)
                 self.assertTrue(kwargs["use_split_topk_lengths"])
+                if expected_lengths is None:
+                    self.assertIsNone(kwargs["topk_lengths"])
+                else:
+                    torch.testing.assert_close(kwargs["topk_lengths"], expected_lengths)
             return values
 
         setattr(
@@ -194,13 +227,14 @@ class TestDSABackendDPPadding(CustomTestCase):
             dsa_prefill_impl=implementation,
             use_mha=False,
             use_fused_topk=True,
-            use_tilelang_topk_lengths=use_topk_lengths,
+            use_tilelang_topk_lengths=lengths is not None,
             hisparse_coordinator=None,
-            dsa_index_kpool=4 if use_topk_lengths else 1,
+            dsa_index_kpool=4 if lengths is not None else 1,
             forward_metadata=SimpleNamespace(
                 max_seq_len_k=64,
                 dcp_gathered_prefill=False,
                 dsa_cache_seqlens_int32=lengths,
+                dsa_seqlens_expanded=expanded_lengths,
             ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
