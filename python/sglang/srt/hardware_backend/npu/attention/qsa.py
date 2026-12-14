@@ -9,7 +9,10 @@ from itertools import accumulate, groupby
 
 import torch
 from sgl_kernel_npu.operators import attention
-from sgl_kernel_npu.operators.indexer import lightning_indexer_v2
+from sgl_kernel_npu.operators.indexer import (
+    lightning_indexer_v2,
+    lightning_indexer_v2_metadata,
+)
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -45,14 +48,6 @@ _GBSA_MIN_KV_LENGTH = 1
 _INDEXER_MIN_BLOCK_COUNT = 1
 _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
-
-
-@lru_cache(maxsize=1)
-def _qsa_ops():
-    """Load the packaged QSA operators on first use."""
-    from sgl_kernel_npu._third_party.sgl_ops_transformer import ops
-
-    return ops
 
 
 def norm_rope(tensor, positions, norm, rotary):
@@ -113,7 +108,7 @@ class GBSAMetadata:
 
     def build(self):
         """Split GBSA work across cores based on the block count for each query."""
-        return _qsa_ops().generic_block_sparse_attention_metadata(
+        return attention.generic_block_sparse_attention_metadata(
             self.shape,
             self.counts,
             *self.heads,
@@ -138,7 +133,7 @@ class GBSAMetadata:
         num_kv_heads = k.size(2)
         ids = ids.expand(num_kv_heads, -1, -1).contiguous()
         counts = counts.expand(num_kv_heads, -1).contiguous()
-        out, _ = _qsa_ops().generic_block_sparse_attention(
+        out, _ = attention.generic_block_sparse_attention(
             q.contiguous(),
             k,
             v,
@@ -269,7 +264,7 @@ class LightningIndexerMetadata:
         self.residual.copy_(lengths % ratio)
         self.valid.copy_(self.ranks < (visible // ratio)[:, None])
         if is_npu_arch35():
-            meta = _qsa_ops().lightning_indexer_metadata(
+            meta = lightning_indexer_v2_metadata(
                 self.profile.n_heads,
                 self.profile.kv_heads,
                 self.profile.head_dim,
@@ -286,9 +281,7 @@ class LightningIndexerMetadata:
         """Score the rows that need top-k and return block IDs in query order."""
         if self.query_rows is not None:
             q = q.index_select(0, self.query_rows)
-        # The base package supplies IndexerV2 on CANN 9.2 arch22.
-        op = getattr(_qsa_ops(), "lightning_indexer", lightning_indexer_v2)
-        blocks, _ = op(
+        blocks, _ = lightning_indexer_v2(
             q.contiguous(),
             cache,
             self.weights,
