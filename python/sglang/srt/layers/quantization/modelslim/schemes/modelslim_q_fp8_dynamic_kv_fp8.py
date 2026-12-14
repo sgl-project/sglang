@@ -6,8 +6,12 @@ import logging
 import torch
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.utils.device import is_npu
 
 from .modelslim_kv_cache import ModelSlimKVCacheLayout, ModelSlimKVCacheScheme
+
+if is_npu():
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +65,9 @@ class ModelSlimQFP8DynamicKVFP8Scheme(ModelSlimKVCacheScheme):
         return self.cache_layout
 
     def quantize_query(self, q):
-        import torch_npu
 
         shape = q.shape
-        quantized, scale = torch_npu.npu_dynamic_quant(
+        quantized, scale = npu_quant_ops.dynamic_quant(
             q.reshape(-1, shape[-1]), dst_type=torch.float8_e4m3fn
         )
         return quantized.view(shape), scale.view(*shape[:-1], 1).float()
