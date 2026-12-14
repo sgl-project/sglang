@@ -622,6 +622,9 @@ class LoRAMemoryPool:
             for name in self.target_modules
             & {"gate_up_proj", "down_proj", "kv_a_proj_with_mqa"}
         }
+        has_wrapped_moe = any(
+            isinstance(m, FusedMoEWithLoRA) for m in base_model.modules()
+        )
 
         def alloc_per_layer(
             module_key: str,
@@ -657,9 +660,6 @@ class LoRAMemoryPool:
                 and cfg.shared_expert_intermediate_size > 0
             ) or (getattr(cfg, "n_shared_experts", 0) or 0) > 0
             has_moe = self._has_moe_module(base_model)
-            has_wrapped_moe = any(
-                isinstance(m, FusedMoEWithLoRA) for m in base_model.modules()
-            )
 
             # Shape functions automatically handle both 3D (standard) and 4D (MoE)
             target_modules = target_modules - set(EMBEDDING_NAMES)
@@ -687,15 +687,11 @@ class LoRAMemoryPool:
                         buffer[shared_moe_key] = alloc_per_layer(
                             shared_moe_key, get_lora_shape_fn
                         )
-                elif module_name in dense_layer_ids:
-                    # Layer-sparse modules (e.g. ML4 kv_a_proj_with_mqa skipped on KV-sharing consumers).
-                    buffer[module_name] = alloc_per_layer(
-                        module_name, get_lora_shape_fn, dense_layer_ids[module_name]
-                    )
                 else:
-                    # Standard allocation for unambiguous modules
                     buffer[module_name] = alloc_per_layer(
-                        module_name, get_lora_shape_fn
+                        module_name,
+                        get_lora_shape_fn,
+                        dense_layer_ids.get(module_name),
                     )
 
         def init_embedding_buffer(

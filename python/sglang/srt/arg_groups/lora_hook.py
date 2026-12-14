@@ -202,38 +202,25 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
-def _regex_matches_routed_experts(pattern: str) -> bool:
-    try:
-        rx = re.compile(pattern)
-    except re.error:
-        return False
-    probes = (
-        "model.layers.1.mlp.experts.0.gate_proj",
-        "model.layers.1.mlp.experts.0.down_proj",
-        "model.layers.1.mlp.experts.0.w1",
-        "model.layers.1.mlp.experts.gate_up_proj",
-        "language_model.model.layers.1.mlp.experts.0.gate_proj",
-        "language_model.model.layers.1.mlp.experts.0.down_proj",
-    )
-    return any(rx.search(p) for p in probes)
+_ROUTED_EXPERT_PROBES = (
+    "model.layers.1.mlp.experts.0.gate_proj",
+    "model.layers.1.mlp.experts.gate_up_proj",
+    "language_model.model.layers.1.mlp.experts.0.gate_proj",
+)
 
 
 def _targets_routed_experts(cfg: Any) -> bool:
-    targets = (
-        [cfg.lora_target_modules]
-        if cfg.lora_target_modules
-        else [
-            load_adapter_config(path).get("target_modules") or []
-            for path in _adapter_paths(cfg.lora_paths)
-        ]
-    )
-    names: set[str] = set()
-    for target in targets:
-        if isinstance(target, str) and target not in ("all", "all-linear"):
-            if _regex_matches_routed_experts(target):
-                return True
-            continue
-        names |= get_normalized_target_modules(target)
+    if cfg.lora_target_modules:
+        names = get_normalized_target_modules(cfg.lora_target_modules)
+    else:
+        names = set()
+        for path in _adapter_paths(cfg.lora_paths):
+            target = load_adapter_config(path).get("target_modules") or []
+            if isinstance(target, str) and target not in ("all", "all-linear"):
+                if any(re.search(target, p) for p in _ROUTED_EXPERT_PROBES):
+                    return True
+                continue
+            names |= get_normalized_target_modules(target)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 

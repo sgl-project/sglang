@@ -116,31 +116,20 @@ PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
     if base_model is None:
         return False, False
-    has_q_proj = has_qkv_proj = False
-    has_kv_a = has_fused_qkv_a = False
     should_apply = getattr(base_model, "should_apply_lora", None)
-    for name, _ in base_model.named_modules():
-        if should_apply is not None and not should_apply(name):
-            continue
-        leaf = name.rsplit(".", 1)[-1]
-        if leaf == "q_proj":
-            has_q_proj = True
-        elif leaf == "qkv_proj":
-            has_qkv_proj = True
-        elif leaf == "kv_a_proj_with_mqa":
-            has_kv_a = True
-        elif leaf == "fused_qkv_a_proj_with_mqa":
-            has_fused_qkv_a = True
-    return (has_q_proj and not has_qkv_proj), (has_kv_a and not has_fused_qkv_a)
+    leaves = {
+        name.rsplit(".", 1)[-1]
+        for name, _ in base_model.named_modules()
+        if should_apply is None or should_apply(name)
+    }
+    return (
+        "q_proj" in leaves and "qkv_proj" not in leaves,
+        "kv_a_proj_with_mqa" in leaves and "fused_qkv_a_proj_with_mqa" not in leaves,
+    )
 
 
-def resolve_regex_target_modules(
-    pattern: str, base_model
-) -> Tuple[set[str], bool]:
-    """Match a PEFT regex ``target_modules`` string against ``base_model``.
-
-    Returns ``(normalized_target_modules, targets_routed_moe)``.
-    """
+def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
+    """Match a PEFT regex ``target_modules`` string against ``base_model``."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.lora.layers import unwrap_lora_layer
@@ -148,14 +137,12 @@ def resolve_regex_target_modules(
     regex = re.compile(pattern)
     should_apply = getattr(base_model, "should_apply_lora", None)
     matched_raw: set[str] = set()
-    targets_routed_moe = False
 
     def _matches(mod_name: str) -> bool:
-        if regex.search(mod_name) is not None:
-            return True
-        if mod_name.startswith("language_model."):
-            return regex.search(mod_name[len("language_model.") :]) is not None
-        return False
+        return bool(
+            regex.search(mod_name)
+            or regex.search(mod_name.removeprefix("language_model."))
+        )
 
     for name, module in base_model.named_modules():
         if should_apply is not None and not should_apply(name):
@@ -164,7 +151,6 @@ def resolve_regex_target_modules(
         if isinstance(unwrapped, FusedMoE):
             for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
                 if _matches(f"{name}.0.{proj}") or _matches(f"{name}.{proj}"):
-                    targets_routed_moe = True
                     matched_raw.add(proj)
             continue
         if not isinstance(unwrapped, LinearBase):
@@ -172,14 +158,16 @@ def resolve_regex_target_modules(
         leaf = name.rsplit(".", 1)[-1]
         if _matches(name):
             qualified = ".".join(name.split(".")[-2:])
-            matched_raw.add(qualified if qualified in PRESERVED_LORA_TARGET_NAMES else leaf)
+            matched_raw.add(
+                qualified if qualified in PRESERVED_LORA_TARGET_NAMES else leaf
+            )
         elif leaf == "gate_up_proj":
             prefix = name.rsplit(".", 1)[0]
             for virtual in ("gate_proj", "up_proj"):
                 if _matches(f"{prefix}.{virtual}"):
                     matched_raw.add(virtual)
 
-    return get_normalized_target_modules(matched_raw, base_model=base_model), targets_routed_moe
+    return get_normalized_target_modules(matched_raw, base_model=base_model)
 
 
 def get_normalized_target_modules(
@@ -204,7 +192,7 @@ def get_normalized_target_modules(
         if target_modules in ["all", "all-linear"]:
             return {"all"}
         if base_model is not None:
-            resolved, _ = resolve_regex_target_modules(target_modules, base_model)
+            resolved = resolve_regex_target_modules(target_modules, base_model)
             if resolved:
                 return resolved
         raise ValueError(

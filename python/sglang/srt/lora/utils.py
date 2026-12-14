@@ -195,12 +195,7 @@ def get_hidden_dim(
 
 def _is_nope_layer(config: AutoConfig, layer_idx: int) -> bool:
     nope_flags = getattr(config, "nope_layer_flags", None)
-    if nope_flags is not None:
-        return bool(nope_flags[layer_idx])
-    no_rope_layers = getattr(config, "no_rope_layers", None)
-    if no_rope_layers is not None:
-        return not bool(no_rope_layers[layer_idx])
-    return False
+    return bool(nope_flags[layer_idx]) if nope_flags is not None else False
 
 
 def get_default_hidden_dim(

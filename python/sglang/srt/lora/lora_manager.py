@@ -34,11 +34,7 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import (
-    LoRAConfig,
-    get_normalized_target_modules,
-    resolve_regex_target_modules,
-)
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -788,7 +784,6 @@ class LoRAManager:
         )
         self._validate_replicated_q_targets(self.target_modules)
 
-        self.target_routed_moe: bool = True
         if self._experts_shared_outer_override is not None:
             self.experts_shared_outer_loras = self._experts_shared_outer_override
         else:
@@ -798,30 +793,19 @@ class LoRAManager:
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
                 "down lora_B will be shared across experts (expert_dim=1)."
             )
-        if not (
-            self.moe_lora_runner_backend is not None
-            and self.moe_lora_runner_backend.is_lora()
-        ):
-            if self.loras:
-                self.target_routed_moe = self._detect_routed_moe_loras()
-                if not self.target_routed_moe:
-                    logger.info(
-                        "No loaded LoRA adapter targets routed MoE experts; "
-                        "preserving native FusedMoE execution."
-                    )
-            elif isinstance(target_modules, str) and target_modules not in (
-                "all",
-                "all-linear",
-            ):
-                _, self.target_routed_moe = resolve_regex_target_modules(
-                    target_modules, self.base_model
-                )
-                if not self.target_routed_moe:
-                    logger.info(
-                        "Regex target_modules '%s' does not match routed MoE experts; "
-                        "preserving native FusedMoE execution.",
-                        target_modules,
-                    )
+        self.target_routed_moe: bool = (
+            (
+                self.moe_lora_runner_backend is not None
+                and self.moe_lora_runner_backend.is_lora()
+            )
+            or not self.loras
+            or self._detect_routed_moe_loras()
+        )
+        if not self.target_routed_moe:
+            logger.info(
+                "No loaded LoRA adapter targets routed MoE experts; "
+                "preserving native FusedMoE execution."
+            )
 
         self.init_lora_modules()
         self.init_memory_pool()
@@ -941,16 +925,9 @@ class LoRAManager:
                         self.target_modules.update(adapter_target_modules)
                         continue
                 else:
-                    adapter_target_modules, _ = resolve_regex_target_modules(
-                        config.target_modules, self.base_model
+                    adapter_target_modules = get_normalized_target_modules(
+                        config.target_modules, base_model=self.base_model
                     )
-                    if not adapter_target_modules:
-                        raise ValueError(
-                            f"SGLang does not recognize target_modules="
-                            f"'{config.target_modules}' (matched no modules on base model). "
-                            "Please use a list of module name suffixes in the adapter's PEFT "
-                            "config, or explicitly specify --lora-target-modules during server startup."
-                        )
             elif isinstance(config.target_modules, list):
                 adapter_target_modules = get_normalized_target_modules(
                     config.target_modules, base_model=self.base_model
