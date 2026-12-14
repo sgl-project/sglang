@@ -103,6 +103,11 @@ class SchedulerInternalStateController:
         mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
+        from sglang.srt.disaggregation import role_shape
+
+        if role_shape.enabled():
+            # This engine keeps what it needs for the other role (disaggregation/role_shape.py).
+            state["pd_role_switch_dual_shape"] = True
         # Last chunks this PP prefill stage sent at forward end
         # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND).
         early_send = self.scheduler.disagg_prefill_early_send_stats
