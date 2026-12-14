@@ -112,16 +112,22 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
 
     weight, scale = layer.weight, layer.weight_scale_inv
     n, k = weight.shape
-    if (n, k) not in _FP8_SMALL_M_SHAPES and (
-        _DEVICE_SM != 103 or (n, k) not in _SM103_FP8_SMALL_M_SHAPES
-    ):
+    supported_shape = (n, k) in _FP8_SMALL_M_SHAPES or (
+        _DEVICE_SM == 103 and (n, k) in _SM103_FP8_SMALL_M_SHAPES
+    )
+    if not supported_shape:
         return False
+
+    # Standalone linears may be loaded before the runtime config is published.
     if (
-        # Standalone linears may be loaded before the runtime config is published.
         not get_context().is_config_namespace_published("exec")
         or get_exec().deterministic.enable_deterministic_inference
         or is_batch_invariant_mode_enabled()
-        or weight.dtype != torch.float8_e4m3fn
+    ):
+        return False
+
+    if (
+        weight.dtype != torch.float8_e4m3fn
         or not weight.is_contiguous()
         or weight.storage_offset() % 16 != 0
         or any(stride <= 0 for stride in scale.stride())
