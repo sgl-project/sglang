@@ -57,9 +57,9 @@ from sglang.srt.speculative.dflash_candidate_topk import (
     muse_gfx95_like,
 )
 from sglang.srt.speculative.dflash_utils import (
-    _get_dflash_config,
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
+    get_dflash_is_causal,
     get_dflash_layer_types,
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
@@ -127,10 +127,7 @@ def _is_pow2_above_one(n: int) -> bool:
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
     """Honor explicit causality while preserving legacy layer defaults."""
-    text_config = config.get_text_config()
-    is_causal = getattr(text_config, "is_causal", None)
-    if is_causal is None:
-        is_causal = _get_dflash_config(config).get("causal")
+    is_causal = get_dflash_is_causal(config)
     if is_causal is None:
         return default
     return AttentionType.DECODER if is_causal else AttentionType.ENCODER_ONLY
