@@ -7882,8 +7882,8 @@ class Scheduler(
             dict.fromkeys(r.error_message for r in failed if r.error_message)
         )
         if not self.pp_group.is_first_rank:
-            # Only the first stage replies, after which the tokenizer would
-            # register an adapter this stage lacks; stop the server instead.
+            # Only the first stage replies, so a later stage's failure would go
+            # unreported; stop the server instead.
             raise RuntimeError(
                 f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
             )

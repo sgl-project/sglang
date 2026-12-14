@@ -819,7 +819,7 @@ class TokenizerControlMixin:
                         f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
                         f"{unload_result.error_message}"
                     )
-                del result.loaded_adapters[lru_lora_name]
+                result.loaded_adapters.pop(lru_lora_name, None)
 
         return result
 
