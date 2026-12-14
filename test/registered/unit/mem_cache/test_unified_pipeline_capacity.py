@@ -5,7 +5,7 @@ from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=33, suite="base-a-test-cpu")
 from types import SimpleNamespace as NS
 
 import torch
@@ -61,24 +61,18 @@ def worker(rank, path):
             page_size=4,
             max_running_requests=128,
             mamba_full_memory_ratio=1 / 9,
-            disable_overlap_schedule=False,
+            launches_before_result=True,
         ),
         get_exec().mamba.override(enable_mamba_extra_buffer=True),
     ):
         initial = cfg._unified_config_from_budget(8 << 30)
-        initial_rows = (
-            cfg._unified_sized.request_rows,
-            cfg._unified_sized.scratch_rows,
-        )
+        initial_rows = cfg._unified_sized.request_rows
         resized = cfg._unified_config_from_budget(
             6 << 30, cap_tokens=initial.max_total_num_tokens
         )
         record = dict(
             initial_rows=initial_rows,
-            resized_rows=(
-                cfg._unified_sized.request_rows,
-                cfg._unified_sized.scratch_rows,
-            ),
+            resized_rows=cfg._unified_sized.request_rows,
             rank=rank,
             full_layers=len(full),
             state_layers=len(state),
@@ -169,6 +163,7 @@ def _admission(allocator, input_tokens, max_requests):
         supports_mamba=lambda: True,
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         transfers_in_flight=lambda: False,
         full_evictable_size=lambda: 0,
         mamba_evictable_size=lambda: 0,
@@ -239,7 +234,7 @@ def admission_worker(rank, path):
                 max_running_requests=8,
                 max_total_tokens=None,
                 mamba_full_memory_ratio=1 / 9,
-                disable_overlap_schedule=True,
+                launches_before_result=False,
             ),
             get_exec().mamba.override(enable_mamba_extra_buffer=False),
         ):
@@ -303,7 +298,7 @@ class TestPipelineAdmission(CustomTestCase):
                     max_running_requests=8,
                     max_total_tokens=user_cap,
                     mamba_full_memory_ratio=1 / 9,
-                    disable_overlap_schedule=True,
+                    launches_before_result=False,
                 ),
                 get_exec().mamba.override(enable_mamba_extra_buffer=False),
             ):
