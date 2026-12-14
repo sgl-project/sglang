@@ -292,6 +292,47 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
             top_p_mask_logits(logits=in_place, out=in_place, **args)
             self.assertTrue(torch.equal(in_place, masked), kind)
 
+    def test_plain_radix_keeps_the_same_tokens(self):
+        """SGLANG_DSPARK_TOP_P_ONE_CALL_PLAIN_RADIX: float histograms add in no fixed
+        order, so only a row whose kept mass is within rounding of top_p may move, and
+        then by one group of tied tokens."""
+        differing = rows_seen = 0
+        for kind in KINDS:
+            for top_p in (0.5, 0.9, 0.95, 0.999):
+                logits = _logits(kind, 23)
+                args = dict(
+                    logits=logits,
+                    temperatures=torch.ones(1, 1, device=DEVICE),
+                    top_ps=torch.full((1,), top_p, device=DEVICE),
+                    rows_per_request=ROWS,
+                )
+                want = top_p_probs(plain_radix=False, **args)
+                got = top_p_probs(plain_radix=True, **args)
+                soft = self._softmax(logits, 1.0).double()
+                for row in range(ROWS):
+                    rows_seen += 1
+                    kept, ref = got[row] > 0, want[row] > 0
+                    self.assertTrue(_whole_tie_groups(logits[row], kept), kind)
+                    if torch.equal(kept, ref):
+                        torch.testing.assert_close(
+                            got[row], want[row], rtol=2e-6, atol=0
+                        )
+                        continue
+                    differing += 1
+                    # One more or one fewer tie group: the kept masses straddle top_p.
+                    smaller = min(
+                        float(soft[row][kept].sum()), float(soft[row][ref].sum())
+                    )
+                    self.assertAlmostEqual(
+                        smaller, top_p, delta=top_p * 1e-5, msg=(kind, top_p)
+                    )
+                    union = kept | ref
+                    self.assertTrue(bool(union.eq(kept).all() or union.eq(ref).all()))
+        print(
+            f"plain radix: {differing} of {rows_seen} rows keep a different tie group"
+        )
+        self.assertLessEqual(differing, rows_seen * MAX_DIFFERING_ROW_FRACTION)
+
     def test_other_logits_fall_back(self):
         logits = _logits("lm", 5)
         ref = _target_probs(logits.bfloat16(), 0.9, 1.3)

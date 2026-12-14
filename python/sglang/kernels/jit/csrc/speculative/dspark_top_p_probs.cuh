@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <tuple>
+#include <type_traits>
 
 namespace sglang {
 
@@ -35,6 +36,12 @@ namespace sglang {
  * thread, a shuffle tree per warp, warps then slices in index order): the same logits give
  * the same bits on every call and every device of one architecture. The slicing of a row
  * depends on the vocabulary size only, never on the batch or the device.
+ *
+ * `plain_radix`: AIR's search with float histograms instead of its deterministic one with
+ * integer mantissa sums; the first pass is the part that gets cheaper. Atomic float adds
+ * have no fixed order, so a row whose kept mass is within rounding of top_p can get either
+ * neighbouring threshold from one call to the next; the softmax, and the renorm of a given
+ * threshold, keep their fixed bits. For ranks that sample only their own requests.
  */
 namespace dspark_top_p {
 
@@ -336,7 +343,8 @@ struct DSparkTopPProbsKernel {
       tvm::ffi::TensorView workspace,
       int64_t rows_per_request,
       tvm::ffi::Optional<tvm::ffi::TensorView> masked_logits,
-      tvm::ffi::Optional<tvm::ffi::TensorView> logit_thresholds) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> logit_thresholds,
+      int64_t plain_radix) {
     using namespace host;
     using namespace dspark_top_p;
     auto R = SymbolicSize{"rows"};
@@ -432,23 +440,35 @@ struct DSparkTopPProbsKernel {
     LaunchKernel(grid, kThreads, stream)(softmax_kernel, params);
     if (!top_ps.has_value()) return;
 
-    // FlashInfer's deterministic AIR top-p, as its own launcher runs it, up to the threshold.
-    const auto radix_blocks = init_once(std::make_tuple(rows, vocab, device.device_id), [&] {
-      return air::CalcAirTopPBlockNum<true, float>(
-          static_cast<int>(rows), static_cast<int>(vocab), static_cast<int>(runtime::get_sm_count(device.device_id)));
-    });
-    LaunchKernel(rows, 256, stream)(
-        air::AirTopPRenormInitKernel<float, HistT>,
-        counters,
-        static_cast<int>(vocab),
-        static_cast<const float*>(params.probs),
-        params.row_top_p,
-        0.0f,
-        histograms,
-        count_histograms);
-    for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
-      LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
-          air::AirTopPRenormRadixKernel<true, float>, counters, histograms, count_histograms, pass, buf1, buf2);
+    // FlashInfer's AIR top-p, as its own launcher runs it, up to the threshold. The
+    // workspace's histogram area is sized for the deterministic search's wider bins.
+    const auto air_threshold = [&](auto deterministic) {
+      constexpr bool kDeterministic = decltype(deterministic)::value;
+      using Hist = air::HisT<kDeterministic, float>;
+      static_assert(sizeof(Hist) <= sizeof(HistT) && alignof(Hist) <= alignof(HistT));
+      const auto radix_blocks = init_once(std::make_tuple(rows, vocab, device.device_id), [&] {
+        return air::CalcAirTopPBlockNum<kDeterministic, float>(
+            static_cast<int>(rows), static_cast<int>(vocab), static_cast<int>(runtime::get_sm_count(device.device_id)));
+      });
+      auto* const hist = reinterpret_cast<Hist*>(histograms);
+      LaunchKernel(rows, 256, stream)(
+          air::AirTopPRenormInitKernel<float, Hist>,
+          counters,
+          static_cast<int>(vocab),
+          static_cast<const float*>(params.probs),
+          params.row_top_p,
+          0.0f,
+          hist,
+          count_histograms);
+      for (int pass = 0; pass < air::NUM_PASSES<float>; ++pass) {
+        LaunchKernel(dim3{radix_blocks, rows}, air::BLOCK_SIZE, stream)(
+            air::AirTopPRenormRadixKernel<kDeterministic, float>, counters, hist, count_histograms, pass, buf1, buf2);
+      }
+    };
+    if (plain_radix != 0) {
+      air_threshold(std::false_type{});
+    } else {
+      air_threshold(std::true_type{});
     }
 
     if (masked_logits.has_value()) {
