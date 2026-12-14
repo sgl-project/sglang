@@ -936,6 +936,17 @@ class TokenizerControlMixin:
         obj: UpdateWeightsFromModelExpressReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> UpdateWeightsFromModelExpressReqOutput:
+        # Static topology: reject before the update lock drains in-flight requests.
+        if get_parallel().dp_size > 1:
+            return UpdateWeightsFromModelExpressReqOutput(
+                success=False,
+                message="ModelExpress does not support data-parallel replicas (dp_size > 1)",
+            )
+        if is_control_broadcast_local():
+            return UpdateWeightsFromModelExpressReqOutput(
+                success=False,
+                message="ModelExpress does not support attention data parallelism with local control broadcast",
+            )
         success, message = await self._weight_update_session_call(
             self.modelexpress_communicator, obj
         )

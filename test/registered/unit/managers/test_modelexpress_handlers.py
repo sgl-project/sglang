@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
 import sys
 from types import MethodType, ModuleType, SimpleNamespace
@@ -28,7 +29,9 @@ from sglang.srt.model_executor.model_runner_components import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -62,15 +65,23 @@ def modelexpress_modules(monkeypatch):
         "restore_weights_before_loading",
         MagicMock(),
     )
-    parallel = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=object()))
-    monkeypatch.setattr(weight_updater_module, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(
-        "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
-        lambda: SimpleNamespace(
-            tp_group=SimpleNamespace(cpu_group=None), pp_size=1, dp_size=1
-        ),
+    with topology():
+        yield integration
+
+
+@contextlib.contextmanager
+def topology(**server_args_fields):
+    with (
+        published_topology(**server_args_fields),
+        get_parallel().override(tp_group=SimpleNamespace(cpu_group=object())),
+    ):
+        yield
+
+
+def scheduler_stub(record):
+    return SimpleNamespace(
+        record_weight_version_change=record, wait_for_launched_forward=lambda: None
     )
-    return integration
 
 
 class Staged:
@@ -200,12 +211,15 @@ def test_scheduler_records_version_before_flushing(success, flush_options):
     events.update.return_value = (success, "updated" if success else "stage failed")
     events.flush.return_value = True
     scheduler = SchedulerWeightUpdaterManager(
-        tp_worker=SimpleNamespace(update_weights_from_modelexpress=events.update),
+        tp_worker=SimpleNamespace(
+            weight_update_runners=lambda: [],
+            update_weights_from_modelexpress=events.update,
+        ),
         draft_worker=None,
         memory_saver_adapter=None,
         flush_cache=events.flush,
         is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(record_weight_version_change=events.record),
+        scheduler=scheduler_stub(events.record),
         metrics_collector=events.metrics,
     )
     request = UpdateWeightsFromModelExpressReqInput(weight_version="2", **flush_options)
@@ -227,13 +241,14 @@ def test_failed_post_update_flush_still_records_version():
     record = MagicMock()
     scheduler = SchedulerWeightUpdaterManager(
         tp_worker=SimpleNamespace(
-            update_weights_from_modelexpress=lambda request: (True, "")
+            weight_update_runners=lambda: [],
+            update_weights_from_modelexpress=lambda request: (True, ""),
         ),
         draft_worker=None,
         memory_saver_adapter=None,
         flush_cache=lambda **kwargs: False,
         is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(record_weight_version_change=record),
+        scheduler=scheduler_stub(record),
     )
 
     result = scheduler.update_weights_from_modelexpress(
@@ -254,12 +269,14 @@ def test_scheduler_rejects_only_draft_workers_with_weights(draft_runners):
     # NGRAM and UNO run a speculative worker that owns no draft weights.
     update = MagicMock(return_value=(True, ""))
     scheduler = SchedulerWeightUpdaterManager(
-        tp_worker=SimpleNamespace(update_weights_from_modelexpress=update),
+        tp_worker=SimpleNamespace(
+            weight_update_runners=lambda: [], update_weights_from_modelexpress=update
+        ),
         draft_worker=SimpleNamespace(weight_update_runners=lambda: draft_runners),
         memory_saver_adapter=None,
         flush_cache=MagicMock(return_value=True),
         is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(record_weight_version_change=MagicMock()),
+        scheduler=scheduler_stub(MagicMock()),
     )
 
     result = scheduler.update_weights_from_modelexpress(
@@ -277,36 +294,133 @@ def test_scheduler_rejects_only_draft_workers_with_weights(draft_runners):
     [
         ({"pp_size": 2}, "pipeline parallelism"),
         ({"dp_size": 2}, "data-parallel replicas"),
-        # --dp-size N --enable-dp-attention resolves to attn_dp_size=N, dp_size=1.
-        ({"attn_dp_size": 2}, None),
+        # --attn-dp-size N keeps dp_size at 1.
+        ({"tp_size": 2, "attn_dp_size": 2}, None),
+        (
+            {
+                "tp_size": 2,
+                "attn_dp_size": 2,
+                "enable_dp_attention_local_control_broadcast": True,
+            },
+            "local control broadcast",
+        ),
     ],
-    ids=["pipeline", "data_parallel_replicas", "attention_data_parallelism"],
+    ids=[
+        "pipeline",
+        "data_parallel_replicas",
+        "attention_data_parallelism",
+        "attention_dp_local_control_broadcast",
+    ],
 )
-def test_scheduler_rejects_unsupported_parallelism_before_updating(
-    monkeypatch, parallel, rejection
-):
-    sizes = {"pp_size": 1, "dp_size": 1, "attn_dp_size": 1, **parallel}
-    monkeypatch.setattr(
-        "sglang.srt.managers.scheduler_components.weight_updater.get_parallel",
-        lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None), **sizes),
-    )
+def test_scheduler_rejects_unsupported_parallelism_before_updating(parallel, rejection):
     update = MagicMock(return_value=(True, ""))
+    with topology(**parallel):
+        scheduler = SchedulerWeightUpdaterManager(
+            tp_worker=SimpleNamespace(
+                weight_update_runners=lambda: [],
+                update_weights_from_modelexpress=update,
+            ),
+            draft_worker=None,
+            memory_saver_adapter=None,
+            flush_cache=MagicMock(return_value=True),
+            is_fully_idle=MagicMock(),
+            scheduler=scheduler_stub(MagicMock()),
+        )
+        result = scheduler.update_weights_from_modelexpress(
+            UpdateWeightsFromModelExpressReqInput(weight_version="2")
+        )
+
+    assert result.success is (rejection is None)
+    assert rejection is None or rejection in result.message
+    assert update.called is (rejection is None)
+
+
+def test_scheduler_rejects_weight_cache_before_observing_a_load(monkeypatch):
+    monkeypatch.setattr(
+        "sglang.srt.weight_cache.utils.get_model",
+        lambda: SimpleNamespace(weight_cache_mode="client"),
+    )
+    events = MagicMock()
+    runner = SimpleNamespace(weight_updater=model_updater(Generator()))
     scheduler = SchedulerWeightUpdaterManager(
-        tp_worker=SimpleNamespace(update_weights_from_modelexpress=update),
+        tp_worker=SimpleNamespace(
+            weight_update_runners=lambda: [("target", runner)],
+            update_weights_from_modelexpress=events.update,
+        ),
         draft_worker=None,
         memory_saver_adapter=None,
-        flush_cache=MagicMock(return_value=True),
+        flush_cache=events.flush,
         is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(record_weight_version_change=MagicMock()),
+        scheduler=scheduler_stub(events.record),
+        metrics_collector=events.metrics,
     )
 
     result = scheduler.update_weights_from_modelexpress(
         UpdateWeightsFromModelExpressReqInput(weight_version="2")
     )
 
-    assert result.success is (rejection is None)
-    assert rejection is None or rejection in result.message
-    assert update.called is (rejection is None)
+    assert result.success is False
+    assert "weight cache" in result.message
+    assert events.mock_calls == []
+
+
+def test_scheduler_waits_for_the_launched_forward_before_installing():
+    order = []
+    scheduler = SchedulerWeightUpdaterManager(
+        tp_worker=SimpleNamespace(
+            weight_update_runners=lambda: [],
+            update_weights_from_modelexpress=lambda request: (
+                order.append("install") or (True, "")
+            ),
+        ),
+        draft_worker=None,
+        memory_saver_adapter=None,
+        flush_cache=MagicMock(return_value=True),
+        is_fully_idle=MagicMock(),
+        scheduler=SimpleNamespace(
+            record_weight_version_change=MagicMock(),
+            wait_for_launched_forward=lambda: order.append("wait"),
+        ),
+    )
+
+    result = scheduler.update_weights_from_modelexpress(
+        UpdateWeightsFromModelExpressReqInput(weight_version="2")
+    )
+
+    assert result.success is True
+    assert order == ["wait", "install"]
+
+
+@pytest.mark.parametrize(
+    "parallel, rejection",
+    [
+        ({"dp_size": 2}, "data-parallel replicas"),
+        (
+            {
+                "tp_size": 2,
+                "attn_dp_size": 2,
+                "enable_dp_attention_local_control_broadcast": True,
+            },
+            "local control broadcast",
+        ),
+    ],
+    ids=["data_parallel_replicas", "attention_dp_local_control_broadcast"],
+)
+def test_tokenizer_rejects_unsupported_parallelism_without_draining(
+    parallel, rejection
+):
+    tokenizer = SimpleNamespace(_weight_update_session_call=AsyncMock())
+
+    with topology(**parallel):
+        result = asyncio.run(
+            TokenizerControlMixin.update_weights_from_modelexpress(
+                tokenizer, UpdateWeightsFromModelExpressReqInput(weight_version="2")
+            )
+        )
+
+    assert result.success is False
+    assert rejection in result.message
+    tokenizer._weight_update_session_call.assert_not_awaited()
 
 
 @pytest.mark.parametrize("cache", ["shared", "derived"])
@@ -450,15 +564,16 @@ def test_release_error_after_install_still_flushes_and_records_version():
     events.flush.return_value = True
     scheduler = SchedulerWeightUpdaterManager(
         tp_worker=SimpleNamespace(
+            weight_update_runners=lambda: [],
             update_weights_from_modelexpress=lambda request: (
                 updater.update_weights_from_modelexpress(request.weight_version)
-            )
+            ),
         ),
         draft_worker=None,
         memory_saver_adapter=None,
         flush_cache=events.flush,
         is_fully_idle=MagicMock(),
-        scheduler=SimpleNamespace(record_weight_version_change=events.record),
+        scheduler=scheduler_stub(events.record),
     )
     request = UpdateWeightsFromModelExpressReqInput(weight_version="2")
 

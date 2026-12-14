@@ -72,7 +72,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, is_control_broadcast_local
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -222,18 +222,29 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="ModelExpress does not support pipeline parallelism",
             )
-        # Attention DP keeps dp_size at 1 (its groups are attn_dp_size) and is
-        # supported; independent data-parallel replicas are not validated yet.
+        # Attention DP keeps dp_size at 1 (its groups are attn_dp_size). It is
+        # validated only with control requests broadcast over the whole TP group;
+        # independent data-parallel replicas are not validated yet.
         if get_parallel().dp_size > 1:
             return UpdateWeightsFromModelExpressReqOutput(
                 success=False,
                 message="ModelExpress does not support data-parallel replicas (dp_size > 1)",
             )
+        if is_control_broadcast_local():
+            return UpdateWeightsFromModelExpressReqOutput(
+                success=False,
+                message="ModelExpress does not support attention data parallelism with local control broadcast",
+            )
         if self.draft_worker is not None and self.draft_worker.weight_update_runners():
             return UpdateWeightsFromModelExpressReqOutput(
                 success=False, message="ModelExpress does not support draft models"
             )
+        if error := self._weight_update_error(
+            "update_weights_from_modelexpress", "target"
+        ):
+            return UpdateWeightsFromModelExpressReqOutput(success=False, message=error)
         with self._observe_weight_load("modelexpress"):
+            self.scheduler.wait_for_launched_forward()
             success, message = self.tp_worker.update_weights_from_modelexpress(recv_req)
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
