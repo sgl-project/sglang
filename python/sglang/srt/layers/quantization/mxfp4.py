@@ -304,14 +304,23 @@ def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> in
     return (2 if getattr(config, "is_gated", True) else 1) * intermediate_size
 
 
-def _write_in_place(param: torch.nn.Parameter, value: torch.Tensor) -> None:
-    """Make param hold value without new storage (viewed to value's shape), so CUDA
-    graphs captured on param still read it after a weight reload."""
-    assert value.dtype == param.dtype and value.numel() == param.numel(), (
-        f"{value.dtype} {tuple(value.shape)} does not fit {param.dtype} "
-        f"{tuple(param.shape)}"
+def _storage_view(param: torch.nn.Parameter, shape: torch.Size) -> torch.Tensor:
+    """param's storage as a contiguous tensor of shape, which must fit in it."""
+    return param.data.new_empty(0).set_(
+        param.data.untyped_storage(), param.data.storage_offset(), shape
     )
-    data = param.data.view(value.shape)
+
+
+def _write_in_place(param: torch.nn.Parameter, value: torch.Tensor) -> None:
+    """Make param hold value in its own storage, so CUDA graphs captured on param
+    still read it after a weight reload. A value larger than the storage (an aiter
+    scale shuffle pads) gets new storage on the first load, before any capture."""
+    assert value.dtype == param.dtype, f"{value.dtype} does not fit {param.dtype}"
+    needed = (param.data.storage_offset() + value.numel()) * value.element_size()
+    if param.data.untyped_storage().nbytes() < needed:
+        param.data = value.contiguous()
+        return
+    data = _storage_view(param, value.shape)
     data.copy_(value)
     param.data = data
 
@@ -769,16 +778,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         if self.use_aiter_moe:
-            # The aiter shuffle flattens the scales; the checkpoint loader writes
-            # them per expert. Reset everything to its create_weights value, since
-            # the loader writes only the unpadded part and the shuffle moved values
-            # into the padding; post-processing then runs on fresh tensors again.
+            # The aiter shuffle flattens (and may pad) the scales; the checkpoint
+            # loader writes them per expert. Reset everything to its create_weights
+            # value, since the loader writes only the unpadded part and the shuffle
+            # moved values into the padding; post-processing then runs on fresh
+            # tensors again.
             if layer.aiter_mxfp4_scale_shapes is not None:
                 w13_shape, w2_shape = layer.aiter_mxfp4_scale_shapes
-                layer.w13_weight_scale.data = layer.w13_weight_scale.data.view(
-                    w13_shape
+                layer.w13_weight_scale.data = _storage_view(
+                    layer.w13_weight_scale, w13_shape
                 )
-                layer.w2_weight_scale.data = layer.w2_weight_scale.data.view(w2_shape)
+                layer.w2_weight_scale.data = _storage_view(
+                    layer.w2_weight_scale, w2_shape
+                )
             for name in (
                 "w13_weight",
                 "w2_weight",

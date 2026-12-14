@@ -41,6 +41,35 @@ class TestMxfp4AiterReload(CustomTestCase):
         with self.assertRaises(AssertionError):
             mxfp4._write_in_place(param, shuffled.to(torch.int32))
 
+    def test_padded_scale_keeps_its_storage_across_reloads(self):
+        """aiter's scale shuffles pad (rows to 256, columns to 8), so the first load
+        needs new storage; the restore and every later write must reuse it."""
+        # E * K = 128 rows of 12 scales (a 384-wide expert) pad to 256 x 16.
+        create_shape = torch.Size((E, K, 12))
+        param = _param(torch.zeros(create_shape, dtype=torch.uint8))
+        loader = param.weight_loader
+        padded = (torch.arange(256 * 16) % 251).to(torch.uint8).view(256, 16)
+        mxfp4._write_in_place(param, padded.clone())
+        self.assertIs(param.weight_loader, loader)
+        self.assertTrue(torch.equal(param.data, padded))
+        ptr = param.data_ptr()
+
+        layer = SimpleNamespace(
+            w13_weight_scale=param,
+            w2_weight_scale=_param(torch.zeros(1, dtype=torch.uint8)),
+            aiter_mxfp4_scale_shapes=(create_shape, torch.Size((1,))),
+        )
+        method = mxfp4.Mxfp4MoEMethod.__new__(mxfp4.Mxfp4MoEMethod)
+        method.use_aiter_moe = True
+        method.restore_weights_before_loading(layer)
+        self.assertEqual(param.shape, create_shape)
+        self.assertEqual(param.data_ptr(), ptr)
+        self.assertTrue(bool((param.data == mxfp4._UE8M0_ONE).all()))
+
+        mxfp4._write_in_place(param, padded.flip(0))
+        self.assertEqual(param.data_ptr(), ptr)
+        self.assertTrue(torch.equal(param.data, padded.flip(0)))
+
     def test_restore_gives_back_create_weights_shapes_and_values(self):
         """The loader writes only the unpadded part, so values the shuffle moved
         into the padding must not survive into the next post-processing."""
