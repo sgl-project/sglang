@@ -2596,12 +2596,18 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             select("audio_vae", ["audio_vae/a.safetensors"]),
             ["audio_vae/a.safetensors"],
         )
-        for pipeline_config, kwargs, subfolder in (
+        cases = [
             (MiniMaxH3PipelineConfig(), {"model_variant": "ref2va"}, "Ref2VA"),
             (MiniMaxH3PipelineConfig(), {"model_subfolder": "Ref2VA"}, "Ref2VA"),
+        ]
+        # VDN-H3 admission resolves hybrid_window_attn_h3, which only the CUDA
+        # platform registers; is_cuda() is mocked here, the platform class is not
+        if current_platform.is_cuda_static():
             # a derivative pipeline keeps its own default, not H3's FL2VA
-            (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None),
-        ):
+            cases.append(
+                (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None)
+            )
+        for pipeline_config, kwargs, subfolder in cases:
             with self.subTest(config=type(pipeline_config).__name__, **kwargs):
                 call = sizer_call(pipeline_config, **{"model_path": h3, **kwargs})
                 self.assertEqual(call["subfolder"], subfolder)
