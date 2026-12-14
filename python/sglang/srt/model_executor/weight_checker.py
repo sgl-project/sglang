@@ -299,17 +299,18 @@ class WeightChecker:
         """Parameters and buffers, then every other tensor a module holds as an attribute."""
         registered = set()
         for name, tensor in self._model_state():
-            registered.add(_storage_span(tensor))
+            registered.add(_view_identity(tensor))
             yield name, tensor
         for module_name, module in self._get_model().named_modules():
             for attr, value in vars(module).items():
                 if attr in _MODULE_REGISTRY_ATTRS:
                     continue
                 for suffix, tensor in _tensors_in(value):
-                    # an attribute may alias a registered tensor (a kernel-layout view of a parameter)
-                    if _storage_span(tensor) in registered:
+                    # An attribute may alias a registered tensor. Only the same view is skipped: another view of
+                    # the same storage (a transpose) is what a kernel reads, so it is hashed in its own layout.
+                    if _view_identity(tensor) in registered:
                         continue
-                    registered.add(_storage_span(tensor))
+                    registered.add(_view_identity(tensor))
                     yield ".".join(filter(None, (module_name, attr + suffix))), tensor
 
     def _parallelism_info(self, *, role: str) -> ParallelismInfo:
@@ -345,8 +346,8 @@ def _tensors_in(value) -> Iterator[Tuple[str, torch.Tensor]]:
                 yield f".{key}", item
 
 
-def _storage_span(t: torch.Tensor) -> Tuple[str, int, int]:
-    return str(t.device), t.data_ptr(), t.nbytes
+def _view_identity(t: torch.Tensor) -> tuple:
+    return str(t.device), t.data_ptr(), t.dtype, tuple(t.shape), t.stride()
 
 
 def _hash_tensor(t: torch.Tensor) -> str:
