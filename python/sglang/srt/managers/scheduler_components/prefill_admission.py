@@ -60,8 +60,6 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
@@ -407,12 +405,13 @@ class PrefillAdder:
         )
 
     def _releasable_private_kv_tokens(self, req: Req) -> int:
-        # Only stock fixed pools reclaim these pages in the same units as the
-        # budget. A streaming session can retain the victim's KV row.
+        # SWA prices full and window capacity separately. A request's owned
+        # length can predict full pages but cannot tell which window pages
+        # are still resident. Streaming sessions can also retain the KV row.
         if (
             type(self.memory_budget) is not PrefillBudget
-            or type(self.token_to_kv_pool_allocator)
-            not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator)
+            or self.token_to_kv_pool_allocator.supports_private_kv_preemption_credit
+            is not True
             or is_cp_sharded_padded()
             or not req.kv.holds_kv
             or req.session is not None
