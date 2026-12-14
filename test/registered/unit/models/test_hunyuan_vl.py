@@ -114,6 +114,8 @@ def _mrope_positions(num_tokens: int, mm_items: list[MultimodalDataItem]):
 
 def _dense_causal_attention(self, q, k, v, forward_batch, **kwargs):
     tokens = forward_batch.num_tokens
+    # The runtime layer takes q.shape[0] for the row count of the batch.
+    assert q.shape[0] == tokens
     groups = self.tp_q_head_num // self.tp_k_head_num
     q = q.reshape(tokens, -1, self.head_dim).transpose(0, 1)
     k = (
