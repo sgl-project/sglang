@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+from typing import Tuple
 
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
@@ -79,11 +80,7 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
             self.fuse_qkv_a_proj = getattr(self.config, "q_lora_rank", None) is not None
-        layer_id = self.config.num_hidden_layers
-        layer_prefixes = (
-            f"model.layers.{layer_id}.",
-            f"model.language_model.layers.{layer_id}.",
-        )
+        layer_prefixes = self._nextn_checkpoint_prefixes()
         nextn_weights = (
             (name, weight)
             for name, weight in weights
@@ -91,6 +88,13 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         )
         return Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
+        )
+
+    def _nextn_checkpoint_prefixes(self) -> Tuple[str, ...]:
+        layer_id = self.config.num_hidden_layers
+        return (
+            f"model.layers.{layer_id}.",
+            f"model.language_model.layers.{layer_id}.",
         )
 
 
