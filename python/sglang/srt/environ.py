@@ -1922,6 +1922,10 @@ class Envs:
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
+    # ROCm, DSA with DP attention: custom collectives register CUDA-graph inputs by
+    # pointer, and the ranks agree on the decode and draft graph variants through the
+    # MLP sync. False keeps copy-in, letting each rank pick its own variant.
+    SGLANG_OPT_DSA_DP_DIRECT_REGISTER = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit

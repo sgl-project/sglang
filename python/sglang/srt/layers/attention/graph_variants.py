@@ -95,6 +95,9 @@ def create_attention_graph_variants(
         get_dsa_index_topk,
         is_deepseek_dsa,
     )
+    from sglang.srt.distributed.device_communicators.custom_all_reduce import (
+        dsa_dp_ranks_replay_one_graph,
+    )
     from sglang.srt.utils import is_hip
 
     if is_hip() and is_deepseek_dsa(hf_config):
@@ -103,8 +106,13 @@ def create_attention_graph_variants(
         if get_dsa_index_kpool(hf_config) > 1:
             return None
         # The dense variant only changes the decode/idle indexer (k-only skip); a
-        # target-verify capture runs the full indexer in both, so one graph serves.
-        if capture_forward_mode is not None and not capture_forward_mode.is_decode():
+        # target-verify capture runs the full indexer in both, so one graph serves
+        # every rank when the ranks must replay the same graph.
+        if (
+            capture_forward_mode is not None
+            and not capture_forward_mode.is_decode()
+            and dsa_dp_ranks_replay_one_graph()
+        ):
             return None
 
         index_topk = get_dsa_index_topk(hf_config)

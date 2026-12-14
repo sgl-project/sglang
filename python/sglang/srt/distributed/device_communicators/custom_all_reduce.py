@@ -519,17 +519,50 @@ def _uses_aiter_only_collectives() -> bool:
     return get_parallel().attn_dp_enabled
 
 
+def dsa_dp_ranks_replay_one_graph() -> bool:
+    """Whether HIP DSA DP-attention ranks register CUDA-graph inputs by pointer, so
+    every rank must replay the same graph variant. Read off the TP group's built
+    communicator; under copy-in (see _enable_register_for_capturing), off HIP, and
+    for other backends each rank picks its own variant."""
+    if not _is_hip:
+        return False
+
+    from sglang.srt.runtime_context import (
+        attention_backends,
+        get_context,
+        get_parallel,
+    )
+
+    from .custom_all_reduce_v2 import CustomAllReduceV2
+
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    parallel = get_parallel()
+    _prefill_backend, decode_backend = attention_backends()
+    if not (parallel.attn_dp_enabled and decode_backend in ("dsa", "nsa")):
+        return False
+    comm = parallel.tp_group.ca_comm
+    # CustomAllReduceV2 does not register graph inputs on ROCm.
+    return (
+        comm is not None
+        and not isinstance(comm, CustomAllReduceV2)
+        and not comm.disabled
+        and comm.enable_register_for_capturing
+    )
+
+
 def _enable_register_for_capturing() -> bool:
     """Whether custom AR may bind graph-owned input pointers directly.
 
     Direct registration bakes a peer-pointer tuple for one captured graph into
-    each custom-AR call, so every rank must replay the same graph. On HIP, DSA
-    DP-attention lanes do: they select the decode variant from the bound the
-    scheduler's MLP sync gathers (graph_variants.dp_decode_max_seq_len) and
-    capture one target-verify graph. Elsewhere copy-in, one pre-registered
-    address per rank across every graph, keeps independently selected variants
-    compatible: without that gather (SGLANG_SCHEDULER_SKIP_ALL_GATHER), and on
-    CUDA, where kernel-plugin variants select from each rank's own lengths.
+    each custom-AR call, so every rank must replay the same graph. DSA
+    DP-attention lanes on HIP do: they select the decode variant from the bound
+    the scheduler's MLP sync gathers (graph_variants.dp_decode_max_seq_len) and
+    capture one target-verify graph. Copy-in, one pre-registered address per
+    rank across every graph, keeps independently selected variants compatible:
+    without that gather (SGLANG_SCHEDULER_SKIP_ALL_GATHER), when
+    SGLANG_OPT_DSA_DP_DIRECT_REGISTER is off, and with LoRA, whose dual graphs
+    are selected per rank. Only HIP reads this.
     """
     if envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get():
         return False
@@ -537,6 +570,7 @@ def _enable_register_for_capturing() -> bool:
     from sglang.srt.runtime_context import (
         attention_backends,
         get_context,
+        get_lora,
         get_parallel,
     )
 
@@ -550,7 +584,12 @@ def _enable_register_for_capturing() -> bool:
     if (
         get_parallel().attn_dp_enabled
         and decode_backend in ("dsa", "nsa")
-        and (not _is_hip or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get())
+        and (
+            not _is_hip
+            or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+            or not envs.SGLANG_OPT_DSA_DP_DIRECT_REGISTER.get()
+            or get_lora().enable_lora
+        )
     ):
         logger.info(
             "[AR] DSA with DP attention: custom all-reduce, all-gather and "

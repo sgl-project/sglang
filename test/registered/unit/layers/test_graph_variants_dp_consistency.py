@@ -82,8 +82,14 @@ class TestDsaGraphVariantsUnderDP(CustomTestCase):
 
     def test_target_verify_capture_holds_one_graph(self):
         # Dense only skips the decode/idle indexer logits; verify runs the full
-        # indexer in both, so a pair would only double the captures.
+        # indexer in both, so ranks that must agree capture one verify graph.
+        from sglang.srt.distributed.device_communicators import custom_all_reduce
+
+        agree = patch.object(
+            custom_all_reduce, "dsa_dp_ranks_replay_one_graph", return_value=True
+        )
         with (
+            agree,
             patch("sglang.srt.utils.is_hip", return_value=True),
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
             patch(
@@ -104,6 +110,16 @@ class TestDsaGraphVariantsUnderDP(CustomTestCase):
             self.assertIsInstance(
                 gv.create_attention_graph_variants(hf_config), gv.DsaGraphVariants
             )
+            # Without the agreement the verify capture keeps both, as on main.
+            with patch.object(
+                custom_all_reduce, "dsa_dp_ranks_replay_one_graph", return_value=False
+            ):
+                self.assertIsInstance(
+                    gv.create_attention_graph_variants(
+                        hf_config, ForwardMode.TARGET_VERIFY
+                    ),
+                    gv.DsaGraphVariants,
+                )
 
 
 class TestDraftSamplingVariantUnderDP(CustomTestCase):
@@ -157,6 +173,7 @@ class TestMLPSyncDecodeBound(CustomTestCase):
             local_can_run_tbo=False,
             local_forward_mode=ForwardMode.DECODE.value,
             decode_graph_max_seq_len=bound,
+            decode_bound_used=True,
         )
 
     def test_sync_row_carries_the_bound(self):
@@ -191,6 +208,13 @@ class TestMLPSyncDecodeBound(CustomTestCase):
         ):
             info.all_gather(device="cpu", group=None)
         self.assertEqual(info.global_decode_graph_max_seq_len, 3000)
+
+    def test_copy_in_leaves_the_variant_to_each_rank(self):
+        # Under copy-in no graph reads the bound: the batch carries None, so each
+        # rank selects from its own lengths as without the sync.
+        info = dataclasses.replace(self._info(1234), decode_bound_used=False)
+        info.finalize_local()
+        self.assertIsNone(info.global_decode_graph_max_seq_len)
 
     def test_local_bound(self):
         local = dp_attn._local_decode_graph_max_seq_len
@@ -257,8 +281,8 @@ class TestMLPSyncDecodeBound(CustomTestCase):
         self.assertIs(self._gather_votes((1, 1, 1, 1), vote_used=True), True)
         # A retired slot's all-reduce garbage is not a greedy vote.
         self.assertIs(self._gather_votes((1, -7, 1, 1), vote_used=True), False)
-        # Without a reader the agreement is True without reducing the column.
-        self.assertIs(self._gather_votes((1, 0, 1, 1), vote_used=False), True)
+        # Without a reader there is no agreement: each draft runner reads its batch.
+        self.assertIsNone(self._gather_votes((1, 0, 1, 1), vote_used=False))
 
     def test_draft_vote_used(self):
         used = dp_attn._draft_vote_used
@@ -268,11 +292,13 @@ class TestMLPSyncDecodeBound(CustomTestCase):
                 speculative_use_rejection_sampling=rejection_sampling
             )
             with patch.object(dp_attn, "get_spec", return_value=spec):
-                self.assertIs(used(eagle), rejection_sampling)
+                self.assertIs(used(eagle, must_agree=True), rejection_sampling)
         with patch.object(
             dp_attn, "get_spec", side_effect=AssertionError("spec read without spec")
         ):
-            self.assertFalse(used(SpeculativeAlgorithm.NONE))
+            self.assertFalse(used(SpeculativeAlgorithm.NONE, must_agree=True))
+            # Under copy-in each rank keeps its own draft variant.
+            self.assertFalse(used(eagle, must_agree=False))
 
     def test_local_draft_all_greedy(self):
         local = dp_attn._local_draft_all_greedy
@@ -414,16 +440,30 @@ class TestBoundReachesTheRunner(CustomTestCase):
 
 
 class TestDsaDirectRegistrationPolicy(CustomTestCase):
-    """Custom AR binds graph inputs directly only while every DSA DP rank replays the
-    same graph (HIP, with the scheduler's all-gather). Without the agreed bound, or on
-    CUDA where kernel-plugin variants select per rank, ranks can replay different
-    graphs and directly bound peer pointers read stale data."""
+    """HIP custom collectives bind graph inputs directly only while every DSA DP rank
+    replays the same graph (with the scheduler's all-gather and the opt switch on).
+    Otherwise ranks can replay different graphs and directly bound peer pointers
+    read stale data, so they copy in and the ranks stop agreeing on variants."""
 
-    def _policy(self, *, skip_all_gather, is_hip=True):
+    def _policy(
+        self,
+        *,
+        skip_all_gather=False,
+        is_hip=True,
+        direct_register=True,
+        backend="dsa",
+        attn_dp=True,
+        lora=False,
+    ):
         from sglang.srt.distributed.device_communicators import custom_all_reduce
 
         with (
             patch.object(custom_all_reduce, "_is_hip", is_hip),
+            patch.object(
+                custom_all_reduce.envs.SGLANG_OPT_DSA_DP_DIRECT_REGISTER,
+                "get",
+                return_value=direct_register,
+            ),
             patch.object(
                 custom_all_reduce.envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH,
                 "get",
@@ -442,11 +482,15 @@ class TestDsaDirectRegistrationPolicy(CustomTestCase):
             ),
             patch(
                 "sglang.srt.runtime_context.attention_backends",
-                return_value=("dsa", "dsa"),
+                return_value=(backend, backend),
             ),
             patch(
                 "sglang.srt.runtime_context.get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=True),
+                return_value=SimpleNamespace(attn_dp_enabled=attn_dp),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_lora",
+                return_value=SimpleNamespace(enable_lora=lora),
             ),
         ):
             return custom_all_reduce._enable_register_for_capturing()
@@ -460,6 +504,62 @@ class TestDsaDirectRegistrationPolicy(CustomTestCase):
     def test_dsa_dp_on_cuda_keeps_copy_in(self):
         self.assertFalse(self._policy(skip_all_gather=False, is_hip=False))
 
+    def test_opt_out_keeps_copy_in(self):
+        self.assertFalse(self._policy(skip_all_gather=False, direct_register=False))
+
+    def test_lora_keeps_copy_in(self):
+        # LoRA dual graphs are selected per rank.
+        self.assertFalse(self._policy(lora=True))
+
+
+class TestDsaDpGraphAgreement(CustomTestCase):
+    """Ranks agree on graph variants exactly when the TP group's built communicator
+    registers graph inputs by pointer on a HIP DSA DP-attention run; everywhere else
+    each rank keeps selecting its own variant, as on main."""
+
+    def _agree(self, comm, *, is_hip=True, backend="dsa", attn_dp=True):
+        from sglang.srt.distributed.device_communicators import custom_all_reduce
+
+        parallel = SimpleNamespace(
+            attn_dp_enabled=attn_dp, tp_group=SimpleNamespace(ca_comm=comm)
+        )
+        with (
+            patch.object(custom_all_reduce, "_is_hip", is_hip),
+            patch(
+                "sglang.srt.runtime_context.get_context",
+                return_value=SimpleNamespace(
+                    is_config_namespace_published=lambda name: True
+                ),
+            ),
+            patch(
+                "sglang.srt.runtime_context.attention_backends",
+                return_value=(backend, backend),
+            ),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+        ):
+            return custom_all_reduce.dsa_dp_ranks_replay_one_graph()
+
+    @staticmethod
+    def _comm(*, registers=True, disabled=False):
+        return SimpleNamespace(
+            disabled=disabled, enable_register_for_capturing=registers
+        )
+
+    def test_agree_under_direct_registration(self):
+        self.assertTrue(self._agree(self._comm()))
+
+    def test_each_rank_selects_alone_otherwise(self):
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        self.assertFalse(self._agree(self._comm(registers=False)))
+        self.assertFalse(self._agree(self._comm(disabled=True)))
+        self.assertFalse(self._agree(None))
+        self.assertFalse(self._agree(MagicMock(spec=CustomAllReduceV2)))
+        self.assertFalse(self._agree(self._comm(), is_hip=False))
+        self.assertFalse(self._agree(self._comm(), backend="aiter"))
+        self.assertFalse(self._agree(self._comm(), attn_dp=False))
 
 if __name__ == "__main__":
     unittest.main()

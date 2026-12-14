@@ -8,6 +8,9 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.distributed.device_communicators.custom_all_reduce import (
+    dsa_dp_ranks_replay_one_graph,
+)
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
@@ -183,10 +186,14 @@ class MLPSyncBatchInfo:
     full_gc_vote: bool = False
     # Upper bound of the longest sequence in this rank's decode step (0 without one).
     decode_graph_max_seq_len: int = 0
+    # Whether the decode graph reads the gathered bound (ranks replay one graph);
+    # config-derived, so the same on every rank. Unused, each rank selects alone.
+    decode_bound_used: bool = False
     # 1 unless this rank's batch holds a non-greedy request (an idle rank does not vote).
     draft_all_greedy: int = 1
     # Whether a draft graph reads the vote this step (speculative, rejection sampling);
-    # config-derived, so the same on every rank. Unused, the agreement is True as is.
+    # config-derived, so the same on every rank. Unused, the agreement is None and
+    # each rank's draft runner reads its own batch.
     draft_vote_used: bool = False
 
     # some gathered elements
@@ -269,9 +276,11 @@ class MLPSyncBatchInfo:
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
-        self.global_decode_graph_max_seq_len = self.decode_graph_max_seq_len
+        self.global_decode_graph_max_seq_len = (
+            self.decode_graph_max_seq_len if self.decode_bound_used else None
+        )
         self.global_draft_all_greedy = (
-            bool(self.draft_all_greedy) if self.draft_vote_used else True
+            bool(self.draft_all_greedy) if self.draft_vote_used else None
         )
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
@@ -368,10 +377,12 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
-        self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 15].max())
+        self.global_decode_graph_max_seq_len = (
+            int(tp0_info_cpu[:, 15].max()) if self.decode_bound_used else None
+        )
         # Only a valid vote of 1 agrees: retiree garbage must not pick the greedy graph.
         self.global_draft_all_greedy = (
-            int(tp0_info_cpu[:, 16].min()) >= 1 if self.draft_vote_used else True
+            int(tp0_info_cpu[:, 16].min()) >= 1 if self.draft_vote_used else None
         )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -617,11 +628,13 @@ def _local_decode_graph_max_seq_len(local_batch: Optional[ScheduleBatch]) -> int
     return _UNBOUNDED_DECODE_SEQ_LEN
 
 
-def _draft_vote_used(spec_algorithm: SpeculativeAlgorithm) -> bool:
+def _draft_vote_used(spec_algorithm: SpeculativeAlgorithm, *, must_agree: bool) -> bool:
     """Whether a draft graph reads the greedy vote: only the EAGLE draft graphs under
     rejection sampling have a greedy and a sampling variant."""
     return (
-        not spec_algorithm.is_none() and get_spec().speculative_use_rejection_sampling
+        must_agree
+        and not spec_algorithm.is_none()
+        and get_spec().speculative_use_rejection_sampling
     )
 
 
@@ -862,7 +875,10 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
-    draft_vote_used = _draft_vote_used(model_runner.spec_algorithm)
+    must_agree = dsa_dp_ranks_replay_one_graph()
+    draft_vote_used = _draft_vote_used(
+        model_runner.spec_algorithm, must_agree=must_agree
+    )
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -884,7 +900,10 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
-        decode_graph_max_seq_len=_local_decode_graph_max_seq_len(local_batch),
+        decode_graph_max_seq_len=(
+            _local_decode_graph_max_seq_len(local_batch) if must_agree else 0
+        ),
+        decode_bound_used=must_agree,
         draft_all_greedy=_local_draft_all_greedy(
             local_batch, vote_used=draft_vote_used
         ),
