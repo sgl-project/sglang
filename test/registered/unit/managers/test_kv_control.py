@@ -108,12 +108,24 @@ class TestKVControl(CustomTestCase):
         self.clock.return_value = 110
         assert not core.submit(env, ctx).replayed
 
+    def test_shard_preparation_votes_before_gathering_errors(self):
+        service = self.service
+        service.tp_group = object()
+        service.all_shards_ready = Mock(side_effect=[True, False])
+        service.shard_values = Mock(return_value=[None, ("missing", "peer miss")])
+        assert service.prepare_shards(lambda: 3) == 3
+        service.shard_values.assert_not_called()
+        with pytest.raises(kv.ControlError, match="peer miss"):
+            service.prepare_shards(lambda: 4)
+        service.shard_values.assert_called_once_with(None)
+
     def test_config_limits(self):
         nan = float("nan")
         for field, valid, invalid in (
             ("max_pinned_gpu_ratio", (0, 1), (-0.1, 1.1, nan)),
             ("max_prefetch_backlog_ratio", (0, 64, None), (-1, 65, nan)),
             ("max_prefetch_lookahead_ratio", (0.25, 1, None), (0, -1, 1.1, nan)),
+            ("pin_handoff_timeout_s", (0, 45, 300), (-1, 301, 2.5, None)),
             ("prefetch_lookahead_requests", (0, 16), (-1, 17, 1.5, None)),
         ):
             for value in (*valid, *invalid):

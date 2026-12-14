@@ -59,3 +59,9 @@ Use the complete lowercase SHA-256 storage digests for the discovered worker
 namespace, layout and salt. PIN takes the last page digest. PREFETCH takes
 one per page, in order from zero. A truncated KV event ID is insufficient.
 After epoch changes, rediscover the owner before reusing any digest.
+
+Set `cache_limits.pin_handoff_timeout_s` to a positive number of seconds
+(up to 300, disabled by default) to let a matching queued request retain
+the protected prefix at lease expiry. The original claim expires on time.
+The scheduler releases its reference when the request leaves the queue
+or the handoff timeout elapses. Explicit release never initiates a handoff.

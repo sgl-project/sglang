@@ -20,25 +20,49 @@ class _Lease:
 
 
 class ProtectionLeases:
-    def __init__(self, *, clock, unpin, max_claims, max_records, retention_seconds):
+    def __init__(
+        self,
+        *,
+        clock,
+        unpin,
+        max_claims,
+        max_records,
+        retention_seconds,
+        waiting_queue=(),
+        handoff_timeout=0,
+        handoff=None,
+    ):
         self.clock = clock
         self.unpin = unpin
         self.max_claims = max_claims
         self.max_records = max_records
         self.retention = retention_seconds
+        self.waiting_queue = waiting_queue
+        self.handoff_timeout = handoff_timeout
+        self.handoff = handoff
+        self.waiters = {}
         self.retired: OrderedDict[tuple[str, str], _Lease] = OrderedDict()
         self.active: dict[tuple[str, str], _Lease] = {}
         self.next_deadline: float | None = None
 
     def _schedule(self):
-        self.next_deadline = min(
-            (lease.deadline for lease in self.active.values()), default=None
-        )
+        deadlines = [lease.deadline for lease in self.active.values()]
+        deadlines.extend(deadline for _, deadline in self.waiters.values())
+        self.next_deadline = min(deadlines, default=None)
 
     def _retire(self, key, state):
         lease = self.active.pop(key, None)
         if lease is not None:
-            self.unpin(key)
+            # Ownership can move to a queued request without extending the
+            # caller's claim. Only expiry permits a handoff, never cancellation.
+            waiter = None
+            if state == "expired" and self.handoff and self.waiting_queue:
+                ticket = object()
+                waiter = self.handoff(key, ticket)
+            if waiter is None:
+                self.unpin(key)
+            else:
+                self.waiters[ticket] = waiter, self.clock() + self.handoff_timeout
         else:
             lease = self.retired[key]
         lease.deadline = None
@@ -67,7 +91,16 @@ class ProtectionLeases:
         if deadline is None:
             return
         now = self.clock()
+        changed = False
+        if self.waiters:
+            for ticket, (req, until) in tuple(self.waiters.items()):
+                if now >= until or req not in self.waiting_queue:
+                    self.unpin(ticket)
+                    del self.waiters[ticket]
+                    changed = True
         if now < deadline:
+            if changed:
+                self._schedule()
             return
         for key, lease in tuple(self.active.items()):
             if lease.deadline <= now:
@@ -75,6 +108,9 @@ class ProtectionLeases:
         self._schedule()
 
     def invalidate(self):
+        for ticket in self.waiters:
+            self.unpin(ticket)
+        self.waiters.clear()
         for key in tuple(self.active):
             self._retire(key, "invalidated")
         self._schedule()
@@ -108,7 +144,7 @@ class ProtectionLeases:
                 raise ControlError(
                     "claim_conflict", "Use a fresh claim ID to acquire a PIN"
                 )
-            if len(self.active) >= self.max_claims:
+            if len(self.active) + len(self.waiters) >= self.max_claims:
                 raise ControlError("capacity", "Active PIN limit reached")
             anchor, outcome = prepare()
             pin(key, anchor)

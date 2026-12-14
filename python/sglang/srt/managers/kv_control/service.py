@@ -45,6 +45,7 @@ from sglang.srt.runtime_context import (
 
 
 class CacheLimits(Value):
+    pin_handoff_timeout_s: Annotated[int, msgspec.Meta(ge=0, le=300)] = 0
     max_concurrent_storage_hints: Annotated[int, msgspec.Meta(ge=1, le=64)] = 4
     max_prefetch_backlog_ratio: (
         Annotated[float, msgspec.Meta(ge=0.0, le=64.0)] | None
@@ -273,6 +274,10 @@ class KVControlService:
             result = prepare()
         except Exception as exc:
             error = (getattr(exc, "code", "shard_admission_failed"), str(exc)[:512])
+        # Keep the hot path on a single fixed-size vote. Gather error
+        # details only after all ranks agree that at least one failed.
+        if self.all_shards_ready(error is None):
+            return result
         for failed in self.shard_values(error):
             if failed is not None:
                 raise ControlError(*failed)
@@ -315,19 +320,24 @@ class KVControlService:
                 engine_id=self.control.registry.engine_id, engine_epoch=epoch
             )
             unpin = self.cache.session_refs.unpin
+        limits = self.config.cache_limits
         executor.protection = self._protection = ProtectionLeases(
             clock=self.control._clock,
             unpin=unpin,
             max_claims=self.config.protection_limits.max_claims,
             max_records=self.config.protection_limits.max_records,
             retention_seconds=self.config.limits.retention_seconds,
+            waiting_queue=self.waiting_queue,
+            handoff_timeout=limits.pin_handoff_timeout_s,
+            handoff=getattr(executor, "handoff_pin", None)
+            if limits.pin_handoff_timeout_s
+            else None,
         )
         if factory is None:
             return executor
         if self.namespace_keys:
             executor.cache_salt_transform = self.cache_salt
         executor.max_pinned_gpu_ratio = self.config.max_pinned_gpu_ratio
-        limits = self.config.cache_limits
         executor.max_hints = limits.max_concurrent_storage_hints
         executor.waiting_queue = self.waiting_queue
         executor.max_prefetch_backlog_ratio = limits.max_prefetch_backlog_ratio
