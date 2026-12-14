@@ -18,6 +18,9 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.multimodal import media_budget
+from sglang.srt.multimodal.media_io import load_video
 from sglang.srt.multimodal.processors import cosmos3_edge, ernie45_vl
 from sglang.srt.multimodal.processors.mimo_v2 import MiMoProcessor
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -27,7 +30,11 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_resize,
 )
 from sglang.srt.utils import video_decoder
-from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+from sglang.srt.utils.video_decoder import (
+    VideoDecoderBackend,
+    VideoDecoderWrapper,
+    register_video_decoder_backend,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -91,6 +98,29 @@ class _FakeDecordReader:
         return _FakeDecordBatch(self._frames[indices].copy())
 
 
+class _FramesBackend(VideoDecoderBackend):
+    """A third-party backend: only the abstract members, over in-memory frames."""
+
+    def __init__(self, frames: np.ndarray):
+        self._frames = frames
+        self.reads = []
+
+    def __len__(self):
+        return len(self._frames)
+
+    @property
+    def avg_fps(self) -> float:
+        return 8.0
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        return self._frames.shape[1:3]
+
+    def get_frames_at(self, indices):
+        self.reads.append(list(indices))
+        return self._frames[indices]
+
+
 class TestMediaGeometry(CustomTestCase):
     def test_frame_limits(self):
         for total, qwen, ernie in [(9, 4, 8), (120, 8, 16), (12000, 768, 180)]:
@@ -125,29 +155,6 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
 
     def test_get_frames_as_tensor_torchcodec_single_thread_no_pin(self):
         frames = torch.from_numpy(_make_frames(6, 32, 48))
-        wrapper = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
-        wrapper._decoder = _FakeTorchCodecDecoder(frames)
-        wrapper._num_decode_threads = 1
-        wrapper._source = None
-        wrapper._tc_kwargs = {"dimension_order": "NHWC"}
-
-        with (
-            patch.object(video_decoder, "_BACKEND", "torchcodec"),
-            self._forbid_pin_memory(),
-        ):
-            out = wrapper.get_frames_as_tensor([0, 2, 4])
-
-        self.assertEqual(out.device.type, "cpu")
-        self.assertFalse(out.is_pinned())
-        self.assertTrue(torch.equal(out, frames[[0, 2, 4]]))
-
-    def test_get_frames_as_tensor_torchcodec_parallel_no_pin(self):
-        frames = torch.from_numpy(_make_frames(8, 32, 48))
-        wrapper = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
-        wrapper._decoder = _FakeTorchCodecDecoder(frames)
-        wrapper._num_decode_threads = 2
-        wrapper._source = b"fake"
-        wrapper._tc_kwargs = {"dimension_order": "NHWC"}
 
         def _fake_ctor(source, **kwargs):
             return _FakeTorchCodecDecoder(frames)
@@ -157,6 +164,25 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
             patch.object(video_decoder, "VideoDecoder", _fake_ctor, create=True),
             self._forbid_pin_memory(),
         ):
+            wrapper = VideoDecoderWrapper(b"fake", num_decode_threads=1)
+            out = wrapper.get_frames_as_tensor([0, 2, 4])
+
+        self.assertEqual(out.device.type, "cpu")
+        self.assertFalse(out.is_pinned())
+        self.assertTrue(torch.equal(out, frames[[0, 2, 4]]))
+
+    def test_get_frames_as_tensor_torchcodec_parallel_no_pin(self):
+        frames = torch.from_numpy(_make_frames(8, 32, 48))
+
+        def _fake_ctor(source, **kwargs):
+            return _FakeTorchCodecDecoder(frames)
+
+        with (
+            patch.object(video_decoder, "_BACKEND", "torchcodec"),
+            patch.object(video_decoder, "VideoDecoder", _fake_ctor, create=True),
+            self._forbid_pin_memory(),
+        ):
+            wrapper = VideoDecoderWrapper(b"fake", num_decode_threads=2)
             out = wrapper.get_frames_as_tensor([0, 1, 2, 3, 4, 5])
 
         self.assertEqual(out.device.type, "cpu")
@@ -165,14 +191,16 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
 
     def test_get_frames_as_tensor_decord_no_pin(self):
         frames = _make_frames(6, 32, 48)
-        wrapper = VideoDecoderWrapper.__new__(VideoDecoderWrapper)
-        wrapper._decoder = _FakeDecordReader(frames)
-        wrapper._num_decode_threads = 1
+        decord = SimpleNamespace(
+            VideoReader=lambda path, ctx: _FakeDecordReader(frames), cpu=lambda i: None
+        )
 
         with (
             patch.object(video_decoder, "_BACKEND", "decord"),
+            patch.dict("sys.modules", {"decord": decord}),
             self._forbid_pin_memory(),
         ):
+            wrapper = VideoDecoderWrapper("clip.mp4")
             out = wrapper.get_frames_as_tensor([1, 3, 5])
 
         self.assertEqual(out.device.type, "cpu")
@@ -245,6 +273,55 @@ class TestVideoDecoderNoPinMemory(CustomTestCase):
                         self.assertEqual(out.shape, (4, 96, 128, 3))
                         self.assertEqual(out.device.type, "cpu")
                         self.assertFalse(out.is_pinned())
+
+
+class TestVideoDecoderBackendSelection(CustomTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
+
+    def test_env_var_selects_a_registered_backend_under_the_wrapper_budget(self):
+        """A backend registered after import serves the video;
+        the wrapper bounds every read of it."""
+        frames = _make_frames(4, 8, 8)
+        backend = _FramesBackend(frames)
+        opened = []
+
+        def factory(source, **kwargs):
+            opened.append((source, kwargs))
+            return backend
+
+        register_video_decoder_backend("in_memory", factory)
+        with envs.SGLANG_VIDEO_DECODER_BACKEND.override("in_memory"):
+            video = VideoDecoderWrapper(b"video", device="cuda", num_decode_threads=2)
+
+        self.assertEqual(
+            opened, [(b"video", {"device": "cuda", "num_decode_threads": 2})]
+        )
+        np.testing.assert_array_equal(video[-1], frames[3])
+        out = video.get_frames_as_tensor([0, 2])
+        self.assertTrue(torch.equal(out, torch.from_numpy(frames[[0, 2]])))
+        with patch.object(media_budget, "MAX_DECODED_BYTES", 8 * 8 * 3):
+            for read in (
+                lambda: video.get_frames_at([0, 1]),
+                lambda: video.get_frames_as_tensor([0, 1]),
+                lambda: video[0:2],
+            ):
+                self.assertRaises(media_budget.MediaBudgetExceeded, read)
+        self.assertEqual(backend.reads, [[3], [0, 2]])
+
+    def test_an_unregistered_backend_is_not_a_client_error(self):
+        """load_video reports every error but ImportError as a bad payload."""
+        with (
+            envs.SGLANG_VIDEO_DECODER_BACKEND.override("not_installed"),
+            self.assertRaises(ImportError),
+        ):
+            load_video(b"video")
+
+    def test_registration_cannot_replace_a_backend(self):
+        """A built-in name cannot be re-pointed, and "auto" cannot be registered."""
+        for name in ("auto", "torchcodec", "decord"):
+            with self.assertRaises(ValueError):
+                register_video_decoder_backend(name, _FramesBackend)
 
 
 if __name__ == "__main__":
