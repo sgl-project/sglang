@@ -3021,6 +3021,7 @@ multimodal_model_archs = [
     "GlmAsrForConditionalGeneration",
     "GlmImageForConditionalGeneration",
     "HYV4FlashForConditionalGeneration",
+    "HunYuanVLForConditionalGeneration",
     "Grok1VForCausalLM",
     "Grok1AForCausalLM",
     "LlavaLlamaForCausalLM",
