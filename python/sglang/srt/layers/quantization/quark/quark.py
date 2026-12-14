@@ -749,7 +749,10 @@ class QuarkConfig(QuantizationConfig):
             return None
         if not (
             getattr(model_config, "is_draft_model", False)
-            and getattr(model_config, "is_draft_quantization_explicit", False)
+            and (
+                getattr(model_config, "is_draft_quantization_explicit", False)
+                or getattr(model_config, "is_draft_online_quantization_explicit", False)
+            )
             and source_quant_config.get("quant_method") == "quark"
             and is_hip()
         ):

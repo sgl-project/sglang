@@ -121,6 +121,8 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             )
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None
+    if not cfg._speculative_draft_online_quantization_explicitly_set:
+        overrides["speculative_draft_model_online_quantization"] = None
     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
     alg = (cfg.speculative_algorithm or "").upper()
     if alg == "DSPARK" and cfg.speculative_draft_kv_cache_dtype in (None, "auto"):

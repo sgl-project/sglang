@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import msgspec
+
 from sglang.srt.arg_groups.choices import (
     DEPRECATED_QUANTIZATION_TO_ONLINE,
     ONLINE_QUANTIZATION_CHOICES,
@@ -140,6 +142,44 @@ class TestOnlineQuantizationCliChoices(CustomTestCase):
                     )
         self.assertNotIn("modelopt_fp4", ONLINE_QUANTIZATION_CHOICES)
 
+    def test_draft_online_quantization_choices_and_unquant_isolation(self):
+        dual_mode = ("fp8", "mxfp8", "mxfp4", "bitsandbytes", "mlx_q4", "mlx_q8")
+        runtime_only = ("nvfp4", "nvfp4_online", "mxfp_w4a8", "quark_mxfp4")
+
+        for method in (*dual_mode, *runtime_only, "unquant"):
+            with self.subTest(axis="draft_online_quantization", method=method):
+                sa = self._parse(
+                    "--speculative-draft-model-online-quantization", method
+                )
+                self.assertEqual(sa.speculative_draft_model_online_quantization, method)
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for method in (
+            "awq",
+            "gptq",
+            "modelslim",
+            "gguf",
+            "compressed-tensors",
+            "modelopt_fp4",
+        ):
+            with self.subTest(rejected_method=method):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(
+                        [
+                            "--model-path",
+                            "dummy",
+                            "--speculative-draft-model-online-quantization",
+                            method,
+                        ]
+                    )
+
+        # `unquant` is valid on the draft flag, never on --online-quantization.
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                ["--model-path", "dummy", "--online-quantization", "unquant"]
+            )
+
     def test_out_of_tree_plugin_extension_point_registers_online_choice(self):
         from sglang.srt.layers import quantization as quant_mod
 
@@ -149,8 +189,16 @@ class TestOnlineQuantizationCliChoices(CustomTestCase):
         )
         add_online_quantization_method_choices(["custom_plugin_online"])
 
-        sa = self._parse("--online-quantization", "custom_plugin_online")
+        sa = self._parse(
+            "--online-quantization",
+            "custom_plugin_online",
+            "--speculative-draft-model-online-quantization",
+            "custom_plugin_online",
+        )
         self.assertEqual(sa.online_quantization, "custom_plugin_online")
+        self.assertEqual(
+            sa.speculative_draft_model_online_quantization, "custom_plugin_online"
+        )
 
         with (
             patch.object(
@@ -443,6 +491,452 @@ class TestOnlineQuantizationServerArgsResolution(CustomTestCase):
         ):
             handle_missing_default_values(sa_plugin)
 
+    def test_draft_online_quantization_inheritance_and_opt_out(self):
+        # 1. Default inheritance from target --online-quantization
+        sa_inherit = ServerArgs(model_path="dummy", online_quantization="fp8")
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_inherit)
+        self.assertEqual(
+            resolution_result(
+                sa_inherit, "speculative_draft_model_online_quantization"
+            ),
+            "fp8",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_inherit, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            False,
+        )
+
+        # 2. Target alias inheritance warns once for target and inherits canonical name
+        print_warning_once.cache_clear()
+        sa_alias = ServerArgs(model_path="dummy", online_quantization="nvfp4_online")
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+        ):
+            handle_missing_default_values(sa_alias)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("--online-quantization nvfp4", logs.output[0])
+        self.assertEqual(resolution_result(sa_alias, "online_quantization"), "nvfp4")
+        self.assertEqual(
+            resolution_result(sa_alias, "speculative_draft_model_online_quantization"),
+            "nvfp4",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_alias, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            False,
+        )
+
+        # 3. Target legacy pure-runtime routing propagates to draft online field
+        print_warning_once.cache_clear()
+        sa_legacy_target = ServerArgs(model_path="dummy", quantization="nvfp4_online")
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+        ):
+            handle_missing_default_values(sa_legacy_target)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("--online-quantization nvfp4", logs.output[0])
+        self.assertIsNone(resolution_result(sa_legacy_target, "quantization"))
+        self.assertEqual(
+            resolution_result(sa_legacy_target, "online_quantization"), "nvfp4"
+        )
+        self.assertIsNone(
+            resolution_result(sa_legacy_target, "speculative_draft_model_quantization")
+        )
+        self.assertEqual(
+            resolution_result(
+                sa_legacy_target, "speculative_draft_model_online_quantization"
+            ),
+            "nvfp4",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_legacy_target,
+                "_speculative_draft_online_quantization_explicitly_set",
+            ),
+            False,
+        )
+
+        # 4. Explicit unquant disables inheritance
+        sa_unquant = ServerArgs(
+            model_path="dummy",
+            online_quantization="fp8",
+            speculative_draft_model_online_quantization="unquant",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_unquant)
+        self.assertEqual(resolution_result(sa_unquant, "online_quantization"), "fp8")
+        self.assertIsNone(
+            resolution_result(sa_unquant, "speculative_draft_model_online_quantization")
+        )
+        self.assertIs(
+            resolution_result(
+                sa_unquant, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            True,
+        )
+
+        # 5. Explicit draft override
+        sa_override = ServerArgs(
+            model_path="dummy",
+            online_quantization="fp8",
+            speculative_draft_model_online_quantization="mxfp8",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_override)
+        self.assertEqual(
+            resolution_result(
+                sa_override, "speculative_draft_model_online_quantization"
+            ),
+            "mxfp8",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_override, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            True,
+        )
+
+        # 6. Draft nvfp4_online alias normalization warns once with draft flag
+        print_warning_once.cache_clear()
+        sa_draft_alias = ServerArgs(
+            model_path="dummy",
+            speculative_draft_model_online_quantization="nvfp4_online",
+        )
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+        ):
+            handle_missing_default_values(sa_draft_alias)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(
+            "--speculative-draft-model-online-quantization nvfp4", logs.output[0]
+        )
+        self.assertEqual(
+            resolution_result(
+                sa_draft_alias, "speculative_draft_model_online_quantization"
+            ),
+            "nvfp4",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_draft_alias, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            True,
+        )
+
+    def test_draft_online_quantization_explicitness_survives_round_trips(self):
+        cases = (
+            (
+                "inherited",
+                dict(online_quantization="fp8"),
+                "fp8",
+                False,
+            ),
+            (
+                "explicit_override",
+                dict(
+                    online_quantization="fp8",
+                    speculative_draft_model_online_quantization="mxfp8",
+                ),
+                "mxfp8",
+                True,
+            ),
+            (
+                "explicit_unquant",
+                dict(
+                    online_quantization="fp8",
+                    speculative_draft_model_online_quantization="unquant",
+                ),
+                None,
+                True,
+            ),
+        )
+        for name, kwargs, expected_draft, expected_explicit in cases:
+            with self.subTest(case=name):
+                sa = ServerArgs(model_path="dummy", **kwargs)
+                with patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ):
+                    handle_missing_default_values(sa)
+
+                self.assertEqual(
+                    resolution_result(
+                        sa, "speculative_draft_model_online_quantization"
+                    ),
+                    expected_draft,
+                )
+                self.assertIs(
+                    resolution_result(
+                        sa, "_speculative_draft_online_quantization_explicitly_set"
+                    ),
+                    expected_explicit,
+                )
+
+                # Raw field dict round-trip
+                rebuilt_raw = ServerArgs(**msgspec.structs.asdict(sa))
+                with patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ):
+                    handle_missing_default_values(rebuilt_raw)
+                self.assertEqual(
+                    resolution_result(
+                        rebuilt_raw, "speculative_draft_model_online_quantization"
+                    ),
+                    expected_draft,
+                )
+                self.assertIs(
+                    resolution_result(
+                        rebuilt_raw,
+                        "_speculative_draft_online_quantization_explicitly_set",
+                    ),
+                    expected_explicit,
+                )
+
+                # Resolved field dict round-trip (must not re-inherit on explicit unquant)
+                resolved_fields = {
+                    f.name: resolution_result(sa, f.name)
+                    for f in msgspec.structs.fields(ServerArgs)
+                }
+                rebuilt_resolved = ServerArgs(**resolved_fields)
+                with patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ):
+                    handle_missing_default_values(rebuilt_resolved)
+                self.assertEqual(
+                    resolution_result(
+                        rebuilt_resolved, "speculative_draft_model_online_quantization"
+                    ),
+                    expected_draft,
+                )
+                self.assertIs(
+                    resolution_result(
+                        rebuilt_resolved,
+                        "_speculative_draft_online_quantization_explicitly_set",
+                    ),
+                    expected_explicit,
+                )
+
+    def test_draft_cross_axis_isolation_and_dual_flag_validation(self):
+        # Offline target + explicit draft online does not inherit target offline format
+        # or conflict across axes.
+        sa_off_target = ServerArgs(
+            model_path="dummy",
+            quantization="modelopt_fp4",
+            speculative_draft_model_online_quantization="nvfp4",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_off_target)
+        self.assertIsNone(
+            resolution_result(sa_off_target, "speculative_draft_model_quantization")
+        )
+        self.assertEqual(
+            resolution_result(
+                sa_off_target, "speculative_draft_model_online_quantization"
+            ),
+            "nvfp4",
+        )
+        self.assertIs(
+            resolution_result(
+                sa_off_target, "_speculative_draft_quantization_explicitly_set"
+            ),
+            False,
+        )
+        self.assertIs(
+            resolution_result(
+                sa_off_target, "_speculative_draft_online_quantization_explicitly_set"
+            ),
+            True,
+        )
+
+        # Online target + explicit draft offline/unquant does not inherit target online_quantization.
+        for draft_quant in ("unquant", "awq"):
+            with self.subTest(draft_quant=draft_quant):
+                sa_draft_off = ServerArgs(
+                    model_path="dummy",
+                    online_quantization="fp8",
+                    speculative_draft_model_quantization=draft_quant,
+                )
+                with patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ):
+                    handle_missing_default_values(sa_draft_off)
+                self.assertIsNone(
+                    resolution_result(
+                        sa_draft_off, "speculative_draft_model_online_quantization"
+                    )
+                )
+                self.assertIs(
+                    resolution_result(
+                        sa_draft_off, "_speculative_draft_quantization_explicitly_set"
+                    ),
+                    True,
+                )
+
+        # Conflicting draft dual flags fail fast; whitelisted requant pair succeeds.
+        for draft_quant, draft_online in (
+            ("unquant", "fp8"),
+            ("awq", "fp8"),
+            ("nvfp4_online", "unquant"),
+            ("nvfp4_online", "fp8"),
+        ):
+            with self.subTest(draft_quant=draft_quant, draft_online=draft_online):
+                sa_conflict = ServerArgs(
+                    model_path="dummy",
+                    speculative_draft_model_quantization=draft_quant,
+                    speculative_draft_model_online_quantization=draft_online,
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    handle_missing_default_values(sa_conflict)
+
+        sa_requant = ServerArgs(
+            model_path="dummy",
+            speculative_draft_model_quantization="fp8",
+            speculative_draft_model_online_quantization="nvfp4",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_requant)
+        self.assertEqual(
+            resolution_result(sa_requant, "speculative_draft_model_quantization"),
+            "fp8",
+        )
+        self.assertEqual(
+            resolution_result(
+                sa_requant, "speculative_draft_model_online_quantization"
+            ),
+            "nvfp4",
+        )
+
+    def test_legacy_draft_pure_runtime_quantization_routes_and_rejects_non_whitelist(
+        self,
+    ):
+        from sglang.srt.layers import quantization as quant_mod
+
+        for legacy_method, canonical in (
+            ("nvfp4_online", "nvfp4"),
+            ("mxfp_w4a8", "mxfp_w4a8"),
+            ("quark_mxfp4", "quark_mxfp4"),
+        ):
+            with self.subTest(legacy_method=legacy_method):
+                print_warning_once.cache_clear()
+                sa = ServerArgs(
+                    model_path="dummy",
+                    speculative_draft_model_quantization=legacy_method,
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertLogs(
+                        "sglang.srt.utils.log_utils", level="WARNING"
+                    ) as logs,
+                ):
+                    handle_missing_default_values(sa)
+
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("--speculative-draft-model-quantization", logs.output[0])
+                self.assertIn(
+                    f"--speculative-draft-model-online-quantization {canonical}",
+                    logs.output[0],
+                )
+                self.assertIsNone(
+                    resolution_result(sa, "speculative_draft_model_quantization")
+                )
+                self.assertEqual(
+                    resolution_result(
+                        sa, "speculative_draft_model_online_quantization"
+                    ),
+                    canonical,
+                )
+                self.assertIs(
+                    resolution_result(
+                        sa, "_speculative_draft_quantization_explicitly_set"
+                    ),
+                    False,
+                )
+                self.assertIs(
+                    resolution_result(
+                        sa, "_speculative_draft_online_quantization_explicitly_set"
+                    ),
+                    True,
+                )
+
+                # Second invocation does not re-emit warning
+                sa2 = ServerArgs(
+                    model_path="dummy",
+                    speculative_draft_model_quantization=legacy_method,
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+                ):
+                    handle_missing_default_values(sa2)
+
+        sa_nvfp4 = ServerArgs(
+            model_path="dummy", speculative_draft_model_quantization="nvfp4"
+        )
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            self.assertRaisesRegex(
+                ValueError, "--speculative-draft-model-online-quantization nvfp4"
+            ),
+        ):
+            handle_missing_default_values(sa_nvfp4)
+
+        sa_plugin = ServerArgs(
+            model_path="dummy",
+            speculative_draft_model_quantization="custom_plugin_online",
+        )
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            patch.object(
+                quant_mod.current_platform, "is_out_of_tree", return_value=True
+            ),
+            patch.object(
+                quant_mod.current_platform,
+                "get_quantization_config",
+                side_effect=lambda name: (
+                    _CustomPluginOnlineQuantConfig
+                    if name == "custom_plugin_online"
+                    else None
+                ),
+            ),
+            self.assertRaisesRegex(
+                ValueError,
+                "--speculative-draft-model-online-quantization custom_plugin_online",
+            ),
+        ):
+            handle_missing_default_values(sa_plugin)
+
 
 def _write_hf_checkpoint(
     directory: str | Path,
@@ -451,11 +945,12 @@ def _write_hf_checkpoint(
     sidecar_quant_config: dict | None = None,
     modelslim_desc: dict | None = None,
     architectures: list[str] | None = None,
+    model_type: str | None = None,
 ) -> str:
     path = Path(directory)
     config = {
         "architectures": architectures or ["LlamaForCausalLM"],
-        "model_type": "llama",
+        "model_type": model_type or "llama",
         "hidden_size": 32,
         "intermediate_size": 64,
         "num_attention_heads": 2,
@@ -1199,6 +1694,318 @@ class TestModelConfigOnlineProvenanceAndContract(CustomTestCase):
                 ):
                     qcfg_offline = get_quant_config(mc_offline, LoadConfig(), {})
                     self.assertIsInstance(qcfg_offline, ModelOptFp4Config)
+
+    def test_draft_online_quantization_inheritance_and_unquant_in_model_config(self):
+        with tempfile.TemporaryDirectory() as bf16_dir:
+            _write_hf_checkpoint(bf16_dir)
+
+            # 1. Inherited from target --online-quantization fp8
+            sa_inherit = ServerArgs(
+                model_path=bf16_dir,
+                device="cuda",
+                online_quantization="fp8",
+            )
+            with patch(
+                "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+            ):
+                handle_missing_default_values(sa_inherit)
+            mc_draft_inherit = ModelConfig.from_server_args(
+                sa_inherit, is_draft_model=True
+            )
+            self.assertIsNone(mc_draft_inherit.checkpoint_quantization)
+            self.assertEqual(mc_draft_inherit.online_quantization, "fp8")
+            self.assertEqual(mc_draft_inherit.quantization, "fp8")
+            self.assertFalse(mc_draft_inherit.is_draft_online_quantization_explicit)
+            self.assertIsInstance(
+                get_quant_config(mc_draft_inherit, LoadConfig(), {}), Fp8Config
+            )
+
+            # 2. Opted out via --speculative-draft-model-online-quantization unquant
+            sa_unquant = ServerArgs(
+                model_path=bf16_dir,
+                device="cuda",
+                online_quantization="fp8",
+                speculative_draft_model_online_quantization="unquant",
+            )
+            with patch(
+                "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+            ):
+                handle_missing_default_values(sa_unquant)
+            mc_draft_unquant = ModelConfig.from_server_args(
+                sa_unquant, is_draft_model=True
+            )
+            self.assertIsNone(mc_draft_unquant.checkpoint_quantization)
+            self.assertIsNone(mc_draft_unquant.online_quantization)
+            self.assertIsNone(mc_draft_unquant.quantization)
+            self.assertTrue(mc_draft_unquant.is_draft_online_quantization_explicit)
+
+    def test_embedded_unquantized_mtp_draft_explicit_online_on_offline_modelopt(self):
+        checkpoints = (
+            (
+                "sidecar_modelopt_fp4",
+                None,
+                {
+                    "producer": {"name": "modelopt", "version": "0.29.0"},
+                    "quantization": {"quant_algo": "NVFP4", "group_size": 16},
+                },
+            ),
+            (
+                "inline_modelopt_mixed",
+                {
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {
+                        "model.layers.0.mlp.experts": {
+                            "quant_algo": "NVFP4",
+                            "group_size": 16,
+                        }
+                    },
+                },
+                None,
+            ),
+        )
+        for ckpt_name, inline_cfg, sidecar_cfg in checkpoints:
+            with tempfile.TemporaryDirectory() as ckpt_dir:
+                _write_hf_checkpoint(
+                    ckpt_dir,
+                    quantization_config=inline_cfg,
+                    sidecar_quant_config=sidecar_cfg,
+                )
+
+                for label, extra_kwargs, expected_method, expected_cls in (
+                    (
+                        "explicit_nvfp4",
+                        {"speculative_draft_model_online_quantization": "nvfp4"},
+                        "nvfp4",
+                        NvFp4OnlineConfig,
+                    ),
+                    (
+                        "explicit_fp8",
+                        {"speculative_draft_model_online_quantization": "fp8"},
+                        "fp8",
+                        Fp8Config,
+                    ),
+                    (
+                        "legacy_nvfp4_online",
+                        {"speculative_draft_model_quantization": "nvfp4_online"},
+                        "nvfp4",
+                        NvFp4OnlineConfig,
+                    ),
+                ):
+                    with self.subTest(checkpoint=ckpt_name, case=label):
+                        print_warning_once.cache_clear()
+                        sa = ServerArgs(
+                            model_path=ckpt_dir,
+                            device="cuda",
+                            **extra_kwargs,
+                        )
+                        with patch(
+                            "sglang.srt.arg_groups.serving_hook.get_device",
+                            return_value="cuda",
+                        ):
+                            handle_missing_default_values(sa)
+                        mc_draft = ModelConfig.from_server_args(sa, is_draft_model=True)
+                        self.assertIsNone(mc_draft.checkpoint_quantization)
+                        self.assertEqual(mc_draft.online_quantization, expected_method)
+                        self.assertEqual(mc_draft.quantization, expected_method)
+                        self.assertTrue(mc_draft.is_draft_online_quantization_explicit)
+                        qcfg = get_quant_config(mc_draft, LoadConfig(), {})
+                        self.assertIsInstance(qcfg, expected_cls)
+
+                # Inherited (non-explicit) online_quantization on offline modelopt_fp4
+                # draft checkpoint still fails fast.
+                if ckpt_name == "sidecar_modelopt_fp4":
+                    sa_inherited_conflict = ServerArgs(
+                        model_path=ckpt_dir,
+                        device="cuda",
+                        online_quantization="fp8",
+                    )
+                    with patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ):
+                        handle_missing_default_values(sa_inherited_conflict)
+                    with self.assertRaises(ValueError):
+                        ModelConfig.from_server_args(
+                            sa_inherited_conflict, is_draft_model=True
+                        )
+
+    def test_draft_quark_mtp_explicit_online_on_hip(self):
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            _write_hf_checkpoint(
+                ckpt_dir,
+                architectures=["Qwen3_5ForCausalLMMTP"],
+                model_type="qwen3_5_moe",
+                quantization_config={
+                    "quant_method": "quark",
+                    "exclude": ["mtp.layers.0.mlp.experts.0.gate_proj"],
+                },
+            )
+            sa = ServerArgs(
+                model_path=ckpt_dir,
+                device="cuda",
+                speculative_draft_model_online_quantization="quark_mxfp4",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                patch(
+                    "sglang.srt.configs.model_config.is_hip",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.configs.model_config.is_gfx95_supported",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.layers.quantization.quark.quark.is_hip",
+                    return_value=True,
+                ),
+            ):
+                handle_missing_default_values(sa)
+                mc_draft = ModelConfig.from_server_args(sa, is_draft_model=True)
+                qcfg = get_quant_config(mc_draft, LoadConfig(), {})
+            self.assertEqual(mc_draft.checkpoint_quantization, "quark")
+            self.assertEqual(mc_draft.online_quantization, "quark_mxfp4")
+            self.assertEqual(mc_draft.quantization, "quark_mxfp4")
+            self.assertTrue(mc_draft.is_draft_online_quantization_explicit)
+            self.assertIsInstance(qcfg, QuarkConfig)
+            self.assertEqual(qcfg.online_scheme, "quark_mxfp4")
+
+    def test_legacy_draft_dual_mode_warns_on_bf16_and_resolves_online(self):
+        with tempfile.TemporaryDirectory() as bf16_dir:
+            _write_hf_checkpoint(bf16_dir)
+            print_warning_once.cache_clear()
+            sa = ServerArgs(
+                model_path=bf16_dir,
+                device="cuda",
+                speculative_draft_model_quantization="fp8",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+            ):
+                handle_missing_default_values(sa)
+
+            with self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs:
+                mc_draft = ModelConfig.from_server_args(sa, is_draft_model=True)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("--speculative-draft-model-quantization fp8", logs.output[0])
+            self.assertIn(
+                "--speculative-draft-model-online-quantization fp8", logs.output[0]
+            )
+            self.assertIsNone(mc_draft.checkpoint_quantization)
+            self.assertEqual(mc_draft.online_quantization, "fp8")
+            self.assertEqual(mc_draft.quantization, "fp8")
+
+    def test_downstream_draft_online_quantization_readers(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.configs.model_execution import (
+            ModelRole,
+            resolve_model_execution_configs,
+        )
+        from sglang.srt.models.utils import npu_draft_quant_config
+        from sglang.srt.runtime_context import get_context
+
+        with tempfile.TemporaryDirectory() as bf16_dir:
+            _write_hf_checkpoint(bf16_dir)
+            sa_mlx = ServerArgs(
+                model_path=bf16_dir,
+                device="cuda",
+                online_quantization="mlx_q4",
+                speculative_draft_model_online_quantization="mlx_q8",
+            )
+            with patch(
+                "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+            ):
+                handle_missing_default_values(sa_mlx)
+            mc_target = ModelConfig.from_server_args(sa_mlx, is_draft_model=False)
+            mc_draft = ModelConfig.from_server_args(sa_mlx, is_draft_model=True)
+
+            override = get_context().override_server_args(
+                model_path=bf16_dir,
+                online_quantization="mlx_q4",
+                speculative_draft_model_online_quantization="mlx_q8",
+            )
+            override.install()
+            try:
+                with (
+                    patch(
+                        "sglang.srt.hardware_backend.mlx.runtime.use_mlx",
+                        return_value=True,
+                    ),
+                    patch(
+                        "sglang.srt.configs.model_execution.build_moe_backends",
+                        return_value=None,
+                    ),
+                ):
+                    exec_cfgs = resolve_model_execution_configs(
+                        {
+                            ModelRole.TARGET: mc_target,
+                            ModelRole.DRAFT: mc_draft,
+                        }
+                    )
+                self.assertEqual(exec_cfgs[ModelRole.TARGET].quantization, "mlx_q4")
+                self.assertEqual(exec_cfgs[ModelRole.DRAFT].quantization, "mlx_q8")
+
+                sentinel_qcfg = object()
+                with patch("sglang.srt.models.utils.is_npu", return_value=True):
+                    self.assertIs(
+                        npu_draft_quant_config(mc_draft.hf_config, sentinel_qcfg),
+                        sentinel_qcfg,
+                    )
+            finally:
+                override.restore()
+
+            # NPU draft without either draft quantization flag drops quant_config.
+            override_unset = get_context().override_server_args(
+                model_path=bf16_dir,
+                speculative_draft_model_quantization=None,
+                speculative_draft_model_online_quantization=None,
+            )
+            override_unset.install()
+            try:
+                with patch("sglang.srt.models.utils.is_npu", return_value=True):
+                    self.assertIsNone(
+                        npu_draft_quant_config(mc_draft.hf_config, object())
+                    )
+            finally:
+                override_unset.restore()
+
+        # Ergo clears inherited online draft quantization, keeps explicit one.
+        sa_ergo_inherit = ServerArgs(
+            model_path="dummy",
+            skip_tokenizer_init=True,
+            online_quantization="fp8",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_ergo_inherit)
+        ergo_inherit_overrides = _ergo_overrides(sa_ergo_inherit, None)
+        self.assertIsNone(
+            ergo_inherit_overrides["speculative_draft_model_online_quantization"]
+        )
+
+        sa_ergo_explicit = ServerArgs(
+            model_path="dummy",
+            skip_tokenizer_init=True,
+            online_quantization="fp8",
+            speculative_draft_model_online_quantization="fp8",
+        )
+        with patch(
+            "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
+        ):
+            handle_missing_default_values(sa_ergo_explicit)
+        ergo_explicit_overrides = _ergo_overrides(sa_ergo_explicit, None)
+        self.assertNotIn(
+            "speculative_draft_model_online_quantization", ergo_explicit_overrides
+        )
 
 
 if __name__ == "__main__":

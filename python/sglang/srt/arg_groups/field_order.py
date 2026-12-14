@@ -611,5 +611,7 @@ POSITIONAL_FIELD_ORDER = (
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
     "online_quantization",
+    "speculative_draft_model_online_quantization",
+    "_speculative_draft_online_quantization_explicitly_set",
 )
 # fmt: on

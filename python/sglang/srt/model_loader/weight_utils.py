@@ -212,7 +212,11 @@ def _resolve_explicit_draft_quant_config(
     quant_config: QuantizationConfig,
 ) -> QuantizationConfig:
     if not (
-        model_config.is_draft_model and model_config.is_draft_quantization_explicit
+        getattr(model_config, "is_draft_model", False)
+        and (
+            getattr(model_config, "is_draft_quantization_explicit", False)
+            or getattr(model_config, "is_draft_online_quantization_explicit", False)
+        )
     ):
         return quant_config
 
@@ -229,11 +233,15 @@ def _resolve_explicit_draft_quant_config(
 
     # MIXED_PRECISION exports can ship block-FP8 MTP experts; they resolve to
     # modelopt_mixed, so read the requested draft quantization from the spec args.
-    if (
-        isinstance(quant_config, ModelOptMixedPrecisionConfig)
-        and get_spec().speculative_draft_model_quantization == "modelopt_fp4"
-    ):
-        quant_config.convert_block_fp8_experts_to_nvfp4()
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        spec = get_spec()
+        if (
+            getattr(spec, "speculative_draft_model_quantization", None)
+            == "modelopt_fp4"
+            or getattr(spec, "speculative_draft_model_online_quantization", None)
+            == "nvfp4"
+        ):
+            quant_config.convert_block_fp8_experts_to_nvfp4()
 
     return quant_config
 

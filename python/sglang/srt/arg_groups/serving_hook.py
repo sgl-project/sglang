@@ -13,6 +13,7 @@ from typing import Any
 from sglang.srt.arg_groups.choices import (
     DEPRECATED_QUANTIZATION_TO_ONLINE,
     normalize_online_quantization,
+    quantization_flags,
     warn_deprecated_quantization_for_online,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -550,6 +551,61 @@ def handle_other_validations(server_args: Any):
             test_params.normalize(None)
 
 
+def _route_or_reject_legacy_online_quantization(
+    quant: str,
+    *,
+    is_draft_model: bool,
+) -> str | None:
+    """Route legacy pure-runtime `--quantization` values or reject new ones."""
+    lowered_quant = quant.lower()
+    if lowered_quant in DEPRECATED_QUANTIZATION_TO_ONLINE:
+        return warn_deprecated_quantization_for_online(
+            lowered_quant, is_draft_model=is_draft_model
+        )
+    if lowered_quant != "unquant":
+        from sglang.srt.layers.quantization import (
+            get_quantization_capabilities,
+            is_quantization_method_supported,
+        )
+
+        if is_quantization_method_supported(lowered_quant):
+            quant_caps = get_quantization_capabilities(lowered_quant)
+            if not quant_caps.supports_offline and quant_caps.supports_online:
+                quant_flag, online_flag = quantization_flags(is_draft_model)
+                raise ValueError(
+                    f"Quantization method '{quant}' is a runtime-only "
+                    "quantization method and cannot be passed via "
+                    f"`{quant_flag}`. Use `{online_flag} {lowered_quant}` "
+                    "instead."
+                )
+    return None
+
+
+def _validate_dual_quantization_flags(
+    quant: str,
+    online: str,
+    *,
+    is_draft_model: bool,
+) -> None:
+    """Reject incompatible explicit offline + online quantization combinations."""
+    from sglang.srt.layers.quantization import get_quantization_capabilities
+
+    quant_flag, online_flag = quantization_flags(is_draft_model)
+    caps = get_quantization_capabilities(online)
+    if not caps.supports_online:
+        raise ValueError(
+            f"Quantization method '{online}' does not support online "
+            f"quantization. Use `{quant_flag} {online}` "
+            "for pre-quantized checkpoints."
+        )
+    if not caps.supports_requantization_from(quant):
+        raise ValueError(
+            f"Cannot combine `{quant_flag} {quant}` with "
+            f"`{online_flag} {online}`: online "
+            f"requantization from '{quant}' to '{online}' is not supported."
+        )
+
+
 def handle_missing_default_values(server_args: Any):
     from sglang.srt.arg_groups.model_path_hook import handle_modelscope_paths
 
@@ -597,14 +653,20 @@ def handle_missing_default_values(server_args: Any):
     if envs.SGLANG_USE_MODELSCOPE.get():
         handle_modelscope_paths(server_args)
 
-    # In speculative scenario:
-    # - If `speculative_draft_model_quantization` is specified, the draft model uses this quantization method.
-    # - Otherwise, the draft model defaults to the same quantization as the target model.
+    # Record explicitness before any inheritance or routing so round-trips of
+    # resolved ServerArgs keep distinguishing explicit user choices from defaults.
     if cfg._speculative_draft_quantization_explicitly_set is None:
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
             _speculative_draft_quantization_explicitly_set=cfg.speculative_draft_model_quantization
+            is not None,
+        )
+    if cfg._speculative_draft_online_quantization_explicitly_set is None:
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            _speculative_draft_online_quantization_explicitly_set=cfg.speculative_draft_model_online_quantization
             is not None,
         )
     if cfg._moe_runner_backend_explicitly_set is None:
@@ -615,15 +677,9 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             _moe_runner_backend_explicitly_set=server_args.moe_runner_backend != "auto",
         )
-    if cfg.speculative_draft_model_quantization is None:
-        declare_resolution(
-            server_args,
-            "_handle_missing_default_values",
-            speculative_draft_model_quantization=cfg.quantization,
-        )
 
-    # Normalize --online-quantization aliases (e.g. nvfp4_online -> nvfp4) and
-    # validate explicit --quantization / --online-quantization combinations.
+    # 1. Target quantization & online_quantization resolution.
+    target_quant = cfg.quantization
     online_quantization = normalize_online_quantization(cfg.online_quantization)
     if online_quantization != cfg.online_quantization:
         declare_resolution(
@@ -632,43 +688,27 @@ def handle_missing_default_values(server_args: Any):
             online_quantization=online_quantization,
         )
 
-    # Route closed transitional pure-runtime `--quantization` values to
-    # `online_quantization` when `--online-quantization` was not provided.
-    if cfg.quantization is not None and online_quantization is None:
-        lowered_quant = cfg.quantization.lower()
-        if lowered_quant in DEPRECATED_QUANTIZATION_TO_ONLINE:
-            online_quantization = warn_deprecated_quantization_for_online(lowered_quant)
+    if target_quant is not None and online_quantization is None:
+        routed_target = _route_or_reject_legacy_online_quantization(
+            target_quant, is_draft_model=False
+        )
+        if routed_target is not None:
+            online_quantization = routed_target
+            target_quant = None
             declare_resolution(
                 server_args,
                 "_handle_missing_default_values",
                 quantization=None,
                 online_quantization=online_quantization,
             )
-        elif lowered_quant != "unquant":
-            from sglang.srt.layers.quantization import (
-                get_quantization_capabilities,
-                is_quantization_method_supported,
-            )
 
-            if is_quantization_method_supported(lowered_quant):
-                quant_caps = get_quantization_capabilities(lowered_quant)
-                if not quant_caps.supports_offline and quant_caps.supports_online:
-                    raise ValueError(
-                        f"Quantization method '{cfg.quantization}' is a runtime-only "
-                        "quantization method and cannot be passed via "
-                        f"`--quantization`. Use `--online-quantization {lowered_quant}` "
-                        "instead."
-                    )
-
-    # Resolve --quantization unquant before model config validation. Record
-    # the explicit opt-out so later auto-detection does not re-enable
-    # quantization.
-    if cfg.quantization == "unquant":
+    if target_quant == "unquant":
         if online_quantization is not None:
             raise ValueError(
                 "Cannot specify both `--quantization unquant` and "
                 f"`--online-quantization {online_quantization}`."
             )
+        target_quant = None
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
@@ -677,28 +717,97 @@ def handle_missing_default_values(server_args: Any):
         server_args._quantization_explicitly_unset = True
     else:
         server_args._quantization_explicitly_unset = False
-        if cfg.quantization is not None and online_quantization is not None:
-            from sglang.srt.layers.quantization import get_quantization_capabilities
+        if target_quant is not None and online_quantization is not None:
+            _validate_dual_quantization_flags(
+                target_quant, online_quantization, is_draft_model=False
+            )
 
-            caps = get_quantization_capabilities(online_quantization)
-            if not caps.supports_online:
-                raise ValueError(
-                    f"Quantization method '{online_quantization}' does not support "
-                    f"online quantization. Use `--quantization {online_quantization}` "
-                    "for pre-quantized checkpoints."
-                )
-            if not caps.supports_requantization_from(cfg.quantization):
-                raise ValueError(
-                    f"Cannot combine `--quantization {cfg.quantization}` with "
-                    f"`--online-quantization {online_quantization}`: online "
-                    f"requantization from '{cfg.quantization}' to "
-                    f"'{online_quantization}' is not supported."
-                )
-    if cfg.speculative_draft_model_quantization == "unquant":
+    # 2. Draft quantization & online_quantization normalization, routing, and inheritance.
+    draft_quant = cfg.speculative_draft_model_quantization
+    draft_online = cfg.speculative_draft_model_online_quantization
+    draft_quant_explicit = bool(cfg._speculative_draft_quantization_explicitly_set)
+    draft_online_explicit = bool(
+        cfg._speculative_draft_online_quantization_explicitly_set
+    )
+
+    if draft_online == "unquant":
+        draft_online = None
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            speculative_draft_model_online_quantization=None,
+        )
+    else:
+        normalized_draft_online = normalize_online_quantization(
+            draft_online, is_draft_model=True
+        )
+        if normalized_draft_online != draft_online:
+            draft_online = normalized_draft_online
+            declare_resolution(
+                server_args,
+                "_handle_missing_default_values",
+                speculative_draft_model_online_quantization=draft_online,
+            )
+
+    if draft_quant is not None and draft_online is None:
+        if (
+            draft_quant.lower() in DEPRECATED_QUANTIZATION_TO_ONLINE
+            and draft_online_explicit
+        ):
+            raise ValueError(
+                f"Cannot combine `--speculative-draft-model-quantization {draft_quant}` "
+                "with `--speculative-draft-model-online-quantization unquant`."
+            )
+        routed_draft = _route_or_reject_legacy_online_quantization(
+            draft_quant, is_draft_model=True
+        )
+        if routed_draft is not None:
+            draft_online = routed_draft
+            draft_quant = None
+            draft_online_explicit = True
+            draft_quant_explicit = False
+            declare_resolution(
+                server_args,
+                "_handle_missing_default_values",
+                speculative_draft_model_quantization=None,
+                speculative_draft_model_online_quantization=draft_online,
+                _speculative_draft_quantization_explicitly_set=False,
+                _speculative_draft_online_quantization_explicitly_set=True,
+            )
+
+    if (
+        draft_quant is None
+        and not draft_quant_explicit
+        and not (draft_online_explicit and draft_online is not None)
+    ):
+        draft_quant = target_quant
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            speculative_draft_model_quantization=draft_quant,
+        )
+    if draft_online is None and not draft_online_explicit and not draft_quant_explicit:
+        draft_online = online_quantization
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            speculative_draft_model_online_quantization=draft_online,
+        )
+
+    if draft_quant == "unquant":
+        if draft_online is not None:
+            raise ValueError(
+                "Cannot specify both `--speculative-draft-model-quantization unquant` "
+                f"and `--speculative-draft-model-online-quantization {draft_online}`."
+            )
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
             speculative_draft_model_quantization=None,
+        )
+    elif draft_quant is not None and draft_online is not None:
+        _validate_dual_quantization_flags(
+            draft_quant, draft_online, is_draft_model=True
         )
 
 

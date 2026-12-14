@@ -390,6 +390,18 @@ class ServerArgs:
         add_cli_args_from_dataclass(parser, ServerArgs)
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
+        parser.add_argument(
+            "--speculative-draft-model-online-quantization",
+            type=str,
+            choices=[*ONLINE_QUANTIZATION_CHOICES, "unquant"],
+            default=_declared_default("speculative_draft_model_online_quantization"),
+            help=(
+                "The runtime (online) weight quantization method for the "
+                "speculative draft model. Defaults to the target model's "
+                "--online-quantization if unset. Pass 'unquant' to disable "
+                "inheriting runtime quantization for the draft model."
+            ),
+        )
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
             sampling_backend_choices.add("token_oracle")

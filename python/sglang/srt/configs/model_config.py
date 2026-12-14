@@ -809,6 +809,7 @@ class ModelConfig:
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
+        is_draft_online_quantization_explicit: bool = False,
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
@@ -823,6 +824,9 @@ class ModelConfig:
         self.online_quantization: Optional[str] = online_quantization
         self.is_draft_model = is_draft_model
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
+        self.is_draft_online_quantization_explicit = (
+            is_draft_online_quantization_explicit
+        )
         self.speculative_algorithm = speculative_algorithm
         self.uocr_v2_default_context_len = uocr_v2_default_context_len
         self.model_impl = model_impl
@@ -1244,7 +1248,11 @@ class ModelConfig:
             if is_draft_model
             else cfg.quantization
         )
-        online_quantization = None if is_draft_model else cfg.online_quantization
+        online_quantization = (
+            cfg.speculative_draft_model_online_quantization
+            if is_draft_model
+            else cfg.online_quantization
+        )
         override_config_file = (
             cfg.decrypted_draft_config_file
             if is_draft_model
@@ -1288,8 +1296,12 @@ class ModelConfig:
             language_model_only=cfg.language_model_only,
             encoder_only=cfg.encoder_only,
             is_draft_model=is_draft_model,
-            is_draft_quantization_explicit=(
+            is_draft_quantization_explicit=bool(
                 is_draft_model and cfg._speculative_draft_quantization_explicitly_set
+            ),
+            is_draft_online_quantization_explicit=bool(
+                is_draft_model
+                and cfg._speculative_draft_online_quantization_explicitly_set
             ),
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
@@ -1364,7 +1376,11 @@ class ModelConfig:
                 draft_quantized = bool(
                     projected.dspark_config.get("quantization_config")
                 )
-                if self.is_draft_quantization_explicit and self.quantization is None:
+                if (
+                    self.is_draft_quantization_explicit
+                    and self.quantization is None
+                    and self.online_quantization is None
+                ):
                     if draft_quantized:
                         raise ValueError(
                             "Explicit unquant cannot override a quantized DSpark draft."
@@ -1373,12 +1389,14 @@ class ModelConfig:
                     projected.quantization_config = None
                 elif (
                     not self.is_draft_quantization_explicit
+                    and not self.is_draft_online_quantization_explicit
                     and not draft_quantized
                     and _hf_arch(projected) == "LingV3ForCausalLMDSparkMLA"
                 ):
                     # Native drafts are unquantized; do not inherit target quantization.
                     projected.quantization_config = None
                     self.quantization = None
+                    self.online_quantization = None
 
         from sglang.srt.configs.dots3 import Dots3Config
 
@@ -1396,7 +1414,11 @@ class ModelConfig:
 
             self.hf_config = configure_minimax_m3_dspark(self.hf_config)
             self.hf_text_config = self.hf_config
-            if self.is_draft_quantization_explicit and self.quantization is None:
+            if (
+                self.is_draft_quantization_explicit
+                and self.quantization is None
+                and self.online_quantization is None
+            ):
                 self.hf_config.quantization_config = None
 
         if is_draft_model and self.hf_config.architectures[0] in [
@@ -1453,8 +1475,12 @@ class ModelConfig:
                     mistral_large_4_dspark_draft_config(self.hf_text_config)
                 )
                 # The draft ships in BF16 whatever the target's quantization.
-                if not self.is_draft_quantization_explicit:
+                if (
+                    not self.is_draft_quantization_explicit
+                    and not self.is_draft_online_quantization_explicit
+                ):
                     self.quantization = None
+                    self.online_quantization = None
 
         if is_draft_model and self.hf_config.architectures[0] == ERNIE5_5_MOE_ARCH:
             if self.speculative_algorithm == "DSPARK":
@@ -1514,9 +1540,15 @@ class ModelConfig:
 
             if self.speculative_algorithm not in (None, "DSPARK"):
                 raise ValueError("Inkling2 MTP requires --speculative-algorithm DSPARK")
-            if self.quantization is not None and self.is_draft_quantization_explicit:
+            if (
+                self.quantization is not None and self.is_draft_quantization_explicit
+            ) or (
+                self.online_quantization is not None
+                and self.is_draft_online_quantization_explicit
+            ):
                 raise ValueError("Inkling2 MTP uses its checkpoint BF16 precision")
             self.quantization = None
+            self.online_quantization = None
             self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
             self.hf_text_config = self.hf_config
         if (
@@ -2634,7 +2666,8 @@ class ModelConfig:
         }
         cli_quant = self.quantization.lower() if self.quantization is not None else None
         cli_online = normalize_online_quantization(
-            getattr(self, "online_quantization", None)
+            getattr(self, "online_quantization", None),
+            is_draft_model=self.is_draft_model,
         )
         self.quantization = cli_quant
         self.checkpoint_quantization = None
@@ -2684,10 +2717,15 @@ class ModelConfig:
                 detected_method = quant_cfg.get(
                     "quant_method", "" if not cli_quant else cli_quant
                 ).lower()
+                is_draft_online_explicit = bool(
+                    getattr(self, "is_draft_online_quantization_explicit", False)
+                )
                 preserve_online_draft_quantization = (
                     self.is_draft_model
-                    and cli_online == "nvfp4"
+                    and is_draft_online_explicit
+                    and cli_quant is None
                     and detected_method in ("modelopt_fp4", "modelopt_mixed")
+                    and not online_caps.supports_requantization_from(detected_method)
                 )
                 if not preserve_online_draft_quantization:
                     for _, method in QUANTIZATION_METHODS.items():
@@ -2896,7 +2934,12 @@ class ModelConfig:
                     self.online_quantization = None
 
         if cli_online is None and self.online_quantization is not None:
-            warn_deprecated_quantization_for_online(self.online_quantization)
+            warn_deprecated_quantization_for_online(
+                self.online_quantization,
+                is_draft_model=bool(
+                    self.is_draft_model and self.is_draft_quantization_explicit
+                ),
+            )
 
         if self.quantization is not None:
             if not is_quantization_method_supported(self.quantization):

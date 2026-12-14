@@ -112,21 +112,36 @@ DEPRECATED_QUANTIZATION_ONLINE_TARGETS = MappingProxyType(
 )
 
 
-def warn_deprecated_quantization_for_online(method: str) -> str:
+def quantization_flags(is_draft_model: bool = False) -> tuple[str, str]:
+    """Return `(quantization_flag, online_quantization_flag)` for target or draft."""
+    if is_draft_model:
+        return (
+            "--speculative-draft-model-quantization",
+            "--speculative-draft-model-online-quantization",
+        )
+    return ("--quantization", "--online-quantization")
+
+
+def warn_deprecated_quantization_for_online(
+    method: str, *, is_draft_model: bool = False
+) -> str:
     """Warn once when `--quantization <method>` triggers runtime quantization."""
     from sglang.srt.utils.log_utils import print_warning_once
 
     lowered = method.lower()
     target = DEPRECATED_QUANTIZATION_ONLINE_TARGETS.get(lowered, lowered)
+    quant_flag, online_flag = quantization_flags(is_draft_model)
     print_warning_once(
-        f"`--quantization {lowered}` is deprecated for runtime weight "
+        f"`{quant_flag} {lowered}` is deprecated for runtime weight "
         "quantization and will be removed in a future release. Use "
-        f"`--online-quantization {target}` instead."
+        f"`{online_flag} {target}` instead."
     )
     return target
 
 
-def normalize_online_quantization(method: Optional[str]) -> Optional[str]:
+def normalize_online_quantization(
+    method: Optional[str], *, is_draft_model: bool = False
+) -> Optional[str]:
     """Normalize an --online-quantization value and warn once on deprecated aliases."""
     if method is None:
         return None
@@ -135,9 +150,10 @@ def normalize_online_quantization(method: Optional[str]) -> Optional[str]:
     if canonical != lowered:
         from sglang.srt.utils.log_utils import print_warning_once
 
+        _, online_flag = quantization_flags(is_draft_model)
         print_warning_once(
-            f"`--online-quantization {method}` is deprecated and will be removed "
-            f"in a future release. Use `--online-quantization {canonical}` instead."
+            f"`{online_flag} {method}` is deprecated and will be removed "
+            f"in a future release. Use `{online_flag} {canonical}` instead."
         )
     return canonical
 

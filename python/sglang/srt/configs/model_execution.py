@@ -112,8 +112,11 @@ def _launch_quantization(role: ModelRole) -> Optional[str]:
     from sglang.srt.runtime_context import get_model, get_spec
 
     if role is ModelRole.DRAFT:
-        return get_spec().speculative_draft_model_quantization
-    return get_model().quantization
+        return (
+            get_spec().speculative_draft_model_online_quantization
+            or get_spec().speculative_draft_model_quantization
+        )
+    return get_model().online_quantization or get_model().quantization
 
 
 def _recurrent_state_config(
