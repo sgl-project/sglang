@@ -201,5 +201,106 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# Anima -- SM103 fast paths widened to SM120
+# -------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+def test_anima_rmsnorm_rope_runs_on_sm120(monkeypatch):
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    torch.manual_seed(1101)
+    q = torch.randn(1, 37, 16, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    norms = [RMSNorm(128, eps=1e-6).to(device="cuda", dtype=q.dtype) for _ in range(2)]
+    for norm in norms:
+        norm.weight.normal_(std=0.1)
+    site = SimpleNamespace(norm_q=norms[0], norm_k=norms[1])
+    theta = torch.randn(37, 128, device="cuda")
+    cos, sin = theta.cos(), theta.sin()
+    gate = BitExactFusionGate("Anima SM120 norm+rope", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_NORM_ROPE", gate)
+    actual = anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    assert gate.verified and not gate.disabled
+    expected = anima._anima_rope_eager(norms[0](q), norms[1](k), cos, sin)
+    assert all(
+        torch.equal(a.view(torch.int16), b.view(torch.int16))
+        for a, b in zip(actual, expected)
+    )
+
+
+@torch.no_grad()
+def test_anima_gated_residual_norm_runs_on_sm120(monkeypatch):
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+
+    torch.manual_seed(41)
+    hidden = 2048
+    norm = anima.AnimaAdaLayerNorm(hidden, rank=16).cuda().bfloat16().eval()
+    residual = torch.randn(1, 37, hidden, device="cuda", dtype=torch.bfloat16)
+    update = torch.randn_like(residual)
+    gate, shift, scale, next_gate = torch.randn(
+        1, 1, 4 * hidden, device="cuda", dtype=residual.dtype
+    ).chunk(4, dim=-1)
+    values = (shift, scale, next_gate)
+    expected_residual = residual + gate * update
+    expected, _ = norm(expected_residual, None, None, values=values)
+    exact_gate = BitExactFusionGate("Anima SM120 resnorm", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_RESNORM", exact_gate)
+    with patch.object(
+        anima, "try_anima_gated_resnorm", wraps=anima.try_anima_gated_resnorm
+    ) as fused:
+        actual, result, returned_gate = anima._residual_then_norm(
+            norm, residual, update, gate, None, None, values
+        )
+    fused.assert_called_once()
+    assert exact_gate.verified and not exact_gate.disabled
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(result.view(torch.int16), expected_residual.view(torch.int16))
+    assert returned_gate is next_gate
+
+
+@torch.inference_mode()
+def test_anima_modulation_reuse_runs_on_sm120():
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+
+    torch.manual_seed(17)
+    owner = torch.nn.Module().eval()
+    owner._unquantized = True
+    owner.norms = (
+        torch.nn.ModuleList(
+            [
+                anima.AnimaAdaLayerNorm(2048, rank=16, gated=gated)
+                for gated in (True, False)
+            ]
+        )
+        .cuda()
+        .bfloat16()
+        .eval()
+    )
+    for weight in owner.norms.parameters():
+        weight.normal_(std=0.025)
+    embedded = torch.randn(1, 2048, dtype=torch.bfloat16, device="cuda")
+    temb = torch.randn_like(embedded).repeat(1, 3)
+    lookup = anima.AnimaTransformer3DModel._shared_step_modulations
+    cache = ConditioningCache(max_bytes=5 * embedded.nbytes, max_entries=1)
+    with patch.object(anima, "get_world_size", return_value=1), cache.scope():
+        result = lookup(owner, owner.norms, embedded, temb)
+        expected = [norm.project_modulation(embedded, temb) for norm in owner.norms]
+        assert result is not None and len(result) == len(expected)
+        assert all(
+            torch.equal(a, b)
+            for cached, projected in zip(result, expected, strict=True)
+            for a, b in zip(cached, projected, strict=True)
+        )
+        # A later request with the same conditioning inputs is served from cache.
+        assert lookup(owner, owner.norms, embedded.clone(), temb) is not None
+        assert cache.hits == 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
