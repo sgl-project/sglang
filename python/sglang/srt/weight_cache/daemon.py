@@ -59,6 +59,7 @@ from sglang.srt.runtime_context import (
     SpawnRanks,
     get_exec,
     get_parallel,
+    get_spec,
     publish,
     spawn_world_rank,
 )
@@ -78,6 +79,7 @@ from .protocol import (
     recv_msg,
     resolve_cache_quantization,
     send_msg,
+    weight_cache_incompatibility,
 )
 from .transport import (
     TORCH_IPC_BACKEND,
@@ -367,14 +369,13 @@ class WeightCacheDaemon:
             is_moe=is_moe_checkpoint(model_config),
         )
         check_hip_vmm_support(self.transport_name, quant_method)
-        # Elastic EP moves an engine rank's expert shard when it recovers or
-        # joins, and rearms EPLB rebalancing: this daemon holds one shard.
-        if get_exec().moe.elastic_ep_backend is not None:
-            raise ValueError(
-                "The weight cache daemon does not support elastic EP "
-                "(--elastic-ep-backend): a recovering or joining engine rank "
-                "serves another expert shard than this daemon holds."
-            )
+        # Refuse incompatible launch modes before creating distributed groups.
+        if reason := weight_cache_incompatibility(
+            speculative_algorithm=get_spec().speculative_algorithm,
+            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
+            enable_eplb=bool(get_exec().moe.enable_eplb),
+        ):
+            raise ValueError(reason)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
@@ -389,7 +390,6 @@ class WeightCacheDaemon:
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
-                transport=self.transport_name,
             )
         )
 
