@@ -356,7 +356,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         """Drop this item's reference to any EmbeddingPool slot lease."""
         return self.__dict__.pop("_embedding_pool_lease", None) is not None
 
-    def __copy__(self) -> "MultimodalDataItem":
+    def __copy__(self) -> MultimodalDataItem:
         copied = msgspec.structs.replace(self)
         lease = self.get_embedding_pool_lease()
         if lease is not None:
