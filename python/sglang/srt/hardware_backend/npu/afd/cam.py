@@ -24,6 +24,14 @@ def load_ops():
     return ops
 
 
+def open_cam(cfg, shape, rank):
+    if cfg.executor == "mega":
+        from .mega import MegaCAM
+
+        return MegaCAM(cfg, shape, rank)
+    return CAM(cfg, shape, rank)
+
+
 class CAM:
     def __init__(self, cfg, shape, rank):
         self.cfg, self.shape, self.rank = cfg, shape, rank
@@ -48,7 +56,15 @@ class CAM:
             )
         timeout = timedelta(seconds=cfg.timeout)
         host, port = cfg.address.rsplit(":", 1)
-        self.store = dist.TCPStore(host, int(port), size, rank == 0, timeout)
+        # Other ranks publish their contract below, which also acts as a
+        # startup barrier. A standby FFN should only dial the new store once
+        # the listening socket exists, avoiding TCPStore retry backoff.
+        if cfg.elastic_dir:
+            from .elastic import rendezvous_store
+
+            self.store = rendezvous_store(cfg, shape, rank, timeout)
+        else:
+            self.store = dist.TCPStore(host, int(port), size, rank == 0, timeout)
         store = dist.PrefixStore("sglang_afd", self.store)
         signature = (
             cfg.signature(shape)
@@ -120,6 +136,10 @@ class CAM:
         self._barrier.wait(
             [f"{tag}/{i}" for i in range(self.cfg.attention + self.cfg.ffn)]
         )
+
+    def source_fence(self, tag):
+        self._barrier.set(f"{tag}/{self.rank}", "1")
+        self._barrier.wait([f"{tag}/{i}" for i in range(self.cfg.attention)])
 
     def dispatch(self, layer, x, ids, weights):
         if not 0 < len(x) <= self.cfg.max_tokens or x.dtype != torch.bfloat16:

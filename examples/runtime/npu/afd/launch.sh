@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
-# Single-host A3 reference launch. Start each role in a separate shell.
+# A3 reference launch with single-host defaults. Use one shell per role.
 set -eu
 source "$(dirname "$0")/env.sh"
-: "${MODEL_PATH:?Set MODEL_PATH to DeepSeek-V4-Flash W8A8}"
+: "${MODEL_PATH:?Set MODEL_PATH to a ModelSlim DeepSeek-V4 checkpoint}"
 : "${ASCEND_RT_VISIBLE_DEVICES:?Select the unoccupied devices for this role}"
 role=${1:?Use f-mixed, mixed, f-pd, prefill or decode}
 shift
-a=1
+tp=${AFD_TP:-1}
+dp=${AFD_DP:-1}
+ffn=${AFD_FFN:-8}
+a=$tp
 offset=0
 args=()
 case "$role" in
     mixed|f-mixed) port=32616 ;;
     f-pd|prefill|decode)
-        a=2
-        if [[ $role == decode ]]; then offset=1; port=32622; else port=32621; fi
+        ptp=${AFD_PREFILL_TP:-1}
+        dtp=${AFD_DECODE_TP:-1}
+        a=$((ptp + dtp))
+        if [[ $role == decode ]]; then
+            offset=$ptp
+            tp=$dtp
+            dp=${AFD_DECODE_DP:-1}
+            port=32622
+        else
+            tp=$ptp
+            dp=${AFD_PREFILL_DP:-1}
+            port=32621
+        fi
         args+=(--skip-server-warmup --disaggregation-mode "$role"
                --disaggregation-transfer-backend ascend --disaggregation-bootstrap-port 32625)
         ;;
@@ -30,18 +44,66 @@ if [[ ${AFD_DSPARK:-0} == 1 ]]; then
            --speculative-draft-attention-backend ascend --speculative-num-draft-tokens 6
            --speculative-dspark-block-size 5)
 fi
-cfg=$(printf '{"attention":%d,"offset":%d,"ffn":8,"address":"127.0.0.1:29454","max_tokens":128,"draft_layers":%d,"executor":"layered","graph":true,"model_id":"0731"}' "$a" "$offset" "$draft")
+cfg=$(python - "$a" "$offset" "$ffn" "$draft" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+attention, offset, ffn, draft = map(int, sys.argv[1:])
+print(json.dumps(dict(
+    attention=attention, offset=offset, ffn=ffn, draft_layers=draft,
+    address=os.getenv("AFD_CAM_ADDR", "127.0.0.1:29454"),
+    max_tokens=int(os.getenv("AFD_CAM_TOKENS", "128")),
+    executor=os.getenv("AFD_EXECUTOR", "layered"), graph=os.getenv("AFD_FFN_GRAPH", "1") == "1",
+    model_id=os.getenv("AFD_MODEL_ID", Path(os.environ["MODEL_PATH"]).name),
+    expert_quant=os.getenv("AFD_EXPERT_QUANT", "w8a8"),
+    elastic_dir=os.getenv("AFD_ELASTIC_DIR", ""),
+)))
+PY
+)
+if [[ ${AFD_PRINT_CONFIG:-0} == 1 ]]; then
+    printf '%s\n' "$cfg"
+    exit 0
+fi
 if [[ $role == f-* ]]; then
-    exec torchrun --master-port=29453 --nproc-per-node=8 \
+    nodes=${AFD_FFN_NODES:-1}
+    if (( nodes < 1 || ffn % nodes )); then
+        echo "AFD_FFN must split evenly across FFN nodes" >&2
+        exit 2
+    fi
+    if (( nodes > 1 )); then
+        : "${AFD_MASTER_ADDR:?Set the FFN torchrun master address}"
+        : "${AFD_NODE_RANK:?Set the local FFN node rank}"
+    fi
+    exec torchrun --master-port="${AFD_MASTER_PORT:-29453}" \
+        --master-addr="${AFD_MASTER_ADDR:-127.0.0.1}" --nnodes="$nodes" \
+        --node-rank="${AFD_NODE_RANK:-0}" --nproc-per-node=$((ffn / nodes)) \
         -m sglang.srt.hardware_backend.npu.afd.serve \
         --config "$cfg" --model-path "$MODEL_PATH" "$@"
 fi
+if (( dp < 1 || tp % dp )); then
+    echo "The attention group size must be a positive multiple of DP" >&2
+    exit 2
+fi
+if (( dp > 1 )); then
+    args+=(--attn-dp-size "$dp" --enable-dp-lm-head)
+fi
+chunk=${AFD_CHUNK_SIZE:-$((128 * dp))}
+if [[ ${AFD_DECODE_GRAPH:-0} == 1 && $role != prefill ]]; then
+    args+=(--cuda-graph-bs-decode 1 2 4 8 16 32 64)
+else
+    args+=(--disable-decode-cuda-graph)
+fi
+if [[ ${AFD_DBO:-0} == 1 ]]; then
+    args+=(--enable-two-batch-overlap)
+fi
 exec python -m sglang.launch_server --model-path "$MODEL_PATH" \
-    --device npu --tp-size 1 --model-loader-extra-config '{"enable_multithread_load":false}' \
+    --device npu --tp-size "$tp" --model-loader-extra-config '{"enable_multithread_load":false}' \
     --max-total-tokens 32768 --trust-remote-code --quantization modelslim \
     --kv-cache-dtype bfloat16 --watchdog-timeout 1800 --attention-backend dsv4 --page-size 128 \
     --disable-shared-experts-fusion --moe-a2a-backend none \
-    --disable-prefill-cuda-graph --disable-decode-cuda-graph --disable-overlap-schedule \
-    --context-length 4096 --max-running-requests 4 --chunked-prefill-size 128 \
-    --mem-fraction-static 0.74 --host 127.0.0.1 --port "$port" \
+    --disable-prefill-cuda-graph --disable-overlap-schedule \
+    --context-length 4096 --max-running-requests 4 --chunked-prefill-size "$chunk" \
+    --mem-fraction-static 0.74 --host "${AFD_SERVER_HOST:-127.0.0.1}" --port "$port" \
     --afd-config "$cfg" "${args[@]}" "$@"

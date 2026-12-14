@@ -1159,6 +1159,7 @@ def check_two_batch_overlap(server_args: Any):
         cfg.enable_two_batch_overlap
         and cfg.moe_a2a_backend == "none"
         and not attn_dp_enabled_of(cfg)
+        and getattr(cfg, "afd_config", None) is None
     ):
         raise ValueError(
             "When enabling two batch overlap without an EP a2a backend "

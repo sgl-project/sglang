@@ -161,6 +161,10 @@ def compute_moe_deepseek_v4_layer_operations_strategy_tbo(
     layer: torch.nn.Module,
     forward_mode: ForwardMode,
 ) -> OperationsStrategy:
+    if getattr(layer.mlp, "afd", False):
+        from sglang.srt.hardware_backend.npu.afd.overlap import afd_strategy
+
+        return afd_strategy(layer)
     if forward_mode == ForwardMode.EXTEND:
         return _compute_moe_deepseek_v4_prefill(layer)
     else:

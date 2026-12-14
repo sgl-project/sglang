@@ -1,4 +1,4 @@
-# DeepSeek-V4-Flash W8A8 AFD on Ascend A3
+# DeepSeek-V4 attention/FFN disaggregation on Ascend A3
 
 The SGLang worker runs attention, hash or learned routing and shared experts.
 The standalone FFN workers own only routed expert weights. One CAM source is
@@ -13,7 +13,7 @@ The F rank reads the source and layer from dispatch metadata. GMM1 computes
 gate and up, SGLang clips before SiLU and requantizes the product, then GMM2
 computes down. The combine kernel applies the router weights. The A worker
 applies the outstanding routed scale once and adds its local shared result.
-Only the F transaction uses graph replay in these examples.
+The default uses FFN graph replay and eager attention.
 
 ## Prerequisites
 
@@ -75,43 +75,116 @@ python test/manual/npu/afd/check_generation.py --prefill http://127.0.0.1:32621 
   --url http://127.0.0.1:32622 --bootstrap-port 32625 --reference mix.json --concurrency 4
 ```
 
-## Single-source online EP resize
+## Optional execution modes
 
-Use one eager A process, a new private 0700 control directory, one port
+Set the same model, CAM and FFN variables in every shell. Append SGLang
+server arguments to the attention launch command to override the small
+example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `AFD_FFN` | 8 | Number of FFN ranks. Must divide the routed expert count. |
+| `AFD_TP` | 1 | Mixed attention TP. In P/D use `AFD_PREFILL_TP` and `AFD_DECODE_TP` instead. |
+| `AFD_DP` | 1 | Number of attention DP ranks within that group. For P/D use `AFD_PREFILL_DP` and `AFD_DECODE_DP`. |
+| `AFD_CAM_ADDR` | 127.0.0.1:29454 | TCPStore on source rank 0. Keep it separate from `AFD_MASTER_PORT` (29453) for torchrun. |
+| `AFD_CAM_TOKENS` | 128 | Maximum rows sent by one attention rank per transaction. |
+| `AFD_HCCL_BUFFSIZE` | 256 | HCCL buffer size in MiB. |
+| `AFD_CHUNK_SIZE` | 128 × DP | Global SGLang prefill chunk size. Keep the per-DP size divisible by 128. |
+| `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 routed weights. |
+| `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
+| `AFD_FFN_GRAPH` | 1 | Set to 0 to run the layered FFN eagerly. |
+| `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
+| `AFD_DBO` | 0 | Two-batch overlap on eager TP1 attention without speculation. |
+
+With overlap enabled, SGLang partitions the attention batch and splits the
+full, SWA, C4 and C128 slot lists. Each layer sends one microbatch's routed
+work before starting the other microbatch's attention. Only one CAM
+transaction is outstanding per source. Single-token batches and splits
+inside a request at a non-C128 boundary stay unsplit.
+
+The layered path uses Push CAM and two grouped projections. Mega uses
+Pull CAM and a fused FFN transaction. It requires static EP, eager attention
+and W4A8. The pinned Mega kernel applies the V4 SwiGLU clamp only to its
+INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
+
+For an FFN group spanning multiple nodes, set `AFD_FFN` to the total
+number of shards, `AFD_FFN_NODES` to the number of FFN hosts and
+`AFD_MASTER_ADDR` to the torchrun master address. On each FFN host set
+`AFD_NODE_RANK` and expose the same number of local devices. All roles
+must reach source 0 at `AFD_CAM_ADDR`. The example defaults to loopback
+HTTP and local SDMA for P/D. Separate P/D hosts require reachable
+`AFD_SERVER_HOST`, MemFabric settings and a routable bootstrap host on a
+trusted network. This launcher does not configure the fabric or qualify
+multi-host traffic.
+
+### FFN management
+
+Add `--status-port 31000` on the FFN command to expose a loopback listener
+per local rank at 31000 + local rank. Pass 0 to allocate ports dynamically
+and read them from the worker log. The listener is disabled by default.
+`GET /health` checks the host listener. `GET /ready` returns 200 after
+weight loading and CAM warmup. `GET /status` includes the worker phase
+and completed transactions per shard. A transaction covers one CAM dispatch,
+which can be a fragment of one layer of a model forward.
+
+With management enabled, `POST /stop`, SIGINT and SIGTERM request shutdown
+between transactions. A pending device receive cannot be cancelled. If the
+worker cannot drain and release resources within
+`--receiver-shutdown-timeout` (default 30 seconds), it exits with an error.
+Supervise all paired processes together. Use the elastic protocol below for
+planned replacement. A single-rank stop cannot replace a live pool.
+
+## Online EP resize with one or more sources
+
+Use eager attention, a fresh private 0700 control directory, one port
 per generation and identical checkpoint identities. The new pool needs spare
 devices and must finish loading while the old pool is live. The full Flash
 weights consume about 258 GiB for routed experts alone. Reducing them to EP4
 exceeds the capacity of 64 GiB devices. Use the smaller regression below to
 test the protocol on one A3.
 
-For a full deployment, pass the initial JSON to the A server via
-`--afd-config` and to the F torchrun job via `--config`. Add
-`"elastic_dir":"/shared/private/afd"` and use a unique nonempty `model_id`.
-Prepare the replacement F job by changing only the address and FFN count.
-Use the same replacement JSON when requesting the switch.
+Export the same absolute `AFD_ELASTIC_DIR` and a checkpoint-specific
+`AFD_MODEL_ID` in all shells before starting the original group. Keep the
+directory accessible to every participant and use a single controller.
+Prepare a replacement FFN job in a separate shell with a fresh torchrun
+port, CAM port and FFN width. Use `f-mixed` for a mixed server and
+`f-pd` for a P/D pair. For a reduced checkpoint that fits EP2 and EP4,
+start the original group with `AFD_FFN=2`. Prepare the EP4 replacement
+after selecting four other devices.
 
 ```bash
-python -m sglang.srt.hardware_backend.npu.afd.elastic --config "$NEW_CFG"
+export AFD_FFN=4 AFD_MASTER_PORT=29543 AFD_CAM_ADDR=127.0.0.1:29544
+launcher=examples/runtime/npu/afd/launch.sh
+NEW_CFG=$(AFD_PRINT_CONFIG=1 bash "$launcher" f-pd)
+bash "$launcher" f-pd &
+# Wait for all four pool-29544-*.ready files in AFD_ELASTIC_DIR.
+python -m sglang.srt.hardware_backend.npu.afd.elastic --config "$NEW_CFG" --wait 90
 ```
 
-The command queues the change. The A process completes the current combine,
-joins and warms the new group, drains the old group and publishes
-`current.json` at its next dispatch. Keep the new rendezvous port free
-for A. If a worker fails during the switch, restart the affected group.
-A single controller should manage each directory. This path does not support
-concurrent P/D sharing, automated scaling decisions or failure recovery.
+The controller checks the registered contracts and queues the change.
+Each source finishes its current combine and joins the new group. A watcher
+lets idle P/D peers join too. With one source the next dispatch initiates
+the switch, so keep traffic flowing when using `--wait`. After warmup, rank
+0 drains the old workers, then publishes `current.json` after all sources
+have retired the old group. KV remains on the attention workers. A wait
+timeout leaves the switch pending. A failed switch needs a group restart.
+Automatic scaling decisions and rollback are outside this protocol.
 
 ## Standalone checks
 
 ```bash
 source examples/runtime/npu/afd/env.sh
 python test/manual/npu/afd/test_config.py
+python test/manual/npu/afd/test_management.py
+python test/manual/npu/afd/test_overlap.py
 ASCEND_RT_VISIBLE_DEVICES=5 python test/manual/npu/afd/test_experts.py --model-path "$MODEL_PATH"
 ASCEND_RT_VISIBLE_DEVICES=12,13,14,15 torchrun --nproc-per-node 4 --master-port 29433 \
   -m sglang.srt.hardware_backend.npu.afd.probe \
   --config '{"attention":2,"ffn":2,"address":"127.0.0.1:29434","max_tokens":128}'
 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4,5 torchrun --nproc-per-node 5 --master-port 29598 \
   test/manual/npu/afd/test_resize.py --model-path "$MODEL_PATH" --control-dir "$(mktemp -d)"
+ASCEND_RT_VISIBLE_DEVICES=6,7,8,9,10,11 torchrun --nproc-per-node 6 --master-port 29598 \
+  test/manual/npu/afd/test_resize.py --sources 2 --model-path "$MODEL_PATH" --control-dir "$(mktemp -d)"
 ```
 
 To measure a control with AFD disabled, start `baseline.sh` on eight devices,
@@ -121,14 +194,59 @@ fails on differing tokens. Use `compare_prefixes.py --url URL --output FILE`
 on each mixed server for the same 16 fixed-context probes. Add `--reference FILE`
 to print top-one disagreements. These checks cover short generations only.
 
+With a W4A8 model path, compare real layer 0 and 1 over both transports
+using the same inputs, eight experts and varying batch sizes. Run once
+with `--graph` and once without.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 \
+  test/manual/npu/afd/test_mega.py --model-path "$MODEL_PATH" --graph
+```
+
+## Serving benchmark
+
+`bench.py` accepts plain or gzipped JSONL with a `prompt` per row.
+The [reference workload](https://github.com/vllm-project/afd-plugin/blob/ea479930aebc69fadce43e05c0c9c2dc5071333f/.agents/skills/deploy-dsv4-flash-async/references/benchmark.md)
+has 1,536 rows, including requests much longer than the example's 4K
+context. The commands below select a short subset by the supplied
+`metadata.input_length` field. Rows stay in file order. The client sends
+16 warmups once per command, then uses distinct rows for each repeat and
+rate. The upstream full-workload sweep uses a different request count,
+server and deployment. Keep results from the two protocols separate.
+
+For the P/D runs, set `AFD_DECODE_GRAPH=1`, start the three roles above
+and append `--max-running-requests 96 --max-total-tokens 393216` to both
+attention launches if device memory permits. Set `AFD_CHUNK_SIZE=128`
+or `1024` for all roles. Keep `AFD_CAM_TOKENS=128` for this comparison.
+
+```bash
+client=(python test/manual/npu/afd/bench.py --dataset "$WORKLOAD" --max-input 1024
+  --sha256 1ebccbd149bc8f28568d3d5eced3911d2a9473fb015bdb829b898a26abf63d08)
+target=(--prefill http://127.0.0.1:32621 --url http://127.0.0.1:32622)
+"${client[@]}" "${target[@]}" --count 12 --warmup 16 --repeats 3 --rates 2 3 4 5 --output ttft.jsonl
+"${client[@]}" "${target[@]}" --count 32 --warmup 16 --repeats 3 --concurrency 16 \
+  --output-tokens 64 --output e2e.jsonl
+```
+
+To test the native control, replace `target` with
+`(--url http://127.0.0.1:32644)` and use a fresh output directory.
+TTFT measures time to the first streamed completion on the response server.
+TPOT divides the remaining streaming time by the number of subsequent
+tokens. Both include client-side overhead. Each log records the dataset
+hash, selected indices, token counts, cache hits and per-request times.
+Exclude the warmup row (repeat -1) when pooling results. For throughput
+divide total tokens by total measured time across repeats.
+
 ## Limits
 
-* ModelSlim symmetric per-channel W8A8 with 43 target layers, a positive
+* ModelSlim symmetric per-channel W8A8 or packed W4A8 with a positive
   SwiGLU limit, a sharded safetensors index and a quantization description.
-  The loader rejects asymmetric weights. W4A8 and A5 kernels are outside this port.
+  W4A8 requires FP32 scales and compensation, group size zero and a layered
+  or Mega FFN. Use `test_experts.py --expert-quant w4a8 --experts-per-shard 8`
+  with the corresponding checkpoint. A5 Mega kernels are outside this port.
 * Use independent contiguous EP partitions, PP=CP=1, no redundant experts,
-  no shared-expert fusion and no local MoE A2A on A. The verified attention
-  groups use TP1. Larger attention groups need separate numerical testing.
+  no shared-expert fusion and no local MoE A2A on A. Full-model validation
+  uses TP1. TP2 and attention DP2 have reduced-model smoke coverage only.
 * All peers must agree on the checkpoint, configuration except offset,
   HCCL buffer size and CAM capacity. For the included 128-token example,
   `BATCH_SIZE_FACTOR=0.00390625` provides 1024 rows for at most 768 routes.

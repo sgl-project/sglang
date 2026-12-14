@@ -224,8 +224,8 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
 )
 from sglang.srt.runtime_context import (
-    get_disagg,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_parallel,
@@ -4606,6 +4606,11 @@ class DeepseekV4Model(nn.Module):
         """
         from sglang.srt.layers.moe import is_tbo_enabled
 
+        if _is_npu and is_tbo_enabled() and get_disagg().afd_config is not None:
+            return forward_batch.tbo_children is not None and (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                or forward_batch.forward_mode.is_decode()
+            )
         path_ok = not is_cp_active(forward_batch) and (
             not self.moe_a2a_backend.is_none()
             or (

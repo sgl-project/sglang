@@ -3,6 +3,7 @@
 import json
 import unittest
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from sglang.srt.hardware_backend.npu.afd.config import (
@@ -77,11 +78,66 @@ class TestAFD(unittest.TestCase):
             {"device": "cuda"},
             {"tp_size": 16},
             {"enable_eplb": True},
+            {"ep_num_redundant_experts": 1},
+            {"dcp_size": 2},
             {"disable_shared_experts_fusion": False},
             {"moe_a2a_backend": "ascend_ops"},
         ):
             with self.assertRaises(ValueError):
                 validate_attention(SimpleNamespace(**(vars(args) | option)), self.model)
+
+    def test_packed_experts(self):
+        layered = replace(self.cfg, executor="layered")
+        packed = replace(layered, expert_quant="w4a8")
+        self.assertNotEqual(packed.signature(self.shape), layered.signature(self.shape))
+        for bad in ("w4a8", "w4a16"):
+            with self.assertRaises(ValueError):
+                replace(self.cfg, expert_quant=bad)
+
+    def test_mega(self):
+        valid = replace(self.cfg, executor="mega", expert_quant="w4a8", graph=True)
+        self.assertEqual(Shape.from_model(self.model, valid), self.shape)
+        with self.assertRaises(ValueError):
+            replace(valid, expert_quant="w8a8")
+        with self.assertRaises(ValueError):
+            Shape.from_model(self.model, replace(valid, ffn=1))
+        with self.assertRaises(ValueError):
+            Shape.from_model(self.model, replace(valid, max_tokens=16384))
+
+    def test_shared_pool_resize(self):
+        cfg = replace(
+            self.cfg, attention=2, model_id="test", elastic_dir=str(Path.cwd() / "pool")
+        )
+        decode = replace(cfg, offset=1)
+        self.assertEqual(decode.signature(self.shape), cfg.signature(self.shape))
+        with self.assertRaises(ValueError):
+            replace(decode, elastic_dir="relative")
+
+    def test_overlap_contract(self):
+        args = {
+            "afd_config": json.dumps(asdict(self.cfg)),
+            "device": "npu",
+            "tp_size": 1,
+            "quantization": "modelslim",
+            "moe_a2a_backend": "none",
+            "disable_shared_experts_fusion": True,
+            "enable_eplb": False,
+            "pp_size": 1,
+            "attn_cp_size": 1,
+            "enable_two_batch_overlap": True,
+            "disable_decode_cuda_graph": True,
+            "disable_prefill_cuda_graph": True,
+            "speculative_algorithm": None,
+        }
+        validate_attention(SimpleNamespace(**args), self.model)
+        for bad in (
+            {"tp_size": 2},
+            {"speculative_algorithm": "DSPARK"},
+            {"disable_decode_cuda_graph": False},
+            {"disable_prefill_cuda_graph": False},
+        ):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                validate_attention(SimpleNamespace(**(args | bad)), self.model)
 
 
 if __name__ == "__main__":

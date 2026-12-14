@@ -3,6 +3,7 @@
 from functools import lru_cache
 
 import torch
+
 from sglang.srt.runtime_context import get_disagg, get_parallel
 
 from .config import AFDConfig, Shape
@@ -14,9 +15,9 @@ def connection(cfg, shape, rank):
         from .elastic import ElasticCAM
 
         return ElasticCAM(cfg, shape, rank)
-    from .cam import CAM
+    from .cam import open_cam
 
-    return CAM(cfg, shape, rank)
+    return open_cam(cfg, shape, rank)
 
 
 class RemoteExperts(torch.nn.Module):
@@ -54,8 +55,11 @@ class RemoteExperts(torch.nn.Module):
         self.link = connection(self.cfg, self.shape, self.rank)
 
     def forward(self, moe, x, batch, input_ids):
+        return self.finish(self.start(moe, x, batch, input_ids))
+
+    def start(self, moe, x, batch, input_ids):
         if not len(x):
-            return x, None
+            return [x], None, None
         link = self.link
         logits = moe.gate(x, forward_batch=batch)
         kwargs = {"input_ids": input_ids} if moe.is_hash else {}
@@ -63,10 +67,18 @@ class RemoteExperts(torch.nn.Module):
         ids = topk.topk_ids.int().contiguous()
         weights = topk.topk_weights.float().contiguous()
         parts = []
+        pending = None
         for start in range(0, len(x), self.cfg.max_tokens):
+            if pending is not None:
+                parts.append(link.combine(pending))
             rows = slice(start, start + self.cfg.max_tokens)
             pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])
             if not start:
                 shared = moe._forward_shared_experts(x)
-            parts.append(link.combine(pending))
+        return parts, pending, shared
+
+    def finish(self, work):
+        parts, pending, shared = work
+        if pending is not None:
+            parts.append(self.link.combine(pending))
         return parts[0] if len(parts) == 1 else torch.cat(parts), shared

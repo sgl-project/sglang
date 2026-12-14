@@ -1,4 +1,4 @@
-"""Rank-local ModelSlim W8A8 weights and the two projections of the F service."""
+"""Rank-local ModelSlim weights and the two projections of the F service."""
 
 import json
 from contextlib import ExitStack
@@ -24,10 +24,20 @@ class Projection:
     def __init__(self):
         self.weights, self.scales, self.bias = [], [], []
 
-    def append(self, weights, scales):
+    def append(self, weights, scales, compensation=None, *, down=False):
         # The GMM ABI is expert-major [E, K, N], packed to FRACTAL_NZ.
         w = torch.stack(weights).transpose(1, 2).contiguous().npu()
-        self.weights.append(torch_npu.npu_format_cast(w, 29))
+        w = torch_npu.npu_format_cast(w, 29)
+        if compensation is not None:
+            # ModelSlim packs two adjacent outputs into each byte. The A3
+            # layered ABI expects eight outputs per int32 and the FP32 scale
+            # bit pattern zero extended into the low word of an int64.
+            self.weights.append(w.view(torch.int32).contiguous())
+            encoded = torch.stack(scales).view(torch.int32).long() & 0xFFFFFFFF
+            self.scales.append((encoded[:, None, :] if down else encoded).npu())
+            self.bias.append(torch.stack(compensation).npu())
+            return
+        self.weights.append(w)
         self.scales.append(torch.stack(scales).bfloat16().npu())
         if not self.bias:
             self.zero = torch.zeros_like(self.scales[0], dtype=torch.int32)
@@ -67,6 +77,7 @@ class ExpertBank:
         self.activate = _clipped_swiglu_quant
         self.shape = shape
         self.layered = cfg.executor == "layered"
+        self.int4 = cfg.expert_quant == "w4a8"
         self.up = Projection()
         self.down = Projection()
         path = Path(path)
@@ -74,6 +85,11 @@ class ExpertBank:
             (path / "quant_model_weights.safetensors.index.json").read_text()
         )["weight_map"]
         quant = json.loads((path / "quant_model_description.json").read_text())
+        if self.int4 and (
+            quant.get("group_size", 0) != 0 or shape.hidden % 8 or shape.width % 8
+        ):
+            raise ValueError("Expected per-channel packed W4A8 with aligned dimensions")
+        scheme = cfg.expert_quant.upper() + "_DYNAMIC"
         n = shape.experts // cfg.ffn
         if not 0 <= shard < cfg.ffn:
             raise ValueError("FFN shard out of range")
@@ -93,30 +109,51 @@ class ExpertBank:
                 w = tensor(key)
                 sc = tensor(key + "_scale").flatten()
                 if (
-                    quant[key] != "W8A8_DYNAMIC"
+                    quant[key] != scheme
                     or w.dtype != torch.int8
-                    or w.shape != (rows, cols)
+                    or w.shape != (rows // (2 if self.int4 else 1), cols)
                     or sc.numel() != rows
                 ):
-                    raise ValueError(f"Expected per-channel W8A8_DYNAMIC: {key}")
+                    raise ValueError(f"Expected per-channel {scheme}: {key}")
                 if torch.count_nonzero(tensor(key + "_offset")).item():
                     raise ValueError(f"Asymmetric expert weights unsupported: {key}")
-                return w, sc
+                if self.int4:
+                    bias = tensor(key.removesuffix("weight") + "scale_bias")
+                    if (
+                        sc.dtype != torch.float32
+                        or bias.dtype != torch.float32
+                        or bias.ndim != 2
+                        or bias.shape[0] != rows
+                    ):
+                        raise ValueError(
+                            f"Expected FP32 per-channel scales and compensation: {key}"
+                        )
+                    # EP owns the complete K axis, including all W2 segments.
+                    return w, sc, bias.sum(dim=1)
+                return w, sc, None
 
             for layer in range(shape.layers + cfg.draft_layers):
                 prefix = shape.layer_key(layer)
                 w13, s13, w2, s2 = [], [], [], []
+                b13, b2 = [], []
                 for expert in range(n * shard, n * (shard + 1)):
                     root = f"{prefix}.ffn.experts.{expert}"
-                    gate, gs = linear(root + ".w1.weight", shape.width, shape.hidden)
-                    up, us = linear(root + ".w3.weight", shape.width, shape.hidden)
-                    down, ds = linear(root + ".w2.weight", shape.hidden, shape.width)
+                    gate, gs, gb = linear(
+                        root + ".w1.weight", shape.width, shape.hidden
+                    )
+                    up, us, ub = linear(root + ".w3.weight", shape.width, shape.hidden)
+                    down, ds, db = linear(
+                        root + ".w2.weight", shape.hidden, shape.width
+                    )
                     w13.append(torch.cat((gate, up)))
                     s13.append(torch.cat((gs, us)))
                     w2.append(down)
                     s2.append(ds)
-                self.up.append(w13, s13)
-                self.down.append(w2, s2)
+                    if self.int4:
+                        b13.append(torch.cat((gb, ub)))
+                        b2.append(db)
+                self.up.append(w13, s13, b13 or None)
+                self.down.append(w2, s2, b2 or None, down=True)
                 torch.npu.synchronize()
                 if not layer % 8:
                     print(f"shard={shard} loaded {prefix}", flush=True)
@@ -126,6 +163,21 @@ class ExpertBank:
         layer = info[2:3].clone() if self.layered else int(info[2].item())
         if isinstance(layer, int) and not 0 <= layer < len(self.up.weights):
             raise ValueError("Invalid remote layer index")
+        if self.int4:
+            act, next_scale = torch.ops.afd_ascend.gmm_swiglu_quant_v2_layered(
+                x,
+                self.up.weights,
+                self.up.scales,
+                self.up.bias,
+                scale,
+                counts,
+                layer,
+                dequant_mode=0,
+                quant_mode=0,
+                group_list_type=1,
+                swiglu_limit=self.shape.limit,
+            )
+            return self.down(act, next_scale, counts, layer)
         h = self.up(x, scale, counts, layer)
         # The fused W8A8 layered operator drops the V4 clamp. Keep SGLang's
         # clip-before-SiLU and dynamic rounding for both executor variants.

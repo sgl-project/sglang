@@ -363,6 +363,7 @@ class NonCudaDecoderMixin:
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
+        afd = getattr(self.mlp, "afd", False)
         prepared = MoeRowTransport(
             self.mlp,
             hidden_states,
@@ -370,8 +371,8 @@ class NonCudaDecoderMixin:
             input_ids,
             input_ids_global,
             boundary_reduction=self.boundary_reduction,
-            moe_gather=False if self.mlp.afd else None,
-            attn_scatter=(get_parallel().attn_tp_size > 1 if self.mlp.afd else None),
+            moe_gather=False if afd else None,
+            attn_scatter=(get_parallel().attn_tp_size > 1 if afd else None),
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
         with prepared.scope():

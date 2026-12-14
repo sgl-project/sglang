@@ -18,6 +18,7 @@ class AFDConfig:
     graph: bool = False
     timeout: int = 600
     model_id: str = ""
+    expert_quant: str = "w8a8"
 
     @classmethod
     def parse(cls, raw):
@@ -30,17 +31,26 @@ class AFDConfig:
         for name in ("address", "model_id", "elastic_dir"):
             if not isinstance(getattr(self, name), str):
                 raise TypeError(f"{name} must be a string")
-        if self.executor not in ("grouped", "layered"):
-            raise ValueError("executor must be grouped or layered")
+        if self.executor not in ("grouped", "layered", "mega"):
+            raise ValueError("executor must be grouped, layered or mega")
+        if self.expert_quant not in ("w8a8", "w4a8"):
+            raise ValueError("expert_quant must be w8a8 or w4a8")
+        if self.expert_quant == "w4a8" and self.executor == "grouped":
+            raise ValueError("Packed W4A8 requires layered or mega")
+        if self.executor == "mega" and (
+            self.expert_quant != "w4a8" or self.elastic_dir
+        ):
+            # The pinned A3 fused kernel only clips packed INT4 activations.
+            raise ValueError("Mega requires a static W4A8 pool")
         if type(self.graph) is not bool:
             raise TypeError("graph must be a boolean")
-        if self.graph and self.executor != "layered":
-            raise ValueError("FFN graph requires layered execution")
+        if self.graph and self.executor == "grouped":
+            raise ValueError("FFN graph requires layered or mega execution")
         if self.elastic_dir and (
-            self.attention != 1 or not Path(self.elastic_dir).is_absolute()
+            not self.model_id or not Path(self.elastic_dir).is_absolute()
         ):
             raise ValueError(
-                "Online resize requires one A and an absolute control directory"
+                "Online resize needs a model_id and absolute control directory"
             )
         host, _, port = self.address.rpartition(":")
         if not host or not port.isdigit() or not 0 < int(port) < 65536:
@@ -94,6 +104,16 @@ class Shape:
             raise ValueError("static EP must divide n_routed_experts")
         if not 0 < model.num_experts_per_tok <= model.n_routed_experts:
             raise ValueError("bad expert count or top-k")
+        if cfg.executor == "mega" and (
+            cfg.attention + cfg.ffn > 384
+            or model.n_routed_experts // cfg.ffn > 128
+            or cfg.max_tokens * model.num_experts_per_tok > 65535
+            or any(
+                n <= 0 or n % 256 or n > 8192
+                for n in (model.hidden_size, model.moe_intermediate_size)
+            )
+        ):
+            raise ValueError("Unsupported A3 Mega workspace dimensions")
         return cls(
             model.hidden_size,
             model.moe_intermediate_size,
@@ -122,10 +142,25 @@ def validate_attention(args, model):
         raise ValueError(
             "Use a clipped V4 checkpoint, --moe-a2a-backend none and --disable-shared-experts-fusion"
         )
-    if args.enable_eplb or args.pp_size != 1 or args.attn_cp_size != 1:
-        raise ValueError("AFD currently uses static expert placement with PP=CP=1")
-    if cfg.elastic_dir and not (
+    if (
+        args.enable_eplb
+        or getattr(args, "ep_num_redundant_experts", 0)
+        or args.pp_size != 1
+        or args.attn_cp_size != 1
+        or getattr(args, "dcp_size", 1) != 1
+    ):
+        raise ValueError("AFD uses static expert placement with PP=CP=DCP=1")
+    if (cfg.elastic_dir or cfg.executor == "mega") and not (
         args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
     ):
-        raise ValueError("Online resize requires disabling both attention graphs")
+        raise ValueError("Online resize and Mega require eager attention")
+    if getattr(args, "enable_two_batch_overlap", False) and (
+        args.tp_size != 1
+        or args.speculative_algorithm is not None
+        or not args.disable_decode_cuda_graph
+        or not args.disable_prefill_cuda_graph
+    ):
+        raise ValueError(
+            "AFD two-batch overlap needs eager TP1 attention without speculation"
+        )
     cfg.source_rank(args.tp_size - 1, args.tp_size)

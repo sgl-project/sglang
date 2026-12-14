@@ -1,4 +1,4 @@
-"""Drain-and-replace an EP pool between eager A dispatches (one A).
+"""Drain and replace a shared EP pool between eager attention dispatches.
 
 Each generation has its own rendezvous port. F publishes readiness only after
 weight loading. The A process retains its model and KV while switching groups.
@@ -8,14 +8,20 @@ The control directory is private and shared by all participants.
 import argparse
 import fcntl
 import json
+import logging
 import os
+import threading
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 
 from .cam import CAM
 from .config import AFDConfig, Shape
+
+logger = logging.getLogger(__name__)
 
 
 def directory(cfg):
@@ -43,6 +49,30 @@ def register(cfg, shape, shard):
     publish(ready(cfg, shard), cfg.signature(shape))
 
 
+def rendezvous_store(cfg, shape, rank, timeout):
+    host, port = cfg.address.rsplit(":", 1)
+    path = directory(cfg) / f"listening-{port}.json"
+    if rank:
+        deadline = time.monotonic() + cfg.timeout
+        while not path.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No AFD source announced the new rendezvous")
+            time.sleep(0.05)
+        if json.loads(path.read_text()) != cfg.signature(shape):
+            raise ValueError("Incompatible AFD rendezvous")
+    store = dist.TCPStore(
+        host,
+        int(port),
+        cfg.attention + cfg.ffn,
+        rank == 0,
+        timeout,
+        wait_for_workers=False,
+    )
+    if rank == 0:
+        publish(path, cfg.signature(shape))
+    return store
+
+
 def request_resize(cfg):
     path = directory(cfg)
     with (path / "control.lock").open("a") as lock:
@@ -68,14 +98,89 @@ def _submit(cfg, path):
     publish(path / "requested.json", asdict(cfg))
 
 
+def wait_for_pool(cfg, timeout):
+    root = directory(cfg)
+    deadline = time.monotonic() + timeout
+    target = replace(cfg, offset=0)
+    while True:
+        if (root / "failed.json").exists():
+            raise RuntimeError(
+                "AFD switch failed. Check worker logs and restart the group"
+            )
+        current = AFDConfig.parse((root / "current.json").read_text())
+        if current == target and not (root / "requested.json").exists():
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "Pool switch has not completed. The request remains pending"
+            )
+        time.sleep(0.05)
+
+
 class ElasticCAM:
     def __init__(self, cfg, shape, rank):
         self.root = directory(cfg)
         self.link = CAM(cfg, shape, rank)
-        self.commit()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._failure = None
+        if rank == 0:
+            if any(
+                (self.root / name).exists()
+                for name in ("requested.json", "failed.json")
+            ):
+                raise RuntimeError("Use a fresh control directory for each elastic job")
+            self.commit()
+        self.link.source_fence("initial_pool")
+        # A P/D peer may have no requests while another peer blocks at the
+        # switch. All sources must still enter the new rendezvous.
+        self._watcher = None
+        if cfg.attention > 1:
+            self._watcher = threading.Thread(
+                target=self._watch,
+                args=(torch.npu.current_device(),),
+                name="afd-pool-watch",
+                daemon=True,
+            )
+            self._watcher.start()
+
+    def _watch(self, device):
+        torch.npu.set_device(device)
+        while not self._stop.wait(0.05):
+            if (self.root / "requested.json").exists():
+                with self._lock:
+                    if self._stop.is_set():
+                        return
+                    try:
+                        self._maybe_resize()
+                    except Exception:
+                        logger.exception(
+                            "AFD pool switch failed on source %d", self.link.rank
+                        )
+                        return
+
+    def _maybe_resize(self):
+        path = self.root / "requested.json"
+        if self._failure is not None:
+            raise RuntimeError(
+                "AFD switch failed, restart this group"
+            ) from self._failure
+        if path.exists():
+            try:
+                cfg = AFDConfig.parse(path.read_text())
+                self.resize(replace(cfg, offset=self.link.cfg.offset))
+            except Exception as exc:
+                self._failure = exc
+                publish(
+                    self.root / "failed.json",
+                    {"rank": self.link.rank, "error": str(exc)},
+                )
+                raise
 
     def commit(self):
         cfg = self.link.cfg
+        port = cfg.address.rsplit(":", 1)[1]
+        (self.root / f"listening-{port}.json").unlink(missing_ok=True)
         for i in range(cfg.ffn):
             ready(cfg, i).unlink(missing_ok=True)
         publish(self.root / "shape.json", asdict(self.link.shape))
@@ -86,6 +191,7 @@ class ElasticCAM:
             self.link.store.queue_push(f"control/{shard}", command)
 
     def resize(self, cfg):
+        start = time.monotonic()
         old = self.link
         if replace(old.cfg, address=cfg.address, ffn=cfg.ffn) != cfg:
             raise ValueError("Incompatible replacement pool")
@@ -97,29 +203,54 @@ class ElasticCAM:
         # combine_recv is asynchronous. Finish its device work before drain.
         torch.npu.synchronize()
         new = CAM(cfg, old.shape, old.rank)
-        self.signal(b"drain")
+        # All sources have stopped sending to the old group by the end of
+        # the new CAM warmup. Each F shard must see exactly one drain.
+        if old.rank == 0:
+            self.signal(b"drain")
         old.close()
         self.link = new
-        self.commit()
-        print(f"AFD resized EP {old.cfg.ffn} -> {cfg.ffn}", flush=True)
+        new.source_fence("retired_old")
+        if new.rank == 0:
+            self.commit()
+            (self.root / "requested.json").unlink()
+        new.source_fence("published")
+        logger.info(
+            "AFD resized EP %d -> %d in %.3f s",
+            old.cfg.ffn,
+            cfg.ffn,
+            time.monotonic() - start,
+        )
 
     def dispatch(self, layer, x, ids, weights):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Disable A graphs when using live resize")
-        path = self.root / "requested.json"
-        if path.exists():
-            self.resize(AFDConfig.parse(path.read_text()))
-            path.unlink()
-        self.signal(b"work")
-        return self.link.dispatch(layer, x, ids, weights)
+        # One live transaction per source. Keep the same group through the
+        # matching combine, including the intervening local shared expert.
+        self._lock.acquire()
+        try:
+            self._maybe_resize()
+            self.signal(b"work")
+            return self.link.dispatch(layer, x, ids, weights)
+        except BaseException:
+            self._lock.release()
+            raise
 
     def combine(self, pending):
-        return self.link.combine(pending)
+        try:
+            return self.link.combine(pending)
+        finally:
+            self._lock.release()
 
     def close(self):
-        torch.npu.synchronize()
-        self.signal(b"drain")
-        self.link.close()
+        self._stop.set()
+        if self._watcher is not None:
+            self._watcher.join()
+        with self._lock:
+            torch.npu.synchronize()
+            self.link.source_fence("end_sources")
+            if self.link.rank == 0:
+                self.signal(b"drain")
+            self.link.close()
 
 
 if __name__ == "__main__":
@@ -127,4 +258,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config", required=True, help="JSON for the prepared replacement F pool"
     )
-    request_resize(AFDConfig.parse(parser.parse_args().config))
+    parser.add_argument(
+        "--wait",
+        type=float,
+        default=0,
+        help="Wait up to this many seconds for the new pool",
+    )
+    args = parser.parse_args()
+    cfg = AFDConfig.parse(args.config)
+    request_resize(cfg)
+    if args.wait > 0:
+        wait_for_pool(cfg, args.wait)

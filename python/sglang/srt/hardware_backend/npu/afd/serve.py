@@ -2,26 +2,34 @@
 
 import argparse
 import os
+import traceback
 
 import torch
 
-from .cam import CAM
+from .cam import open_cam
 from .config import AFDConfig
 from .experts import ExpertBank, checkpoint_shape
+from .management import WorkerStatus
 
 
-def serve_cam(cfg, shape, shard, bank, steps):
+def serve_cam(cfg, shape, shard, bank, steps, status=None):
+    if status is not None:
+        status.phase = "pairing"
     if cfg.elastic_dir:
         from .elastic import register
 
         register(cfg, shape, shard)
-    cam = CAM(cfg, shape, cfg.attention + shard)
+    cam = open_cam(cfg, shape, cfg.attention + shard)
     stream = torch.npu.Stream()
     graph = None
+    if status is not None:
+        status.phase = "serving"
     print(f"FFN ready shard={shard} layers={len(bank.up.weights)}", flush=True)
     with torch.npu.stream(stream):
         step = 0
         while not steps or step < steps:
+            if status is not None and not status.ready:
+                break
             if cfg.elastic_dir and cam.store.queue_pop(f"control/{shard}") == b"drain":
                 break
             if cfg.graph and step == 1:
@@ -33,7 +41,11 @@ def serve_cam(cfg, shape, shard, bank, steps):
             else:
                 graph.replay()
             stream.synchronize()
+            if cfg.executor == "mega":
+                cam.check_status()
             step += 1
+            if status is not None:
+                status.completed = step
             if shard == 0 and (
                 step <= 3
                 or (
@@ -46,6 +58,8 @@ def serve_cam(cfg, shape, shard, bank, steps):
                 print(
                     f"FFN step={step} rows,source,layer={info[:3].tolist()}", flush=True
                 )
+    if status is not None:
+        status.phase = "draining"
     cam.close()
 
 
@@ -55,15 +69,40 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--steps", type=int, default=0, help="Finite tests only")
+    parser.add_argument(
+        "--status-port",
+        type=int,
+        help="Loopback port plus local rank, 0 for an ephemeral port",
+    )
+    parser.add_argument("--receiver-shutdown-timeout", type=float, default=30)
     args = parser.parse_args()
     cfg = AFDConfig.parse(args.config)
     if int(os.environ["WORLD_SIZE"]) != cfg.ffn or cfg.offset or args.steps < 0:
         raise ValueError("Use one FFN process per shard, offset 0 and steps >= 0")
-    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    local_rank = int(os.environ["LOCAL_RANK"])
     shard = int(os.environ["RANK"])
-    shape = checkpoint_shape(args.model_path, cfg)
-    bank = ExpertBank(args.model_path, cfg, shape, shard)
-    serve_cam(cfg, shape, shard, bank, args.steps)
+    status = None
+    if args.status_port is not None:
+        status = WorkerStatus(shard, args.receiver_shutdown_timeout)
+        status.start(args.status_port, local_rank)
+    try:
+        torch.npu.set_device(local_rank)
+        shape = checkpoint_shape(args.model_path, cfg)
+        bank = ExpertBank(args.model_path, cfg, shape, shard)
+        serve_cam(cfg, shape, shard, bank, args.steps, status)
+        del bank
+    except BaseException:
+        if status is not None:
+            try:
+                traceback.print_exc()
+            finally:
+                status.abort("FFN worker failed")
+        raise
+    if status is not None:
+        status.resources_released = True
+        status.phase = "stopped"
+        print(status.snapshot(), flush=True)
+        status.close()
 
 
 if __name__ == "__main__":
