@@ -5,7 +5,7 @@ import logging
 from abc import ABC, abstractmethod
 from array import array
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 
 import dill
 import meteorjson
@@ -32,25 +32,26 @@ UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 # keeps clients from sending it, and re-exported here for these callers.
 
 
-def _uncommitted_output_ids(params: Dict[str, Any]):
-    """The row's uncommitted tokens, or () when absent or not a list of ints.
-
-    Only the engine sets this key (SamplingParams.verify rejects it from
-    clients), so a malformed value must not take down the scheduler."""
+def _uncommitted_output_ids(params: Dict[str, Any]) -> Sequence[int]:
+    """The row's uncommitted tokens as the engine set them, or () when absent
+    or not a sequence. Returned uncopied: the page guard only iterates them,
+    every row."""
     uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
     if not uncommitted or not isinstance(uncommitted, (list, tuple, array)):
         return ()
-    try:
-        return array("q", uncommitted)
-    except (TypeError, OverflowError):
-        return ()
+    return uncommitted
 
 
 def output_ids_with_uncommitted(req: Req, params: Dict[str, Any]) -> array:
     uncommitted = _uncommitted_output_ids(params)
     if not uncommitted:
         return req.output_ids
-    return req.output_ids + uncommitted
+    try:
+        return req.output_ids + array("q", uncommitted)
+    except (TypeError, OverflowError):
+        # Only the engine sets this key (SamplingParams.verify rejects it from
+        # clients), so a malformed value must not take down the scheduler.
+        return req.output_ids
 
 
 @lru_cache(maxsize=None)

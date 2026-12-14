@@ -28,6 +28,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
     InklingThinkingBudgetLogitProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
+    _uncommitted_output_ids,
     apply_custom_logit_processor,
     output_ids_with_uncommitted,
 )
@@ -958,6 +959,16 @@ class TestUncommittedOutputIdsMalformed(CustomTestCase):
             list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: [9]})),
             [7, 8, 9],
         )
+
+    def test_uncommitted_reaches_page_guard_uncopied(self):
+        """The per-row page-guard read must hand the engine's list through as
+        is; converting it to an array cost 5-10x per verify row."""
+        uncommitted = [9, 10, 11]
+        self.assertIs(
+            _uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted}),
+            uncommitted,
+        )
+        self.assertEqual(_uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: 1}), ())
 
 
 if __name__ == "__main__":
