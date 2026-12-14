@@ -6,7 +6,9 @@ seeds diverge, the column split (first draft_token_num columns -> rejection
 coins, last column -> final-sampling coin) holds, unseeded requests keep
 torch.rand, and the float32 conversion never emits a coin of exactly 1.0
 (the sampling kernels expect half-open [0, 1) coins — a 1.0 coin walks past
-the final CDF bucket and can return a zero-probability token).
+the final CDF bucket and can return a zero-probability token). The compact
+top-k verify (SGLANG_Q38_HEAD_SHARD) draws node j's target from coin j by
+inverse CDF: bitwise reproducible and distributed as the top-k/top-p support.
 
 Requires a GPU: the coins hash through the murmur_hash32 Triton kernel.
 """
@@ -157,6 +159,76 @@ class TestSeededVerifyCoins(CustomTestCase):
         self.assertTrue(bool((final < 1).all()))
         # Clamped to the largest float32 strictly below one.
         self.assertEqual(coins.max().item(), 1.0 - 2**-24)
+
+    def test_compact_top_k_targets_follow_the_seeded_coins(self):
+        """The merged top-K draw with seeded coins is the same under any RNG state,
+        a greedy row (top_k 1) takes column 0, and over many seeds the draws match
+        the support's probabilities and never land outside it."""
+        from sglang.srt.speculative.uno_utils import (
+            _sparse_support_from_topk_tensors,
+            sample_uno_tree_target_tokens_from_topk,
+        )
+
+        device, k = "cuda", 20
+
+        def draw(topk_logits, sampling_info, seeds, seq_lens, width):
+            rows = topk_logits.shape[0]
+            coins, _ = _seeded_verify_coins(
+                sampling_seed=torch.tensor(seeds, device=device, dtype=torch.int64),
+                seq_lens=torch.tensor(seq_lens, device=device, dtype=torch.int64),
+                draft_token_num=width,
+                device=device,
+            )
+            return sample_uno_tree_target_tokens_from_topk(
+                topk_logits=topk_logits,
+                topk_ids=torch.arange(rows * k, device=device).view(rows, k),
+                sampling_info=sampling_info,
+                batch_size=rows // width,
+                verify_width=width,
+                coins=coins,
+            )
+
+        logits = torch.randn(3 * DRAFT_TOKEN_NUM, k, device=device)
+        logits = logits.sort(dim=-1, descending=True).values
+        info = SimpleNamespace(
+            temperatures=torch.tensor([[1.0], [1.0], [0.6]], device=device),
+            top_ks=torch.tensor([20, 1, 5], device=device, dtype=torch.int32),
+            top_ps=torch.tensor([0.95, 1.0, 1.0], device=device),
+            need_top_p_sampling=True,
+        )
+        args = (logits, info, [1234, 1234, 7], [100, 100, 50], DRAFT_TOKEN_NUM)
+        torch.manual_seed(0)
+        first = draw(*args)
+        torch.manual_seed(1)
+        self.assertTrue(torch.equal(draw(*args), first))
+        # request 1 holds rows DRAFT_TOKEN_NUM.. of the support, ids row * k onwards
+        greedy_ids = (DRAFT_TOKEN_NUM + torch.arange(DRAFT_TOKEN_NUM)) * k
+        self.assertEqual(first[1].tolist(), greedy_ids.tolist())
+
+        n = 8192
+        row = logits[:1].repeat(n, 1)
+        info = SimpleNamespace(
+            temperatures=torch.ones((n, 1), device=device),
+            top_ks=torch.full((n,), k, device=device, dtype=torch.int32),
+            top_ps=torch.full((n,), 0.95, device=device),
+            need_top_p_sampling=True,
+        )
+        offsets = draw(row, info, list(range(n)), [100] * n, 1).view(-1)
+        offsets -= torch.arange(n, device=device) * k
+        freq = torch.bincount(offsets, minlength=k).float() / n
+        _, probs = _sparse_support_from_topk_tensors(
+            row[:1],
+            torch.zeros((1, k), device=device, dtype=torch.int64),
+            info.temperatures[:1],
+            info.top_ks[:1],
+            info.top_ps[:1],
+            1,
+            1,
+        )
+        probs = probs.view(k)
+        # 8192 draws: one standard deviation is at most 0.0055
+        self.assertLess((freq - probs).abs().max().item(), 0.03)
+        self.assertEqual(freq[probs == 0].sum().item(), 0.0)
 
 
 if __name__ == "__main__":

@@ -224,6 +224,7 @@ def sample_uno_tree_target_tokens_from_topk(
     sampling_info: Any,
     batch_size: int,
     verify_width: int,
+    coins: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """sample_uno_tree_target_tokens from a merged top-K (values descending)."""
     if bool(getattr(sampling_info, "need_top_p_sampling", False)):
@@ -241,7 +242,7 @@ def sample_uno_tree_target_tokens_from_topk(
         batch_size,
         verify_width,
     )
-    return _sample_from_support(support_ids, support_probs)
+    return _sample_from_support(support_ids, support_probs, coins)
 
 
 def _build_sparse_target_support(
@@ -276,11 +277,20 @@ def _build_sparse_target_support(
 def _sample_from_support(
     support_ids: torch.Tensor,
     support_probs: torch.Tensor,
+    coins: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sample one token from every compact support row."""
+    """Sample one token from every compact support row; with coins ([B, F] in
+    [0, 1)), by inverse CDF on each row's coin."""
     flat_ids = support_ids.flatten(0, 1)
     flat_probs = support_probs.flatten(0, 1)
-    _, offsets = fast_sample(flat_probs, need_p=not _SPEC_FEWER_LAUNCHES)
+    if coins is None:
+        _, offsets = fast_sample(flat_probs, need_p=not _SPEC_FEWER_LAUNCHES)
+    else:
+        cdf = torch.cumsum(flat_probs, dim=-1)
+        # a coin < 1 times the row's own total stays below cdf[-1], so the offset
+        # is a bucket of positive mass
+        thresholds = coins.reshape(-1, 1) * cdf[:, -1:]
+        offsets = (cdf <= thresholds).sum(dim=-1, keepdim=True)
     return flat_ids.gather(1, offsets).view(support_ids.shape[:2])
 
 
@@ -559,6 +569,7 @@ def sample_uno_tree_target_tokens(
     batch_size: int,
     verify_width: int,
     max_top_k: int,
+    coins: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one target token per verify node from compact top-k support."""
     support_ids, support_probs = _build_sparse_target_support(
@@ -568,7 +579,7 @@ def sample_uno_tree_target_tokens(
         forward_width=verify_width,
         max_top_k=max_top_k,
     )
-    return _sample_from_support(support_ids, support_probs)
+    return _sample_from_support(support_ids, support_probs, coins)
 
 
 def pack_uno_tree_result(

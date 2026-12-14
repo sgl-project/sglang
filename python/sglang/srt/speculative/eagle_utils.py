@@ -557,12 +557,15 @@ def _can_use_sparse_uno_tree_target_sampling(
     if max_top_k is None:
         return False
 
+    from sglang.srt.layers.logits_processor import _HEAD_SHARD
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     return bool(
         _is_cuda
         and max_top_k <= _SPARSE_TOP_K_LIMIT
-        and sampling_info.sampling_seed is None
+        # SGLANG_Q38_HEAD_SHARD's top-K logits have no dense branch: seeded rows draw
+        # on the support from the seeded verify coins
+        and (sampling_info.sampling_seed is None or _HEAD_SHARD)
         and not sampling_info.need_min_p_sampling
         and not get_spec().speculative_use_rejection_sampling
     )
@@ -1006,6 +1009,17 @@ def eagle_sample(
             sample_uno_tree_target_tokens,
         )
 
+        # seeded: node j's target takes the dense branch's rejection coin j
+        coins = (
+            None
+            if sampling_info.sampling_seed is None
+            else _seeded_verify_coins(
+                sampling_seed=sampling_info.sampling_seed,
+                seq_lens=batch.seq_lens,
+                draft_token_num=verify_input.draft_token_num,
+                device=device,
+            )[0]
+        )
         if topk_ids is not None:
             from sglang.srt.speculative.uno_utils import (
                 sample_uno_tree_target_tokens_from_topk,
@@ -1017,6 +1031,7 @@ def eagle_sample(
                 sampling_info=sampling_info,
                 batch_size=bs,
                 verify_width=verify_input.draft_token_num,
+                coins=coins,
             )
         else:
             target_predict = sample_uno_tree_target_tokens(
@@ -1025,6 +1040,7 @@ def eagle_sample(
                 batch_size=bs,
                 verify_width=verify_input.draft_token_num,
                 max_top_k=uno_target_max_top_k,
+                coins=coins,
             )
         if fused_verify:
             _chain_accept(

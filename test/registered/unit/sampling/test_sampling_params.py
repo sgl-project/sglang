@@ -7,10 +7,11 @@ register_cpu_ci(est_time=8, suite="stage-b-test-cpu-intel")
 register_xpu_ci(est_time=10, suite="stage-a-test-1-gpu-xpu")
 
 import copy
+import os
 import re
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import msgspec
 
@@ -339,6 +340,38 @@ class TestSamplingParamsVerify(CustomTestCase):
         """Test that verify() rejects a non-integer seed (e.g. a string)."""
         with self.assertRaises(ValueError):
             self._make(sampling_seed="100").verify(self.VOCAB_SIZE)
+
+    # --- SGLANG_Q38_HEAD_SHARD ---
+    def test_head_shard_accepts_seeded_top_k_requests(self):
+        """A top-k request within K passes with its sampling_seed (lm-eval sends
+        seed 1234 with top_k 20); a greedy one passes with min_p 0 and no seed;
+        what the top-K logits cannot serve is still rejected."""
+        env = {
+            "SGLANG_Q38_HEAD_SHARD": "1",
+            "SGLANG_Q38_HEAD_SHARD_K": "20",
+            "SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING": "1",
+        }
+        with patch.dict(os.environ, env):
+            sp = self._make(top_p=0.95, top_k=20, sampling_seed=1234)
+            sp.verify(self.VOCAB_SIZE)
+            self.assertEqual(sp.sampling_seed, 1234)
+
+            sp = self._make(temperature=0.0, min_p=0.1, sampling_seed=1234)
+            sp.verify(self.VOCAB_SIZE)
+            self.assertEqual((sp.min_p, sp.sampling_seed), (0.0, None))
+
+            for kwargs in (
+                dict(top_k=21),
+                dict(top_k=-1),
+                dict(top_k=20, min_p=0.05),
+                dict(top_k=20, repetition_penalty=1.1),
+            ):
+                with self.subTest(**kwargs), self.assertRaises(ValueError):
+                    self._make(sampling_seed=1234, **kwargs).verify(self.VOCAB_SIZE)
+
+        env["SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING"] = "0"
+        with patch.dict(os.environ, env), self.assertRaises(ValueError):
+            self._make(top_k=20, sampling_seed=1234).verify(self.VOCAB_SIZE)
 
     def test_multiple_grammars_raises(self):
         """Reject structural_tag combined with any other grammar constraint.

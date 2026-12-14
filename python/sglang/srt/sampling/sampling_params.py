@@ -83,22 +83,18 @@ def _check_head_shard_request(sp: "SamplingParams") -> None:
             f"does not support {', '.join(used)}."
         )
     if sp.top_k == 1 or sp.temperature < _SAMPLING_EPS:
-        # greedy output ignores both; set, they would push a batch mixing greedy and
-        # top-k rows off the compact top-k verify branch
+        # greedy output ignores both; a min_p set would push a batch mixing greedy
+        # and top-k rows off the compact top-k verify branch
         sp.min_p = 0.0
         sp.sampling_seed = None
         return
     sparse = os.environ.get("SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING", "0").lower()
     if not (
-        sparse in ("1", "true", "yes", "y")
-        and 1 < sp.top_k <= k
-        and sp.min_p == 0.0
-        and sp.sampling_seed is None
+        sparse in ("1", "true", "yes", "y") and 1 < sp.top_k <= k and sp.min_p == 0.0
     ):
         raise ValueError(
             f"This server (SGLANG_Q38_HEAD_SHARD) accepts only greedy requests or "
-            f"1 < top_k <= {k} with min_p 0 and no sampling_seed; got top_k={sp.top_k}, "
-            f"min_p={sp.min_p}, sampling_seed={sp.sampling_seed}."
+            f"1 < top_k <= {k} with min_p 0; got top_k={sp.top_k}, min_p={sp.min_p}."
         )
 
 
