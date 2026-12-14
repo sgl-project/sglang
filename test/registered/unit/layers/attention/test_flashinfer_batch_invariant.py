@@ -47,6 +47,7 @@ def _model_config(**overrides):
         is_encoder_decoder=False,
         is_hybrid_swa=False,
         attention_chunk_size=None,
+        hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -111,10 +112,32 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
             "chunked attention": dict(
                 model_config=_model_config(attention_chunk_size=4096)
             ),
+            "logits soft cap": dict(
+                model_config=_model_config(
+                    hf_config=SimpleNamespace(
+                        architectures=["Gemma2ForCausalLM"],
+                        attn_logit_softcapping=50.0,
+                    )
+                )
+            ),
+            "default logits soft cap": dict(
+                model_config=_model_config(
+                    hf_config=SimpleNamespace(architectures=["Grok1ModelForCausalLM"])
+                )
+            ),
         }
         for name, kwargs in cases.items():
             with self.subTest(name):
                 self.assertFalse(self.use(**kwargs))
+
+    def test_on_when_the_logits_soft_cap_is_disabled(self):
+        for cap in (None, 0.0):
+            with self.subTest(cap=cap):
+                hf_config = SimpleNamespace(
+                    architectures=["Qwen3ForCausalLM"], attn_logit_softcapping=cap
+                )
+                model_config = _model_config(hf_config=hf_config)
+                self.assertTrue(self.use(model_config=model_config))
 
     def test_resolved_backends_override_the_raw_arguments(self):
         # Without --attention-backend the raw arguments hold None.

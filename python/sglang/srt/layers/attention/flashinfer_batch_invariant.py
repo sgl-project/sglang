@@ -29,6 +29,9 @@ _CUDA_GRAPH_WRAPPERS = (
     "BatchPrefillWithPagedKVCacheWrapper",
 )
 
+# Models that cap the attention logits when the config names no cap.
+_DEFAULT_LOGIT_CAP_ARCHITECTURES = ("Grok1ForCausalLM", "Grok1ModelForCausalLM")
+
 _OPT_OUT_HINT = (
     "Set SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION=0 to use the fixed-split "
     "FA2 deterministic path."
@@ -53,6 +56,14 @@ def flashinfer_unsupported_reason() -> Optional[str]:
             "with CUDA graph support"
         )
     return None
+
+
+def _has_attention_logit_cap(hf_config: Any) -> bool:
+    cap = getattr(hf_config, "attn_logit_softcapping", None)
+    if cap is None:
+        architectures = getattr(hf_config, "architectures", None) or ()
+        return any(arch in _DEFAULT_LOGIT_CAP_ARCHITECTURES for arch in architectures)
+    return cap > 0
 
 
 def _static_unsupported_reason(
@@ -92,6 +103,8 @@ def _static_unsupported_reason(
         return "cross-attention is not supported"
     if model_config.is_hybrid_swa or model_config.attention_chunk_size is not None:
         return "sliding-window attention is not supported"
+    if _has_attention_logit_cap(model_config.hf_config):
+        return "a logits soft cap is not supported"
     if cfg.speculative_algorithm is not None:
         return "speculative decoding is not supported"
     if cfg.enable_mis:
