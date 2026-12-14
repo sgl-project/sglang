@@ -18,7 +18,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -27,6 +27,7 @@ from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -173,6 +174,53 @@ class TestAttentionGateTargets(CustomTestCase):
         torch.testing.assert_close(weights[attn_key], attn)
         torch.testing.assert_close(
             weights[mlp_key.replace("gate_proj", "gate_up_proj")], torch.cat((gate, up))
+        )
+
+
+class TestTensorAdapterRegistration(CustomTestCase):
+    def test_multiple_tensor_adapters_load_without_duplicate_path_warning(self):
+        """Multiple lora_path=None tensor adapters load without duplicate-path warnings while duplicate disk paths still warn."""
+        manager = LoRAManager.__new__(LoRAManager)
+        manager.base_hf_config = SimpleNamespace(vocab_size=32000)
+        manager.configs = {}
+        manager.loras = {}
+        manager.lora_refs = {}
+        manager.num_pinned_loras = 0
+        manager.max_loras_per_batch = 4
+        manager.attn_dp_enabled = False
+        manager.load_lora_weights_from_tensors = Mock()
+
+        config_dict = {
+            "r": 4,
+            "lora_alpha": 4,
+            "target_modules": ["q_proj"],
+        }
+        with self.assertNoLogs(lora_manager_module.logger, level="WARNING"):
+            first = manager._load_lora_adapter_from_tensors(
+                LoRARef(lora_name="tensor_a", lora_path=None, pinned=False),
+                tensors={},
+                config_dict=config_dict,
+            )
+            second = manager._load_lora_adapter_from_tensors(
+                LoRARef(lora_name="tensor_b", lora_path=None, pinned=False),
+                tensors={},
+                config_dict=config_dict,
+            )
+
+        self.assertTrue(first.success, first.error_message)
+        self.assertTrue(second.success, second.error_message)
+        self.assertEqual(second.loaded_adapters, {"tensor_a": None, "tensor_b": None})
+
+        disk_a = LoRARef(lora_name="disk_a", lora_path="/shared/adapter", pinned=False)
+        manager.lora_refs[disk_a.lora_id] = disk_a
+        with self.assertLogs(lora_manager_module.logger, level="WARNING") as logs:
+            manager.validate_new_adapter(
+                LoRAConfig.from_dict(config_dict),
+                LoRARef(lora_name="disk_b", lora_path="/shared/adapter", pinned=False),
+            )
+        self.assertTrue(
+            any("/shared/adapter" in msg and "disk_a" in msg for msg in logs.output),
+            logs.output,
         )
 
 
