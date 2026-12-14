@@ -2117,7 +2117,37 @@ class Qwen4ExpAttentionDecoderLayer(
                 prefix=f"{prefix}.indexer" if prefix else "indexer",
                 rotary_emb=self.rotary_emb,
             )
+        # Measured on gfx950 only; the q/k rounding argument of the fold is gfx95 codegen,
+        # checked for bf16 activations (the fp16 build of the kernel without the fold
+        # rounds the RoPE products differently, so fp16 keeps the store).
+        self.qsa_kv_fold = (
+            self.is_qsa
+            and self.attn_output_gate
+            and is_gfx95_supported()
+            and torch.get_default_dtype() == torch.bfloat16
+            and envs.SGLANG_ENABLE_QSA_HIP_KV_FOLD.get()
+            # RL on-policy forces the native RoPE to match the trainer bitwise.
+            and not self.rotary_emb._force_native
+        )
         self._init_qwen4_exp_layer_extensions(config, layer_id, quant_config, prefix)
+
+    def _qsa_kv_fold_buffers(
+        self, positions: torch.Tensor, forward_batch: ForwardBatch
+    ):
+        """The FP8 (k_buffer, v_buffer, loc) the prepare kernel writes this layer's
+        K/V into in place of the attention's store, or None to keep the store."""
+        if not self.qsa_kv_fold:
+            return None
+        buffers = (
+            get_attn_backend()
+            .resolve(forward_batch.forward_mode)
+            .get_fused_kv_write_buffers(self.attn, forward_batch)
+        )
+        # The kernel writes one slot per prepared row (positions[-1] rows); MLP-sync
+        # padded rows have no slot in loc, so such batches keep the store.
+        if buffers is None or buffers[2].shape[0] != positions.shape[-1]:
+            return None
+        return buffers
 
     def _compute_qsa_topk_indices(
         self,
@@ -2217,11 +2247,15 @@ class Qwen4ExpAttentionDecoderLayer(
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
 
+        kv_cache = self._qsa_kv_fold_buffers(positions, forward_batch)
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            kv_cache=kv_cache,
         )
+        if kv_cache is not None:
+            attention_kwargs["save_kv_cache"] = False
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):

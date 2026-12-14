@@ -3324,6 +3324,32 @@ class MHATokenToKVPool(KVCache, MHAKVView):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def get_fp8_cast_store_buffers(
+        self, layer_id: int
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The FP8 E4M3FN K and V buffers [slots, head_num, head_dim] of layer_id
+        when ``set_kv_buffer`` without scales only casts the rows and store_cache
+        writes them at loc (slot 0 skipped); None for any other write path."""
+        itemsize = self.store_dtype.itemsize
+        if (
+            type(self) is not MHATokenToKVPool
+            or not _is_hip
+            or self.is_quantized_kv_cache
+            or self.kv_cache_layout != "nhd"
+            or self.use_hnd
+            or self.dtype != torch.float8_e4m3fn
+            or self.v_head_dim != self.head_dim
+            or not can_use_store_cache(
+                self.row_dim * itemsize, self.v_row_dim * itemsize
+            )
+        ):
+            return None
+        layer_idx = layer_id - self.start_layer
+        return (
+            self.k_buffer[layer_idx].view(self.dtype),
+            self.v_buffer[layer_idx].view(self.dtype),
+        )
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,

@@ -60,6 +60,9 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
@@ -70,9 +73,11 @@ from sglang.srt.utils import (
     is_sm120,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 logger = logging.getLogger(__name__)
 
+_is_hip = is_hip()
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
@@ -1748,6 +1753,48 @@ class QwenSparseAttnBackend(AttentionBackend):
             trtllm_decode,
             new_kv=(k, v, loc, width),
         )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        """FP8 E4M3FN (k_buffer, v_buffer, loc) of this layer for the ROCm QSA KV fold.
+
+        Every caller casts K/V to FP8 E4M3FN and skips slot 0, as store_cache does.
+        Returns None, keeping the attention's own store, on CUDA, outside decode /
+        target verify / draft extend v2, under CP, a KV-shard pool, TRT-LLM sparse
+        decode or a prefill graph, and for any layer whose view is not an FP8
+        MHATokenToKVPool owner sub-pool of a composite pool (see
+        MHATokenToKVPool.get_fp8_cast_store_buffers). The caller must also check
+        that loc has one slot per row it writes (padded rows are not covered).
+        """
+        if not _is_hip:
+            return None
+        mode = forward_batch.forward_mode
+        if (
+            not (
+                mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+            )
+            or is_cp_active(forward_batch)
+            or self._kv_shard_pool is not None
+            or _resolve_trtllm_sparse_decode() is not None
+            or is_in_prefill_graph_scope()
+        ):
+            return None
+        kv = self.kv_layers.layer(layer.layer_id)
+        # A plain KVLayer stores through its own pool; only a composite pool's
+        # owner sub-pool view is written here.
+        if (
+            kv.plain
+            or not kv.owner
+            or not isinstance(kv.view, MHATokenToKVPool)
+            or kv.view.requires_physical_write_loc
+        ):
+            return None
+        buffers = kv.view.get_fp8_cast_store_buffers(kv.view_layer_id)
+        if buffers is None:
+            return None
+        loc = forward_batch.out_cache_loc
+        # The fold bypasses set_kv_buffer, so it repeats its stale-slot probe.
+        maybe_detect_oob(loc, 0, kv.view.size + kv.view.page_size, "QSA KV fold")
+        return (*buffers, loc)
 
     def forward_extend(
         self,
