@@ -173,17 +173,17 @@ class FirstChunkGraph:
             (current, layout.current),
             (captions, mask.kv_len - layout.current - layout.history),
         ):
-            if (
-                len(layers) != len(gen.current)
-                or any(len(pair) != 2 for pair in layers)
-                or any(
-                    t.shape != (1, length, 8, 128)
-                    or t.dtype != torch.bfloat16
-                    or t.device != self.runner.device
-                    or not t.is_contiguous()
-                    for pair in layers
-                    for t in pair
-                )
+            if len(layers) != len(gen.current):
+                return False
+            if any(len(pair) != 2 for pair in layers):
+                return False
+            if any(
+                t.shape != (1, length, 8, 128)
+                or t.dtype != torch.bfloat16
+                or t.device != self.runner.device
+                or not t.is_contiguous()
+                for pair in layers
+                for t in pair
             ):
                 return False
         _stage_kv(gen.storage, current, captions, layout.history)
@@ -223,7 +223,10 @@ class FirstChunkGraph:
             or self.slots
             or not _accepts(mask, gen.layout)
             or mask.kv_len != self.key_len
-            or hidden.shape != (1, q // 2, gen.model.hidden_size)
+        ):
+            return None
+        if (
+            hidden.shape != (1, q // 2, gen.model.hidden_size)
             or hidden.dtype != torch.bfloat16
             or cache.shape != (q, 128)
             or cache.dtype != torch.float32
@@ -262,43 +265,70 @@ def _eligible(stage, batch, session, device):
     args = stage.server_args
     q = 2 * session.rgb_grid.tokens_per_frame
     ring = session.ring
-    return (
+
+    # Only the resident SM103 inference path has been validated.
+    if not (
         args.enable_breakable_cuda_graph
         and args.num_gpus == 1
         and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) == (10, 3)
-        and not args.should_start_component_on_cpu("transformer")
-        and not args.should_use_fsdp_for_component("transformer")
-        and not args.enable_torch_compile
-        and not args.dit_layerwise_offload
-        and not args.lora_path
-        and not args.lora_paths
-        and not get_request_lora_graph_key()
-        and not torch.is_grad_enabled()
-        and not torch.compiler.is_compiling()
-        and stage.transformer.can_capture_first_chunk
+    ):
+        return False
+    if (
+        args.should_start_component_on_cpu("transformer")
+        or args.should_use_fsdp_for_component("transformer")
+        or args.enable_torch_compile
+        or args.dit_layerwise_offload
+    ):
+        return False
+    if args.lora_path or args.lora_paths or get_request_lora_graph_key():
+        return False
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return False
+
+    if not (
+        stage.transformer.can_capture_first_chunk
         and stage.ulysses is None
         and stage.attention_backend == "fa4"
         and batch.sampling_params is not None
         and batch.sampling_params.quality == "lossless"
-        and session.num_views == 1
+    ):
+        return False
+
+    # The graph reuses rows of one RGB view without a target frame.
+    if not (
+        session.num_views == 1
         and not session.joint
         and not session.rgb_condition_frames
         and session.reuse_enabled
-        and session.fps == stage.manifest.default_fps
+    ):
+        return False
+
+    if not (
+        session.fps == stage.manifest.default_fps
         and (batch.height, batch.width)
         == (COSMOS3_MULTIVIEW_HEIGHT, COSMOS3_MULTIVIEW_WIDTH)
         and batch.num_inference_steps == len(stage.manifest.t_list) > 1
         and session.latent_frames > stage.manifest.frames_per_chunk
-        and not ring.slots
-        and ring.cache_chunks == stage.manifest.cache_chunks
+    ):
+        return False
+
+    # The empty history and captions must fit the warmup layout.
+    if ring.slots:
+        return False
+    if not (
+        ring.cache_chunks == stage.manifest.cache_chunks
         and ring.capacity == q * stage.manifest.frames_per_chunk * ring.cache_chunks
         and _PADDED_Q - _TILE[0] < q <= _PADDED_Q
         and _CAPACITY - 2 * _TILE[1]
         < session.captions.num_tokens + q + ring.capacity
         <= _CAPACITY
-        and len(stage.transformer.gen_layers) == stage.transformer.num_hidden_layers
+    ):
+        return False
+
+    return (
+        len(stage.transformer.gen_layers) == stage.transformer.num_hidden_layers
         and not torch.nn.modules.module._global_forward_hooks
         and not torch.nn.modules.module._global_forward_pre_hooks
         and not any(
