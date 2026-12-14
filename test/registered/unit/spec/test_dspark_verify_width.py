@@ -81,7 +81,6 @@ class TestHelpers(unittest.TestCase):
             pp_size=1,
             target_is_mambaish=False,
             simulate_acc_len=-1.0,
-            defers_draft_kv=False,
             debug_observers=False,
             megakernel_runtime=False,
         )
@@ -92,7 +91,6 @@ class TestHelpers(unittest.TestCase):
             ("pp_size", 2),
             ("target_is_mambaish", True),
             ("simulate_acc_len", 1.0),
-            ("defers_draft_kv", True),
             ("debug_observers", True),
             ("megakernel_runtime", True),
         ):
@@ -590,7 +588,6 @@ class TestWorkerHelpers(unittest.TestCase):
         self,
         env,
         mode="static",
-        deferred=None,
         table_path=None,
         simulate_acc_len=-1.0,
         tp_size=1,
@@ -602,7 +599,6 @@ class TestWorkerHelpers(unittest.TestCase):
                 model_runner=SimpleNamespace(model_config=None)
             ),
             _simulate_acc_len=simulate_acc_len,
-            _deferred_draft_kv=deferred,
             _runtime=runtime,
             device="cpu",
         )
@@ -676,14 +672,6 @@ class TestWorkerHelpers(unittest.TestCase):
                     "SGLANG_DSPARK_FORCE_VERIFY_WIDTH": "4",
                 },
                 mode="compact",
-            )
-        with self.assertRaises(ValueError):
-            self._build(
-                {
-                    "SGLANG_DSPARK_VERIFY_WIDTHS": "4",
-                    "SGLANG_DSPARK_FORCE_VERIFY_WIDTH": "4",
-                },
-                deferred=object(),
             )
         with self.assertRaises(ValueError):
             self._build(

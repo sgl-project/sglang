@@ -669,7 +669,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 is not None
             ),
             simulate_acc_len=self._simulate_acc_len,
-            defers_draft_kv=self._deferred_draft_kv is not None,
             debug_observers=bool(
                 envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
                 or envs.SGLANG_DSPARK_DEBUG_DUMP.get()

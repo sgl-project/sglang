@@ -430,7 +430,6 @@ def verify_width_unsupported_reason(
     pp_size: int,
     target_is_mambaish: bool,
     simulate_acc_len: float,
-    defers_draft_kv: bool,
     debug_observers: bool,
     megakernel_runtime: bool,
     forced_width: Optional[int] = None,
@@ -454,8 +453,6 @@ def verify_width_unsupported_reason(
             "not supported with SGLANG_SIMULATE_ACC_LEN, except 1.0 with "
             "SGLANG_DSPARK_FORCE_VERIFY_WIDTH"
         )
-    if defers_draft_kv:
-        return "not supported with SGLANG_DSPARK_DEFER_CONTEXT_KV"
     if debug_observers:
         return "not supported with the DSpark debug observers"
     if megakernel_runtime:
