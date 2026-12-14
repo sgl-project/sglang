@@ -13,6 +13,7 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.spec import KernelBackend
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models import dflash
@@ -295,12 +296,34 @@ def test_narrow_draft_with_its_own_head_fails_clearly():
         dflash.DFlashDraftModel(config)
 
 
+def test_narrow_domino_draft_fails_clearly():
+    config = _config(
+        **_NARROW,
+        dflash_config=dict(
+            block_size=4,
+            target_layer_ids=[0, 2],
+            projector_type="domino",
+            shift_label=True,
+            pure_draft_prefix_len=1,
+            gru_hidden_dim=4,
+            emb_dim=4,
+        ),
+    )
+    with pytest.raises(ValueError, match="Domino draft cannot be narrower"):
+        dflash.DFlashDraftModel(config)
+
+
+def _full_load(model, checkpoint):
+    # The path startup and full disk reloads take, which validates completeness.
+    DefaultModelLoader.load_weights_only(model, iter(checkpoint), torch.device("cpu"))
+
+
 @pytest.mark.parametrize("prefix", ["", "model."])
 def test_narrow_draft_loads_its_adapters(prefix):
     source = dflash.DFlashDraftModel(_config(**_NARROW))
     _fill(source)
     loaded = dflash.DFlashDraftModel(_config(**_NARROW))
-    loaded.load_weights(_serving_checkpoint(source, prefix))
+    _full_load(loaded, _serving_checkpoint(source, prefix))
     for name in ("input_adapter.weight", "output_adapter.weight", "fc.weight"):
         torch.testing.assert_close(
             loaded.get_parameter(name), source.get_parameter(name)
@@ -313,30 +336,39 @@ def test_narrow_checkpoint_without_an_adapter_fails_to_load(missing):
     source = dflash.DFlashDraftModel(_config(**_NARROW))
     checkpoint = [(n, w) for n, w in _serving_checkpoint(source) if n != missing]
     with pytest.raises(ValueError, match=missing):
-        dflash.DFlashDraftModel(_config(**_NARROW)).load_weights(checkpoint)
+        _full_load(dflash.DFlashDraftModel(_config(**_NARROW)), checkpoint)
 
 
-def test_disk_reload_without_an_adapter_reports_the_error():
-    """A full reload missing an adapter must fail the update, not crash its rollback."""
-    source = dflash.DFlashDraftModel(_config(**_NARROW))
+def test_disk_reload_without_an_adapter_fails_and_rolls_back():
+    """A full reload missing an adapter must fail and restore the serving weights."""
+    original = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(original)
+    update = dflash.DFlashDraftModel(_config(**_NARROW))
     model = dflash.DFlashDraftModel(_config(**_NARROW))
-    model.load_weights(_serving_checkpoint(source))
-    checkpoint = [
-        (n, w) for n, w in _serving_checkpoint(source) if n != "output_adapter.weight"
-    ]
-    loader = Mock(spec=DefaultModelLoader)
-    # The rollback re-reads model_path too, so every read yields the new checkpoint.
-    loader._get_weights_iterator.side_effect = lambda _: iter(checkpoint)
-    loader.load_weights_and_postprocess.side_effect = lambda model, weights, _: (
-        model.load_weights(weights)
-    )
+    _full_load(model, _serving_checkpoint(original))
+    checkpoints = {
+        "old": _serving_checkpoint(original),
+        "new": [
+            (n, w)
+            for n, w in _serving_checkpoint(update)
+            if n != "output_adapter.weight"
+        ],
+    }
     updater = SimpleNamespace(
         get_model=lambda: model,
+        get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
         weight_scope=contextlib.nullcontext,
         _assert_weight_cache_inactive=Mock(),
         device="cpu",
         gpu_id=0,
         model_config=SimpleNamespace(model_path="old", dtype=torch.float32),
+    )
+    loader = Mock(spec=DefaultModelLoader)
+    loader._get_weights_iterator.side_effect = lambda _: iter(
+        checkpoints[updater.model_config.model_path]
+    )
+    loader.load_weights_and_postprocess.side_effect = lambda model, weights, _: (
+        _full_load(model, weights)
     )
     module = weight_updater.__name__
     with (
@@ -350,18 +382,18 @@ def test_disk_reload_without_an_adapter_reports_the_error():
         )
     assert not ok
     assert "output_adapter.weight" in message
+    assert "Rolled back" in message
+    torch.testing.assert_close(model.fc.weight, original.fc.weight)
 
 
-@pytest.mark.parametrize("startup", ["load_weights", "bypass"])
+@pytest.mark.parametrize("startup", ["full_load", "copied"])
 def test_narrow_draft_accepts_a_weight_update_without_its_adapters(startup):
     """Online weight updates may send fc and the adapters in separate buckets."""
     source = dflash.DFlashDraftModel(_config(**_NARROW))
     model = dflash.DFlashDraftModel(_config(**_NARROW))
-    if startup == "load_weights":
-        model.load_weights(_serving_checkpoint(source))
-    else:
-        # Sharded-state, dummy and remote loaders copy weights, then call this.
-        model.post_load_weights()
+    if startup == "full_load":
+        _full_load(model, _serving_checkpoint(source))
+    # "copied": presharded loading copies the weights in without load_weights.
     _fill(source)
     model.load_weights([("fc.weight", source.fc.weight)])
     torch.testing.assert_close(model.fc.weight, source.fc.weight)

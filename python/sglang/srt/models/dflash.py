@@ -1023,6 +1023,13 @@ class DFlashDraftModel(nn.Module):
                 f"target (hidden_size={hidden_size}, "
                 f"target_hidden_size={self.target_hidden_size})."
             )
+        # Domino's projector and corrector are sized to hidden_size, not the target's.
+        if self.target_hidden_size != hidden_size and draft_config.is_domino:
+            raise ValueError(
+                "A Domino draft cannot be narrower than its target "
+                f"(hidden_size={hidden_size}, "
+                f"target_hidden_size={self.target_hidden_size})."
+            )
         attention_cls = self.decoder_layer_cls.attention_cls
         if draft_config.is_mla:
             if attention_cls is DFlashAttention:
@@ -1077,9 +1084,6 @@ class DFlashDraftModel(nn.Module):
         )
         self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
         self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
-        # Only a startup load or a full disk reload carries the whole checkpoint;
-        # post_load_weights clears this so online update buckets skip the check.
-        self._check_adapters_on_load = True
 
         if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
@@ -1546,25 +1550,30 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
-        if self._check_adapters_on_load:
-            # Without this check, a missing adapter would silently run on random weights.
-            missing_adapters = (
-                {"input_adapter.weight", "output_adapter.weight"} & params_dict.keys()
-            ) - loaded_params
-            if missing_adapters:
-                raise ValueError(
-                    "DFLASH draft narrower than its target (target_hidden_size="
-                    f"{self.target_hidden_size}) is missing {sorted(missing_adapters)}."
-                )
+        self._last_loaded_params = loaded_params
         self.post_load_weights()
 
-    def expect_full_checkpoint(self, *, expected: bool) -> None:
-        """Whether the next load_weights call carries the whole checkpoint."""
-        self._check_adapters_on_load = expected
+    def begin_full_weight_load(self) -> None:
+        """Start a load that carries the whole checkpoint."""
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        """Check that a full checkpoint load provided the width adapters."""
+        required = {"input_adapter.weight", "output_adapter.weight"} & dict(
+            self.named_parameters()
+        ).keys()
+        if not required:
+            return
+        # Without this check, a missing adapter would silently run on random weights.
+        missing = required - self._last_loaded_params
+        if missing:
+            raise ValueError(
+                "DFLASH draft narrower than its target (target_hidden_size="
+                f"{self.target_hidden_size}) is missing {sorted(missing)}."
+            )
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
-        self._check_adapters_on_load = False
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
