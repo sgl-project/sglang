@@ -182,7 +182,7 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         batch,
-        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        SimpleNamespace(next_token_logits=logits, next_token_logits_layout=None),
         logits,
         batch.sampling_info,
         watermark=False,
@@ -355,7 +355,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
-                            next_token_logits_vocab_shard=None,
+                            next_token_logits_layout=None,
                         ),
                         can_run_cuda_graph=graphed,
                     )
@@ -442,13 +442,14 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             get_mamba_indices=lambda rows: mapping[rows]
         )
         linear._state_ids = IdSpace(key=("mamba", None))
+        linear._request_ids = IdSpace(key=("request", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
             replayssm_is_mamba2=False,
             verify_scratch_by_request_unit=by_request_unit,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
-        linear.accept_lens_pool = None
+        linear.accept_count = None
         linear.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda part: None)
         )
@@ -500,6 +501,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     model_config=None,
                     model=None,
                     attn_backend=hybrid,
+                    runner_ids=SimpleNamespace(request_ids=lambda: linear._request_ids),
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
@@ -789,7 +791,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             batch, verify_input, logits = _round(bs, generator, vocab=SAMPLED_VOCAB)
             batch = _sampled(batch, generator=generator)
             logits_output = SimpleNamespace(
-                next_token_logits=logits, next_token_logits_vocab_shard=None
+                next_token_logits=logits, next_token_logits_layout=None
             )
             # eager warm-ups, then the capture of each slot
             for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):

@@ -43,6 +43,10 @@ from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.host_copy import (
+    MIN_STAGED_H2D_BYTES,
+    track_shm_mapping,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_server_args,
@@ -173,8 +177,19 @@ def pad_mm_token_pairs(
     last_idx = 0
     data_idx = -1
 
-    start_indices = [i for i, x in enumerate(input_ids) if x in start_token_ids]
-    end_indices = [i for i, x in enumerate(input_ids) if x in end_tokens_ids]
+    # Start and end markers are distinct ids; a token matching both is treated as a start.
+    ids_view = np.frombuffer(input_ids, dtype=np.int64)
+    start_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in start_token_ids:
+        if t is not None:
+            start_mask |= ids_view == t
+    end_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in end_tokens_ids:
+        if t is not None:
+            end_mask |= ids_view == t
+    end_mask &= ~start_mask
+    start_indices = np.flatnonzero(start_mask).tolist()
+    end_indices = np.flatnonzero(end_mask).tolist()
 
     if len(start_indices) != len(end_indices):
         return input_ids
@@ -1428,16 +1443,18 @@ class ShmPointerMMData:
             if self._materialization_error is not None:
                 raise RuntimeError(self._materialization_error)
             if sys.platform == "linux":
-                owned = mmap.mmap(
-                    self._shm_handle._fd,
-                    self.tensor.numel() * self.tensor.element_size(),
-                    access=mmap.ACCESS_COPY,
-                )
+                nbytes = self.tensor.numel() * self.tensor.element_size()
+                owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
                 try:
-                    return torch.frombuffer(owned, dtype=self.dtype).reshape(self.shape)
+                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
+                        self.shape
+                    )
                 except BaseException:
                     owned.close()
                     raise
+                if nbytes >= MIN_STAGED_H2D_BYTES:
+                    track_shm_mapping(tensor=tensor, mapping=owned)
+                return tensor
             return self.tensor.clone()
         finally:
             self.close_and_unlink()
