@@ -69,6 +69,15 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 "--enable-dsa-cache-layer-split is incompatible with "
                 "sparsity-driven KV offload"
             )
+        if self._requested_indexer_quant_mode is not None:
+            raise ValueError(
+                "--enable-dsa-cache-layer-split is incompatible with the "
+                "quantized indexer (--indexer-kv-cache-dtype): this pool "
+                "overrides _create_buffers and does not resolve the v2 quant "
+                "layout, so its indexer scales would silently keep the legacy "
+                "FP32 shape. Disable the layer split or use the standard NPU "
+                "MLA pool for the quantized indexer."
+            )
         owned_start, owned_end = self._owned_local_layer_range()
         num_owned = owned_end - owned_start
         # Rebuild the indexer bookkeeping over owned layers only: the base

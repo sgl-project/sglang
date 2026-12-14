@@ -187,7 +187,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,
-        handle_fake_quant_kv_compatibility,
         handle_indexer_kv_cache_compatibility,
         handle_int8_kv_cache_compatibility,
         handle_kv4_compatibility,
@@ -313,7 +312,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_mxfp8_kv_cache_compatibility, server_args)
     run_hook(handle_int8_kv_cache_compatibility, server_args)
     run_hook(handle_indexer_kv_cache_compatibility, server_args)
-    run_hook(handle_fake_quant_kv_compatibility, server_args)
     run_hook(handle_platform_kv_cache_dtype_compatibility, server_args)
     run_post_process_pass(server_args, _page_size_default)
     run_hook(handle_amd_specifics, server_args)

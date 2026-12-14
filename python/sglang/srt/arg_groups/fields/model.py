@@ -326,28 +326,6 @@ class Model(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
-    # Custom-dtype KV fake-quantization experiment (quantize-dequantize the
-    # BF16 KV in the write path, no storage change). Keep choices in sync
-    # with FAKE_QUANT_KV_FUNCTIONS in
-    # sglang/srt/hardware_backend/npu/utils.py.
-    fake_quant_kv_dtype: A[
-        Optional[str],
-        Arg(
-            help=(
-                "Fake-quantize the KV cache to a custom dtype in the write "
-                "path (Ascend NPU + DSA models only): the BF16 KV is "
-                "quantized-dequantized with the chosen recipe before being "
-                "stored, so the rest of the math runs on the rounded values "
-                "with no storage change. None (the default) disables fake "
-                "quantization. \"custom\" uses the user-provided QDQ "
-                "implementation fake_quant_kv in "
-                "sglang/srt/hardware_backend/npu/utils.py, which must be "
-                "filled in before use (it raises NotImplementedError until "
-                "then)."
-            ),
-            choices=["custom"],
-        ),
-    ] = None
     qsa_indexer_dtype: A[
         str,
         Arg(

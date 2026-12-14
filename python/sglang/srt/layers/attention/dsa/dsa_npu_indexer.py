@@ -50,11 +50,13 @@ if is_npu():
     from sgl_kernel_npu.operators.quant import dynamic_quant
     from sgl_kernel_npu.operators.rope import rotary_mul
 
-    # Registers the CANN ops-transformer kernels under
-    # torch.ops.cann_ops_transformer; without this import the
-    # torch.ops namespace is empty and op calls raise AttributeError.
-    import cann_ops_transformer  # noqa: F401
-
+    # The CANN ops-transformer kernels (torch.ops.cann_ops_transformer) are
+    # registered by the arch-gated init in
+    # sglang.srt.hardware_backend.npu.utils (register_dsv41_vendor_ops, run
+    # via torch_npu.npu._lazy_call); utils is imported below. We do NOT import
+    # cann_ops_transformer here: the A3 bundle already registers overlapping
+    # Torch schemas (e.g. sparse_flash_mla), and an unconditional import would
+    # re-register them and break the existing BF16/INT8 indexer paths.
     from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
         _get_float4_e2m1fn_x2_dtype,
     )
@@ -186,17 +188,6 @@ def _quantize_npu_indexer_activation(
         quantized = quantized.view(torch.float4_e2m1fn_x2)
         return quantized.reshape(x.shape[:-1] + (x.shape[-1] // 2,)), scale
     return quantized.reshape(x.shape), scale
-
-
-def _check_quant_lightning_indexer_constraints(pool) -> None:
-    # quant_lightning_indexer (v2) PA_BBND layout: block_size == pool
-    # page_size must lie in [16, 1024] and be a multiple of 16.
-    page_size = pool.page_size
-    assert 16 <= page_size <= 1024 and page_size % 16 == 0, (
-        "quant_lightning_indexer (v2) PA_BBND layout requires the index-k "
-        f"pool page_size in [16, 1024] and a multiple of 16, got {page_size}. "
-        "Relaunch with page_size=64 (engine kwarg / --page-size 64)."
-    )
 
 
 def plan_indexer_query_shard(
@@ -1104,7 +1095,6 @@ class DSANPUIndexerMixin:
         if k_fused and use_quant_indexer:
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         elif use_quant_indexer:
-            _check_quant_lightning_indexer_constraints(pool)
             quant_mode = getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
             k, k_scale = _quantize_npu_indexer_activation(
                 k,
@@ -1114,12 +1104,6 @@ class DSANPUIndexerMixin:
                 quant_mode=quant_mode,
             )
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
-        if not use_quant_indexer:
-            fake_quant_fn = getattr(pool, "fake_quant_fn", None)
-            if fake_quant_fn is not None:
-                # Custom-dtype fake quantization (QDQ) of the indexer K
-                # before it is stored; see --fake-quant-kv-dtype.
-                k = fake_quant_fn(k)
         if getattr(pool, "layer_shard_enabled", False):
             # The split pool caches the CP-gathered full-sequence index rows
             # on non-owner ranks, skipping the get-time owner broadcast.
