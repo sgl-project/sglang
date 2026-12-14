@@ -213,7 +213,7 @@ class SchedulePlanner:
         if self.bounded_lpm_active:
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
-            tail = self._bounded.outside_members(waiting_queue)
+            tail = list(self._bounded.outside_members(waiting_queue))
             self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 

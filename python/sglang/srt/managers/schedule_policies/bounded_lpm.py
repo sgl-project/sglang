@@ -100,9 +100,9 @@ class BoundedLpmAdmission:
         )
         return self._gate_competition["allowed"]
 
-    def outside_members(self, waiting_queue: Iterable[Req]) -> List[Req]:
+    def outside_members(self, waiting_queue: Iterable[Req]) -> Iterator[Req]:
         members = {id(req) for req in self.members}
-        return [r for r in waiting_queue if id(r) not in members]
+        return (r for r in waiting_queue if id(r) not in members)
 
     def order(self, tail: List[Req]) -> List[Req]:
         self._rank(self.members)
@@ -129,12 +129,8 @@ class BoundedLpmAdmission:
         if not self._skipped:
             return
         if not self._next_selected:
-            members = {id(req) for req in self.members}
             self._next_members = list(
-                islice(
-                    (r for r in waiting if id(r) not in members),
-                    BOUNDED_LPM_WINDOW_SIZE,
-                )
+                islice(self.outside_members(waiting), BOUNDED_LPM_WINDOW_SIZE)
             )
             self._next_selected = True
         if self._next_members:
