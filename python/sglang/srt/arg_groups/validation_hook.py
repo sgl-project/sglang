@@ -134,6 +134,10 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
+    # The Rust server drops the request fields these act on
+    # (`return_indexer_topk`, `multi_item_delimiter_indices`).
+    "enable_return_indexer_topk",
+    "enable_mis",
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
@@ -524,8 +528,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(

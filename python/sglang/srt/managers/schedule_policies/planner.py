@@ -149,7 +149,7 @@ class SchedulePlanner:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor
+                    tree_cache, shortest_prefill_aging_factor, priority_sign
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
@@ -221,6 +221,14 @@ class SchedulePlanner:
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
 
         ranker = self._active_ranker(waiting_queue)
+        if (
+            self._priority_fcfs.priority_sign is not None
+            and not isinstance(ranker.match_plan, NoMatch)
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            # Decode preallocation and retraction own the prefix metadata.
+            self._priority_fcfs.sort(waiting_queue, set())
+            return waiting_queue
         if self.uniboost_gamma_ada is not None:
             # gamma-Ada measures latency from a request's first ranking pass.
             self.uniboost_gamma_ada.stamp_first_seen(waiting_queue)
@@ -381,7 +389,7 @@ class SchedulePlanner:
     def _compute_prefix_matches(
         self,
         waiting_queue: List[Req],
-        leader_key: Optional[Callable[[Req], float]] = None,
+        leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self._in_batch_prefix_tree.reset()
