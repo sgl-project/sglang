@@ -4,6 +4,7 @@ description: Run LTX-2 and LTX-2.3 video generation pipelines with SGLang Diffus
 metatags:
     description: "Deploy and use LTX-2 and LTX-2.3 video generation models with SGLang Diffusion, including one-stage, two-stage, HQ, TI2V, and LoRA examples."
 modalities: [video, audio]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
