@@ -260,6 +260,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
         self.target_embed_and_head_shared = False
+        self.draft_lm_head_nvfp4 = False
         self._maybe_share_embed_before_pool_sizing()
 
     def _maybe_share_embed_before_pool_sizing(self):
@@ -451,6 +452,41 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._maybe_quantize_draft_lm_head()
+
+    def _maybe_quantize_draft_lm_head(self):
+        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+        from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+        draft_model = self.draft_runner.model
+        head = draft_model.lm_head
+        if (
+            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
+            or sm120_qwen_request_rows() == 0
+            or not isinstance(head, ParallelLMHead)
+            or head.weight.dtype != torch.bfloat16
+        ):
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_draft_lm_head,
+        )
+
+        draft_model.lm_head = make_nvfp4_draft_lm_head(head)
+        self.draft_lm_head_nvfp4 = True
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        if not self.draft_lm_head_nvfp4:
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            refresh_nvfp4_draft_lm_head,
+        )
+
+        _, head = self._resolve_shared_embed_and_head()
+        if self.hot_token_id is not None:
+            head = head[self.hot_token_id]
+        refresh_nvfp4_draft_lm_head(self.draft_runner.model.lm_head, head)
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1649,6 +1685,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._draft_worker.draft_extend_attn_backend
             or self._draft_worker.draft_runner.attn_backend,
         )
+
+    def refresh_weight_copies(self) -> None:
+        if self._draft_worker is not None:
+            self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()
