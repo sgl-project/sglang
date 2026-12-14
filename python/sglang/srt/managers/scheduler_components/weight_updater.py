@@ -128,6 +128,20 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     loaded_weights: bool = False
 
 
+def gather_pp_weight_update_rejection(
+    pp_group: Optional[Any], local_reason: Optional[str]
+) -> Optional[str]:
+    """The stage-local refusal, shared with the other pipeline stages.
+
+    A stage holding no expert block cannot see another stage's derived-weight
+    constraint, while every stage answers an update itself.
+    """
+    if pp_group is None or pp_group.world_size == 1:
+        return local_reason
+    reasons = pp_group.all_gather_object(local_reason)
+    return next((reason for reason in reasons if reason is not None), None)
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
@@ -139,6 +153,8 @@ class SchedulerWeightUpdaterManager:
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
+    # gathered once at startup so every pipeline stage refuses together
+    pp_weight_update_rejection: Optional[str] = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
@@ -235,6 +251,8 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
+        if self.pp_weight_update_rejection is not None:
+            return self.pp_weight_update_rejection
         if "draft" in _parse_runner_selector(selector):
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
@@ -440,6 +458,10 @@ class SchedulerWeightUpdaterManager:
             return PluginWeightUpdateReqOutput(
                 success=False,
                 message=f"this platform has no weight-update handler {recv_req.handler!r}",
+            )
+        if self.pp_weight_update_rejection is not None:
+            return PluginWeightUpdateReqOutput(
+                success=False, message=self.pp_weight_update_rejection
             )
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
