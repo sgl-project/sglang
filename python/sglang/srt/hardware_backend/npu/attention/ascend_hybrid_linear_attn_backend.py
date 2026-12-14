@@ -198,7 +198,12 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         track_buf = None
         if mamba_track_indices is not None:
             track_buf = mamba_track_indices
-        capturing = in_capture or torch.npu.is_current_stream_capturing()
+        npu_mod = getattr(torch, "npu", None)
+        capturing = in_capture or bool(
+            npu_mod is not None
+            and hasattr(npu_mod, "is_current_stream_capturing")
+            and npu_mod.is_current_stream_capturing()
+        )
         qsl_cache = getattr(self, "_qsl_last_state", None)
         if qsl_cache is None:
             qsl_cache = {}

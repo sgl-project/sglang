@@ -63,6 +63,7 @@ except ImportError:
     _can_run_fused_gdn_prefill = None
     _sgl_fused_gdn_prefill = None
 
+
 def _callable_has_param(fn, param_name: str) -> bool:
     if fn is None:
         return False
@@ -86,10 +87,10 @@ _PREFILL_SUPPORTS_NORM = (
     and _PREFILL_CAN_RUN_SUPPORTS_NORM
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
@@ -181,6 +182,15 @@ def _unpack_fused_qkvz_ba(
     return qkvz, ba, None, 1e-6, "silu"
 
 
+def _is_npu_stream_capturing() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    return bool(
+        npu_mod is not None
+        and hasattr(npu_mod, "is_current_stream_capturing")
+        and npu_mod.is_current_stream_capturing()
+    )
+
+
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -234,10 +244,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self._gdn_tl_chunk_meta = None
         self._gdn_tl_ckpt_idx = None
         self._gdn_tl_ckpt_dst = None
+        forward_mode = getattr(forward_batch, "forward_mode", None)
         if (
-            tilelang_fused_gdn_prefill_enabled()
-            and forward_batch.forward_mode.is_prefill()
-            and not forward_batch.forward_mode.is_target_verify()
+            forward_mode is not None
+            and tilelang_fused_gdn_prefill_enabled()
+            and forward_mode.is_prefill()
+            and not forward_mode.is_target_verify()
         ):
             seq_lens_cpu = forward_batch.extend_seq_lens_cpu
             if seq_lens_cpu is not None and len(seq_lens_cpu) > 0:
@@ -275,7 +287,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         ones_t = gdn_cache.get(ones_key)
         if ones_t is None:
             ones_t = torch.ones([bs], dtype=torch.int32, device=dev)
-            if not torch.npu.is_current_stream_capturing():
+            if not _is_npu_stream_capturing():
                 gdn_cache[ones_key] = ones_t
         self.num_accept_tokens = ones_t
         if forward_mode.is_target_verify():
@@ -291,7 +303,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                         device=dev,
                     ),
                 )
-                if not torch.npu.is_current_stream_capturing():
+                if not _is_npu_stream_capturing():
                     gdn_cache[v_key] = v_pair
             self.actual_seq_lengths, self.ssm_state_indices = v_pair
         else:
@@ -344,14 +356,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
         cw = layer.conv_weights
-        key = (
-            cw.data_ptr(),
-            cw._version,
-            cw.shape,
-            cw.stride(),
-            cw.dtype,
-            cw.device,
-        )
+        key = RadixLinearAttention._conv_weights_t_cache_key(cw)
         w = getattr(layer, "_conv_weights_t", None)
         if w is not None and getattr(layer, "_conv_weights_t_key", None) == key:
             return w
@@ -362,10 +367,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             and w.dtype == cw.dtype
             and w.device == cw.device
         ):
-            with torch.no_grad():
+            with torch.inference_mode():
                 w.copy_(cw.transpose(0, 1))
         else:
-            w = cw.transpose(0, 1).contiguous()
+            with torch.no_grad():
+                w = cw.transpose(0, 1).contiguous()
             layer._conv_weights_t = w
         layer._conv_weights_t_key = key
         return w
@@ -572,6 +578,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 num_token_padding = qkvz.shape[0]
                 if (
                     not self.graph_mode
+                    and forward_batch.global_num_token_non_padded_cpu is not None
                     and forward_batch.global_num_token_non_padded_cpu
                     != num_token_padding
                 ):
@@ -711,6 +718,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 num_token_padding = mixed_qkv.shape[0]
                 if (
                     not self.graph_mode
+                    and forward_batch.global_num_token_non_padded_cpu is not None
                     and forward_batch.global_num_token_non_padded_cpu
                     != num_token_padding
                 ):

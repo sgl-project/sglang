@@ -498,21 +498,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
-        orig_conv_loader = getattr(self.conv1d.weight, "weight_loader", None)
-
-        def _conv_weight_loader_with_refresh(
-            param: torch.Tensor, loaded_weight: torch.Tensor, *args, **kwargs
-        ):
-            if orig_conv_loader is not None:
-                res = orig_conv_loader(param, loaded_weight, *args, **kwargs)
-            else:
-                assert param.size() == loaded_weight.size()
-                param.data.copy_(loaded_weight)
-                res = None
-            self.attn.refresh_conv_weights(param)
-            return res
-
-        self.conv1d.weight.weight_loader = _conv_weight_loader_with_refresh
+        self._bind_conv_weight_refresh_hooks()
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -553,6 +539,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and all(d % 256 == 0 for d in proj.weight.shape)
                 ):
                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
+
+    def _bind_conv_weight_refresh_hooks(self) -> None:
+        orig_conv_loader = getattr(self.conv1d.weight, "weight_loader", None)
+
+        def _conv_weight_loader_with_refresh(
+            param: torch.Tensor, loaded_weight: torch.Tensor, *args, **kwargs
+        ):
+            if orig_conv_loader is not None:
+                res = orig_conv_loader(param, loaded_weight, *args, **kwargs)
+            else:
+                assert param.size() == loaded_weight.size()
+                param.data.copy_(loaded_weight)
+                res = None
+            self.attn.refresh_conv_weights(param)
+            return res
+
+        self._override_weight_loader(
+            self.conv1d.weight, _conv_weight_loader_with_refresh
+        )
+        self.conv1d.weight._post_weight_load_hook = self.attn.refresh_conv_weights
+        self.register_load_state_dict_post_hook(
+            lambda module, _incompatible: module.attn.refresh_conv_weights(
+                module.conv1d.weight
+            )
+        )
 
     @staticmethod
     def _override_weight_loader(param, loader):
@@ -1030,6 +1041,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and isinstance(projected_states_ba, torch.Tensor)
             and projected_states_qkvz.is_contiguous()
             and projected_states_ba.is_contiguous()
+            and projected_states_qkvz.shape[0] == projected_states_ba.shape[0]
         ):
             return None
         fused_norm_act = self._fused_npu_gdn_norm_act()
@@ -1039,6 +1051,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             tilelang_fused_gdn_verify_enabled,
         )
 
+        num_tokens = projected_states_qkvz.shape[0]
+        non_padded_tokens = getattr(
+            forward_batch, "global_num_token_non_padded_cpu", None
+        )
+        is_physical_extend = forward_batch.forward_mode.is_extend()
         logical_mode = getattr(
             forward_batch, "logical_forward_mode", forward_batch.forward_mode
         )
@@ -1047,9 +1064,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.conv_kernel_size == 4
             and tilelang_fused_gdn_decode_enabled()
         ):
+            batch_size = getattr(forward_batch, "batch_size", None)
+            if batch_size != num_tokens:
+                return None
+            if is_physical_extend:
+                if non_padded_tokens is not None and non_padded_tokens != num_tokens:
+                    return None
+                from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                    is_in_prefill_graph_scope,
+                )
+
+                if is_in_prefill_graph_scope():
+                    return None
             return ("decode", fused_norm_act)
         if (
             logical_mode.is_target_verify()
+            and forward_batch.forward_mode.is_target_verify()
             and self.conv_kernel_size == 4
             and tilelang_fused_gdn_verify_enabled()
         ):
@@ -1059,11 +1089,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and not logical_mode.is_target_verify()
             and fused_norm_act is not None
             and tilelang_fused_gdn_prefill_enabled()
-            and (
-                forward_batch.global_num_token_non_padded_cpu is None
-                or forward_batch.global_num_token_non_padded_cpu
-                == projected_states_qkvz.shape[0]
-            )
+            and (non_padded_tokens is None or non_padded_tokens == num_tokens)
         ):
             from sglang.srt.model_executor.runner_utils.prefill_graph import (
                 is_in_prefill_graph_scope,

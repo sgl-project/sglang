@@ -258,7 +258,11 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
                     m._can_use_npu_fused_gdn_rmsnorm(fb_dp_padded, qkvz, ba)
                 )
 
-            fb_decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+            fb_decode = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=8,
+                global_num_token_non_padded_cpu=4,
+            )
             self.assertEqual(
                 m._can_use_npu_fused_gdn_rmsnorm(fb_decode, qkvz, ba),
                 ("decode", "sigmoid"),
@@ -268,6 +272,15 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
             self.assertEqual(
                 m._can_use_npu_fused_gdn_rmsnorm(fb_verify, qkvz, ba),
                 ("verify", "sigmoid"),
+            )
+
+            # Physical EXTEND relabeled as logical TARGET_VERIFY must stay off fused tuple path.
+            fb_verify_mismatch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                logical_forward_mode=ForwardMode.TARGET_VERIFY,
+            )
+            self.assertIsNone(
+                m._can_use_npu_fused_gdn_rmsnorm(fb_verify_mismatch, qkvz, ba)
             )
 
     def test_hybrid_backend_delegates_to_fused_gdn_commit(self):
@@ -503,6 +516,7 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
 
     def test_qwen3_5_fused_gdn_mode_uses_logical_forward_mode(self):
         from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+        from sglang.srt.model_executor.runner_utils import prefill_graph as pg_mod
         from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
 
         layer = Qwen3_5GatedDeltaNet.__new__(Qwen3_5GatedDeltaNet)
@@ -516,19 +530,57 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
 
         qkvz = torch.zeros(4, 3072, dtype=torch.bfloat16)
         ba = torch.zeros(4, 16, dtype=torch.bfloat16)
-        # DP relabels decode batch as EXTEND physically, but logical_forward_mode is DECODE.
+        # Unpadded DP-relabeled decode batch outside prefill graph uses fused decode.
         fb = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             logical_forward_mode=ForwardMode.DECODE,
+            batch_size=4,
             global_num_token_non_padded_cpu=4,
         )
         with (
             patch("sglang.srt.models.qwen3_5._is_npu", True),
             patch.object(mod, "tilelang_fused_gdn_decode_enabled", return_value=True),
             patch.object(mod, "tilelang_fused_gdn_prefill_enabled", return_value=True),
+            patch.object(pg_mod, "is_in_prefill_graph_scope", return_value=False),
         ):
-            mode = layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz, ba)
-        self.assertEqual(mode, ("decode", "silu"))
+            self.assertEqual(
+                layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz, ba),
+                ("decode", "silu"),
+            )
+
+            # Padded DP mixed step: logical decode relabeled to EXTEND and padded
+            # beyond batch_size must stay on tensor path so RadixLinearAttention trims.
+            qkvz_padded = torch.zeros(8, 3072, dtype=torch.bfloat16)
+            ba_padded = torch.zeros(8, 16, dtype=torch.bfloat16)
+            self.assertIsNone(
+                layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz_padded, ba_padded)
+            )
+
+            # Even if batch_size matches physical rows, fewer non-padded tokens on a
+            # physical EXTEND must stay on the tensor path for trimming.
+            fb_non_pad_less = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                logical_forward_mode=ForwardMode.DECODE,
+                batch_size=8,
+                global_num_token_non_padded_cpu=4,
+            )
+            self.assertIsNone(
+                layer._can_use_npu_fused_gdn_rmsnorm(
+                    fb_non_pad_less, qkvz_padded, ba_padded
+                )
+            )
+
+            # Mismatched qkvz / ba row counts must stay off the fused tuple path.
+            self.assertIsNone(layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz, ba_padded))
+
+        # Inside prefill graph scope, physical EXTEND must stay on tensor path for
+        # RadixLinearAttention's eager break.
+        with (
+            patch("sglang.srt.models.qwen3_5._is_npu", True),
+            patch.object(mod, "tilelang_fused_gdn_decode_enabled", return_value=True),
+            patch.object(pg_mod, "is_in_prefill_graph_scope", return_value=True),
+        ):
+            self.assertIsNone(layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz, ba))
 
     def test_conv_weights_t_cache_refreshes_in_place_on_reload(self):
         from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
@@ -562,6 +614,106 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
         self.assertIs(w_t2, w_t1)
         self.assertEqual(w_t2.data_ptr(), orig_ptr)
         torch.testing.assert_close(w_t2, new_w.view(16, 4).transpose(0, 1))
+
+    def test_conv_weights_t_inference_mode_and_direct_reload(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+        from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+        def _make_gdn_layer(*, inference_param: bool):
+            layer = Qwen3_5GatedDeltaNet.__new__(Qwen3_5GatedDeltaNet)
+            torch.nn.Module.__init__(layer)
+            conv_mod = torch.nn.Module()
+            if inference_param:
+                with torch.inference_mode():
+                    conv_mod.weight = torch.nn.Parameter(
+                        torch.randn(16, 1, 4), requires_grad=False
+                    )
+            else:
+                conv_mod.weight = torch.nn.Parameter(
+                    torch.randn(16, 1, 4), requires_grad=False
+                )
+            layer.conv1d = conv_mod
+            layer.attn = RadixLinearAttention(
+                layer_id=0,
+                num_q_heads=1,
+                num_k_heads=1,
+                num_v_heads=1,
+                head_q_dim=4,
+                head_k_dim=4,
+                head_v_dim=4,
+                conv_weights=layer.conv1d.weight.view(16, 4),
+                bias=None,
+                activation="silu",
+                A_log=torch.zeros(1),
+                dt_bias=torch.zeros(1),
+            )
+            layer._bind_conv_weight_refresh_hooks()
+            return layer
+
+        backend = mod.AscendGDNAttnBackend.__new__(mod.AscendGDNAttnBackend)
+
+        # Case 1: Cache populated inside inference_mode(), then updated outside
+        # inference_mode() via direct reload, weight_loader, load_state_dict,
+        # and cache-miss fallback in _get_conv_weights_t.
+        layer = _make_gdn_layer(inference_param=False)
+        with torch.inference_mode():
+            w_t = backend._get_conv_weights_t(layer.attn)
+        self.assertTrue(w_t.is_inference())
+        orig_ptr = w_t.data_ptr()
+
+        direct_w = torch.randn(16, 1, 4)
+        _model_load_weights_direct(layer, [("conv1d.weight", direct_w)])
+        w_after_direct = backend._get_conv_weights_t(layer.attn)
+        self.assertIs(w_after_direct, w_t)
+        self.assertEqual(w_after_direct.data_ptr(), orig_ptr)
+        torch.testing.assert_close(w_after_direct, direct_w.view(16, 4).transpose(0, 1))
+
+        loader_w = torch.randn(16, 1, 4)
+        layer.conv1d.weight.weight_loader(layer.conv1d.weight, loader_w)
+        w_after_loader = backend._get_conv_weights_t(layer.attn)
+        self.assertIs(w_after_loader, w_t)
+        self.assertEqual(w_after_loader.data_ptr(), orig_ptr)
+        torch.testing.assert_close(w_after_loader, loader_w.view(16, 4).transpose(0, 1))
+
+        sd_w = torch.randn(16, 1, 4)
+        layer.load_state_dict({"conv1d.weight": sd_w})
+        w_after_sd = backend._get_conv_weights_t(layer.attn)
+        self.assertIs(w_after_sd, w_t)
+        self.assertEqual(w_after_sd.data_ptr(), orig_ptr)
+        torch.testing.assert_close(w_after_sd, sd_w.view(16, 4).transpose(0, 1))
+
+        # Replacing conv_weights triggers _get_conv_weights_t's in-place refresh
+        # outside inference_mode() on an inference-tensor cache buffer.
+        replaced_w = torch.randn(16, 4)
+        layer.attn.conv_weights = replaced_w
+        w_after_replace = backend._get_conv_weights_t(layer.attn)
+        self.assertIs(w_after_replace, w_t)
+        self.assertEqual(w_after_replace.data_ptr(), orig_ptr)
+        torch.testing.assert_close(w_after_replace, replaced_w.transpose(0, 1))
+
+        # Case 2: Inference-tensor conv1d.weight must not crash on ._version and
+        # must still refresh in-place on direct weight updates.
+        layer_inf = _make_gdn_layer(inference_param=True)
+        self.assertTrue(layer_inf.conv1d.weight.is_inference())
+        with torch.inference_mode():
+            w_inf = backend._get_conv_weights_t(layer_inf.attn)
+        inf_ptr = w_inf.data_ptr()
+        torch.testing.assert_close(
+            w_inf, layer_inf.conv1d.weight.view(16, 4).transpose(0, 1)
+        )
+
+        new_inf_w = torch.randn(16, 1, 4)
+        _model_load_weights_direct(layer_inf, [("conv1d.weight", new_inf_w)])
+        w_inf_refreshed = backend._get_conv_weights_t(layer_inf.attn)
+        self.assertIs(w_inf_refreshed, w_inf)
+        self.assertEqual(w_inf_refreshed.data_ptr(), inf_ptr)
+        torch.testing.assert_close(
+            w_inf_refreshed, new_inf_w.view(16, 4).transpose(0, 1)
+        )
 
     def test_prefill_can_run_omits_norm_kwargs_on_legacy_wheel(self):
         from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod

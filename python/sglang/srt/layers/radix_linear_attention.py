@@ -79,6 +79,17 @@ class RadixLinearAttention(nn.Module):
         self.dt_bias = dt_bias
         self.lower_bound = lower_bound
 
+    @staticmethod
+    def _conv_weights_t_cache_key(cw: torch.Tensor) -> tuple:
+        return (
+            cw.data_ptr(),
+            None if cw.is_inference() else cw._version,
+            cw.shape,
+            cw.stride(),
+            cw.dtype,
+            cw.device,
+        )
+
     def refresh_conv_weights(self, weight: torch.Tensor) -> None:
         """Rebuild the cached convolution view after replacing its parameter."""
         if weight.dim() == 3 and weight.size(1) == 1:
@@ -94,16 +105,9 @@ class RadixLinearAttention(nn.Module):
                 and w_t.dtype == cw.dtype
                 and w_t.device == cw.device
             ):
-                with torch.no_grad():
+                with torch.inference_mode():
                     w_t.copy_(cw.transpose(0, 1))
-                self._conv_weights_t_key = (
-                    cw.data_ptr(),
-                    cw._version,
-                    cw.shape,
-                    cw.stride(),
-                    cw.dtype,
-                    cw.device,
-                )
+                self._conv_weights_t_key = self._conv_weights_t_cache_key(cw)
             else:
                 self._conv_weights_t = None
                 self._conv_weights_t_key = None
