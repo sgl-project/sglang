@@ -48,6 +48,7 @@ from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
 from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.layers.utils.common import bind_or_assign
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -66,15 +67,15 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_npu,
     _is_sail,
     _is_xpu,
-    _use_aiter_gfx95,
     awq_dequantize_func,
     enable_nextn_moe_bf16_cast_to_fp8,
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
+_use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
@@ -247,6 +248,22 @@ def _load_fused_expert_tensor(
                 )
         return True
     return False
+
+
+def _refresh_indexer_x_projections(model: torch.nn.Module, is_nextn: bool) -> None:
+    """Rebuild every k-pool indexer's stacked x projection, whichever weights were
+    loaded: a partial update may touch only the indexer, with no kv_b_proj name.
+
+    A module function, not a mixin method: models such as Glm5NextForConditionalGeneration
+    call DeepseekV2WeightLoaderMixin.post_load_weights unbound, without the mixin."""
+    if is_nextn:
+        layers = [model.decoder]
+    else:
+        layers = [model.layers[i] for i in range(model.start_layer, model.end_layer)]
+    for layer in layers:
+        indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+        if hasattr(indexer, "fuse_x_projections"):
+            indexer.fuse_x_projections()
 
 
 @dataclass
@@ -686,6 +703,8 @@ class DeepseekV2WeightLoaderMixin:
             is_nextn: Whether processing NextN weights
             weight_names: Optional list of loaded weight names to determine which layers to process
         """
+        _refresh_indexer_x_projections(self.model, is_nextn)
+
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:

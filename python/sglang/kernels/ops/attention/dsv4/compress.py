@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+from collections import deque
 from typing import TYPE_CHECKING, Literal, NamedTuple, Optional, Union, cast
 
 import torch
@@ -28,9 +30,7 @@ if _is_xpu:
         flash_compress128_decode,
         flash_compress128_prefill,
         plan_compress_decode,
-        plan_compress_decode_legacy,
         plan_compress_prefill,
-        plan_compress_prefill_legacy,
     )
 
     _XPU_COMPRESS_FNS = {
@@ -136,16 +136,59 @@ def _jit_compress_plan_module() -> Module:
         cuda_wrappers=[
             ("plan_prefill", "plan_compress_prefill"),
             ("plan_decode", "plan_compress_decode"),
-            ("plan_prefill_legacy", "plan_compress_prefill_legacy"),
-            ("plan_decode_legacy", "plan_compress_decode_legacy"),
         ],
     )
 
 
 # ----------------------------------------------------------------------------
-# Plan tensor sizes (must match the C++ structs in compress.cuh).
+# Pinned staging bytes per query token: one CompressPlan (16 B) and one
+# WritePlan (8 B); must match the C++ structs in compress_v2.cuh.
 # ----------------------------------------------------------------------------
 _PREFILL_PLAN_BYTES = 24
+
+
+# ----------------------------------------------------------------------------
+# Pinned-plan lifetime fence.
+# The CPU-input prefill planners (`plan_compress_prefill`,
+# `plan_compress_128_online_prefill`) populate a PyTorch pinned host scratch
+# tensor and issue a raw `cudaMemcpyAsync(H2D)` inside TVM-FFI C++ without
+# registering an event with PyTorch's caching host allocator. Keeping `pin_buffer` only on `CompressorPrefillPlan` is
+# insufficient whenever `attn_backend.forward_metadata` is overwritten before
+# the stream executes that copy (e.g. PP multi-microbatch or overlap
+# scheduling): dropping the old plan returns the pinned block to the host
+# allocator immediately, letting another thread (such as HiCache prefetch I/O)
+# or the next `generate()` call overwrite it while the H2D copy is still
+# queued. Retain each pinned buffer until an event recorded after its copy
+# completes on that stream (no host sync).
+# ----------------------------------------------------------------------------
+_PIN_PENDING_LOCK = threading.Lock()
+_PIN_PENDING: dict[tuple[int, int], deque[tuple[torch.cuda.Event, torch.Tensor]]] = {}
+
+
+def _retain_pin_buffer(pin_buffer: torch.Tensor, device: torch.device) -> None:
+    if (
+        pin_buffer.numel() == 0
+        or device.type != "cuda"
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    stream = torch.cuda.current_stream(device_index)
+    event = torch.cuda.Event()
+    event.record(stream)
+    key = (device_index, int(stream.cuda_stream))
+    with _PIN_PENDING_LOCK:
+        stale_keys = []
+        for pending_key, pending in _PIN_PENDING.items():
+            while pending and pending[0][0].query():
+                pending.popleft()
+            if not pending and pending_key != key:
+                stale_keys.append(pending_key)
+        for pending_key in stale_keys:
+            del _PIN_PENDING[pending_key]
+        _PIN_PENDING.setdefault(key, deque()).append((event, pin_buffer))
 
 
 # ----------------------------------------------------------------------------
@@ -197,21 +240,6 @@ class CompressorDecodePlan(NamedTuple):
         return CompressorDecodePlan(compress_ratio, torch.from_dlpack(plan_d))
 
     @staticmethod
-    def generate_legacy(
-        compress_ratio: Literal[4, 128],
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-    ) -> CompressorDecodePlan:
-        if _is_xpu:
-            fn = plan_compress_decode_legacy
-        else:
-            module = _jit_compress_plan_module()
-            fn = module.plan_decode_legacy
-
-        plan_d = fn(req_pool_indices, seq_lens, compress_ratio)
-        return CompressorDecodePlan(compress_ratio, torch.from_dlpack(plan_d))
-
-    @staticmethod
     def generate_online(
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
@@ -243,7 +271,7 @@ class CompressorPrefillPlan(NamedTuple):
     compress_ratio: int
     plan_c: torch.Tensor  # [num_q_tokens, 16] uint8 --- CompressPlan
     plan_w: torch.Tensor  # [num_q_tokens,  8] uint8 --- WritePlan
-    pin_buffer: Optional[torch.Tensor] = None  # keep alive
+    pin_buffer: Optional[torch.Tensor] = None  # fenced via _retain_pin_buffer
 
     def copy_(self, other) -> None:
         assert isinstance(other, CompressorPrefillPlan)
@@ -311,43 +339,7 @@ class CompressorPrefillPlan(NamedTuple):
             if _is_xpu
             else fn(*args, bool(use_req_ring), bool(use_cuda_graph))
         )
-        return CompressorPrefillPlan(
-            compress_ratio,
-            torch.from_dlpack(plan_c) if not _is_xpu else plan_c,
-            torch.from_dlpack(plan_w) if not _is_xpu else plan_w,
-            pin_buffer,
-        )
-
-    @staticmethod
-    def generate_legacy(
-        compress_ratio: Literal[4, 128],
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        extend_lens: torch.Tensor,
-        num_q_tokens: int,
-        device: torch.device,
-        use_cuda_graph: bool = False,
-    ) -> CompressorPrefillPlan:
-        pin_buffer = torch.empty(
-            num_q_tokens * _PREFILL_PLAN_BYTES,
-            dtype=torch.uint8,
-            pin_memory=True,
-        )
-        if _is_xpu:
-            fn = plan_compress_prefill_legacy
-        else:
-            module = _jit_compress_plan_module()
-            fn = module.plan_prefill_legacy
-
-        plan_c, plan_w = fn(
-            req_pool_indices,
-            seq_lens,
-            extend_lens,
-            pin_buffer,
-            int(num_q_tokens),
-            int(compress_ratio),
-            bool(use_cuda_graph),
-        )
+        _retain_pin_buffer(pin_buffer, req_pool_indices.device)
         return CompressorPrefillPlan(
             compress_ratio,
             torch.from_dlpack(plan_c) if not _is_xpu else plan_c,
@@ -389,6 +381,7 @@ class CompressorPrefillPlan(NamedTuple):
             int(state_slot_offset),
             bool(use_cuda_graph),
         )
+        _retain_pin_buffer(pin_buffer, device)
         return CompressorPrefillPlan(
             128,
             plan_c_dev[: int(num_c)],
