@@ -359,12 +359,16 @@ def fuse_scale_shift_kernel_blc_opt(
     SHIFT_IS_SCALAR: tl.constexpr,
     BLOCK_L: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr = False,
 ):
     pid_l = tl.program_id(0)
     pid_c = tl.program_id(1)
     pid_b = tl.program_id(2)
 
     l_offsets = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+    if USE_INT64_OFFSETS:
+        pid_b = pid_b.to(tl.int64)
+        l_offsets = l_offsets.to(tl.int64)
     c_offsets = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
 
     mask_l = l_offsets < L
@@ -651,21 +655,18 @@ def fuse_scale_shift_kernel(
         else:
             sh_sb = sh_sl = sh_sc = 0
 
-        # If both scalars and both zero, copy fast-path
-        if need_scale_scalar and need_shift_scalar:
-            if not (
-                scale_blc.any().to("cpu", non_blocking=True)
-                or shift_blc.any().to("cpu", non_blocking=True)
-            ):
-                output.copy_(x)
-                return output
-
         # NVIDIA: rows of up to 1024 channels, 4096 elements per program, 1.5-1.65x
         # the 128x128 tile on B300 from ~10M elements up (same bytes)
         if x.is_cuda and not is_hip():
             block_c = min(1024, triton.next_power_of_2(C))
             block_l = max(1, 4096 // block_c)
         grid = (triton.cdiv(L, block_l), triton.cdiv(C, block_c), B)
+        # x is contiguous; e.g. [2, 432000, 5120] needs int64 offsets
+        max_offset = max(
+            x.numel() - 1,
+            (B - 1) * sh_sb + (L - 1) * sh_sl + (C - 1) * sh_sc,
+            (B - 1) * s_sb + (L - 1) * s_sl + (C - 1) * s_sc,
+        )
         fuse_scale_shift_kernel_blc_opt[grid](
             x,
             shift_blc if need_shift_scalar else shift_exp,
@@ -688,6 +689,7 @@ def fuse_scale_shift_kernel(
             SHIFT_IS_SCALAR=need_shift_scalar,
             BLOCK_L=block_l,
             BLOCK_C=block_c,
+            USE_INT64_OFFSETS=max_offset >= 2**31,
             num_warps=4,
             num_stages=2,
         )
@@ -808,13 +810,13 @@ def fuse_layernorm_scale_shift_gate_select01_kernel(
         x_2d,
         weight,
         bias,
-        scale0.contiguous(),
-        shift0.contiguous(),
-        gate0.contiguous(),
-        scale1.contiguous(),
-        shift1.contiguous(),
-        gate1.contiguous(),
-        index.contiguous(),
+        scale0,
+        shift0,
+        gate0,
+        scale1,
+        shift1,
+        gate1,
+        index,
         C,
         L,
         x_2d.stride(0),
@@ -915,13 +917,13 @@ def fuse_residual_layernorm_scale_shift_gate_select01_kernel(
         residual_gate_2d,
         weight,
         bias,
-        scale0.contiguous(),
-        shift0.contiguous(),
-        gate0.contiguous(),
-        scale1.contiguous(),
-        shift1.contiguous(),
-        gate1.contiguous(),
-        index.contiguous(),
+        scale0,
+        shift0,
+        gate0,
+        scale1,
+        shift1,
+        gate1,
+        index,
         C,
         L,
         x_2d.stride(0),

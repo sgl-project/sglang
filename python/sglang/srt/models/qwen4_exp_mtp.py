@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    draft_extend_hidden_only = False
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -229,9 +231,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                     hidden_states,
                 )
 
-        logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
+        if (
+            self.draft_extend_hidden_only
+            and hc_hidden_states is not None
+            and forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            logits_output = LogitsProcessorOutput(next_token_logits=None)
+        else:
+            logits_output = self.logits_processor(
+                input_ids, hidden_states, self.lm_head, forward_batch
+            )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch
         )
