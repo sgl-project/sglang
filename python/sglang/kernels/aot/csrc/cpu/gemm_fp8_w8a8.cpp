@@ -293,6 +293,10 @@ void _float8_linear_impl(
     at::Tensor& output) {
   // input shape = [..., K]
   // input is per token quantized
+  CHECK_INPUT(input);
+  CHECK_INPUT(input_scales);
+  CHECK_INPUT(weight);
+  CHECK_INPUT(weight_scales);
   int64_t K = input.size(-1);
   auto input_view = input.view({-1, K});
   int64_t M = input_view.size(0);
@@ -477,6 +481,7 @@ std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(const at::Tensor& 
   int N = weight.size(0);
   int K = weight.size(1);
   int G = new_scales.size(1);
+  TORCH_CHECK(K > 0 && G > 0, "Float8 linear CPU: K and the number of scale groups must be positive");
   TORCH_CHECK(K % G == 0, "Float8 linear CPU: K should be divisible by the number of scale groups");
   int group_size = K / G;
   int block_k = group_size > 128 ? 128 : group_size;

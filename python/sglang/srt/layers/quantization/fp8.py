@@ -583,7 +583,7 @@ def requantize_with_max_scale_cpu(
         start = 0
         for idx, logical_width in enumerate(logical_widths):
             end = start + logical_width
-            weight_dq = per_tensor_dequantize(weight[start:end, :], weight_scale[idx])
+            weight_dq = weight[start:end, :].to(torch.float32) * weight_scale[idx].float()
             # weight[start:end, :], _ = ops.scaled_fp8_quant(
             #     weight_dq, max_w_scale)
             weight[start:end, :] = torch.clamp(
@@ -854,6 +854,7 @@ class Fp8LinearMethod(LinearMethodBase):
     ):
         # Models whose fused CPU kernels need 2D W8A16 weights set this to True.
         layer.cpu_w8a16_only = False
+        layer.cpu_static_w8a8 = False
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -1418,12 +1419,17 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
-    def _use_cpu_static_w8a8(self) -> bool:
+    def _use_cpu_static_w8a8(self, layer: Module) -> bool:
         return (
             _is_cpu
             and self.quant_config.is_checkpoint_fp8_serialized
             and self.quant_config.activation_scheme == "static"
             and cpu_fp8_w8a8_available()
+            and not layer.cpu_w8a16_only
+            and layer.weight.dim() == 2
+            and cpu_fp8_w8a8_supports_shape(
+                layer.weight.size(0), layer.weight.size(1), layer.weight.size(1)
+            )
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -1432,7 +1438,9 @@ class Fp8LinearMethod(LinearMethodBase):
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
             if getattr(layer, "deepgemm_mxfp8_input", False):
                 layer.deepgemm_mxfp8_input = self.prepare_deepgemm_mxfp8_input(layer)
-        elif self._use_cpu_static_w8a8():
+        elif self._use_cpu_static_w8a8(layer):
+            # Persisted for apply(): prepack changes the weight shape.
+            layer.cpu_static_w8a8 = True
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
@@ -1789,7 +1797,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
                 **extra_kwargs,
             )
-        if self._use_cpu_static_w8a8():
+        if _is_cpu and layer.cpu_static_w8a8:
             return fp8_scaled_mm_with_quant_cpu(
                 x,
                 layer.input_scale,

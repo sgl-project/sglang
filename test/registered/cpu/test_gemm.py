@@ -333,6 +333,37 @@ class TestGemm(CustomTestCase):
                 weight[:48].contiguous(), scales[:48].contiguous()
             )
 
+        # zero-sized K / scale groups are rejected instead of dividing by zero
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.float8_linear_prepack_cpu(
+                torch.empty(32, 0).to(torch.float8_e4m3fn), torch.rand(32, 0)
+            )
+
+        # bias length and strided inputs are validated by the packed GEMM
+        packed_weight, packed_scales = torch.ops.sgl_kernel.float8_linear_prepack_cpu(
+            weight, scales
+        )
+        xq = torch.randn(8, 128).to(torch.float8_e4m3fn)
+        xs = torch.rand(8) + 0.5
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.float8_linear_cpu(
+                xq,
+                xs,
+                packed_weight,
+                packed_scales,
+                torch.randn(32),
+                torch.bfloat16,
+            )
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.float8_linear_cpu(
+                torch.randn(16, 128).to(torch.float8_e4m3fn)[::2],
+                xs,
+                packed_weight,
+                packed_scales,
+                None,
+                torch.bfloat16,
+            )
+
     @parametrize(M=[0, 1, 11, 130], N=[128, 224], K=[512, 1024], has_bias=[False, True])
     def test_fp8_w8a8_gemm(self, M, N, K, has_bias):
         # dynamic per-row activation quantization, 128-wide block weight scales
