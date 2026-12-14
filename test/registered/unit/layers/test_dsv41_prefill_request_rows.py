@@ -23,6 +23,7 @@ def extend(pool_indices, seq_lens, rows, ratio):
         rows_per_request=list(rows),
         seq_lens_cpu=list(seq_lens),
         compress_ratio=ratio,
+        rows_grouped=True,
     )
     k_starts = list(itertools.accumulate((s // ratio for s in seq_lens), initial=0))
     return inputs, req, (positions + 1) // ratio, k_starts
@@ -51,7 +52,7 @@ class TestPrefillRequestRows(CustomTestCase):
                     pool_indices, seq_lens, rows, ratio
                 )
                 fast = collect(inputs, req, compress_lens, k_starts)
-                inputs.rows_per_request = None  # forces the device read
+                inputs.rows_grouped = False  # forces the device read
                 self.assertEqual(fast, collect(inputs, req, compress_lens, k_starts))
                 self.assertEqual(len(fast), sum(n > 0 for n in rows))
 
@@ -67,6 +68,7 @@ class TestPrefillRequestRows(CustomTestCase):
             rows_per_request=[4, 4],
             seq_lens_cpu=seq_lens,
             compress_ratio=ratio,
+            rows_grouped=False,
         )
         got = collect(inputs, req, (positions + 1) // ratio, [0, 6])
         self.assertEqual(
@@ -74,6 +76,26 @@ class TestPrefillRequestRows(CustomTestCase):
             [(0, [0, 1, 2, 3], [0, 1, 1, 2], 2), (6, [4, 5, 6, 7], [4, 5, 5, 6], 6)],
         )
         self.assertNotEqual([lc for *_, lc in got], [s // ratio for s in seq_lens])
+
+    def test_ungrouped_rows_are_read_back(self):
+        # Rows given in another order than req_pool_indices, with counts that
+        # still add up, keep each row with its own request's K columns.
+        ratio, seq_lens = 2, [20, 0, 20]
+        req = torch.tensor([7, 5, 7])
+        positions = torch.tensor([12, 8, 14]).long()
+        inputs = SimpleNamespace(
+            req_rows=req,
+            req_pool_indices=torch.tensor([5, 2, 7]),
+            rows_per_request=[1, 0, 2],
+            seq_lens_cpu=seq_lens,
+            compress_ratio=ratio,
+            rows_grouped=False,
+        )
+        got = collect(inputs, req, (positions + 1) // ratio, [0, 10, 10])
+        self.assertEqual(
+            got,
+            [(10, [0, 2], [6, 7], 7), (0, [1], [4], 4), (10, [0, 2], [6, 7], 7)],
+        )
 
 
 if __name__ == "__main__":

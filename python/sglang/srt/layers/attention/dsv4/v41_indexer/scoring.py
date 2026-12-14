@@ -472,13 +472,13 @@ def _request_rows(
 ) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
     """(first K column, rows, compressed lengths, visible width) of each request.
 
-    An extend lays out each request's rows contiguously with its newest row last,
-    so the host lengths give the rows and the width without a device read. Prefill
-    CP rows are an interleaved subset of the batch's and are read back instead.
+    When the caller marks the rows grouped, as an extend lays them out, the host
+    lengths give the rows and the width without a device read. Other layouts, such
+    as prefill CP's interleaved subset of the batch, are read back.
     """
     rows = inputs.rows_per_request
     if (
-        inputs.req_rows is not None
+        inputs.rows_grouped
         and rows is not None
         and len(rows) == len(inputs.seq_lens_cpu)
         and sum(rows) == compress_lens.shape[0]
