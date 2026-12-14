@@ -48,7 +48,7 @@ from sglang.srt.utils.gauge_histogram import GaugeHistogram
 if TYPE_CHECKING:
     from prometheus_client import Gauge
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -166,14 +166,11 @@ class SchedulerStats:
 
     # Utilization
     utilization: float = 0.0
+    max_running_requests: int = 0
     fwd_occupancy: float = float("nan")
 
     # Scheduler policy
     new_token_ratio: float = 0.0
-    # Load-scaled shortest-prefill-first; None when it is off.
-    shortest_prefill_backlog_tokens: Optional[int] = None
-    shortest_prefill_class_boundary_tokens: Optional[float] = None
-    shortest_prefill_token_budget: Optional[int] = None
 
     # CUDA graph
     is_cuda_graph: int = 0
@@ -620,6 +617,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total number of retracted output tokens.",
             labelnames=labels.keys(),
         )
+        self.num_retraction_aborted_reqs_total = Counter(
+            name="sglang:num_retraction_aborted_requests_total",
+            documentation=(
+                "Total number of requests that a retraction aborted with HTTP "
+                "503: no KV backup or recompute can resume them."
+            ),
+            labelnames=labels.keys(),
+        )
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
             documentation="The number of paused requests by async weight sync.",
@@ -781,27 +786,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.new_token_ratio = Gauge(
             name="sglang:new_token_ratio",
             documentation="The new token ratio.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.shortest_prefill_backlog_tokens = Gauge(
-            name="sglang:shortest_prefill_backlog_tokens",
-            documentation="Load-scaled shortest-prefill-first backlog: uncached "
-            "tokens of the waiting requests plus the continuing chunk's remainder.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.shortest_prefill_class_boundary_tokens = Gauge(
-            name="sglang:shortest_prefill_class_boundary_tokens",
-            documentation="Uncached size from which waiting requests go in "
-            "arrival order instead of shortest first.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.shortest_prefill_token_budget = Gauge(
-            name="sglang:shortest_prefill_token_budget",
-            documentation="Prefill tokens one batch may carry under load-scaled "
-            "shortest-prefill-first; the chunk size when uncapped.",
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
@@ -1121,6 +1105,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 "mode: prefill_compute, prefill_cache, decode."
             ),
             labelnames=list(labels.keys()) + ["mode"],
+        )
+        self.realtime_spec_verify_calls_total = Counter(
+            name="sglang:realtime_spec_verify_calls_total",
+            documentation=(
+                "Request rows verified by speculative decoding, counted on every "
+                "decode pass (sglang:spec_verify_calls_total counts them when a "
+                "request finishes)."
+            ),
+            labelnames=labels.keys(),
         )
         self.prefill_effective_tokens_total = Counter(
             name="sglang:prefill_effective_tokens_total",
@@ -1620,6 +1613,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             num_retracted_output_tokens
         )
 
+    def increment_retraction_aborts(self, num_reqs: int) -> None:
+        self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
+
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
         self.cuda_graph_passes_total.labels(**self.labels, mode=mode).inc(1)
@@ -1672,6 +1668,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                     mode=mode,
                     **dp_cooperation_info.to_labels(),
                 ).inc(delta)
+
+    def increment_realtime_spec_verify_calls(self, num_calls: int) -> None:
+        if num_calls:
+            self.realtime_spec_verify_calls_total.labels(**self.labels).inc(num_calls)
 
     def increment_effective_prefill_tokens(
         self,
@@ -1824,23 +1824,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
+        self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
         self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy
         self._log_gauge(self.new_token_ratio, stats.new_token_ratio)
-        if stats.shortest_prefill_backlog_tokens is not None:
-            self._log_gauge(
-                self.shortest_prefill_backlog_tokens,
-                stats.shortest_prefill_backlog_tokens,
-            )
-            self._log_gauge(
-                self.shortest_prefill_class_boundary_tokens,
-                stats.shortest_prefill_class_boundary_tokens,
-            )
-            self._log_gauge(
-                self.shortest_prefill_token_budget,
-                stats.shortest_prefill_token_budget,
-            )
 
         # CUDA graph
         self._log_gauge(self.is_cuda_graph, stats.is_cuda_graph)
@@ -1899,7 +1887,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         weight_memory_usage_gb: float,
         kv_cache_memory_usage_gb: float,
         graph_memory_usage_gb: Mapping[str, float],
-        max_running_requests_under_SLO: Optional[int],
         page_size: int,
         num_pages: int,
         context_len: int,
@@ -1918,10 +1905,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 **self.labels,
                 phase=phase,
             ).set(memory_usage_gb)
-        if max_running_requests_under_SLO is not None:
-            self._log_gauge(
-                self.max_running_requests_under_SLO, max_running_requests_under_SLO
-            )
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)
@@ -2329,11 +2312,9 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
         labels: Dict[str, str],
     ):
         from prometheus_client import Counter as _PromCounter
-        from prometheus_client import Gauge as _PromGauge
         from prometheus_client import Histogram as _PromHistogram
 
         Counter = self._counter_cls or _PromCounter
-        Gauge = self._gauge_cls or _PromGauge
         Histogram = self._histogram_cls or _PromHistogram
 
         self.labels = labels

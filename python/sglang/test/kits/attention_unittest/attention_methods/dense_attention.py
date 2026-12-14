@@ -649,8 +649,6 @@ def make_loc_fn(
 
     import random
 
-    rng = random.Random(seed)
-
     # Each layout precomputes a per-request mapping `pos -> slot_offset_within_request`.
     # Final loc = page_size + req_idx * max_context_len + slot_offset.
     # For interleaved we additionally rewrite the per-request base.

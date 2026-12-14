@@ -11,6 +11,7 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_group_coordinator,
     get_replica_group,
     model_parallel_is_initialized,
 )
@@ -50,15 +51,57 @@ def can_encode_while_decoding(
     )
 
 
-def streamed_video_output_path(
-    batch: Req, server_args: ServerArgs, batch_size: int
+def output_rank_video_path(
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
 ) -> str | None:
-    """Where the output rank can write the MP4 during the decode, if anywhere."""
+    """Where the output rank can write the MP4 during the decode, on every rank."""
     if not can_encode_while_decoding(batch, server_args, batch_size):
         return None
+    save_file_path = batch.output_file_path(1, 0)
+    if device is not None:
+        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+
+        if not CudaVideoEncoder.can_open(
+            save_file_path,
+            device=device,
+            output_compression=batch.output_compression,
+        ):
+            return None
+    return save_file_path
+
+
+def streamed_video_output_path(
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
+) -> str | None:
+    """Where the output rank can write the MP4 during the decode, if anywhere."""
     if model_parallel_is_initialized() and get_replica_group().rank_in_group != 0:
         return None
-    return batch.output_file_path(1, 0)
+    return output_rank_video_path(batch, server_args, batch_size, device=device)
+
+
+def output_rank_saved(saved: bool) -> bool:
+    """The output rank's ``saved``, on every VAE decode rank.
+
+    Every rank of the decode group calls it exactly when the output rank streams.
+    """
+    if not model_parallel_is_initialized():
+        return saved
+    group = get_decode_parallel_group_coordinator()
+    if group.world_size == 1:
+        return saved
+    decision = torch.tensor([int(saved)], dtype=torch.int32)
+    torch.distributed.broadcast(
+        decision, src=get_replica_group().first_rank, group=group.cpu_group
+    )
+    return bool(decision.item())
 
 
 class EncodeWhileDecoding:
@@ -74,14 +117,18 @@ class EncodeWhileDecoding:
         finish_frames: Callable[[torch.Tensor], torch.Tensor] | None = None,
         audio=None,
         audio_sample_rate: int | None = None,
+        use_nvenc: bool = False,
     ):
         self.save_file_path = save_file_path
         self._batch = batch
         self._finish_frames = finish_frames
         self._audio = audio
         self._audio_sample_rate = audio_sample_rate
+        self._use_nvenc = use_nvenc
         self._encoder = None
         self._failed = False
+        self._nvenc_started = False
+        self._encoded_frames = 0
 
     def __call__(self, frames: torch.Tensor) -> None:
         """Encode frames that are [1, 3, t, H, W] in [0, 1] after ``finish_frames``."""
@@ -105,6 +152,7 @@ class EncodeWhileDecoding:
                         self._failed = True
                         return
                 self._encoder.write(chunk)
+                self._encoded_frames += int(chunk.shape[1])
         except Exception:
             self._fail()
 
@@ -113,17 +161,37 @@ class EncodeWhileDecoding:
 
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
-        return CudaVideoEncoder.open(
-            self.save_file_path,
+        kwargs = dict(
             device=frames.device,
             height=height,
             width=width,
             fps=self._batch.fps,
             num_frames=self._batch.num_frames or int(frames.shape[1]),
-            audio=self._audio,
             audio_sample_rate=self._audio_sample_rate,
             output_compression=self._batch.output_compression,
             x264_preset=self._batch.x264_preset,
+        )
+        if self._use_nvenc:
+            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+                NvencVideoEncoder,
+            )
+
+            encoder = NvencVideoEncoder.try_open(
+                self.save_file_path,
+                audio=None,
+                **kwargs,
+                # These queued frames are FP32 until the worker converts them.
+                max_queued_frames=max(
+                    1, _STREAMED_VIDEO_QUEUE_BYTES // (12 * height * width)
+                ),
+            )
+            if encoder is not None:
+                self._nvenc_started = True
+                return encoder
+        return CudaVideoEncoder.open(
+            self.save_file_path,
+            audio=self._audio,
+            **kwargs,
             max_queued_frames=_STREAMED_VIDEO_QUEUE_BYTES // (3 * height * width),
         )
 
@@ -133,6 +201,18 @@ class EncodeWhileDecoding:
             return None
         try:
             self._encoder.close()
+            if self._nvenc_started and self._audio is not None:
+                from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                    _maybe_mux_audio_into_mp4,
+                )
+
+                _maybe_mux_audio_into_mp4(
+                    save_file_path=self.save_file_path,
+                    audio=self._audio,
+                    frames=range(self._encoded_frames),
+                    fps=self._batch.fps,
+                    audio_sample_rate=self._audio_sample_rate,
+                )
         except Exception:
             self._fail()
             return None
