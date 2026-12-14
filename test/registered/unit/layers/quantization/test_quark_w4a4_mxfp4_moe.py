@@ -1,7 +1,7 @@
 """CPU regression tests for Quark MXFP4 MoE loading and runner plumbing."""
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -78,20 +78,47 @@ def _deterministic_mode(monkeypatch, module, enabled):
     )
 
 
+_PRESHUFFLE_BASE = dict(
+    deterministic=True,
+    activation="swiglu_oai",
+    supports_option=True,
+    owns_runner=True,
+    expert_mask=None,
+    params_dtype=torch.bfloat16,
+    hidden=512,
+)
+
+
 @pytest.mark.parametrize(
-    "deterministic, activation, supports_option, expected",
+    "change, expected",
     [
-        (False, "swiglu_oai", True, False),  # normal mode is unchanged
-        (True, "swiglu_oai", True, True),  # SwiGLU experts
-        (True, "silu", True, True),  # gated SiLU experts (GLM-5.3)
-        (True, "gelu", True, False),  # not covered
-        (True, "swiglu_oai", False, False),  # AITER without the option
+        ({}, True),  # SwiGLU experts
+        ({"activation": "silu"}, True),  # gated SiLU experts (GLM-5.3)
+        ({"deterministic": False}, False),  # normal mode is unchanged
+        ({"activation": "gelu"}, False),  # not covered
+        ({"supports_option": False}, False),  # AITER without the option
+        # the Gluon backend prepares its own weights from the default layout
+        ({"owns_runner": False}, False),
+        ({"expert_mask": torch.ones(2)}, False),  # expert parallel
+        ({"params_dtype": torch.float16}, False),  # AITER's option is bf16-only
+        ({"hidden": 2880}, False),  # outside AITER's validated hidden sizes
     ],
 )
 def test_deterministic_mode_preshuffles_gate_up_interleaved(
-    monkeypatch, deterministic, activation, supports_option, expected
+    monkeypatch, change, expected
 ):
+    """The gate/up-interleaved preshuffle is only for layers AITER's
+    fused_moe(deterministic=True) then runs; every other layer keeps the layout
+    its backend and the default AITER path read."""
     import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
+
+    case = {**_PRESHUFFLE_BASE, **change}
+    deterministic, activation = case["deterministic"], case["activation"]
+    supports_option = case["supports_option"]
+    fake_contract = ModuleType("aiter.fhmoe_contract")
+    fake_contract.FHMOE_BUFFER_MAX_BYTES = (1 << 32) - 1
+    monkeypatch.setitem(sys.modules, "aiter.fhmoe_contract", fake_contract)
+    monkeypatch.setattr(mod, "_is_gfx95", True)
 
     monkeypatch.setattr(mod, "_use_triton_w4a16", False)
     monkeypatch.setattr(mod, "_use_aiter_moe_layout", True)
@@ -99,7 +126,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     monkeypatch.setattr(mod, "_is_gfx1250", False)
     _deterministic_mode(monkeypatch, mod, deterministic)
     scheme = _make_scheme()
-    scheme._owns_moe_runner = True
+    scheme._owns_moe_runner = case["owns_runner"]
     scheme._owns_moe_weight_layout = True
     calls = []
     monkeypatch.setattr(
@@ -122,6 +149,11 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
         if activation == "swiglu_oai"
         else MoeRunnerConfig(activation=activation)
     )
+    layer.moe_runner_config.params_dtype = case["params_dtype"]
+    hidden, inter = case["hidden"], 512
+    layer.w13_weight = torch.zeros((1, 2 * inter, hidden // 2), dtype=torch.uint8)
+    layer.w2_weight = torch.zeros((1, hidden, inter // 2), dtype=torch.uint8)
+    layer.dispatcher.expert_mask_gpu = case["expert_mask"]
     layer.w13_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.w2_weight_scale = torch.zeros((1, 2, 2), dtype=torch.uint8)
     layer.dispatcher.set_quant_config = lambda config: None

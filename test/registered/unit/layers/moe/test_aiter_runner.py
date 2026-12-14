@@ -44,7 +44,7 @@ def _install_fake_aiter(monkeypatch, fused_moe):
     fake_aiter.__path__ = []
     fake_aiter.ActivationType = SimpleNamespace(Silu="Silu")
     fake_aiter.QuantType = SimpleNamespace(per_1x32="per_1x32")
-    fake_aiter.dtypes = SimpleNamespace(fp8=torch.float8_e4m3fn)
+    fake_aiter.dtypes = SimpleNamespace(fp8=torch.float8_e4m3fn, fp4x2=torch.uint8)
 
     fake_fused_moe = ModuleType("aiter.fused_moe")
     fake_fused_moe.fused_moe = fused_moe
@@ -55,7 +55,8 @@ def _install_fake_aiter(monkeypatch, fused_moe):
     fake_flydsl.__path__ = []
     fake_moe_common = ModuleType("aiter.ops.flydsl.moe_common")
     fake_moe_common.GateMode = SimpleNamespace(
-        INTERLEAVE=SimpleNamespace(value="INTERLEAVE")
+        INTERLEAVE=SimpleNamespace(value="INTERLEAVE"),
+        SEPARATED=SimpleNamespace(value="SEPARATED"),
     )
 
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
@@ -63,6 +64,9 @@ def _install_fake_aiter(monkeypatch, fused_moe):
     monkeypatch.setitem(sys.modules, "aiter.ops", fake_ops)
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", fake_flydsl)
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake_moe_common)
+    fake_contract = ModuleType("aiter.fhmoe_contract")
+    fake_contract.FHMOE_BUFFER_MAX_BYTES = (1 << 32) - 1
+    monkeypatch.setitem(sys.modules, "aiter.fhmoe_contract", fake_contract)
 
 
 def test_aiter_runner_forwards_no_combine_and_extra_fused_moe_kwargs(monkeypatch):
@@ -286,35 +290,47 @@ _SWIGLU_OAI = dict(
 )
 
 
+# The deterministic MXFP4 experts AITER takes; each case changes one condition.
+_DET_BASE = dict(
+    deterministic_mode=True,
+    activation="swiglu_oai",
+    quant_type=AiterQuantType.PER_1X32,
+    weight_dtype=torch.uint8,  # the fake aiter's fp4x2
+    gate_mode="INTERLEAVE",
+    hidden=512,
+    a13_scale=None,
+    expert_mask=None,
+    out_dtype=torch.bfloat16,
+    supports_option=True,
+)
+
+
 @pytest.mark.parametrize(
-    "deterministic_mode, weight_dtype, swiglu, expert_mask, supports_option, expected",
+    "change, expected",
     [
-        (True, torch.uint8, True, None, True, True),  # MXFP4 SwiGLU experts
-        (
-            True,
-            torch.uint8,
-            "swiglu",
-            None,
-            True,
-            True,
-        ),  # activation="swiglu" (gpt-oss)
-        (False, torch.uint8, True, None, True, False),  # normal mode is unchanged
-        (True, torch.bfloat16, True, None, True, False),  # only MXFP4 experts
-        (True, torch.uint8, "silu", None, True, True),  # gated SiLU (GLM-5.3)
-        (True, torch.uint8, False, None, True, False),  # ungated SiLU: not covered
-        (True, torch.uint8, True, torch.ones(2), True, False),  # expert parallel
-        (True, torch.uint8, True, None, False, False),  # AITER without the option
+        ({}, True),  # gpt-oss: SwiGLU-OAI MXFP4 experts
+        ({"activation": "swiglu"}, True),
+        ({"activation": "silu"}, True),  # gated SiLU (GLM-5.3)
+        ({"deterministic_mode": False}, False),  # normal mode is unchanged
+        # other 1-byte experts keep the default path: AITER's option refuses them
+        ({"weight_dtype": torch.float8_e4m3fn}, False),  # MXFP8 / FP8 weights
+        ({"quant_type": AiterQuantType.PER_TOKEN}, False),  # per-token FP8
+        ({"gate_mode": "SEPARATED"}, False),  # separated gate/up layout
+        ({"gate_mode": None}, False),
+        ({"a13_scale": torch.ones(1)}, False),  # prequantized activations (W4A8)
+        ({"out_dtype": torch.float16}, False),
+        ({"hidden": 2880}, False),  # not a multiple of 512
+        ({"hidden": 16384}, False),  # wider than the fused quantize-and-sort
+        ({"activation": "ungated_silu"}, False),
+        ({"expert_mask": torch.ones(2)}, False),  # expert parallel
+        ({"supports_option": False}, False),  # AITER without the option
     ],
 )
-def test_aiter_runner_requests_deterministic_mxfp4_moe(
-    monkeypatch,
-    deterministic_mode,
-    weight_dtype,
-    swiglu,
-    expert_mask,
-    supports_option,
-    expected,
-):
+def test_aiter_runner_requests_deterministic_mxfp4_moe(monkeypatch, change, expected):
+    """Deterministic mode asks for fused_moe(deterministic=True) only for experts
+    AITER's option runs; any other experts would make it raise at the first
+    forward, so they keep the default path."""
+    case = {**_DET_BASE, **change}
     captured = {}
 
     def fused_moe(**kwargs):
@@ -323,28 +339,36 @@ def test_aiter_runner_requests_deterministic_mxfp4_moe(
 
     _install_fake_aiter(monkeypatch, fused_moe)
     sys.modules["aiter"].ActivationType = SimpleNamespace(Silu="Silu", Swiglu="Swiglu")
-    _deterministic_mode(monkeypatch, deterministic_mode)
+    _deterministic_mode(monkeypatch, case["deterministic_mode"])
     monkeypatch.setattr(aiter_runner, "is_gfx95_supported", lambda: True)
     monkeypatch.setattr(
-        aiter_runner, "_aiter_fused_moe_supports_deterministic", lambda: supports_option
+        aiter_runner,
+        "_aiter_fused_moe_supports_deterministic",
+        lambda: case["supports_option"],
     )
     monkeypatch.setattr(aiter_runner, "_SMALLM_MOE_ON", False)
-    if swiglu == "swiglu":
-        config = MoeRunnerConfig(activation="swiglu")
-    elif swiglu == "silu":
-        config = MoeRunnerConfig(activation="silu")
-    elif swiglu:
-        config = MoeRunnerConfig(**_SWIGLU_OAI)
-    else:
-        config = MoeRunnerConfig(activation="silu", is_gated=False)
-    runner = AiterRunnerCore(config)
+    config = {
+        "swiglu_oai": MoeRunnerConfig(**_SWIGLU_OAI),
+        "swiglu": MoeRunnerConfig(activation="swiglu"),
+        "silu": MoeRunnerConfig(activation="silu"),
+        "ungated_silu": MoeRunnerConfig(activation="silu", is_gated=False),
+    }[case["activation"]]
+    runner_input = _runner_input()
+    runner_input.output_dtype = case["out_dtype"]
+    hidden, inter = case["hidden"], 512
+    dtype = case["weight_dtype"]
 
-    runner.run(
-        _runner_input(),
+    AiterRunnerCore(config).run(
+        runner_input,
         _quant_info(
-            w13_weight=torch.empty((2, 8, 2), dtype=weight_dtype),
-            w2_weight=torch.empty((2, 4, 2), dtype=weight_dtype),
-            expert_mask=expert_mask,
+            w13_weight=torch.empty((2, 2 * inter, hidden // 2), dtype=dtype),
+            w2_weight=torch.empty((2, hidden, inter // 2), dtype=dtype),
+            quant_type=case["quant_type"],
+            a13_scale=case["a13_scale"],
+            expert_mask=case["expert_mask"],
+            fused_moe_kwargs=(
+                None if case["gate_mode"] is None else {"gate_mode": case["gate_mode"]}
+            ),
         ),
         running_state={},
     )

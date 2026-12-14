@@ -956,6 +956,49 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         layer.w2_weight = torch.nn.Parameter(qw2_weight, requires_grad=False)
 
+    def _runs_aiter_deterministic_moe(self, layer: torch.nn.Module) -> bool:
+        """Whether deterministic mode runs these experts through AITER's
+        fused_moe(deterministic=True), which takes gate/up-interleaved weights: on
+        the AITER runner, without expert parallelism, with bf16 output and shapes
+        within its limits. Other layers keep the default layout and path."""
+        from sglang.srt.layers.moe.moe_runner.aiter import (
+            aiter_deterministic_moe_covers,
+            aiter_deterministic_moe_fits,
+        )
+
+        return (
+            get_exec().deterministic.enable_deterministic_inference
+            and _is_gfx95
+            and self._owns_moe_runner
+            and layer.dispatcher.expert_mask_gpu is None
+            and layer.moe_runner_config.params_dtype == torch.bfloat16
+            and aiter_deterministic_moe_covers(layer.moe_runner_config)
+            and aiter_deterministic_moe_fits(
+                layer.w13_weight,
+                layer.w2_weight,
+                # the same pads apply_weights passes (NVFP4-source layers set none)
+                hidden_pad=getattr(layer, "hidden_pad", 0),
+                intermediate_pad=self._aiter_intermediate_pad(
+                    layer, layer.moe_runner_config
+                ),
+                # apply_weights passes no expert biases to the runner
+                has_b13=False,
+                has_b2=False,
+            )
+        )
+
+    def _aiter_intermediate_pad(
+        self, layer: torch.nn.Module, config: MoeRunnerConfig
+    ) -> int:
+        from sglang.srt.layers.moe.moe_runner.aiter import aiter_swiglu_oai_limit
+
+        # The pad rows are zero-filled, so computing them is exact; declaring them
+        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
+        # layout (ROCm/aiter#3862).
+        if aiter_swiglu_oai_limit(config) is not None:
+            return 0
+        return getattr(layer, "intermediate_pad", 0)
+
     def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
         """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
 
@@ -1044,17 +1087,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             return
 
-        # Deterministic mode runs SwiGLU and gated SiLU experts through AITER's
-        # deterministic fused_moe, which takes gate/up-interleaved weights.
-        from sglang.srt.layers.moe.moe_runner.aiter import (
-            aiter_deterministic_moe_covers,
-        )
-
         if (
             _is_shuffle_moe_mxfp4
             and not _is_gfx1250
-            and get_exec().deterministic.enable_deterministic_inference
-            and aiter_deterministic_moe_covers(layer.moe_runner_config)
+            and self._runs_aiter_deterministic_moe(layer)
         ):
             self._shuffle_gu_interleaved(layer)
             layer.w13_gu_interleaved = True
@@ -1202,12 +1238,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             _fused_moe_kwargs = None
 
         swiglu_oai_limit = aiter_swiglu_oai_limit(self.moe_runner_config)
-        # The pad rows are zero-filled, so computing them is exact; declaring them
-        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
-        # layout (ROCm/aiter#3862).
-        intermediate_pad = (
-            0 if swiglu_oai_limit is not None else getattr(layer, "intermediate_pad", 0)
-        )
 
         quant_info = AiterMoeQuantInfo(
             w13_weight=w13_weight,
@@ -1217,7 +1247,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_scale=layer.w2_weight_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
-            intermediate_pad=intermediate_pad,
+            intermediate_pad=self._aiter_intermediate_pad(
+                layer, self.moe_runner_config
+            ),
             swiglu_limit=(
                 swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
             ),

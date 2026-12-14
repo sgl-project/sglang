@@ -198,22 +198,80 @@ def _warn_no_deterministic_moe() -> None:
     )
 
 
+# AITER's limits for fused_moe(deterministic=True) (_check_deterministic_supported in
+# aiter/fused_moe.py): hidden sizes are validated in multiples of 512 only, and the
+# fused MXFP8 quantize-and-sort kernel it uses takes at most 8,192 columns.
+_AITER_DETERMINISTIC_MOE_HIDDEN_MULTIPLE = 512
+_AITER_DETERMINISTIC_MOE_MAX_COLS = 8192
+
+
+def aiter_deterministic_moe_fits(
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    *,
+    hidden_pad: int,
+    intermediate_pad: int,
+    has_b13: bool,
+    has_b2: bool,
+) -> bool:
+    """Whether MXFP4 experts of these shapes are within the limits of AITER's
+    fused_moe(deterministic=True); w2 is [experts, hidden, intermediate / 2]."""
+    from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
+
+    hidden_size = w2_weight.shape[1]
+    intermediate_size = w2_weight.shape[2] * 2
+    max_weight_bytes = max(
+        w.numel() * w.element_size() for w in (w13_weight, w2_weight)
+    )
+    return (
+        hidden_size % _AITER_DETERMINISTIC_MOE_HIDDEN_MULTIPLE == 0
+        and max(hidden_size, intermediate_size) <= _AITER_DETERMINISTIC_MOE_MAX_COLS
+        # padded output columns are stored only with a stage-2 bias
+        and not (hidden_pad > 0 and not has_b2)
+        and not (intermediate_pad > 0 and has_b2 and not has_b13)
+        # each weight is addressed through one 32-bit buffer descriptor
+        and max_weight_bytes <= FHMOE_BUFFER_MAX_BYTES
+    )
+
+
 def _use_aiter_deterministic_moe(
     config: MoeRunnerConfig,
-    w13_weight: torch.Tensor,
-    expert_mask: Optional[torch.Tensor],
+    quant_info: AiterMoeQuantInfo,
+    *,
+    gate_mode: Optional[str],
+    a1_scale: Optional[torch.Tensor],
+    output_dtype: torch.dtype,
 ) -> bool:
-    """Whether to run MXFP4 experts with AITER's fused_moe(deterministic=True).
+    """Whether to run these experts with AITER's fused_moe(deterministic=True).
 
     That option uses one fixed configuration with no atomics and no split-K, so a
-    token's result does not depend on its batch. It covers SwiGLU and gated SiLU
-    experts without expert-parallel masking; other experts keep the default path.
+    token's result does not depend on its batch. It runs MXFP4 SwiGLU and gated SiLU
+    experts preshuffled gate/up-interleaved, with bf16 output, activations it
+    quantizes itself and no expert-parallel masking; other experts keep the
+    default path.
     """
+    from aiter import dtypes
+    from aiter.ops.flydsl.moe_common import GateMode
+
     return (
-        w13_weight.element_size() == 1
-        and expert_mask is None
+        quant_info.w13_weight.dtype == dtypes.fp4x2
+        and quant_info.quant_type == AiterQuantType.PER_1X32
+        and gate_mode == GateMode.INTERLEAVE.value
+        and a1_scale is None
+        and quant_info.expert_mask is None
+        and not quant_info.doweight_stage1
+        and output_dtype == torch.bfloat16
         and get_exec().deterministic.enable_deterministic_inference
+        and is_gfx95_supported()
         and aiter_deterministic_moe_covers(config)
+        and aiter_deterministic_moe_fits(
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            hidden_pad=quant_info.hidden_pad,
+            intermediate_pad=quant_info.intermediate_pad,
+            has_b13=quant_info.b13 is not None,
+            has_b2=quant_info.b2 is not None,
+        )
     )
 
 
@@ -263,15 +321,6 @@ class AiterRunnerCore(MoeRunnerCore):
         extra: dict = {}
         if quant_info.fused_moe_kwargs:
             extra.update(quant_info.fused_moe_kwargs)
-        if _use_aiter_deterministic_moe(
-            self.config, quant_info.w13_weight, quant_info.expert_mask
-        ):
-            from aiter import dtypes
-
-            extra["deterministic"] = True
-            # Deterministic mode takes one activation dtype for every token
-            # count from the caller: MXFP8.
-            extra["quant_dtype_a"] = dtypes.fp8
         if runner_input.num_local_tokens is not None:
             extra["num_local_tokens"] = runner_input.num_local_tokens
         if runner_input.output_dtype is not None:
@@ -307,6 +356,19 @@ class AiterRunnerCore(MoeRunnerCore):
                 ),
             )
             extra["swiglu_limit"] = quant_info.swiglu_limit
+        if _use_aiter_deterministic_moe(
+            self.config,
+            quant_info,
+            gate_mode=extra.get("gate_mode"),
+            a1_scale=a1_scale,
+            output_dtype=extra.get("dtype", runner_input.hidden_states.dtype),
+        ):
+            from aiter import dtypes
+
+            extra["deterministic"] = True
+            # Deterministic mode takes one activation dtype for every token
+            # count from the caller: MXFP8.
+            extra["quant_dtype_a"] = dtypes.fp8
         if self.config.no_combine:
             extra["no_combine"] = True
         elif (
