@@ -135,8 +135,6 @@ class TestDeepseekV4ProFp8(CustomTestCase):
             "python3",
             "-m",
             "sglang.benchmark.server_batch",
-            "--model",
-            "None",
             "--base-url",
             self.base_url,
             "--batch-size",
