@@ -23,6 +23,7 @@ def _mrope_batch(prefix, extend, *, mm=None, mirror=True, positions=None):
         positions = fbi.compute_position_torch(
             torch.tensor(prefix, dtype=torch.int32),
             torch.tensor(extend, dtype=torch.int32),
+            sum(extend),
         )[0]
     fb.positions = positions
     fb.extend_seq_lens_cpu = list(extend) if mirror else None
@@ -121,7 +122,7 @@ class TestMropeTextDevicePositions(CustomTestCase):
             ext = torch.tensor(extend, dtype=torch.int32, device="cuda")
             for positions in (
                 fbi.compute_position_triton(pre, ext, sum(extend))[0],
-                fbi.compute_position_torch(pre, ext)[0],
+                fbi.compute_position_torch(pre, ext, sum(extend))[0],
             ):
                 device_rows, rows, loop = self._rows(
                     prefix, extend, positions=positions, device="cuda"
@@ -134,6 +135,7 @@ class TestMropeTextDevicePositions(CustomTestCase):
         shifted = fbi.compute_position_torch(
             torch.tensor([3, 0], dtype=torch.int32),
             torch.tensor([4, 2], dtype=torch.int32),
+            6,
         )[0]
         _, rows, loop = self._rows([3, 0], [4, 2], positions=shifted + 1)
         self.assertFalse(torch.equal(rows, loop))
