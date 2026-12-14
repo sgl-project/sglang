@@ -556,7 +556,7 @@ def _ple_track_targets(
 
 
 def _pad_token_rows(
-    x: torch.Tensor, total_tokens: int, *, pad_value: int | torch.Tensor = 0
+    x: torch.Tensor, total_tokens: int, pad_value: int | torch.Tensor = 0
 ) -> torch.Tensor:
     if x.shape[0] == total_tokens:
         return x
