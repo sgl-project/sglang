@@ -66,11 +66,17 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    DiskWeightUpdateResult,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_model,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -142,10 +148,16 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    _disk_weight_version: Optional[str] = None
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+        self._disk_weight_version = (
+            get_serving().weight_version
+            if get_context().is_config_namespace_published("serving")
+            else None
+        )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -170,36 +182,88 @@ class SchedulerWeightUpdaterManager:
         if recv_req.flush_cache and not self.flush_cache(
             empty_cache=recv_req.torch_empty_cache
         ):
-            return False, (
+            flush_warning = (
                 "Weights were updated, but the cache was not flushed because "
                 "requests are still running or queued. Retract or finish them, "
                 "then call /flush_cache."
             )
+            if not success and message:
+                return False, f"{message}\n{flush_warning}"
+            return False, flush_warning
         return success, message
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    def _disk_update_output(
+        self,
+        success: bool,
+        message: str,
+        *,
+        weights_changed: bool = False,
+        weight_version: Optional[str] = None,
+    ) -> UpdateWeightFromDiskReqOutput:
+        ctx = get_context()
+        model_cfg = get_model() if ctx.is_config_namespace_published("model") else None
+        if weight_version is None and ctx.is_config_namespace_published("serving"):
+            weight_version = get_serving().weight_version
+        return UpdateWeightFromDiskReqOutput(
+            success=success,
+            message=message,
+            num_paused_requests=0,
+            weights_changed=weights_changed,
+            weight_version=weight_version,
+            model_path=model_cfg.model_path if model_cfg is not None else None,
+            load_format=model_cfg.load_format if model_cfg is not None else None,
+        )
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         if error := self._weight_update_error("update_weights_from_disk"):
-            return UpdateWeightFromDiskReqOutput(
-                success=False, message=error, num_paused_requests=0
-            )
+            return self._disk_update_output(False, error)
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
+            target_committed = False
             target_updated = False
+            target_rolled_back = False
             for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_disk(
+                raw_result = runner.weight_updater.update_weights_from_disk(
                     recv_req.model_path,
                     recv_req.load_format,
                     recapture_cuda_graph=recv_req.recapture_cuda_graph,
                 )
+                if isinstance(raw_result, DiskWeightUpdateResult):
+                    result = raw_result
+                else:
+                    ok, msg = raw_result
+                    result = DiskWeightUpdateResult(
+                        success=ok, message=msg, weights_changed=ok
+                    )
+                success, message = result.success, result.message
+                if role == "target":
+                    if result.success:
+                        target_committed = True
+                        target_updated = True
+                    elif result.weights_changed:
+                        target_updated = True
+                        target_rolled_back = result.rolled_back_online_updates
                 if not success:
                     break
-                target_updated |= role == "target"
-            if success:
+            if target_committed:
+                self._disk_weight_version = (
+                    recv_req.weight_version
+                    if recv_req.weight_version is not None
+                    else (
+                        get_serving().weight_version
+                        if get_context().is_config_namespace_published("serving")
+                        else None
+                    )
+                )
+                self.record_weight_version_after_update(recv_req.weight_version)
+            elif target_rolled_back and self._disk_weight_version is not None:
+                self.record_weight_version_after_update(self._disk_weight_version)
+            elif success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
@@ -208,8 +272,15 @@ class SchedulerWeightUpdaterManager:
                 )
             if not success:
                 logger.error(message)
-            return UpdateWeightFromDiskReqOutput(
-                success=success, message=message, num_paused_requests=0
+            return self._disk_update_output(
+                success,
+                message,
+                weights_changed=target_updated,
+                weight_version=(
+                    self._disk_weight_version
+                    if (target_committed or target_rolled_back)
+                    else None
+                ),
             )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):

@@ -2356,11 +2356,29 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     worker_ipc_name: str
 
 
+class TokenizerWorkerDeregistrationReq(BaseReq, kw_only=True):
+    worker_ipc_name: str
+
+
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class WeightDivergenceBroadcastReq(BaseReq, kw_only=True):
+    error: Optional[str] = None
+    control_id: Optional[str] = None
+    completed: bool = False
+    epoch: int = 0
+    expected_epoch: Optional[int] = None
+    update_id: Optional[str] = None
+
+
+class WeightDivergenceAckReq(BaseReq, kw_only=True):
+    control_id: str
+    worker_ipc_name: str
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2393,6 +2411,10 @@ class UpdateWeightFromDiskReqOutput(BaseReq, kw_only=True):
     message: str
     # Number of paused requests during weight sync.
     num_paused_requests: int = 0
+    weights_changed: bool = False
+    weight_version: Optional[str] = None
+    model_path: Optional[str] = None
+    load_format: Optional[str] = None
 
 
 class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
@@ -2732,6 +2754,7 @@ class AbortReq(BaseReq, kw_only=True):
     prefill_weight_versions: Optional[WeightVersionSpans] = None
     # The sending tokenizer worker does not hold this rid; read only by the router.
     from_non_owner: bool = False
+    undispatched: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

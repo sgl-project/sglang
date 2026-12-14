@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import gc
 import logging
@@ -16,15 +17,19 @@ from typing import (
     Union,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
+    PartialWeightsModel,
     _modules_with_quant_method,
     device_loading_context,
     get_model_loader,
+    partial_weights_loader,
     post_load_weights,
+    validate_required_checkpoint_weights,
 )
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
@@ -32,7 +37,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -119,6 +124,22 @@ def _in_weight_scope(method):
     return wrapper
 
 
+class _ServedWeightState(msgspec.Struct):
+    load_format: Optional[str] = None
+    has_online_updates: bool = False
+
+
+class DiskWeightUpdateResult(msgspec.Struct, frozen=True):
+    success: bool
+    message: str
+    weights_changed: bool = False
+    rolled_back_online_updates: bool = False
+
+    def __iter__(self):
+        yield self.success
+        yield self.message
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WeightUpdater:
     tp_rank: int
@@ -133,7 +154,16 @@ class WeightUpdater:
     # Entered around every operation that loads or post-processes weights: the
     # owning runner's model scope (its MoE choices included); none without one.
     weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
+    draft_load_format: Optional[str] = None
     _model_update_group: dict = field(default_factory=dict)
+    _served_state: _ServedWeightState = field(default_factory=_ServedWeightState)
+
+    def __post_init__(self) -> None:
+        if self._served_state.load_format is None:
+            if self.draft_load_format is not None:
+                self._served_state.load_format = self.draft_load_format
+            elif get_context().is_config_namespace_published("model"):
+                self._served_state.load_format = get_model().load_format
 
     def init_weights_update_group(
         self,
@@ -206,6 +236,171 @@ class WeightUpdater:
             return str(e)
         return _unsupported_derived_weight_cache_error(self.get_model())
 
+    def _build_weight_iter(
+        self: WeightUpdater,
+        config: ModelConfig,
+        active_loader: DefaultModelLoader,
+        weight_name_filter: Optional[Callable[[str], bool]],
+    ):
+        weights = active_loader._get_weights_iterator(
+            DefaultModelLoader.Source.init_new(config, self.get_model())
+        )
+        if weight_name_filter is not None:
+            weights = (
+                (name, weight) for name, weight in weights if weight_name_filter(name)
+            )
+        return weights
+
+    def _served_load_format(self: WeightUpdater) -> str:
+        if self._served_state.load_format is not None:
+            return self._served_state.load_format
+        return get_model().load_format
+
+    def _resolve_rollback_loader(
+        self: WeightUpdater, loader: DefaultModelLoader, load_format: str
+    ) -> DefaultModelLoader:
+        rollback_format = self._served_load_format()
+        if rollback_format == load_format:
+            return loader
+        if type(loader) is not DefaultModelLoader:
+            raise RuntimeError(
+                f"Cannot roll back served format {rollback_format!r} with "
+                f"{type(loader).__name__}"
+            )
+        rollback_loader = get_model_loader(
+            LoadConfig(
+                load_format=rollback_format,
+                load_group=get_pp_stage_load_group(),
+            ),
+            copy.copy(self.model_config),
+        )
+        if not isinstance(rollback_loader, DefaultModelLoader):
+            raise RuntimeError(f"Unsupported rollback loader: {rollback_loader}")
+        return rollback_loader
+
+    def _load_disk_weights(
+        self: WeightUpdater,
+        model,
+        weights,
+        active_loader: DefaultModelLoader,
+        target_device: torch.device,
+        *,
+        partial_load: bool,
+        weight_name_filter: Optional[Callable[[str], bool]],
+    ):
+        # A half held by an earlier load (a failed one, say) must not pair
+        # with this load's other half.
+        _discard_pending_weight_halves(model)
+        # Expert loaders may copy in parallel; restore before any thread writes.
+        DefaultModelLoader.restore_weights_before_loading(model, target_device)
+        if partial_load:
+            active_loader.load_weights_and_postprocess(
+                model, weights, target_device, partial=True
+            )
+        else:
+            active_loader.load_weights_and_postprocess(model, weights, target_device)
+        if weight_name_filter is None:
+            model._weights_invalid_error = None
+        return model
+
+    def _rollback_disk_weights(
+        self: WeightUpdater,
+        loader: DefaultModelLoader,
+        load_format: str,
+        target_device: torch.device,
+        weight_name_filter: Optional[Callable[[str], bool]],
+        *,
+        partial_load: bool,
+        update_error: Exception,
+    ) -> DiskWeightUpdateResult:
+        had_online = self._served_state.has_online_updates
+        if had_online:
+            if weight_name_filter is None:
+                message = (
+                    f"Failed to update weights: {update_error}.\n"
+                    "Rolling back to original disk weights "
+                    "(prior online weight updates were discarded)."
+                )
+            else:
+                message = (
+                    f"Failed to update weights: {update_error}.\n"
+                    "Rolling back filtered weights to original disk weights "
+                    "(prior online weight updates for those weights were discarded)."
+                )
+        else:
+            message = (
+                f"Failed to update weights: {update_error}.\n"
+                "Rolling back to original weights."
+            )
+        try:
+            rollback_loader = self._resolve_rollback_loader(loader, load_format)
+            rollback_iter = self._build_weight_iter(
+                self.model_config, rollback_loader, weight_name_filter
+            )
+            self._load_disk_weights(
+                self.get_model(),
+                rollback_iter,
+                rollback_loader,
+                target_device,
+                partial_load=partial_load,
+                weight_name_filter=weight_name_filter,
+            )
+            if had_online and weight_name_filter is None:
+                self._served_state.has_online_updates = False
+        except Exception as rollback_error:
+            invalid_error = (
+                f"Failed to roll back weights after update error ({update_error}): "
+                f"{rollback_error}. Live weights may be corrupted; "
+                "restart the server before serving."
+            )
+            self.get_model()._weights_invalid_error = invalid_error
+            raise RuntimeError(invalid_error) from rollback_error
+        return DiskWeightUpdateResult(
+            success=False,
+            message=message,
+            weights_changed=had_online,
+            rolled_back_online_updates=had_online,
+        )
+
+    def _select_disk_loader(
+        self: WeightUpdater,
+        new_model_config: ModelConfig,
+        load_config: LoadConfig,
+        weight_name_filter: Optional[Callable[[str], bool]],
+    ):
+        loader = get_model_loader(load_config, new_model_config)
+        if not isinstance(loader, DefaultModelLoader):
+            return None, False, f"Failed to get model loader: {loader}."
+
+        partial_load = weight_name_filter is not None and isinstance(
+            self.get_model(), PartialWeightsModel
+        )
+        if partial_load and (
+            "load_weights_and_postprocess" in vars(loader)
+            or type(loader).load_weights_and_postprocess
+            is not DefaultModelLoader.load_weights_and_postprocess
+        ):
+            return (
+                None,
+                False,
+                (
+                    f"Failed to update weights: loader {type(loader).__name__} "
+                    "does not support filtered partial weight updates."
+                ),
+            )
+
+        if weight_name_filter is None:
+            try:
+                error = validate_required_checkpoint_weights(
+                    loader, self.get_model(), new_model_config
+                )
+            except Exception as e:
+                return None, False, f"Failed to get weights iterator: {e}."
+            if error is not None:
+                return None, False, error
+
+        return loader, partial_load, None
+
     @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
@@ -213,12 +408,12 @@ class WeightUpdater:
         load_format: str,
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
-    ) -> tuple[bool, str]:
+    ) -> DiskWeightUpdateResult:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
-            return False, error
+            return DiskWeightUpdateResult(success=False, message=error)
 
         logger.info(
             f"Update engine weights online from disk begin. "
@@ -226,78 +421,74 @@ class WeightUpdater:
         )
 
         target_device = torch.device(self.device)
-        self.model_config.model_path = model_path
+        new_model_config = copy.copy(self.model_config)
+        new_model_config.model_path = model_path
         # PP stages handle disk updates sequentially, unlike cold startup.
         load_config = LoadConfig(
             load_format=load_format, load_group=get_pp_stage_load_group()
         )
-
-        # Only support DefaultModelLoader for now
-        loader = get_model_loader(load_config, self.model_config)
-        if not isinstance(loader, DefaultModelLoader):
-            message = f"Failed to get model loader: {loader}."
-            return False, message
-
-        def get_weight_iter(config):
-            iter = loader._get_weights_iterator(
-                DefaultModelLoader.Source.init_new(config, self.get_model())
-            )
-            if weight_name_filter is not None:
-                iter = (
-                    (name, weight) for name, weight in iter if weight_name_filter(name)
-                )
-
-            return iter
-
-        def model_load_weights(model, iter):
-            # A half held by an earlier load (a failed one, say) must not pair
-            # with this load's other half.
-            _discard_pending_weight_halves(model)
-            # Expert loaders may copy in parallel; restore before any thread writes.
-            DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            loader.load_weights_and_postprocess(model, iter, target_device)
-            if weight_name_filter is None:
-                model._weights_invalid_error = None
-            return model
+        loader, partial_load, error = self._select_disk_loader(
+            new_model_config, load_config, weight_name_filter
+        )
+        if error is not None:
+            return DiskWeightUpdateResult(success=False, message=error)
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(self.model_config)
-            except Exception as e:
-                message = f"Failed to get weights iterator: {e}."
-                return False, message
-            try:
-                model = model_load_weights(self.get_model(), iter)
-            except Exception as e:
-                message = (
-                    f"Failed to update weights: {e}.\nRolling back to original weights."
+                weights = self._build_weight_iter(
+                    new_model_config, loader, weight_name_filter
                 )
-                del iter
+            except Exception as e:
+                return DiskWeightUpdateResult(
+                    success=False, message=f"Failed to get weights iterator: {e}."
+                )
+            try:
+                model = self._load_disk_weights(
+                    self.get_model(),
+                    weights,
+                    loader,
+                    target_device,
+                    partial_load=partial_load,
+                    weight_name_filter=weight_name_filter,
+                )
+            except Exception as e:
+                del weights
                 gc.collect()
-                iter = get_weight_iter(self.model_config)
-                model_load_weights(self.get_model(), iter)
-                return False, message
+                return self._rollback_disk_weights(
+                    loader,
+                    load_format,
+                    target_device,
+                    weight_name_filter,
+                    partial_load=partial_load,
+                    update_error=e,
+                )
 
-        self.update_model_fields(
-            model,
-            model_path=model_path,
-            load_format=load_format,
-            load_config=load_config,
-        )
-
+        if weight_name_filter is None:
+            self._served_state.load_format = load_format
+            self._served_state.has_online_updates = False
+            vars(self.model_config).update(vars(new_model_config))
+            self.update_model_fields(
+                model,
+                model_path=model_path,
+                load_format=load_format,
+                load_config=load_config,
+            )
+        else:
+            self._served_state.has_online_updates = True
         if recapture_cuda_graph and (
-            self.device == "cuda"
-            or self.device == "musa"
-            or self.device == "mlu"
+            self.device in ("cuda", "musa", "mlu")
             or (
                 current_platform.is_out_of_tree()
                 and current_platform.capabilities.graph_capture
             )
         ):
             self.recapture_cuda_graph()
-
         logger.info("Update weights end.")
-        return True, "Succeeded to update model weights."
+        return DiskWeightUpdateResult(
+            success=True,
+            message="Succeeded to update model weights.",
+            weights_changed=True,
+        )
 
     def receive_weights_from_distributed(
         self: WeightUpdater,
@@ -378,6 +569,7 @@ class WeightUpdater:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         err = _unpaired_weight_halves_error(model)
+        self._served_state.has_online_updates = True
         if err is None:
             model._weights_invalid_error = None
         return err
@@ -391,7 +583,7 @@ class WeightUpdater:
         if error is not None:
             return False, error
         try:
-            self.get_model().load_weights(named_tensors)
+            partial_weights_loader(self.get_model())(named_tensors)
         except Exception as e:
             error_msg = (
                 f"Failed to update parameter online: {e}. "
@@ -400,6 +592,7 @@ class WeightUpdater:
             )
             logger.error(error_msg)
             return False, error_msg
+        self._served_state.has_online_updates = True
         return True, "Succeeded to update parameter online."
 
     @_in_weight_scope
@@ -451,9 +644,10 @@ class WeightUpdater:
             custom_loader = dynamic_import(load_format)
             custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
-            self.get_model().load_weights(named_tensors)
+            partial_weights_loader(self.get_model())(named_tensors)
         else:
             raise NotImplementedError(f"Unknown load_format={load_format}")
+        self._served_state.has_online_updates = True
         return True, "Success"
 
     def _update_weights_from_flattened_bucket(
@@ -484,8 +678,9 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        partial_weights_loader(self.get_model())(reconstructed_tensors)
 
+        self._served_state.has_online_updates = True
         return True, "Success"
 
     @_in_weight_scope
@@ -524,6 +719,7 @@ class WeightUpdater:
                 logger.error(error)
             elif loaded:
                 model._weights_invalid_error = None
+                self._served_state.has_online_updates = True
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"

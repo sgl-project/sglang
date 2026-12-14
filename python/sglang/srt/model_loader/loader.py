@@ -27,6 +27,7 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Any,
     Callable,
     Dict,
@@ -34,8 +35,10 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Protocol,
     Tuple,
     cast,
+    runtime_checkable,
 )
 
 import huggingface_hub
@@ -386,6 +389,58 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+
+
+@runtime_checkable
+class PartialWeightsModel(Protocol):
+    def load_weights_partial(self, weights: Iterable[Tuple[str, torch.Tensor]]): ...
+
+
+@runtime_checkable
+class RequiredCheckpointWeightsModel(Protocol):
+    required_checkpoint_weights: AbstractSet[str]
+
+
+@runtime_checkable
+class RequiredCheckpointWeightShapesModel(Protocol):
+    def required_checkpoint_weight_shapes(self) -> Dict[str, Tuple[int, ...]]: ...
+
+
+def partial_weights_loader(model: nn.Module) -> Callable:
+    if isinstance(model, PartialWeightsModel):
+        return model.load_weights_partial
+    return model.load_weights
+
+
+def validate_required_checkpoint_weights(
+    loader: DefaultModelLoader, model: nn.Module, model_config: ModelConfig
+) -> Optional[str]:
+    if not isinstance(model, RequiredCheckpointWeightsModel):
+        return None
+    source = DefaultModelLoader.Source.init_new(model_config, model)
+    present = loader._checkpoint_weight_shapes(source)
+    missing = sorted(model.required_checkpoint_weights - present.keys())
+    if missing:
+        return (
+            f"Failed to update weights: {model_config.model_path} lacks required "
+            f"weights {missing}."
+        )
+    expected_shapes = (
+        model.required_checkpoint_weight_shapes()
+        if isinstance(model, RequiredCheckpointWeightShapesModel)
+        else {}
+    )
+    mismatched = [
+        f"{name}: checkpoint {present[name]} != expected {expected_shapes[name]}"
+        for name in sorted(model.required_checkpoint_weights)
+        if name in expected_shapes and present[name] != expected_shapes[name]
+    ]
+    if mismatched:
+        return (
+            f"Failed to update weights: {model_config.model_path} has incompatible "
+            f"required weight shapes: {', '.join(mismatched)}."
+        )
+    return None
 
 
 def _modules_with_quant_method(model: nn.Module):
@@ -871,6 +926,44 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
+    def _checkpoint_weight_shapes(self, source: Source) -> dict[str, tuple[int, ...]]:
+        default_iterator = DefaultModelLoader._get_weights_iterator
+        if (
+            "_get_weights_iterator" in vars(self)
+            or type(self)._get_weights_iterator is not default_iterator
+        ):
+            return {
+                name: tuple(tensor.shape)
+                for name, tensor in self._get_weights_iterator(source)
+            }
+        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
+            source.model_or_path,
+            source.revision,
+            source.fall_back_to_pt,
+            source.allow_patterns_overrides,
+            source.safetensors_index_file,
+        )
+        if not use_safetensors or self.load_config.draft_model_idx is not None:
+            return {
+                name: tuple(tensor.shape)
+                for name, tensor in self._get_weights_iterator(source)
+            }
+        if source.model_config is not None:
+            hf_weights_files = maybe_add_mtp_safetensors(
+                hf_weights_files,
+                hf_folder,
+                "model.safetensors.index.json",
+                source.model_config.hf_config,
+            )
+        from safetensors.torch import safe_open
+
+        shapes: dict[str, tuple[int, ...]] = {}
+        for path in hf_weights_files:
+            with safe_open(path, framework="pt") as f:
+                for name in f.keys():
+                    shapes[source.prefix + name] = tuple(f.get_slice(name).get_shape())
+        return shapes
+
     @classmethod
     def _filter_mtp_weights(
         cls, weights_iterator, prefix: str, draft_model_idx: int
@@ -1158,12 +1251,14 @@ class DefaultModelLoader(BaseModelLoader):
         return model.eval()
 
     @staticmethod
-    def load_weights_and_postprocess(model, weights, target_device):
-        DefaultModelLoader.load_weights_only(model, weights, target_device)
+    def load_weights_and_postprocess(model, weights, target_device, *, partial=False):
+        DefaultModelLoader.load_weights_only(
+            model, weights, target_device, partial=partial
+        )
         DefaultModelLoader.postprocess_weights(model, target_device)
 
     @staticmethod
-    def load_weights_only(model, weights, target_device):
+    def load_weights_only(model, weights, target_device, *, partial=False):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -1193,7 +1288,10 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        model.load_weights(weights)
+        if partial:
+            partial_weights_loader(model)(weights)
+        else:
+            model.load_weights(weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()

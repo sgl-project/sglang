@@ -730,6 +730,7 @@ class ModelRunner:
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
             weight_scope=self.weight_update_scope,
+            draft_load_format=self.draft_load_format,
         )
 
     def init_spec_aux_hidden_state(self):

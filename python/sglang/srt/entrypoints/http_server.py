@@ -346,6 +346,7 @@ async def lifespan(fast_api_app: FastAPI):
         # Initialize multi-tokenizer support for worker processes
         server_args = await init_multi_tokenizer()
         _set_uvicorn_worker_stop_hook(_global_state.tokenizer_manager)
+        _global_state.tokenizer_manager.auto_create_handle_loop()
         worker_id = os.getpid()
         warmup_thread_kwargs = _multi_tokenizer_warmup_kwargs(server_args, worker_id)
         thread_label = f"MultiTokenizer-{worker_id}"
@@ -486,6 +487,11 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
+        if (
+            not getattr(fast_api_app, "is_single_tokenizer_mode", False)
+            and _global_state.tokenizer_manager is not None
+        ):
+            _global_state.tokenizer_manager.deregister_from_router()
         if tool_server is not None and hasattr(tool_server, "aclose"):
             await tool_server.aclose()
         if warmup_thread is not None:
@@ -2963,9 +2969,12 @@ def _set_uvicorn_worker_stop_hook(tokenizer_manager: TokenizerManager) -> None:
     handler = signal.getsignal(signal.SIGTERM)
     if inspect.ismethod(handler) and isinstance(handler.__self__, uvicorn.Server):
         server = handler.__self__
-        tokenizer_manager.set_server_stop_hook(
-            lambda: setattr(server, "should_exit", True)
-        )
+
+        def _stop_worker() -> None:
+            tokenizer_manager.deregister_from_router()
+            server.should_exit = True
+
+        tokenizer_manager.set_server_stop_hook(_stop_worker)
     else:
         logger.warning(
             "SIGTERM handler %r is not a uvicorn.Server method; this tokenizer "
