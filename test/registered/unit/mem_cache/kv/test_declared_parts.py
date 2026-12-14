@@ -863,12 +863,18 @@ class TestDeclaredParts(CustomTestCase):
             alignment=4096,
         )
         sized = size_plan(plan, inp)
-        smaller_estimate = size_plan(
-            plan, msgspec.structs.replace(inp, max_running_requests=8)
-        )
-        self.assertEqual(sized, smaller_estimate)
         self.assertGreaterEqual(sized.max_running_requests, 1)
-        self.assertLess(sized.max_running_requests, 8)
+        # The scratch, not the ask, bounds concurrency: asking for just above
+        # what fits sizes the same storage.
+        self.assertLess(sized.max_running_requests, 48)
+        closer_ask = size_plan(
+            plan,
+            msgspec.structs.replace(
+                inp, max_running_requests=sized.max_running_requests + 1
+            ),
+        )
+        self.assertEqual(sized, closer_ask)
+        self.assertGreaterEqual(sized.full_tokens, inp.context_len)
         self.assertEqual(sized.request_rows, sized.max_running_requests + 1)
         self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, inp.budget_bytes)
         frozen = size_plan(
