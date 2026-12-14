@@ -398,8 +398,22 @@ class GroupedW4A8Linear(nn.Module):
         return self._unpacked_weight
 
     def forward(self, x: Tensor, routing, *, gather: bool = False) -> Tensor:
-        from sglang.kernels.ops.moe.vidu_s3_moe import grouped_w4a8_linear
+        from sglang.kernels.ops.moe.vidu_s3_moe import (
+            grouped_w4a8_linear,
+            try_grouped_fc2_tp2_sm90,
+        )
 
+        if self.slices == 2 and self.in_features == 512 and not gather:
+            output = try_grouped_fc2_tp2_sm90(
+                x,
+                self.weight,
+                self.group_scale,
+                self.channel_scale,
+                self.inv_smooth,
+                routing,
+            )
+            if output is not None:
+                return output
         if self.slices > 1:
             out = None
             for i, part in enumerate(x.split(self.in_features, dim=-1)):

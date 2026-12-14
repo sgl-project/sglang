@@ -502,3 +502,14 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="moe.vidu_s3_grouped_fc2_tp2_sm90",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.vidu_s3_moe:try_grouped_fc2_tp2_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

@@ -167,10 +167,18 @@ def quantize_expert_rows(
     PADDED_K: tl.constexpr,
     GATHER: tl.constexpr,
     BLOCK: tl.constexpr,
+    TP2_EXPERTS: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
-    source = tl.load(TOKEN_INDICES + row) if GATHER else row
     expert = tl.load(EXPERT_INDICES + row)
+    if TP2_EXPERTS:
+        # FC2 input is already routed. Quantize each half independently and
+        # keep the two halves adjacent for a single TMA activation descriptor.
+        tl.static_assert(not GATHER)
+        part = tl.program_id(1)
+        expert += part * TP2_EXPERTS
+        row = row * 2 + part
+    source = tl.load(TOKEN_INDICES + row) if GATHER else row
     columns = tl.arange(0, BLOCK)
     values = tl.load(X + source.to(tl.int64) * K + columns, columns < K, other=0).to(
         tl.float32
@@ -186,6 +194,31 @@ def quantize_expert_rows(
         QUANTIZED + row.to(tl.int64) * PADDED_K + columns, quantized, columns < PADDED_K
     )
     tl.store(ROW_SCALE + row, scale)
+
+
+@triton.jit
+def _expert_tile(
+    tile,
+    ROW_OFFSETS,
+    TILE_OFFSETS,
+    EXPERTS: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    BM: tl.constexpr,
+):
+    # Upper bound handles empty experts whose adjacent offsets are equal.
+    lower = 0
+    upper = EXPERTS
+    for _ in tl.static_range(SEARCH_STEPS):
+        middle = (lower + upper) // 2
+        go_right = tl.load(TILE_OFFSETS + middle) <= tile
+        lower = tl.where(go_right, middle, lower)
+        upper = tl.where(go_right, upper, middle)
+    expert = lower
+    first_tile = tl.load(TILE_OFFSETS + expert)
+    first_row = tl.load(ROW_OFFSETS + expert)
+    last_row = tl.load(ROW_OFFSETS + expert + 1)
+    row0 = first_row + (tile - first_tile) * BM
+    return expert, row0, last_row
 
 
 @triton.jit
@@ -209,19 +242,11 @@ def grouped_matmul(
 ):
     tile = tl.program_id(1 if BLOCK_M == 64 else 0)
     if tile < tl.load(TILE_OFFSETS + EXPERTS):
-        # Upper bound handles empty experts whose adjacent offsets are equal.
-        lower = 0
-        upper = EXPERTS
-        for _ in tl.static_range(SEARCH_STEPS):
-            middle = (lower + upper) // 2
-            go_right = tl.load(TILE_OFFSETS + middle) <= tile
-            lower = tl.where(go_right, middle, lower)
-            upper = tl.where(go_right, upper, middle)
-        expert = lower.to(tl.int64)
-        local_tile = tile - tl.load(TILE_OFFSETS + expert)
-        first_row = tl.load(ROW_OFFSETS + expert)
-        last_row = tl.load(ROW_OFFSETS + expert + 1)
-        rows = first_row + local_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+        expert, row0, last_row = _expert_tile(
+            tile, ROW_OFFSETS, TILE_OFFSETS, EXPERTS, SEARCH_STEPS, BLOCK_M
+        )
+        expert = expert.to(tl.int64)
+        rows = row0 + tl.arange(0, BLOCK_M)
         columns = tl.program_id(0 if BLOCK_M == 64 else 1) * BLOCK_N + tl.arange(
             0, BLOCK_N
         )
@@ -283,18 +308,9 @@ def grouped_matmul_unpacked_tma(
         return
     col0 = tl.program_id(0) * BN
 
-    lower = 0
-    upper = EXPERTS
-    for _ in tl.static_range(SEARCH_STEPS):
-        middle = (lower + upper) // 2
-        go_right = tl.load(TILE_OFFSETS + middle) <= tile
-        lower = tl.where(go_right, middle, lower)
-        upper = tl.where(go_right, upper, middle)
-    expert = lower
-    first_tile = tl.load(TILE_OFFSETS + expert)
-    first_row = tl.load(ROW_OFFSETS + expert)
-    last_row = tl.load(ROW_OFFSETS + expert + 1)
-    row0 = first_row + (tile - first_tile) * BM
+    expert, row0, last_row = _expert_tile(
+        tile, ROW_OFFSETS, TILE_OFFSETS, EXPERTS, SEARCH_STEPS, BM
+    )
     if row0 >= last_row:
         return
 
@@ -343,28 +359,166 @@ def grouped_matmul_unpacked_tma(
     )
 
 
+@triton.jit
+def _grouped_fc2_tp2_sm90(
+    a_desc,
+    ROW_SCALE,
+    WEIGHT,
+    GROUP_SCALE,
+    CHANNEL_SCALE,
+    OUTPUT,
+    ROW_OFFSETS,
+    TILE_OFFSETS,
+    EXPERTS: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Fuse two row-parallel W4A8 products without materializing either partial."""
+    tile = tl.program_id(1)
+    if tile >= tl.load(TILE_OFFSETS + EXPERTS):
+        return
+    expert, row0, last_row = _expert_tile(
+        tile, ROW_OFFSETS, TILE_OFFSETS, EXPERTS, SEARCH_STEPS, BM
+    )
+    rows = row0.to(tl.int64) + tl.arange(0, BM)
+    columns = tl.program_id(0) * BN + tl.arange(0, BN)
+    result = tl.zeros((BM, BN), tl.float32)
+    for part in tl.static_range(2):
+        base = (part * EXPERTS + expert) * N
+        acc = tl.zeros((BM, BN), tl.int32)
+        for start in tl.range(0, K, BK):
+            a = a_desc.load([row0, part * K + start])
+            b = load_w4a8_tile(
+                WEIGHT + base * (K // 2),
+                GROUP_SCALE + base * (K // 16),
+                columns,
+                start + tl.arange(0, BK),
+                N,
+                K,
+                BK,
+            )
+            acc = add_w4a8_tile(a, b, acc, False)
+        rs = tl.load(ROW_SCALE + rows * 2 + part, rows < last_row, other=0.0)
+        cs = tl.load(CHANNEL_SCALE + base + columns)
+        partial = (acc.to(tl.float32) * rs[:, None]) * cs[None, :]
+        # Match the BF16 store of each export rank before the FP32 sum.
+        result += partial.to(tl.bfloat16).to(tl.float32)
+    tl.store(
+        OUTPUT + rows[:, None] * N + columns[None, :], result, rows[:, None] < last_row
+    )
+
+
+def try_grouped_fc2_tp2_sm90(
+    x: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+    routing: ExpertRouting,
+) -> Tensor | None:
+    """Vidu Pro FC2 on Hopper. Return None to use the per-slice implementation."""
+    experts, n, k = 256, 4096, 512
+    if (
+        not x.is_cuda
+        or torch.version.hip is not None
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.shape[1] != 2 * k
+        or not x.is_contiguous()
+        or not x.shape[0]
+        or torch.compiler.is_compiling()
+        or torch.cuda.get_device_capability(x.device) != (9, 0)
+        or routing.reverse_indices.ndim != 2
+        or routing.reverse_indices.numel() != x.shape[0]
+    ):
+        return None
+    rows = x.shape[0]
+    tokens, top_k = routing.reverse_indices.shape
+    for tensor, shape, dtype in (
+        (weight, (2, experts, n, k // 2), torch.uint8),
+        (group_scale, (2, experts, n, k // 16), torch.uint8),
+        (channel_scale, (2, experts, n), torch.float32),
+        (inv_smooth, (2, experts, k), torch.float32),
+        (routing.token_indices, (rows,), torch.int32),
+        (routing.expert_indices, (rows,), torch.int32),
+        (routing.reverse_indices, (tokens, top_k), torch.int32),
+        (routing.row_offsets, (experts + 1,), torch.int32),
+        (routing.tile_offsets, (experts + 1,), torch.int32),
+    ):
+        if (
+            tensor.shape != shape
+            or tensor.dtype != dtype
+            or tensor.device != x.device
+            or not tensor.is_contiguous()
+        ):
+            return None
+
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    bm = expert_tile_rows(rows, experts)
+    bn = bk = 128
+    row_tiles = min(rows, triton.cdiv(rows, bm) + experts - 1)
+    with torch.cuda.device(x.device):
+        quantized, scales = quantize_grouped_rows(
+            x, inv_smooth, routing, k, gather=False, tp2_experts=experts
+        )
+        output = x.new_empty((rows, n))
+        a_desc = TensorDescriptor.from_tensor(quantized, [bm, bk])
+        _grouped_fc2_tp2_sm90[(n // bn, row_tiles)](
+            a_desc,
+            scales,
+            weight,
+            group_scale,
+            channel_scale,
+            output,
+            routing.row_offsets,
+            routing.tile_offsets,
+            experts,
+            n,
+            k,
+            experts.bit_length(),
+            bm,
+            bn,
+            bk,
+            num_stages=2,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return output
+
+
 def quantize_grouped_rows(
     x: Tensor,
     inv_smooth: Tensor,
     routing: ExpertRouting,
     padded_k: int,
     gather: bool,
+    *,
+    tp2_experts: int = 0,
 ) -> tuple[Tensor, Tensor]:
     rows = routing.token_indices.numel()
-    quantized = torch.empty((rows, padded_k), device=x.device, dtype=torch.int8)
-    row_scale = torch.empty(rows, device=x.device, dtype=torch.float32)
+    slices = 2 if tp2_experts else 1
+    quantized = torch.empty(
+        (rows, slices * padded_k), device=x.device, dtype=torch.int8
+    )
+    row_scale = torch.empty(rows * slices, device=x.device, dtype=torch.float32)
     block = triton.next_power_of_2(padded_k)
-    quantize_expert_rows[(rows,)](
+    quantize_expert_rows[(rows, slices)](
         x,
         routing.token_indices,
         routing.expert_indices,
         inv_smooth,
         quantized,
         row_scale,
-        x.shape[-1],
+        x.shape[-1] // slices,
         padded_k,
         gather,
         block,
+        TP2_EXPERTS=tp2_experts,
         num_warps=8 if block >= 8192 else 4,
         enable_fp_fusion=False,
     )

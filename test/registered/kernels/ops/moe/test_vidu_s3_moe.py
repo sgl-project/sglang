@@ -5,7 +5,11 @@ import torch
 
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight, w4a8_linear
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
-from sglang.kernels.ops.moe.vidu_s3_moe import dispatch, grouped_w4a8_linear
+from sglang.kernels.ops.moe.vidu_s3_moe import (
+    dispatch,
+    grouped_w4a8_linear,
+    try_grouped_fc2_tp2_sm90,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -13,6 +17,53 @@ register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-la
 
 
 class TestViduS3MoE(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "Native Vidu TP2 FC2 requires Hopper",
+    )
+    def test_tp2_fc2_matches_separately_rounded_slices(self):
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
+            GroupedW4A8Linear,
+        )
+
+        with torch.device("cuda"):
+            layer = GroupedW4A8Linear(256, 512, 4096, slices=2)
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        layer.weight.random_(0, 256, generator=gen)
+        layer.group_scale.random_(1, 12, generator=gen)
+        layer.channel_scale.uniform_(0.001, 0.01, generator=gen)
+        layer.inv_smooth.uniform_(0.5, 1.5, generator=gen)
+        weights = (
+            layer.weight,
+            layer.group_scale,
+            layer.channel_scale,
+            layer.inv_smooth,
+        )
+        # Hit all three dispatch tile sizes with empty experts, partial tiles
+        # and a hot last expert. Inactive routes occupy padding in expert zero.
+        for tokens in (37, 513, 1537):
+            with self.subTest(tokens=tokens):
+                ids = torch.randint(1, 128, (tokens, 8), device="cuda", generator=gen)
+                ids[:, 0] = 255
+                ids[0, 1] = -1
+                routing = dispatch(ids, 256)
+                x = torch.randn(
+                    tokens * 8, 1024, device="cuda", dtype=torch.bfloat16, generator=gen
+                )
+                x[0].zero_()
+                x[:, 512:] *= 16
+                partials = [
+                    grouped_w4a8_linear(part, *(w[i] for w in weights), routing)
+                    for i, part in enumerate(x.chunk(2, dim=1))
+                ]
+                expected = (partials[0].float() + partials[1].float()).bfloat16()
+                actual = try_grouped_fc2_tp2_sm90(x, *weights, routing)
+                self.assertIsNotNone(actual)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        for unsupported in (x[:0], x[:, ::2], x.half()):
+            self.assertIsNone(try_grouped_fc2_tp2_sm90(unsupported, *weights, routing))
+
     def test_dispatch_masks_inactive_routes(self):
         # The second token has no active expert. Large int64 IDs must not wrap
         # into a valid expert before the range check.
