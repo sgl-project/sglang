@@ -2447,7 +2447,7 @@ def _hc_mix_reduce_sinkhorn_kernel(
     NUM_SLICES: tl.constexpr,
     ITERS: tl.constexpr,
     EPS: tl.constexpr,
-    part_mix_residual_ptr=None,
+    part_mix_residual_ptr,
 ):
     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
     row = tl.program_id(0)
@@ -2584,6 +2584,7 @@ def hc_mix_stats_sinkhorn(
         NUM_SLICES=num_slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb
@@ -2733,6 +2734,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         NUM_SLICES=slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb
