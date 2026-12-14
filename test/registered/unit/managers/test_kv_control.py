@@ -44,6 +44,29 @@ class TestKVControl(CustomTestCase):
         config = rpc.ServiceConfig(namespace="ns", limits=limits)
         self.service = rpc.KVControlService(self.cache, config, clock=self.clock)
 
+    def test_release_fences_and_token_bounds(self):
+        leases = self.service._protection
+        leases.max_records = 1
+        ref = Mock(context=self.service.control.context("caller"))
+        release = kv.Pin(
+            mode="release",
+            claim_id="c",
+            revision=2,
+            location=kv.PublicLocation(tier="gpu"),
+        )
+        update, claim = leases.apply(ref, release, None, None)
+        assert update.completed_steps == ("protection_released",)
+        assert claim.state == "released" and claim.remaining_ttl is None
+        other = msgspec.structs.replace(release, claim_id="d")
+        with pytest.raises(kv.ControlError, match="capacity"):
+            leases.apply(ref, other, None, None)
+        with pytest.raises(kv.ControlError, match="revision"):
+            leases.apply(ref, msgspec.structs.replace(release, revision=1), None, None)
+        self.clock.return_value += 11
+        leases.apply(ref, other, None, None)
+        with pytest.raises(kv.ControlError):
+            kv.validated({"namespace": "ns", "token_ids": [2**32]}, kv.TokensTarget)
+
     def test_atomic_preflight(self):
         for limits in (kv.Limits(max_actions=1), kv.Limits(max_active=1)):
             core = rpc.KVControl("engine", "ns", enabled=True, limits=limits)

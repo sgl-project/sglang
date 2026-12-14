@@ -42,7 +42,9 @@ PIN action payload is:
 ```
 
 Use a higher revision to renew or release a claim. Renew starts a fresh TTL;
-release omits it. The Engine rejects `priority` and
+release omits it. Both may omit the target. The Engine retains retired claim
+revisions for the message replay window and reserves a record per live claim
+so releases cannot exhaust the lease table. The Engine rejects `priority` and
 `required_protection: "eviction_priority"`.
 
 Use `query` to inspect a submitted message and `include_claim_id` to include

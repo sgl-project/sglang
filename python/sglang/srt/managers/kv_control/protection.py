@@ -20,11 +20,12 @@ class _Lease:
 
 
 class ProtectionLeases:
-    def __init__(self, *, clock, unpin, max_claims, max_records):
+    def __init__(self, *, clock, unpin, max_claims, max_records, retention_seconds):
         self.clock = clock
         self.unpin = unpin
         self.max_claims = max_claims
         self.max_records = max_records
+        self.retention = retention_seconds
         self.retired: OrderedDict[tuple[str, str], _Lease] = OrderedDict()
         self.active: dict[tuple[str, str], _Lease] = {}
         self.next_deadline: float | None = None
@@ -52,9 +53,13 @@ class ProtectionLeases:
         self._remember(key, lease)
 
     def _remember(self, key, lease):
+        lease.deadline = self.clock() + self.retention
         self.retired[key] = lease
         self.retired.move_to_end(key)
-        if len(self.retired) > self.max_records:
+
+    def _prune(self):
+        now = self.clock()
+        while self.retired and next(iter(self.retired.values())).deadline <= now:
             self.retired.popitem(last=False)
 
     def progress(self):
@@ -75,6 +80,7 @@ class ProtectionLeases:
         self._schedule()
 
     def get(self, *, caller_id, claim_id):
+        self._prune()
         lease = self.active.get((caller_id, claim_id)) or self.retired.get(
             (caller_id, claim_id)
         )
@@ -83,16 +89,20 @@ class ProtectionLeases:
         return msgspec.structs.replace(
             lease.state,
             remaining_ttl=max(0, lease.deadline - self.clock())
-            if lease.deadline is not None
+            if lease.state.state == "active"
             else None,
         )
 
     def apply(self, ref, payload, prepare, pin):
         context = ref.context
         key = context.caller_id, payload.claim_id
+        self._prune()
         old = self.active.get(key) or self.retired.get(key)
         if old is not None and old.state.revision >= payload.revision:
             raise ControlError("stale_revision", "PIN revision must increase")
+        # Reserve room for each future release. Never evict a live revision fence.
+        if old is None and len(self.active) + len(self.retired) >= self.max_records:
+            raise ControlError("capacity", "PIN replay capacity exhausted")
         if payload.mode == "acquire":
             if old is not None:
                 raise ControlError(
@@ -150,6 +160,10 @@ class ProtectionLeases:
         return ExecutionUpdate(
             status=Status.COMPLETED,
             quiescent=True,
-            completed_steps=("protection_active",) if claim.state == "active" else (),
+            completed_steps=(
+                "protection_released"
+                if payload.mode == "release"
+                else "protection_active",
+            ),
             target_outcomes=claim.actual_scope,
         ), claim

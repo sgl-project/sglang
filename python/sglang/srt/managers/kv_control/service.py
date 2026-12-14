@@ -313,6 +313,7 @@ class KVControlService:
             unpin=unpin,
             max_claims=self.config.protection_limits.max_claims,
             max_records=self.config.protection_limits.max_records,
+            retention_seconds=self.config.limits.retention_seconds,
         )
         if factory is None:
             return executor

@@ -16,6 +16,7 @@ MAX_SCOPE_TOKENS = 65536
 ACTION_VERSION = "1.0"
 MAX_INTEGER = (1 << 53) - 1
 Identifier: TypeAlias = Annotated[str, msgspec.Meta(min_length=1, max_length=256)]
+TokenId: TypeAlias = Annotated[int, msgspec.Meta(ge=0, le=(1 << 32) - 1)]
 Position: TypeAlias = Annotated[int, msgspec.Meta(ge=0, le=MAX_INTEGER)]
 Priority: TypeAlias = Annotated[int, msgspec.Meta(ge=-(1 << 31), le=(1 << 31) - 1)]
 Seconds: TypeAlias = Annotated[float, msgspec.Meta(gt=0, le=86400 * 365)]
@@ -92,7 +93,7 @@ def cache_compatibility(target) -> CacheCompatibility:
 class TokensTarget(CacheCompatibility, tag="tokens", tag_field="kind", kw_only=True):
     namespace: Identifier
     token_ids: Annotated[
-        tuple[Position, ...], msgspec.Meta(min_length=1, max_length=MAX_SCOPE_TOKENS)
+        tuple[TokenId, ...], msgspec.Meta(min_length=1, max_length=MAX_SCOPE_TOKENS)
     ]
     start_token: Position = 0
     end_token: Position | None = None
@@ -148,7 +149,6 @@ class Location(Value, omit_defaults=True):
 # Event hashes are signed i64 decimal strings, never JSON numbers or storage keys.
 HASH_SCHEME = "sglang.sha256.u32le.i64.v1"
 RESULT_VERSION = "1.0"
-TokenId: TypeAlias = Annotated[int, msgspec.Meta(ge=0, le=(1 << 32) - 1)]
 
 
 class PrefixCompatibility(Value):
@@ -194,9 +194,9 @@ class Prefetch(Value):
     timeout_ms: Annotated[int, msgspec.Meta(ge=1, le=86400000)] | None = None
 
 
-class Pin(Value):
+class Pin(Value, kw_only=True):
     mode: Literal["acquire", "renew", "release"]
-    target: PublicTarget
+    target: PublicTarget | None = None
     location: PublicLocation
     claim_id: Identifier
     revision: Position
@@ -424,6 +424,9 @@ def parse_action(action: KvHintAction) -> Payload:
     if schema is None or action.action_version != ACTION_VERSION:
         raise ControlError("unsupported", "Unsupported native action or action version")
     payload = validated(action.payload, schema)
-    validate_target(payload.target)
+    if payload.target is not None:
+        validate_target(payload.target)
+    elif not isinstance(payload, Pin) or payload.mode == "acquire":
+        raise ControlError("invalid_payload", "Missing action target")
     validate_public(payload)
     return payload
