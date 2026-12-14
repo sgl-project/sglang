@@ -6,6 +6,7 @@ result processing must read only those host copies, so that decode receives the
 same draft rows as with the synchronous copies.
 """
 
+import itertools
 import unittest
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -27,6 +28,7 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import MetadataBuffers  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod  # noqa: E402
 from sglang.srt.managers import utils as managers_utils  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
@@ -35,7 +37,10 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     KeyedReqList,
     ListKind,
 )
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
+from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
+    PPBatchMetadata,
+    SchedulerPPMixin,
+)
 from sglang.srt.managers.utils import (  # noqa: E402
     GenerationBatchResult,
     PrefillDraftHostRows,
@@ -44,6 +49,7 @@ from sglang.srt.managers.utils import (  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.speculative.eagle_info import EagleDraftInput  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -82,9 +88,19 @@ def _output_recv_ops(*, async_d2h):
     scheduler._pp_prefill_result_async_d2h = async_d2h
     scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
     scheduler.pp_comm_stream_ctx = nullcontext()
-    scheduler.schedule_stream = None
+    scheduler.schedule_stream = object()
+    recv_event = object()
+
+    def wait_stream(stream):
+        assert stream is scheduler.schedule_stream
+        ops.append("wait for scheduler stream")
+
+    def wait_event(event):
+        assert event is recv_event
+        ops.append("wait for output receive")
+
     scheduler.copy_stream = SimpleNamespace(
-        wait_stream=lambda stream: None, wait_event=lambda event: None
+        wait_stream=wait_stream, wait_event=wait_event
     )
 
     @contextmanager
@@ -107,7 +123,7 @@ def _output_recv_ops(*, async_d2h):
     scheduler._pp_prep_batch_result = prep
     scheduler._pp_result_done_event = done_event
     scheduler._pp_send_output_to_next_stage = lambda *args: []
-    scheduler._pp_recv_dict_from_prev_stage = lambda: ({}, None)
+    scheduler._pp_recv_dict_from_prev_stage = lambda: ({}, recv_event)
     target = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         reqs=[object()],
@@ -124,17 +140,24 @@ def _output_recv_ops(*, async_d2h):
         published_topology(role="scheduler", ranks={"world_rank": 1}, pp_size=3),
     ):
         scheduler._pp_send_recv_and_preprocess_output_tensors(
-            0, 1, [None, target], [None, None], deque(), None
+            0,
+            1,
+            [None, target],
+            [None, PPBatchMetadata(can_run_cuda_graph=False)],
+            deque(),
+            None,
         )
     return ops
 
 
 class TestResultEventCoversHostCopies(CustomTestCase):
-    def test_host_copies_precede_the_result_event_on_the_copy_stream(self):
+    def test_host_copies_follow_the_receive_and_precede_the_result_event(self):
         self.assertEqual(
             _output_recv_ops(async_d2h=True),
             [
                 "enter copy stream",
+                "wait for scheduler stream",
+                "wait for output receive",
                 "prep result",
                 "host copies",
                 "record result event",
@@ -144,6 +167,31 @@ class TestResultEventCoversHostCopies(CustomTestCase):
 
     def test_flag_off_takes_no_host_copies(self):
         self.assertNotIn("host copies", _output_recv_ops(async_d2h=False))
+
+
+class TestHostCopiesGate(CustomTestCase):
+    def _engaged(self, mode, pp_size, device, enabled):
+        scheduler = SchedulerPPMixin()
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+        scheduler.device = device
+        scheduler.token_to_kv_pool_allocator = None
+        with (
+            envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.override(enabled),
+            published_topology(
+                role="scheduler", pp_size=pp_size, disaggregation_mode=mode
+            ),
+        ):
+            scheduler.init_pp_loop_state()
+        return scheduler._pp_prefill_result_async_d2h
+
+    def test_only_pd_prefill_with_pp_on_cuda_takes_host_copies(self):
+        combos = itertools.product(
+            ("prefill", "decode", "null"), (1, 2), ("cuda", "cpu"), (True, False)
+        )
+        self.assertEqual(
+            {combo for combo in combos if self._engaged(*combo)},
+            {("prefill", 2, "cuda", True)},
+        )
 
 
 class TestCopyPPPrefillResultToHost(CustomTestCase):
@@ -187,10 +235,12 @@ class TestCopyPPPrefillResultToHost(CustomTestCase):
                 self.assertIsInstance(host, PrefillDraftHostRows)
                 self.assertIsNot(result.next_token_ids, ids)
                 self.assertTrue(torch.equal(result.next_token_ids, ids))
-                for name in ("hidden_states", "topk_p", "topk_index"):
-                    self.assertTrue(
-                        torch.equal(getattr(host, name), getattr(rows, name))
-                    )
+                for got, want in (
+                    (host.hidden_states, rows.hidden_states),
+                    (host.topk_p, rows.topk_p),
+                    (host.topk_index, rows.topk_index),
+                ):
+                    self.assertTrue(torch.equal(got, want))
                 if dsa:
                     self.assertTrue(
                         torch.equal(host.dsa_topk_indices, rows.dsa_topk_indices)
@@ -287,14 +337,12 @@ class TestPrefillResultReadsHostRows(CustomTestCase):
 
                 for ref, req in zip(ref_reqs, reqs):
                     self.assertEqual(req.output_ids, ref.output_ids)
-                    for name in (
-                        "hidden_states_tensor",
-                        "output_topk_p",
-                        "output_topk_index",
+                    for got, want in (
+                        (req.hidden_states_tensor, ref.hidden_states_tensor),
+                        (req.output_topk_p, ref.output_topk_p),
+                        (req.output_topk_index, ref.output_topk_index),
                     ):
-                        self.assertTrue(
-                            torch.equal(getattr(req, name), getattr(ref, name)), name
-                        )
+                        self.assertTrue(torch.equal(got, want))
                     if dsa:
                         self.assertTrue(
                             torch.equal(
@@ -304,16 +352,14 @@ class TestPrefillResultReadsHostRows(CustomTestCase):
                         )
                     else:
                         self.assertIsNone(req.output_dsa_topk_indices)
-                for name in (
-                    "output_ids",
-                    "output_topk_p",
-                    "output_topk_index",
-                    "output_hidden_states",
-                    "output_dsa_topk_indices",
+                for got, want in (
+                    (buf.output_ids, ref_buf.output_ids),
+                    (buf.output_topk_p, ref_buf.output_topk_p),
+                    (buf.output_topk_index, ref_buf.output_topk_index),
+                    (buf.output_hidden_states, ref_buf.output_hidden_states),
+                    (buf.output_dsa_topk_indices, ref_buf.output_dsa_topk_indices),
                 ):
-                    self.assertTrue(
-                        torch.equal(getattr(buf, name), getattr(ref_buf, name)), name
-                    )
+                    self.assertTrue(torch.equal(got, want))
 
 
 if __name__ == "__main__":

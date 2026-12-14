@@ -530,12 +530,9 @@ def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
     on the current stream; an event recorded after them on that stream retires them."""
     from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    if torch.is_tensor(result.next_token_ids):
-        result.next_token_ids = _async_d2h(result.next_token_ids)
+    result.next_token_ids = _async_d2h(result.next_token_ids)
     draft_input = result.next_draft_input
     if not isinstance(draft_input, EagleDraftInput):
-        return
-    if draft_input.hidden_states is None:
         return
     result.prefill_draft_host = PrefillDraftHostRows(
         hidden_states=_async_d2h(draft_input.hidden_states),
