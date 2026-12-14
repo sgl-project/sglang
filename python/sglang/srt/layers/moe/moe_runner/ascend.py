@@ -215,17 +215,7 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
-            isinstance(kernel, _NPUBlockFp8MoEKernel)
-            and config.swiglu_limit is not None
-            and config.swiglu_limit > 0
-        ):
-            self.activation = NPUSwigluWithLimit(config.swiglu_limit)
-        elif (
-            isinstance(kernel, NPUUnquantMoEMethod)
-            and config.activation == "silu"
-            and config.is_gated
-            and config.gemm1_alpha is None
-            and config.gemm1_clamp_limit is None
+            isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):
