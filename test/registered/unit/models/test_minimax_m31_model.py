@@ -9,9 +9,12 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_draft_kv_tail_ring
 from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
@@ -22,7 +25,10 @@ from sglang.srt.models.minimax_m3 import (
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.srt.models.minimax_vl_common import MiniMaxVLVisionModel
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, override_platform
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -521,6 +527,29 @@ class TestMiniMaxVLDataParallelEncoder(CustomTestCase):
 
         self.assertEqual(gather.input.shape, (1, 4))
         self.assertEqual(gather.input.device, torch.device("meta"))
+
+
+class TestMiniMaxM31DraftKVTailRing(CustomTestCase):
+    def test_launch_check_reads_the_normalized_draft_config(self):
+        # The released layout keeps the draft's layer types in
+        # text_config.dflash_config only; the draft worker normalizes it.
+        self.assertIsNone(get_dflash_layer_types(draft_config()))
+        args = ServerArgs(
+            model_path="dummy",
+            speculative_algorithm="DSPARK",
+            speculative_draft_model_path="draft",
+            speculative_num_draft_tokens=8,
+            attention_backend="trtllm_mha",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with (
+            envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.override(True),
+            patch("sglang.srt.hf_transformers.get_config", return_value=draft_config()),
+            patch.object(current_platform, "is_cuda", return_value=True),
+        ):
+            _resolve_dspark_draft_kv_tail_ring(args)
+        self.assertTrue(resolution_result(args, "speculative_dflash_draft_kv_ring"))
 
 
 if __name__ == "__main__":

@@ -2380,6 +2380,15 @@ class SchedulerDisaggregationPrefillMixin:
                 ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
                 if ring is None:
                     return None
+                if getattr(ring, "sends_target_rows", False):
+                    # DSpark tail ring: the last draft window lives at the
+                    # target's own slots of the per-token draft pool.
+                    rows = ring.target_rows(
+                        self.req_to_token_pool.req_to_token,
+                        int(req.kv.req_pool_idx),
+                        seq_len,
+                    )
+                    return _DeviceRows(rows) if host_indices else rows.cpu().numpy()
                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
 
             def _corrector_ring_payload():
