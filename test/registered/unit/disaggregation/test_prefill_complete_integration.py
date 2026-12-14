@@ -12,11 +12,13 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
+    check_deferred_allocation_state_types,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -97,6 +99,60 @@ class _BroadcastGroup:
         if obj is not None:
             self.obj = obj
         return self.obj
+
+
+class TestDeferredAllocationStateTypes(CustomTestCase):
+    def test_only_states_addressed_by_kv_rows_are_accepted(self):
+        for accepted in (
+            [],
+            [StateType.DSA],
+            [StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV],
+            [StateType.MINIMAX_DENSE_KV],
+        ):
+            with self.subTest(accepted=accepted):
+                check_deferred_allocation_state_types(accepted)
+        for rejected in (
+            StateType.DSA_TAIL,
+            StateType.MAMBA,
+            StateType.SWA,
+            StateType.SWA_RING,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+            StateType.DSV4_REQUEST_STATE,
+        ):
+            with self.subTest(rejected=rejected):
+                with self.assertRaisesRegex(ValueError, rejected.value):
+                    check_deferred_allocation_state_types(
+                        [StateType.MINIMAX_INDEX_K, rejected]
+                    )
+
+    def test_dense_only_minimax_stage_is_refused_under_pipeline_prefill(self):
+        dense_only = [StateType.MINIMAX_DENSE_KV]
+        mixed = [StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV]
+        # A single-stage worker (any decode worker, or prefill without PP)
+        # pairs with a peer holding the same list.
+        check_deferred_allocation_state_types(dense_only)
+        check_deferred_allocation_state_types(dense_only, prefill_pp_size=1)
+        for pp_size in (1, 2, 4):
+            with self.subTest(mixed_pp_size=pp_size):
+                check_deferred_allocation_state_types(mixed, prefill_pp_size=pp_size)
+                check_deferred_allocation_state_types(
+                    [StateType.MINIMAX_INDEX_K], prefill_pp_size=pp_size
+                )
+                check_deferred_allocation_state_types([], prefill_pp_size=pp_size)
+        for pp_size in (2, 4):
+            with self.subTest(dense_only_pp_size=pp_size):
+                with self.assertRaisesRegex(
+                    ValueError, "holds only dense MiniMax layers.*sparse layer"
+                ):
+                    check_deferred_allocation_state_types(
+                        dense_only, prefill_pp_size=pp_size
+                    )
+        # An unsupported state is still the error reported first.
+        with self.assertRaisesRegex(ValueError, StateType.MAMBA.value):
+            check_deferred_allocation_state_types(
+                [StateType.MINIMAX_DENSE_KV, StateType.MAMBA], prefill_pp_size=2
+            )
 
 
 class TestAllocationIntegration(CustomTestCase):
