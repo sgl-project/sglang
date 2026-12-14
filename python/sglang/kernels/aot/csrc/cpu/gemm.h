@@ -44,6 +44,16 @@ inline bool can_use_brgemm<at::Float8_e4m3fn>(int M) {
   return M > 4;
 }
 
+// int4 W4A8: largest M handled by the VNNI small-M kernel; larger M uses AMX. Shared by dense GEMM and MoE.
+#ifndef INT4_SMALL_M_MAX
+#define INT4_SMALL_M_MAX 16
+#endif
+constexpr int64_t kInt4SmallMMax = INT4_SMALL_M_MAX;
+
+inline bool int4_w4a8_use_brgemm(int64_t M) {
+  return M > kInt4SmallMMax && can_use_brgemm<int8_t>(M);
+}
+
 // work around compiler internal error
 #define BLOCK_K 128  // 4 * TILE_K
 

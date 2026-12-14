@@ -509,7 +509,7 @@ class TestFusedExperts:
         atol = rtol = precision[torch_output.dtype]
         torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
 
-    @pytest.mark.parametrize("M", [1, 6, 1024])
+    @pytest.mark.parametrize("M", [1, 6, 24, 1024])
     @pytest.mark.parametrize("N", [512])
     @pytest.mark.parametrize("K", [256])
     @pytest.mark.parametrize("E", [8])

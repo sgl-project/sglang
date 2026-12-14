@@ -77,7 +77,7 @@ void fused_experts_int4_w4a8_kernel_impl(
       const float* __restrict__ Bs = w1s + expert_id * num_groups * (2 * N);
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
-      const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+      const bool use_brgemm = int4_w4a8_use_brgemm(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
       int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
@@ -184,7 +184,7 @@ void fused_experts_int4_w4a8_kernel_impl(
     loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
-      const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+      const bool use_brgemm = int4_w4a8_use_brgemm(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
 

@@ -78,13 +78,9 @@ void _dequant_and_accum(
   }
 }
 
-// Largest M handled by the VNNI small-M kernel (processed kSmallMChunk rows at a time); larger M uses AMX.
-#ifndef INT4_SMALL_M_MAX
-#define INT4_SMALL_M_MAX 16
-#endif
-constexpr int64_t kSmallMMax = INT4_SMALL_M_MAX;
+// The VNNI small-M kernel handles M <= kInt4SmallMMax, kSmallMChunk rows at a time.
 constexpr int64_t kSmallMChunk = 8;  // rows per call, bounded by the zmm register budget
-static_assert(kSmallMMax % kSmallMChunk == 0, "INT4_SMALL_M_MAX must be a multiple of kSmallMChunk");
+static_assert(kInt4SmallMMax % kSmallMChunk == 0, "INT4_SMALL_M_MAX must be a multiple of kSmallMChunk");
 
 template <int64_t M, int64_t N, int64_t ldb>
 void _dequant_gemm_accum_small_M(
@@ -257,7 +253,7 @@ void _da8w4_linear_impl(
     int64_t num_groups) {
   // weight + compensation shape = [Nc, Kc, BLOCK_N * _block_k / 2 + BLOCK_N * sizeof(int32_t)]
   // scales/qzeros shape = [Nc, G, BLOCK_N]
-  const bool use_brgemm = M > kSmallMMax && can_use_brgemm<int8_t>(M);
+  const bool use_brgemm = int4_w4a8_use_brgemm(M);
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
   const int64_t group_size = div_up(K, num_groups);
@@ -654,7 +650,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   // Fine-grained groups make the per-group int8 epilogue dominate; for them dequantizing to bf16 and running a
   // single AMX brgemm over K is faster (and more accurate). Small M uses the VNNI path. Only bf16 in/out is
   // supported here: fp16 inputs keep the int8-activation path.
-  constexpr int64_t kW4A16MinM = kSmallMMax + 1;
+  constexpr int64_t kW4A16MinM = kInt4SmallMMax + 1;
   constexpr int64_t kW4A16MaxGroupSize = 64;
   if (M_a >= kW4A16MinM && st == at::kBFloat16 && output_dtype == at::kBFloat16 && K_a / num_groups <= kW4A16MaxGroupSize &&
       can_use_brgemm<at::BFloat16>(M_a)) {
@@ -688,7 +684,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const int8_t* b_qzeros_ptr = weight_qzeros.data_ptr<int8_t>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
-  const bool use_brgemm = M_a > kSmallMMax && can_use_brgemm<int8_t>(M_a);
+  const bool use_brgemm = int4_w4a8_use_brgemm(M_a);
   const int64_t MB = div_up(M_a, BLOCK_M);
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
