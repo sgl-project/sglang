@@ -347,7 +347,7 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         req_to_token,
         row_stride,
         bs,
-        max(0, min(int(num_padding or 0), bs)),
+        clamped_pad,
         max_pages,
         ratio,
         full_page,

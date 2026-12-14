@@ -291,6 +291,154 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
         self.assertEqual([c[1]["num_padding"] for c in row_calls], [1, 1])
         self.assertNotIn("num_warps", row_calls[0][1])
 
+    def test_launch_draft_graph_metadata_triton_36_fused_npu(self):
+        from sglang.srt.layers.attention.qsa import graph_metadata as gm
+
+        fake_seq = MagicMock()
+        fake_seq.device = SimpleNamespace(type="npu", index=0)
+        req_to_token = MagicMock()
+        bufs = tuple(tuple(MagicMock() for _ in range(9)) for _ in range(3))
+        args = (bufs, req_to_token, 64, 16, 4, 64)
+
+        fused_calls = []
+
+        class _Kernel:
+            def __getitem__(self, grid):
+                def _call(*a, **kw):
+                    fused_calls.append((grid, a, kw))
+
+                return _call
+
+        with (
+            patch.object(gm.triton, "__version__", "3.6.0"),
+            patch.object(gm, "_qsa_draft_graph_metadata_kernel", _Kernel()),
+        ):
+            gm.launch_draft_graph_metadata(
+                args, fake_seq, MagicMock(), bs=4, num_padding=10
+            )
+
+        self.assertEqual(len(fused_calls), 1)
+        grid, call_args, call_kwargs = fused_calls[0]
+        self.assertEqual(grid, (4, 1, 3))
+        # num_padding is clamped to bs=4 (arg index 6).
+        self.assertEqual(call_args[6], 4)
+        self.assertNotIn("num_warps", call_kwargs)
+
+    def test_multistep_draft_out_graph_routes_npu_to_fused_launcher(self):
+        from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_mod
+        from sglang.srt.layers.attention.qsa import graph_metadata as gm
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        bs = 4
+        shared_req_to_token = MagicMock()
+        shared_req_to_token.stride.return_value = 64
+        shared_pool = object.__new__(QSATokenToKVPool)
+        shared_pool.qsa_compress_ratio = 4
+        shared_pool.qsa_compressed_page_size = 16
+
+        def _make_step_backend(req_to_token):
+            backend = qsa_mod.QwenSparseAttnBackend.__new__(
+                qsa_mod.QwenSparseAttnBackend
+            )
+            backend.req_to_token = req_to_token
+            backend.forward_metadata = None
+            page_table = MagicMock()
+            page_table.shape = (bs, 16)
+            seq_buf = MagicMock()
+            seq_buf.numel.return_value = bs
+            indexer = SimpleNamespace(
+                token_to_kv_pool=shared_pool,
+                graph_compressed_lengths=MagicMock(),
+                graph_write_locs=MagicMock(),
+                graph_compressed_page_table=page_table,
+                decode_logical_positions=MagicMock(),
+                pending_ring_slots=MagicMock(),
+                graph_ring_group_locs=MagicMock(),
+                graph_prefix_lengths=MagicMock(),
+            )
+            meta = SimpleNamespace(
+                sequence_lengths=seq_buf,
+                row_req_pool_indices=MagicMock(),
+                indexer_metadata=indexer,
+            )
+            backend._cuda_graph_metadata = {(ForwardMode.DECODE, bs): meta}
+            backend._replay_cuda_graph_metadata = MagicMock()
+            backend._replay_cuda_graph_metadata_gpu = MagicMock()
+            return backend, meta
+
+        b0, m0 = _make_step_backend(shared_req_to_token)
+        b1, m1 = _make_step_backend(shared_req_to_token)
+        draft_backend = qsa_mod.QwenSparseMultiStepDraftBackend.__new__(
+            qsa_mod.QwenSparseMultiStepDraftBackend
+        )
+        draft_backend.attn_backends = [b0, b1]
+        draft_backend._draft_graph_metadata_args = {}
+        draft_backend._make_step_forward_batch = MagicMock()
+
+        fake_seq = MagicMock()
+        fake_seq.is_cuda = False
+        fake_seq.device = SimpleNamespace(type="npu", index=0)
+        fb = SimpleNamespace(
+            batch_size=bs,
+            seq_lens=fake_seq,
+            seq_lens_cpu=None,
+            req_pool_indices=MagicMock(),
+            spec_info=None,
+            num_padding=1,
+        )
+
+        with (
+            patch.object(
+                gm,
+                "prepare_draft_graph_metadata",
+                wraps=gm.prepare_draft_graph_metadata,
+            ) as mock_prepare,
+            patch.object(gm, "launch_draft_graph_metadata") as mock_launch,
+        ):
+            draft_backend.init_forward_metadata_out_graph(fb, in_capture=False)
+            draft_backend.init_forward_metadata_out_graph(fb, in_capture=False)
+
+        # Prepared once and cached for bs, launched twice via fused draft launcher.
+        mock_prepare.assert_called_once()
+        self.assertEqual(mock_launch.call_count, 2)
+        launch_args = mock_launch.call_args.args
+        self.assertIs(launch_args[1], fake_seq)
+        self.assertIs(launch_args[2], fb.req_pool_indices)
+        self.assertEqual(launch_args[3], bs)
+        self.assertEqual(launch_args[4], 1)
+        self.assertIs(b0.forward_metadata, m0)
+        self.assertIs(b1.forward_metadata, m1)
+        draft_backend._make_step_forward_batch.assert_not_called()
+        b0._replay_cuda_graph_metadata.assert_not_called()
+        b1._replay_cuda_graph_metadata.assert_not_called()
+        b0._replay_cuda_graph_metadata_gpu.assert_not_called()
+        b1._replay_cuda_graph_metadata_gpu.assert_not_called()
+
+        # When step backends cannot share fused args (distinct req_to_token),
+        # NPU tensors still route to direct per-step GPU replay without host fallback.
+        b1.req_to_token = MagicMock()
+        draft_backend._draft_graph_metadata_args.clear()
+        b0.forward_metadata = None
+        b1.forward_metadata = None
+        with patch.object(gm, "launch_draft_graph_metadata") as mock_launch_fallback:
+            draft_backend.init_forward_metadata_out_graph(fb, in_capture=False)
+
+        mock_launch_fallback.assert_not_called()
+        b0._replay_cuda_graph_metadata_gpu.assert_called_once()
+        b1._replay_cuda_graph_metadata_gpu.assert_called_once()
+        self.assertEqual(
+            b0._replay_cuda_graph_metadata_gpu.call_args.kwargs["seq_offset"], 1
+        )
+        self.assertEqual(
+            b1._replay_cuda_graph_metadata_gpu.call_args.kwargs["seq_offset"], 2
+        )
+        self.assertIs(b0.forward_metadata, m0)
+        self.assertIs(b1.forward_metadata, m1)
+        draft_backend._make_step_forward_batch.assert_not_called()
+        b0._replay_cuda_graph_metadata.assert_not_called()
+        b1._replay_cuda_graph_metadata.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
