@@ -150,8 +150,7 @@ class WindowRetirement(msgspec.Struct, frozen=True):
     shares_prefixes: bool = True
     # Whether a prefill's previous chunk may still run when its next chunk
     # retires window rows (`launches_before_result`): retirement then waits for
-    # a prefill's second chunk and, without prefix sharing, retires a chunk
-    # behind (``prefill_retire_lag``).
+    # the second chunk and, without prefix sharing, lags a chunk behind.
     prefill_waits_for_result: bool = False
 
     def kept_bound(
@@ -659,10 +658,9 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     """When the scheduler retires a request's window rows
     (`ScheduleBatch.maybe_evict_swa`). Without prefix sharing, a loop that
     launches before the previous result retires a prefill's rows a chunk behind
-    its frontier; decode
-    retires once SGLANG_SWA_EVICTION_INTERVAL rows fell out of the window,
-    behind the processed length, while each step allocates ahead of it by the
-    decode-ahead (`get_decode_ahead`)."""
+    its frontier; decode retires once SGLANG_SWA_EVICTION_INTERVAL rows fell
+    out of the window, behind the processed length, while each step allocates
+    ahead of it by the decode-ahead (`get_decode_ahead`)."""
     from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
     from sglang.srt.runtime_context import get_schedule, get_spec
 
