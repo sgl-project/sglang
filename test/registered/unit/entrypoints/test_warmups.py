@@ -41,7 +41,6 @@ class _FakeTokenizerManager:
             context_length=context_len,
             chunked_prefill_size=4096,
             max_prefill_tokens=16384,
-            page_size=1,
             max_queued_requests=None,
         )
         self.tokenizer = SimpleNamespace(
@@ -188,14 +187,19 @@ def test_warmup_all_skips_grammar_probes_on_decode():
 
 @pytest.mark.parametrize("name", ["all", "prefill_shapes"])
 def test_warmups_respect_pd_prefill_bootstrap_ceiling(name):
-    # 16,512 KV tokens with 128-token pages -> max_req_input_len=16,506,
-    # while PrefillBootstrapQueue caps input at 16,256.
-    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16506)
-    tm.server_args.page_size = 128
+    # Two 8,256-token KV shards with 64-token pages: the bootstrap queue admits
+    # at most (16,512 - 2 * 64 - 3) // 64 * 64 = 16,320 tokens, which the
+    # scheduler advertises as max_req_input_len = 16,321.
+    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16321)
     asyncio.run(warmup_mod.execute_warmups("prefill", [name], tm))
-    lengths = [len(r.input_ids) for r in tm.requests if r.input_ids]
-    assert max(lengths) == 12288
-    assert all(length <= 16256 for length in lengths)
+    assert max(len(r.input_ids) for r in tm.requests) == 12288
+
+
+def test_warmup_all_keeps_short_probes_with_a_short_context():
+    # The context limit alone bounds the short probes, whatever the page size.
+    tm = _FakeTokenizerManager(context_len=256)
+    asyncio.run(warmup_mod.execute_warmups("prefill", ["all"], tm))
+    assert any(len(r.input_ids) == 32 for r in tm.requests)
 
 
 def test_warmup_all_avoids_concurrent_gather_when_max_queued_requests_is_one():
