@@ -22,7 +22,7 @@ set -u
 # Concurrent jobs on other runners may be using the shared cache. uv's cache
 # lock makes the prune wait for them (bounded by UV_LOCK_TIMEOUT; on timeout we
 # skip). It does not cover the per-runner caches install_sglang keeps next to
-# the shared root, so prune only this runner's own one, which no other job uses.
+# the shared root, so only this runner's own one is touched, below.
 if command -v uv >/dev/null 2>&1; then
     cache_dir="$(uv cache dir 2>/dev/null || echo "${HOME:-/root}/.cache/uv")"
     df_dir="$cache_dir"
@@ -34,15 +34,25 @@ if command -v uv >/dev/null 2>&1; then
     min_free_gb="${SGLANG_CI_UV_PRUNE_MIN_FREE_GB:-300}"
     if [ "${used:-0}" -ge 85 ] && [ "${avail_gb:-0}" -lt "$min_free_gb" ]; then
         echo "uv cache filesystem at ${used}% (${avail_gb} GB free) — pruning"
-        prune_dirs=("$cache_dir")
-        if [ -n "${RUNNER_NAME:-}" ] && [ -d "${cache_dir}-runners/${RUNNER_NAME}" ]; then
-            prune_dirs+=("${cache_dir}-runners/${RUNNER_NAME}")
+        UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-120}" UV_CACHE_DIR="$cache_dir" \
+            uv cache prune --ci >/dev/null 2>&1 \
+            || echo "uv cache prune skipped for $cache_dir (busy or failed)"
+        prune_runner_cache=1
+    fi
+    # This runner's own install cache: only this runner uses it and its job is
+    # over, so clear it outright. `prune --ci` keeps downloaded wheels, which
+    # pile up across dependency bumps. Also clear it when it outgrows
+    # SGLANG_CI_UV_RUNNER_CACHE_MAX_GB, so it stays bounded on hosts that never
+    # reach disk pressure.
+    runner_cache="${cache_dir}-runners/${RUNNER_NAME:-}"
+    if [ -n "${RUNNER_NAME:-}" ] && [ -d "$runner_cache" ]; then
+        runner_cache_gb="$(du -sxBG "$runner_cache" 2>/dev/null | cut -f1 | tr -dc '0-9')"
+        if [ "${prune_runner_cache:-0}" -eq 1 ] \
+            || [ "${runner_cache_gb:-0}" -gt "${SGLANG_CI_UV_RUNNER_CACHE_MAX_GB:-30}" ]; then
+            echo "Clearing this runner's uv cache ${runner_cache} (${runner_cache_gb} GB)"
+            UV_CACHE_DIR="$runner_cache" uv cache clean >/dev/null 2>&1 \
+                || rm -rf "$runner_cache"
         fi
-        for dir in "${prune_dirs[@]}"; do
-            UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-120}" UV_CACHE_DIR="$dir" \
-                uv cache prune --ci >/dev/null 2>&1 \
-                || echo "uv cache prune skipped for $dir (busy or failed)"
-        done
     fi
 fi
 
