@@ -13,8 +13,6 @@ import msgspec
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
-# Defined next to the SamplingParams check that keeps clients from sending it;
-# re-exported here for the speculative / overlap callers.
 from sglang.srt.sampling.sampling_params import (
     UNCOMMITTED_OUTPUT_IDS_KEY as UNCOMMITTED_OUTPUT_IDS_KEY,
 )
@@ -30,6 +28,8 @@ UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 # custom_params[UNCOMMITTED_OUTPUT_IDS_KEY] on each speculative verify row and
 # each overlap decode row: the tokens the queued results have yet to append to
 # req.output_ids, then a verify row's draft path.
+# The key is defined in sampling_params, next to the SamplingParams check that
+# keeps clients from sending it, and re-exported here for these callers.
 
 
 def _uncommitted_output_ids(params: Dict[str, Any]):

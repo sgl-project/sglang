@@ -25,8 +25,8 @@ from sglang.srt.sampling.sampling_params import (
     MAX_STOP_REGEX_COUNT,
     MAX_STOP_REGEX_LEN,
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
-    UNCOMMITTED_OUTPUT_IDS_KEY,
     TOP_K_ALL,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     SamplingParams,
     get_max_seq_length,
 )

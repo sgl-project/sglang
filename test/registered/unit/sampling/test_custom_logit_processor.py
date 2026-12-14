@@ -947,7 +947,11 @@ class TestUncommittedOutputIdsMalformed(CustomTestCase):
         req = SimpleNamespace(output_ids=array("q", [7, 8]))
         for value in (1, "ab", [1, "x"], {"a": 1}, [2**70]):
             self.assertEqual(
-                list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: value})),
+                list(
+                    output_ids_with_uncommitted(
+                        req, {UNCOMMITTED_OUTPUT_IDS_KEY: value}
+                    )
+                ),
                 [7, 8],
             )
         self.assertEqual(
