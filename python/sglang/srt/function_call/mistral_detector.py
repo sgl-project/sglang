@@ -139,6 +139,20 @@ class MistralDetector(BaseFormatDetector):
         self._buffer += new_text
         current_text = self._buffer
 
+        # Inside a JSON array after a completed call, a comma starts the next
+        # call of the same [TOOL_CALLS] array. JSON allows whitespace around
+        # it; the base parser expects exactly tool_call_separator.
+        if self._array_close_pending:
+            head = current_text.lstrip()
+            if not head or head == ",":
+                return StreamingParseResult()
+            if head.startswith(","):
+                rest = head[1:].lstrip()
+                if not rest:
+                    return StreamingParseResult()
+                self._buffer = self.tool_call_separator + rest
+                return self._parse_json_array_increment(tools)
+
         # No marker: either flush as normal text or keep buffering a partial marker.
         if self._tool_calls_marker not in current_text:
             if not self._ends_with_partial_token(self._buffer, self._tool_calls_marker):
@@ -156,6 +170,10 @@ class MistralDetector(BaseFormatDetector):
         if marker_pos > 0:
             normal_text = current_text[:marker_pos]
             self._buffer = current_text[marker_pos:]
+            if self._array_close_pending:
+                self._array_close_pending = False
+                if normal_text.lstrip().startswith(self.eot_token):
+                    normal_text = normal_text.lstrip()[len(self.eot_token) :]
             return StreamingParseResult(normal_text=normal_text)
 
         # Build tool indices if not already built.
@@ -200,20 +218,25 @@ class MistralDetector(BaseFormatDetector):
 
             # Consume parsed content from buffer.
             self._buffer = current_text[consumed:]
+            self._array_close_pending = False
             self.current_tool_id += 1
             self.current_tool_name_sent = False
             return StreamingParseResult(normal_text="", calls=calls)
 
         # Canonical format delegates to the BaseFormatDetector JSON streaming logic.
         if self.bot_token in current_text:
-            tool_id_before = self.current_tool_id
-            result = super().parse_streaming_increment(new_text="", tools=tools)
-            if tool_id_before >= 0 and self.current_tool_id > tool_id_before:
-                self._array_close_pending = True
-            return result
+            return self._parse_json_array_increment(tools)
 
         # Otherwise, keep buffering.
         return StreamingParseResult()
+
+    def _parse_json_array_increment(self, tools: List[Tool]) -> StreamingParseResult:
+        """Run the BaseFormatDetector JSON-array streaming logic on the buffer."""
+        tool_id_before = self.current_tool_id
+        result = super().parse_streaming_increment(new_text="", tools=tools)
+        if tool_id_before >= 0 and self.current_tool_id > tool_id_before:
+            self._array_close_pending = True
+        return result
 
     def _try_parse_compact_args_format(
         self, text: str
