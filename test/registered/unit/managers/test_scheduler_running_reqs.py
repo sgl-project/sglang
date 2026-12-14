@@ -29,6 +29,7 @@ from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -462,7 +463,7 @@ class TestPendingPrefillAdmission(CustomTestCase):
         s.grammar_manager.has_waiting_grammars = lambda: False
         s.enable_priority_preemption = s.is_hybrid_swa = False
         s.min_free_slots_delayer = None
-        s.policy = SchedulePolicy("fcfs", s.tree_cache, False, False, False)
+        s.schedule_planner = SchedulePlanner("fcfs", s.tree_cache, False, False, False)
         s.chunked_prefill_size = 8
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(
@@ -857,7 +858,11 @@ class TestPendingPrefillAdmission(CustomTestCase):
         s.forward_stream = s.schedule_stream = object()
         s.device_module = MagicMock()
 
-        Scheduler.unload_lora_adapter(s, None)
+        with patch(
+            "sglang.srt.managers.scheduler.control_request_all_gather_object",
+            side_effect=lambda result: [result],
+        ):
+            Scheduler.unload_lora_adapter(s, None)
         move([b], s.waiting_queue)
         self.assertEqual(self._admit(), [b])
         self.assertEqual(
