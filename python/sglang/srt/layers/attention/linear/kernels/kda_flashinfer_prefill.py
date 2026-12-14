@@ -99,6 +99,55 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     def decode(self, *args, **kwargs):
         raise NotImplementedError("FlashInferKDAPrefillKernel is prefill-only")
 
+    def prewarm_extend(
+        self,
+        *,
+        lower_bound: float,
+        state_dtype: torch.dtype,
+        enable_checkpoints: bool,
+        device: torch.device,
+    ) -> None:
+        # Head count, token count and checkpoint interval are runtime inputs.
+        num_heads, head_dim = 8, 128
+        checkpoint_interval = 32
+        num_tokens = checkpoint_interval + 1
+        q = torch.zeros(
+            (1, num_tokens, num_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        # Eager extend routes its empty padding rows to slot 0.
+        state = q.new_zeros((2, num_heads, head_dim, head_dim), dtype=state_dtype)
+        inputs = dict(
+            q=q,
+            k=q,
+            v=q,
+            g=q,
+            beta=q.new_zeros((1, num_tokens, num_heads)),
+            ssm_states=state,
+            cache_indices=torch.tensor([1], dtype=torch.int32, device=device),
+            query_start_loc=torch.tensor(
+                [0, num_tokens], dtype=torch.int64, device=device
+            ),
+            A_log=q.new_zeros(num_heads, dtype=torch.float32),
+            dt_bias=q.new_zeros(num_heads * head_dim, dtype=torch.float32),
+            lower_bound=lower_bound,
+        )
+        self.extend(**inputs)
+        if enable_checkpoints:
+            self.extend(
+                **inputs,
+                return_intermediate_states=True,
+                track_state=state.new_empty((1, *state.shape[1:]), dtype=torch.float32),
+                track_ssm_h_batch_src=torch.zeros(1, dtype=torch.long, device=device),
+                state_checkpoint_cu_starts=torch.tensor(
+                    [0, 1], dtype=torch.int64, device=device
+                ),
+                num_state_checkpoints=1,
+                state_checkpoint_every_n_tokens=checkpoint_interval,
+                state_checkpoint_indices=torch.zeros(
+                    1, dtype=torch.int32, device=device
+                ),
+            )
+
     def extend(
         self,
         q: torch.Tensor,

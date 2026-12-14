@@ -61,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_flags,
+    get_model,
     get_parallel,
     max_speculative_num_draft_tokens,
 )
@@ -291,6 +292,8 @@ class BaseRunner(ABC):
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
+        self._prewarm_flashinfer_kda_prefill()
+
         if should_run_flashinfer_autotune(self.model_runner):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
@@ -312,6 +315,25 @@ class BaseRunner(ABC):
             )
 
             pp_parallel_deep_gemm_warmup(self)
+
+    def _prewarm_flashinfer_kda_prefill(self) -> None:
+        backends = get_model().linear_attn_backends
+        if backends is None or not backends.prefill.is_flashinfer():
+            return
+        disagg = get_disagg()
+        if disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch:
+            return
+
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+
+        mr = self.model_runner
+        if isinstance(mr.attn_backend, HybridLinearAttnBackend):
+            backend = mr.attn_backend.linear_attn_backend
+            if isinstance(backend, KDAAttnBackend):
+                backend.prewarm_flashinfer_extend(mr.model)
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture
