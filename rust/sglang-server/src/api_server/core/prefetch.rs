@@ -28,6 +28,9 @@ use crate::multi_modality::encoded::MmModality;
 use crate::multi_modality::payload::{effective_byte_limit, io_sources};
 use crate::multi_modality::worker::{MediaError, MmProcessor};
 
+#[cfg(target_os = "linux")]
+mod mapped_file;
+
 /// Global bound on concurrent blocking media fetches across all in-flight
 /// requests; excess acquisitions queue on the semaphore without holding a
 /// thread.
@@ -197,11 +200,11 @@ async fn fetch_ordered(
                     }
                 }
                 let fetched = if builtin {
-                    fetch_with_policy(&src, &budget, &policy)
+                    fetch_builtin_media(&src, &budget, &policy)
                 } else {
                     Err(format!("media fetch: unsupported URI: {src}"))
                 };
-                let bytes = fetched.map(Bytes::from).map_err(MediaError::Client)?;
+                let bytes = fetched.map_err(MediaError::Client)?;
                 Ok(Fetched {
                     bytes,
                     by_processor: None,
@@ -222,6 +225,18 @@ async fn fetch_ordered(
         }
     }))
     .await
+}
+
+fn fetch_builtin_media(
+    src: &str,
+    budget: &ByteBudget,
+    policy: &MediaPolicy,
+) -> Result<Bytes, String> {
+    #[cfg(target_os = "linux")]
+    if mapped_file::enabled() && sglang_mm::common::fetch::is_local_media_source(src, policy) {
+        return mapped_file::fetch(src, budget, policy);
+    }
+    fetch_with_policy(src, budget, policy).map(Bytes::from)
 }
 
 /// A fetch waiting for a slot since its instant. The wait is observed when
