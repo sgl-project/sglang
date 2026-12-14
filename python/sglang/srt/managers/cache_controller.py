@@ -1845,7 +1845,11 @@ class HiCacheController:
 
     def _owned_tail_pages(self, operation, tail_start: int) -> int:
         """Pages of the unattempted tail this rank would have written: under
-        KV-sharded page IO only the pages it owns, else all of them."""
+        KV-sharded page IO only the pages it owns, else all of them. The
+        count only feeds the backup failure metric, so storage metrics off
+        skips it."""
+        if not self.enable_storage_metrics:
+            return 0
         total = len(operation.hash_value) - tail_start
         if total <= 0:
             return 0

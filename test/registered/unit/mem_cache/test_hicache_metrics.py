@@ -144,13 +144,16 @@ class TestBackupOutcome(CustomTestCase):
 
     page_size = 4
 
-    def _base_controller(self, page_set_func, is_storage_writer=True):
+    def _base_controller(
+        self, page_set_func, is_storage_writer=True, enable_storage_metrics=True
+    ):
         controller = HiCacheController.__new__(HiCacheController)
         controller.page_size = self.page_size
         controller.page_set_func = page_set_func
         controller.kv_sharded_page_io = False
         controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
         controller.storage_stop_event = threading.Event()
+        controller.enable_storage_metrics = enable_storage_metrics
         return controller
 
     def _hybrid_controller(
@@ -229,6 +232,22 @@ class TestBackupOutcome(CustomTestCase):
             controller.storage_host_pool.owned_storage_page_count.call_args
         )
         self.assertEqual(int(tail_indices[0]), 4 * self.page_size)
+
+    def test_tail_count_skipped_with_metrics_off(self):
+        # The tail count only feeds the failure metric: with storage metrics
+        # off the owner mask is never read.
+        controller = self._base_controller(
+            mock.Mock(side_effect=[2, 1]), enable_storage_metrics=False
+        )
+        controller.kv_sharded_page_io = True
+        controller.storage_host_pool = mock.Mock()
+        operation = _storage_operation(StorageOperation, 6, self.page_size)
+
+        with mock.patch("sglang.srt.managers.cache_controller.STORAGE_BATCH_SIZE", 2):
+            HiCacheController._page_backup(controller, operation)
+
+        self.assertTrue(operation.failed)
+        controller.storage_host_pool.owned_storage_page_count.assert_not_called()
 
     def test_component_results_fold_to_pages(self):
         # HF3FS MHA reports a k and a v entry per page: a page with only
