@@ -657,6 +657,7 @@ class TestDcpStorage(unittest.TestCase):
                 for rank, backend in enumerate(backends):
                     cc = HybridCacheController.__new__(HybridCacheController)
                     cc.storage_config = _dcp_config(rank, dcp=dcp)
+                    cc.mem_pool_host = SimpleNamespace(entry_map={})
                     self.assertTrue(cc.should_backup(transfer))
                     self.assertEqual(cc.backup_skip, rank >= dcp)
                     # Old MLA state keys must miss, even when KV exists.
