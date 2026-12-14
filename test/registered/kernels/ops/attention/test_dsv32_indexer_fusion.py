@@ -390,7 +390,7 @@ def test_neox_hadamard_q_matches_reference():
     assert ((deq - ref).abs() <= 0.0625 * ref.abs() + scale).all()
 
 
-@pytest.mark.parametrize("hadamard,neox", [(False, False), (True, True)])
+@pytest.mark.parametrize("hadamard,neox", [(False, False)])
 @pytest.mark.parametrize("tokens", [1, 7, 3001])
 def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
     _skip_if_unavailable()
@@ -547,54 +547,6 @@ def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
     deq_fused = _dequant_written(buf_fused)
     deq_unfused = _dequant_written(buf_unfused)
     torch.testing.assert_close(deq_fused, deq_unfused, rtol=0.1, atol=0.15)
-
-
-def test_k_nope_store_dispatch_without_fusion_uses_unfused_store():
-    """A NoPE indexer without fusion (Kimi K3.1) must store index K through
-    _store_index_k_cache, not the fused NoPE store sized for ML4's FP8 pages."""
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock, patch
-
-    from sglang.srt.layers.attention.dsa import dsa_indexer as dsa_indexer_mod
-    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
-
-    indexer = object.__new__(Indexer)
-    torch.nn.Module.__init__(indexer)
-    indexer.skip_rope = True
-    indexer.use_dsa_indexer_fusion = False
-    indexer.is_neox_style = indexer.fused_indexer_hadamard = True
-    indexer.apply_hadamard = indexer.fp4_index_k = False
-    indexer.k_norm = MagicMock(side_effect=lambda k: k * 2)
-    indexer._store_index_k_cache = MagicMock()
-    key = torch.randn(3, HEAD_DIM)
-    loc = torch.arange(3)
-    fused_store = MagicMock()
-    with (
-        patch.object(dsa_indexer_mod, "_is_cuda", True),
-        patch.object(
-            dsa_indexer_mod, "fused_k_indexer_norm_store", fused_store, create=True
-        ),
-        patch.object(dsa_indexer_mod, "can_use_dsa_fused_store", return_value=True),
-        patch.object(dsa_indexer_mod, "dsa_shards_index_k", return_value=False),
-        patch.object(
-            dsa_indexer_mod,
-            "get_token_to_kv_pool",
-            return_value=SimpleNamespace(index_page_size=PAGE_SIZE),
-        ),
-        patch.object(
-            dsa_indexer_mod,
-            "_index_k_write_targets",
-            return_value=[(torch.empty(0), loc, None)],
-        ),
-    ):
-        indexer._fused_k_prepare_and_store(
-            key, loc, SimpleNamespace(out_cache_loc=loc), layer_id=0, act_quant=None
-        )
-    fused_store.assert_not_called()
-    indexer._store_index_k_cache.assert_called_once()
-    kwargs = indexer._store_index_k_cache.call_args.kwargs
-    torch.testing.assert_close(kwargs["key"], key * 2)
-    assert kwargs["out_cache_loc"] is loc
 
 
 if __name__ == "__main__":

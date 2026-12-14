@@ -43,7 +43,6 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -138,8 +137,6 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
-            # Same as Kimi-K3 (kimi_k3.py): 64 measured on MI355X, 1024 not measured.
-            self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
             if (
                 not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
                 and envs.SGLANG_DSA_FUSE_TOPK.get()

@@ -1325,12 +1325,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_layer_ids=dst_layer_ids,
             )
             if mismatch is not None:
+                assert bootstrap_room is not None
                 logger.error(mismatch)
-                if bootstrap_room is not None:
-                    self.conclude_failure(
-                        bootstrap_room=bootstrap_room,
-                        failure_reason=mismatch,
-                    )
+                self.conclude_failure(
+                    bootstrap_room=bootstrap_room,
+                    failure_reason=mismatch,
+                )
                 return -1
 
         layers_params = self._generic_entry_pairs(
@@ -3462,6 +3462,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
+                            dst_kv_item_lens = (
+                                target_rank_registration_info.dst_kv_item_lens
+                            )
+                            extra_kwargs = (
+                                {"dst_kv_item_lens": dst_kv_item_lens}
+                                if dst_kv_item_lens and 0 in dst_kv_item_lens
+                                else {}
+                            )
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
                                 kv_chunk.prefill_kv_indices,
@@ -3473,8 +3481,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
-                                dst_kv_item_lens=target_rank_registration_info.dst_kv_item_lens
-                                or None,
+                                **extra_kwargs,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(

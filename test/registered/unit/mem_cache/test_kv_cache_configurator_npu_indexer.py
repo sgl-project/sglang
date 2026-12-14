@@ -1,4 +1,4 @@
-"""CPU regressions for DSA pool layer layout: NPU indexer ownership, shared-KV elision."""
+"""CPU regressions for NPU DSA indexer pool layer ownership."""
 
 import contextlib
 from types import SimpleNamespace
@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import torch
 
-import sglang.srt.layers.cp.utils as cp_utils_mod
 from sglang.srt.hardware_backend.npu import memory_pool_npu
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     _quantize_npu_indexer_activation,
@@ -300,86 +299,6 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
         x = torch.empty(0, 128, dtype=torch.bfloat16)
         k, scale = _quantize_npu_indexer_activation(x, None, torch.int8, torch.float16)
         self.assertEqual((k.dtype, scale.dtype), (torch.int8, torch.float16))
-
-
-# Mistral Large 4: consumer layers read provider layer 35's latent KV.
-_ML4_CONSUMER_LAYERS = {39, 43, 47, 51, 55, 59, 63, 67, 71}
-
-
-def _ml4_configurator() -> SimpleNamespace:
-    sources = [
-        "35" if layer in _ML4_CONSUMER_LAYERS else str(layer) for layer in range(72)
-    ]
-    hf_config = SimpleNamespace(
-        architectures=["MistralLarge4ForCausalLM"],
-        index_topk=2048,
-        kv_sharing_config={"source_layers_str": ",".join(sources)},
-    )
-    return SimpleNamespace(
-        use_mla_backend=True,
-        is_hybrid_swa=False,
-        mambaish_config=None,
-        is_draft_worker=False,
-        model_config=SimpleNamespace(hf_config=hf_config),
-        layer_info=SimpleNamespace(start_layer=0, end_layer=72),
-    )
-
-
-class TestDSASharedKVElision(CustomTestCase):
-    def _elided_layers(self, **server_args):
-        server_args = (
-            dict(
-                disaggregation_mode="null",
-                disaggregation_transfer_backend="mooncake",
-                enable_hierarchical_cache=False,
-                enable_hisparse=False,
-                enable_unified_cache_external_linker=False,
-            )
-            | server_args
-        )
-        with (
-            get_context().override_server_args(**server_args),
-            patch.object(
-                cp_utils_mod,
-                "get_glm_dsa_cp_layer_shard_info",
-                return_value=(None, 1),
-            ),
-        ):
-            flags = kcc.dsa_shared_kv_layer_flags(_ml4_configurator())
-        return None if flags is None else {i for i, flag in enumerate(flags) if flag}
-
-    def test_pd_backends_that_skip_zero_row_entries_elide_consumers(self):
-        for mode in ("prefill", "decode"):
-            for backend in ("mooncake", "nixl", "fake"):
-                with self.subTest(mode=mode, backend=backend):
-                    self.assertEqual(
-                        self._elided_layers(
-                            disaggregation_mode=mode,
-                            disaggregation_transfer_backend=backend,
-                        ),
-                        _ML4_CONSUMER_LAYERS,
-                    )
-            # MoRI forbids 0-row non-state buffers.
-            with self.subTest(mode=mode, backend="mori"):
-                self.assertIsNone(
-                    self._elided_layers(
-                        disaggregation_mode=mode,
-                        disaggregation_transfer_backend="mori",
-                    )
-                )
-
-    def test_hicache_elides_consumers(self):
-        self.assertEqual(
-            self._elided_layers(enable_hierarchical_cache=True), _ML4_CONSUMER_LAYERS
-        )
-
-    def test_hicache_unified_key_scheme_keeps_consumers(self):
-        """The unified key scheme rejects a host pool whose layer count skips elided layers."""
-        self.assertIsNone(
-            self._elided_layers(
-                enable_hierarchical_cache=True, hicache_storage_key_scheme="unified"
-            )
-        )
 
 
 if __name__ == "__main__":

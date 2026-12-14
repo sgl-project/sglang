@@ -511,8 +511,6 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
-    # Single-entry per-forward dequantized KV cache reused across shared-KV consumers.
-    shared_kv_dequant_cache: Optional[tuple[tuple[int, int], torch.Tensor]] = None
 
 
 @torch.compile
@@ -2949,16 +2947,6 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
-    def _can_cache_shared_kv(self, forward_batch: ForwardBatch) -> bool:
-        # Only eager extends: a captured or compiled forward would replay a stale entry.
-        return (
-            forward_batch.forward_mode.is_extend_without_speculative()
-            and not torch.compiler.is_compiling()
-            and not (is_cuda() and torch.cuda.is_current_stream_capturing())
-            and not self._is_in_breakable_cuda_graph()
-            and not self._is_in_tc_piecewise_cuda_graph()
-        )
-
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3218,16 +3206,16 @@ class DeepseekSparseAttnBackend(
         ):
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 # A shared-KV consumer's provider has already written the current rows.
-                reads_shared_kv = not save_kv_cache and self.has_shared_kv_consumers
-                has_prefix = (
-                    any(forward_batch.extend_prefix_lens_cpu) or reads_shared_kv
+                _has_prefix = any(forward_batch.extend_prefix_lens_cpu) or (
+                    not save_kv_cache and self.has_shared_kv_consumers
                 )
                 page_table_1 = topk_indices
                 page_table_1_flattened = self.forward_metadata.page_table_1_flattened
-                can_cache_shared_kv = reads_shared_kv and self._can_cache_shared_kv(
-                    forward_batch
-                )
-                if reads_shared_kv and page_table_1_flattened is None:
+                if (
+                    not save_kv_cache
+                    and self.has_shared_kv_consumers
+                    and page_table_1_flattened is None
+                ):
                     metadata = self.forward_metadata
                     page_table_1_flattened = torch.cat(
                         [
@@ -3237,14 +3225,12 @@ class DeepseekSparseAttnBackend(
                             )
                         ]
                     )
-                    if can_cache_shared_kv:
-                        metadata.page_table_1_flattened = page_table_1_flattened
 
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
                 if dsa_impl == "flashmla_sparse_q8":
-                    if has_prefix:
+                    if _has_prefix:
                         assert page_table_1_flattened is not None
                         return self._forward_flashmla_sparse_q8kv8(
                             q_nope=q_nope,
@@ -3290,30 +3276,11 @@ class DeepseekSparseAttnBackend(
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
                 # same inputs (concatenated q, dequantized bf16 KV, top-k list
                 # as the slot table) and differ only in the kernel they call.
-                if has_prefix:
+                if _has_prefix:
                     assert page_table_1_flattened is not None
-                    if can_cache_shared_kv:
-                        # One entry per forward: consumers of the same provider buffer
-                        # and page table hit; another provider's layers miss.
-                        cache_key = (
-                            kv_cache.data_ptr(),
-                            page_table_1_flattened.data_ptr(),
-                        )
-                        cached = self.forward_metadata.shared_kv_dequant_cache
-                        if cached is not None and cached[0] == cache_key:
-                            kv_cache = cached[1]
-                        else:
-                            kv_cache = dequantize_k_cache_paged_dsa(
-                                kv_cache, page_table_1_flattened
-                            )
-                            self.forward_metadata.shared_kv_dequant_cache = (
-                                cache_key,
-                                kv_cache,
-                            )
-                    else:
-                        kv_cache = dequantize_k_cache_paged_dsa(
-                            kv_cache, page_table_1_flattened
-                        )
+                    kv_cache = dequantize_k_cache_paged_dsa(
+                        kv_cache, page_table_1_flattened
+                    )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 

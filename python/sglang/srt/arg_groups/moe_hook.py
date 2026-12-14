@@ -24,12 +24,10 @@ from sglang.srt.arg_groups.overrides import (
     max_speculative_num_draft_tokens,
     run_post_process_pass,
 )
-from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.moe_model_registry import (
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
-from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
@@ -225,15 +223,9 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
 
     dispatch_type = cli_dispatch_type or "auto"
 
-    model_config = model_config_of(server_args)
     supports_nvfp4_dispatch = (
         cfg.quantization == "modelopt_fp4"
-        or model_config.nvfp4_moe_meta is not None
-        or has_modelopt_mixed_nvfp4_experts(
-            hf_config=model_config.hf_config,
-            hf_quant_config=model_config.hf_quant_config,
-            quantization=cfg.quantization,
-        )
+        or model_config_of(server_args).nvfp4_moe_meta is not None
     )
     if dispatch_type == "auto":
         if cfg.quantization == "mxfp8":
@@ -322,9 +314,8 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "KimiK3ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
     )
-    if not (
-        any(architecture in validated_architectures for architecture in architectures)
-        or is_mistral_large_4(model_config.hf_config)
+    if not any(
+        architecture in validated_architectures for architecture in architectures
     ):
         raise ValueError(
             "FlashInfer MegaMOE is not validated for model architectures "
@@ -333,11 +324,6 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
     quantization = resolved_view(server_args).quantization
-    mixed_nvfp4_experts = has_modelopt_mixed_nvfp4_experts(
-        hf_config=model_config.hf_config,
-        hf_quant_config=model_config.hf_quant_config,
-        quantization=quantization,
-    )
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
         or (
@@ -346,7 +332,6 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
         or model_config.is_fp4_experts
         or model_config.nvfp4_moe_meta is not None
-        or mixed_nvfp4_experts
     )
     if not supports_megamoe_quantization:
         raise ValueError(
@@ -361,7 +346,6 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     uses_modelopt_nvfp4_moe = (
         quantization in ("modelopt_fp4", "nvfp4_online")
         or model_config.nvfp4_moe_meta is not None
-        or mixed_nvfp4_experts
     )
     if (
         envs.SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get() > 0
@@ -689,19 +673,12 @@ def handle_a2a_moe(server_args: Any):
                 "dispatch; unset SGLANG_MOE_NVFP4_DISPATCH."
             )
         if cfg.flashinfer_a2a_dispatch_type is None:
-            quantization = resolved_view(server_args).quantization
-            model_config = model_config_of(server_args)
             if (
                 not use_cutedsl_w4a16
                 and not envs.SGLANG_MOE_NVFP4_DISPATCH.is_set()
                 and (
-                    quantization == "modelopt_fp4"
-                    or model_config.nvfp4_moe_meta is not None
-                    or has_modelopt_mixed_nvfp4_experts(
-                        hf_config=model_config.hf_config,
-                        hf_quant_config=model_config.hf_quant_config,
-                        quantization=quantization,
-                    )
+                    resolved_view(server_args).quantization == "modelopt_fp4"
+                    or model_config_of(server_args).nvfp4_moe_meta is not None
                 )
             ):
                 envs.SGLANG_MOE_NVFP4_DISPATCH.set(True)

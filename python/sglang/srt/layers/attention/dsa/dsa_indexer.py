@@ -34,7 +34,6 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_all_gather_rows_,
@@ -545,9 +544,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
-        self._split_lite_topk_rows = get_platform().is_sm100 and is_mistral_large_4(
-            config
-        )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -2279,7 +2275,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             row_lo, row_hi = 0, q_offset
             shard_q_bounds = metadata.attn_metadata.shard_q_bounds
-            tp_split = None
             if shard_q_bounds is not None:
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
@@ -2305,44 +2300,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_lo=row_lo,
                 )
                 return topk_result
-            if shard_q_bounds is None and self._split_lite_topk_rows:
-                tp_split = self._indexer_tp_split(
-                    forward_batch=forward_batch, q_offset=q_offset
-                )
-            if tp_split is not None:
-                row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
-                dst = torch.empty(
-                    (row_hi - row_lo, self.index_topk),
-                    dtype=torch.int32,
-                    device=q_fp8.device,
-                )
-                self._prefill_lite_topk(
-                    q_fp8[row_lo:row_hi],
-                    weights[row_lo:row_hi],
-                    k_fp8,
-                    k_scale,
-                    ks[row_lo:row_hi],
-                    ke[row_lo:row_hi],
-                    metadata,
-                    dst,
-                    row_lo=row_lo,
-                )
-                tp_split.group.all_gatherv(
-                    dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
-                )
-            else:
-                self._prefill_lite_topk(
-                    q_fp8[row_lo:row_hi],
-                    weights[row_lo:row_hi],
-                    k_fp8,
-                    k_scale,
-                    ks[row_lo:row_hi],
-                    ke[row_lo:row_hi],
-                    metadata,
-                    topk_result[row_lo:row_hi],
-                    row_lo=row_lo,
-                )
-            return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1

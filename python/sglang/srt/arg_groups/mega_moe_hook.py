@@ -9,7 +9,6 @@ if TYPE_CHECKING:
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
-from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
@@ -93,10 +92,6 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     model_arch = model_config.hf_config.architectures[0]
     if mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
-    ) or has_modelopt_mixed_nvfp4_experts(
-        hf_config=model_config.hf_config,
-        hf_quant_config=model_config.hf_quant_config,
-        quantization=cfg.quantization,
     ):
         validate_mega_moe_token_budget(server_args, model_arch)
 

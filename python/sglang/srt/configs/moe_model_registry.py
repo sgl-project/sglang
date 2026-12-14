@@ -2,8 +2,7 @@
 
 External model packages register architecture names before server-argument
 validation, without adding private architecture names to SGLang core.
-Only the primary architecture selects the model policy, or for a Pixtral
-wrapper, its text_config's primary architecture.
+Only the primary architecture selects the model policy.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ _DEEPEP_V2_MODELS: dict[str, _DeepEPv2ModelPolicy] = {
     "GlmMoeDsaForCausalLM": _DeepEPv2ModelPolicy(),
     "MiMoV2ForCausalLM": _DeepEPv2ModelPolicy(),
     "MiMoV2FlashForCausalLM": _DeepEPv2ModelPolicy(),
-    "MistralLarge4ForCausalLM": _DeepEPv2ModelPolicy(),
 }
 
 
@@ -59,17 +57,7 @@ def _policy_of(hf_config: Any) -> _DeepEPv2ModelPolicy | None:
     architectures = getattr(hf_config, "architectures", None) or ()
     if not architectures:
         return None
-    policy = _DEEPEP_V2_MODELS.get(architectures[0])
-    if policy is None and architectures[0] == "PixtralForConditionalGeneration":
-        text_config = getattr(hf_config, "text_config", None)
-        text_archs = (
-            (getattr(text_config, "architectures", None) or ())
-            if text_config is not None
-            else ()
-        )
-        if text_archs:
-            policy = _DEEPEP_V2_MODELS.get(text_archs[0])
-    return policy
+    return _DEEPEP_V2_MODELS.get(architectures[0])
 
 
 def model_supports_deepep_v2(hf_config: Any) -> bool:
