@@ -521,6 +521,9 @@ class KVControlService:
             "operations": registry.capacity(),
             "protection": {
                 "active_claims": len(control.executor.protection.active),
+                "queued_handoffs": len(control.executor.protection.waiters),
+                "handoffs_total": control.executor.protection.handoffs,
+                "handoff_timeouts_total": control.executor.protection.handoff_timeouts,
                 "protected_tokens": control.executor.protected_tokens,
             }
             if control.executor.protection is not None

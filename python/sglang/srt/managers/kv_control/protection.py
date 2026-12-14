@@ -41,6 +41,8 @@ class ProtectionLeases:
         self.handoff_timeout = handoff_timeout
         self.handoff = handoff
         self.waiters = {}
+        self.handoffs = 0
+        self.handoff_timeouts = 0
         self.retired: OrderedDict[tuple[str, str], _Lease] = OrderedDict()
         self.active: dict[tuple[str, str], _Lease] = {}
         self.next_deadline: float | None = None
@@ -62,6 +64,7 @@ class ProtectionLeases:
             if waiter is None:
                 self.unpin(key)
             else:
+                self.handoffs += 1
                 self.waiters[ticket] = waiter, self.clock() + self.handoff_timeout
         else:
             lease = self.retired[key]
@@ -94,7 +97,10 @@ class ProtectionLeases:
         changed = False
         if self.waiters:
             for ticket, (req, until) in tuple(self.waiters.items()):
-                if now >= until or req not in self.waiting_queue:
+                queued = req in self.waiting_queue
+                if now >= until or not queued:
+                    if queued:
+                        self.handoff_timeouts += 1
                     self.unpin(ticket)
                     del self.waiters[ticket]
                     changed = True
@@ -157,7 +163,7 @@ class ProtectionLeases:
                     state="active",
                     owner_epoch=context.engine_epoch,
                     effective_protection="eviction_exclusion",
-                    actual_scope=(outcome,),
+                    actual_scope=outcome if isinstance(outcome, tuple) else (outcome,),
                     location=msgspec.structs.replace(
                         payload.location, engine_id=context.engine_id
                     ),
