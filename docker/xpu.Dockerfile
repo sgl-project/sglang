@@ -108,7 +108,8 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
     # workspace next to the package. The cargo target dir (~2.4 GB) stays out of the tree.
     CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion]" && \
     rm -rf /tmp/sglang-cargo-target && \
-    uv pip install --no-cache --no-deps xgrammar==0.1.33
+    uv pip install --no-cache --no-deps xgrammar==0.1.33 && \
+    uv pip install --no-cache apache-tvm-ffi==0.1.11
 
 # Load the Rust extensions built in-tree above; under auto, a source checkout
 # rebuilds every extension with cargo on first import.
