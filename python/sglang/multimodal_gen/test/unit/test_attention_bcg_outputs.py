@@ -4,7 +4,7 @@ reads."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
@@ -70,6 +70,53 @@ class TestAttentionBCGOutputs(unittest.TestCase):
             self.assertEqual(len(graph._break_fns), 1)
             self.assertIsNone(graph._break_fns[0]())
         return captured
+
+    def test_cudnn_only_capture_uses_the_selected_backend_and_dense_arguments(self):
+        q = torch.zeros(1, 32, 2, 128, dtype=torch.bfloat16)
+        attention = _attention(layer.USPAttention)
+        attention.capture_dense_attention = "cudnn"
+        native = Mock(return_value="captured")
+        eager_break = Mock(return_value="break")
+        with (
+            patch.object(layer, "eager_on_graph", return_value=eager_break),
+            patch.object(layer, "is_in_breakable_cuda_graph", return_value=True),
+            patch.object(
+                layer, "get_sequence_parallel_world_size", return_value=1
+            ) as sp,
+            patch.object(
+                layer, "get_request_skip_softmax_params", return_value=None
+            ) as skip,
+            patch.object(layer, "get_forward_context") as context,
+            patch.object(attention.attn_impl, "_use_cudnn_sdpa", create=True) as use,
+        ):
+            run = layer._make_breakable_attention_forward(native)
+            context.return_value.quality = "lossless"
+            context.return_value.attn_metadata = None
+            attention.backend = AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+            use.return_value = True
+            self.assertEqual(run(attention, q=q, k=q, v=q), "captured")
+            self.assertEqual(
+                run(attention, q, q, q, None, num_replicated_prefix=4), "captured"
+            )
+            self.assertEqual(run(attention, q, q, q, None, 4), "captured")
+            self.assertEqual(run(attention, q, q, q, q), "break")
+            self.assertEqual(run(attention, q, q, q, seq_lens=[32]), "break")
+            use.return_value = False
+            self.assertEqual(run(attention, q, q, q), "break")
+            attention.backend = AttentionBackendEnum.TORCH_CUDNN_SDPA
+            self.assertEqual(run(attention, q, q, q), "captured")
+            skip.return_value = object()
+            self.assertEqual(run(attention, q, q, q), "break")
+            skip.return_value = None
+            attention.backend = AttentionBackendEnum.FA
+            self.assertEqual(run(attention, q, q, q), "break")
+            attention.backend = AttentionBackendEnum.TORCH_CUDNN_SDPA
+            context.return_value.quality = "high"
+            self.assertEqual(run(attention, q, q, q), "break")
+            attention.capture_dense_attention = False
+            sp.reset_mock()
+            self.assertEqual(run(attention, q, q, q), "break")
+            sp.assert_not_called()
 
     def test_local_attention_replays_into_captured_output(self):
         q = torch.zeros(1, 4, 2, 3)
