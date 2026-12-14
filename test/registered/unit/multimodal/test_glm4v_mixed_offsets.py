@@ -253,12 +253,12 @@ def test_glm4v_image_prompt_is_tokenized_while_the_images_load():
         try:
             await _process_image_request(processor)
         finally:
-            processor.io_executor.shutdown(wait=False)
+            processor.io_executor.shutdown(wait=True)
 
     with pytest.raises(_CombineReached):
         asyncio.run(run())
-    assert encoded_during_image_work == [True]
     assert [future.result() for future in prompt_ids_futures] == [[7, 99, 8]]
+    assert encoded_during_image_work == [True]
 
 
 def test_glm4v_queued_tokenization_is_dropped_when_image_loading_fails():
