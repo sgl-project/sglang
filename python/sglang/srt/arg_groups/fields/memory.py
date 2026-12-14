@@ -231,7 +231,10 @@ class Memory(msgspec.Struct):
                 "lookup when the matched prefix ends on a node with no host "
                 "copy. write_back backs up only evicted nodes, so the rest of "
                 "the prompt can be in storage while its prefix is still on the "
-                "device; without this flag that part is recomputed."
+                "device; without this flag that part is recomputed. Applies to "
+                "non-disaggregated and prefill servers; a decode server's prefix "
+                "match still issues the storage lookup only from a node with a "
+                "host copy or from the root."
             ),
         ),
     ] = False
