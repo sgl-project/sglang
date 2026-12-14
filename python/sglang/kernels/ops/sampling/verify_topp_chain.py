@@ -52,6 +52,17 @@ def _module(threads: int, items: int, argmax: bool, use_pdl: bool) -> Module:
     )
 
 
+@cache_once
+def platform_supported() -> bool:
+    """Whether this process's GPU meets the kernel's registered capability (SM90+);
+    a direct call does not check it."""
+    from sglang.kernels.selector import select_kernel
+    from sglang.kernels.spec import PlatformInfo
+
+    spec = select_kernel("sampling.verify_topp_chain")
+    return spec.is_available(PlatformInfo.detect())
+
+
 def items_for(vocab: int, threads: int = THREADS) -> int:
     return -(-vocab // (CLUSTER * threads))
 

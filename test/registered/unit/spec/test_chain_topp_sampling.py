@@ -17,6 +17,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.kernels.ops.sampling import verify_topp_chain
+from sglang.kernels.selector import select_kernel
+from sglang.kernels.spec import PlatformInfo
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import chain_topp_sampling, eagle_utils, spec_utils
@@ -74,6 +77,20 @@ def test_key_separates_dp_groups_and_workers():
     keys = [stream_key(**variant) for variant in variants]
     assert len(set(keys)) == len(keys)
     assert all(0 <= key < 1 << 63 for key in keys)
+
+
+@pytest.mark.parametrize(
+    "arch, supported",
+    [((8, 0), False), ((8, 9), False), ((9, 0), True), ((10, 0), True)],
+)
+def test_kernel_needs_sm90(arch, supported):
+    """The capability platform_supported() checks: the kernel uses thread-block
+    clusters, so an SM80/SM89 GPU must keep the reference sampler."""
+    platform = PlatformInfo(
+        device_type="cuda", cuda_arch_major=arch[0], cuda_arch_minor=arch[1]
+    )
+    spec = select_kernel("sampling.verify_topp_chain")
+    assert spec.is_available(platform) is supported
 
 
 _KEY = stream_key(**_BASE)
@@ -144,9 +161,7 @@ def _run(verify_input, batch, logits, *, flag, simulate=False, sim_seed=0):
         return eagle_utils.eagle_sample(
             verify_input,
             batch,
-            SimpleNamespace(
-                next_token_logits=logits, next_token_logits_vocab_shard=None
-            ),
+            SimpleNamespace(next_token_logits=logits, next_token_logits_layout=None),
             logits,
             batch.sampling_info,
             watermark=False,
@@ -163,8 +178,8 @@ _needs_clusters = pytest.mark.skipif(
 @_needs_clusters
 def test_flag_routes_only_sampled_chains_to_the_kernel():
     """Flag on: a sampled chain batch never reaches the reference sampler, and its
-    outputs are chain_accept over the kernel's samples. Flag off, or a top-k batch,
-    keeps the reference sampler."""
+    outputs are chain_accept over the kernel's samples. Flag off, a top-k batch, or a
+    GPU below SM90 keeps the reference sampler."""
     from sglang.kernels.ops.sampling.verify_topp_chain import (
         existing_state,
         new_state,
@@ -181,6 +196,10 @@ def test_flag_routes_only_sampled_chains_to_the_kernel():
             case = _verify_case(need_top_k=need_top_k)
             with pytest.raises(_ReferenceSampled):
                 _run(*case, flag=flag)
+        # A GPU below SM90 (no thread-block clusters) keeps the reference sampler.
+        with patch.object(verify_topp_chain, "platform_supported", lambda: False):
+            with pytest.raises(_ReferenceSampled):
+                _run(*_verify_case(), flag=True)
 
         state = existing_state(torch.device("cuda"))
         snapshot = new_state(torch.device("cuda"))
