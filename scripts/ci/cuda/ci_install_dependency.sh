@@ -832,12 +832,14 @@ stabilize_flashinfer_jit_paths() {
     FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
     TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
 
-    # Jobs on one host can run different FlashInfer versions at once (e.g. a
-    # bump PR next to main), so each version gets its own directory. It is
-    # built in a staging directory and published with an atomic rename, and is
-    # never rewritten in place while other jobs may be compiling against it.
+    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
+    # (e.g. a bump PR next to main), so each pair of versions gets its own
+    # directory. It is built in a staging directory and published with an
+    # atomic rename, and is never rewritten in place while other jobs may be
+    # compiling against it.
     FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}"
+    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
     STABLE_CACHE_STATE=ok
     if [ ! -e "$STABLE_FI_DIR" ]; then
         STABLE_CACHE_STATE=missing
