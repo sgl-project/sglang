@@ -2911,7 +2911,18 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             # These templates pair tool results by position.
             sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
-            if (
+            template_kwargs = request.chat_template_kwargs or {}
+            mm_processor = (
+                self.tokenizer_manager.mm_processor if is_multimodal else None
+            )
+            normalized = (
+                mm_processor.normalize_chat_messages(messages, template_kwargs)
+                if mm_processor is not None
+                else None
+            )
+            if normalized is not None:
+                messages = normalized
+            elif (
                 self.template_manager.jinja_template_may_reorder_tool_results
                 or sort_text_runs
             ):
@@ -2954,8 +2965,7 @@ class OpenAIServingChat(OpenAIServingBase):
             template_response_format = self._template_response_format(request)
             if template_response_format is not None:
                 extra_template_kwargs["response_format"] = template_response_format
-            if request.chat_template_kwargs:
-                extra_template_kwargs.update(request.chat_template_kwargs)
+            extra_template_kwargs.update(template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(
                 uses_mistral_common=self._uses_mistral_common_tokenizer,
                 lossy_round_trip=self._prompt_text_round_trip_is_lossy,
