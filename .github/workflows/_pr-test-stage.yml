@@ -100,6 +100,9 @@ on:
 # workflow-level env across the workflow_call boundary, so anything pr-test.yml
 # defines must be redeclared here for the called job to see the same context.
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
   NCCL_NVLS_ENABLE: "0"
   # base-a runs the fwd-occupancy sanity kit; async-assert probes add GPU work
@@ -120,7 +123,8 @@ env:
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   # Keep NVIDIA's own shard fail-fast while ordinary lanes ignore pilot failures.
   NVIDIA_GB300_PILOT: ${{ inputs.nvidia_gb300 && 'true' || 'false' }}
-  USE_VENV: false
+  # Host jobs install into a temporary venv. The rootless installer selects the image venv.
+  USE_VENV: "1"
 
 jobs:
   nvidia-checks:
