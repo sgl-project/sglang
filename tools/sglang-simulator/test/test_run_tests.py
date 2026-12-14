@@ -115,3 +115,25 @@ def test_run_suite_invokes_isolated_pytest_per_file(tmp_path, monkeypatch):
         [sys.executable, "-m", "pytest", "-q", str(tmp_path / "test_a.py")],
         [sys.executable, "-m", "pytest", "-q", str(tmp_path / "test_b.py")],
     ]
+
+
+def test_discover_supports_suite_subdirectories(tmp_path):
+    for subdir, filename in (
+        ("cpu", "test_cpu_unit.py"),
+        ("pd_e2e", "test_pd_flow.py"),
+        ("gpu", "test_gpu_collect.py"),
+    ):
+        (tmp_path / subdir).mkdir()
+        (tmp_path / subdir / filename).write_text(
+            "def test_ok(): pass\n", encoding="utf-8"
+        )
+
+    assert discover_suite_files(test_dir=tmp_path, suite="cpu") == [
+        tmp_path / "cpu" / "test_cpu_unit.py"
+    ]
+    assert discover_suite_files(test_dir=tmp_path, suite="pd-e2e") == [
+        tmp_path / "pd_e2e" / "test_pd_flow.py"
+    ]
+    assert discover_suite_files(test_dir=tmp_path, suite="gpu") == [
+        tmp_path / "gpu" / "test_gpu_collect.py"
+    ]

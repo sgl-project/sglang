@@ -14,6 +14,11 @@ SUITE_MARKERS = {
     "gpu": "gpu",
     "pd-e2e": "pd_e2e",
 }
+SUITE_SUBDIRS = {
+    "cpu": "cpu",
+    "pd-e2e": "pd_e2e",
+    "gpu": "gpu",
+}
 VALID_SUITES = ("cpu", "pd-e2e", "gpu")
 DEFAULT_PYTEST_ARGS = {
     "cpu": ["-q"],
@@ -79,11 +84,14 @@ def discover_suite_files(test_dir: Path, suite: str) -> list[Path]:
         raise ValueError(
             f"Unknown simulator suite {suite!r}; expected one of {VALID_SUITES}"
         )
-    return [
+    suite_dir = test_dir / SUITE_SUBDIRS[suite]
+    subdir_files = sorted(suite_dir.glob("test_*.py")) if suite_dir.is_dir() else []
+    root_files = [
         path
         for path in sorted(test_dir.glob("test_*.py"))
         if classify_test_file(path) == suite
     ]
+    return subdir_files + root_files
 
 
 def verify_junit_no_skips(junit_path: Path, test_file: Path) -> None:
