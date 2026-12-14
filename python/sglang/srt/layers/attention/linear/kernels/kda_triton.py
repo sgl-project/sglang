@@ -209,21 +209,6 @@ class TritonKDAKernel(LinearAttnKernelBase):
         # the committed pool (disable_state_update=True), and handles chain + tree
         # (retrieve_parent_token). The verify kernel for the Triton / CuTe DSL KDA
         # decode backends, and the reference the KDA correctness tests assert against.
-        if is_cpu():
-            if cache_ring:
-                raise NotImplementedError(
-                    "ReplaySSM cache_ring is not supported on CPU"
-                )
-            replay_args = {}
-        else:
-            replay_args = {
-                "cache_ring": cache_ring,
-                "replayssm_rawv": replayssm_rawv,
-                "replayssm_rawk": replayssm_rawk,
-                "replayssm_g": replayssm_g,
-                "replayssm_beta": replayssm_beta,
-                "ring_indices": ring_indices,
-            }
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -245,7 +230,12 @@ class TritonKDAKernel(LinearAttnKernelBase):
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=lower_bound,
-            **replay_args,
+            cache_ring=cache_ring,
+            replayssm_rawv=replayssm_rawv,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            ring_indices=ring_indices,
         )
 
     def extend(

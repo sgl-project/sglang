@@ -1816,7 +1816,17 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const std::optional<at::Tensor>& intermediate_states_buffer,
     const std::optional<at::Tensor>& intermediate_state_indices,
     std::optional<int64_t> cache_steps,
-    const std::optional<at::Tensor>& retrieve_parent_token) {
+    const std::optional<at::Tensor>& retrieve_parent_token,
+    bool cache_ring,
+    const std::optional<at::Tensor>& replayssm_rawv,
+    const std::optional<at::Tensor>& replayssm_rawk,
+    const std::optional<at::Tensor>& replayssm_g,
+    const std::optional<at::Tensor>& replayssm_beta,
+    const std::optional<at::Tensor>& ring_indices) {
+  TORCH_CHECK(
+      !cache_ring && !replayssm_rawv.has_value() && !replayssm_rawk.has_value() && !replayssm_g.has_value() &&
+          !replayssm_beta.has_value() && !ring_indices.has_value(),
+      "ReplaySSM cache_ring is not supported on CPU");
   CHECK_DIM(4, q);
   CHECK_DIM(4, v);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);

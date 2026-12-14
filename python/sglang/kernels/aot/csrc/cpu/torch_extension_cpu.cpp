@@ -616,7 +616,13 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const std::optional<at::Tensor>& intermediate_states_buffer,
     const std::optional<at::Tensor>& intermediate_state_indices,
     std::optional<int64_t> cache_steps,
-    const std::optional<at::Tensor>& retrieve_parent_token);
+    const std::optional<at::Tensor>& retrieve_parent_token,
+    bool cache_ring,
+    const std::optional<at::Tensor>& replayssm_rawv,
+    const std::optional<at::Tensor>& replayssm_rawk,
+    const std::optional<at::Tensor>& replayssm_g,
+    const std::optional<at::Tensor>& replayssm_beta,
+    const std::optional<at::Tensor>& ring_indices);
 // fused_gdn_gating
 std::tuple<at::Tensor, at::Tensor>
 fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b, const at::Tensor& dt_bias);
@@ -1125,7 +1131,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "a, Tensor b, Tensor(a!) initial_state_source, Tensor initial_state_indices, Tensor cu_seqlens, bool "
       "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0, bool is_kda=False, "
       "float? lower_bound=None, bool disable_state_update=False, Tensor(b!)? intermediate_states_buffer=None, "
-      "Tensor? intermediate_state_indices=None, int? cache_steps=None, Tensor? retrieve_parent_token=None) -> Tensor");
+      "Tensor? intermediate_state_indices=None, int? cache_steps=None, Tensor? retrieve_parent_token=None, "
+      "bool cache_ring=False, Tensor? replayssm_rawv=None, Tensor? replayssm_rawk=None, "
+      "Tensor? replayssm_g=None, Tensor? replayssm_beta=None, Tensor? ring_indices=None) -> Tensor");
   m.impl("fused_sigmoid_gating_delta_rule_update_cpu", torch::kCPU, &fused_sigmoid_gating_delta_rule_update_cpu);
   // fused_gdn_gating
   m.def("fused_gdn_gating_cpu(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias) -> (Tensor, Tensor)");
