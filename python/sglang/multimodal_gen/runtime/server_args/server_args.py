@@ -365,7 +365,7 @@ class ServerArgs(DisaggServerArgsMixin):
     allow_request_lora_paths: bool = False
     # LoRA adapters held in device memory at once; the least recently used
     # request adapter is evicted to load another.
-    max_loaded_loras: int = 8
+    max_device_loras: int = 8
 
     # Component path overrides (key = model_index.json component name, value = path)
     component_paths: dict[str, str] = field(default_factory=dict)
@@ -783,8 +783,8 @@ class ServerArgs(DisaggServerArgsMixin):
         return tuple(buckets) or DEFAULT_BCG_TEXT_BUCKETS
 
     def _validate_request_lora(self):
-        if self.max_loaded_loras < 1:
-            raise ValueError("--max-loaded-loras must be at least 1")
+        if self.max_device_loras < 1:
+            raise ValueError("--max-device-loras must be at least 1")
         if self.lora_paths and self.enable_torch_compile:
             raise ValueError(
                 "--lora-paths cannot be combined with --enable-torch-compile: "
@@ -793,12 +793,12 @@ class ServerArgs(DisaggServerArgsMixin):
                 "--enable-breakable-cuda-graph."
             )
         registry = parse_lora_paths(self.lora_paths)
-        if len(registry) > self.max_loaded_loras:
+        if len(registry) > self.max_device_loras:
             logger.info(
-                "%d adapters registered with --lora-paths and --max-loaded-loras "
+                "%d adapters registered with --lora-paths and --max-device-loras "
                 "is %d; the least recently used ones are reloaded on demand.",
                 len(registry),
-                self.max_loaded_loras,
+                self.max_device_loras,
             )
 
     def _validate_breakable_cuda_graph(self):
@@ -3510,9 +3510,9 @@ class ServerArgs(DisaggServerArgsMixin):
             ),
         )
         parser.add_argument(
-            "--max-loaded-loras",
+            "--max-device-loras",
             type=int,
-            default=ServerArgs.max_loaded_loras,
+            default=ServerArgs.max_device_loras,
             help=(
                 "Maximum LoRA adapters kept in device memory. Loading another "
                 "evicts the least recently used request adapter; the server's own "

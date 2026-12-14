@@ -590,7 +590,7 @@ image = client.images.generate(
 
 A request's list replaces the server's adapters for that request only, so list every adapter it needs, including a distilled one the server applies. Requests without `lora` keep the server's adapters, and their output is unchanged.
 
-Request adapters are always applied unmerged: a request with `{"name": "anime", "scale": 0.8}` produces the same bytes as a server started with `--lora-path <anime> --lora-scale 0.8 --lora-merge-mode dynamic`. Requests with different adapter lists never share a dynamic batch. Each adapter loads the first time a request uses it; `--max-loaded-loras` (default 8) caps how many stay in device memory, evicting the least recently used request adapter. The server's own adapters are never evicted.
+Request adapters are always applied unmerged: a request with `{"name": "anime", "scale": 0.8}` produces the same bytes as a server started with `--lora-path <anime> --lora-scale 0.8 --lora-merge-mode dynamic`. Requests with different adapter lists never share a dynamic batch. Each adapter loads the first time a request uses it; `--max-device-loras` (default 8) caps how many stay in device memory, evicting the least recently used request adapter. The server's own adapters are never evicted.
 
 Combinations the server rejects:
 
@@ -761,7 +761,7 @@ curl -sS -X GET "http://localhost:30010/v1/list_loras"
 Notes:
 - If LoRA is not enabled for the current pipeline, the server will return an error.
 - `num_lora_layers_with_weights` counts only layers that have LoRA weights applied for the active adapter.
-- `request_adapters` lists the adapters loaded for per-request LoRA, least recently used first, and `max_loaded_loras` the cap on loaded adapters.
+- `request_adapters` lists the adapters loaded for per-request LoRA, least recently used first, and `max_device_loras` the cap on loaded adapters.
 
 ### Example: Switching LoRAs
 
