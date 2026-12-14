@@ -31,7 +31,9 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 kimi_k3,
                 "get_parallel",
                 return_value=SimpleNamespace(
-                    pp_group=SimpleNamespace(is_last_rank=False)
+                    pp_group=SimpleNamespace(
+                        is_first_rank=start == 0, is_last_rank=False
+                    )
                 ),
             ),
             patch.object(kimi_k3, "LogitsProcessor"),
@@ -118,10 +120,14 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
             vision_config=object(),
             text_config=object(),
         )
+        language_model = MagicMock()
+        language_model.pp_group = SimpleNamespace(is_first_rank=True)
         with (
             patch.object(kimi_k3, "KimiK3VisionTower") as tower,
             patch.object(kimi_k3, "KimiK3MultiModalProjector") as projector,
-            patch.object(kimi_k3, "KimiK3LinearForCausalLM", return_value=MagicMock()),
+            patch.object(
+                kimi_k3, "KimiK3LinearForCausalLM", return_value=language_model
+            ),
         ):
             model = kimi_k3.KimiK3ForConditionalGeneration(config)
         return model, tower, projector
@@ -180,6 +186,145 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
         self.assertFalse(
             is_encoderless_language_only_model(["Qwen2VLForConditionalGeneration"])
         )
+
+
+class TestKimiK3VisionSkipping(CustomTestCase):
+    def _build(
+        self,
+        *,
+        model_cls=kimi_k3.KimiK3ForConditionalGeneration,
+        is_first_rank: bool = True,
+        encoder_only: bool = False,
+        disaggregation_mode: str = "null",
+        transfer_backend: str = "mooncake",
+        enable_pd_role_switch: bool = False,
+    ):
+        config = SimpleNamespace(
+            language_only=False,
+            language_model_only=False,
+            encoder_only=encoder_only,
+            vision_config=object(),
+            text_config=object(),
+        )
+        language_model = MagicMock()
+        language_model.pp_group = SimpleNamespace(is_first_rank=is_first_rank)
+        disagg = SimpleNamespace(
+            disaggregation_mode=disaggregation_mode,
+            disaggregation_transfer_backend=transfer_backend,
+            enable_pd_role_switch=enable_pd_role_switch,
+        )
+        with (
+            patch.object(kimi_k3, "get_disagg", return_value=disagg),
+            patch.object(kimi_k3, "KimiK3VisionTower") as tower,
+            patch.object(kimi_k3, "KimiK3MultiModalProjector") as projector,
+            patch.object(
+                kimi_k3, "KimiK3LinearForCausalLM", return_value=language_model
+            ) as lm_cls,
+        ):
+            model = model_cls(config)
+        return model, tower, projector, lm_cls
+
+    def test_non_first_pp_rank_skips_vision_init_precompile_and_weights(self):
+        """Non-first PP ranks skip vision module construction, precompile, and weights."""
+        weight = torch.zeros(1)
+        checkpoint = [
+            ("vision_tower.patch_embed.proj.weight", weight),
+            ("mm_projector.proj.0.weight", weight),
+            ("language_model.model.norm.weight", weight),
+        ]
+        for model_cls in (
+            kimi_k3.KimiK3ForConditionalGeneration,
+            kimi_k3.KimiK31ForConditionalGeneration,
+        ):
+            with self.subTest(model_cls=model_cls.__name__):
+                model, tower, projector, lm_cls = self._build(
+                    model_cls=model_cls, is_first_rank=False, encoder_only=False
+                )
+                lm_cls.assert_called_once()
+                tower.assert_not_called()
+                projector.assert_not_called()
+                self.assertIsNone(model.vision_tower)
+                self.assertIsNone(model.mm_projector)
+                model.precompile_kernels_after_loading()
+                streamed = []
+                model.language_model.load_weights.side_effect = streamed.extend
+                with self.assertNoLogs(kimi_k3.logger, level="WARNING"):
+                    model.load_weights(iter(checkpoint))
+                self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
+
+    def test_first_pp_rank_and_encoder_only_build_vision_modules(self):
+        """PP rank 0 and encoder-only mode still build the vision tower and projector."""
+        model, tower, projector, lm_cls = self._build(
+            is_first_rank=True, encoder_only=False
+        )
+        lm_cls.assert_called_once()
+        tower.assert_called_once_with(model.config.vision_config)
+        projector.assert_called_once_with(model.config.vision_config)
+        self.assertIs(model.vision_tower, tower.return_value)
+        self.assertIs(model.mm_projector, projector.return_value)
+
+        model, tower, projector, lm_cls = self._build(
+            is_first_rank=False, encoder_only=True
+        )
+        lm_cls.assert_not_called()
+        self.assertIsNone(model.language_model)
+        tower.assert_called_once_with(model.config.vision_config)
+        projector.assert_called_once_with(model.config.vision_config)
+        self.assertIs(model.vision_tower, tower.return_value)
+        self.assertIs(model.mm_projector, projector.return_value)
+
+    def test_pd_decode_skips_vision_init_precompile_and_weights(self):
+        """Non-role-switching PD decode ranks skip vision modules, precompile, and weights."""
+        weight = torch.zeros(1)
+        checkpoint = [
+            ("vision_tower.patch_embed.proj.weight", weight),
+            ("mm_projector.proj.0.weight", weight),
+            ("language_model.model.norm.weight", weight),
+        ]
+        for model_cls in (
+            kimi_k3.KimiK3ForConditionalGeneration,
+            kimi_k3.KimiK31ForConditionalGeneration,
+        ):
+            with self.subTest(model_cls=model_cls.__name__):
+                model, tower, projector, lm_cls = self._build(
+                    model_cls=model_cls,
+                    is_first_rank=True,
+                    disaggregation_mode="decode",
+                    transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                )
+                lm_cls.assert_called_once()
+                self.assertTrue(model._skip_vision)
+                tower.assert_not_called()
+                projector.assert_not_called()
+                self.assertIsNone(model.vision_tower)
+                self.assertIsNone(model.mm_projector)
+                model.precompile_kernels_after_loading()
+                streamed = []
+                model.language_model.load_weights.side_effect = streamed.extend
+                with self.assertNoLogs(kimi_k3.logger, level="WARNING"):
+                    model.load_weights(iter(checkpoint))
+                self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
+
+    def test_pd_decode_keeps_vision_for_role_switch_fake_transfer_or_prefill(self):
+        """PD decode keeps vision when role switch or fake transfer is enabled, or on prefill."""
+        for label, overrides in (
+            ("role_switch", dict(enable_pd_role_switch=True)),
+            ("fake_transfer", dict(transfer_backend="fake")),
+            ("prefill_pp0", dict(disaggregation_mode="prefill")),
+        ):
+            with self.subTest(case=label):
+                kwargs = dict(
+                    is_first_rank=True,
+                    disaggregation_mode="decode",
+                    transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                )
+                kwargs.update(overrides)
+                model, tower, projector, _ = self._build(**kwargs)
+                self.assertFalse(model._skip_vision)
+                tower.assert_called_once_with(model.config.vision_config)
+                projector.assert_called_once_with(model.config.vision_config)
 
 
 if __name__ == "__main__":
