@@ -1272,6 +1272,30 @@ def test_hunyuan_quality_qknorm_stays_unmounted_without_cute_kernel():
 
 
 # -------------------------------------------------------------------------
+# MiniMax H3 encoder -- right/bottom reflection and causal zero padding
+# -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("time_stride", [1, 2])
+@pytest.mark.parametrize("mode", ["reflect", "replicate"])
+@pytest.mark.parametrize("frames", [1, 5])
+@torch.no_grad()
+def test_h3_downsample_padding_dispatch(time_stride, mode, frames):
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.vae_cnn import (
+        Downsample3D,
+    )
+
+    layer = Downsample3D(8, 8, time_stride=time_stride, padding_mode=mode).cuda()
+    x = torch.randn(1, 8, frames, 12, 16, device="cuda")
+    expected = layer.conv(F.pad(x, (0, 1, 0, 1, 0, 0), mode=mode))
+    with patch.object(layer.conv, "forward", wraps=layer.conv.forward) as conv:
+        actual = layer(x)
+        fused = frames == 5 and mode == "reflect" and torch.version.hip is None
+        assert conv.call_args.kwargs.get("pre_padded", False) == fused
+    assert torch.equal(actual, expected)
+
+
+# -------------------------------------------------------------------------
 # Wan VAE -- fused RMSNorm+SiLU module gate
 # -------------------------------------------------------------------------
 

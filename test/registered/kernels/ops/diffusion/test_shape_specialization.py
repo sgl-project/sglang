@@ -28,6 +28,7 @@ from sglang.kernels.ops.diffusion import (
     fuse_layernorm_scale_shift_gate_select01_kernel,
     fuse_residual_layernorm_scale_shift_gate_select01_kernel,
     fuse_scale_shift_kernel,
+    h3_downsample_pad,
     ltx2_ada_values9,
 )
 from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
@@ -228,6 +229,9 @@ LAUNCHES = {
     "temb_table_slices": _temb_table_slices,
     "ltx2_ada_values9": _ltx2_ada_values9,
     "pack_qkv": _pack_qkv,
+    "h3_downsample_pad": lambda n: h3_downsample_pad(
+        _bf16(1, 8, n, max(n, 2), max(n, 2))
+    ),
     "wan_cat_pad": _wan_cat_pad,
     "wan_cat_pad_channels_first": _wan_cat_pad_channels_first,
     "wan_dup_up3d": _wan_dup_up3d,
