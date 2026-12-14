@@ -28,8 +28,12 @@ if command -v uv >/dev/null 2>&1; then
     df_dir="$cache_dir"
     [ -d "$df_dir" ] || df_dir=/
     used="$(df --output=pcent "$df_dir" 2>/dev/null | tr -dc '0-9')"
-    if [ "${used:-0}" -ge 85 ]; then
-        echo "uv cache filesystem at ${used}% — pruning"
+    avail_gb="$(df -BG --output=avail "$df_dir" 2>/dev/null | tr -dc '0-9')"
+    # Prune only when the disk is both mostly full and short on absolute free
+    # space: 85% of a multi-TB disk still leaves hundreds of GB.
+    min_free_gb="${SGLANG_CI_UV_PRUNE_MIN_FREE_GB:-300}"
+    if [ "${used:-0}" -ge 85 ] && [ "${avail_gb:-0}" -lt "$min_free_gb" ]; then
+        echo "uv cache filesystem at ${used}% (${avail_gb} GB free) — pruning"
         prune_dirs=("$cache_dir")
         if [ -n "${RUNNER_NAME:-}" ] && [ -d "${cache_dir}-runners/${RUNNER_NAME}" ]; then
             prune_dirs+=("${cache_dir}-runners/${RUNNER_NAME}")
@@ -40,6 +44,24 @@ if command -v uv >/dev/null 2>&1; then
                 || echo "uv cache prune skipped for $dir (busy or failed)"
         done
     fi
+fi
+
+# Remove diffusion overlay models materialized under the legacy per-container
+# path. Since the diffusion cache moved to the shared mount
+# (SGLANG_DIFFUSION_CACHE_ROOT), only jobs from branches that predate the move
+# still write here, and nothing reuses or evicts these copies (tens of GB each).
+# Skip copies touched in the last 2 hours or held open by a process.
+legacy_overlay_dir="${HOME:-/root}/.cache/sgl_diffusion/materialized_models"
+if [ -d "$legacy_overlay_dir" ] \
+    && [ "${SGLANG_DIFFUSION_CACHE_ROOT:-}" != "${HOME:-/root}/.cache/sgl_diffusion" ]; then
+    swept=0
+    for model_dir in "$legacy_overlay_dir"/*; do
+        [ -d "$model_dir" ] || continue
+        find "$model_dir" -maxdepth 0 -mmin -120 -print -quit | grep -q . && continue
+        find /proc/[0-9]*/fd -lname "$model_dir/*" -print -quit 2>/dev/null | grep -q . && continue
+        rm -rf "$model_dir" && swept=$((swept + 1))
+    done
+    [ "$swept" -gt 0 ] && echo "Swept $swept stale diffusion overlay model(s) from $legacy_overlay_dir"
 fi
 
 # Skip entirely when venv mode is disabled — no /tmp/sglang-ci-* dir exists
