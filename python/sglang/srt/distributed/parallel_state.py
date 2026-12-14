@@ -2835,8 +2835,7 @@ def initialize_model_parallel(
         moe_dp_size: GPUs used for MoE data parallelism.
         attn_dcp_size: GPUs used for decode context parallelism, which splits
             the KV cache across GPUs within each tensor-parallel group during
-            decoding. Must be a divisor of `tp_size` and is currently only
-            supported on the AMD HIP platform.
+            decoding. Must divide `tp_size` and requires platform support.
         shared_experts_tp_size: optional shared-expert TP width. May span
             interleave prefill CP within one attention replica; the validated
             width divides attention TP x CP and never crosses DP or PP.
@@ -2904,12 +2903,16 @@ def initialize_model_parallel(
             f"decode_context_parallel_size ({decode_context_parallel_size}) must be >= 1"
         )
     if decode_context_parallel_size > 1 and not (
-        is_hip() or is_cuda() or _is_npu or _is_xpu
+        is_hip()
+        or is_cuda()
+        or _is_npu
+        or _is_xpu
+        or platforms.current_platform.supports_decode_context_parallel()
     ):
         raise RuntimeError(
             "Decode context parallel (decode_context_parallel_size > 1) is "
-            "currently only supported on the AMD HIP, CUDA, NPU, or Intel XPU "
-            "platform, but got decode_context_parallel_size "
+            "supported on AMD HIP, CUDA, NPU, Intel XPU, or platforms that "
+            "opt in. Got decode_context_parallel_size "
             f"({decode_context_parallel_size}) on an unsupported platform."
         )
     if tensor_model_parallel_size % decode_context_parallel_size != 0:
