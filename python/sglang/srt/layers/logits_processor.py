@@ -1991,8 +1991,10 @@ class LogitsProcessor(nn.Module):
     def _casts_gathered_shards(self, logits: torch.Tensor) -> bool:
         """Whether _copy_logits_to_buffer lays the gathered [rows, attn_tp, shard]
         logits out as [rows, vocab] in its float32 cast, saving a copy."""
+        # transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
         return (
-            logits.is_cuda
+            not _is_npu
+            and logits.is_cuda
             and logits.dtype in (torch.float16, torch.bfloat16)
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather_dp_attn
