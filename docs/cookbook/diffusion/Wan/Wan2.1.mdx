@@ -30,6 +30,14 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 Choose the 1.3B T2V model for consumer-GPU experiments and the 14B models when quality matters more than footprint. Wan2.1 is a dense DiT family; for timestep-specialized MoE capacity or the unified 5B TI2V path, use Wan2.2 instead.
 
+Additional registered checkpoints use their own sampling defaults:
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.1-T2V-1.3B-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.1-T2V-1.3B-Diffusers`<br/>`IPostYellow/TurboWan2.1-T2V-14B-Diffusers`<br/>`IPostYellow/TurboWan2.1-T2V-14B-720P-Diffusers` |
+| Wan Fun | `weizhou03/Wan2.1-Fun-1.3B-InP-Diffusers` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.

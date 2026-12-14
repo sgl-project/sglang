@@ -30,6 +30,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 Choose it for identity-sensitive portrait edits, multi-person composition, typography replacement, and geometry-aware design work. It is substantially heavier than small specialist editors, and consistency is improved rather than guaranteed; evaluate untouched-region drift on the actual editing workload.
 
+The registry also recognizes `Qwen/Qwen-Image-Edit` and
+`Qwen/Qwen-Image-Edit-2509`. The examples below target 2511.
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
