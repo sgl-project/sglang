@@ -22,7 +22,7 @@ from sglang.test.test_programs import (
 from sglang.test.test_utils import CustomTestCase
 
 # Default model available on Atlas Cloud.
-DEFAULT_ATLASCLOUD_MODEL = "deepseek-ai/DeepSeek-V3.1-Terminus"
+DEFAULT_ATLASCLOUD_MODEL = "deepseek-ai/deepseek-v4-flash"
 
 
 class TestAtlasCloudBackend(CustomTestCase):

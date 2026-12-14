@@ -15,7 +15,7 @@ class AtlasCloud(OpenAI):
     defaults.
 
     Args:
-        model_name: The model to use, e.g. "deepseek-ai/DeepSeek-V3.1-Terminus".
+        model_name: The model to use, e.g. "deepseek-ai/deepseek-v4-flash".
         api_key: Atlas Cloud API key. Defaults to ATLASCLOUD_API_KEY env var.
         base_url: Override the Atlas Cloud endpoint. Defaults to the Atlas Cloud API.
         chat_template: Optional custom chat template.
