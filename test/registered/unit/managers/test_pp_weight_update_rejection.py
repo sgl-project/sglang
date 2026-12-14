@@ -1,46 +1,141 @@
 """A pipeline stage that holds no expert block must refuse with the others."""
 
 import sys
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     gather_pp_weight_update_rejection,
+    stage_weight_update_rejection,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=35, suite="base-a-test-cpu")
+register_cpu_ci(est_time=90, suite="base-a-test-cpu")
 
 REASON = "Online weight updates are not supported for this MXFP4 expert block"
+OWN_REASON = "Online weight updates are not supported while the weight cache is active"
+
+try:
+    from sglang.srt.hardware_backend.mlx.model_runner_stub import (
+        _DummyModel as MlxStubModel,
+    )
+except ModuleNotFoundError:
+    # That module imports mlx.core, so a CPU host gets its class body verbatim
+    # (hardware_backend/mlx/model_runner_stub.py:84-90).
+    class MlxStubModel:
+        """Minimal stand-in so that `inspect.signature(model.forward)` and
+        `getattr(model, ...)` calls in ModelRunner.__init__ don't crash."""
+
+        @staticmethod
+        def forward():
+            pass
 
 
 def _request():
     return UpdateWeightFromDiskReqInput(model_path="unused", load_format="auto")
 
 
+def _module(*, marked=False):
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False))
+    if marked:
+        model[0]._derived_weight_cache_error = REASON
+    return model
+
+
 class _Runner:
     """A model runner with no model-owned derived-weight constraint of its own."""
 
-    def __init__(self):
+    def __init__(self, own_reason=None):
         self.writes = []
         self.weight_updater = SimpleNamespace(
-            load_rejection=lambda op: None,
+            load_rejection=lambda op: own_reason,
             update_weights_from_disk=self._update_weights_from_disk,
         )
 
     def _update_weights_from_disk(self, model_path, load_format, **kwargs):
         self.writes.append("w")
         return True, "Succeeded to update model weights."
+
+
+class TestStageRejection(CustomTestCase):
+    """What one stage's own model publishes, before any gather."""
+
+    @staticmethod
+    def _worker(model):
+        return SimpleNamespace(
+            model_runner=SimpleNamespace(model=model), weight_update_runners=lambda: []
+        )
+
+    def test_a_marked_model_yields_its_reason(self):
+        self.assertEqual(
+            stage_weight_update_rejection(self._worker(_module(marked=True))), REASON
+        )
+
+    def test_a_clean_model_yields_none(self):
+        self.assertIsNone(stage_weight_update_rejection(self._worker(_module())))
+
+    def test_the_mlx_stub_model_yields_none_instead_of_raising(self):
+        # _DummyModel is a bare class: walking .modules() on it raises.
+        self.assertIsNone(stage_weight_update_rejection(self._worker(MlxStubModel())))
+
+    def test_a_worker_without_a_model_runner_yields_none(self):
+        self.assertIsNone(stage_weight_update_rejection(SimpleNamespace()))
+        self.assertIsNone(stage_weight_update_rejection(None))
+
+
+class TestSchedulerWiring(CustomTestCase):
+    """Scheduler.init_weight_updater must pass the gathered reason on."""
+
+    @staticmethod
+    def _init(tp_worker, pp_group):
+        scheduler = SimpleNamespace(
+            tp_worker=tp_worker,
+            draft_worker=None,
+            memory_saver_adapter=None,
+            flush_cache=lambda **kwargs: True,
+            is_fully_idle=lambda **kwargs: True,
+            metrics_collector=None,
+        )
+        with get_parallel().override(
+            tp_group=SimpleNamespace(cpu_group=None), pp_group=pp_group
+        ):
+            Scheduler.init_weight_updater(scheduler)
+        return scheduler.weight_updater
+
+    def test_a_dense_stage_refuses_with_the_gathered_reason(self):
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=_module()),
+            weight_update_runners=lambda: [],
+        )
+        group = SimpleNamespace(
+            world_size=2, all_gather_object=lambda obj: [None, REASON]
+        )
+        manager = self._init(worker, group)
+        self.assertEqual(manager.pp_weight_update_rejection, REASON)
+        output = manager.update_weights_from_disk(_request())
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, REASON)
+
+    def test_an_mlx_stage_starts_and_shares_nothing(self):
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=MlxStubModel()),
+            weight_update_runners=lambda: [],
+        )
+        manager = self._init(worker, SimpleNamespace(world_size=1))
+        self.assertIsNone(manager.pp_weight_update_rejection)
 
 
 class TestSharedPpRejection(CustomTestCase):
@@ -71,6 +166,12 @@ class TestSharedPpRejection(CustomTestCase):
         self.assertEqual(output.message, REASON)
         self.assertEqual(runner.writes, [])
 
+    def test_the_stages_own_reason_wins_over_the_shared_one(self):
+        manager = self._manager(pp_rejection=REASON, runner=_Runner(OWN_REASON))
+        self.assertEqual(
+            manager._weight_update_error("update_weights_from_disk"), OWN_REASON
+        )
+
     def test_without_a_shared_reason_the_same_stage_writes(self):
         runner = _Runner()
         output = self._manager(
@@ -87,8 +188,7 @@ class TestSharedPpRejection(CustomTestCase):
         )
 
 
-def _run_gather(rank, init_method, reasons):
-    world_size = 2
+def _run_gather(rank, world_size, group_ranks, init_method, reasons, expected):
     dist.init_process_group(
         backend="gloo",
         init_method=init_method,
@@ -99,7 +199,7 @@ def _run_gather(rank, init_method, reasons):
     group = None
     try:
         group = parallel_state.init_model_parallel_group(
-            group_ranks=[list(range(world_size))],
+            group_ranks=group_ranks,
             local_rank=rank,
             backend="gloo",
             use_pynccl=False,
@@ -112,20 +212,61 @@ def _run_gather(rank, init_method, reasons):
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         ):
             shared = gather_pp_weight_update_rejection(group, reasons[rank])
-        assert shared == REASON, (rank, shared)
+        assert shared == expected[rank], (rank, shared)
     finally:
         if group is not None:
             group.destroy()
         dist.destroy_process_group()
 
 
-def test_a_dense_stage_learns_another_stage_reason_on_gloo(tmp_path):
-    """Two real processes over a gloo PP group; only rank 1 has the reason."""
-    mp.spawn(
+def _spawn_bounded(seconds, *args, **kwargs):
+    """Fail fast: a rank that never reaches the gather blocks its peers on the
+    group's own 120-minute gloo timeout, which is longer than any CI job."""
+    context = mp.spawn(*args, join=False, **kwargs)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and any(
+        process.is_alive() for process in context.processes
+    ):
+        time.sleep(0.1)
+    stuck = [process.pid for process in context.processes if process.is_alive()]
+    for process in context.processes:
+        if process.is_alive():
+            process.terminate()
+        process.join()
+    assert not stuck, f"ranks {stuck} never reached the gather"
+    assert all(process.exitcode == 0 for process in context.processes), [
+        process.exitcode for process in context.processes
+    ]
+
+
+@pytest.mark.parametrize(
+    "world_size,group_ranks,reasons,expected",
+    [
+        # pp=2, tp=1: one group of both stages.
+        (2, [[0, 1]], (None, REASON), (REASON, REASON)),
+        # tp=2, pp=2: one group per TP position, [[0,2],[1,3]].
+        (4, [[0, 2], [1, 3]], (None, None, REASON, None), (REASON, None, REASON, None)),
+    ],
+)
+def test_a_dense_stage_learns_another_stages_reason_on_gloo(
+    tmp_path, world_size, group_ranks, reasons, expected
+):
+    """Real processes over real gloo pipeline groups of the scheduler's shapes.
+
+    The group is built by `init_model_parallel_group`, as the scheduler builds
+    it, but this stands in for a serving launch: no model is loaded.
+    """
+    _spawn_bounded(
+        60,
         _run_gather,
-        args=((tmp_path / "rendezvous").as_uri(), (None, REASON)),
-        nprocs=2,
-        join=True,
+        args=(
+            world_size,
+            group_ranks,
+            (tmp_path / f"rendezvous{world_size}").as_uri(),
+            reasons,
+            expected,
+        ),
+        nprocs=world_size,
     )
 
 

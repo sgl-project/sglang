@@ -368,6 +368,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
     gather_pp_weight_update_rejection,
+    stage_weight_update_rejection,
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
@@ -399,9 +400,6 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
-from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    _unsupported_derived_weight_cache_error,
-)
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -2934,12 +2932,6 @@ class Scheduler(
         )
 
     def init_weight_updater(self) -> None:
-        runner = getattr(self.tp_worker, "model_runner", None)
-        local_rejection = (
-            _unsupported_derived_weight_cache_error(runner.model)
-            if runner is not None and runner.model is not None
-            else None
-        )
         self.weight_updater = SchedulerWeightUpdaterManager(
             tp_worker=self.tp_worker,
             draft_worker=self.draft_worker,
@@ -2949,7 +2941,7 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
             pp_weight_update_rejection=gather_pp_weight_update_rejection(
-                get_parallel().pp_group, local_rejection
+                get_parallel().pp_group, stage_weight_update_rejection(self.tp_worker)
             ),
         )
 

@@ -3626,8 +3626,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             all_success = all([r.success for r in result])
             if all_success is True:
                 self._update_model_path_info(obj.model_path, obj.load_format)
-            all_message = [r.message for r in result]
-            all_message = " | ".join(all_message)
+            all_message = " | ".join(dict.fromkeys(r.message for r in result))
             all_paused_requests = [r.num_paused_requests for r in result]
             return all_success, all_message, all_paused_requests
 

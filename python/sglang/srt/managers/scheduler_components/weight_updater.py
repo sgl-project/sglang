@@ -66,6 +66,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
@@ -134,12 +135,24 @@ def gather_pp_weight_update_rejection(
     """The stage-local refusal, shared with the other pipeline stages.
 
     A stage holding no expert block cannot see another stage's derived-weight
-    constraint, while every stage answers an update itself.
+    constraint, while every stage answers an update itself. Only markers
+    published by loading are covered, which is what the predicate promises.
     """
     if pp_group is None or pp_group.world_size == 1:
         return local_reason
     reasons = pp_group.all_gather_object(local_reason)
     return next((reason for reason in reasons if reason is not None), None)
+
+
+def stage_weight_update_rejection(tp_worker: Any) -> Optional[str]:
+    """This stage's derived-weight refusal, or None.
+
+    Only a torch model can carry the marker; MLX runs a bare stub object.
+    """
+    model = getattr(getattr(tp_worker, "model_runner", None), "model", None)
+    if not isinstance(model, torch.nn.Module):
+        return None
+    return _unsupported_derived_weight_cache_error(model)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -251,8 +264,6 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
-        if self.pp_weight_update_rejection is not None:
-            return self.pp_weight_update_rejection
         if "draft" in _parse_runner_selector(selector):
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
@@ -263,7 +274,7 @@ class SchedulerWeightUpdaterManager:
             error = runner.weight_updater.load_rejection(op)
             if error is not None:
                 return error
-        return None
+        return self.pp_weight_update_rejection
 
     def update_weights_from_distributed(
         self,
@@ -459,10 +470,6 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message=f"this platform has no weight-update handler {recv_req.handler!r}",
             )
-        if self.pp_weight_update_rejection is not None:
-            return PluginWeightUpdateReqOutput(
-                success=False, message=self.pp_weight_update_rejection
-            )
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
@@ -470,6 +477,10 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection("plugin_weight_update")
             if rejection is not None:
                 return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if self.pp_weight_update_rejection is not None:
+            return PluginWeightUpdateReqOutput(
+                success=False, message=self.pp_weight_update_rejection
+            )
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,
