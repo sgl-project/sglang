@@ -306,6 +306,11 @@ void _float8_linear_impl(
   auto [parallel_on_M, block_m, Mc, Mc_parallel] = get_m_blocking(M);
 
   // scales shape = [Nc, G, block_n]
+  TORCH_CHECK(
+      wei_quant_mode == PER_TENSOR ||
+          (weight_scales.dim() == 3 && weight_scales.size(0) == Nc && weight_scales.size(1) > 0 &&
+           weight_scales.size(2) == block_n),
+      "Float8 linear: weight scales must have shape [Nc, G, block_n] with positive G");
   int64_t num_groups = wei_quant_mode == PER_TENSOR ? 1 : weight_scales.size(1);
   TORCH_CHECK(K % num_groups == 0, "K should be divisible by num_groups");
   int64_t group_size = K / num_groups;
