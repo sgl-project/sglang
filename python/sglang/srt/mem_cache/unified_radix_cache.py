@@ -681,8 +681,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._settle is not None:
             # The controller restarts its issue numbering in the reset below.
             self._settle.reset()
-            self._prefetch_handles_by_seq.clear()
-            self._settled_prefetch_seqs.clear()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -862,10 +860,6 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             return
         self._settle = SettleWindow()
-        # Lookups still registered, by issue number; settled ones awaiting
-        # their drain.
-        self._prefetch_handles_by_seq: dict[int, CacheRequestHandle] = {}
-        self._settled_prefetch_seqs: set[int] = set()
         self._settle_reports = (
             self.tp_world_size == 1
             or torch.distributed.get_rank(group=self.tp_group) == 0
@@ -3687,7 +3681,7 @@ class UnifiedRadixCache(BasePrefixCache):
             comp_xfers,
         )
         if self._settle is not None:
-            self._prefetch_handles_by_seq[operation.prefetch_seq] = request
+            self._settle.register(operation.prefetch_seq, request)
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -4795,8 +4789,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 if self._settle is not None:
                     # Every drained lookup leaves the issue-number map; a settled
                     # one was already revoked and only gets counted.
-                    self._prefetch_handles_by_seq.pop(operation.prefetch_seq, None)
-                    if operation.prefetch_seq in self._settled_prefetch_seqs:
+                    self._settle.pop_handle(operation.prefetch_seq)
+                    if self._settle.take_settled(operation.prefetch_seq):
                         self._account_settled_lookup(operation)
                         continue
                 self._invalidate_absent_from_hit_query(operation)
@@ -5488,12 +5482,12 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.drop_local_hits_below(self._settle.base)
 
     def _settle_prefetch_miss(self, seq: int) -> None:
-        handle = self._prefetch_handles_by_seq.pop(seq, None)
+        handle = self._settle.pop_handle(seq)
         info = None if handle is None else self.ongoing_prefetch.get(handle)
         if info is None or info.operation.prefetch_seq != seq:
             # Already drained or revoked, or the handle moved on to a new lookup.
             return
-        self._settled_prefetch_seqs.add(seq)
+        self._settle.mark_settled(seq)
         self._settle.counts.settled += 1
         self._settle.counts.settled_tokens += len(info.prefetch_key)
         self.storage_prefetch_retries.cancel(handle.rid)
@@ -5502,7 +5496,6 @@ class UnifiedRadixCache(BasePrefixCache):
     def _account_settled_lookup(self, operation) -> None:
         """The drain of a settled lookup: the below-threshold drain's accounting
         of its reduced count."""
-        self._settled_prefetch_seqs.discard(operation.prefetch_seq)
         self._invalidate_absent_from_hit_query(operation)
         self._account_prefetch_outcome(operation, revoked=True)
         hit_tokens = operation.storage_hit_count
