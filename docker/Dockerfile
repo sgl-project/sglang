@@ -751,10 +751,12 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
 # Ergo DeepGEMM for --moe-a2a-backend megamoe (python/sglang/srt/layers/moe/ergo_mega_moe.py):
 # sgl-project/DeepGEMM d66c3ad (v0.2.9) + docker/ergo/deepgemm/dg-0.2.9 patches 0001-0004, packaged by
 # DeepGEMM's own build_sgl_deep_gemm.sh into /dg, which PYTHONPATH puts ahead of the sgl-deep-gemm wheel.
+# libdw-dev: deep_jit/utils/exception.hpp includes elfutils/libdwfl.h (header only; _C.so does not link libdw).
 ARG ERGO_DEEPGEMM_COMMIT=d66c3ada7739c496c23638f93e0b3b3ec761adf0
 COPY docker/ergo/deepgemm/dg-0.2.9/ /tmp/ergo-deepgemm/
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends libdw-dev && rm -rf /var/lib/apt/lists/*; \
     git init /tmp/dgsrc; \
     git -C /tmp/dgsrc remote add origin https://github.com/sgl-project/DeepGEMM.git; \
     git -C /tmp/dgsrc fetch --depth 1 origin "${ERGO_DEEPGEMM_COMMIT}"; \
