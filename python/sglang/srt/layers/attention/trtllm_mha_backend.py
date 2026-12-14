@@ -304,6 +304,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
     _swa_tg_spec: str = ""
+    _prims_ts_padded_rows: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -601,6 +602,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"{self._swa_tg_spec!r}"
             )
         self._swa_tg_by_kv_heads: dict = {}
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: eager verify metadata takes q_len
+        # from spec_info, and Prims-TS serves Q with MLP-sync pad rows.
+        self._prims_ts_padded_rows = (
+            envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS.get()
+        )
         self._prims_ts = self._init_prims_ts(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
@@ -956,6 +962,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 kv_dtype=self.data_type,
                 out_dtype=self.q_data_type,
                 strict=strict,
+                padded_rows=self._prims_ts_padded_rows,
             )
         except Exception as e:  # noqa: BLE001 - experimental FlashInfer API
             if strict:
@@ -2169,6 +2176,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.is_ragged_verify = True
             else:
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
+                if self._prims_ts_padded_rows:
+                    # The eager MLP-sync prep pads input_ids to a multiple of
+                    # attn_tp_size; rows // batch is the verify width only while the
+                    # pad is shorter than the batch. spec_info carries the width.
+                    spec_w = getattr(forward_batch.spec_info, "num_tokens_per_req", -1)
+                    if (
+                        isinstance(spec_w, int)
+                        and 0 < spec_w
+                        and batch_size * spec_w <= forward_batch.input_ids.shape[0]
+                    ):
+                        tokens_per_req = spec_w
                 if self._prims_ts is not None:
                     self._prims_ts.prepare(batch_size, tokens_per_req)
                 metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(

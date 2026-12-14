@@ -349,6 +349,7 @@ class PrimsTSVerifyAttention:
         kv_dtype: torch.dtype,
         out_dtype: torch.dtype,
         strict: bool = False,
+        padded_rows: bool = False,
     ) -> None:
         from flashinfer.attention import prims_ts
 
@@ -358,6 +359,10 @@ class PrimsTSVerifyAttention:
         # trtllm-gen (plan / run failure, an uncovered call, a graph captured
         # without a plan) raises instead.
         self.strict = strict
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: a call whose Q has trailing pad
+        # rows past batch * q_len (the eager MLP-sync padding) runs its real rows;
+        # the pad rows of the output are zero.
+        self.padded_rows = padded_rows
         self.device = torch.device(device)
         self.page_size = page_size
         self.max_kv_len = max_kv_len
@@ -657,7 +662,7 @@ class PrimsTSVerifyAttention:
     # -------------------------------------------------------------------- run
     def _covers_rows(self, rows: int, q_rows: int) -> bool:
         """Whether a Q of ``q_rows`` rows serves a batch * q_len of ``rows``."""
-        return q_rows == rows
+        return q_rows == rows or (self.padded_rows and q_rows > rows)
 
     def run(
         self,
@@ -763,4 +768,20 @@ class PrimsTSVerifyAttention:
         return out.view(-1, num_qo_heads, head_dim)
 
     def _padded_output(self, name, q, rows, pad_rows, batch_size, q_len, heads, dim):
-        raise AssertionError("padded verify rows are not covered")
+        """A [rows + pad_rows, heads, dim] output whose pad rows are zero; the real
+        rows are written in place (PADDED_ROWS)."""
+        self._log_once(
+            ("pad", name, q_len),
+            "Prims-TS %s verify attention: Q with %d pad rows past batch %d x "
+            "q_len %d (eager MLP-sync padding) runs its real rows; pad rows are "
+            "zero (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS, first such call).",
+            name,
+            pad_rows,
+            batch_size,
+            q_len,
+        )
+        full_out = torch.empty(
+            (rows + pad_rows, heads, dim), dtype=self.out_dtype, device=q.device
+        )
+        full_out[rows:].zero_()
+        return full_out

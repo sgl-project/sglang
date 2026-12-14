@@ -1747,6 +1747,15 @@ class Envs:
     # Prims-TS window plan needs a second wave of CTAs while trtllm-gen switches to
     # its persistent Q64/KV256 kernel (VR TP8 L0: B >= 107).
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS = EnvStr("")
+    # Serve an eager target verify whose Q carries trailing pad rows: the MLP-sync
+    # prep (a gathered buffer, e.g. moe-a2a megamoe) pads input_ids to a multiple of
+    # attn_tp_size, so at q_len 7 an eager batch not a multiple of 8 (TP8; e.g. MRR
+    # 36 above the 32 graph cap) arrives with ceil8(7 * batch) rows. On: Prims-TS
+    # runs the batch * q_len real rows (pad rows zero) like trtllm-gen, and the eager
+    # verify metadata takes q_len from spec_info instead of rows // batch. Off: such
+    # a call is uncovered (falls back, or raises under
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

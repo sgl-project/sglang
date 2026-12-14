@@ -202,6 +202,70 @@ class TestWideReducerMode(CustomTestCase):
                 parse_reducer_mode(bad)
 
 
+class TestPaddedRows(CustomTestCase):
+    """SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: Q rows past batch * q_len
+    (eager MLP-sync padding) are zero in the output; off, the call falls back."""
+
+    def _attention(self, padded_rows):
+        fam = trtllm_mha_prims_ts.PrimsTSFamily(
+            name="swa",
+            mask_type="causal",
+            window_left=511,
+            num_qo_heads=2,
+            num_kv_heads=1,
+            head_dim=4,
+        )
+        att = trtllm_mha_prims_ts.PrimsTSVerifyAttention.__new__(
+            trtllm_mha_prims_ts.PrimsTSVerifyAttention
+        )
+        att.families = {"swa": fam}
+        att.strict, att.padded_rows = False, padded_rows
+        att.q_dtype = att.kv_dtype = att.out_dtype = torch.float32
+        att._validated, att._logged = set(), set()
+
+        def run(q, kv, seq_lens, page_table, *, out, **kwargs):
+            self.assertEqual(tuple(q.shape), (2, 3, 2, 4))
+            out.fill_(1.0)
+
+        att._wrappers = {("swa", 2, 3): SimpleNamespace(run=run)}
+        return att
+
+    def _run(self, att):
+        q = torch.randn(8, 2, 4)  # batch 2 x q_len 3 = 6 rows + 2 pad rows
+        k = torch.zeros(1, 1, 64, 4)
+        with patch.object(
+            trtllm_mha_prims_ts.torch.cuda,
+            "is_current_stream_capturing",
+            return_value=False,
+        ):
+            return self._launch(att, q, k)
+
+    def _launch(self, att, q, k):
+        return att.run(
+            "swa",
+            q,
+            (k, k),
+            torch.ones(2, dtype=torch.int32),
+            torch.zeros(2, 1, dtype=torch.int32),
+            q_len=3,
+            num_qo_heads=2,
+            num_kv_heads=1,
+            head_dim=4,
+            window_left=511,
+            softmax_scale=1.0,
+            output_scale=1.0,
+        )
+
+    def test_pad_rows_are_zero(self):
+        out = self._run(self._attention(True))
+        self.assertEqual(tuple(out.shape), (8, 2, 4))
+        self.assertTrue(torch.equal(out[:6], torch.ones(6, 2, 4)))
+        self.assertTrue(torch.equal(out[6:], torch.zeros(2, 2, 4)))
+
+    def test_off_is_uncovered(self):
+        self.assertIsNone(self._run(self._attention(False)))
+
+
 def _backend(*, draft_runner, data_type, swa_data_type=None):
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.is_draft_runner = draft_runner
