@@ -101,14 +101,19 @@ def has_hybrid_graph_handlers(
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers=(),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -736,6 +741,7 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=getattr(layer_model, "hybrid_prefill_graph_dense_layers", ()),
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,
