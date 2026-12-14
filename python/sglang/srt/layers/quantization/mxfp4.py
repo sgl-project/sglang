@@ -737,6 +737,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
         w2_weight_scale.quant_method = "group"
+        # Set by the aiter path of process_weights_after_loading: the scales'
+        # checkpoint shapes, which restore_weights_before_loading gives back.
+        layer.aiter_mxfp4_scale_shapes = None
 
         create_bias = (
             with_bias or not _is_hip
@@ -753,6 +756,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_aiter_moe:
+            # The aiter shuffle flattens the scales; the checkpoint loader writes
+            # them per expert. Every value is reloaded and shuffled again.
+            if layer.aiter_mxfp4_scale_shapes is not None:
+                w13_shape, w2_shape = layer.aiter_mxfp4_scale_shapes
+                layer.w13_weight_scale.data = layer.w13_weight_scale.data.view(
+                    w13_shape
+                )
+                layer.w2_weight_scale.data = layer.w2_weight_scale.data.view(w2_shape)
+            return
         if not self._stages_deepgemm_scales():
             return
         from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
@@ -1235,12 +1248,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if is_gfx95_supported() and k3_situ and use_aiter_gu_interleave:
                 layer.situ_gate_up_interleaved = True
 
-            layer.w13_weight_scale = torch.nn.Parameter(
-                shuffled_w13_scale, requires_grad=False
+            # Rebind .data, as for the weights, so the parameters keep their weight
+            # loaders for a reload; restore_weights_before_loading undoes the shapes.
+            layer.aiter_mxfp4_scale_shapes = (
+                layer.w13_weight_scale.shape,
+                layer.w2_weight_scale.shape,
             )
-            layer.w2_weight_scale = torch.nn.Parameter(
-                shuffled_w2_scale, requires_grad=False
-            )
+            layer.w13_weight_scale.data = shuffled_w13_scale
+            layer.w2_weight_scale.data = shuffled_w2_scale
 
             return
 
