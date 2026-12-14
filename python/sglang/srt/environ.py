@@ -361,6 +361,11 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # Qwen4 QSA decode / target verify / draft extend v2 on gfx95 (bf16 model, FP8
+    # E4M3FN NHD pool): the Q/K norm-RoPE-gate kernel also casts K/V and writes them
+    # into the pool, in place of the two casts and store_cache. EnvBool, default
+    # true; false/0/no/off disables. Read at model init by gfx95 QSA layers only.
+    SGLANG_ENABLE_QSA_HIP_KV_FOLD = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

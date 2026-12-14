@@ -270,7 +270,8 @@ def _qwen3_5_stage_facts(
     )
 
 
-if _is_cuda:
+# On ROCm only the Qwen4 QSA KV fold (forward_prepare_kv_fold) uses it.
+if _is_cuda or _is_hip:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
@@ -1498,6 +1499,38 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         gate = gate_out.view(seq_len, -1) if gate_out is not None else None
         return q, k, v, gate
 
+    def forward_prepare_kv_fold(self, positions, hidden_states, kv_cache):
+        """ROCm QSA: the fused prepare that also casts K/V to FP8 and writes them
+        at kv_cache = (k_buffer, v_buffer, loc), in place of the attention's store."""
+        # Same input handling as forward_prepare_fused_gate, which this replaces.
+        hidden_states = _select_fused_ar_input_for_linear(hidden_states, self.qkv_proj)
+        qkv, _ = self.qkv_proj(hidden_states)
+        q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
+        q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
+            q_gate,
+            k,
+            self.q_norm.weight.data,
+            self.k_norm.weight.data,
+            self.rotary_emb.cos_sin_cache,
+            positions,
+            self.q_norm.variance_epsilon,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.rotary_emb.rotary_dim,
+            has_gate=True,
+            mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
+            v=v,
+            kv_cache=kv_cache,
+        )
+        seq_len = qkv.shape[0]
+        return (
+            q_out.view(seq_len, -1),
+            k_out.view(seq_len, -1),
+            v,
+            gate_out.view(seq_len, -1),
+        )
+
     def forward_prepare_native(self, positions, hidden_states):
         if _use_aiter and isinstance(hidden_states, tuple):
             hidden_states = _select_fused_ar_input_for_linear(
@@ -1601,7 +1634,15 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        # kv_cache is set only by the ROCm Qwen4 QSA KV fold of a gated layer.
+        if kv_cache is not None:
+            return self.forward_prepare_kv_fold(
+                positions=positions,
+                hidden_states=hidden_states,
+                kv_cache=kv_cache,
+            )
         if _is_cuda and self.attn_output_gate:
             return self.forward_prepare_cuda_fused(
                 positions=positions,
