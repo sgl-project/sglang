@@ -124,6 +124,53 @@ def _exported_executor(model, args):
     return graph_module, make_mlx_fx_executor(plan, list(args))
 
 
+@pytest.mark.skipif(not _HAS_MLX_RUNTIME, reason="requires Torch 2.13 and MLX on MPS")
+@pytest.mark.parametrize("tokens,hidden,rank", [(1, 32, 7), (9, 48, 13)])
+def test_exported_four_stream_gated_residual(tokens, hidden, rank):
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gr = GatedResidual(
+                HyperConnectionConfig(
+                    hidden_size=hidden, hc_lowrank=rank, hc_per_branch_norm=True
+                )
+            )
+
+        def forward(self, x, block):
+            mixed, residuals = self.gr.mix(x)
+            return (
+                residuals[1],
+                mixed,
+                self.gr.combine(block, residuals),
+                self.gr.combine(mixed, residuals),
+            )
+
+    torch.manual_seed(27)
+    model = Block().eval().bfloat16()
+    with torch.no_grad():
+        model.gr.hc_norm.weight.normal_(std=0.25)
+        model.to("mps")
+        inputs = tuple(
+            torch.randn(tokens, width).to("mps", torch.bfloat16)
+            for width in (4 * hidden, hidden)
+        )
+        # Core wraps its projection helpers in torch.compile. Use the actual
+        # eager ATen operations as the oracle, including each BF16 rounding.
+        with torch.compiler.set_stance("force_eager"):
+            reference = model(*inputs)
+        graph, execute = _exported_executor(model, inputs)
+        assert {torch.ops.aten.div.Tensor, torch.ops.aten.unflatten.int} <= {
+            n.target for n in graph.graph.nodes
+        }
+        for actual, expected in zip(execute(*inputs), reference, strict=True):
+            assert actual.dtype == expected.dtype == torch.bfloat16
+            torch.testing.assert_close(
+                actual.cpu(), expected.cpu(), atol=0.001, rtol=0.008
+            )
+
+
 @pytest.mark.skipif(
     not _HAS_WHOLE_GRAPH_MLX_RUNTIME,
     reason="requires Torch 2.13 and MLX on MPS",
