@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
@@ -80,6 +81,9 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
 class SdsaAttnBackend(TRTLLMHAAttnBackend):
     """TRT-LLM MHA backend whose layers attend to their SDSA top-k keys."""
 
+    decode_select_enabled = False
+    decode_select = None
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         model_config = model_runner.model_config
@@ -112,6 +116,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
+        self.decode_select_enabled = (
+            envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
+        )
 
     # ------------------------------------------------------------------
     # Metadata
@@ -243,6 +250,45 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             layer.layer_id, forward_batch.out_cache_loc, index_k
         )
 
+    def _decode_select_attention(
+        self, q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
+    ):
+        """Decode / verify rows: grouped scorer + cluster Top-K with the tables built once
+        per forward. Returns None to use the generic path."""
+        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+
+        sel = self.decode_select
+        if sel is None:
+            from sglang.srt.layers.attention.sdsa_decode_select import SdsaDecodeSelect
+
+            sel = self.decode_select = SdsaDecodeSelect(
+                self.req_to_token, self.score_width, self.index_topk, q.device
+            )
+        num_rows = q.shape[0]
+        batch = forward_batch.req_pool_indices.shape[0]
+        if not sel.applicable(index_q, index_keys, num_rows, batch, forward_batch):
+            return None
+        r = num_rows // batch
+        slots = sel.select(index_q, index_keys, sel.get_prep(forward_batch, rows, r), r)
+        topk = self.index_topk
+        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
+        o = trtllm_batch_decode_with_kv_cache(
+            query=q,
+            kv_cache=kv_cache,
+            workspace_buffer=self.workspace_buffer,
+            block_tables=torch.stack([slots, slots], dim=1),
+            seq_lens=rows.context_lens.clamp(max=topk),
+            max_seq_len=topk,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            out_dtype=out_dtype,
+            kv_layout="HND",
+            backend="trtllm-gen",
+            uses_shared_paged_kv_idx=False,
+            sparse_top_k=topk,
+        )
+        return o.reshape(num_rows, -1)
+
     def _sparse_attention(
         self,
         q: torch.Tensor,
@@ -271,6 +317,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         index_keys = self.index_pool.get_index_k_buffer(layer.layer_id).view(
             -1, SDSA_INDEX_PAGE, index_q.shape[-1]
         )
+        if self.decode_select_enabled and rows is not self.extend_rows:
+            fast = self._decode_select_attention(
+                q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
+            )
+            if fast is not None:
+                return fast
         # Only the page column is gathered per layer; top-k maps positions through
         # the pool's req_to_token rows in place.
         page_table = (
