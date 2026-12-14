@@ -47,9 +47,14 @@ class TritonW4A16Experts(msgspec.Struct, frozen=True):
     w2_precision_config: Any
     num_experts: int
     intermediate_size: int
+    # fp32 [num_experts, 2 * intermediate] and [num_experts, hidden], or None.
+    w13_bias: Optional[torch.Tensor] = None
+    w2_bias: Optional[torch.Tensor] = None
 
 
-def check_triton_w4a16_supported(cfg: MoeRunnerConfig) -> None:
+def check_triton_w4a16_supported(
+    cfg: MoeRunnerConfig, *, allow_alpha_swiglu: bool = False
+) -> None:
     if importlib.util.find_spec("triton_kernels") is None:
         raise ImportError(
             "The W4A16 MXFP4 MoE path needs the triton_kernels package "
@@ -58,8 +63,15 @@ def check_triton_w4a16_supported(cfg: MoeRunnerConfig) -> None:
     assert cfg.activation == "silu", (
         f"The W4A16 triton path only supports silu, got {cfg.activation}"
     )
-    # The activation is silu(g) * u, or silu(min(g, limit)) * clamp(u, -limit, limit)
-    # with swiglu_limit; the gemm1_* variants are a different activation.
+    # Supported: silu(g) * u; silu(min(g, l)) * clamp(u, -l, l) with swiglu_limit; and,
+    # when the caller allows it, g * sigmoid(alpha * g) * (u + 1) on interleaved gate/up
+    # with g clamped above and u clamped both ways at gemm1_clamp_limit.
+    alpha_swiglu = (
+        allow_alpha_swiglu
+        and cfg.gemm1_alpha is not None
+        and cfg.gemm1_beta is None
+        and cfg.gate_up_interleaved
+    )
     unsupported = {
         name: value
         for name, value in (
@@ -69,6 +81,9 @@ def check_triton_w4a16_supported(cfg: MoeRunnerConfig) -> None:
         )
         if value is not None
     }
+    if alpha_swiglu:
+        unsupported.pop("gemm1_alpha")
+        unsupported.pop("gemm1_clamp_limit", None)
     if unsupported:
         raise NotImplementedError(
             f"The W4A16 triton path does not support SwiGLU variants: {unsupported}"
@@ -81,9 +96,12 @@ def prepare_triton_w4a16_experts(
     w2_weight: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
+    w13_bias: Optional[torch.Tensor] = None,
+    w2_bias: Optional[torch.Tensor] = None,
 ) -> TritonW4A16Experts:
     """Swizzle packed MXFP4 experts (uint8 [E, N, K // 2], E8M0 scales
-    [E, N, K // 32]) for triton_kernels' matmul."""
+    [E, N, K // 32]) for triton_kernels' matmul. The biases are added to the
+    matching GEMM outputs."""
     from triton_kernels.matmul import FlexCtx, PrecisionConfig
 
     # Triton 3.7's triton_kernels has no b_microblock_size and assumes 32-value
@@ -116,6 +134,8 @@ def prepare_triton_w4a16_experts(
     return TritonW4A16Experts(
         num_experts=w13_weight.shape[0],
         intermediate_size=w13_weight.shape[1] // 2,
+        w13_bias=None if w13_bias is None else w13_bias.to(torch.float32).contiguous(),
+        w2_bias=None if w2_bias is None else w2_bias.to(torch.float32).contiguous(),
         **swizzled,
     )
 
@@ -125,6 +145,8 @@ def apply_triton_w4a16_experts(
     *,
     dispatch_output: StandardDispatchOutput,
     swiglu_limit: Optional[float],
+    gemm1_alpha: Optional[float] = None,
+    gemm1_clamp_limit: Optional[float] = None,
 ) -> CombineInput:
     from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
@@ -135,6 +157,8 @@ def apply_triton_w4a16_experts(
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         swiglu_limit=swiglu_limit,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_clamp_limit=gemm1_clamp_limit,
     )
     return StandardCombineInput(hidden_states=out)
 
@@ -146,6 +170,8 @@ def _triton_w4a16_forward(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     swiglu_limit: Optional[float],
+    gemm1_alpha: Optional[float],
+    gemm1_clamp_limit: Optional[float],
 ) -> torch.Tensor:
     from triton_kernels.matmul import matmul
     from triton_kernels.reduce import reduce
@@ -172,12 +198,20 @@ def _triton_w4a16_forward(
     gate_up = matmul(
         x,
         experts.w13_weight,
-        None,
+        experts.w13_bias,
         a_ragged_metadata=ragged,
         gather_indx=gather,
         precision_config=experts.w13_precision_config,
     ).view(-1, 2 * intermediate_size)
-    if swiglu_limit:
+    if gemm1_alpha is not None:
+        # Interleaved gate/up columns: g * sigmoid(alpha * g) * (u + 1), clamped.
+        from triton_kernels.swiglu import PrecisionConfig as SwiGLUPrecisionConfig
+        from triton_kernels.swiglu import swiglu
+
+        act = swiglu(
+            gate_up, gemm1_alpha, SwiGLUPrecisionConfig(limit=gemm1_clamp_limit)
+        )
+    elif swiglu_limit:
         from sglang.kernels.ops.activation.silu_and_mul_clamp_hip import (
             silu_and_mul_clamp_triton,
         )
@@ -193,7 +227,7 @@ def _triton_w4a16_forward(
     out = matmul(
         act,
         experts.w2_weight,
-        None,
+        experts.w2_bias,
         a_ragged_metadata=ragged,
         scatter_indx=combine,
         gammas=gammas,
