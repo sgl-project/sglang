@@ -34,6 +34,7 @@ like the system prompt, the tool list and earlier turns, is encoded once.
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
 
+import copy
 import json
 import logging
 import os
@@ -451,3 +452,76 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+class Qwen4SegmentCache:
+    """Reuse the native Qwen4 encoder's segments across chat turns."""
+
+    @classmethod
+    def for_tokenizer(cls, tokenizer):
+        # Subclasses can override how segments are encoded or copied.
+        tokenizer_type = type(tokenizer)
+        if (
+            tokenizer_type.__name__ == "Qwen4Tokenizer"
+            and tokenizer_type.__module__.rsplit(".", 1)[-1] == "tokenization_qwen4"
+            and callable(getattr(tokenizer, "tokenize_segment", None))
+            and hasattr(tokenizer, "model")
+            and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        ):
+            return cls(tokenizer)
+        return None
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.model = tokenizer.model
+        self.cache = OrderedDict()
+        self.cached_tokens = 0
+        self.cached_chars = 0
+        self.lock = threading.Lock()
+
+    def _encode(self, text, *, allow_special=False):
+        # A literal "<tool_call>" in a message and the control token have
+        # identical text but different ids.
+        if not isinstance(text, str) or len(text) > 4 * _SEGMENT_CACHE_MAX_ENTRY_TOKENS:
+            return self.tokenizer.tokenize_segment(text, allow_special=allow_special)
+        key = (text, allow_special)
+        with self.lock:
+            ids = self.cache.get(key)
+            if ids is not None:
+                self.cache.move_to_end(key)
+        if ids is not None:
+            return list(ids)
+
+        ids = self.tokenizer.tokenize_segment(text, allow_special=allow_special)
+        if not ids or len(ids) > _SEGMENT_CACHE_MAX_ENTRY_TOKENS:
+            return ids
+        with self.lock:
+            if key not in self.cache:
+                self.cache[key] = tuple(ids)
+                # Bound retained text as well as ids (a long whitespace run
+                # can encode to very few tokens), and cap tiny entries.
+                self.cached_tokens += len(ids)
+                self.cached_chars += len(text)
+                while (
+                    self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS
+                    or self.cached_chars > 4 * _SEGMENT_CACHE_MAX_TOKENS
+                    or len(self.cache) > 4096
+                ):
+                    (old_text, _), old_ids = self.cache.popitem(last=False)
+                    self.cached_tokens -= len(old_ids)
+                    self.cached_chars -= len(old_text)
+        return ids
+
+    def for_request(self, tokenizer):
+        if tokenizer is not self.tokenizer or tokenizer.model is not self.model:
+            return tokenizer
+        # Share the vocabulary. Only this request's template renderer sees
+        # the memoized method, even if other threads use the same tokenizer.
+        try:
+            renderer = copy.copy(tokenizer)
+        except (TypeError, copy.Error):
+            return tokenizer
+        if renderer is tokenizer:
+            return tokenizer
+        renderer.tokenize_segment = self._encode
+        return renderer
