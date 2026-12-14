@@ -43,6 +43,7 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -603,6 +604,15 @@ def handle_model_specific_adjustments(server_args: Any):
             prefill_attn_backend, decode_attn_backend = attention_backends_of(
                 resolved_view(server_args)
             )
+            if current_platform.is_out_of_tree():
+                supported_backends.extend(
+                    backend
+                    for backend in dict.fromkeys(
+                        (prefill_attn_backend, decode_attn_backend)
+                    )
+                    if backend is not None
+                    and current_platform.supports_gpt_oss_attention_backend(backend)
+                )
             assert (
                 prefill_attn_backend in supported_backends
                 and decode_attn_backend in supported_backends

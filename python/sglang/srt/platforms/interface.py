@@ -293,6 +293,10 @@ class SRTPlatform(DeviceMixin):
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
 
+    def supports_gpt_oss_attention_backend(self, backend: str) -> bool:
+        """Whether a platform backend implements GPT-OSS attention semantics."""
+        return False
+
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
         """Whether this platform supports the named speculative algorithm."""
         return False
