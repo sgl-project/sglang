@@ -599,9 +599,9 @@ def dp_rows_gather_inner(
 class MultimemDpRowGatherer:
     """The logits path's DP gather of hidden-state rows (``--enable-logits-dp-gather-multimem``)
     as one multimem store per writer rank into a TP-group symmetric buffer, in place of the
-    SUM_LEN all-reduce of a zero buffer. Built on the first eager call; ``gather`` returns
-    False (caller takes the stock path) when the state or the input does not fit, on every
-    rank alike (TP-replicated shapes)."""
+    SUM_LEN all-reduce of a zero buffer. Built by ``prebuild`` or on the first eager call;
+    ``gather`` returns False (caller takes the stock path) when the state or the input does
+    not fit, on every rank alike (TP-replicated shapes)."""
 
     _UNINIT = object()
 
@@ -636,10 +636,9 @@ class MultimemDpRowGatherer:
         if self._state is self._UNINIT:
             if torch.cuda.is_current_stream_capturing():
                 return False
-            self._state = self._create_state(hidden_size=global_tokens.shape[-1])
+            self._state = self._build(hidden_size=global_tokens.shape[-1])
             if self._state is None:
                 return False
-            _log_dp_row_gather(self._state.world_size, self._max_tokens)
         if global_tokens.shape[-1] != self._state.hidden_dim:
             return False
         dp_rows_gather_inner(
@@ -652,6 +651,28 @@ class MultimemDpRowGatherer:
             writes=writes,
         )
         return True
+
+    @property
+    def prebuild_pending(self) -> bool:
+        return self._state is self._UNINIT
+
+    def prebuild(self, *, hidden_size: int, dtype: torch.dtype) -> bool:
+        """Build the state outside graph capture, for captures that no eager forward
+        precedes (CUDA graph persistence); True when built. A dtype or hidden size
+        ``gather`` declines disables it."""
+        if self._state is not self._UNINIT:
+            return False
+        if dtype != torch.bfloat16 or hidden_size % _NUMEL_PER_THREAD != 0:
+            self._state = None
+            return False
+        self._state = self._build(hidden_size=hidden_size)
+        return self._state is not None
+
+    def _build(self, *, hidden_size: int):
+        state = self._create_state(hidden_size=hidden_size)
+        if state is not None:
+            _log_dp_row_gather(state.world_size, self._max_tokens)
+        return state
 
     def _create_state(self, *, hidden_size: int):
         try:
