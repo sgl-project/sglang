@@ -38,7 +38,10 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_req_to_token_row_width,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     dsv4_indexer_is_bf16,
@@ -1392,7 +1395,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _dspark_draft_on_bf16 = False
     _npu_low_ratio_bf16 = False
     _main_kv_bf16 = False
-    _bf16_decode_index_width = 0
     _use_bf16_indexer = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
@@ -1478,9 +1480,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.sliding_window_size = kvc.sliding_window_size
         self.page_size = kvc.page_size
         if self._main_kv_bf16:
-            self._bf16_decode_index_width = self._resolve_bf16_decode_index_width(
+            self._bf16_decode_index_topk = self._resolve_bf16_decode_index_topk(
                 cfg.hf_text_config
             )
+            # The request row width the attention backend sizes decode indices by.
+            self._bf16_decode_max_kv_len = get_req_to_token_row_width(self.context_len)
         self.is_speculative = get_spec().speculative_algorithm is not None
         self.online_c128_mtp_max_draft_tokens = max_speculative_num_draft_tokens() or 0
         self.attn_dp_size = kvc.attn_dp_size
@@ -1989,45 +1993,54 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         indexer_bytes = 4 * self.indexer_head_dim * c4_state_dtype_size
         return state_rows * (core_bytes + indexer_bytes) * num_layers
 
-    def _resolve_bf16_decode_index_width(self, hf_text_config) -> int:
+    def _resolve_bf16_decode_index_topk(self, hf_text_config) -> int:
         from sglang.srt.layers.attention.deepseek_v4_backend import (
             DEFAULT_INDEX_TOPK,
+        )
+
+        # The same read as the attention backend's index_topk.
+        return getattr(hf_text_config, "index_topk", DEFAULT_INDEX_TOPK)
+
+    def _bf16_decode_workspace_shape(
+        self, max_running_requests: int
+    ) -> tuple[int, int]:
+        """``(max_num_queries, max_index_width)`` the attention backend allocates
+        for the BF16 decode gather, from this stage's own ratios."""
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
             PAGE_INDEX_ALIGNED_SIZE,
             SWA_WINDOW,
         )
         from sglang.srt.layers.attention.dsv4.bf16_decode import (
-            bf16_decode_max_index_width,
+            bf16_decode_workspace_shape,
         )
 
-        return bf16_decode_max_index_width(
+        return bf16_decode_workspace_shape(
+            num_req_slots=self._get_num_req_slots(max_running_requests),
+            decode_graph_bs=get_exec().graph.cuda_graph_config.decode.bs,
+            stage_ratios=self.stage_owner_layers.keys(),
             swa_window=SWA_WINDOW,
             index_align=PAGE_INDEX_ALIGNED_SIZE,
-            # The same read as the attention backend's index_topk.
-            index_topk=getattr(hf_text_config, "index_topk", DEFAULT_INDEX_TOPK),
-            has_c4=self.num_layers(4) > 0,
-            has_c128=self.num_layers(128) > 0,
-            # The backend sizes by the request row width; one page over the
-            # context length covers its extra slots.
-            max_kv_len=self.context_len + self.page_size,
+            index_topk=self._bf16_decode_index_topk,
+            max_kv_len=self._bf16_decode_max_kv_len,
             page_size=self.page_size,
         )
 
     def _bf16_decode_workspace_fixed_bytes(self, max_running_requests: int) -> int:
-        """BF16 main KV: the decode gather workspace the attention backend pins
-        outside the pool for the largest decode graph bucket; 0 otherwise."""
+        """BF16 main KV: the decode gather workspace the attention backend
+        allocates outside the pool; 0 otherwise."""
         if not self._main_kv_bf16:
             return 0
         from sglang.srt.layers.attention.dsv4.bf16_decode import (
             bf16_decode_workspace_bytes,
         )
 
-        max_num_queries = self._get_num_req_slots(max_running_requests)
-        decode_bs = get_exec().graph.cuda_graph_config.decode.bs
-        if decode_bs:
-            max_num_queries = min(max_num_queries, max(decode_bs))
+        max_num_queries, max_index_width = self._bf16_decode_workspace_shape(
+            max_running_requests
+        )
         return bf16_decode_workspace_bytes(
             max_num_queries=max_num_queries,
-            max_index_width=self._bf16_decode_index_width,
+            max_index_width=max_index_width,
+            num_req_slots=self._get_num_req_slots(max_running_requests),
         )
 
     def _resolve_max_running_requests_per_worker(self, available_bytes: int) -> int:

@@ -1,5 +1,6 @@
 """Translate NexN3 checkpoint configs to the DeepSeek-V4 runtime's flat schema."""
 
+import math
 from typing import Optional
 
 from transformers import DeepseekV3Config
@@ -36,6 +37,14 @@ _EXPERT_GROUP_KEYS = {"n_group", "topk_group"}
 # Uncompressed layers run unscaled RoPE at main's rope_theta, the only main key
 # the runtime reads; partial_rotary_factor is checked against the head dims.
 _UNSCALED_MAIN_ROPE = {"type": "default", "rope_type": "default", "factor": 1}
+_HEAD_DIM_KEYS = ("qk_rope_head_dim", "head_dim")
+# The compress keys transformers derives the YaRN attention factor from.
+_COMPRESS_SCALE_KEYS = ("attention_factor", "mscale", "mscale_all_dim")
+# The nested keys the flat schema drops but the runtime still constrains.
+_BRANCH_ROPE_KEYS = {
+    "main": ("partial_rotary_factor",),
+    "compress": ("partial_rotary_factor", *_COMPRESS_SCALE_KEYS),
+}
 # "identity" keeps only the pre/post gates; "sinkhorn" mixes the streams.
 _RESIDUAL_MODES = ("sinkhorn", "identity")
 
@@ -70,25 +79,110 @@ def _check_ungrouped_routing(*, n_group, topk_group) -> None:
         )
 
 
-def _check_main_rope(
-    *, main: dict, values: dict, config: Optional["NexN3Config"] = None
-) -> None:
-    for key, value in main.items():
-        if key == "rope_theta":
+def _nested_rope(values: dict) -> dict:
+    # The checkpoint's per-branch RoPE; empty once flattened to the V4 schema.
+    rope = values.get("rope_scaling") or values.get("rope_parameters")
+    if not isinstance(rope, dict) or not {"main", "compress"} & rope.keys():
+        return {}
+    return rope
+
+
+def _given_branch_rope(rope: dict) -> dict:
+    # Per branch the nested rope dict declares, the _BRANCH_ROPE_KEYS it gives.
+    given = {}
+    for branch, keys in _BRANCH_ROPE_KEYS.items():
+        if branch in rope:
+            settings = rope[branch] or {}
+            given[branch] = {key: settings[key] for key in keys if key in settings}
+    return given
+
+
+def _checkpoint_branch_rope(rope: dict) -> dict:
+    settings = _given_branch_rope(rope)
+    if "compress" in settings:
+        # transformers reads an absent scale key as None; holding all three marks
+        # a compress branch whose attention factor transformers derives.
+        settings["compress"] = {
+            **dict.fromkeys(_COMPRESS_SCALE_KEYS),
+            **settings["compress"],
+        }
+    return settings
+
+
+def _merge_branch_rope(*, loaded: dict, override: dict) -> dict:
+    return {
+        branch: {**loaded.get(branch, {}), **override.get(branch, {})}
+        for branch in _BRANCH_ROPE_KEYS
+        if branch in loaded or branch in override
+    }
+
+
+def _check_rotary_factors(*, settings: dict, rope_dim: int, head_dim: int) -> None:
+    # The runtime rotates qk_rope_head_dim channels of each head_dim head.
+    supported = rope_dim / head_dim
+    for branch, given in settings.items():
+        if "partial_rotary_factor" not in given:
             continue
-        if key == "partial_rotary_factor":
-            # The runtime rotates qk_rope_head_dim channels of each head_dim head.
-            rope_dim = values.get("qk_rope_head_dim")
-            head_dim = values.get("head_dim")
-            if config is not None:
-                if rope_dim is None:
-                    rope_dim = config.qk_rope_head_dim
-                if head_dim is None:
-                    head_dim = config.head_dim
-            if rope_dim is None or head_dim is None:
-                continue
-            supported = rope_dim / head_dim
-        elif key in _UNSCALED_MAIN_ROPE:
+        factor = given["partial_rotary_factor"]
+        if factor != supported:
+            raise ValueError(
+                "Unsupported nex_n3 config: "
+                f"rope_scaling.{branch}.partial_rotary_factor={factor!r}; "
+                f"the DeepSeek-V4 runtime only implements {supported!r}"
+            )
+
+
+def _yarn_mscale(*, factor: float, mscale: float) -> float:
+    return 1.0 if factor <= 1 else 0.1 * mscale * math.log(factor) + 1.0
+
+
+def _yarn_attention_factor(*, compress: dict, factor: float) -> float:
+    # transformers 5.19.0 _compute_yarn_parameters: an explicit attention_factor,
+    # else a truthy mscale pair, else factor alone.
+    if compress.get("attention_factor") is not None:
+        return compress["attention_factor"]
+    mscale, mscale_all_dim = compress.get("mscale"), compress.get("mscale_all_dim")
+    if mscale and mscale_all_dim:
+        return _yarn_mscale(factor=factor, mscale=mscale) / _yarn_mscale(
+            factor=factor, mscale=mscale_all_dim
+        )
+    return _yarn_mscale(factor=factor, mscale=1)
+
+
+def _check_compress_attention_factor(*, settings: dict, factor: float) -> None:
+    compress = settings.get("compress", {})
+    # Without a scale key the branch is the flat V4 schema, unit by definition.
+    if not any(key in compress for key in _COMPRESS_SCALE_KEYS):
+        return
+    attention_factor = _yarn_attention_factor(compress=compress, factor=factor)
+    # The runtime's compressed YaRN tables have unit magnitude.
+    if attention_factor != 1.0:
+        given = ", ".join(
+            f"{key}={compress.get(key)!r}" for key in _COMPRESS_SCALE_KEYS
+        )
+        raise ValueError(
+            f"Unsupported nex_n3 config: rope_scaling.compress.{given} with "
+            f"factor={factor!r} give an attention factor of {attention_factor!r}; "
+            "the DeepSeek-V4 runtime only implements 1.0 (declare "
+            "attention_factor: 1.0 if the model was trained at unit scale)"
+        )
+
+
+def _effective_rope_factor(*, overrides: dict, loaded: dict) -> float:
+    # get_config merges a rope dict override into the loaded one; 1.0 is the
+    # runtime's default factor.
+    rope = overrides.get("rope_scaling") or overrides.get("rope_parameters")
+    if isinstance(rope, dict):
+        loaded = {**loaded, **rope}
+    return loaded.get("factor", 1.0)
+
+
+def _check_main_rope(main: dict) -> None:
+    for key, value in main.items():
+        # partial_rotary_factor is checked once the head dims are resolved.
+        if key in ("rope_theta", "partial_rotary_factor"):
+            continue
+        if key in _UNSCALED_MAIN_ROPE:
             supported = _UNSCALED_MAIN_ROPE[key]
         else:
             raise ValueError(
@@ -128,12 +222,12 @@ def _sync_dense_layers(values: dict) -> None:
         values["n_dense_layers"] = values["first_k_dense_replace"] = counts.pop()
 
 
-def _flatten_rope(values: dict, *, config: Optional["NexN3Config"] = None) -> None:
-    rope = values.get("rope_scaling") or values.get("rope_parameters")
-    if not isinstance(rope, dict) or not {"main", "compress"} & rope.keys():
+def _flatten_rope(values: dict) -> None:
+    rope = _nested_rope(values)
+    if not rope:
         return
     main = rope.get("main") or {}
-    _check_main_rope(main=main, values=values, config=config)
+    _check_main_rope(main)
     compress = rope.get("compress") or {}
     flat = {key: compress[key] for key in _FLAT_ROPE_KEYS if key in compress}
     if "rope_theta" in main:
@@ -152,14 +246,12 @@ def _resolve_architectures(values: dict) -> None:
         values["architectures"] = [_NEX_N3_ARCHITECTURE]
 
 
-def normalize_nex_n3_config(
-    values: dict, *, config: Optional["NexN3Config"] = None
-) -> dict:
+def normalize_nex_n3_config(values: dict) -> dict:
     values = dict(values)
     _check_supported_switches(values)
     _check_residual_mode(values)
     _resolve_architectures(values)
-    _flatten_rope(values, config=config)
+    _flatten_rope(values)
     _resolve_router_dtype(values)
     _sync_dense_layers(values)
     for key in ("num_nextn_predict_layers", "num_hash_layers"):
@@ -195,8 +287,15 @@ class NexN3Config(DeepseekV3Config):
     n_dense_layers = 0
     swiglu_limit = None
     router_fp32 = False
+    # The _BRANCH_ROPE_KEYS each declared nested branch gives, kept because the
+    # flat schema drops them; overrides are judged on them merged with their own.
+    branch_rope_settings = {}
 
     def __init__(self, **kwargs):
+        saved_branch_rope = kwargs.pop(
+            "branch_rope_settings", self.branch_rope_settings
+        )
+        nested_rope = _nested_rope(kwargs)
         kwargs = normalize_nex_n3_config(kwargs)
         kwargs.setdefault("architectures", [_NEX_N3_ARCHITECTURE])
         # DeepseekV3Config defaults to one MTP layer; these checkpoints bundle none.
@@ -210,6 +309,23 @@ class NexN3Config(DeepseekV3Config):
         if kwargs.get("topk_group") is None:
             self.topk_group = self.n_group
         _check_ungrouped_routing(n_group=self.n_group, topk_group=self.topk_group)
+        if nested_rope:
+            self.branch_rope_settings = _checkpoint_branch_rope(nested_rope)
+            _check_compress_attention_factor(
+                settings=self.branch_rope_settings,
+                factor=self.rope_parameters.get("factor", 1.0),
+            )
+        else:
+            # A saved config is flat; its settings were checked when first loaded.
+            self.branch_rope_settings = saved_branch_rope
+        # Giving neither head dim leaves V3's 64/64, which no NexN3 model runs;
+        # such a config keeps its factors unchecked.
+        if nested_rope and any(kwargs.get(key) is not None for key in _HEAD_DIM_KEYS):
+            _check_rotary_factors(
+                settings=self.branch_rope_settings,
+                rope_dim=self.qk_rope_head_dim,
+                head_dim=self.head_dim,
+            )
 
     def to_dict(self):
         values = super().to_dict()
@@ -224,7 +340,27 @@ def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
             n_group=overrides.get("n_group", config.n_group),
             topk_group=overrides.get("topk_group", config.topk_group),
         )
-    return normalize_nex_n3_config(overrides, config=config)
+    given = _given_branch_rope(_nested_rope(overrides))
+    settings = _merge_branch_rope(loaded=config.branch_rope_settings, override=given)
+    gives_factor = any("partial_rotary_factor" in branch for branch in given.values())
+    gives_head_dim = any(overrides.get(key) is not None for key in _HEAD_DIM_KEYS)
+    # Touching neither keeps a config without head dims unchecked, as on load.
+    if gives_factor or gives_head_dim:
+        # A head dim the override omits is the one the loaded config runs.
+        _check_rotary_factors(
+            settings=settings,
+            rope_dim=overrides.get("qk_rope_head_dim") or config.qk_rope_head_dim,
+            head_dim=overrides.get("head_dim") or config.head_dim,
+        )
+    values = normalize_nex_n3_config(overrides)
+    _check_compress_attention_factor(
+        settings=settings,
+        factor=_effective_rope_factor(overrides=values, loaded=config.rope_parameters),
+    )
+    if given:
+        # get_config sets it, so a later override or save sees the merged values.
+        values["branch_rope_settings"] = settings
+    return values
 
 
 def nex_n3_draft_architecture(

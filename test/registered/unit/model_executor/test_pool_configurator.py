@@ -1910,8 +1910,9 @@ class TestSWAPoolFloor(CustomTestCase):
         )
 
     def test_bf16_decode_workspace_is_set_aside_outside_the_pool(self):
-        """The attention backend pins the BF16 decode gather workspace outside the
-        KV pool, for the largest decode graph bucket the request slots allow; a
+        """The attention backend allocates the BF16 decode gather workspace outside
+        the KV pool, with rows for the largest decode graph bucket the request
+        slots allow (graphs captured or not) and one length per request slot; a
         budget that ignores it oversizes the pool by that many bytes. FP8 main KV
         has no such workspace."""
         from sglang.srt.layers.attention.dsv4.bf16_decode import (
@@ -1921,7 +1922,11 @@ class TestSWAPoolFloor(CustomTestCase):
 
         cfg = self._dsv4_configurator_for_budget()
         cfg._main_kv_bf16 = True
-        cfg._bf16_decode_index_width = 1024
+        cfg._bf16_decode_index_topk = 512
+        cfg._bf16_decode_max_kv_len = cfg.context_len + cfg.page_size
+        # 513 pages give 576 c128 indices, over the 512 of c4; with the 128-row
+        # SWA window that is 704, aligned to 768.
+        max_index_width = 768
         decode = SimpleNamespace(bs=[1, 8, 64])
         graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
         with patch.object(
@@ -1931,9 +1936,15 @@ class TestSWAPoolFloor(CustomTestCase):
             for max_running_requests, max_num_queries in ((256, 64), (15, 16)):
                 with self.subTest(max_running_requests=max_running_requests):
                     self.assertEqual(
+                        cfg._bf16_decode_workspace_shape(max_running_requests),
+                        (max_num_queries, max_index_width),
+                    )
+                    self.assertEqual(
                         cfg._bf16_decode_workspace_fixed_bytes(max_running_requests),
                         bf16_decode_workspace_bytes(
-                            max_num_queries=max_num_queries, max_index_width=1024
+                            max_num_queries=max_num_queries,
+                            max_index_width=max_index_width,
+                            num_req_slots=max_running_requests + 1,
                         ),
                     )
             cfg._main_kv_bf16 = False

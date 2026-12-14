@@ -340,6 +340,127 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         plan_topk_v2.assert_called_once()
 
 
+class TestBF16IndexerPrefillGraphChunks(CustomTestCase):
+    """A prefill CUDA graph fixes the BF16 indexer's row chunks before capture;
+    every replay of the bucket must chunk alike and refresh the top-k plans the
+    captured chunks read by address."""
+
+    _ROWS = 640
+    _BUDGET = 256 << 20
+
+    def _build(self, *, num_cols, budget, plan_fill=0, seq_len_offset=0, bf16=True):
+        page_table = torch.zeros((self._ROWS, num_cols // 64), dtype=torch.int32)
+        c4_seq_lens = torch.arange(1, self._ROWS + 1, dtype=torch.int32)
+        deep_gemm = SimpleNamespace(
+            get_num_sms=MagicMock(return_value=1),
+            get_paged_mqa_logits_metadata=MagicMock(
+                side_effect=lambda c4, *_: torch.zeros((2, 2), dtype=torch.int32)
+            ),
+        )
+
+        def plan_topk_v2(seq_lens):
+            return seq_lens.new_full((seq_lens.shape[0] + 1, 2), plan_fill)
+
+        with (
+            patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
+            envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.override(False),
+            patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.is_xpu", return_value=False),
+            patch(f"{_METADATA}._IS_SM120", False),
+            patch.object(
+                PagedIndexerMetadata, "_mqa_logits_budget", return_value=budget
+            ),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.plan_topk_v2",
+                side_effect=plan_topk_v2,
+            ),
+        ):
+            return PagedIndexerMetadata(
+                page_size=256,
+                compressed_page_size=64,
+                page_table=page_table,
+                compressed_seq_lens=c4_seq_lens + seq_len_offset,
+                use_topk_v2=True,
+                use_prefill_cuda_graph=True,
+                use_bf16_indexer=bf16,
+            )
+
+    def _copy(self, *, dst, src):
+        with patch(f"{_METADATA}.is_hip", return_value=False):
+            dst.copy_(src)
+
+    def test_only_the_bf16_graph_forward_takes_the_static_budget(self):
+        """A captured forward may not read free memory (it syncs the host) and
+        must get the same budget on every replay; DeepGEMM keeps one call."""
+
+        def budget(*, use_bf16_indexer):
+            metadata = SimpleNamespace(
+                compressed_seq_lens=SimpleNamespace(
+                    is_cuda=True, device=torch.device("cuda", 0)
+                ),
+                use_prefill_cuda_graph=True,
+                use_bf16_indexer=use_bf16_indexer,
+                max_compressed_seq_len=262_144,
+            )
+            with patch(
+                f"{_METADATA}.mqa_logits_budget_bytes", return_value=self._BUDGET
+            ) as read:
+                result = PagedIndexerMetadata._mqa_logits_budget(
+                    metadata, num_rows=self._ROWS
+                )
+            return result, read
+
+        result, read = budget(use_bf16_indexer=True)
+        self.assertEqual(result, self._BUDGET)
+        read.assert_called_once_with(device_index=0, allow_sync=False)
+
+        result, read = budget(use_bf16_indexer=False)
+        self.assertIsNone(result)
+        read.assert_not_called()
+
+    def test_replay_refreshes_the_captured_plans_in_place(self):
+        """Captured chunks read their top-k plans by address, so a replay must
+        write the fresh plans into those tensors rather than rebind the list."""
+        captured = self._build(num_cols=262_208, budget=self._BUDGET)
+        plans = list(captured.topk_metadata_chunks)
+        addresses = [plan.data_ptr() for plan in plans]
+        fresh = self._build(
+            num_cols=262_208, budget=self._BUDGET, plan_fill=7, seq_len_offset=5
+        )
+        self._copy(dst=captured, src=fresh)
+
+        self.assertEqual(len(captured.topk_metadata_chunks), len(plans))
+        for plan, held, address, fresh_plan in zip(
+            captured.topk_metadata_chunks, plans, addresses, fresh.topk_metadata_chunks
+        ):
+            self.assertIs(plan, held)
+            self.assertEqual(plan.data_ptr(), address)
+            self.assertTrue(torch.equal(plan, fresh_plan))
+        self.assertTrue(
+            torch.equal(captured.compressed_seq_lens, fresh.compressed_seq_lens)
+        )
+
+    def test_replay_rejects_a_different_chunk_layout(self):
+        """A replay chunked unlike its capture would leave captured chunks reading
+        stale plans, so the copy must fail instead."""
+        captured = self._build(num_cols=262_208, budget=self._BUDGET)
+        fresh = self._build(num_cols=262_208, budget=self._BUDGET // 2)
+        with self.assertRaises(AssertionError):
+            self._copy(dst=captured, src=fresh)
+
+    def test_fp8_copy_still_takes_the_fresh_chunk_layout(self):
+        """Only the BF16 indexer pins its chunk layout; a chunked FP8 copy keeps
+        rebinding the schedules and plans of whatever layout the source has."""
+        captured = self._build(num_cols=262_208, budget=self._BUDGET, bf16=False)
+        fresh = self._build(num_cols=262_208, budget=self._BUDGET // 2, bf16=False)
+        self.assertNotEqual(captured.rows_per_chunk, fresh.rows_per_chunk)
+        self._copy(dst=captured, src=fresh)
+        self.assertEqual(captured.rows_per_chunk, fresh.rows_per_chunk)
+        self.assertIs(captured.deep_gemm_metadata, fresh.deep_gemm_metadata)
+        self.assertIs(captured.topk_metadata_chunks, fresh.topk_metadata_chunks)
+
+
 class TestChunkedTopKMatchesUnchunked(CustomTestCase):
     """Each row's top-k depends only on its own logits row, sequence length and
     page-table row, so scoring the batch in row chunks must select the same

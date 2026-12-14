@@ -1,6 +1,7 @@
 """NexN3 release config compatibility with the DeepSeek-V4 runtime."""
 
 import copy
+import itertools
 import json
 import tempfile
 import unittest
@@ -68,6 +69,15 @@ NEX_N3 = {
     + ["compressed_sparse_attention", "heavily_compressed_attention"] * 20
     + ["compressed_sparse_attention"],
 }
+
+# Released NexN3 main branch and head dims, the latter DeepSeek-V4-Flash's.
+RELEASED_MAIN = {
+    "partial_rotary_factor": 0.125,
+    "rope_theta": 10000.0,
+    "rope_type": "default",
+    "type": "default",
+}
+RELEASED_HEAD_DIMS = {"qk_rope_head_dim": 64, "head_dim": 512}
 
 
 def _checkpoint(**overrides):
@@ -182,38 +192,62 @@ class TestNexN3Config(CustomTestCase):
     def test_main_rope_must_be_unscaled(self):
         """Uncompressed layers run unscaled RoPE at main's rope_theta, so any other
         main setting would be silently dropped; the released main must still pass."""
-        # Released NexN3 main branch; the head dims are DeepSeek-V4-Flash's.
-        released_main = {
-            "partial_rotary_factor": 0.125,
-            "rope_theta": 10000.0,
-            "rope_type": "default",
-            "type": "default",
-        }
-        head_dims = {"qk_rope_head_dim": 64, "head_dim": 512}
 
         def normalize(main):
-            values = _checkpoint(**head_dims)
+            values = _checkpoint()
             values["rope_scaling"]["main"] = main
             return normalize_nex_n3_config(values)
 
-        self.assertEqual(normalize(released_main)["rope_theta"], 10000.0)
+        self.assertEqual(normalize(dict(RELEASED_MAIN))["rope_theta"], 10000.0)
         for refused, main in (
             ("rope_scaling.main.", {**PUBLIC_V4_YARN, "rope_type": "yarn"}),
             ("main.factor=", {"rope_type": "default", "factor": 2.0}),
-            (
-                "main.partial_rotary_factor=",
-                {**released_main, "partial_rotary_factor": 0.25},
-            ),
         ):
             with self.subTest(main=main), self.assertRaisesRegex(ValueError, refused):
                 normalize(main)
 
-        config = NexN3Config(**_checkpoint(**head_dims))
-        with self.assertRaisesRegex(ValueError, "main.partial_rotary_factor="):
-            normalize_nex_n3_overrides(
-                overrides={"rope_scaling": {"main": {"partial_rotary_factor": 0.25}}},
-                config=config,
+    def test_compress_attention_factor_must_be_unit(self):
+        """The runtime's compressed YaRN tables have unit magnitude and the flat schema
+        drops the scaling keys, so the attention factor transformers derives from the
+        effective compress keys must be 1.0: an explicit factor overrules the mscale
+        pair, and giving none of the three leaves factor 16's non-unit default."""
+        config = NexN3Config(**_checkpoint())
+
+        def load(scale):
+            # None removes the key from the released compress branch.
+            values = _checkpoint()
+            compress = {**values["rope_scaling"]["compress"], **scale}
+            values["rope_scaling"]["compress"] = {
+                key: value for key, value in compress.items() if value is not None
+            }
+            return NexN3Config(**values)
+
+        def override(scale):
+            # None overrides the released key with absent; the rest are inherited.
+            return normalize_nex_n3_overrides(
+                overrides={"rope_scaling": {"compress": scale}}, config=config
             )
+
+        no_factor = {"attention_factor": None}
+        for entry in (load, override):
+            # The released 1.0 values; an explicit 1.0 over an unequal pair; an
+            # equal pair alone.
+            for scale in ({}, {"mscale_all_dim": 0.5}, no_factor):
+                with self.subTest(entry=entry.__name__, scale=scale):
+                    entry(scale)
+            for refused, scale in (
+                ("attention factor of 2.0", {"attention_factor": 2.0}),
+                ("attention factor of 1.1217", {**no_factor, "mscale_all_dim": 0.5}),
+                (
+                    "attention factor of 1.2772",
+                    {**no_factor, "mscale": None, "mscale_all_dim": None},
+                ),
+            ):
+                with (
+                    self.subTest(entry=entry.__name__, scale=scale),
+                    self.assertRaisesRegex(ValueError, refused),
+                ):
+                    entry(scale)
 
     def test_normalization_is_idempotent(self):
         values = normalize_nex_n3_config(_checkpoint())
@@ -253,14 +287,127 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
         (self.path / "config.json").write_text(json.dumps(NEX_N3))
         self.load = partial(get_config, directory.name, trust_remote_code=False)
 
+    def _load(self, values, **kwargs):
+        path = Path(tempfile.mkdtemp(dir=self.path))
+        (path / "config.json").write_text(json.dumps(values))
+        return get_config(str(path), trust_remote_code=False, **kwargs)
+
+    def _load_rotary(
+        self, *, checkpoint_dims, override_dims, factor_in, branch, factor
+    ):
+        # factor_in names the side, "checkpoint" or "override", giving the factor.
+        values = _checkpoint(**checkpoint_dims)
+        overrides = dict(override_dims)
+        if factor_in == "checkpoint":
+            values["rope_scaling"][branch]["partial_rotary_factor"] = factor
+        else:
+            overrides["rope_scaling"] = {branch: {"partial_rotary_factor": factor}}
+        return self._load(values, model_override_args=overrides)
+
     def test_save_and_reload(self):
-        loaded = self.load()
-        loaded.save_pretrained(self.path / "saved")
-        reloaded = get_config(str(self.path / "saved"), trust_remote_code=False)
+        """The saved config is flat, so it must carry the checkpoint's rotary factors
+        for an override of the reloaded config to be judged against them."""
+        values = _checkpoint(**RELEASED_HEAD_DIMS)
+        values["rope_scaling"]["main"] = dict(RELEASED_MAIN)
+        loaded = self._load(values)
+        saved = self.path / "saved"
+        loaded.save_pretrained(saved)
+        load_saved = partial(get_config, str(saved), trust_remote_code=False)
+        reloaded = load_saved()
         for stage, config in (("loaded", loaded), ("reloaded", reloaded)):
             with self.subTest(stage=stage):
                 self.assertIsInstance(config, NexN3Config)
                 _assert_runtime_schema(self, config)
+                self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 512))
+        with self.assertRaisesRegex(ValueError, "partial_rotary_factor=0.125"):
+            load_saved(model_override_args={"qk_rope_head_dim": 128})
+
+    def test_rotary_factor_must_match_the_resolved_head_dims(self):
+        """Both branches rotate qk_rope_head_dim of each head_dim head and the flat
+        schema drops their factors, so a factor the resolved dims disagree with must
+        fail wherever the checkpoint and the override split the factor and the dims;
+        a rotary width neither of them gives is 64."""
+        head_only = {"head_dim": 512}
+        sources = (
+            # (head dims the checkpoint gives, those the JSON override gives,
+            # the side giving the factor)
+            (head_only, {}, "checkpoint"),
+            (RELEASED_HEAD_DIMS, {}, "override"),
+            ({}, head_only, "checkpoint"),
+        )
+        for (checkpoint_dims, override_dims, factor_in), branch in itertools.product(
+            sources, ("main", "compress")
+        ):
+            load = partial(
+                self._load_rotary,
+                checkpoint_dims=checkpoint_dims,
+                override_dims=override_dims,
+                factor_in=factor_in,
+                branch=branch,
+            )
+            with self.subTest(
+                checkpoint=checkpoint_dims,
+                override=override_dims,
+                factor_in=factor_in,
+                branch=branch,
+            ):
+                config = load(factor=0.125)
+                self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 512))
+                with self.assertRaisesRegex(
+                    ValueError, f"rope_scaling.{branch}.partial_rotary_factor=0.25"
+                ):
+                    load(factor=0.25)
+
+    def test_override_rotary_width_is_judged_on_the_checkpoint_factors(self):
+        """The flat schema drops the checkpoint's factors, so an override widening the
+        rotary width must still fail against them, unless the same override gives
+        factors of its own, which take precedence."""
+        for branch in ("main", "compress"):
+            with (
+                self.subTest(branch=branch),
+                self.assertRaisesRegex(
+                    ValueError, f"rope_scaling.{branch}.partial_rotary_factor=0.125"
+                ),
+            ):
+                self._load_rotary(
+                    checkpoint_dims=RELEASED_HEAD_DIMS,
+                    override_dims={"qk_rope_head_dim": 128},
+                    factor_in="checkpoint",
+                    branch=branch,
+                    factor=0.125,
+                )
+        values = _checkpoint(**RELEASED_HEAD_DIMS)
+        values["rope_scaling"]["main"] = dict(RELEASED_MAIN)
+        rope = {
+            branch: {"partial_rotary_factor": 0.25} for branch in ("main", "compress")
+        }
+        config = self._load(
+            values, model_override_args={"qk_rope_head_dim": 128, "rope_scaling": rope}
+        )
+        self.assertEqual((config.qk_rope_head_dim, config.head_dim), (128, 512))
+
+    def test_flat_v4_checkpoint_takes_a_nested_compress_override(self):
+        """A checkpoint already in the flat V4 schema declares no scale keys and runs
+        its compressed YaRN at unit magnitude for any factor, so neither its load nor
+        a nested compress.factor override may reach the attention-factor check."""
+        values = _checkpoint(
+            rope_scaling=dict(PUBLIC_V4_YARN),
+            rope_theta=10000.0,
+            compress_rope_theta=160000.0,
+        )
+        _assert_runtime_schema(self, self._load(values))
+        rope = {"compress": {"factor": 32}}
+        config = self._load(values, model_override_args={"rope_scaling": rope})
+        theta, params = _public_rope()
+        self.assertEqual(get_rope_config(config), (theta, {**params, "factor": 32}))
+
+    def test_checkpoint_without_head_dims_keeps_its_rotary_factors(self):
+        """A checkpoint giving neither head dim resolves to DeepseekV3Config's 64/64,
+        which the minimal configs pair with the released 0.125; they must still load."""
+        values = _checkpoint()
+        values["rope_scaling"]["main"]["partial_rotary_factor"] = 0.125
+        config = self._load(values)
+        self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 64))
 
     def test_partial_overrides_stay_consistent(self):
         rope = {"main": {"rope_theta": 2e4}, "compress": {"factor": 32}}

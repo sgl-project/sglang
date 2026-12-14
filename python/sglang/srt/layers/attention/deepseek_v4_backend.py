@@ -66,7 +66,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.layers.attention.dsv4.bf16_decode import (
     BF16DecodeWorkspace,
-    bf16_decode_max_index_width,
+    bf16_decode_workspace_shape,
     bf16_sparse_decode,
 )
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
@@ -1429,7 +1429,10 @@ class DeepseekV4AttnBackend(
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
         self.main_kv_bf16 = self.token_to_kv_pool.main_kv_bf16
         self.use_bf16_indexer = self.token_to_kv_pool.use_bf16_indexer
-        self.bf16_decode_workspace = BF16DecodeWorkspace(self.device)
+        # Allocated here, so the planner's budget holds without decode graphs too.
+        self.bf16_decode_workspace: Optional[BF16DecodeWorkspace] = (
+            self._create_bf16_decode_workspace() if self.main_kv_bf16 else None
+        )
 
         kernel = get_exec().kernel
         self.enable_deepseek_v4_fp4_indexer = kernel.enable_deepseek_v4_fp4_indexer
@@ -3545,6 +3548,33 @@ class DeepseekV4AttnBackend(
         held.late_layer_tail = fresh.late_layer_tail
         return held
 
+    def _create_bf16_decode_workspace(self) -> BF16DecodeWorkspace:
+        # This stage's own ratios and request slots, as DSV4PoolConfigurator
+        # budgets them outside the KV pool.
+        num_req_slots = self.token_to_kv_pool.num_req_slots
+        max_num_queries, max_index_width = bf16_decode_workspace_shape(
+            num_req_slots=num_req_slots,
+            decode_graph_bs=get_exec().graph.cuda_graph_config.decode.bs,
+            stage_ratios=self.token_to_kv_pool.sources_by_ratio.keys(),
+            swa_window=SWA_WINDOW,
+            index_align=PAGE_INDEX_ALIGNED_SIZE,
+            index_topk=self.index_topk,
+            max_kv_len=self.max_kv_len,
+            page_size=self.page_size,
+        )
+        workspace = BF16DecodeWorkspace(
+            device=self.device,
+            max_num_queries=max_num_queries,
+            max_index_width=max_index_width,
+            num_req_slots=num_req_slots,
+        )
+        logger.info(
+            "DSV4 BF16 decode workspace: "
+            f"{max_num_queries} queries x {max_index_width} rows, "
+            f"{num_req_slots} lengths = {workspace.nbytes} bytes"
+        )
+        return workspace
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         self.cuda_graph_metadata_of_bucket_and_bs: Dict[
             _GraphBucket,
@@ -3560,25 +3590,15 @@ class DeepseekV4AttnBackend(
         self.draft_extend_num_tokens_per_req = (
             max_num_tokens // max_bs if max_bs > 0 else 1
         )
-        if self.main_kv_bf16:
-            max_index_width = bf16_decode_max_index_width(
-                swa_window=SWA_WINDOW,
-                index_align=PAGE_INDEX_ALIGNED_SIZE,
-                index_topk=self.index_topk,
-                has_c4=self.has_c4,
-                has_c128=self.has_c128,
-                max_kv_len=self.max_kv_len,
-                page_size=self.page_size,
-            )
-            workspace_bytes = self.bf16_decode_workspace.reserve(
-                max_num_queries=max_num_tokens,
-                max_index_width=max_index_width,
-            )
-            # Outside the KV pool; DSV4PoolConfigurator sets these bytes aside.
-            logger.info(
-                "DSV4 BF16 decode workspace: "
-                f"{max_num_tokens} queries x {max_index_width} rows = "
-                f"{workspace_bytes / (1 << 20):.1f} MiB"
+        if (
+            self.main_kv_bf16
+            and max_num_tokens > self.bf16_decode_workspace.max_num_queries
+        ):
+            # Still correct: bf16_sparse_decode gathers such a batch in chunks.
+            logger.warning(
+                f"DSV4 BF16 decode graphs capture up to {max_num_tokens} queries, "
+                f"over the {self.bf16_decode_workspace.max_num_queries} the decode "
+                "workspace holds; the larger buckets attend in query chunks."
             )
         if self.is_draft_runner:
             # Draft-extend SWA write-target buffer; bound as a [:num_tokens]
@@ -4558,13 +4578,19 @@ class DeepseekV4AttnBackend(
             swa_page_indices = core_attn_metadata.swa_page_indices
             swa_topk_lengths = core_attn_metadata.swa_topk_lengths
 
-            def match_num_queries(x, value):
-                return _match_num_queries(x, num_queries=q.shape[0], value=value)
-
-            swa_page_indices = match_num_queries(swa_page_indices, value=0)
-            swa_topk_lengths = match_num_queries(swa_topk_lengths, value=1)
-            extra_indices = match_num_queries(extra_indices, value=-1)
-            extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
+            num_queries = q.shape[0]
+            swa_page_indices = _match_num_queries(
+                swa_page_indices, num_queries=num_queries, value=0
+            )
+            swa_topk_lengths = _match_num_queries(
+                swa_topk_lengths, num_queries=num_queries, value=1
+            )
+            extra_indices = _match_num_queries(
+                extra_indices, num_queries=num_queries, value=-1
+            )
+            extra_topk_lengths = _match_num_queries(
+                extra_topk_lengths, num_queries=num_queries, value=1
+            )
 
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.
@@ -4640,7 +4666,9 @@ class DeepseekV4AttnBackend(
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),
-                    positions=match_num_queries(core_attn_metadata.positions, value=0),
+                    positions=_match_num_queries(
+                        core_attn_metadata.positions, num_queries=num_queries, value=0
+                    ),
                     cos_sin_cache=cos_sin_cache,
                     attn_sink=attn_sink,
                     swa_topk_lengths=swa_topk_lengths,
