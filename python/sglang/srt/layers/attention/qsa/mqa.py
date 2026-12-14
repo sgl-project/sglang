@@ -444,7 +444,7 @@ if HAS_TILELANG:
         min_scored_len: int = 0,
         threads: int = 128,
         dtype: str = "bfloat16",
-        groups_per_cta: int = 0,
+        page_table_grid: bool = False,
     ):
         GROUP = 64
         group_rows = 4
@@ -466,13 +466,9 @@ if HAS_TILELANG:
             Logits: T.Tensor([batch, max_model_len], T.float32),
             Scale: T.float32,
         ):
-            # With groups_per_cta > 0 (ROCm) each CTA scores that many consecutive
-            # groups and the grid spans the page table; CTAs past a request's
-            # context exit at once.
+            # On gfx950 each CTA handles one group; excess CTAs exit early.
             grid_y = (
-                T.ceildiv(T.ceildiv(max_pages, sub_pages), groups_per_cta)
-                if groups_per_cta > 0
-                else ctas_per_row
+                T.ceildiv(max_pages, sub_pages) if page_table_grid else ctas_per_row
             )
             with T.Kernel(T.ceildiv(batch, group_rows), grid_y, threads=threads) as (
                 request,
@@ -491,11 +487,7 @@ if HAS_TILELANG:
                 table_row = T.min(row_base + group_rows - 1, batch - 1)
                 context_len = ContextLens[table_row]
                 num_groups = T.ceildiv(context_len, GROUP)
-                if context_len > min_scored_len and (
-                    cta * groups_per_cta < num_groups
-                    if groups_per_cta > 0
-                    else cta < num_groups
-                ):
+                if context_len > min_scored_len and cta < num_groups:
                     T.copy(
                         Q[
                             row_base : row_base + group_rows,
@@ -506,15 +498,11 @@ if HAS_TILELANG:
                         q_shared,
                     )
                     for step in T.serial(
-                        groups_per_cta
-                        if groups_per_cta > 0
+                        1
+                        if page_table_grid
                         else T.ceildiv(num_groups - cta, ctas_per_row)
                     ):
-                        group = (
-                            cta * groups_per_cta + step
-                            if groups_per_cta > 0
-                            else step * ctas_per_row + cta
-                        )
+                        group = cta if page_table_grid else step * ctas_per_row + cta
                         for sp in range(sub_pages):
                             if (group * sub_pages + sp) * page_size < context_len:
                                 T.copy(
@@ -773,9 +761,10 @@ def tilelang_qsa_mqa_decode(
     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
     # groups per CTA up to 48 rows, four above: measured fastest at each row count
     # (q.shape[0] is fixed per CUDA graph; the per-row context is not known here).
+    is_gfx95 = is_gfx95_supported()
     gfx95_launch = (
         {"threads": 256, "groups_per_cta": 2 if q.shape[0] <= 48 else 4}
-        if is_gfx95_supported()
+        if is_gfx95
         else {}
     )
     # An empty page table would give the page-table-wide grid zero CTAs.
@@ -791,14 +780,14 @@ def tilelang_qsa_mqa_decode(
         and q.shape[0] <= 380
         and q.shape[0] % 4 == 0
         and (query_heads if num_query_heads is None else num_query_heads) == 4
-        and query_heads <= 16
         and head_dim == 128
         and page_size == 16
         and q.is_cuda
         and (
-            is_gfx95_supported()
+            (is_gfx95 and query_heads <= 16)
             or (
                 not is_hip()
+                and query_heads <= 8
                 and q.shape[0] >= 64
                 and torch.cuda.get_device_capability(q.device) == (10, 7)
             )
@@ -823,19 +812,17 @@ def tilelang_qsa_mqa_decode(
             dim=1,
         )
     if use_grouped:
-        # ROCm grouped verify: four wavefronts and one group per CTA over a
-        # page-table-wide grid beats 128 threads with a fixed CTA count per
-        # request on MI355X (bit-exact). ctas_per_row is dead when
-        # groups_per_cta > 0, so it stays at the CUDA default.
+        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
+        # its fixed grid of 32 CTAs per request.
         kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
             heads=kernel_heads,
             head_dim=head_dim,
             page_size=page_size,
             ctas_per_row=32,
             min_scored_len=min_scored_len,
-            threads=256 if is_hip() else 128,
+            threads=256 if is_gfx95 else 128,
             dtype=_TILELANG_DTYPES[scoring_dtype],
-            groups_per_cta=1 if is_hip() else 0,
+            page_table_grid=is_gfx95,
         )
     else:
         kernel = _tilelang_qsa_mqa_decode_kernel(

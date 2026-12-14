@@ -17,8 +17,10 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
+# backend-specific: gfx950 grouped scoring needs an MI35x runner.
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 def _fake_aiter(varlen_func):
@@ -126,25 +128,26 @@ def test_qsa_hip_aiter_varlen_matches_torch_reference():
 @pytest.mark.parametrize("min_scored_len", [0, 512])
 @pytest.mark.parametrize("padded_heads", [8, 16])
 def test_qsa_gfx950_grouped_verify_scoring_is_bitwise(
-    requests, min_scored_len, padded_heads
+    requests, min_scored_len, padded_heads, monkeypatch
 ):
     """The indexer scores the four verify rows of a request from one key load on
     gfx950; every written logit must equal the per-row kernel's bit for bit."""
-    from sglang.srt.layers.attention.qsa.mqa import (
-        HAS_TILELANG,
-        tilelang_qsa_mqa_decode,
-    )
+    from sglang.srt.layers.attention.qsa import mqa
     from sglang.srt.utils import is_gfx95_supported
 
-    if not (HAS_TILELANG and is_gfx95_supported()):
+    if not (mqa.HAS_TILELANG and is_gfx95_supported()):
         pytest.skip("gfx950 TileLang-only path")
     torch.manual_seed(requests)
     device = torch.device("cuda")
     rows, max_pages, page_size = 4 * requests, 256, 16
     max_model_len = max_pages * page_size
     # Verify rows of a request share its pages and end one token apart.
-    lens = torch.randint(1, max_model_len - 3, (requests,)).repeat_interleave(4)
-    lens = (lens + torch.arange(4).repeat(requests)).to(device, torch.int32)
+    lens = torch.randint(1, max_model_len - 3, (requests,))
+    # Ensure even a one-request case compares scored rows.
+    lens[0] = max(1, min_scored_len - 1)
+    lens = (lens.repeat_interleave(4) + torch.arange(4).repeat(requests)).to(
+        device, torch.int32
+    )
     page_table = torch.randint(0, 1024, (requests, max_pages), dtype=torch.int32)
     page_table = page_table.repeat_interleave(4, dim=0).to(device)
     cache = torch.randn(1024, page_size, 1, 128, device=device).to(torch.bfloat16)
@@ -153,10 +156,27 @@ def test_qsa_gfx950_grouped_verify_scoring_is_bitwise(
     q[:, :4] = torch.randn(rows, 4, 128, device=device).to(torch.bfloat16)
 
     args = (q, cache, page_table, lens, max_model_len)
-    ref = tilelang_qsa_mqa_decode(*args, min_scored_len=min_scored_len)
-    out = tilelang_qsa_mqa_decode(
+    ref = mqa.tilelang_qsa_mqa_decode(*args, min_scored_len=min_scored_len)
+    grouped_kernel = mqa._tilelang_qsa_mqa_decode_grouped_kernel
+    launches = 0
+
+    def track_grouped_kernel(**kwargs):
+        kernel = grouped_kernel(**kwargs)
+
+        def launch(*args):
+            nonlocal launches
+            kernel(*args)
+            launches += 1
+
+        return launch
+
+    monkeypatch.setattr(
+        mqa, "_tilelang_qsa_mqa_decode_grouped_kernel", track_grouped_kernel
+    )
+    out = mqa.tilelang_qsa_mqa_decode(
         *args, min_scored_len=min_scored_len, rows_per_request=4, num_query_heads=4
     )
+    assert launches == 1
     for row in range(rows):
         length = int(lens[row])
         if length <= min_scored_len:
