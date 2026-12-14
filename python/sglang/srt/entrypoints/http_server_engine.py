@@ -9,14 +9,12 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import ssl_verify_of
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
-from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
 
 def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
-    load_plugins()
     # Resolve here, not in the child: the pipeline probes the device, and a
     # forked child cannot re-initialize CUDA if this process already has. The
     # child's gate then finds nothing left to do.
