@@ -1,6 +1,8 @@
 """Kimi checkpoint-exact preprocessing: the parts that are checkable on the CPU."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -11,7 +13,11 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
     composite_transparent_bg,
     to_chw_uint8,
 )
-from sglang.srt.multimodal.processors.kimi_k3 import _host_preprocess_frames
+from sglang.srt.multimodal.processors import kimi_k3
+from sglang.srt.multimodal.processors.kimi_k3 import (
+    _host_preprocess_frames,
+    _preprocess_k3_video,
+)
 from sglang.srt.multimodal.processors.kimi_k25 import (
     navit_resize_config,
     normalization_lut,
@@ -165,6 +171,65 @@ def test_video_frames_match_checkpoint_image_preprocessing(patch_limit):
         frames, config, lut=normalization_lut(mean, std), patch_size=14
     )
     assert np.array_equal(ours.numpy(), np.concatenate(expected))
+
+
+class _Video:
+    avg_fps = 2.0
+
+    def __init__(self, frames):
+        self._frames = frames
+        self.frame_shape = frames.shape[1:3]
+
+    def __len__(self):
+        return len(self._frames)
+
+    def get_frames_at(self, indices):
+        return [self._frames[i] for i in indices]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_video_chunks_gather_in_the_transport_dtype(dtype):
+    """Each chunk gathers from a normalization table cast once to the transport
+    dtype, and holds the bits of the fp32 chunk cast afterwards."""
+    video = _Video(
+        np.random.default_rng(0).integers(0, 256, (6, 61, 47, 3), dtype=np.uint8)
+    )
+    media_proc_cfg = {
+        "timestamp_mode": "hh:mm:ss.fff",
+        "in_patch_limit_each_frame": 16384,
+        "in_patch_limit_video": 1 << 20,
+        "max_num_frames_each_video": None,
+        "sample_fps": 2.0,
+        "temporal_merge_kernel_size": 4,
+    }
+    config = SimpleNamespace(
+        patch_size=14,
+        merge_kernel_size=2,
+        patch_limit_on_one_side=512,
+        fixed_output_tokens=None,
+        image_mean=(0.48145466, 0.4578275, 0.40821073),
+        image_std=(0.26862954, 0.26130258, 0.27577711),
+    )
+    *_, expected = _preprocess_k3_video(video, media_proc_cfg, config, None)
+
+    lut_dtypes = []
+
+    def recording_preprocess(frames, resize_config, *, lut, patch_size):
+        lut_dtypes.append(lut.dtype)
+        return _host_preprocess_frames(
+            frames, resize_config, lut=lut, patch_size=patch_size
+        )
+
+    with patch.object(kimi_k3, "_host_preprocess_frames", recording_preprocess):
+        *_, chunks = _preprocess_k3_video(video, media_proc_cfg, config, dtype)
+
+    assert len(chunks) == len(expected) == 2
+    assert lut_dtypes == [dtype] * len(chunks)
+    for (pixels, grid), (fp32_pixels, fp32_grid) in zip(chunks, expected):
+        assert grid == fp32_grid and pixels.dtype == dtype
+        assert torch.equal(
+            pixels.view(torch.int16), fp32_pixels.to(dtype).view(torch.int16)
+        )
 
 
 if __name__ == "__main__":

@@ -24,6 +24,9 @@ pub use pieces::TokenPieces;
 pub use sglang_api_types::api::v1::GenerateRequest;
 pub use wire::Reply;
 
+/// Python's `OPENAI_MAX_N`: the request models refuse an `n` past it.
+pub const OPENAI_MAX_N: i64 = 128;
+
 /// Builds the OpenAI response of a lowered request from the engine's `/generate` output.
 pub enum Responder {
     Completion(Box<CompletionResponder>),
@@ -96,6 +99,7 @@ pub struct OpenAiSettings {
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
     pub incremental_streaming_output: bool,
+    pub supports_mistral_common_thinking: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,
     pub return_output_ids: bool,
