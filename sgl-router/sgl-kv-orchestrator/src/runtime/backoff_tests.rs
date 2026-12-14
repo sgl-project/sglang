@@ -107,6 +107,7 @@ fn route_change_requests_release_of_previous_workers_pin() {
 #[test]
 fn hashed_targets_are_scoped_and_compact() {
     let mut a = actor();
+    a.intents.clear();
     let caps = a.owners.get_mut("a").unwrap().caps.as_mut().unwrap();
     caps.key_namespace = Some("DeepSeek-V4-Flash:tp4:p256:torch.float8_e4m3fn".into());
     caps.compatibility.page_size = 256;
@@ -136,6 +137,13 @@ fn hashed_targets_are_scoped_and_compact() {
         hashes[0],
         "f7f3516789274029bab24f9ce8cad69959d8edca7c903869fa1f87e89c6755b6"
     );
+    let mut explicit = read;
+    explicit["message_id"] = json!("explicit");
+    explicit["target"] = full["target"].clone();
+    assert!(a.apply(&explicit).is_err());
+    explicit["worker_url"] = json!("a");
+    a.apply(&explicit).unwrap();
+    assert_eq!(payload(&a, "explicit")["target"], full["target"]);
     let acquired = payload(&a, "p");
     assert!(acquired["target"].get("token_ids").is_none());
     assert_eq!(acquired["target"]["page_hashes"], json!([hashes[1]]));

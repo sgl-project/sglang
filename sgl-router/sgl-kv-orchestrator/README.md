@@ -67,7 +67,8 @@ Submit an action directly to `POST /v1/kv/control` using a task identity and
 default) takes all latest branch prefixes. A `branch` selector uses
 `branch_id` and selects the latest prefix only. A `request` selector uses
 `request_id` and `request_incarnation`. A `prefix` selector supplies the
-concrete Engine prefix and compatibility. Receipts report both the original
+concrete Engine prefix and compatibility. For an explicit page digest, supply
+the matching `worker_url`. Receipts report both the original
 input length and the controlled page-aligned length, up to 65,536 tokens.
 
 ```json

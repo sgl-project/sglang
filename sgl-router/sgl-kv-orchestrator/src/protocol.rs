@@ -160,10 +160,11 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
     let page = prefix.compatibility.page_size;
     if prefix.kind != "prefix"
         || target["compatibility"].get("cache_salt").is_none()
+        || prefix.start_token != 0
+        || prefix.token_ids.is_some() == prefix.page_hashes.is_some()
         || prefix.page_hashes.is_some() != (prefix.compatibility.hash_scheme == PAGE_HASH_SCHEME)
         || prefix.page_hashes.as_ref().is_some_and(|h| {
-            prefix.token_ids.is_some()
-                || h.is_empty()
+            h.is_empty()
                 || h.iter().any(|v| {
                     v.len() != 64
                         || !v
@@ -173,7 +174,6 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
         })
         || prefix.start_token >= prefix.end_token
         || prefix.end_token > MAX_SCOPE_TOKENS as u64
-        || prefix.start_token % page != 0
         || prefix.end_token % page != 0
         || prefix
             .token_ids

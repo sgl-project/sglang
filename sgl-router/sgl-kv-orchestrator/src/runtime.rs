@@ -36,25 +36,11 @@ fn ok(data: Value) -> Value {
     json!({"success":true,"data":data})
 }
 fn digest(value: &impl Serialize) -> String {
-    fn canonical(value: Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let sorted: BTreeMap<_, _> = map
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical(value)))
-                    .collect();
-                Value::Object(sorted.into_iter().collect())
-            }
-            Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-            value => value,
-        }
-    }
+    let mut canonical = serde_json::to_value(value).expect("serializable identity");
+    canonical.sort_all_objects();
     format!(
         "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&canonical(serde_json::to_value(value).expect("identity")))
-                .expect("serializable identity")
-        )
+        Sha256::digest(serde_json::to_vec(&canonical).unwrap())
     )
 }
 fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -1008,6 +994,14 @@ impl Actor {
         let mut seen = BTreeSet::new();
         for scope in scopes {
             let mut prefix = scope.target;
+            // A caller-supplied digest has no recorded worker binding.
+            if prefix.page_hashes.is_some() && prefix.key_namespace.is_none() {
+                let url = required_text(value, "worker_url")?;
+                prefix.key_namespace = self
+                    .caps(url)
+                    .and_then(Capabilities::hash_namespace)
+                    .map(str::to_owned);
+            }
             if let Some(end) = request_end {
                 let page = prefix.compatibility.page_size;
                 prefix.end_token = prefix.end_token.min(end as u64 / page * page);
