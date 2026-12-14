@@ -323,12 +323,17 @@ class TestMLPSyncDecodeBound(CustomTestCase):
         self.assertEqual(local(unscannable, vote_used=False), 1)
 
     def test_update_gather_batch_puts_the_bound_on_the_batch(self):
-        info = self._info(1234)
+        info = dataclasses.replace(self._info(1234), draft_vote_used=True)
         info.finalize_local()
         batch = SimpleNamespace()
         dp_attn._update_gather_batch(batch, info, require_mlp_tp_gather=True)
         self.assertEqual(batch.dp_decode_graph_max_seq_len, 1234)
         self.assertIs(batch.dp_draft_all_greedy, True)
+        # Without a draft graph reading the vote, each draft runner reads its batch.
+        unused = self._info(1234)
+        unused.finalize_local()
+        dp_attn._update_gather_batch(batch, unused, require_mlp_tp_gather=True)
+        self.assertIsNone(batch.dp_draft_all_greedy)
         dp_attn._update_gather_batch(
             batch, info, require_mlp_tp_gather=True, skip_global_metadata=True
         )
