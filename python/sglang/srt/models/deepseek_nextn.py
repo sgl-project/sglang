@@ -399,6 +399,16 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Lets the loader skip shards without the draft's layer; loaders that read
+        # whole shards (no mmap, cooperative load) would read the full checkpoint.
+        return not name.startswith(self._nextn_checkpoint_prefixes())
+
+    def _nextn_checkpoint_prefixes(self) -> Tuple[str, ...]:
+        # The layer DeepseekV2WeightLoaderMixin._initialize_nextn_conf loads.
+        n = self.config.num_hidden_layers
+        return (f"model.layers.{0 if n == 1 else n}.",)
+
     def post_load_weights(self, is_nextn=True, weight_names=None):
         # `is_nextn` is pinned to True for the NextN subclass; the parameter is kept
         # only because the mixin's `do_load_weights` calls `self.post_load_weights`
