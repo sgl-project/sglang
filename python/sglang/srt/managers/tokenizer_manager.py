@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -1059,8 +1060,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
         self.is_pause_cond = asyncio.Condition()
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+        # Waiters keyed by internal control_id for pause/continue broadcasts
+        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
         # Whether the last checkpoint reply had a rank outside RUNNING, so
@@ -3516,10 +3517,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
     ):
+        # A control request can reach a worker that has never served generation.
+        # Its receive loop must consume the router's broadcast acknowledgement.
+        self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+        # Always mint a fresh internal correlation ID per dispatch so overlapping
+        # control calls (even with caller-reused IDs) never overwrite a waiter.
+        control_id = uuid.uuid4().hex
+        dispatch_obj = copy.copy(obj)
+        dispatch_obj.control_id = control_id
+        future = loop.create_future()
+        self._pause_continue_waiters[control_id] = future
+        try:
+            self._dispatch_to_scheduler(dispatch_obj)
+            await future
+        finally:
+            self._pause_continue_waiters.pop(control_id, None)
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3535,10 +3548,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
-        # Resolve the pending future if this worker initiated the pause/continue
-        if self._pause_continue_future and not self._pause_continue_future.done():
-            self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
+        # Resolve only the pending waiter whose internal control_id matches.
+        if obj.control_id is not None:
+            future = self._pause_continue_waiters.pop(obj.control_id, None)
+            if future is not None and not future.done():
+                future.set_result(True)
 
     async def update_weights_from_disk(
         self,

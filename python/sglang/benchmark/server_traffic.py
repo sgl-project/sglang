@@ -22,7 +22,17 @@ import warnings
 from argparse import ArgumentParser
 from dataclasses import asdict, replace
 from datetime import datetime
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Type, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
 import msgspec
 import numpy as np
@@ -30,12 +40,20 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
+from sglang.benchmark.cache_report import calculate_cache_report, print_cache_report
 from sglang.benchmark.datasets import DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import (
     get_mooncake_request_over_time,
     mooncake_session_rows,
 )
-from sglang.benchmark.goodput import calculate_goodput, print_goodput
+from sglang.benchmark.goodput import GoodputMetrics, calculate_goodput, print_goodput
+from sglang.benchmark.result_table import (
+    Row,
+    print_end,
+    print_rows,
+    print_section,
+    print_title,
+)
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     print_steady_state_metrics,
@@ -45,7 +63,7 @@ from sglang.benchmark.traffic_args import (
     dataset_specific_args,
     validate_parsed_gsp_args,
 )
-from sglang.benchmark.traffic_metrics import calculate_metrics
+from sglang.benchmark.traffic_metrics import BenchmarkMetrics, calculate_metrics
 from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     BACKEND_API_PATHS,
@@ -58,6 +76,8 @@ from sglang.benchmark.traffic_requests import (
     call_profile_pd,
     flush_server_cache,
     get_auth_headers,
+    get_server_info,
+    server_accept_length,
     wait_for_endpoint,
 )
 from sglang.benchmark.utils import get_tokenizer, set_ulimit
@@ -437,27 +457,13 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
+    server_info = None
     if "sglang" in args.backend:
-        server_info = requests.get(
-            base_url + "/server_info", headers=get_auth_headers()
-        )
-        if server_info.status_code == 200:
-            server_info_json = server_info.json()
-            if "decode" in server_info_json:
-                server_info_json = server_info_json["decode"][0]
-            if (
-                "internal_states" in server_info_json
-                and server_info_json["internal_states"]
-            ):
-                accept_length = server_info_json["internal_states"][0].get(
-                    "avg_spec_accept_length", None
-                )
-            else:
-                accept_length = None
-        else:
-            accept_length = None
-    else:
-        accept_length = None
+        try:
+            server_info = get_server_info(base_url)
+        except requests.HTTPError:
+            pass  # A server without /server_info: the run is reported without it.
+    accept_length = server_accept_length(server_info) if server_info else None
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
@@ -490,254 +496,78 @@ async def benchmark(
             # No successful request or no window: still report the full run.
             print(f"Steady-state report skipped: {e}")
 
-    print("\n{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
-    print("{:<40} {:<10}".format("Backend:", args.backend))
-    print(
-        "{:<40} {:<10}".format(
-            "Traffic request rate:",
-            "trace" if args.use_trace_timestamps else args.request_rate,
-        )
+    cache_report = calculate_cache_report(outputs) if args.cache_report else None
+    print_traffic_result(
+        args,
+        metrics,
+        benchmark_duration=benchmark_duration,
+        accept_length=accept_length,
+        goodput=goodput,
+        cache_report=cache_report,
     )
-    print(
-        "{:<40} {:<10}".format(
-            "Max request concurrency:",
-            args.max_concurrency if args.max_concurrency else "not set",
-        )
-    )
-    print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
-    print("{:<40} {:<10.2f}".format("Benchmark duration (s):", benchmark_duration))
-    print("{:<40} {:<10}".format("Total input tokens:", metrics.total_input))
-    print("{:<40} {:<10}".format("Total input text tokens:", metrics.total_input_text))
-    if args.dataset_name in ["image", "mmmu"]:
-        print(
-            "{:<40} {:<10}".format(
-                "Total input vision tokens:", metrics.total_input_vision
-            )
-        )
-    is_embedding = args.backend in EMBEDDING_BACKENDS
-    if not is_embedding:
-        print("{:<40} {:<10}".format("Total generated tokens:", metrics.total_output))
-        print(
-            "{:<40} {:<10}".format(
-                "Total generated tokens (retokenized):",
-                metrics.total_output_retokenized,
-            )
-        )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Request throughput (req/s):", metrics.request_throughput
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Input token throughput (tok/s):", metrics.input_throughput
-        )
-    )
-    if not is_embedding:
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Output token throughput (tok/s):", metrics.output_throughput
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Peak output token throughput (tok/s):",
-                metrics.max_output_tokens_per_s,
-            )
-        )
-    print(
-        "{:<40} {:<10}".format(
-            "Peak concurrent requests:", metrics.max_concurrent_requests
-        )
-    )
-    if not is_embedding:
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Total token throughput (tok/s):", metrics.total_throughput
-            )
-        )
-    print("{:<40} {:<10.2f}".format("Concurrency:", metrics.concurrency))
-    if accept_length:
-        print("{:<40} {:<10.2f}".format("Accept length:", accept_length))
-    if goodput:
-        print_goodput(goodput)
-    print("{s:{c}^{n}}".format(s="End-to-End Latency", n=50, c="-"))
-    print(
-        "{:<40} {:<10.2f}".format("Mean E2E Latency (ms):", metrics.mean_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Median E2E Latency (ms):", metrics.median_e2e_latency_ms
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P90 E2E Latency (ms):", metrics.p90_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P95 E2E Latency (ms):", metrics.p95_e2e_latency_ms)
-    )
-    print(
-        "{:<40} {:<10.2f}".format("P99 E2E Latency (ms):", metrics.p99_e2e_latency_ms)
-    )
-    if not is_embedding:
-        print("{s:{c}^{n}}".format(s="Time to First Token", n=50, c="-"))
-        print("{:<40} {:<10.2f}".format("Mean TTFT (ms):", metrics.mean_ttft_ms))
-        print("{:<40} {:<10.2f}".format("Median TTFT (ms):", metrics.median_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P90 TTFT (ms):", metrics.p90_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P95 TTFT (ms):", metrics.p95_ttft_ms))
-        print("{:<40} {:<10.2f}".format("P99 TTFT (ms):", metrics.p99_ttft_ms))
-        print(
-            "{s:{c}^{n}}".format(
-                s="Time per Output Token (excl. 1st token)", n=50, c="-"
-            )
-        )
-        print("{:<40} {:<10.2f}".format("Mean TPOT (ms):", metrics.mean_tpot_ms))
-        print("{:<40} {:<10.2f}".format("Median TPOT (ms):", metrics.median_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P90 TPOT (ms):", metrics.p90_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P95 TPOT (ms):", metrics.p95_tpot_ms))
-        print("{:<40} {:<10.2f}".format("P99 TPOT (ms):", metrics.p99_tpot_ms))
-        print("{s:{c}^{n}}".format(s="Inter-Token Latency", n=50, c="-"))
-        print("{:<40} {:<10.2f}".format("Mean ITL (ms):", metrics.mean_itl_ms))
-        print("{:<40} {:<10.2f}".format("Median ITL (ms):", metrics.median_itl_ms))
-        print("{:<40} {:<10.2f}".format("P90 ITL (ms):", metrics.p90_itl_ms))
-        print("{:<40} {:<10.2f}".format("P95 ITL (ms):", metrics.p95_itl_ms))
-        print("{:<40} {:<10.2f}".format("P99 ITL (ms):", metrics.p99_itl_ms))
-        print("{:<40} {:<10.2f}".format("Max ITL (ms):", metrics.max_itl_ms))
-    if args.cache_report:
-        total_prompt_tokens = 0
-        total_cached = 0
-        total_device = total_host = total_storage = 0
-        storage_backend_name = None
-        has_details = False
-        for o in outputs:
-            if not o.success:
-                continue
-            total_prompt_tokens += o.prompt_len
-            total_cached += o.cached_tokens
-            if o.cached_tokens_details:
-                has_details = True
-                total_device += o.cached_tokens_details.get("device") or 0
-                total_host += o.cached_tokens_details.get("host") or 0
-                s = o.cached_tokens_details.get("storage") or 0
-                if s:
-                    total_storage += s
-                    storage_backend_name = o.cached_tokens_details.get(
-                        "storage_backend"
-                    )
-        hit_rate = (
-            total_cached / total_prompt_tokens * 100 if total_prompt_tokens > 0 else 0.0
-        )
-
-        print("{s:{c}^{n}}".format(s="Cache Hit Details", n=50, c="-"))
-        print("{:<40} {:<10}".format("Total prompt tokens:", total_prompt_tokens))
-        print("{:<40} {:<10}".format("Total cached tokens:", total_cached))
-        if has_details and total_cached > 0:
-            print("{:<40} {:<10}".format("  Device:", total_device))
-            print("{:<40} {:<10}".format("  Host:", total_host))
-            if total_storage > 0:
-                label = (
-                    f"  Storage ({storage_backend_name}):"
-                    if storage_backend_name
-                    else "  Storage:"
-                )
-                print("{:<40} {:<10}".format(label, total_storage))
-        print("{:<40} {:.1f}%".format("Cache hit rate:", hit_rate))
-        if has_details and total_cached > 0:
-            device_pct = total_device / total_cached * 100
-            host_pct = total_host / total_cached * 100
-            print("{:<40} {:.1f}%".format("  Device:", device_pct))
-            print("{:<40} {:.1f}%".format("  Host:", host_pct))
-            if total_storage > 0:
-                storage_pct = total_storage / total_cached * 100
-                label = (
-                    f"  Storage ({storage_backend_name}):"
-                    if storage_backend_name
-                    else "  Storage:"
-                )
-                print("{:<40} {:.1f}%".format(label, storage_pct))
-    print("=" * 50)
     if steady_state is not None:
         print_steady_state_metrics(steady_state)
 
-    resp = requests.get(base_url + "/server_info", headers=get_auth_headers())
-    server_info = resp.json() if resp.status_code == 200 else None
+    result = {
+        # Arguments
+        "tag": args.tag,
+        "backend": args.backend,
+        "dataset_name": args.dataset_name,
+        "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+        "max_concurrency": args.max_concurrency,
+        **dataset_specific_args(args),
+        # Information
+        "server_info": server_info,
+        # Results
+        "duration": benchmark_duration,
+        "completed": metrics.completed,
+        "total_input_tokens": metrics.total_input,
+        "total_input_text_tokens": metrics.total_input_text,
+        "total_input_vision_tokens": metrics.total_input_vision,
+        "total_output_tokens": metrics.total_output,
+        "total_output_tokens_retokenized": metrics.total_output_retokenized,
+        "request_throughput": metrics.request_throughput,
+        "input_throughput": metrics.input_throughput,
+        "output_throughput": metrics.output_throughput,
+        "total_throughput": metrics.total_throughput,
+        "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
+        "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
+        "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
+        "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
+        "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
+        "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
+        "mean_ttft_ms": metrics.mean_ttft_ms,
+        "median_ttft_ms": metrics.median_ttft_ms,
+        "std_ttft_ms": metrics.std_ttft_ms,
+        "p90_ttft_ms": metrics.p90_ttft_ms,
+        "p95_ttft_ms": metrics.p95_ttft_ms,
+        "p99_ttft_ms": metrics.p99_ttft_ms,
+        "mean_tpot_ms": metrics.mean_tpot_ms,
+        "median_tpot_ms": metrics.median_tpot_ms,
+        "std_tpot_ms": metrics.std_tpot_ms,
+        "p90_tpot_ms": metrics.p90_tpot_ms,
+        "p95_tpot_ms": metrics.p95_tpot_ms,
+        "p99_tpot_ms": metrics.p99_tpot_ms,
+        "mean_itl_ms": metrics.mean_itl_ms,
+        "median_itl_ms": metrics.median_itl_ms,
+        "std_itl_ms": metrics.std_itl_ms,
+        "p90_itl_ms": metrics.p90_itl_ms,
+        "p95_itl_ms": metrics.p95_itl_ms,
+        "p99_itl_ms": metrics.p99_itl_ms,
+        "concurrency": metrics.concurrency,
+        "accept_length": accept_length,
+        "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
+        "max_concurrent_requests": metrics.max_concurrent_requests,
+    }
 
-    if (
-        metrics.median_ttft_ms is not None
-        and metrics.mean_itl_ms is not None
-        and metrics.output_throughput is not None
-    ):
-        result = {
-            # Arguments
-            "tag": args.tag,
-            "backend": args.backend,
-            "dataset_name": args.dataset_name,
-            "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
-            "max_concurrency": args.max_concurrency,
-            **dataset_specific_args(args),
-            # Information
-            "server_info": server_info,
-            # Results
-            "duration": benchmark_duration,
-            "completed": metrics.completed,
-            "total_input_tokens": metrics.total_input,
-            "total_input_text_tokens": metrics.total_input_text,
-            "total_input_vision_tokens": metrics.total_input_vision,
-            "total_output_tokens": metrics.total_output,
-            "total_output_tokens_retokenized": metrics.total_output_retokenized,
-            "request_throughput": metrics.request_throughput,
-            "input_throughput": metrics.input_throughput,
-            "output_throughput": metrics.output_throughput,
-            "total_throughput": metrics.total_throughput,
-            "mean_e2e_latency_ms": metrics.mean_e2e_latency_ms,
-            "median_e2e_latency_ms": metrics.median_e2e_latency_ms,
-            "std_e2e_latency_ms": metrics.std_e2e_latency_ms,
-            "p90_e2e_latency_ms": metrics.p90_e2e_latency_ms,
-            "p95_e2e_latency_ms": metrics.p95_e2e_latency_ms,
-            "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
-            "mean_ttft_ms": metrics.mean_ttft_ms,
-            "median_ttft_ms": metrics.median_ttft_ms,
-            "std_ttft_ms": metrics.std_ttft_ms,
-            "p90_ttft_ms": metrics.p90_ttft_ms,
-            "p95_ttft_ms": metrics.p95_ttft_ms,
-            "p99_ttft_ms": metrics.p99_ttft_ms,
-            "mean_tpot_ms": metrics.mean_tpot_ms,
-            "median_tpot_ms": metrics.median_tpot_ms,
-            "std_tpot_ms": metrics.std_tpot_ms,
-            "p90_tpot_ms": metrics.p90_tpot_ms,
-            "p95_tpot_ms": metrics.p95_tpot_ms,
-            "p99_tpot_ms": metrics.p99_tpot_ms,
-            "mean_itl_ms": metrics.mean_itl_ms,
-            "median_itl_ms": metrics.median_itl_ms,
-            "std_itl_ms": metrics.std_itl_ms,
-            "p90_itl_ms": metrics.p90_itl_ms,
-            "p95_itl_ms": metrics.p95_itl_ms,
-            "p99_itl_ms": metrics.p99_itl_ms,
-            "concurrency": metrics.concurrency,
-            "accept_length": accept_length,
-            "max_output_tokens_per_s": metrics.max_output_tokens_per_s,
-            "max_concurrent_requests": metrics.max_concurrent_requests,
-        }
+    if goodput:
+        result.update(msgspec.structs.asdict(goodput))
 
-        if goodput:
-            result.update(msgspec.structs.asdict(goodput))
+    if steady_state is not None:
+        result["steady_state"] = asdict(steady_state)
 
-        if steady_state is not None:
-            result["steady_state"] = asdict(steady_state)
-
-        if args.cache_report:
-            result["cache_report"] = {
-                "total_prompt_tokens": total_prompt_tokens,
-                "total_cached_tokens": total_cached,
-                "cache_hit_rate_pct": round(hit_rate, 2),
-                "device_cached_tokens": total_device if has_details else None,
-                "host_cached_tokens": total_host if has_details else None,
-                "storage_cached_tokens": (total_storage if total_storage > 0 else None),
-                "storage_backend": storage_backend_name,
-            }
-    else:
-        print(f"Error running benchmark for request rate: {args.request_rate}")
-        print("-" * 30)
+    if cache_report is not None:
+        result["cache_report"] = cache_report
 
     # Determine output file name
     if args.output_file:
@@ -781,6 +611,99 @@ async def benchmark(
         file.write(json.dumps(result_for_dump) + "\n")
 
     return result | result_details
+
+
+def _latency_rows(
+    metrics: BenchmarkMetrics, key: str, name: str, stats: Tuple[str, ...]
+) -> List[Row]:
+    """One row per statistic of a latency, read from `<stat>_<key>_ms`, e.g. `p90_ttft_ms`."""
+    return [
+        (
+            f"{stat.capitalize()} {name} (ms):",
+            getattr(metrics, f"{stat}_{key}_ms"),
+            ".2f",
+        )
+        for stat in stats
+    ]
+
+
+def print_traffic_result(
+    args: TrafficArgs,
+    metrics: BenchmarkMetrics,
+    *,
+    benchmark_duration: float,
+    accept_length: Optional[float],
+    goodput: Optional[GoodputMetrics],
+    cache_report: Optional[Dict[str, Any]],
+) -> None:
+    generates = args.backend not in EMBEDDING_BACKENDS
+    rows = [
+        ("Backend:", args.backend, ""),
+        (
+            "Traffic request rate:",
+            "trace" if args.use_trace_timestamps else args.request_rate,
+            "",
+        ),
+        (
+            "Max request concurrency:",
+            args.max_concurrency if args.max_concurrency else "not set",
+            "",
+        ),
+        ("Successful requests:", metrics.completed, ""),
+        ("Benchmark duration (s):", benchmark_duration, ".2f"),
+        ("Total input tokens:", metrics.total_input, ""),
+        ("Total input text tokens:", metrics.total_input_text, ""),
+    ]
+    if args.dataset_name in ["image", "mmmu"]:
+        rows.append(("Total input vision tokens:", metrics.total_input_vision, ""))
+    if generates:
+        rows.append(("Total generated tokens:", metrics.total_output, ""))
+        rows.append(
+            (
+                "Total generated tokens (retokenized):",
+                metrics.total_output_retokenized,
+                "",
+            )
+        )
+    rows.append(("Request throughput (req/s):", metrics.request_throughput, ".2f"))
+    rows.append(("Input token throughput (tok/s):", metrics.input_throughput, ".2f"))
+    if generates:
+        rows.append(
+            ("Output token throughput (tok/s):", metrics.output_throughput, ".2f")
+        )
+        rows.append(
+            (
+                "Peak output token throughput (tok/s):",
+                metrics.max_output_tokens_per_s,
+                ".2f",
+            )
+        )
+    rows.append(("Peak concurrent requests:", metrics.max_concurrent_requests, ""))
+    if generates:
+        rows.append(
+            ("Total token throughput (tok/s):", metrics.total_throughput, ".2f")
+        )
+    rows.append(("Concurrency:", metrics.concurrency, ".2f"))
+    if accept_length:
+        rows.append(("Accept length:", accept_length, ".2f"))
+
+    print_title("Serving Benchmark Result")
+    print_rows(rows)
+    if goodput:
+        print_goodput(goodput)
+    percentiles = ("mean", "median", "p90", "p95", "p99")
+    print_section("End-to-End Latency")
+    print_rows(_latency_rows(metrics, "e2e_latency", "E2E Latency", percentiles))
+    if generates:
+        print_section("Time to First Token")
+        print_rows(_latency_rows(metrics, "ttft", "TTFT", percentiles))
+        print_section("Time per Output Token (excl. 1st token)")
+        print_rows(_latency_rows(metrics, "tpot", "TPOT", percentiles))
+        print_section("Inter-Token Latency")
+        print_rows(_latency_rows(metrics, "itl", "ITL", percentiles + ("max",)))
+    if cache_report is not None:
+        print_cache_report(cache_report)
+    print_end()
 
 
 def has_chat_template(tokenizer) -> bool:
