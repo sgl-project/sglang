@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Sequence, cast
 
 import numpy as np
 import torch
@@ -36,6 +36,7 @@ from sglang.srt.utils.common import ceil_align
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,13 @@ class RetractionBackup(NamedTuple):
     mamba_cpu: Any = None
     # Finish events of the copies still filling the host slots.
     copy_events: tuple = ()
+    # (draft KV pool, its CPU copy) for each draft pool the target's slots
+    # index (`cpu_tensor`); restored into the request's new slots with the target.
+    draft_copies: tuple = ()
+    # (draft state pool, its CPU copy) for each draft that keeps recurrent state
+    # apart from the target's, at the target's state slot; restored into the
+    # request's new state slot.
+    draft_state_copies: tuple = ()
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
@@ -356,9 +364,16 @@ def backup_kv_cache(
     req_to_token_pool: ReqToTokenPool,
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
     backend: str,
+    draft_kv_pools: Sequence[KVCache] = (),
+    draft_state_pools: Sequence[Any] = (),
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
-    the caller aborts it."""
+    the caller aborts it. ``draft_kv_pools``: the draft pools the target's slots
+    index, whose rows the `cpu_tensor` backup copies with the target's (a
+    `host_pool` backup carries them through its draft plan).
+    ``draft_state_pools``: the drafts' own recurrent-state pools, which follow
+    the target's state slot; the `cpu_tensor` backup copies them once (a model
+    with recurrent state never uses `host_pool`)."""
     state = token_to_kv_pool_allocator.state
     if backend == "none" or (state is not None and not state.backs_up_state):
         return False
@@ -370,7 +385,12 @@ def backup_kv_cache(
         torch.get_device_module(device).synchronize(device)
         return True
     if backend == "cpu_tensor":
-        req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        req.offload_kv_cache(
+            req_to_token_pool,
+            token_to_kv_pool_allocator,
+            draft_kv_pools,
+            draft_state_pools,
+        )
         return True
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")

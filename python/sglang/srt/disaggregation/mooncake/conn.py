@@ -15,7 +15,12 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -109,6 +114,7 @@ from sglang.srt.disaggregation.utils import (
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
+    window_tail_refusal,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -144,6 +150,8 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.REQUEST_ROW,
     }
 )
+# One region per entry even on an MHA backend, never split into K and V halves.
+_FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES | KV_CANARY_STATE_TYPES
 
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
@@ -1231,8 +1239,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_item_lens=dst_item_lens,
                     state_type=st,
                     force_flat=(
-                        st in _REPLICATED_STATE_TYPES
-                        or get_memory().enable_unified_memory
+                        st in _FLAT_STATE_TYPES or get_memory().enable_unified_memory
                     ),
                     src_layer_ids=(
                         self.kv_args.state_layer_ids[i]
@@ -2559,6 +2566,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return skip_kv, skip_state
 
+    def _last_chunk_window_refusal(
+        self, kv_chunk: TransferKVChunk, reqs: List[TransferInfo]
+    ) -> Optional[str]:
+        """Why one of the room's destinations cannot take its window, asked of
+        every destination before the last chunk sends anything, so a short window
+        at one leaves the others without the chunk too. A destination this rank
+        sends no state to is skipped, as its send is; so is one whose session is
+        unknown, which the send loop fails on its own."""
+        for req in reqs:
+            if req.is_dummy:
+                continue
+            info = self.decode_kv_args_table.get(req.mooncake_session_id)
+            if info is None or self._get_dsa_cache_transfer_skip_flags(info)[1]:
+                continue
+            refusal = window_tail_refusal(
+                self.kv_args, kv_chunk.state_indices, req.dst_state_indices
+            )
+            if refusal is not None:
+                return refusal
+        return None
+
     def _is_generic_kvcache_state_type(self, st: StateType) -> bool:
         """State types sent via the page-indexed ``_send_kvcache_generic`` path
         (not the mamba-state path); subclasses extend for hardware components."""
@@ -2575,6 +2603,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
             StateType.DSV4_C128,
+            *KV_CANARY_STATE_TYPES,
         )
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
@@ -2588,6 +2617,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
+            # The KV canary's full-band labels ride the KV suffix pages.
+            StateType.KV_CANARY,
         )
 
     def maybe_send_extra(
@@ -2820,8 +2851,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if len(src_indices) != len(dst_indices_local):
                     # These components are position- or request-indexed:
                     # truncating silently misaligns rows and corrupts KV.
-                    # Paged SWA/DSA tolerate a 1-page drift -> keep the
-                    # lenient truncation below.
+                    # Window entries arrive paired (`align_window_tails`);
+                    # paged DSA keeps the lenient truncation below.
                     if self._requires_exact_state_index_match(st):
                         raise RuntimeError(
                             f"{st.upper()} state index length mismatch: "
@@ -2868,13 +2899,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         executor=executor,
                         state_type=st,
                         # Two independent reasons to keep the flat layout.
-                        # QSA's per-layer list must not be half-split into K/V;
-                        # neither must a unified sub-pool's single region, which
+                        # QSA's per-layer list and the canary's label rows must
+                        # not be half-split into K/V; neither must a unified
+                        # sub-pool's single region, which
                         # holds every layer's K and V per slot envelope -- the
                         # MHA branch would compute zero layers and ship nothing
                         # (same reason as in `send_kvcache`).
                         force_flat=(
-                            is_replicated_state or get_memory().enable_unified_memory
+                            st in _FLAT_STATE_TYPES
+                            or get_memory().enable_unified_memory
                         ),
                         src_layer_ids=src_state_layer_ids,
                         dst_layer_ids=dst_state_layer_ids,
@@ -3307,6 +3340,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).values()
                 )
+                # A window the prefill cannot supply at any destination fails the
+                # room before its last chunk sends anything to any of them.
+                window_refusal = (
+                    self._last_chunk_window_refusal(kv_chunk, reqs_to_be_processed)
+                    if kv_chunk.is_last_chunk and kv_chunk.state_indices
+                    else None
+                )
+                if window_refusal is not None:
+                    self.conclude_failure(
+                        bootstrap_room=kv_chunk.room, failure_reason=window_refusal
+                    )
+                    reqs_to_be_processed = []
                 polls = []
                 dst_ranks_infos = []
                 # When staging transfer is not yet ready (watermark/allocation pending),

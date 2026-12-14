@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -8,10 +9,23 @@ from typing import Any, Sequence
 from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
+    DEFAULT_MLA_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     get_benchmark_args,
     popen_launch_server,
+)
+
+# An MLA model's config with two layers (one dense, one MoE): dummy weights fit any runner.
+MOCK_MLA_MODEL_PATH = DEFAULT_MLA_MODEL_NAME_FOR_TEST
+MOCK_MLA_MODEL_ARGS: tuple[str, ...] = (
+    "--trust-remote-code",
+    "--json-model-override-args",
+    json.dumps({"num_hidden_layers": 2}),
+    # Two latent layers make a slot so small that the pool fills the GPU, and the
+    # canary's per-slot workspaces, sized after it, would not fit.
+    "--mem-fraction-static",
+    "0.6",
 )
 
 MOCK_MODEL_PATH = "Qwen/Qwen3-0.6B"
@@ -66,6 +80,7 @@ def run_mock_model_bench_server_traffic(
     num_prompts: int = 32,
     random_input_len: int = 6144,
     random_output_len: int = 1024,
+    model_path: str = MOCK_MODEL_PATH,
 ) -> MockModelBenchResult:
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -73,7 +88,7 @@ def run_mock_model_bench_server_traffic(
     process: subprocess.Popen[Any] | None = None
     try:
         process = popen_launch_server(
-            MOCK_MODEL_PATH,
+            model_path,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=mock_model_server_args(*extra_server_args),
@@ -84,7 +99,7 @@ def run_mock_model_bench_server_traffic(
         args = get_benchmark_args(
             base_url=DEFAULT_URL_FOR_TEST,
             dataset_name="random",
-            tokenizer=MOCK_MODEL_PATH,
+            tokenizer=model_path,
             num_prompts=num_prompts,
             random_input_len=random_input_len,
             random_output_len=random_output_len,

@@ -193,7 +193,7 @@ def _run_both_and_assert_pipeline_equal(
     extras: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     swa_window_size: int = 0,
     full_to_swa_index_mapping: Optional[torch.Tensor] = None,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
     enable_write_verify_inputs: bool = False,
     expected_input_tokens: Optional[torch.Tensor] = None,
     expected_input_positions: Optional[torch.Tensor] = None,
@@ -651,7 +651,7 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
     launch_canary_verify_kernel(
         context=VerifyOrWriteContext(
             canary_buf=buf_real,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log_real.ring,
             violation_write_index=log_real.write_index,
             slot_run_counter=log_real.slot_run_counter,
@@ -668,7 +668,7 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
     launch_canary_verify_kernel_torch_reference(
         context=VerifyOrWriteContext(
             canary_buf=buf_ref,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log_ref.ring,
             violation_write_index=log_ref.write_index,
             slot_run_counter=log_ref.slot_run_counter,
@@ -687,7 +687,7 @@ def test_pipeline_ring_overflow_via_real_plan() -> None:
 
 
 @pytest.mark.parametrize(
-    "kernel_kind", [CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.SWEEP_V_SWA]
+    "kernel_kind", [CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.SWEEP_SWA]
 )
 def test_pipeline_kernel_kind_propagates(kernel_kind: CanaryLaunchTag) -> None:
     """Different CanaryLaunchTag values: violation ring's kernel_kind field matches on both sides."""

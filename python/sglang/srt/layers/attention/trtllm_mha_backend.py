@@ -28,7 +28,7 @@ from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
 from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
-from sglang.kernels.ops.attention.utils import canonicalize_stride
+from sglang.kernels.ops.attention.utils import assert_buffer_fits, canonicalize_stride
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
@@ -223,6 +223,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
     _encoder_only_reads_swa: bool = False
+    # Full prefill CUDA graphs: one metadata object for every captured bucket,
+    # created at the first (largest) capture and refilled before each replay.
+    _full_cg_prefill_metadata: Optional[TRTLLMMHAMetadata] = None
+    _full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -1305,6 +1309,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ):
         if self.decode_split_hoist:
             self._decode_group_plans.reset()
+        # A full prefill CUDA graph; a MIXED batch replays the EXTEND graphs.
+        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            self._init_full_cg_prefill_metadata(forward_batch, in_capture=in_capture)
+            return
         bs = forward_batch.batch_size
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
@@ -1381,6 +1389,88 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         )
                     )
 
+    def _init_full_cg_prefill_metadata(
+        self, forward_batch: ForwardBatch, *, in_capture: bool
+    ) -> None:
+        """Plain EXTEND metadata for a full prefill CUDA graph.
+
+        The runner passes the batch padded to its fixed request slots with
+        zero-length requests, at capture and before every replay. The captured
+        kernels keep the addresses of these tensors, so a replay refills them
+        in place; the query length bound is the bucket's token count, baked at
+        capture. Every read of ``req_to_token`` happens here, before replay.
+        """
+        if self.use_fmha_v2:
+            raise NotImplementedError(
+                "trtllm_mha captures full prefill CUDA graphs only with the SM100 "
+                "trtllm-gen context kernel; fmha_v2 (SM90/SM120) sizes its page "
+                "copy per batch. Use --cuda-graph-backend-prefill breakable."
+            )
+        bs = forward_batch.batch_size
+        if self._full_cg_prefill_metadata is None:
+            assert in_capture, "full prefill CUDA graph replayed before capture"
+            self._full_cg_prefill_metadata = TRTLLMMHAMetadata(
+                cache_seqlens_int32=torch.zeros(
+                    bs, dtype=torch.int32, device=self.device
+                ),
+                cu_seqlens_q=torch.zeros(bs + 1, dtype=torch.int32, device=self.device),
+                cu_seqlens_k=torch.zeros(bs + 1, dtype=torch.int32, device=self.device),
+                page_table=torch.zeros(
+                    (bs, self.max_num_pages), dtype=torch.int32, device=self.device
+                ),
+                swa_page_table=self._alloc_swa_page_table(bs, self.max_num_pages),
+            )
+        metadata = self._full_cg_prefill_metadata
+        assert metadata.cache_seqlens_int32.shape[0] == bs, (
+            "full prefill CUDA graphs capture and replay one request-slot count"
+        )
+        seq_lens = forward_batch.seq_lens[:bs]
+        req_pool_indices = forward_batch.req_pool_indices[:bs]
+        metadata.cache_seqlens_int32.copy_(seq_lens)
+        metadata.cu_seqlens_k[1:].copy_(torch.cumsum(seq_lens, dim=0))
+        # Not an alias of cu_seqlens_k, as eager makes it without a prefix: a
+        # replay with a cached prefix has shorter queries than KV.
+        metadata.cu_seqlens_q[1:].copy_(
+            torch.cumsum(forward_batch.extend_seq_lens[:bs], dim=0)
+        )
+        if self.runner_ids.is_translating:
+            plan = forward_batch.iteration_ids
+            self.runner_ids.copy_page_table(plan, out=metadata.page_table)
+            if metadata.swa_page_table is not None:
+                self.runner_ids.copy_page_table(
+                    plan,
+                    out=metadata.swa_page_table,
+                    kind=IdSpaceKind.SLIDING_WINDOW,
+                )
+        elif self._draft_kv_ring is not None:
+            self._fill_ring_page_table(req_pool_indices, metadata.page_table)
+        else:
+            self._fill_page_table_device(
+                metadata, req_pool_indices, metadata.cache_seqlens_int32
+            )
+        if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+            n = forward_batch.out_cache_loc.shape[0]
+            if self._full_cg_prefill_swa_out_cache_loc is None:
+                self._full_cg_prefill_swa_out_cache_loc = torch.zeros(
+                    n, dtype=torch.int64, device=self.device
+                )
+            locs = self._full_cg_prefill_swa_out_cache_loc
+            assert_buffer_fits(
+                n, locs.shape[0], "full prefill CUDA graph SWA write locations"
+            )
+            if in_capture:
+                locs[:n].zero_()
+            else:
+                locs[:n].copy_(
+                    self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
+                )
+            # The bucket's padded tokens write the sink.
+            locs[n:].zero_()
+            metadata.swa_out_cache_loc = locs[:n]
+        if in_capture:
+            metadata.max_seq_len_q = forward_batch.positions.numel()
+        self.forward_metadata = metadata
+
     def _assert_ragged_verify_supported(self) -> None:
         if self.is_xqa_impl:
             raise NotImplementedError(
@@ -1437,6 +1527,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            # Full prefill's page tables are ready before the read-done event.
+            return
         if self.decode_split_hoist:
             self._decode_group_plans.reset()
         self._apply_cuda_graph_metadata(
