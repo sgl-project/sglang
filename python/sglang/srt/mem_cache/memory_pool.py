@@ -5532,6 +5532,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and not self.requires_physical_write_loc
         )
 
+    def detect_mla_write_oob(self, loc: torch.Tensor, where: str) -> None:
+        # loc is widened under DCP unless the pool declares it resolved.
+        maybe_detect_oob(
+            loc, 0, (self.size + self.page_size) * self._write_loc_dcp_span, where
+        )
+
     def fp8_ds_mla_write_dcp(self) -> tuple[int, int]:
         if self.write_loc_is_dcp_resolved or self.dcp_replicated:
             return 1, 0
@@ -5697,13 +5703,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (MLA)")
-        # loc is widened under DCP unless the pool declares it resolved.
-        maybe_detect_oob(
-            loc,
-            0,
-            (self.size + self.page_size) * self._write_loc_dcp_span,
-            "set_mla_kv_buffer (MLA)",
-        )
+        self.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA)")
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )

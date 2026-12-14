@@ -443,8 +443,6 @@ def store_fp8_ds_mla_block(
     FP8_MAX: tl.constexpr,
     SCALE_UE8M0: tl.constexpr,
 ):
-    """Block ``blk`` of ``token``'s fp8_ds_mla row at byte ``row``: a quantized
-    128-wide NoPE tile and its scale, or past the NoPE tiles the bf16 RoPE."""
     # the branches name their offsets apart: Triton merges a name both assign
     if blk < NUM_NOPE_BLOCKS:
         nope_offs = blk * 128 + tl.arange(0, 128)

@@ -488,9 +488,8 @@ def fuse_fp4_index_front(
 
 
 def _fp8_ds_mla_layer_buffer(
-    pool, layer_id: int, rows: Fp8DsMlaRows
+    pool, layer_id: int, rows: Fp8DsMlaRows, loc: torch.Tensor
 ) -> Optional[Tuple[torch.Tensor, bool, int, int]]:
-    """The row buffer, scale format and ownership of the pool's own MLA write."""
     from sglang.kernels.ops.kvcache.mla_buffer import (
         set_mla_kv_buffer_fp8_ds_mla_covered,
     )
@@ -510,8 +509,11 @@ def _fp8_ds_mla_layer_buffer(
     ):
         return None
     kv_buffer = pool.get_key_buffer(layer_id)
-    if not set_mla_kv_buffer_fp8_ds_mla_covered(kv_buffer, rows.k_nope, rows.k_rope):
+    if kv_buffer.device != loc.device or not set_mla_kv_buffer_fp8_ds_mla_covered(
+        kv_buffer, rows.k_nope, rows.k_rope
+    ):
         return None
+    inner_pool.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA, FP4 front)")
     return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
 
 
@@ -524,9 +526,7 @@ def fp4_index_front_prenorm(
     gate: torch.Tensor,
     mla_rows: Optional[Fp8DsMlaRows] = None,
 ) -> Optional[Tuple[Any, torch.Tensor]]:
-    """Fused k_norm + FP4 index-K store + FP4 indexer Q/gate pack in one launch,
-    and the MLA KV store of ``mla_rows`` where the pool takes it there, or None
-    if the runtime operands fall outside the fused kernel's layout contract."""
+    """Declined MLA rows retain the backend's KV write (``stored=False``)."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
@@ -549,7 +549,7 @@ def fp4_index_front_prenorm(
     ):
         return None
     mla_store = (
-        _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows)
+        _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows, out_loc)
         if mla_rows is not None
         else None
     )

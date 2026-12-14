@@ -633,6 +633,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             pool.kv_scale_ue8m0 = scale_ue8m0
             pool.dcp_replicated = index_world > mla_world
             pool.get_key_buffer = lambda layer_id: kv_got
+            pool.size, pool.page_size = kv_got.shape[0] - 1, 1
             pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
             backend = SimpleNamespace(token_to_kv_pool=pool)
             with (
@@ -790,9 +791,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         self.assertTrue(torch.equal(w_cap, w_ref))
 
     def test_unfused_index_k_store_skips_repeated_padding_slots(self):
-        """The unfused FP4 index-K store leaves the reserved padding slot alone when
-        many rows name it, without DCP and on a DCP rank; every other row holds what
-        a store of only the real rows writes."""
+        """Repeated padding never writes row 0; rank 1's positive slot still does."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
         torch.manual_seed(9)
@@ -800,6 +799,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         for world, rank, global_loc in (
             (1, 0, [0, 0, 0, 3, 5, 0, 70]),
             (2, 0, [0, 0, 2, 4, 0, 9, 130]),
+            (2, 1, [0, 0, 1, 3, 0, 8, 131]),
         ):
             loc = torch.tensor(global_loc, dtype=torch.int64, device=device)
             key = torch.randn(loc.numel(), 128, device=device).bfloat16()
@@ -812,10 +812,8 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             batch = SimpleNamespace(out_cache_loc=loc)
             with patch.object(
                 dsa_indexer_hip,
-                "dcp_local_store_loc",
-                lambda fb, lid, out_loc, n, r, skip_reserved=False: (
-                    dsa_indexer_hip._localize_store_loc(out_loc, n, r, skip_reserved)
-                ),
+                "_dcp_local_store_loc",
+                dsa_indexer_hip._PerForwardMemo(),
             ):
                 dsa_indexer_hip.store_fp4_index_k(batch, pool, 0, key, world, rank)
             owned = (loc > 0) & (loc % world == rank)
@@ -863,7 +861,13 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             rows = Fp8DsMlaRows(
                 k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
             )
-            loc = torch.randperm(4 * tokens - 1, device=device)[:tokens] + 1
+            # Slot 8 + rank is this rank's; 9 + rank is another rank's under DCP8.
+            picked = [8 + rank, 9 + rank]
+            rest = torch.randperm(4 * tokens - 1).add(1).tolist()
+            loc = torch.tensor(
+                picked + [slot for slot in rest if slot not in picked][: tokens - 2],
+                device=device,
+            )
             pages = 4 * tokens // world // 64 + 1
             p_got = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
             s_got = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
@@ -880,6 +884,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             pool.dcp_replicated = False
             pool.index_page_size = index_page_size
             pool.get_key_buffer = lambda layer_id: kv_got
+            pool.size, pool.page_size = kv_got.shape[0] - 1, 1
             pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
             forward_batch = SimpleNamespace(
                 forward_mode=ForwardMode.TARGET_VERIFY,
@@ -987,6 +992,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             pool.kv_scale_ue8m0 = scale_ue8m0
             pool.dcp_replicated = False
             pool.get_key_buffer = lambda layer_id: kv
+            pool.size, pool.page_size = kv.shape[0] - 1, 1
             pool.get_index_k_fp4_buffers = lambda layer_id: (k_pay, k_scl)
 
             def front():
@@ -1021,7 +1027,15 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                     gate.normal_()
                     rows.k_nope.normal_(0.0, 4.0)
                     rows.k_rope.normal_()
-                    loc.copy_(torch.randperm(slots, device=device)[:tokens])
+                    picked = [8 + rank, 9 + rank]
+                    shuffled = torch.randperm(slots - 1).add(1).tolist()
+                    remaining = [slot for slot in shuffled if slot not in picked]
+                    loc.copy_(
+                        torch.tensor(
+                            remaining[:2] + picked + remaining[2 : tokens - 2],
+                            device=device,
+                        )
+                    )
                     loc[replay::5] = 0
                     k_pay.fill_(0x5A)
                     k_scl.fill_(0x3C)

@@ -14,11 +14,12 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 class TestFuseFp4IndexFrontGate(CustomTestCase):
     def test_dcp_mla_store_uses_pool_ownership_and_layout(self):
-        """Replicated KV is not divided again, even when the index is sharded."""
+        """MLA fusion preserves pool ownership, bounds checks and device fallback."""
         from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
         from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
             _fp8_ds_mla_layer_buffer,
         )
+        from sglang.srt.mem_cache import memory_pool
         from sglang.srt.mem_cache.memory_pool import (
             DSATokenToKVPool,
             HybridLinearKVPool,
@@ -27,6 +28,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
 
         inner = object.__new__(DSATokenToKVPool)
         inner.kv_scale_ue8m0 = inner.dsa_kv_cache_store_fp8 = True
+        inner.size, inner.page_size = 7, 1
         pool = object.__new__(HybridLinearKVPool)
         pool.full_kv_pool = inner
         route = SimpleNamespace(owner=True, view=inner)
@@ -36,14 +38,27 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         rows = Fp8DsMlaRows(
             k_nope=torch.empty(2, 512).bfloat16(), k_rope=torch.empty(2, 64).bfloat16()
         )
-        with get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3):
+        loc = torch.tensor([3, 70])
+        checks = []
+        with (
+            get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3),
+            patch.object(
+                memory_pool,
+                "maybe_detect_oob",
+                lambda idx, low, high, msg: checks.append((idx, low, high)),
+            ),
+        ):
 
-            def plan():
-                return _fp8_ds_mla_layer_buffer(pool, 0, rows)
+            def plan(where=loc):
+                return _fp8_ds_mla_layer_buffer(pool, 0, rows, where)
 
             self.assertEqual(plan()[1:], (True, 8, 3))
+            self.assertEqual(checks, [(loc, 0, 64)])
+            self.assertIsNone(plan(loc.to("meta")))
+            self.assertEqual(len(checks), 1)
             inner.dcp_replicated = True
             self.assertEqual(plan()[1:], (True, 1, 0))
+            self.assertEqual(checks[-1][1:], (0, 8))
             inner.write_loc_is_dcp_resolved = True
             self.assertIsNone(plan())
             inner.write_loc_is_dcp_resolved = False
@@ -52,6 +67,18 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             route.owner = True
             buffer = torch.zeros(2, 5, 1, 656, dtype=torch.uint8)[:, :4]
             self.assertIsNone(plan())
+
+        from sglang.srt.environ import envs
+
+        buffer = torch.zeros(8, 1, 656, dtype=torch.uint8)
+        with (
+            get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3),
+            envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True),
+        ):
+            for replicated, upper_bound in ((False, 64), (True, 8)):
+                inner.dcp_replicated = replicated
+                with self.assertRaisesRegex(RuntimeError, f"index >= {upper_bound}"):
+                    plan(torch.tensor([3, upper_bound]))
 
     def test_dcp_attention_stores_exactly_once(self):
         """ASM and the FP4 front may replace the backend write, never each other."""
@@ -136,29 +163,25 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
                 self.assertEqual(caught.exception.args, (expect_backend_store,))
 
     def test_unfused_index_k_store_never_localizes_the_reserved_padding_slot(self):
-        """Global slot 0 is padding on every DCP rank: without DCP the store kernel skips
-        it (no extra launch), and a DCP rank's localization drops it, so it never
-        becomes the rank's real row 0."""
+        """Padding never writes row 0; a positive slot owned by rank 1 still does."""
         from sglang.kernels.ops.attention.dsa import fp4_index_hip
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
         pool = SimpleNamespace(get_index_k_fp4_buffers=lambda layer_id: ("p", "s"))
         batch = SimpleNamespace(
-            out_cache_loc=torch.tensor([0, 0, 5, 8, 4], dtype=torch.int64)
+            out_cache_loc=torch.tensor([0, 0, 5, 8, 4, 1], dtype=torch.int64)
         )
         for dcp_size, dcp_rank, expected in (
-            (1, 0, ([0, 0, 5, 8, 4], True)),
-            (4, 0, ([-1, -1, -1, 2, 1], False)),
-            (4, 1, ([-1, -1, 1, -1, -1], False)),
+            (1, 0, ([0, 0, 5, 8, 4, 1], True)),
+            (4, 0, ([-1, -1, -1, 2, 1, -1], False)),
+            (4, 1, ([-1, -1, 1, -1, -1, 0], False)),
         ):
             stored = []
             with (
                 patch.object(
                     dsa_indexer_hip,
-                    "dcp_local_store_loc",
-                    lambda fb, lid, loc, n, r, skip_reserved=False: (
-                        dsa_indexer_hip._localize_store_loc(loc, n, r, skip_reserved)
-                    ),
+                    "_dcp_local_store_loc",
+                    dsa_indexer_hip._PerForwardMemo(),
                 ),
                 patch.object(
                     fp4_index_hip,
@@ -307,7 +330,9 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
             k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
         )
         with get_parallel().override(attn_dcp_size=1):
-            self.assertIsNone(dsa_indexer_hip._fp8_ds_mla_layer_buffer(pool, 0, rows))
+            self.assertIsNone(
+                dsa_indexer_hip._fp8_ds_mla_layer_buffer(pool, 0, rows, torch.arange(2))
+            )
 
         # When key rows < loc rows, MLA fusion must be declined so mla_rows.stored stays False.
         from unittest.mock import MagicMock
