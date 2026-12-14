@@ -676,6 +676,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # both left None under elastic EP (see ``PushedToRanks``).
     pushed_to_ranks: Optional[PushedToRanks] = None
     all_pushed_to_ranks: Optional[PushedToRanks] = None
+    sleep_state: str = "active"
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook

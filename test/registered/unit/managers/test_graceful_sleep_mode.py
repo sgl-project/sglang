@@ -206,6 +206,12 @@ class TestGracefulSleepMode(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'"is_sleeping":true', resp.body)
             self.assertIn(b'"sleep_state":"sleeping"', resp.body)
 
+    def test_class_level_sleep_state_default_for_uninitialized_instance(self):
+        tm = TokenizerManager.__new__(TokenizerManager)
+        self.assertEqual(tm.sleep_state, "active")
+        self.assertFalse(tm.is_sleeping())
+        self.assertFalse(tm.is_sleeping_or_draining())
+
 
 if __name__ == "__main__":
     unittest.main()
