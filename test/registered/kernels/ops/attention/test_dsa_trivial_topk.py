@@ -4,6 +4,8 @@ Checked against a torch reference in all three output modes, and bit for bit aga
 the legacy sgl_kernel transform it replaces on the DSA short-sequence path.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -109,3 +111,7 @@ def test_matches_legacy_extend_transform():
         page_size=page_size,
     )
     torch.testing.assert_close(out, legacy, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
