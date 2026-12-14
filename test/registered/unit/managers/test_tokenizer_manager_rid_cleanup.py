@@ -663,8 +663,9 @@ class TestIncrementalStreamAbort(CustomTestCase):
                 self.assertEqual(chunks[-1]["meta_info"]["completion_tokens"], n)
 
     def test_token_id_stream_abort(self):
-        """--skip-tokenizer-init: the stream's chunks carry ids and no text, and
-        so does its abort chunk, so queued id chunks coalesce with it."""
+        """--skip-tokenizer-init: the stream's chunks carry ids and no text;
+        its abort chunk carries no ids and "text": "" (often the only chunk a
+        client sees), and queued id chunks coalesce with it."""
         n = len(self.DELTAS)
         for read_after in ((), (0,), (n - 1,)):
             with self.subTest(read_after=read_after):
@@ -675,7 +676,8 @@ class TestIncrementalStreamAbort(CustomTestCase):
                     return_logprob=True,
                     token_id_output=True,
                 )
-                self.assertTrue(all("text" not in chunk for chunk in chunks))
+                self.assertTrue(all("text" not in chunk for chunk in chunks[:-1]))
+                self.assertEqual(chunks[-1]["text"], "")
                 self.assertEqual(
                     chunks[-1]["meta_info"]["finish_reason"]["type"], "abort"
                 )
@@ -699,7 +701,7 @@ class TestIncrementalStreamAbort(CustomTestCase):
         state.output_token_logprobs_idx = [100, 101]
         tm._handle_abort_req(AbortReq(rid="abort-logprob-text"))
         (out,) = state.out_list
-        self.assertNotIn("text", out)
+        self.assertEqual(out["text"], "")
         self.assertEqual(out["output_ids"], [])
         self.assertEqual(out["meta_info"]["output_token_logprobs"], [])
         self.assertEqual(

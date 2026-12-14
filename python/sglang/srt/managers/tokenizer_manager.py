@@ -3058,7 +3058,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if "output_ids" in out:
             out["output_ids"] = [id for chunk in out_list for id in chunk["output_ids"]]
         if "text" in out:
-            out["text"] = "".join(chunk["text"] for chunk in out_list)
+            # Token-id chunks have no text; the abort chunk after them has "".
+            out["text"] = "".join(chunk.get("text", "") for chunk in out_list)
         if "meta_info" in out:
             meta_info_list = [chunk["meta_info"] for chunk in out_list]
             meta_info = dict(meta_info_list[-1])
@@ -4968,11 +4969,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
                 # Skip the unsent rows, so the meta_info lists are empty too.
                 state.last_output_offset = len(output_ids)
+            # The abort chunk keeps "text": "" on a token-id stream too: it is
+            # often the only chunk a client sees, and the OpenAI layer reads it.
             out = _incremental_delta(
                 state=state,
                 meta_info=meta_info,
                 delta_output_ids=[],
-                delta_text=None if self.skip_tokenizer_init else "",
+                delta_text="",
             )
         else:
             out = {

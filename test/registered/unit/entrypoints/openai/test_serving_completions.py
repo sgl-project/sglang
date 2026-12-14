@@ -426,6 +426,49 @@ class ServingCompletionTestCase(unittest.TestCase):
                 self.assertEqual("".join(c["text"] for c in choices), "Hello, world!")
                 self.assertEqual(choices[-1]["finish_reason"], "abort")
 
+    def test_streaming_abort_of_a_queued_token_id_request(self):
+        """--skip-tokenizer-init: a request aborted before the client read any
+        chunk ends with the abort chunk alone, which must still carry "text"
+        (the empty string) for the stream to read it."""
+        req = CompletionRequest(model="x", prompt="Hi", max_tokens=10, stream=True)
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+        # No output yet, or three id rows still queued at the abort.
+        for deltas in ((), ("a", "b", "c")):
+            with (
+                self.subTest(queued_rows=len(deltas)),
+                get_context().override_server_args(
+                    stream_response_default_include_usage=False,
+                    incremental_streaming_output=True,
+                ),
+            ):
+                chunks = abort_stream_chunks(
+                    deltas, incremental=True, token_id_output=True
+                )
+
+                async def _mock_generate(*args, _chunks=chunks, **kwargs):
+                    for chunk in _chunks:
+                        yield chunk
+
+                self.sc.tokenizer_manager.generate_request = _mock_generate
+
+                async def run_stream():
+                    return [
+                        chunk
+                        async for chunk in self.sc._generate_completion_stream(
+                            adapted_request, req, self.fastapi_request
+                        )
+                    ]
+
+                raw_chunks = get_or_create_event_loop().run_until_complete(run_stream())
+                choices = [
+                    choice
+                    for raw in raw_chunks
+                    if raw.startswith("data: ") and raw.strip() != "data: [DONE]"
+                    for choice in json.loads(raw[len("data: ") :]).get("choices", [])
+                ]
+                self.assertEqual([c["text"] for c in choices], [""])
+                self.assertEqual(choices[-1]["finish_reason"], "abort")
+
     def test_non_streaming_cached_tokens_details_emits_sglext(self):
         """Test that non-streaming completion responses emit cached token details in sglext."""
 
