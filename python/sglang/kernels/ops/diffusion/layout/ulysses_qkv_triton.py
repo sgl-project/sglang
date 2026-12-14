@@ -321,7 +321,7 @@ def pack_qkv_norm_rope_destination_major(
     world_size: int,
     out: torch.Tensor | None = None,
     padded_heads: int | None = None,
-    round_norm_before_rope: bool = True,
+    round_norm_before_rope: bool = False,
 ) -> torch.Tensor:
     """RMSNorm + interleaved RoPE on Q/K, packed with V for the Ulysses exchange.
 
@@ -332,10 +332,10 @@ def pack_qkv_norm_rope_destination_major(
     is the real view ``[sum(rows_i), 64, 2]`` of the complex rotation table, or
     ``[sum(rows_i), 128]`` holding the 64 cos values and then the 64 sin values. The
     output layout matches ``pack_qkv_destination_major`` on the normalized and
-    rotated Q/K. The rounding points follow the eager chain; the RMS reduction
-    order differs, so the result matches eager to rounding error. Without
-    ``round_norm_before_rope``, Q/K stay in fp32 from the norm to the rotated
-    output, as in ``fused_inplace_qknorm_rope``. With
+    rotated Q/K. Q/K stay in fp32 from the norm to the rotated output, as in
+    ``fused_inplace_qknorm_rope``. With ``round_norm_before_rope``, the rounding
+    points follow the eager chain; the RMS reduction order differs, so the
+    result matches eager to rounding error. With
     ``padded_heads``, the output holds that many heads and the heads past the
     input's are zero, as if Q/K/V were zero-padded before the pack.
     """

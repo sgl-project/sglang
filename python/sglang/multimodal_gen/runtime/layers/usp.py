@@ -683,7 +683,7 @@ def ulysses_exchange_qkv_norm_rope(
     *,
     padded_heads: int | None = None,
     batch_size: int = 1,
-    round_norm_before_rope: bool = True,
+    round_norm_before_rope: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Ulysses input exchange that applies Q/K RMSNorm + RoPE while packing.
 

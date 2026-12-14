@@ -64,8 +64,9 @@ def _unpack(packed):
     [((64, 864), 48, 8), ((928,), 48, 8), ((3, 5), 8, 2), ((7,), 4, 1)],
 )
 @pytest.mark.parametrize("activations", ["randn", "outliers"])
+@pytest.mark.parametrize("round_norm_before_rope", [False, True])
 def test_pack_matches_eager_norm_rope_then_pack(
-    segment_rows, heads, world, activations
+    segment_rows, heads, world, activations, round_norm_before_rope
 ):
     torch.manual_seed(0)
     segments = [_projection_segment(rows, heads, activations) for rows in segment_rows]
@@ -77,7 +78,13 @@ def test_pack_matches_eager_norm_rope_then_pack(
     rope_real = torch.view_as_real(rope).contiguous()
     assert can_use_pack_qkv_norm_rope(segments, rope_real, world)
 
-    actual = pack_qkv_norm_rope_destination_major(segments, rope_real, eps, world)
+    actual = pack_qkv_norm_rope_destination_major(
+        segments,
+        rope_real,
+        eps,
+        world,
+        round_norm_before_rope=round_norm_before_rope,
+    )
 
     expected = {"eager": [[], [], []], "fp64": [[], []]}
     start = 0
@@ -105,7 +112,10 @@ def test_pack_matches_eager_norm_rope_then_pack(
             reference_fp64=fp64,
             baseline=eager,
             candidate=candidate,
-            label=f"{name} {segment_rows} {heads}x{world} {activations}",
+            label=(
+                f"{name} {segment_rows} {heads}x{world} {activations}"
+                f" round={round_norm_before_rope}"
+            ),
         )
 
 
