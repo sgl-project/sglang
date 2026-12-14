@@ -515,12 +515,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # apply layerwise offload after lora is applied while building LoRAPipeline
         # otherwise empty offloaded weights could fail lora converting
         if self.server_args.has_layerwise_offload_components():
+            residency_manager = get_global_component_residency_manager(
+                self.pipeline, self.server_args
+            )
             configure_layerwise_offload_modules(
                 self.pipeline.modules,
                 self.server_args,
-                pin_budget=get_global_component_residency_manager(
-                    self.pipeline, self.server_args
-                ).host_pin_budget,
+                pin_budget=residency_manager.host_pin_budget,
+                use_dtypes=residency_manager.declared_use_dtypes(),
                 component_names=(
                     None
                     if self.server_args.component_residency is not None
@@ -1059,8 +1061,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._async_output_save
             and not req.is_warmup
             and not req.extra.get("server_internal_prewarm")
-            and not req.return_raw_frames
-            and self._encodes_on_output_rank(req)
+            # Realtime chunks of adapters that opt in convert their frames to
+            # RGB24 bytes and reply from the finalize thread.
+            and (
+                req.extra.get("async_raw_frames", False)
+                if req.return_raw_frames
+                else self._encodes_on_output_rank(req)
+            )
             and req.perf_dump_path is None
             and not envs.SGLANG_DIFFUSION_STAGE_LOGGING
         )
