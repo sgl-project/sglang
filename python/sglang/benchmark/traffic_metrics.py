@@ -160,7 +160,7 @@ def calculate_metrics(
         tokens_per_second = np.zeros(duration_seconds)
         concurrent_requests_per_second = np.zeros(duration_seconds)
 
-        for output in outputs:
+        for output, retokenized_output_len in zip(outputs, retokenized_output_lens):
             if not output.success:
                 continue
 
@@ -170,10 +170,24 @@ def calculate_metrics(
                 current_time += itl_value
                 token_times.append(current_time)
 
+            # A streaming chunk can bundle multiple tokens (e.g., under
+            # speculative decoding), so estimate the per-second distribution by
+            # weighting each chunk with the request's mean tokens per chunk,
+            # matching steady_state.py. When the server did not report
+            # completion_tokens, output.output_len is the requested max_tokens,
+            # so fall back to the retokenized count to avoid overestimating
+            # early-EOS replies.
+            peak_output_len = (
+                output.output_len
+                if getattr(output, "output_len_reported", True)
+                else retokenized_output_len
+            )
+            tokens_per_chunk = peak_output_len / len(token_times)
+
             for token_time in token_times:
                 second_bucket = int(token_time - min_start_time)
                 if 0 <= second_bucket < duration_seconds:
-                    tokens_per_second[second_bucket] += 1
+                    tokens_per_second[second_bucket] += tokens_per_chunk
 
             request_start_second = int(output.start_time - min_start_time)
             request_end_second = int(

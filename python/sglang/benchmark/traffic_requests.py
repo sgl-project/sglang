@@ -107,11 +107,13 @@ class RequestFuncOutput:
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     spec_cap_lens_histogram: List[int] = field(default_factory=list)
+    output_len_reported: bool = True
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
+        output.output_len_reported = False
         return output
 
 
@@ -316,6 +318,15 @@ def _record_server_prompt_len(data, output):
         output.prompt_len = prompt_tokens
 
 
+def _record_server_output_len(
+    completion_tokens: Optional[int], output: RequestFuncOutput, fallback: int
+) -> int:
+    if completion_tokens is not None:
+        output.output_len_reported = True
+        return completion_tokens
+    return fallback
+
+
 # set ignore_eos True by default
 async def async_request_openai_completions(
     request_func_input: RequestFuncInput,
@@ -387,14 +398,26 @@ async def async_request_openai_completions(
                         if args.cache_report:
                             _extract_cache_from_sglext(data, output)
 
-                        # A last usage-summary chunk may carry no text.
-                        text = data["choices"][0]["text"]
+                        if data.get("error"):
+                            raise RuntimeError(
+                                f"Error in streaming response: {data['error']}"
+                            )
+
+                        # A last usage-summary chunk may carry no text or choices.
+                        output_len = _record_server_output_len(
+                            (data.get("usage") or {}).get("completion_tokens"),
+                            output,
+                            output_len,
+                        )
+
+                        choices = data.get("choices") or []
+                        if not choices:
+                            continue
+
+                        text = choices[0]["text"]
                         if text:
                             timer.record(text_chunk=text)
                             generated_text += text
-                            output_len = (data.get("usage") or {}).get(
-                                "completion_tokens", output_len
-                            )
 
                     output.generated_text = generated_text
                     output.success = True
@@ -523,8 +546,10 @@ async def async_request_openai_chat_completions(
                         output.ttft = (
                             output.latency
                         )  # For non-streaming, TTFT = total latency
-                        output.output_len = response_json.get("usage", {}).get(
-                            "completion_tokens", output_len
+                        output.output_len = _record_server_output_len(
+                            (response_json.get("usage") or {}).get("completion_tokens"),
+                            output,
+                            output_len,
                         )
                         _record_server_prompt_len(response_json, output)
                         _meta_info = response_json["choices"][0].get("meta_info") or {}
@@ -551,8 +576,10 @@ async def async_request_openai_chat_completions(
                             data = json.loads(payload_bytes)
                             # Check for usage info in final chunks. OpenAI-compatible
                             # servers may emit usage-only chunks with choices=[].
-                            output_len = (data.get("usage") or {}).get(
-                                "completion_tokens", output_len
+                            output_len = _record_server_output_len(
+                                (data.get("usage") or {}).get("completion_tokens"),
+                                output,
+                                output_len,
                             )
                             _record_server_prompt_len(data, output)
 
@@ -735,12 +762,22 @@ async def async_request_sglang_generate(
                                 "cached_tokens_details"
                             )
 
+                        completion_tokens = _meta_info.get("completion_tokens")
+                        if completion_tokens is not None:
+                            output_len = _record_server_output_len(
+                                completion_tokens, output, output_len
+                            )
+                            if completion_tokens > last_output_len:
+                                timer.record(
+                                    num_tokens=completion_tokens - last_output_len
+                                )
+                                last_output_len = completion_tokens
+
                         if data.get("text"):
                             # Each chunk carries the whole text so far.
                             generated_text = data["text"]
-                            output_len = data["meta_info"]["completion_tokens"]
-                            timer.record(num_tokens=output_len - last_output_len)
-                            last_output_len = output_len
+                            if completion_tokens is None:
+                                timer.record()
 
                     output.generated_text = generated_text
                     output.success = True
@@ -798,6 +835,7 @@ async def async_request_openai_embeddings(
                     output.latency = time.perf_counter() - st
                     output.success = True
                     output.output_len = 0
+                    output.output_len_reported = True
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())
