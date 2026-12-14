@@ -7,10 +7,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.elementwise import qwen4_gate as qwen4_gate_mod
 from sglang.kernels.ops.elementwise.qwen4_gate import (
     can_fuse_qwen4_gate_reduce,
+    can_fuse_qwen4_gate_value,
     can_fuse_qwen4_norm_gate_norm,
     fused_qwen4_gate_reduce,
+    fused_qwen4_gate_value,
     fused_qwen4_norm_gate_norm,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -388,9 +391,18 @@ class TestQwen4Gate(CustomTestCase):
 
         # Entry points raise ValueError on invalid inputs
         with self.assertRaises(ValueError):
+            fused_qwen4_gate_value(
+                torch.empty((4, 4, 1), device="cuda", dtype=torch.float16), value.half()
+            )
+        with self.assertRaises(ValueError):
             fused_qwen4_gate_reduce(key.half(), query.half(), value.half())
         with self.assertRaises(ValueError):
             fused_qwen4_norm_gate_norm(key, query, value, w[:-1], w, w)
+        self.assertFalse(
+            can_fuse_qwen4_gate_value(
+                torch.empty((4, 4, 1), device="cuda", dtype=torch.bfloat16), value
+            )
+        )
 
     def test_cuda_graph_capture_and_replay(self):
         key = torch.randn((8, 4, 2048), device="cuda", dtype=torch.bfloat16)
@@ -529,6 +541,16 @@ class TestQwen4Gate(CustomTestCase):
                     ),
                     patch.object(
                         qwen4_exp,
+                        "can_fuse_qwen4_norm_gate_norm",
+                        wraps=qwen4_exp.can_fuse_qwen4_norm_gate_norm,
+                    ) as mock_can_fuse,
+                    patch.object(
+                        qwen4_gate_mod,
+                        "can_fuse_qwen4_norm_gate_norm",
+                        wraps=qwen4_gate_mod.can_fuse_qwen4_norm_gate_norm,
+                    ) as mock_mod_can_fuse,
+                    patch.object(
+                        qwen4_exp,
                         "fused_qwen4_norm_gate_norm",
                         wraps=qwen4_exp.fused_qwen4_norm_gate_norm,
                     ) as mock_fused,
@@ -546,6 +568,9 @@ class TestQwen4Gate(CustomTestCase):
                     normed_on = captured_normed[-1]
                     self.assertEqual(mock_fused.call_count, 1)
                     self.assertEqual(mock_reduce.call_count, 0)
+                    # Applicability check runs once in forward; launcher skips re-validation.
+                    self.assertEqual(mock_can_fuse.call_count, 1)
+                    self.assertEqual(mock_mod_can_fuse.call_count, 0)
 
                     captured_normed.clear()
                     layer.ple_embedding = Mock(
@@ -603,6 +628,96 @@ class TestQwen4Gate(CustomTestCase):
                 self.assertEqual(mock_reduce.call_count, 1)
         finally:
             layer.norm_key = orig_norm_key
+
+        # Simulated HIP/ROCm (_is_cuda=False, _IS_NVIDIA_CUDA=False):
+        # decode keeps fused_qwen4_gate_value and target verify keeps
+        # portable fused_qwen4_gate_reduce, each validating only once.
+        for mode, expected_target in (
+            (ForwardMode.DECODE, "gate_value"),
+            (ForwardMode.TARGET_VERIFY, "gate_reduce"),
+        ):
+            with self.subTest(hip_mode=mode):
+                fb = SimpleNamespace(
+                    _original_forward_mode=None,
+                    forward_mode=mode,
+                )
+                batch = qwen4_exp._PLEBatch(
+                    mode=mode,
+                    use_decode_fast_path=(mode == ForwardMode.DECODE),
+                    physical_tokens=tokens,
+                    processed_tokens=tokens,
+                    lengths=torch.ones(tokens, device="cuda", dtype=torch.long),
+                    valid_rows=torch.ones(tokens, device="cuda", dtype=torch.bool),
+                    tokens_per_seq=1,
+                    req_indices=torch.arange(tokens, device="cuda", dtype=torch.long),
+                    token_offsets=torch.zeros(tokens, device="cuda", dtype=torch.long),
+                    valid_tokens=torch.ones(tokens, device="cuda", dtype=torch.bool),
+                    state_indices=torch.arange(
+                        1, tokens + 1, device="cuda", dtype=torch.long
+                    ),
+                    query_start_loc=None,
+                    ngram_context=None,
+                    ngram_eos_token_id=None,
+                )
+                with (
+                    patch.object(qwen4_exp, "_is_cuda", False),
+                    patch.object(qwen4_gate_mod, "_IS_NVIDIA_CUDA", False),
+                    patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False),
+                    patch.object(
+                        qwen4_exp,
+                        "get_token_to_kv_pool",
+                        return_value=SimpleNamespace(
+                            layer_router=SimpleNamespace(
+                                read=lambda *_: SimpleNamespace(
+                                    view=SimpleNamespace(
+                                        layer_cache=lambda _: torch.empty(
+                                            (1, channels, 0),
+                                            device="cuda",
+                                            dtype=torch.bfloat16,
+                                        ),
+                                        layer_intermediate_cache=lambda _: None,
+                                    ),
+                                    view_layer_id=0,
+                                )
+                            )
+                        ),
+                    ),
+                    patch(
+                        "sglang.kernels.ops.mamba.qwen4_short_conv.can_fuse_qwen4_verify_conv",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        qwen4_exp,
+                        "fused_qwen4_norm_gate_norm",
+                        wraps=qwen4_exp.fused_qwen4_norm_gate_norm,
+                    ) as mock_fused,
+                    patch.object(
+                        qwen4_exp,
+                        "fused_qwen4_gate_reduce",
+                        wraps=qwen4_exp.fused_qwen4_gate_reduce,
+                    ) as mock_reduce,
+                    patch.object(
+                        qwen4_exp,
+                        "fused_qwen4_gate_value",
+                        wraps=qwen4_exp.fused_qwen4_gate_value,
+                    ) as mock_gate_val,
+                ):
+                    layer.ple_embedding = Mock(
+                        return_value=emb_val, enable_ple_fusion=True
+                    )
+                    out_hip = layer(hs, fb, batch)
+                    self.assertEqual(mock_fused.call_count, 0)
+                    if expected_target == "gate_value":
+                        self.assertEqual(mock_gate_val.call_count, 1)
+                        self.assertEqual(mock_reduce.call_count, 0)
+                    else:
+                        self.assertEqual(mock_reduce.call_count, 1)
+                        self.assertEqual(mock_gate_val.call_count, 0)
+                    layer.ple_embedding = Mock(
+                        return_value=emb_val, enable_ple_fusion=False
+                    )
+                    out_ref = layer(hs, fb, batch)
+                    _assert_bf16_ulp(self, out_hip, out_ref, max_ulp=2)
 
 
 if __name__ == "__main__":
