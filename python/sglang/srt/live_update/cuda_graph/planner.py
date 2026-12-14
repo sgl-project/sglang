@@ -3,7 +3,7 @@
 The rule reads three inputs and changes nothing:
 
 - the live-update ``Plan``: its level, the stages each changed function ran in, and the kernel sources it changes;
-- the ``KernelSwap`` list a kernel adapter derives from the builds it switches, or None when it cannot;
+- the ``GraphSwap`` list a kernel adapter derives from the builds it switches, or None when it cannot;
 - the ``GraphInventory`` of the rank: how many nodes of each swapped kernel the registered graphs hold.
 
 Each rule names an action, and the plan takes the heaviest one. A Python function that ran while graphs were
@@ -21,13 +21,14 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphInventory,
     GraphPlan,
+    GraphSwap,
     KernelSwap,
     Launch,
     OpSwap,
-    RegionSwap,
     TopologyEdit,
     is_collective,
     is_unpatchable_collective,
+    split_swaps,
 )
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
@@ -62,9 +63,7 @@ def plan_graph_update(
     *,
     plan: Plan,
     inventory: GraphInventory,
-    swaps: Optional[Sequence[KernelSwap]] = None,
-    op_swaps: Sequence[OpSwap] = (),
-    region_swaps: Sequence[RegionSwap] = (),
+    swaps: Optional[Sequence[GraphSwap]] = None,
     edits: Sequence[TopologyEdit] = (),
     compact: bool = False,
 ) -> GraphPlan:
@@ -105,21 +104,20 @@ def plan_graph_update(
             votes.append(
                 (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
             )
-    if plan.kernel_paths and swaps is None and not op_swaps and not region_swaps:
+    if plan.kernel_paths and swaps is None:
         votes.append(
             (
                 GraphAction.RECAPTURE,
-                "the kernel adapter cannot map its builds to kernel functions",
+                "the kernel adapter cannot map its builds to graph swaps",
             )
         )
-    if plan.kernel_paths or swaps:
-        for name in {
-            s.old.name for s in swaps or () if s.verified_launches is not None
-        }:
+    kernels, op_swaps, region_swaps = split_swaps(swaps or ())
+    if kernels:
+        for name in {s.old.name for s in kernels if s.verified_launches is not None}:
             n = inventory.kernel_nodes.get(name, 0)
             if n:
                 launches = inventory.kernel_launches.get(name, ())
-                reason = launch_coverage_error(swaps, name, launches)
+                reason = launch_coverage_error(kernels, name, launches)
                 if reason or len(launches) != n:
                     votes.append(
                         (
@@ -127,7 +125,7 @@ def plan_graph_update(
                             reason or f"{name}: incomplete inventory",
                         )
                     )
-        for swap in swaps or ():
+        for swap in kernels:
             n = inventory.kernel_nodes.get(swap.old.name, 0)
             if swap.verified_launches is not None:
                 n = sum(
@@ -197,6 +195,8 @@ def plan_graph_update(
                         f"{n} nodes of {swap.old.name} -> {swap.new.name}",
                     )
                 )
+    if len({s.op for s in op_swaps}) != len(op_swaps):
+        votes.append((GraphAction.RECAPTURE, "duplicate op edits"))
     for op_swap in op_swaps:
         # Neither zero nor a nonzero site count proves coverage after a recording failure.
         if op_swap.op in inventory.op_errors:
@@ -209,7 +209,7 @@ def plan_graph_update(
             reason = inventory.stage_errors.get(op_swap.op) or op_swap.stage_refusal(
                 signatures
             )
-            if swaps or edits or region_swaps or len(op_swaps) != 1:
+            if kernels or edits or region_swaps or len(op_swaps) != 1:
                 reason = "stage relaunch requires an isolated edit"
             elif set(plan.kernel_paths) - set(op_swap.covered_kernel_paths):
                 reason = "kernel edit outside verified stage"
@@ -246,7 +246,7 @@ def plan_graph_update(
     if region_swaps:
         # A second edit could refer to a node that the splice deletes. Keep v1 transactions disjoint.
         if (
-            swaps
+            kernels
             or edits
             or op_swaps
             or len({s.region for s in region_swaps}) != len(region_swaps)

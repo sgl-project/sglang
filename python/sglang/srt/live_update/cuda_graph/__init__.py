@@ -35,8 +35,12 @@ Where it meets SGLang:
   ``release_graphs`` argument of ``stages.teardown_before_swap``. After the swap and kernel activation it calls
   ``stages.rebuild`` with ``GraphStep.stage_rerun(plan)`` and then ``GraphStep.rebuild``. A failure before any graph
   was released is undone in place with ``GraphStep.undo``, so it needs no warm restart.
-- A ``KernelAdapter`` that also implements ``graph_swaps`` (rank.GraphAwareKernelAdapter) lets kernel builds be
-  patched into graphs; without it a kernel edit recaptures.
+- Pass ``swaps=`` to ``GraphStep.decide`` for all three GraphSwap strategies. KernelSwap reuses arguments,
+  OpSwap relaunches recorded calls, and RegionSwap replaces isolated subgraphs. Stages and regions still
+  require isolated plans. Supply local launchers by name in ``rebuild(op_impls=...)``, not in the plan.
+- A build adapter returns these swaps from ``graph_swaps`` and identifies every old module via
+  ``graph_kernels``. Only verified op/region sites owned by the adapter can cover an old launch.
+  Unknown coverage (None) requires recapture for a kernel edit; an explicit empty list means no swaps.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):
@@ -75,7 +79,7 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   binds offsets and remaining argument bytes. It does not prove arbitrary kernels stay in bounds.
   Budget N times the site count per live generation, including rollback generations.
   With zero bytes the original out-only API is unchanged.
-- Pass the verified swap to ``GraphStep.decide(region_swaps=[swap], plan=plan)``. If REINSTANTIATE,
+- Pass the verified swap to ``GraphStep.decide(swaps=[swap], plan=plan)``. If REINSTANTIATE,
   ``step.rebuild(op_impls={"relu_rope": fused})`` replaces the chains on cloned templates, with full
   dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.
   Missing or unsafe sites force RECAPTURE; a stale plan at apply time raises GraphUpdateRefused.

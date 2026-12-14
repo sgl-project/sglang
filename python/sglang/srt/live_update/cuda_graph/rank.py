@@ -9,7 +9,7 @@
                             release_graphs=gp.release_graphs)
                         swap.apply(...); previous = adapter.activate(builds); resets.run_resets(); s.flush_cache()
     REBUILD_AND_VERIFY  stages.rebuild(scheduler=s, rerun=graphs.stage_rerun(plan), baseline_signature=baseline)
-                        graphs.rebuild(scheduler=s, previous_builds=previous)
+                        graphs.rebuild(scheduler=s, previous_builds=previous, op_impls=launchers)
     FINALIZE            after every rank verified the commit, while ingress is still closed:
                         result = graphs.finalize(adapters=adapters, loaded=loaded, active=active, keep=1)
                         # The parent must warm-restart the group if any rank reports restart_reasons.
@@ -43,6 +43,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphDispatchRefused,
     GraphPlan,
+    GraphSwap,
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
@@ -59,16 +60,15 @@ from sglang.srt.live_update.scheduler import RankScheduler
 
 @runtime_checkable
 class GraphAwareKernelAdapter(Protocol):
-    """Optional for a KernelAdapter: describe a switch of builds as kernel swaps, so graphs can be patched."""
+    """Optional for a KernelAdapter: describe a build switch on captured graphs."""
 
     def graph_swaps(
         self, previous: Sequence[KernelBuild], builds: Sequence[KernelBuild]
-    ) -> Optional[list[KernelSwap]]:
-        """The swaps that switching from ``previous`` to ``builds`` amounts to in captured graphs, or None when
-        the builds do not map one kernel to one kernel with the same arguments.
+    ) -> Optional[Sequence[GraphSwap]]:
+        """Return replacements covering the old builds, or None if coverage is unknown.
 
-        To avoid recapturing when an edit also touches a thin Python wrapper owned by this adapter, set
-        ``covered_functions`` on the swap and verify the old/new wrappers with ``probe.verify_swap``.
+        Verify op and region launchers before planning and supply them separately
+        to rebuild(op_impls=...). Only verified swaps may cover changed wrappers.
         """
 
 
@@ -93,11 +93,11 @@ def graph_swaps(
     adapters: Sequence[KernelAdapter],
     previous: Sequence[KernelBuild],
     builds: Sequence[KernelBuild],
-) -> Optional[list[KernelSwap]]:
+) -> Optional[list[GraphSwap]]:
     """Bind swaps to every old module of the affected builds. Incomplete provenance forces recapture."""
     if any(sum(_owns(a, b) for a in adapters) != 1 for b in (*previous, *builds)):
         return None
-    swaps: list[KernelSwap] = []
+    swaps: list[GraphSwap] = []
     for adapter in adapters:
         mine = [b for b in builds if _owns(adapter, b)]
         old = [b for b in previous if _owns(adapter, b)]
@@ -114,14 +114,24 @@ def graph_swaps(
                 return None
             modules.update(driver.func_module(ref.func) for ref in refs)
         found = adapter.graph_swaps(old, mine)
-        if not found or any(
-            not s.old.func
-            or not s.new.func
-            or driver.func_module(s.old.func) not in modules
-            for s in found
-        ):
+        if not found:
             return None
         for swap in found:
+            if isinstance(swap, KernelSwap):
+                if (
+                    not swap.old.func
+                    or not swap.new.func
+                    or driver.func_module(swap.old.func) not in modules
+                ):
+                    return None
+            elif isinstance(swap, OpSwap):
+                if not swap.canary_verified or swap.mismatches:
+                    return None
+            elif isinstance(swap, RegionSwap):
+                if swap.schedule_only or not swap.verified or swap.mismatches:
+                    return None
+            else:
+                return None
             swaps.append(
                 msgspec.structs.replace(swap, source_modules=tuple(sorted(modules)))
             )
@@ -154,9 +164,7 @@ class GraphStep:
         self,
         *,
         plan: Plan,
-        swaps: Optional[Sequence[KernelSwap]] = None,
-        op_swaps: Sequence[OpSwap] = (),
-        region_swaps: Sequence[RegionSwap] = (),
+        swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
     ) -> GraphPlan:
@@ -164,8 +172,6 @@ class GraphStep:
         self.graph_plan = self.updater.plan(
             plan=plan,
             swaps=swaps,
-            op_swaps=op_swaps,
-            region_swaps=region_swaps,
             edits=edits,
             compact=compact,
         )

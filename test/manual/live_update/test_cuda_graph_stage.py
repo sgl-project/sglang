@@ -166,7 +166,7 @@ class TestStageSwap(unittest.TestCase):
             fn(*self.args)
 
     def decide(self, swap):
-        return self.step.decide(plan=PLAN, op_swaps=[swap])
+        return self.step.decide(plan=PLAN, swaps=[swap])
 
     def test_stale_launch_and_scalar_drift(self):
         swap = verify_stage_swap(SWAP, _old, _new, [(self.args, {})])

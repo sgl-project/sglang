@@ -52,12 +52,13 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphDispatchRefused,
     GraphInventory,
     GraphPlan,
+    GraphSwap,
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
-    OpSwap,
     RegionSwap,
     TopologyEdit,
+    split_swaps,
 )
 from sglang.srt.live_update.kernels import KernelBuild
 from sglang.srt.live_update.plan import Plan
@@ -142,6 +143,8 @@ def _still_old(k: driver.KernelNode, swap: KernelSwap) -> bool:
 def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None:
     """Every live launch from a replaced build needs one exact mapping, even on an apparent KEEP."""
     modules = set(gp.source_modules)
+    site_modules = {(False, s.op): s.source_modules for s in gp.op_swaps}
+    site_modules.update({(True, s.region): s.source_modules for s in gp.region_swaps})
     by_func = {}
     shapes = {}
     for swap in gp.swaps:
@@ -157,7 +160,19 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
     owners = {}
     for entry in entries:
         pdl_targets = {}
+        # An op name alone cannot claim every launch of a CUfunction. Bind only
+        # the nodes of this recorded call, and only to its own adapter's builds.
+        claimed = {}
+        for site in entry.sites if site_modules else ():
+            sources = site_modules.get((bool(site.region_signature), site.op))
+            if sources is None:
+                continue
+            for node in site.nodes:
+                if int(node) in claimed:
+                    raise GraphUpdateRefused("overlapping recorded swaps")
+                claimed[int(node)] = sources
         for node in driver.nodes(entry.template):
+            sources = claimed.pop(int(node), None)
             kind = driver.node_kind(node)
             # Events and host callbacks have no CUfunction (CUDA forbids making
             # CUDA calls from a host node). Never skip child or conditional graphs.
@@ -169,8 +184,19 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
             func = k.func
             if func not in owners:
                 owners[func] = driver.func_module(func)
-            if owners[func] in modules:
-                if func not in by_func or by_func[func].old.name != k.name:
+            owner = owners[func]
+            if sources is not None:
+                if func in by_func:
+                    raise GraphUpdateRefused(f"overlapping source coverage: {k.name}")
+                if owner not in sources and (sources or owner in modules):
+                    raise GraphUpdateRefused(f"foreign source coverage: {k.name}")
+            elif owner in modules:
+                direct = by_func.get(func)
+                if (
+                    not direct
+                    or direct.old.name != k.name
+                    or owner not in direct.source_modules
+                ):
                     raise GraphUpdateRefused(f"incomplete source coverage: {k.name}")
             if func in shapes:
                 if activation_site(k) not in shapes[func]:
@@ -179,6 +205,8 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
                     )
                 if by_func[func].pdl_safe:
                     pdl_targets[int(node)] = by_func[func].verified_pdl
+        if claimed:
+            raise GraphUpdateRefused("stale recorded source nodes")
         if pdl_targets:
             for _, dst, data in driver.edges(entry.template):
                 if int(dst) not in pdl_targets or not driver.is_programmatic(data):
@@ -236,19 +264,19 @@ class CudaGraphUpdater:
 
     def inventory(
         self,
-        swaps: Sequence[KernelSwap] = (),
-        op_swaps: Sequence[OpSwap] = (),
+        swaps: Sequence[GraphSwap] = (),
+        *,
         edits: Sequence[TopologyEdit] = (),
-        region_swaps: Sequence[RegionSwap] = (),
     ) -> GraphInventory:
+        kernels, op_swaps, region_swaps = split_swaps(swaps)
         inventory = self.registry.inventory(
-            {s.old.name for s in swaps} | {e.kernel.name for e in edits},
+            {s.old.name for s in kernels} | {e.kernel.name for e in edits},
             ops={s.op for s in op_swaps},
             regions={s.region for s in region_swaps},
             template_regions={s.region for s in region_swaps if s.templated},
             stages={s.op for s in op_swaps if s.stage_launches is not None},
             checked_kernels={
-                s.old.name for s in swaps if s.verified_launches is not None
+                s.old.name for s in kernels if s.verified_launches is not None
             },
         )
         if any(s.private_modules is not None for s in region_swaps):
@@ -263,23 +291,19 @@ class CudaGraphUpdater:
         self,
         *,
         plan: Plan,
-        swaps: Optional[Sequence[KernelSwap]] = None,
-        op_swaps: Sequence[OpSwap] = (),
-        region_swaps: Sequence[RegionSwap] = (),
+        swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
     ) -> GraphPlan:
-        inventory = self.inventory(swaps or (), op_swaps, edits, region_swaps)
+        inventory = self.inventory(swaps or (), edits=edits)
         gp = plan_graph_update(
             plan=plan,
             inventory=inventory,
             swaps=swaps,
-            op_swaps=op_swaps,
-            region_swaps=region_swaps,
             edits=edits,
             compact=compact,
         )
-        if gp.source_modules:
+        if gp.source_modules or (gp.swaps and gp.op_swaps):
             try:
                 _check_source_coverage(self.registry.entries(), gp)
             except GraphUpdateRefused as exc:
@@ -496,7 +520,7 @@ class CudaGraphUpdater:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         entries = self.registry.entries()
-        if gp.source_modules:
+        if gp.source_modules or (gp.swaps and gp.op_swaps):
             _check_source_coverage(entries, gp)
         tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
         receipt.scratch_bytes = sum(

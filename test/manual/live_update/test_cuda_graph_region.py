@@ -146,7 +146,7 @@ class TestRegionSwap(unittest.TestCase):
 
         for _ in range(2):
             calls.clear()
-            self.step.decide(plan=PLAN, region_swaps=[swap])
+            self.step.decide(plan=PLAN, swaps=[swap])
             receipt = self.step.rebuild(op_impls={"abs": counted})
             self.assertEqual(receipt.installed, 2)
             self.assertCountEqual(calls, [64, 128])
@@ -157,7 +157,7 @@ class TestRegionSwap(unittest.TestCase):
         # Recheck even the sites skipped by the representative launcher.
         calls.clear()
         last = next(e for e in self.reg.entries() if e.graph() is g).sites[-1]
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
         with patch.dict(last.kwargs, out=last.args):
             with self.assertRaisesRegex(GraphUpdateRefused, "aliasing"):
                 self.step.rebuild(op_impls={"abs": counted})
@@ -176,7 +176,7 @@ class TestRegionSwap(unittest.TestCase):
         swap = verify(_template_abs)
         self.assertFalse(swap.mismatches, swap.mismatches)
         g, _, z = _graph(self.x)
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
 
         @ABS_DISPATCH
         def changed(x, *, out):
@@ -208,7 +208,7 @@ class TestRegionSwap(unittest.TestCase):
             calls.append(x.data_ptr())
             launch(x, out=out, bias=2.0 if x.data_ptr() == xs[-1].data_ptr() else 0.0)
 
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
         with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
             self.step.rebuild(op_impls={"abs": changed})
         self.assertEqual(calls, [x.data_ptr() for x in xs])
@@ -220,7 +220,7 @@ class TestRegionSwap(unittest.TestCase):
         g.replay()
         for x, y in zip(xs, ys):
             self.assertTrue(torch.equal(y, x.abs()))
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
         self.assertEqual(self.step.rebuild(op_impls={"abs": launch}).installed, 1)
         self.step.undo()
 
@@ -249,7 +249,7 @@ class TestRegionSwap(unittest.TestCase):
         g = torch.cuda.CUDAGraph()
         with self.reg.scope("decode"), torch.cuda.graph(g):
             ys = [self.reg.record_region("unary", original, x) for x in xs]
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
         with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
             self.step.rebuild(op_impls={"unary": launch})
         self.assertIs(self.step.graph_plan.action, GraphAction.RECAPTURE)
@@ -264,7 +264,7 @@ class TestRegionSwap(unittest.TestCase):
         self.assertFalse(swap.mismatches, swap.mismatches)
         g, _, _ = _graph(self.x)
         peer = GraphStep()
-        local = peer.decide(plan=PLAN, region_swaps=[swap])
+        local = peer.decide(plan=PLAN, swaps=[swap])
         self.assertIs(local.action, GraphAction.REINSTANTIATE)
         for fn in (
             torch.abs,
@@ -275,13 +275,13 @@ class TestRegionSwap(unittest.TestCase):
                 other = torch.cuda.CUDAGraph()
                 with self.reg.scope("decode"), torch.cuda.graph(other):
                     self.reg.record_region("abs", fn, self.x)
-                refused = self.step.decide(plan=PLAN, region_swaps=[swap])
+                refused = self.step.decide(plan=PLAN, swaps=[swap])
                 self.assertIs(refused.action, GraphAction.RECAPTURE)
                 self.assertIs(
                     peer.agree([local, refused]).action, GraphAction.RECAPTURE
                 )
                 other.reset()
-                local = peer.decide(plan=PLAN, region_swaps=[swap])
+                local = peer.decide(plan=PLAN, swaps=[swap])
                 self.assertIs(local.action, GraphAction.REINSTANTIATE)
         self.assertFalse(
             next(e for e in self.reg.entries() if e.graph() is g).installed
@@ -294,11 +294,11 @@ class TestRegionSwap(unittest.TestCase):
             ABS_TEMPLATE, _reference, _template_abs.__wrapped__, [(self.x,)]
         )
         self.assertIs(
-            self.step.decide(plan=PLAN, region_swaps=[unknown]).action,
+            self.step.decide(plan=PLAN, swaps=[unknown]).action,
             GraphAction.RECAPTURE,
         )
         swap = verify_region_swap(ABS_TEMPLATE, _reference, _template_abs, [(self.x,)])
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
 
         @RegionDispatch("neg", static=True)
         def wrong_key(*args, **kwargs):
@@ -326,7 +326,7 @@ class TestRegionSwap(unittest.TestCase):
             self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
 
         for fn, count in ((_fused, 1), (_split, 3)):
-            gp = self.step.decide(plan=PLAN, region_swaps=[self._canary(fn)])
+            gp = self.step.decide(plan=PLAN, swaps=[self._canary(fn)])
             self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
             receipt = self.step.rebuild(op_impls={"abs": fn})
             self.assertEqual(receipt.installed, 1)
@@ -363,7 +363,7 @@ class TestRegionSwap(unittest.TestCase):
         g = torch.cuda.CUDAGraph()
         with self.reg.scope("decode"), torch.cuda.graph(g):
             y = self.reg.record_region("private", old, x)
-        plan = self.step.decide(plan=PLAN, region_swaps=[swap])
+        plan = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
         impls = {"private": launch}
         for fn in (old, target):
@@ -373,7 +373,7 @@ class TestRegionSwap(unittest.TestCase):
                 fn(x)
             with self.assertRaisesRegex(GraphUpdateRefused, "incomplete private"):
                 self.step.rebuild(op_impls=impls)
-            rejected = self.step.updater.plan(plan=PLAN, region_swaps=[swap])
+            rejected = self.step.updater.plan(plan=PLAN, swaps=[swap])
             self.assertIs(rejected.action, GraphAction.RECAPTURE)
             extra.reset()
         self.step.rebuild(op_impls=impls)
@@ -409,7 +409,7 @@ class TestRegionSwap(unittest.TestCase):
         g = torch.cuda.CUDAGraph()
         with self.reg.scope("decode"), torch.cuda.graph(g):
             outputs = [self.reg.record_region("pair", old, x) for _ in range(2)]
-        plan = self.step.decide(plan=PLAN, region_swaps=[swap])
+        plan = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
         self.step.rebuild(op_impls={"pair": launch})
         try:
@@ -450,7 +450,7 @@ class TestRegionSwap(unittest.TestCase):
             self.assertTrue(torch.equal(z, expected + 2))
 
         check(3)
-        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
         with (
             patch.object(driver, "edges", wraps=driver.edges) as edges,
             patch.object(driver, "kernel_nodes", wraps=driver.kernel_nodes) as scans,
@@ -510,7 +510,7 @@ class TestRegionSwap(unittest.TestCase):
         e = next(e for e in self.reg.entries() if e.graph() is g)
         for use_native in (False, True):
             step = GraphStep(CudaGraphUpdater(native_splice=use_native))
-            step.decide(plan=PLAN, region_swaps=[swap])
+            step.decide(plan=PLAN, swaps=[swap])
             with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
                 step.rebuild(op_impls={"abs": ABS_DISPATCH(_workspace_abs)})
             self.assertEqual(e.installed, 0)
@@ -521,7 +521,7 @@ class TestRegionSwap(unittest.TestCase):
                 calls.append(1)
                 shifted(*a, **kw)
 
-            step.decide(plan=PLAN, region_swaps=[swap])
+            step.decide(plan=PLAN, swaps=[swap])
             receipt = step.rebuild(op_impls={"abs": launch})
             self.assertEqual(
                 (len(calls), receipt.native_batches, receipt.nodes),
@@ -546,7 +546,7 @@ class TestRegionSwap(unittest.TestCase):
     def test_native_failure_after_second_splice_rolls_back_all_graphs(self):
         graphs = [_graph(self.x) for _ in range(2)]
         step = GraphStep(CudaGraphUpdater(native_splice=True))
-        step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        step.decide(plan=PLAN, swaps=[self._canary(_fused)])
         real = native.splice
         calls = []
 
@@ -581,7 +581,7 @@ class TestRegionSwap(unittest.TestCase):
         swap = self._scratch_canary()
 
         def install():
-            gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+            gp = self.step.decide(plan=PLAN, swaps=[swap])
             self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
             receipt = self.step.rebuild(op_impls={"abs": _workspace_abs})
             self.assertEqual(receipt.scratch_bytes, 1024)
@@ -605,7 +605,7 @@ class TestRegionSwap(unittest.TestCase):
         self.assertIs(entry.scratch["abs"], first())
         self.step.retire()
         check()
-        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
         self.step.rebuild(op_impls={"abs": _fused})
         self.assertFalse(entry.scratch)
         self.assertIsNotNone(first())
@@ -639,7 +639,7 @@ class TestRegionSwap(unittest.TestCase):
         self.assertTrue(verify(dirty).mismatches)
         self.assertTrue(verify(alloc).mismatches)
         g, _, z = _graph(self.x)
-        self.step.decide(plan=PLAN, region_swaps=[self._scratch_canary()])
+        self.step.decide(plan=PLAN, swaps=[self._scratch_canary()])
         with self.assertRaisesRegex(GraphUpdateRefused, "differs from verified"):
             self.step.rebuild(op_impls={"abs": shifted})
         entry = next(e for e in self.reg.entries() if e.graph() is g)
@@ -650,7 +650,7 @@ class TestRegionSwap(unittest.TestCase):
 
     def test_failed_second_install_restores_first_graph(self):
         graphs = [_graph(self.x) for _ in range(2)]
-        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
         real = driver.instantiate
         calls = []
 
@@ -717,7 +717,7 @@ class TestRegionSwap(unittest.TestCase):
             a, b, y = self.reg.record_schedule("wait", fork, self.x)
             z = y.neg()
         e = next(entry for entry in self.reg.entries() if entry.graph() is g)
-        gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
         with self.assertRaises(GraphUpdateRefused):
             self.step.rebuild(op_impls={"wait": inline})
@@ -739,7 +739,7 @@ class TestRegionSwap(unittest.TestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "interior"):
             self.step.rebuild()
         self.assertIs(
-            self.step.decide(plan=PLAN, region_swaps=[swap]).action,
+            self.step.decide(plan=PLAN, swaps=[swap]).action,
             GraphAction.RECAPTURE,
         )
         self.assertEqual(e.installed, 0)
@@ -853,7 +853,7 @@ class TestRegionSwap(unittest.TestCase):
         with self.reg.scope("decode"), torch.cuda.graph(g):
             outputs = self.reg.record_region("pair", pair, self.x)
         swap = verify_region_swap(RegionSwap(region="pair"), pair, launch, [(self.x,)])
-        gp = self.step.decide(plan=PLAN, region_swaps=[swap])
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
         with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
             self.step.rebuild(op_impls={"pair": flipped})
@@ -864,7 +864,7 @@ class TestRegionSwap(unittest.TestCase):
     def test_external_dependency_on_interior_node_blocks_splice(self):
         g, _, z = _graph(self.x)
         e = next(e for e in self.reg.entries() if e.graph() is g)
-        self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+        self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
         middle, last = e.sites[0].nodes[-2:]
         succ = next(t for f, t, _ in driver.edges(e.template) if int(f) == int(last))
         driver.add_edge(e.template, middle, succ)
@@ -877,14 +877,14 @@ class TestRegionSwap(unittest.TestCase):
     def test_stale_plan_and_changed_launcher_refused(self):
         g, _, _ = _graph(self.x)
         swap = self._canary(_fused)
-        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.step.decide(plan=PLAN, swaps=[swap])
         with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
             self.step.rebuild(op_impls={"abs": _split})
         other, _, _ = _graph(self.x[:32])
         with self.assertRaisesRegex(GraphUpdateRefused, "signatures"):
             self.step.rebuild(op_impls={"abs": _fused})
         self.assertIs(
-            self.step.decide(plan=PLAN, region_swaps=[swap]).action,
+            self.step.decide(plan=PLAN, swaps=[swap]).action,
             GraphAction.RECAPTURE,
         )
         self.assertNotIn("replay", g.__dict__)
@@ -896,7 +896,7 @@ class TestRegionSwap(unittest.TestCase):
             with self.reg.scope("decode"), torch.cuda.graph(g):
                 _reference(self.x)
                 self.reg.record_region("abs", fn, self.x)
-            gp = self.step.decide(plan=PLAN, region_swaps=[self._canary(_fused)])
+            gp = self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
             self.assertIs(gp.action, GraphAction.RECAPTURE, gp.reasons)
             g.reset()
 
@@ -990,7 +990,7 @@ class TestRegionSwap(unittest.TestCase):
 
         check(3)
         start = time.perf_counter()
-        gp = self.step.decide(plan=plan, region_swaps=[swap])
+        gp = self.step.decide(plan=plan, swaps=[swap])
         self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
         receipt = self.step.rebuild(op_impls={"rope": fused})
         print(

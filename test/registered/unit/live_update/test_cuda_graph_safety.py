@@ -15,13 +15,21 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rpc  # noqa: E402
-from sglang.srt.live_update.cuda_graph.probe import ReplayCheck, swap_from_probes  # noqa: E402
+from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
+    ReplayCheck,
+    probe,
+    swap_from_probes,
+    verify_op_swap,
+    verify_region_swap,
+)
 from sglang.srt.live_update.cuda_graph.rank import GraphStep, graph_swaps  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphPlan,
     GraphUpdateRefused,
+    OpSwap,
+    RegionSwap,
 )
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
@@ -178,11 +186,11 @@ class TestGraphSafety(CustomTestCase):
             self.step.undo()
             graph.reset()
 
-    def test_build_covers_sibling_even_on_keep(self):
+    def build_swaps(self, *swaps, refs=None):
         adapter = SimpleNamespace(
             family="jit",
-            graph_kernels=Mock(return_value=[self.swap.old]),
-            graph_swaps=Mock(return_value=[self.swap]),
+            graph_kernels=Mock(return_value=[self.swap.old] if refs is None else refs),
+            graph_swaps=Mock(return_value=swaps),
         )
         old = KernelBuild(
             name="act", family="jit", path="", digest="old", is_baseline=True
@@ -190,7 +198,10 @@ class TestGraphSafety(CustomTestCase):
         new = msgspec.structs.replace(
             old, path="new.so", digest="new", is_baseline=False
         )
-        swaps = graph_swaps([adapter], [old], [new])
+        return graph_swaps([adapter], [old], [new])
+
+    def test_build_covers_sibling_even_on_keep(self):
+        swaps = self.build_swaps(self.swap)
         self.assertIsNotNone(swaps)
         self.assertEqual(
             swaps[0].source_modules, (driver.func_module(self.swap.old.func),)
@@ -203,8 +214,71 @@ class TestGraphSafety(CustomTestCase):
         self.assertTrue(self.step.decide(plan=PLAN, swaps=swaps).release_graphs)
         self.capture(2)
         self.assertTrue(self.step.decide(plan=PLAN, swaps=swaps).release_graphs)
-        adapter.graph_kernels.return_value = []
-        self.assertIsNone(graph_swaps([adapter], [old], [new]))
+        self.assertIsNone(self.build_swaps(self.swap, refs=[]))
+
+    def test_build_op_covers_exact_sites_before_plan_and_apply(self):
+        x = torch.randn(2, 128, dtype=torch.bfloat16, device="cuda")
+        y = torch.empty_like(x[:, :64], memory_format=torch.contiguous_format)
+        op = OpSwap(op="act")
+        self.assertIsNone(self.build_swaps(op))
+        op = verify_op_swap(
+            op, silu_and_mul, gelu_tanh_and_mul, [((x, y), {}, lambda a, k, r: a[1])]
+        )
+        self.assertFalse(op.mismatches)
+        swaps = self.build_swaps(op)
+        g = torch.cuda.CUDAGraph()
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            get_registry().record_op("act", silu_and_mul, x, y)
+        self.addCleanup(g.reset)
+        foreign, _ = probe(lambda: x.neg())[0]
+        for invalid in (
+            self.build_swaps(op, self.swap),
+            self.build_swaps(op, refs=[foreign]),
+        ):
+            self.assertIsNotNone(invalid)
+            refused = self.step.decide(plan=PLAN, swaps=invalid)
+            self.assertTrue(refused.release_graphs)
+            self.assertIn("source coverage", refused.reasons[0])
+        gp = self.step.decide(plan=PLAN, swaps=swaps)
+        self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
+        impls = {"act": gelu_tanh_and_mul}
+        self.step.rebuild(op_impls=impls)
+        g.replay()
+        self.assertTrue(torch.equal(y, gelu_tanh_and_mul(x)))
+        self.step.undo()
+        g.replay()
+        self.assertTrue(torch.equal(y, silu_and_mul(x)))
+        self.step.decide(plan=PLAN, swaps=swaps)
+        self.capture(2)  # Same kernel and module, but outside the recorded op.
+        with self.assertRaisesRegex(GraphUpdateRefused, "source coverage"):
+            self.step.rebuild(op_impls=impls)
+        self.assertTrue(self.step.decide(plan=PLAN, swaps=swaps).release_graphs)
+
+    def test_build_region_uses_only_its_own_module(self):
+        def launch(x, *, out):
+            torch.mul(x, -1, out=out[0])
+
+        x = torch.randn(64, device="cuda")
+        ref, _ = probe(lambda: x.neg())[0]
+        region = RegionSwap(region="neg", covered_kernel_paths=PLAN.kernel_paths)
+        self.assertIsNone(self.build_swaps(region, refs=[ref]))
+        launch(x, out=(torch.empty_like(x),))
+        region = verify_region_swap(region, torch.neg, launch, [(x,)])
+        self.assertFalse(region.mismatches, region.mismatches)
+        g = torch.cuda.CUDAGraph()
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            y = get_registry().record_region("neg", torch.neg, x)
+        self.addCleanup(g.reset)
+        self.assertTrue(
+            self.step.decide(plan=PLAN, swaps=self.build_swaps(region)).release_graphs
+        )
+        gp = self.step.decide(plan=PLAN, swaps=self.build_swaps(region, refs=[ref]))
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        self.assertEqual(msgspec.convert(msgspec.to_builtins(gp), GraphPlan), gp)
+        self.step.rebuild(op_impls={"neg": launch})
+        g.replay()
+        self.assertTrue(torch.equal(y, -x))
+        self.step.undo()
 
     def test_finalize_pins_eager_bindings_and_checks_budget_after_release(self):
         old = KernelBuild(name="act", family="jit", path="a.so", digest="a")

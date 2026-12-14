@@ -265,6 +265,8 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     # the specialization seen in the canary. None retains ordinary OpSwap semantics.
     stage_launches: Optional[dict[str, str]] = None
     covered_kernel_paths: tuple[str, ...] = ()
+    # For a build switch, every recorded kernel must belong to this adapter.
+    source_modules: tuple[int, ...] = ()
 
     def stage_refusal(self, signatures: Sequence[str]) -> Optional[str]:
         if self.stage_launches is None:
@@ -318,6 +320,7 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # compiler padding to zero before the canary and before every replay.
     # No implicit padding, inferred pointers, mutable state or opaque tails.
     template_chain: tuple[tuple[TemplateArg, ...], ...] = ()
+    source_modules: tuple[int, ...] = ()
 
     @property
     def templated(self) -> bool:
@@ -395,6 +398,26 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
         ):
             return "expected a verified change to the schedule"
         return None
+
+
+# Local input only. GraphPlan keeps separate typed tuples for msgspec round trips.
+GraphSwap = KernelSwap | OpSwap | RegionSwap
+
+
+def split_swaps(
+    swaps: Sequence[GraphSwap],
+) -> tuple[list[KernelSwap], list[OpSwap], list[RegionSwap]]:
+    kernels, ops, regions = [], [], []
+    for swap in swaps:
+        if isinstance(swap, KernelSwap):
+            kernels.append(swap)
+        elif isinstance(swap, OpSwap):
+            ops.append(swap)
+        elif isinstance(swap, RegionSwap):
+            regions.append(swap)
+        else:
+            raise TypeError(f"unsupported graph swap: {type(swap).__name__}")
+    return kernels, ops, regions
 
 
 class EditKind(str, enum.Enum):

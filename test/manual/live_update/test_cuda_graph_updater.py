@@ -350,7 +350,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
         try:
             with self.reg.scope("decode"), torch.cuda.graph(valid):
                 self.reg.record_op(op.op, silu_and_mul, x, out)
-            stale = self.upd.plan(plan=PLAN, op_swaps=[op])
+            stale = self.upd.plan(plan=PLAN, swaps=[op])
             self.assertIs(stale.action, GraphAction.PATCH)
 
             # The kernel runs, but an opaque argument prevents recording its site.
@@ -359,11 +359,11 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
             with self.reg.scope("decode"), torch.cuda.graph(invalid):
                 self.reg.record_op(op.op, opaque, x, out, object())
-            inv = self.upd.inventory(op_swaps=[op])
+            inv = self.upd.inventory(swaps=[op])
             self.assertEqual(inv.op_sites, {op.op: 1})
             self.assertIn(op.op, inv.op_errors)
             self.assertIs(
-                self.upd.plan(plan=PLAN, op_swaps=[op]).action, GraphAction.RECAPTURE
+                self.upd.plan(plan=PLAN, swaps=[op]).action, GraphAction.RECAPTURE
             )
             with self.assertRaisesRegex(GraphUpdateRefused, op.op):
                 self.upd.apply(stale, op_impls={op.op: gelu_tanh_and_mul})
@@ -374,11 +374,11 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
             valid.reset()
             self.assertIs(
-                self.upd.plan(plan=PLAN, op_swaps=[op]).action, GraphAction.RECAPTURE
+                self.upd.plan(plan=PLAN, swaps=[op]).action, GraphAction.RECAPTURE
             )
             unused = OpSwap(op="never_called")
             self.assertIs(
-                self.upd.plan(plan=PLAN, op_swaps=[unused]).action, GraphAction.KEEP
+                self.upd.plan(plan=PLAN, swaps=[unused]).action, GraphAction.KEEP
             )
         finally:
             valid.reset()
@@ -438,7 +438,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
                         ),
                     ),
                 ),
-                op_swaps=[op_swap],
+                swaps=[op_swap],
             )
             self.assertIs(gp.action, GraphAction.PATCH)
             receipt = upd.apply(gp, op_impls={"act": gelu_tanh_and_mul})
@@ -494,7 +494,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
                     "cuGraphKernelNodeGetAttribute",
                 )
                 self.assertEqual(before_attr.priority, high_prio)
-                gp_hi = upd.plan(plan=PLAN, op_swaps=[op_swap])
+                gp_hi = upd.plan(plan=PLAN, swaps=[op_swap])
                 receipt_hi = upd.apply(gp_hi, op_impls={"act": gelu_tanh_and_mul})
                 try:
                     after_attr = driver.ok(
@@ -576,7 +576,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             )
             self.assertTrue(op_swap.canary_verified)
             self.assertEqual(op_swap.mismatches, ())
-            gp = upd.plan(plan=PLAN, op_swaps=[op_swap])
+            gp = upd.plan(plan=PLAN, swaps=[op_swap])
             receipt1 = upd.apply(gp, op_impls={"splice_op": single_op})
             try:
                 # Topology changed (3 -> 1), so updater automatically installed a reinstantiated exec.

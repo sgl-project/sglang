@@ -270,6 +270,29 @@ class TestGraphSplice(CustomTestCase):
 
 
 class TestCudaGraphPlan(CustomTestCase):
+    def test_unified_swaps_preserve_groups_and_module_coverage(self):
+        inv = msgspec.structs.replace(INVENTORY, op_sites={"norm": 1})
+        kernel = _swap(source_modules=(11,))
+        op = OpSwap(op="norm", canary_verified=True, source_modules=(22,))
+        unused = OpSwap(op="unused", canary_verified=True, source_modules=(33,))
+
+        def decide(swaps):
+            return plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=swaps)
+
+        self.assertIs(decide(None).action, GraphAction.RECAPTURE)
+        self.assertIs(decide([]).action, GraphAction.KEEP)
+        self.assertIs(decide([op, op]).action, GraphAction.RECAPTURE)
+        self.assertEqual(decide([unused]).source_modules, (33,))
+        for swaps in ([op, kernel, unused], [kernel, unused, op]):
+            gp = decide(swaps)
+            self.assertIs(gp.action, GraphAction.PATCH)
+            self.assertEqual(gp.swaps, (kernel,))
+            self.assertEqual(gp.op_swaps, (op,))
+            self.assertEqual(gp.source_modules, (11, 22, 33))
+            self.assertEqual(
+                msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+            )
+
     def test_stage_specializations_and_round_trip(self):
         inv = GraphInventory(
             op_sites={"stage1": 3},
@@ -282,7 +305,7 @@ class TestCudaGraphPlan(CustomTestCase):
             covered_functions=("f.py::f",),
             covered_kernel_paths=("activation.cuh",),
         )
-        valid = dict(plan=_kernel_plan(), inventory=inv, op_swaps=[stage])
+        valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[stage])
         gp = plan_graph_update(**valid)
         self.assertIs(gp.action, GraphAction.PATCH)
         self.assertEqual(
@@ -303,18 +326,18 @@ class TestCudaGraphPlan(CustomTestCase):
                 )
             ),
             dict(
-                op_swaps=[
+                swaps=[
                     msgspec.structs.replace(
                         stage, stage_launches={"single": "transposed"}
                     )
                 ]
             ),
-            dict(op_swaps=[msgspec.structs.replace(stage, canary_verified=False)]),
-            dict(op_swaps=[msgspec.structs.replace(stage, collective_verified=True)]),
-            dict(op_swaps=[msgspec.structs.replace(stage, mismatches=("batch",))]),
-            dict(op_swaps=[msgspec.structs.replace(stage, covered_kernel_paths=())]),
-            dict(op_swaps=[stage, OpSwap(op="stage2")]),
-            dict(swaps=[_swap()]),
+            dict(swaps=[msgspec.structs.replace(stage, canary_verified=False)]),
+            dict(swaps=[msgspec.structs.replace(stage, collective_verified=True)]),
+            dict(swaps=[msgspec.structs.replace(stage, mismatches=("batch",))]),
+            dict(swaps=[msgspec.structs.replace(stage, covered_kernel_paths=())]),
+            dict(swaps=[stage, OpSwap(op="stage2")]),
+            dict(swaps=[stage, _swap()]),
         ):
             with self.subTest(change=change):
                 gp = plan_graph_update(**(valid | change))
@@ -330,7 +353,7 @@ class TestCudaGraphPlan(CustomTestCase):
             preserve_internal_pdl=True,
         )
         gp = plan_graph_update(
-            plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[swap]
+            plan=_function_plan(Stage.GRAPHS), inventory=inv, swaps=[swap]
         )
         self.assertIs(gp.action, GraphAction.REINSTANTIATE)
         self.assertFalse(gp.release_graphs)
@@ -351,7 +374,7 @@ class TestCudaGraphPlan(CustomTestCase):
             return plan_graph_update(
                 plan=_kernel_plan(),
                 inventory=GraphInventory(region_signatures={"topk": ("bf16",)}),
-                region_swaps=[msgspec.structs.replace(swap, **changes)],
+                swaps=[msgspec.structs.replace(swap, **changes)],
             )
 
         gp = decide()
@@ -382,7 +405,7 @@ class TestCudaGraphPlan(CustomTestCase):
 
         def decide(s):
             return plan_graph_update(
-                plan=_function_plan(Stage.GRAPHS), inventory=inv, region_swaps=[s]
+                plan=_function_plan(Stage.GRAPHS), inventory=inv, swaps=[s]
             )
 
         gp = decide(swap)
@@ -414,7 +437,7 @@ class TestCudaGraphPlan(CustomTestCase):
             return plan_graph_update(
                 plan=_function_plan(Stage.GRAPHS),
                 inventory=GraphInventory(region_signatures={"moe": ("small", "large")}),
-                region_swaps=[msgspec.structs.replace(swap, **changes)],
+                swaps=[msgspec.structs.replace(swap, **changes)],
             )
 
         plan = decide()
@@ -436,7 +459,7 @@ class TestCudaGraphPlan(CustomTestCase):
             verified={"a": "fn", "b": "fn"},
             covered_kernel_paths=("activation.cuh",),
         )
-        valid = dict(plan=_kernel_plan(), inventory=inv, region_swaps=[swap])
+        valid = dict(plan=_kernel_plan(), inventory=inv, swaps=[swap])
         self.assertIs(plan_graph_update(**valid).action, GraphAction.REINSTANTIATE)
         for change in (
             dict(inventory=GraphInventory()),
@@ -446,12 +469,12 @@ class TestCudaGraphPlan(CustomTestCase):
                 )
             ),
             dict(inventory=msgspec.structs.replace(inv, unpatchable=("stale graph",))),
-            dict(region_swaps=[msgspec.structs.replace(swap, verified={"a": "fn"})]),
-            dict(region_swaps=[msgspec.structs.replace(swap, mismatches=("b",))]),
-            dict(region_swaps=[msgspec.structs.replace(swap, covered_kernel_paths=())]),
-            dict(region_swaps=[swap, swap]),
-            dict(op_swaps=[OpSwap(op="rk")]),
-            dict(swaps=[_swap()]),
+            dict(swaps=[msgspec.structs.replace(swap, verified={"a": "fn"})]),
+            dict(swaps=[msgspec.structs.replace(swap, mismatches=("b",))]),
+            dict(swaps=[msgspec.structs.replace(swap, covered_kernel_paths=())]),
+            dict(swaps=[swap, swap]),
+            dict(swaps=[swap, OpSwap(op="rk")]),
+            dict(swaps=[_swap(), swap]),
             dict(plan=_function_plan(Stage.GRAPHS)),
             dict(plan=msgspec.structs.replace(_kernel_plan(), rerun=(Stage.BACKENDS,))),
         ):
@@ -771,7 +794,7 @@ class TestCudaGraphPlan(CustomTestCase):
             for swaps in ([bad], [good, bad]):
                 with self.subTest(sites=sites, swaps=swaps):
                     gp = plan_graph_update(
-                        plan=_kernel_plan(), inventory=inv, op_swaps=swaps
+                        plan=_kernel_plan(), inventory=inv, swaps=swaps
                     )
                     self.assertIs(gp.action, GraphAction.RECAPTURE)
                     self.assertIn("op bad: unsupported call arguments", gp.reasons)
@@ -780,9 +803,7 @@ class TestCudaGraphPlan(CustomTestCase):
                 (good, GraphAction.PATCH),
                 (OpSwap(op="unused"), GraphAction.KEEP),
             ):
-                gp = plan_graph_update(
-                    plan=_kernel_plan(), inventory=inv, op_swaps=[swap]
-                )
+                gp = plan_graph_update(plan=_kernel_plan(), inventory=inv, swaps=[swap])
                 self.assertIs(gp.action, expected)
 
     def test_op_swap_patch_pdl_and_wrapper_exemption(self):
@@ -805,7 +826,7 @@ class TestCudaGraphPlan(CustomTestCase):
                 ),
             ),
         )
-        gp = plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_ok])
+        gp = plan_graph_update(plan=plan, inventory=inv, swaps=[op_ok])
         self.assertIs(gp.action, GraphAction.PATCH)
         self.assertEqual(gp.op_swaps, (op_ok,))
         # Round-trip through msgspec (ranks exchange GraphPlan over RPC).
@@ -823,7 +844,7 @@ class TestCudaGraphPlan(CustomTestCase):
             covered_functions=(wrapper,),
         )
         self.assertIs(
-            plan_graph_update(plan=plan, inventory=inv_pdl, op_swaps=[op_nopdl]).action,
+            plan_graph_update(plan=plan, inventory=inv_pdl, swaps=[op_nopdl]).action,
             GraphAction.REINSTANTIATE,
         )
         # Canary mismatch or uncovered Stage.GRAPHS function forces RECAPTURE.
@@ -835,7 +856,7 @@ class TestCudaGraphPlan(CustomTestCase):
             covered_functions=(wrapper,),
         )
         self.assertIs(
-            plan_graph_update(plan=plan, inventory=inv, op_swaps=[op_bad]).action,
+            plan_graph_update(plan=plan, inventory=inv, swaps=[op_bad]).action,
             GraphAction.RECAPTURE,
         )
         mixed = Plan(
@@ -852,7 +873,7 @@ class TestCudaGraphPlan(CustomTestCase):
             ),
         )
         self.assertIs(
-            plan_graph_update(plan=mixed, inventory=inv, op_swaps=[op_ok]).action,
+            plan_graph_update(plan=mixed, inventory=inv, swaps=[op_ok]).action,
             GraphAction.RECAPTURE,
         )
 
