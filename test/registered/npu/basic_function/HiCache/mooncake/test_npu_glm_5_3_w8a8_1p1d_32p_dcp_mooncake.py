@@ -302,11 +302,6 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
                 **mooncake_envs,
             },
             "router_args": [
-                # The router's default (reorg) routing only accepts round_robin
-                # under --chat-routing legacy, and the harness always passes
-                # --no-tokenizer, which rules out cache_aware.
-                "--policy",
-                "power_of_two",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",
@@ -315,8 +310,8 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
         }
         super().setUpClass()
 
-    def test_npu_glm_5_3_w8a8_1p1d_32p_dcp_l2_host_hit_rate(self):
-        """Run the 32k GSP bench; assert_metrics checks the host hit rate"""
+    def test_npu_glm_5_3_w8a8_1p1d_32p_dcp_l2_l3_hit_rate(self):
+        """Run the 32k GSP bench; assert_metrics checks the host and storage hit rates"""
 
         metrics = run_bench_server_traffic(
             host=self.host,

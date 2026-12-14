@@ -165,7 +165,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-ratio",
-    1.2,
+    8,
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
@@ -289,10 +289,10 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_HICACHE_HIT_RATE(
             "prefill_args": [
                 *GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
                 # Cap the device KV pool so the 32k-token GSP workload overflows
-                # L1 and exercises the L2 host tier. The 1.2x host pool (about
-                # 78k tokens) plus the device pool cover ~144k tokens, while the
-                # three prefixes and the 32-deep in-flight set keep evicting past
-                # L2, so the overflow reaches the L3 store.
+                # L1 and exercises the L2 host tier. The 8x host pool (about
+                # 524k tokens) is large enough to keep reused prefixes, while the
+                # three prefixes and the 32-deep in-flight set (~1M tokens) keep
+                # evicting past L2, so the overflow reaches the L3 store.
                 "--max-total-tokens",
                 65536,
                 "--hicache-storage-backend-extra-config",
@@ -308,11 +308,6 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_HICACHE_HIT_RATE(
                 **mooncake_envs,
             },
             "router_args": [
-                # The router's default (reorg) routing only accepts round_robin
-                # under --chat-routing legacy, and the harness always passes
-                # --no-tokenizer, which rules out cache_aware.
-                "--policy",
-                "power_of_two",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",
