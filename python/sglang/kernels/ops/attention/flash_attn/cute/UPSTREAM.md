@@ -40,7 +40,8 @@ below; any difference not listed there is a mistake.
 `batch_invariance.py`, `flash_fwd_sm100_bias_decode.py`.
 
 Removed with the copy: `shearing_bias.py` and `cu_blocks_kernels.py`, the sheared-bias path of the
-old `interface.py`. Nothing imports them after the copy.
+old `interface.py`. Nothing in this directory imports them; they remain, unchanged, in the frozen
+pre-sync copy below.
 
 ## Local changes to copied files
 
@@ -75,10 +76,73 @@ split pick a count that follows the batch); and scheduler metadata built by the 
 config, no `qv`) becomes one split in the mode, since the automatic count follows the batch.
 Test: `test_flash_attention_4_batch_invariance.py`.
 
+## Frozen pre-sync copy (`../cute_legacy`, `../../flash_attention_v4_legacy.py`)
+
+`flash_attn/cute_legacy` (35 files, 33 of them Python) is this directory as it was before the
+sync, SGLang main f78d9ce123; `flash_attention_v4_legacy.py` is main's
+wrapper. Both are unchanged except for the import paths (`flash_attn.cute_legacy`,
+`flash_attention_v4_legacy`); the copy imports `batch_invariance` from this directory, so the mode
+is shared. The copy is never synced with upstream and keeps main's kernels: the MXFP8
+block-scaled forward and the sheared relative-bias path (`shearing_bias.py`,
+`cu_blocks_kernels.py`, the bias stage in `flash_fwd_sm100.py` / `flash_fwd_sm90.py`). The only
+edits allowed in it are those a new CuTe DSL version needs to import and compile it.
+
+Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any beta43 handling.
+"Rows" is `max_seqlen_q` when given (the copy uses it, dense q too), else `q.shape[1]` for dense
+q, read as a host int; varlen q with `max_seqlen_q=None` counts as more than one. A CUDA-tensor
+`max_seqlen_q` is not read on the host (that would sync): without block scales such a `rel_bias`
+call stays on this directory's forward. "The sheared kernel takes it" (`_legacy_rel_bias_ok`):
+SM90 with 96 < head_dim <= 128, or SM100 / SM110; head_dim == head_dim_v; extent (less 256 if
+pre-sheared) a positive multiple of 128; causal, no left window, or a window of exactly the
+extent; `pack_gqa=False` or a GQA group that divides 128 (`pack_gqa` unset packs every group
+above 1).
+
+1. Any of `sfq / sfk / sfv`: the call goes to the copy; `max_seqlen_q` must then be a host int
+   (the copy does host arithmetic on it), and a CUDA tensor raises `ValueError`. A `rel_bias`
+   goes with it as the sheared bias (main's route) when the sheared kernel takes it, except where
+   that kernel cannot launch (`_sheared_scales_overflow`): on SM100 / SM110 with a float32
+   `out`, `num_splits <= 1` and rows times the GQA group above 56 (whatever `pack_gqa` is; varlen
+   q without a hint counts total_q), the bias tile reaches 64 rows. At head_dim 128, MXFP8
+   Q / K / V and a 16-bit bias the kernel then needs 250880 > 232448 bytes of shared memory
+   (main included), measured on SM100 and SM103: 56 launches, 60 does not. The rule applies the
+   same cutoff to every other layout, conservatively; SM110 is assumed, not measured. There,
+   and where the sheared kernel does not take it, the `rel_bias` is a `score_mod` on the copy's
+   block-scaled forward. With a 16-bit `out` or none (the served path), every call the sheared
+   kernel takes gets the sheared bias. An open split count (`num_splits` 0 / -1) with a float32
+   `out` is counted as one split, so a call the copy would split may take the slower `score_mod`
+   (float32 `out` only; never the served path).
+2. `rel_bias`, no `qv`, rows != 1 (prefill / extend), or any rows on SM90: the copy, when the
+   sheared kernel takes it. SM100 / SM110 decode stays on this directory's forward (SwapAB where
+   it serves the call); SM90 has no SwapAB, so its decode keeps main's kernel.
+3. Everything else, and `rel_bias` calls the sheared kernel does not take, runs on this
+   directory's forward (`rel_bias` as a `score_mod`).
+
+Only where `rel_bias` becomes a `score_mod` (rule 1's exception, rule 3), pre-sheared bias or
+`rel_bias` with `score_mod` / `aux_tensors` raises `NotImplementedError`, `rel_bias` with a
+non-zero `softcap` raises `ValueError`, and `rel_bias_prep_cache` is unused; the sheared copy runs
+`rel_bias` with `softcap` as main does. `rel_bias` with `qv` (MLA) raises `ValueError` on every
+route.
+
+On that route an open split count (`num_splits < 1`, no `qv`) becomes one split in
+batch-invariant mode, as it does here. On the SM100 family prefill / extend and decode of the
+same sequence run on two kernel families; `test_flash_attention_4_legacy_route.py` checks that
+the decode row matches the all-prefill row within the FP32 tolerance.
+
+Remove the copy, the legacy wrapper and the rule when all hold: block scales are served by this
+directory's forward at main's speed (the MXFP8 V rewrite); relative-bias prefill is served by it at
+main's speed (the staged bias band in upstream FA4, or an equivalent); and
+`test_flash_attention_4_legacy_route.py`, with its route assertions moved to the remaining
+routes, passes with the copy removed.
+
 ## Changes outside the copied files
 
 In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
-- `rel_bias` is served through `score_mod` / `aux_tensors`; pre-sheared bias raises `NotImplementedError`.
-- MXFP8 block scales (`sfq / sfk / sfv`) raise `NotImplementedError`.
+- Calls with MXFP8 block scales, relative-bias prefill / extend the old kernel takes, and on
+  SM90 relative-bias decode, go to the frozen pre-sync copy (rule above).
+- Every other `rel_bias` call is served through `score_mod` / `aux_tensors`; pre-sheared bias
+  outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.
+- The frozen copy imports the `fa4_sm120` bridge, as main does; the bridge runs on this
+  directory's (synced) classes. The route sends `rel_bias` to the copy on major 9 / 10 / 11
+  only, so an SM120 call reaches the copy, and through it the bridge, only with block scales.
