@@ -16,6 +16,7 @@ class QSAIndexerPoolHost(DeepSeekV4PagedHostPool):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        io_backend: str = "kernel",
     ):
         buffer_info.validate()
         # A full-KV page and its compressed groups share ownership. Packing the
@@ -31,6 +32,7 @@ class QSAIndexerPoolHost(DeepSeekV4PagedHostPool):
             device=device,
             pin_memory=pin_memory,
             allocator_type=allocator_type,
+            io_backend=io_backend,
             page_aligned_only=True,
         )
         self.size_per_token = self.get_size_per_token()

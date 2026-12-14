@@ -362,7 +362,9 @@ class TestV41KVPoolLayouts(CustomTestCase):
             patch.object(
                 assembler,
                 "get_memory",
-                return_value=SimpleNamespace(hicache_mem_layout="layer_first"),
+                return_value=SimpleNamespace(
+                    hicache_mem_layout="layer_first", hicache_io_backend="kernel"
+                ),
             ),
             patch.object(assembler, "_get_allocator_type", return_value="default"),
             patch.object(

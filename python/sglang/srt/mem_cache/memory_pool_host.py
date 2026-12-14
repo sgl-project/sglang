@@ -4,6 +4,7 @@ import logging
 import threading
 from typing import Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -11,6 +12,10 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
+)
+from sglang.kernels.ops.kvcache.hicache import (
+    transfer_page_rows,
+    warmup_page_row_transfer,
 )
 from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -85,6 +90,106 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+
+# Below this many bytes per layer a page-row copy takes less GPU time than the CPU
+# spends submitting a launch per layer (~100 us on a Grace host), so all layers go in one.
+_PAGE_ROW_WHOLE_LOAD_MAX_LAYER_BYTES = 4 << 20
+
+
+class _PageRowLoader(msgspec.Struct, frozen=True):
+    """Loads page rows of a host pool's layers with ``transfer_page_rows``.
+
+    It spreads each page row over a CTA, where the MLA per-layer kernel gives a
+    whole page row to one warp and is latency-bound on these multi-KB rows.
+    """
+
+    host_table: torch.Tensor  # CUDA uint64 [layers], host row-0 addresses
+    device_table: torch.Tensor  # CUDA uint64 [layers], device row-0 addresses
+    host_stride: int
+    row_bytes: int
+    # One-layer views of both tables, sliced once: a slice per launch costs CPU.
+    layer_tables: list[tuple[torch.Tensor, torch.Tensor]]
+
+    def loads_whole(self, num_pages: int) -> bool:
+        return num_pages * self.row_bytes <= _PAGE_ROW_WHOLE_LOAD_MAX_LAYER_BYTES
+
+    def load_layer(self, layer_id: int, host_rows, device_rows) -> None:
+        self._load(*self.layer_tables[layer_id], host_rows, device_rows)
+
+    def load_layers(self, layers: range, host_rows, device_rows) -> None:
+        self._load(
+            self.host_table[layers.start : layers.stop],
+            self.device_table[layers.start : layers.stop],
+            host_rows,
+            device_rows,
+        )
+
+    def _load(self, host_table, device_table, host_rows, device_rows) -> None:
+        transfer_page_rows(
+            host_table,
+            device_table,
+            host_rows,
+            device_rows,
+            host_stride=self.host_stride,
+            device_stride=self.row_bytes,
+            row_bytes=self.row_bytes,
+            load=True,
+        )
+
+
+def _page_row_loader(
+    kv_buffer,
+    layout: str,
+    device_layers: list[torch.Tensor],
+    row_bytes: int,
+    pin_memory: bool,
+    io_backend: str,
+) -> Optional[_PageRowLoader]:
+    """None where ``transfer_page_rows`` cannot serve the pool: off CUDA, unpinned
+    host memory, unpacked device pages, or rows off 128-byte alignment."""
+    if (
+        io_backend != "kernel"
+        or not _is_cuda
+        or not pin_memory
+        or not device_layers
+        or device_layers[0].device.type != "cuda"
+        or layout not in ("layer_first", "page_first")
+    ):
+        return None
+    if any(
+        not t.is_contiguous() or t.stride(0) * t.element_size() != row_bytes
+        for t in device_layers
+    ):
+        return None
+    device = device_layers[0].device
+    num_layers = len(device_layers)
+    if layout == "layer_first":
+        host = make_kernel_ptr_table(kv_buffer, device, host_memory_registered=True)
+        host = host.view(torch.int64)
+        host_stride = row_bytes
+    else:
+        base = make_kernel_ptr_table([kv_buffer], device, host_memory_registered=True)
+        layers = torch.arange(num_layers, device=device, dtype=torch.int64)
+        host = base.view(torch.int64) + layers * row_bytes
+        host_stride = num_layers * row_bytes
+    device_ptrs = [t.data_ptr() for t in device_layers]
+    if any(x % 128 for x in (*host.tolist(), *device_ptrs, host_stride, row_bytes)):
+        return None
+    try:
+        warmup_page_row_transfer(load_only=True)
+    except Exception as exc:
+        logger.warning("Falling back to the MLA page transfer: %s", exc)
+        return None
+    host = host.view(torch.uint64)
+    dev = torch.tensor(device_ptrs, dtype=torch.uint64, device=device)
+    return _PageRowLoader(
+        host_table=host,
+        device_table=dev,
+        host_stride=host_stride,
+        row_bytes=row_bytes,
+        layer_tables=[(host[i : i + 1], dev[i : i + 1]) for i in range(num_layers)],
+    )
+
 
 # ---- V4 Compressed KV Host Pools ----
 
@@ -197,6 +302,9 @@ class LogicalHostPool:
     ):
         pass
 
+    def can_load_to_device_layers(self, host_indices, device_indices) -> bool:
+        return False
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,
@@ -240,7 +348,35 @@ class LogicalHostPool:
         return 0
 
 
-class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
+class _PageRowHostPool(HostKVCache):
+    page_row_loader: Optional[_PageRowLoader]
+
+    def can_load_to_device_layers(self, host_indices, device_indices) -> bool:
+        if (
+            self.page_row_loader is None
+            or host_indices is None
+            or device_indices is None
+        ):
+            return False
+        slots = host_indices.numel()
+        return (
+            slots > 0
+            and slots == device_indices.numel()
+            and slots % self.page_size == 0
+            and self.page_row_loader.loads_whole(slots // self.page_size)
+        )
+
+    def load_to_device_layers_physical(
+        self, host_indices, device_indices, layers: range
+    ):
+        self.page_row_loader.load_layers(
+            layers,
+            self._to_page_indices(host_indices),
+            self._to_page_indices(device_indices),
+        )
+
+
+class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, _PageRowHostPool):
     """Host mirror for a DeepSeek V4 paged KV/indexer sub-pool."""
 
     def __init__(
@@ -255,6 +391,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         pin_memory: bool = True,
         allocator_type: str = "default",
         page_aligned_only: bool = False,
+        io_backend: str = "kernel",
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -376,6 +513,14 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
             if self.data_refs
             else None
+        )
+        self.page_row_loader = _page_row_loader(
+            self.kv_buffer,
+            self.layout,
+            self.device_buffers,
+            self.item_bytes,
+            self.pin_memory,
+            io_backend,
         )
         self.can_use_jit = False
         self.can_use_write_back_jit = False
@@ -653,7 +798,9 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         host_rows = self._to_page_indices(host_indices)
         device_rows = self._to_page_indices(device_indices)
 
-        if io_backend == "kernel" and self.layout == "layer_first":
+        if io_backend == "kernel" and self.page_row_loader is not None:
+            self.page_row_loader.load_layer(layer_id, host_rows, device_rows)
+        elif io_backend == "kernel" and self.layout == "layer_first":
             transfer_kv_per_layer_mla(
                 src=self.data_refs[layer_id],
                 dst=self.device_buffers[layer_id],
@@ -796,7 +943,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         )
 
 
-class DeepSeekV4StateHostPool(HostKVCache):
+class DeepSeekV4StateHostPool(_PageRowHostPool):
     """Host pool for V4 CompressStatePool page rows."""
 
     def __init__(
@@ -809,6 +956,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         device: str = "cpu",
         pin_memory: bool = True,
         allocator_type: str = "default",
+        io_backend: str = "kernel",
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -918,6 +1066,14 @@ class DeepSeekV4StateHostPool(HostKVCache):
             )
             if self.data_refs
             else None
+        )
+        self.page_row_loader = _page_row_loader(
+            self.kv_buffer,
+            self.layout,
+            self.device_page_views,
+            self.state_page_bytes,
+            self.pin_memory,
+            io_backend,
         )
         self.can_use_jit = False
         self.can_use_write_back_jit = False
@@ -1148,7 +1304,9 @@ class DeepSeekV4StateHostPool(HostKVCache):
             return
         host_rows = self._to_page_indices(host_indices)
         device_rows = self._to_page_indices(device_indices)
-        if io_backend == "kernel" and self.layout == "layer_first":
+        if io_backend == "kernel" and self.page_row_loader is not None:
+            self.page_row_loader.load_layer(layer_id, host_rows, device_rows)
+        elif io_backend == "kernel" and self.layout == "layer_first":
             transfer_kv_per_layer_mla(
                 src=self.data_refs[layer_id],
                 dst=self.device_page_views[layer_id],
