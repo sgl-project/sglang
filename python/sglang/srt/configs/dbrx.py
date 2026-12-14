@@ -11,6 +11,13 @@ from transformers.utils import logging
 logger = logging.get_logger(__name__)
 
 
+def _check_subconfig_keys(kwargs):
+    # Full config serialization includes the base Transformers metadata too.
+    unknown = kwargs.keys() - PretrainedConfig().to_dict().keys() - {"model_type"}
+    if unknown:
+        raise ValueError(f"Found unknown configuration keys: {sorted(unknown)}")
+
+
 class DbrxAttentionConfig(PretrainedConfig):
     """Configuration class for Dbrx Attention.
 
@@ -43,11 +50,7 @@ class DbrxAttentionConfig(PretrainedConfig):
         self.kv_n_heads = kv_n_heads
         self.rope_theta = rope_theta
 
-        for k in ["model_type"]:
-            if k in kwargs:
-                kwargs.pop(k)
-        if len(kwargs) != 0:
-            raise ValueError(f"Found unknown {kwargs=}")
+        _check_subconfig_keys(kwargs)
 
     @classmethod
     def from_pretrained(
@@ -113,7 +116,7 @@ class DbrxFFNConfig(PretrainedConfig):
         uniform_expert_assignment: bool = False,
         **kwargs: Any,
     ):
-        super().__init__()
+        super().__init__(**kwargs)
         if ffn_act_fn is None:
             ffn_act_fn = {"name": "silu"}
         self.ffn_act_fn = ffn_act_fn
@@ -125,11 +128,7 @@ class DbrxFFNConfig(PretrainedConfig):
         self.moe_normalize_expert_weights = moe_normalize_expert_weights
         self.uniform_expert_assignment = uniform_expert_assignment
 
-        for k in ["model_type"]:
-            if k in kwargs:
-                kwargs.pop(k)
-        if len(kwargs) != 0:
-            raise ValueError(f"Found unknown {kwargs=}")
+        _check_subconfig_keys(kwargs)
 
     @classmethod
     def from_pretrained(
