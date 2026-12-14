@@ -51,7 +51,7 @@ class SchedulerKvEventsPublisher:
     kv_events_config: Optional[str]
     tree_cache: BasePrefixCache
     send_metrics_from_scheduler: Optional[zmq.Socket]
-    get_running_request_cap: Callable[[], int]
+    get_max_running_requests: Callable[[], int]
     max_total_num_tokens: int
     get_stats: Callable
     enable_kv_cache_events: bool = False
@@ -132,7 +132,7 @@ class SchedulerKvEventsPublisher:
 
         kv_metrics = KvMetrics()
         kv_metrics.request_active_slots = self.get_stats().num_running_reqs.total
-        kv_metrics.request_total_slots = self.get_running_request_cap()
+        kv_metrics.request_total_slots = self.get_max_running_requests()
         kv_metrics.kv_active_blocks = int(
             self.get_stats().token_usage * self.max_total_num_tokens
         )

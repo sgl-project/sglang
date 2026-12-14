@@ -390,7 +390,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             kv_events_config=None,
             tree_cache=scheduler.tree_cache,
             send_metrics_from_scheduler=None,
-            get_running_request_cap=lambda: 1,
+            get_max_running_requests=lambda: 1,
             max_total_num_tokens=1,
             get_stats=lambda: None,
         )

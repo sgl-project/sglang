@@ -23,18 +23,12 @@ class TestResolveMinFreeSlots(CustomTestCase):
     def tearDown(self):
         rc.reset_context()
 
-    def test_admission_cap_lowers_the_dflash_default(self):
+    def test_small_admission_cap_disables_the_dflash_default(self):
         # A threshold at or above the cap is never met while a request runs,
         # so every admission would wait for the running batch to drain.
         for cap in (2, 3, 4, 7):
-            self.assertIsNone(
-                resolve_min_free_slots(
-                    None, 36, is_dflash_family=True, admission_cap=cap
-                )
-            )
-        self.assertEqual(
-            resolve_min_free_slots(None, 36, is_dflash_family=True, admission_cap=8), 2
-        )
+            self.assertIsNone(resolve_min_free_slots(None, cap, is_dflash_family=True))
+        self.assertEqual(resolve_min_free_slots(None, 8, is_dflash_family=True), 2)
 
     def test_set_internal_state_reresolves_min_free_slots(self):
         rc.reset_context()

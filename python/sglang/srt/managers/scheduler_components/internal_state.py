@@ -210,7 +210,7 @@ class SchedulerInternalStateController:
                 self._validate_pp_micro_batch_size, _override
             ),
             "max_running_requests_cap": _UpdateHandler(
-                self._validate_running_request_cap, _override, accepts_none=True
+                self._validate_max_running_requests_cap, _override, accepts_none=True
             ),
             "speculative_accept_threshold_single": _UpdateHandler(
                 self._validate_accept_threshold, self._apply_accept_threshold
@@ -236,7 +236,7 @@ class SchedulerInternalStateController:
                 f"the valid range [1, {upper}]."
             )
 
-    def _validate_running_request_cap(self, key: str, value: Any) -> None:
+    def _validate_max_running_requests_cap(self, key: str, value: Any) -> None:
         # None lifts the cap. The cap is global, like --max-running-requests,
         # and a rank share above max_running_requests would need memory that
         # startup did not reserve.

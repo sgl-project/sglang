@@ -166,7 +166,7 @@ class SchedulerStats:
 
     # Utilization
     utilization: float = 0.0
-    running_request_cap: int = 0
+    max_running_requests: int = 0
     fwd_occupancy: float = float("nan")
 
     # Scheduler policy
@@ -1824,7 +1824,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
-        self._log_gauge(self.max_running_requests_under_SLO, stats.running_request_cap)
+        self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
         self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy

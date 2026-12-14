@@ -1288,13 +1288,13 @@ class SchedulerMetricsReporter:
             logger.warning(f"Failed to update LoRA metrics: {e}")
 
     def _calculate_utilization(self):
-        running_request_cap = self.scheduler.get_running_request_cap()
-        self.stats.running_request_cap = running_request_cap
+        max_running_requests = self.scheduler.get_max_running_requests()
+        self.stats.max_running_requests = max_running_requests
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.utilization = -1
         else:
             self.stats.utilization = max(
-                self.stats.num_running_reqs.total / running_request_cap,
+                self.stats.num_running_reqs.total / max_running_requests,
                 self.stats.token_usage / 0.9,
             )
 

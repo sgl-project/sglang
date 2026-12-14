@@ -3,24 +3,19 @@ from typing import Optional
 
 def resolve_min_free_slots(
     user_value: Optional[int],
-    max_running_requests: int,
+    admission_cap: int,
     is_dflash_family: bool = False,
-    admission_cap: Optional[int] = None,
 ) -> Optional[int]:
     """Resolve the min-free-slots threshold (None = disabled).
 
-    The limit is the smaller of max_running_requests (the running-request
-    cap) and admission_cap (--pp-max-micro-batch-size). An explicit user value
-    always wins, but one <= 1 or at or above the limit disables the delay.
-    When unset, DFlash workloads fall back to the legacy formula over the
-    limit, preserving the always-on behavior and disabled when the limit is
-    < 8; other workloads stay disabled.
+    An explicit user value always wins, but one <= 1 or at or above
+    admission_cap disables the delay. When unset, DFlash workloads fall back to
+    the legacy formula over admission_cap, preserving the always-on behavior
+    and disabled when the cap is < 8; other workloads stay disabled.
     """
-    limit = max(0, int(max_running_requests))
-    if admission_cap is not None:
-        limit = min(limit, max(0, int(admission_cap)))
+    limit = max(0, int(admission_cap))
     if user_value is not None:
-        # A threshold at or above the limit is never met while a request runs,
+        # A threshold at or above the cap is never met while a request runs,
         # so every admission would wait for the running batch to drain.
         return user_value if 1 < user_value < limit else None
     if is_dflash_family and limit >= 8:

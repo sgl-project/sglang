@@ -205,7 +205,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         reporter.scheduler = SimpleNamespace(
             enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
-            get_running_request_cap=lambda: 16,
+            get_max_running_requests=lambda: 16,
             disagg_decode_transfer_queue=queue,
             disagg_decode_prealloc_queue=SimpleNamespace(
                 queue=[],
@@ -290,7 +290,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         reporter.scheduler = SimpleNamespace(
             enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
-            get_running_request_cap=lambda: 16,
+            get_max_running_requests=lambda: 16,
             disagg_decode_transfer_queue=queue,
             disagg_decode_prealloc_queue=SimpleNamespace(
                 queue=[],
@@ -515,7 +515,7 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         reporter.scheduler.request_lists = lambda: {kind: [] for kind in ListKind}
         reporter.scheduler.enable_fpm = False
         reporter.scheduler.enable_priority_scheduling = False
-        reporter.scheduler.get_running_request_cap = lambda: 16
+        reporter.scheduler.get_max_running_requests = lambda: 16
         reporter.scheduler.pool_stats_observer = SimpleNamespace(
             get_pool_stats=lambda: SimpleNamespace(
                 update_scheduler_stats=lambda stats: None
