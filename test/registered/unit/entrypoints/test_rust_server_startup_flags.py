@@ -112,6 +112,7 @@ def _launch(
             is_multimodal=False, is_generation=True, context_len=context_len
         ),
         max_req_input_len=context_len - 6,
+        pd_warmup_input_limit=None,
     )
     with (
         get_context().override_server_args(host="127.0.0.1", port=port, **overrides),

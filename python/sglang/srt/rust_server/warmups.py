@@ -134,6 +134,7 @@ class _ListenerClient:
         # `all` clamp their prompts to (`_max_warmup_input_len`).
         self.context_len = scheduler.model_config.context_len
         self.max_req_input_len = scheduler.max_req_input_len
+        self.pd_warmup_input_limit = scheduler.pd_warmup_input_limit
         self.num_reserved_tokens = compute_num_reserved_tokens()
 
     @staticmethod

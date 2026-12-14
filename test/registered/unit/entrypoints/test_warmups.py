@@ -186,13 +186,33 @@ def test_warmup_all_skips_grammar_probes_on_decode():
 
 
 @pytest.mark.parametrize("name", ["all", "prefill_shapes"])
-def test_warmups_respect_pd_prefill_bootstrap_ceiling(name):
-    # Two 8,256-token KV shards with 64-token pages: the bootstrap queue admits
-    # at most (16,512 - 2 * 64 - 3) // 64 * 64 = 16,320 tokens, which the
-    # scheduler publishes as max_req_input_len.
-    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16320)
-    asyncio.run(warmup_mod.execute_warmups("prefill", [name], tm))
-    assert max(len(r.input_ids) for r in tm.requests) == 12288
+@pytest.mark.parametrize(
+    ("mode", "reserve", "largest_probe"),
+    [
+        ("prefill", None, 12288),  # Bootstrap admits only 127 pages.
+        ("decode", 512, 12288),
+        ("decode", 256, 16384),  # Exact fit after the decode reserve.
+        ("decode", 16640 - 127, 0),  # Less than one page left.
+    ],
+)
+def test_pd_warmups_respect_queue_limits(name, mode, reserve, largest_probe):
+    """A 16K probe can exceed bootstrap or wait forever for decode preallocation."""
+    from sglang.srt.managers.scheduler import Scheduler
+
+    tm = _FakeTokenizerManager(context_len=16390)
+    scheduler = Scheduler.__new__(Scheduler)
+    if mode == "prefill":
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(max_input_len=16256)
+    else:
+        scheduler.disagg_prefill_bootstrap_queue = None
+        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
+            max_total_num_tokens=16640,
+            num_reserved_decode_tokens=reserve,
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=128),
+        )
+    tm.pd_warmup_input_limit = scheduler.pd_warmup_input_limit
+    asyncio.run(warmup_mod.execute_warmups(mode, [name], tm))
+    assert max((len(r.input_ids) for r in tm.requests), default=0) == largest_probe
 
 
 def test_warmup_all_keeps_short_probes_with_a_short_context():
