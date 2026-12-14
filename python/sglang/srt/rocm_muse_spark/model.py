@@ -40,11 +40,13 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
+    preshuffle_weight,
     quantize_rows_fp8,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     fp8_gemm,
     fp8_gemm_applies,
+    fp8_gemm_serves,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     quantize_weight as quantize_fp8w_weight,
@@ -56,6 +58,7 @@ from sglang.kernels.ops.gemm.router_gemm_fp32 import (
     router_gemv_fp32,
     router_gemv_fp32_supported,
 )
+from sglang.kernels.ops.gemm.stream_small_m_gemm import stream_launch
 from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
     unpool_gemm_norm_residual,
     unpool_gemm_norm_residual_tlx,
@@ -97,6 +100,7 @@ from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
     QK_ROPE_CACHE,
     qk_norm_rope_kv_write,
+    qkv_fp8_norm_rope_kv_write,
     qkv_proj_norm_rope_kv_write,
 )
 from sglang.srt.rocm_muse_spark.expert_placement import ExpertPlacement
@@ -408,11 +412,13 @@ _USE_FUSED_QK_NORM = (
 # shares the joint router-pooler shape [4608, 8192] and stays on hipBLASLt.)
 _ROWMAJOR_LINEAR_SHAPES = ((8192, 2048), (8192, 1024))  # O-proj at TP4 / TP8
 # Unquantized linear layers with an FP8 weight copy: the TP4 QKV (+ gate) projection, fed the per-row FP8 copy of
-# the attention input that the previous FFN boundary kernel writes (decode / verify up to 128 rows).
+# the attention input that the previous FFN boundary kernel writes (decode / verify up to 128 rows; verify batches
+# up to SGLANG_ROCM_MUSE_DENSE_FP8_MAX_ROWS rows where the FP8 small-M GEMM has a launch for the row count).
 _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
 # The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights.
 _DENSE_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not mxfp4_moe._is_gfx1250()
 _FP8_MAX_ROWS = 128
+_FP8_QKV_MAX_ROWS = envs.SGLANG_ROCM_MUSE_DENSE_FP8_MAX_ROWS.get()
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
 # kernel's batched pushes, so wide batches keep finalize + RS.
@@ -421,6 +427,9 @@ _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
 _PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+_PREFILL_FP8_PRESHUFFLE = (
+    _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
+)
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
 # heuristic.
@@ -454,6 +463,8 @@ _EXPERT_PLACEMENT = (
     os.environ.get("SGLANG_ROCM_MUSE_EXPERT_PLACEMENT", "1") == "1"
     and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 )
+# gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
+_GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
 # Target verify: the attention partials' split-KV merge runs inside the output norm-gate kernel.
 _VERIFY_REDUCE_NORM_GATE = envs.SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE.get()
 # Decode-sized fp32 router as one split-K Triton GEMV (+reduce); MUSE_ROUTER_GEMV=0 restores torch.mm.
@@ -490,6 +501,16 @@ _TLX_ROUTER_GEMM = envs.SGLANG_USE_TLX_ROUTER_GEMM.get()
 # Router logits and the sigmoid top-k outside the shared router + pooler front on tlx.ops.router_gemm (split-K
 # partials) and tlx.ops.moe_routing, in place of the router GEMM, its reduction and the fused routing op.
 _TLX_MOE_ROUTING = envs.SGLANG_USE_TLX_MOE_ROUTING.get()
+# Rows whose unpooler runs on the weight-streaming GEMM inside the fused FFN-boundary path, which then also covers
+# those of them above 16.
+_STREAM_GEMM_MIN_ROWS = max(envs.SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS.get(), 1)
+_STREAM_GEMM_MAX_ROWS = min(envs.SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS.get(), 32)
+
+
+def _stream_unpool_rows(rows: int) -> bool:
+    return _STREAM_GEMM_MIN_ROWS <= rows <= _STREAM_GEMM_MAX_ROWS
+
+
 # Device memory left for the KV pool, CUDA graphs and activations beside both MXFP4 expert layouts; below it
 # the experts keep only the a4w4 preshuffled copy. Arbitrary, not tuned.
 _A4W4_RESERVE_BYTES = 64 << 30
@@ -562,6 +583,20 @@ def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
         and rows > _FP8_MAX_ROWS
         and forward_batch.forward_mode.is_extend_without_speculative()
     )
+
+
+def _stage_fp8_weight(linear):
+    """``linear.small_m_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
+    the FlyDSL preshuffle layout, converted on first use (the loader makes them after ``post_load_weights``)."""
+    weight = linear.small_m_fp8_weight
+    if (
+        _PREFILL_FP8_PRESHUFFLE
+        and weight is not None
+        and len(weight) == 2
+        and get_parallel().pp_size > 1
+    ):
+        weight = linear.small_m_fp8_weight = preshuffle_weight(weight)
+    return weight
 
 
 def _dense_linear(
@@ -807,12 +842,28 @@ class MuseSpark1xAttention(nn.Module):
             if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
             else None
         )
+        if (
+            projected is None
+            and x_fp8 is not None
+            and FUSED_QKV_CACHE
+            and QK_ROPE_CACHE
+            and _USE_FUSED_QK_NORM
+            and fp8_gemm_applies(x_fp8[0], self.qkv_proj.small_m_fp8_weight)
+        ):
+            # The FP8 small-M projection's split-K partials feed the same epilogue, which applies the scales.
+            projected = qkv_fp8_norm_rope_kv_write(
+                self,
+                positions,
+                x_fp8,
+                self.qkv_proj.small_m_fp8_weight,
+                forward_batch,
+            )
         if projected is not None:
             q, k, v, o_gate = projected
             kv_written = True
         else:
             qkv_fp8 = (
-                self.qkv_proj.small_m_fp8_weight
+                _stage_fp8_weight(self.qkv_proj)
                 if x_fp8 is not None or prefill_fp8
                 else None
             )
@@ -864,7 +915,7 @@ class MuseSpark1xAttention(nn.Module):
             output = self._fused_o_norm_gate.forward(output, o_gate)
         if skip_o_proj:
             return output
-        o_fp8 = self.o_proj.small_m_fp8_weight if prefill_fp8 else None
+        o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
             output = fp8_prefill_gemm(xq, xs, o_fp8)
@@ -1349,6 +1400,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.post_expert_norm.eps,
                 gain,
                 quantized=quantized,
+                load=self.expert_load_verify,
             )
             if skip_post_expert_proj:
                 return output
@@ -1585,6 +1637,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.post_expert_norm.eps,
                 gain,
                 quantized=quantized,
+                load=self.expert_load_verify,
             )
         if self.nvfp4_checkpoint:
             return self.experts(
@@ -1792,8 +1845,17 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 x_fp8=ffn_input_fp8,
             )
             ffn_boundary._ensure_cached_weights(torch.bfloat16)
-            if _TLX_BOUNDARY_NORM and unpool_gemm_norm_residual_tlx_supported(
-                expert_output, self.mlp.post_expert_proj.weight
+            stream_cfg = (
+                stream_launch(8192, 4096, expert_output.shape[0])
+                if _stream_unpool_rows(expert_output.shape[0])
+                else None
+            )
+            if (
+                stream_cfg is None
+                and _TLX_BOUNDARY_NORM
+                and unpool_gemm_norm_residual_tlx_supported(
+                    expert_output, self.mlp.post_expert_proj.weight
+                )
             ):
                 next_attn_input, stream = unpool_gemm_norm_residual_tlx(
                     expert_output,
@@ -1823,6 +1885,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 split_k=4,
                 pre_bf16=pre_norm_dtype is torch.bfloat16,
                 num_warps=16,
+                stream_cfg=stream_cfg,
             )
             return stream, next_attn_input, None
         ffn_output = (
@@ -1850,7 +1913,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_output.shape[0] <= _FP8_MAX_ROWS
+                    and self._verify_qkv_fp8_rows(ffn_output.shape[0])
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()
@@ -1879,6 +1942,17 @@ class MuseSpark1xDecoderLayer(nn.Module):
     def self_attn_input_norm(self, stream: torch.Tensor) -> torch.Tensor:
         return self.self_attn.pre_attn_norm(stream).to(torch.bfloat16)
 
+    def _verify_qkv_fp8_rows(self, rows: int) -> bool:
+        """Decode / verify widths at which the FFN boundary writes the per-row FP8 copy of the next attention
+        input: up to 128 rows, and up to SGLANG_ROCM_MUSE_DENSE_FP8_MAX_ROWS where the next layer's QKV
+        projection (this layer's shape) has an FP8 launch for the row count."""
+        return 0 < rows <= _FP8_MAX_ROWS or (
+            rows <= _FP8_QKV_MAX_ROWS
+            and fp8_gemm_serves(
+                rows, getattr(self.self_attn.qkv_proj, "small_m_fp8_weight", None)
+            )
+        )
+
     def _pooler_fp8_weight(self):
         proj = self.mlp.pre_expert_proj
         return None if proj is None else proj.small_m_fp8_weight
@@ -1894,14 +1968,15 @@ class MuseSpark1xDecoderLayer(nn.Module):
     def _can_fuse_unpool_boundary(
         self, x: torch.Tensor, boundary: FusedPostNormResidualPreNorm | None
     ) -> bool:
-        """Unpooler + FFN boundary fusion: MoE layers at up to 16 rows (replicated unpooler, any TP)."""
+        """Unpooler + FFN boundary fusion: MoE layers at up to 16 rows, or at the weight-streaming unpooler's rows
+        (replicated unpooler, any TP)."""
         if not self.is_moe_layer or boundary is None:
             return False
         proj = self.mlp.post_expert_proj
         return (
             proj is not None
             and proj.bias is None
-            and 0 < x.shape[0] <= 16
+            and (0 < x.shape[0] <= 16 or _stream_unpool_rows(x.shape[0]))
             and x.dtype == torch.bfloat16
             and x.shape[1] == 8192
             and x.is_contiguous()
@@ -2617,6 +2692,31 @@ class MuseSparkTextForCausalLM(nn.Module):
             keep_native = bool(experts) and _a4w4_keeps_native(experts)
             for module in experts:
                 mxfp4_moe.prepare_a4w4_weights(module, keep_native=keep_native)
+            if _GFX950_EXPERT_PLACEMENT:
+                placed = [
+                    moe
+                    for moe in moe_layers
+                    if moe.mxfp4_checkpoint
+                    and moe.ep_size > 1
+                    and moe.tp_size == moe.ep_size
+                ]
+                for moe in placed:
+                    moe.expert_load = torch.zeros(
+                        moe.num_experts,
+                        dtype=torch.int32,
+                        device=moe.expert_bias.device,
+                    )
+                    moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                if placed:
+                    self.expert_placement = ExpertPlacement(
+                        placed,
+                        verify_blocks=True,
+                        min_verify_rows=envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS.get(),
+                    )
+                    logger.info(
+                        "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
+                        len(placed),
+                    )
         if _DENSE_TILED:
             for moe in moe_layers:
                 for proj in (moe.pre_expert_proj, moe.post_expert_proj):
@@ -2630,6 +2730,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
+                if get_parallel().pp_size > 1 and _PREFILL_FP8_PRESHUFFLE:
+                    # The pooler's copy can be the joint router / pooler kernel's, which stays as it is.
+                    for proj in (moe.pre_expert_proj, moe.post_expert_proj):
+                        if proj is not None and proj.small_m_fp8_weight is not None:
+                            proj.small_m_fp8_weight = preshuffle_weight(
+                                proj.small_m_fp8_weight
+                            )
         for layer in self.model.layers:
             for residual in (
                 layer.post_attention_residual_gate,
