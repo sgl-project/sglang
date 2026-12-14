@@ -64,6 +64,7 @@ _TRITON_KERNELS = [
     ("cache_move", "copy_all_layer_kv_cache_tiled"),
     ("mla_buffer", "set_mla_kv_buffer_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
+    ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
