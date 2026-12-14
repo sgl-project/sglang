@@ -39,7 +39,9 @@ def build_rows(requests, ratio):
     )
 
 
-def make_inputs(heads, requests, ratio, seed):
+def make_inputs(heads, requests, ratio, seed, skew_bank=False):
+    """`skew_bank`: the keys of one math warp's lanes (key % 128 < 32) score 4x, so the top of a row lands in one
+    bank of the slab."""
     from deep_gemm.utils.math import per_token_cast_to_fp4
 
     torch.manual_seed(seed)
@@ -47,6 +49,8 @@ def make_inputs(heads, requests, ratio, seed):
     rows = ks.shape[0]
     q = torch.randn(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn((num_kv + 3) // 4 * 4, 128, device="cuda", dtype=torch.bfloat16)
+    if skew_bank:
+        kv[torch.arange(kv.shape[0], device="cuda") % 128 < 32] *= 4
     weights = torch.randn(rows, heads, device="cuda", dtype=torch.bfloat16)
     q_fp4, q_sf = per_token_cast_to_fp4(
         q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
@@ -81,25 +85,32 @@ def reference_logits(inp):
     ).float()
 
 
-@pytest.mark.parametrize(
-    "heads,topk,ratio,requests",
-    [
-        (64, 1024, 4, [(65536, 256)]),
-        (64, 1024, 4, [(262144, 96), (65536, 96), (16384, 64)]),
-        (32, 512, 2, [(65536, 256)]),
-        (32, 512, 1, [(131072, 128), (40960, 128)]),
-        # long rows: 512K and 1M keys take the 129- and 257-key sample strides
-        (32, 512, 2, [(1048576, 128)]),
-        (32, 512, 1, [(1048576, 64)]),
-        # rows that see at most topk keys produce every key
-        (64, 1024, 4, [(4096, 128)]),
-        # 32-head dense blocks (every row <= 6144 keys) with distinct row lengths and a request boundary inside a
-        # block: each row keeps its own count (nvcc 13.0 miscompiled a lane select there; odd rows got a neighbour's)
-        (32, 512, 1, [(3000, 66), (40, 7)]),
-    ],
-)
-def test_fp4_indexer_candidates(heads, topk, ratio, requests):
-    inp = make_inputs(heads, requests, ratio, seed=heads + ratio)
+def candidates(out):
+    """(mask, bf16 scores as fp32, indices) of the slab entries holding candidates, whatever the row's layout: layout
+    0 the first min(count, cap) positions; banked rows the banks' first meta[b] entries (bank b at
+    b * meta[9], meta[10] banks), packed rows (layout 1) as {score << 16 | index} in the index slab."""
+    pos = torch.arange(FP4_INDEXER_CAP, device="cuda")[None, :]
+    mask = pos < out.counts.to(torch.int64).clamp_max(FP4_INDEXER_CAP)[:, None]
+    scores, indices = out.scores.float(), out.indices
+    banked = (out.layout != 0)[:, None]
+    packed = (out.layout == 1)[:, None]
+    # meta is written on banked rows only
+    meta = torch.where(
+        banked, out.meta.to(torch.int64), torch.ones_like(out.meta, dtype=torch.int64)
+    )
+    bank_cap, banks = meta[:, 9:10], meta[:, 10:11]
+    bank = (pos // bank_cap).clamp(0, 7).expand(meta.shape[0], -1)
+    in_bank = (bank < banks) & (pos % bank_cap < meta[:, :8].gather(1, bank))
+    mask = torch.where(banked, in_bank, mask)
+    unpacked = (
+        (indices.to(torch.int64) & 0xFFFF0000).to(torch.int32).view(torch.float32)
+    )
+    scores = torch.where(packed, unpacked, scores)
+    indices = torch.where(packed, indices & 0xFFFF, indices)
+    return mask, scores, indices
+
+
+def check_candidates(inp, topk):
     run = lambda: fp4_indexer_candidates(
         inp["q_fp4"],
         inp["q_sf"],
@@ -114,9 +125,12 @@ def test_fp4_indexer_candidates(heads, topk, ratio, requests):
     torch.cuda.synchronize()
     lens = (inp["ke"] - inp["ks"]).to(torch.int64)
     count = out.counts.to(torch.int64)
-    kept = count.clamp_max(FP4_INDEXER_CAP)
-    sel = torch.arange(FP4_INDEXER_CAP, device="cuda")[None, :] < kept[:, None]
+    sel, scores, indices = candidates(out)
+    sel_again, scores_again, indices_again = candidates(again)
     assert int(out.overflow.sum()) == 0
+    assert torch.equal(sel.sum(1), count.clamp_max(FP4_INDEXER_CAP)), (
+        "slab entries != counts"
+    )
     # the candidate set is deterministic (its order within the slab is not)
     assert torch.equal(out.counts, again.counts) and torch.equal(
         out.thresholds, again.thresholds
@@ -124,14 +138,14 @@ def test_fp4_indexer_candidates(heads, topk, ratio, requests):
     # T = -inf rows hold every key in key order: the index of slot s is s (not stored)
     ident = (out.thresholds == float("-inf"))[:, None]
     slot = torch.arange(FP4_INDEXER_CAP, device="cuda", dtype=torch.int32)[None, :]
-    out_indices = torch.where(ident, slot, out.indices)
-    again_indices = torch.where(ident, slot, again.indices)
-    for a, b in (
-        (out.scores.float(), again.scores.float()),
-        (out_indices, again_indices),
+    out_indices = torch.where(ident, slot, indices)
+    again_indices = torch.where(ident, slot, indices_again)
+    for a, b, ma, mb in (
+        (scores, scores_again, sel, sel_again),
+        (out_indices, again_indices, sel, sel_again),
     ):
-        va = torch.where(sel, a, torch.zeros_like(a)).sort(dim=1).values
-        vb = torch.where(sel, b, torch.zeros_like(b)).sort(dim=1).values
+        va = torch.where(ma, a, torch.zeros_like(a)).sort(dim=1).values
+        vb = torch.where(mb, b, torch.zeros_like(b)).sort(dim=1).values
         assert torch.equal(va, vb)
     logits = reference_logits(inp)
     col = torch.arange(logits.shape[1], device="cuda")
@@ -141,7 +155,7 @@ def test_fp4_indexer_candidates(heads, topk, ratio, requests):
     assert torch.equal((valid & (logits >= thr[:, None])).sum(1), count)
     idx = out_indices.to(torch.int64).clamp(0, logits.shape[1] - 1)
     diff = torch.where(
-        sel, logits.gather(1, idx) - out.scores.float(), torch.zeros_like(logits[:, :1])
+        sel, logits.gather(1, idx) - scores, torch.zeros_like(logits[:, :1])
     )
     assert float(diff.abs().max()) == 0.0
     assert not bool(
@@ -157,6 +171,58 @@ def test_fp4_indexer_candidates(heads, topk, ratio, requests):
     assert not bool(((thr > kth) & (lens > k)).any())
     short = lens <= topk
     assert torch.equal(count[short], lens[short])
+
+
+@pytest.mark.parametrize(
+    "heads,topk,ratio,requests",
+    [
+        (64, 1024, 4, [(65536, 256)]),
+        (64, 1024, 4, [(262144, 96), (65536, 96), (16384, 64)]),
+        (32, 512, 2, [(65536, 256)]),
+        (32, 512, 1, [(131072, 128), (40960, 128)]),
+        # long rows: 512K and 1M keys take the 129- and 257-key sample strides
+        (32, 512, 2, [(1048576, 128)]),
+        (32, 512, 1, [(1048576, 64)]),
+        # rows that see at most topk keys produce every key
+        (64, 1024, 4, [(4096, 128)]),
+        # 32-head dense blocks (every row <= 6144 keys) with distinct row lengths and a request boundary inside a
+        # block: each row keeps its own count (nvcc 13.0 miscompiled a lane select there; odd rows got a neighbour's)
+        (32, 512, 1, [(3000, 66), (40, 7)]),
+        (64, 1024, 1, [(3000, 66), (40, 7)]),
+    ],
+)
+def test_fp4_indexer_candidates(heads, topk, ratio, requests):
+    check_candidates(make_inputs(heads, requests, ratio, seed=heads + ratio), topk)
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("rows", [64, 4096])
+def test_fp4_indexer_bank_overflow(heads, rows):
+    """A row whose candidates crowd one bank past its capacity is flagged overflow, and its slab keeps a valid subset
+    (in range, no duplicates, the reference's own scores, all >= T), with few blocks (split mode, 8 banks) and many."""
+    inp = make_inputs(heads, [(65536, rows)], 1, seed=7, skew_bank=True)
+    out = fp4_indexer_candidates(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        inp["ks"],
+        inp["ke"],
+        2048,
+    )
+    torch.cuda.synchronize()
+    assert bool(out.overflow.bool().any()), "no row flagged overflow"
+    lens = (inp["ke"] - inp["ks"]).to(torch.int64)
+    sel, scores, indices = candidates(out)
+    assert not bool((sel & ((indices < 0) | (indices >= lens[:, None]))).any())
+    srt = torch.where(sel, indices, torch.full_like(indices, -1)).sort(dim=1).values
+    assert not bool(((srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)).any())
+    logits = reference_logits(inp)
+    idx = indices.to(torch.int64).clamp(0, logits.shape[1] - 1)
+    diff = torch.where(sel, logits.gather(1, idx) - scores, torch.zeros_like(scores))
+    assert float(diff.abs().max()) == 0.0
+    assert bool((~sel | (scores >= out.thresholds[:, None])).all())
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,25 @@
-// fp4 (MX e2m1) DSA prefill indexer with sampled-threshold candidate filtering (SM100).
+// FP4 (MX e2m1) DSA prefill indexer with sampled-threshold candidate filtering, 32 or 64 heads (SM100).
 //
-// The scoring core follows DeepGEMM's `sm100_mqa_logits` MX path: a 256-key KV tile is the A operand of two
-// M128 x N128 x K64 `kind::mxf4` MMAs per math warpgroup (B = the block's `BLOCK_Q x heads` Q rows), the
-// accumulator lives in TMEM, every math thread owns one key of the tile and reduces the heads in registers.
-// Instead of writing logits, each row sets a threshold T_r from a strided sample of its own scores and only the
-// (score, key) pairs at or above T_r reach a per-row global slab; blocks of short rows store every score instead.
+// One CTA per SM runs two independent groups (FlashInfer-style overlap): each group has its own TMA warp, UMMA warp,
+// KV ring, Q ring, TMEM accumulator, sample buffer and histograms, and pulls its own blocks (128 / heads rows: 4 at 32
+// heads, 2 at 64) from a global block counter. Per group, 2 math warpgroups each own half of the block's rows, and a
+// math thread owns one key of a 128-key tile (UMMA M128 x N128 x K128: 128 keys x (rows x heads), e2m1 x e2m1 with
+// MX scales). The score is DeepGEMM's fp8_fp4_mqa_logits arithmetic with bf16 weights: relu of the head logits in
+// bf16, a bf16 FMA chain.
+//
+// Per block: sample tiles (a strided key sample, stride 65 or wider) -> bf16 codes in shared memory + a level-0
+// histogram; the math warps select each row's threshold T (2-level 256-bin select); the main tiles then emit every
+// key with score >= T. Blocks whose rows all see at most kDenseLen keys take T = -inf and write every score in key
+// order (layout 0, no index slab). Other rows emit into 4 banks of kBankCap entries, one per math warp of the
+// warpgroup, each appended at a warp-uniform cursor: packed rows (keys <= kPackedMaxLen, layout 1) store
+// {bf16 score << 16 | key - ks} in the index slab, wide rows (layout 2) the score and the index at the same position
+// of the two slabs. `meta` holds the banks' counts (clipped to kBankCap) for the top-k. A row whose total exceeds the
+// slab or whose fullest bank exceeds kBankCap is flagged overflow: its slab keeps a subset of the candidates.
+//
+// Few blocks (fewer than 4 per SM): one block stream per CTA, each block's main tiles split over both groups
+// (kSplit, 8 banks per row).
+//
+// Roles (640 threads): warps 0-15 math (8 per group), then per group a TMA warp and a UMMA warp.
 #pragma once
 
 #include <sgl_kernel/once.h>
@@ -29,10 +44,11 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <type_traits>
+#include <utility>
 
 namespace sglang {
 
-namespace device::ptx {
+namespace device::fp4_indexer {
 
 template <uint32_t kNumRegs>
 SGL_DEVICE void setmaxnreg_inc() {
@@ -42,8 +58,12 @@ template <uint32_t kNumRegs>
 SGL_DEVICE void setmaxnreg_dec() {
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(kNumRegs));
 }
+SGL_DEVICE bf16x2_t cvt_relu_bf16x2_f32(float2 v) {
+  bf16x2_t packed;
+  asm volatile("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(*reinterpret_cast<uint32_t*>(&packed)) : "f"(v.y), "f"(v.x));
+  return packed;
+}
 
-// Predicated stores keep an emission branch-free.
 SGL_DEVICE void st_global_if(bool pred, void* addr, uint32_t value) {
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %0, 0;\n\t@p st.global.u32 [%1], %2;\n\t}" ::"r"(
                    static_cast<uint32_t>(pred)),
@@ -58,186 +78,143 @@ SGL_DEVICE void st_global_u16_if(bool pred, void* addr, uint32_t value) {
                "h"(static_cast<uint16_t>(value))
                : "memory");
 }
-// Bit position of the most significant set bit, 0xffffffff for 0.
-SGL_DEVICE uint32_t bfind(uint32_t x) {
-  uint32_t r;
-  asm("bfind.u32 %0, %1;" : "=r"(r) : "r"(x));
-  return r;
+// a value ptxas cannot rematerialize (a shuffle from my own lane): keeps per-block constants in registers
+SGL_DEVICE uint32_t opaque(uint32_t x, uint32_t lane) {
+  return __shfl_sync(0xffffffffu, x, lane);
 }
-// `cvt.rn.relu.bf16x2.f32`: (v.x, v.y) clamped at 0 into the (low, high) halves.
-SGL_DEVICE bf16x2_t cvt_relu_bf16x2_f32(float2 v) {
-  bf16x2_t packed;
-  asm volatile("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(*reinterpret_cast<uint32_t*>(&packed)) : "f"(v.y), "f"(v.x));
-  return packed;
+template <typename T>
+SGL_DEVICE T* opaque_ptr(T* p, uint32_t lane) {
+  const uint64_t v = reinterpret_cast<uint64_t>(p);
+  return reinterpret_cast<T*>(
+      static_cast<uint64_t>(opaque(static_cast<uint32_t>(v), lane)) |
+      static_cast<uint64_t>(opaque(static_cast<uint32_t>(v >> 32), lane)) << 32);
+}
+SGL_DEVICE uint32_t lanemask_lt() {
+  uint32_t m;
+  asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
+  return m;
 }
 
-}  // namespace device::ptx
+}  // namespace device::fp4_indexer
 
 struct Fp4IndexerParams {
-  CUtensorMap tmap_q;        // q_fp4 as [rows * heads, 64] u8, 64 B swizzle, 128 rows per box
-  CUtensorMap tmap_q_sf;     // q_sf as [rows, heads] i32, BLOCK_Q rows per box
-  CUtensorMap tmap_weights;  // weights as [rows, heads] bf16, BLOCK_Q rows per box
-  CUtensorMap tmap_kv;       // kv_fp4 as [keys, 64] u8, 64 B swizzle, 256 rows per box
-  CUtensorMap tmap_sf_kv;    // kv_sf as [1, keys] i32, 256 keys per box
-  // threshold samples: kv_fp4 as [keys / S, S, 64] (key = row * S + phase), 256 rows of one phase per box, for each
-  // odd sample stride S (see sample_stride)
-  CUtensorMap tmap_kv_strided[6];
-  const int8_t* __restrict__ q_fp4;     // [rows, heads, 64] packed e2m1
-  const int32_t* __restrict__ q_sf;     // [rows, heads] four ue8m0 bytes per (row, head)
-  const int8_t* __restrict__ kv_fp4;    // [keys, 64] packed e2m1
-  const int32_t* __restrict__ kv_sf;    // [keys] four ue8m0 bytes per key
-  const void* __restrict__ weights;     // [rows, heads] bf16
-  const int32_t* __restrict__ ks;       // [rows] first key of the row
-  const int32_t* __restrict__ ke;       // [rows] one past the last key
-  void* __restrict__ cand_scores;       // [rows, kCap] bf16
-  int32_t* __restrict__ cand_indices;   // [rows, kCap] key - ks[row]
-  int32_t* __restrict__ cand_count;     // [rows] keys at or above T (may exceed kCap)
-  int32_t* __restrict__ cand_overflow;  // [rows] 1 when count > kCap
-  float* __restrict__ row_thresholds;   // [rows] T_r
-  int32_t* __restrict__ row_samples;    // [rows] samples S_r the threshold was taken from
+  CUtensorMap tmap_q;              // q_fp4 as [rows * heads, 64] u8, 64 B swizzle, 128 rows per box
+  CUtensorMap tmap_weights;        // weights as [rows, heads] bf16, 4 rows per box
+  CUtensorMap tmap_kv;             // kv_fp4 as [keys, 64] u8, 64 B swizzle, 128 rows per box
+  CUtensorMap tmap_kv_strided[5];  // kv_fp4 as [keys / S, S, 64] per sample stride S, 128 rows of one phase per box
+  const int32_t* __restrict__ q_sf;
+  const int32_t* __restrict__ kv_sf;
+  const int32_t* __restrict__ ks;
+  const int32_t* __restrict__ ke;
+  int32_t* __restrict__ cand_count;
+  int32_t* __restrict__ cand_overflow;
+  uint16_t* __restrict__ cand_scores;  // [rows, kCap] bf16 bits
+  int32_t* __restrict__ cand_indices;  // [rows, kCap]
+  int32_t* __restrict__ cand_layout;   // [rows] 0 key order (T = -inf dense), 1 banked packed, 2 banked wide
+  int32_t* __restrict__ cand_meta;     // [rows, 16]: bank counts 0..7, spill 8 (0), bank cap 9, banks 10
+  float* __restrict__ row_thresholds;
+  int32_t* __restrict__ row_samples;
   uint32_t num_rows;
   uint32_t num_kv;
-  uint32_t sample_limit[6];  // keys < limit[m] = (num_kv / S_m) * S_m are reachable through tmap_kv_strided[m]
+  uint32_t sample_limit[5];
   uint32_t topk;
-  // the dynamic block counter: zero before the first launch, every launch leaves it zero (one per stream: launches
-  // sharing it must not overlap)
-  uint32_t* __restrict__ sched;
+  uint32_t* __restrict__ sched;  // the block counter (zero between launches)
+  // Always 0, but a kernel parameter: the compiler cannot fold it. The interior tiles AND it into the last bf16 pack
+  // to start the FMA chains, so every pack of a tile issues before the first FMA (ptxas reorders inside an
+  // instruction stream and ignores source order; only this data dependency pins the pack-first schedule).
+  uint32_t zero;
 };
 
 namespace device::fp4_indexer {
 
-// Scores are DeepGEMM's bf16 head reduce (bf16 weights) and the slab holds them as bf16 (the model selects in bf16):
-// the threshold is exactly the j'-th largest bf16 sample and the candidate test is on the bf16 value.
-// The math warps only reduce and stage every (row, key) bf16 score in a ring of kDrainSlots tile slots; two select
-// warps take the thresholds from the staged sample tiles and two drain warps filter the staged main tiles into the
-// slab (half of the rows each). The sample tiles stay in their slots until the thresholds are known. A dense block
-// stores only the scores, in key order (a T = -inf row's index of slot s is s).
-// kNumHeads    Index heads (32 or 64); BLOCK_Q = 128 / kNumHeads query rows per CTA block.
-// kNumKVStages KV ring depth (16 KB fp4 + 1 KB scales per stage).
-// kDrainSlots  Staging-ring depth in 256-key tiles (BLOCK_Q x 512 B each).
-template <uint32_t kNumHeads, uint32_t kNumKVStages, uint32_t kDrainSlots>
+// kSplit few blocks: both groups of a CTA work on the same block stream; group 0's load warp takes the blocks and
+//        publishes them to both groups' schedule rings, each group scans one half of the block's main tiles (both run
+//        the block's sample tiles and select, which are identical), and the rows use 8 banks (group g: 4g..4g+3).
+template <uint32_t kNumHeads_, bool kSplit>
 struct Fp4IndexerImpl {
-  static constexpr uint32_t BLOCK_Q = 128 / kNumHeads;
-  static_assert(kNumHeads == 32 || kNumHeads == 64);
-  static constexpr uint32_t kMathUnroll = 2;  // math tile loop (as DeepGEMM's)
-  // Main tiles [0, kMaskStart) of a block are filtered by the drains from the staged scores; from tile kMaskStart
-  // on the math warps compute the hit masks (they wait for the block's thresholds there, once). The select warps
-  // take the thresholds while the math warps reduce those tiles. Measured: 4 at 32 heads, 8 at 64 heads.
-  static constexpr uint32_t kMaskStart = kNumHeads == 64 ? 8 : 4;
-  static constexpr uint32_t kDrainPass = 4;    // main tiles per drain pass
-  static constexpr uint32_t kRoundUnroll = 2;  // drain store rounds per loop iteration
-  // Most 256-key sample tiles per block (S <= 256 * kSampleTilesMax samples per row); the ring keeps 8 more slots.
-  static constexpr uint32_t kSampleTilesMax = std::min(kDrainSlots - 8, 32u);
-  static_assert(kDrainSlots > 8 && kSampleTilesMax + kMaskStart <= kDrainSlots, "samples and the unmasked tiles fit");
-  static constexpr uint32_t kHeadDim = 128;
-  static constexpr uint32_t kKeyBytes = kHeadDim / 2;  // packed e2m1
-  static constexpr uint32_t kNumWG = 2;                // math warpgroups
+  static_assert(kNumHeads_ == 32 || kNumHeads_ == 64);
+  static constexpr uint32_t kNumGroups = 2, kNumKVStages = 4;
+  // 128 B columns per block (rows x heads), split over the group's 2 math warpgroups
+  static constexpr uint32_t kNumHeads = kNumHeads_, BLOCK_Q = 128 / kNumHeads, kRowsPerWG = BLOCK_Q / 2;
+  static constexpr uint32_t kHeadDim = 128, kKeyBytes = 64;
   static constexpr uint32_t UMMA_M = 128, UMMA_N = 128;
-  static constexpr uint32_t kTileKeys = UMMA_M * kNumWG;  // one tile = one UMMA_M part per math warpgroup
+  static constexpr uint32_t kTileKeys = UMMA_M;
   static constexpr uint32_t kTileBytes = kTileKeys * kKeyBytes;
   static constexpr uint32_t kQBytes = UMMA_N * kKeyBytes;
-  static constexpr uint32_t kNumQStages = 3;
-  // 3 accumulator stages: one per math warpgroup and one of lookahead
-  static constexpr uint32_t kNumTmemStages = 3;
+  static constexpr uint32_t kNumQStages = 2;
   static constexpr uint32_t kCap = 12288;
-  // Spans up to this many keys sample every 33rd key, longer ones the stride that fills kSampleTilesMax tiles.
-  static constexpr uint32_t kShortSampleSpan = 49152;
-  // Blocks whose rows are all at most this long skip the sample and the drain and store every score: measured
-  // faster end to end up to ~6K keys, slower from ~8K on (the top-k then reads every key instead of ~2.5 topk).
   static constexpr uint32_t kDenseLen = 6144;
-  static_assert(kDenseLen <= kCap);
-  static constexpr uint32_t kNumMathWarps = 4 * kNumWG, kNumMathThreads = 128 * kNumWG;
-  // Warp group 2: load, MMA, scale warps and a register donor; warp group 3: two drains (warps 0 and 3, on
-  // sub-partitions 0 and 3) and two select warps (warps 1 and 2) that take the thresholds from the staged sample tiles
-  // as soon as they land, so neither the math warps nor the drains wait for the other's backlog. A drain and a select
-  // warp own the same half of the block's rows.
-  static constexpr uint32_t kNumDrainWarps = 2;
-  static constexpr uint32_t kNumSelectWarps = 2;
-  static_assert(kNumSelectWarps == kNumDrainWarps, "a select warp owns a drain warp's rows");
-  static constexpr uint32_t kNumThreads = kNumMathThreads + 256;
-  // 65536 registers = 256 math threads x kMathRegs + 128 x kLowRegs (warp group 2, which needs <= 32) + 128 x
-  // kSpecRegs (warp group 3: the drains' store loops rematerialise their addresses below ~72)
-  static constexpr uint32_t kMathRegs = 200, kLowRegs = 40, kSpecRegs = 72;
-  static_assert(kNumMathThreads * kMathRegs + 128 * (kLowRegs + kSpecRegs) == 65536);
-  // TMEM columns: the accumulator stages, the Q scales (4 per Q stage), the KV scales (4 per tile half and KV
-  // stage, so the KV stage's empty barrier also frees them).
-  static constexpr uint32_t kSfKvStageCols = 4 * kNumWG;
-  static constexpr uint32_t kSfQCol = kNumTmemStages * UMMA_N;
-  static constexpr uint32_t kSfKvCol = kSfQCol + kNumQStages * 4;
-  static constexpr uint32_t kNumTmemCols = 512;
-  static_assert(kSfKvCol + kNumKVStages * kSfKvStageCols <= kNumTmemCols);
-  static constexpr uint32_t kNumWeightRegs = kNumHeads / 2;  // bf16x2 pairs
-  // columns per TMEM load: a tile part's UMMA_N columns (BLOCK_Q rows x kNumHeads heads) in UMMA_N / kLoadCols loads
-  static constexpr uint32_t kLoadCols = 16;
+  static constexpr uint32_t kSampleCap = 5120;  // 40 sample tiles of 128 keys
+  static constexpr uint32_t kSampleTilesMax = kSampleCap / kTileKeys;
+  static constexpr uint32_t kMathWarps = 8;  // per group
+  static constexpr uint32_t kMathThreads = kMathWarps * 32;
+  static constexpr uint32_t kNumThreads = 640;
+  static constexpr uint32_t kMathRegs = 104, kLowRegs = 64;
+  static_assert(kNumGroups * kMathThreads * kMathRegs + 128 * kLowRegs == 61440);
+  // TMEM columns per group: accumulator, Q scales (4 per Q stage), KV scales (4 per KV stage)
+  static constexpr uint32_t kSfQCol = UMMA_N;
+  static constexpr uint32_t kSfKvCol = kSfQCol + 4 * kNumQStages;
+  static constexpr uint32_t kGroupCols = 256;
+  static_assert(kSfKvCol + 4 * kNumKVStages <= kGroupCols);
+  static constexpr uint32_t kNumTmemCols = kGroupCols * kNumGroups;
+  static constexpr uint32_t kSchedDepth = 4, kSchedEnd = 0xffffffffu;
+  static constexpr uint32_t kSchedConsumers = kMathWarps + 1;  // + the MMA warp
+  static constexpr uint32_t kLoadCols = 32;                    // TMEM columns per tcgen05.ld in the math warps
+  static constexpr uint32_t kBanks = kSplit ? 8 : 4, kBankCap = kCap / kBanks;
+  static constexpr uint32_t kMetaStride = 16, kPackedMaxLen = 65536;
+  enum class Emit { NONE, KEYORDER, PACKED, WIDE };
   using tcgen05 = device::ptx::TCGen05<1>;
 
-  static constexpr uint32_t kSchedDepth = 4, kSchedEnd = 0xffffffffu;  // the block ring (see take_block)
-  // + the MMA and scale warps
-  static constexpr uint32_t kSchedConsumers = kNumMathWarps + kNumDrainWarps + kNumSelectWarps + 2;
-  enum Barrier { BAR_MATH = 1 };
-
-  struct alignas(16) BlockPlan {            // 16 B aligned: the sched ring copies it with vector accesses
-    uint32_t kv_base;                       // first key the tiles cover (multiple of 4)
-    uint32_t span;                          // keys covered
-    uint32_t num_tiles;                     // 256-key main tiles
-    uint32_t num_samples;                   // sample tiles
-    uint32_t sample_stride, sample_base;    // single-key samples: key of sample i = sample_base + i * sample_stride
-    uint32_t sample_map, sample_limit;      // tensor map index of the stride, keys below the limit are reachable
-    uint32_t start[BLOCK_Q], len[BLOCK_Q];  // len = 0 past the last row
-    bool dense;  // every row is at most kDenseLen keys: the math warps store all its scores, no sample or drain
+  struct alignas(16) BlockPlan {
+    uint32_t kv_base, span, num_tiles, num_samples;  // num_samples: 128-key sample tiles
+    uint32_t sample_stride, sample_base, sample_map, sample_limit;
+    uint32_t start[BLOCK_Q], len[BLOCK_Q];
+    bool dense;
   };
 
-  struct Smem {
+  struct GroupSmem {
     alignas(1024) uint8_t kv[kNumKVStages][kTileBytes];
     alignas(1024) uint8_t q[kNumQStages][kQBytes];
-    alignas(128) uint32_t sf_kv[kNumKVStages][kTileKeys];
+    alignas(128) uint32_t sf_kv[kNumKVStages][kTileKeys];  // UTCCP layout (transposed on load)
     alignas(128) uint32_t sf_q[kNumQStages][UMMA_N];
-    alignas(16) bf16x2_t weights[kNumQStages][BLOCK_Q * kNumWeightRegs];  // head pairs
-    // per sampled-block parity: [0] high byte of the sample codes (the math warps), [1] low byte of the pivot bin
-    // (the select warps)
-    alignas(16) uint32_t hist[2][2][BLOCK_Q][256];
-    alignas(16) uint16_t drain_stage[kDrainSlots][BLOCK_Q][kTileKeys];  // bf16 score bits
-    // per slot and math warp: the warp's 32-key hit masks of every row (main tiles >= kMaskStart of a block)
-    alignas(16) uint32_t drain_mask[kDrainSlots][kNumMathWarps][BLOCK_Q];
-    uint64_t drain_full[kDrainSlots], drain_empty[kDrainSlots];
-    alignas(16) float thr_vals[2][BLOCK_Q];  // the thresholds of the sampled block with ordinal parity p
-    uint64_t thr_full[2];                    // the select warps published thr_vals[p]
-    uint64_t thr_empty[2];                   // the drains read thr_vals[p]
-    // the math warps started sampled block p: the select warps skip the main tiles' slots, so they wait for the math
-    // warps' block before waiting on its sample slots (a parity wait more than one phase ahead would pass at once)
-    uint64_t blk_start[2];
-    uint32_t sched_ids[kSchedDepth];     // the CTA's k-th block (kSchedEnd past the last)
-    BlockPlan sched_plans[kSchedDepth];  // and its plan, computed once by the load warp
+    alignas(16) bf16x2_t weights[kNumQStages][BLOCK_Q * kNumHeads / 2];
+    alignas(16) uint16_t samp[BLOCK_Q][kSampleCap];  // bf16 bits of the sample scores
+    alignas(16) uint32_t hist[2][BLOCK_Q][256];
+    float thr[BLOCK_Q];
+    uint32_t cnt[2][BLOCK_Q];
+    uint32_t fullest[2][BLOCK_Q];  // the rows' fullest bank
+    uint32_t sched_ids[kSchedDepth];
+    BlockPlan sched_plans[kSchedDepth];
     uint64_t sched_full[kSchedDepth], sched_empty[kSchedDepth];
-    // full_*_data: the operands landed in smem; full_*: their scales also sit in TMEM (the MMA warp's condition);
-    // empty_q: the MMAs of the Q stage completed (its smem and TMEM scale columns are free) and the math warps read
-    // its weights
-    uint64_t full_q_data[kNumQStages], full_q[kNumQStages], empty_q[kNumQStages];
-    uint64_t full_kv_data[kNumKVStages], full_kv[kNumKVStages], empty_kv[kNumKVStages];
-    uint64_t full_tmem[kNumTmemStages], empty_tmem[kNumTmemStages];
+    uint64_t full_q[kNumQStages], empty_q[kNumQStages];
+    uint64_t full_kv[kNumKVStages], empty_kv[kNumKVStages];
+    uint64_t full_tmem, empty_tmem;
+  };
+  struct Smem {
+    GroupSmem g[kNumGroups];
     uint32_t tmem_base;
   };
   static constexpr uint32_t kSmemBytes = sizeof(Smem);
-  static_assert(kSmemBytes <= 232448, "shared memory exceeds the 227 KB opt-in limit");
+  static_assert(kSmemBytes + 1024 <= 233472);
 
   template <uint32_t kNumStages>
   struct Ring {
     uint32_t stage = 0, phase = 0;
-    SGL_DEVICE void advance(uint32_t step = 1) {
-      stage += step;
-      if (stage >= kNumStages) {
-        stage -= kNumStages;
-        phase ^= 1u;
-      }
-    }
-    // Any number of steps (the select warps skip a block's main tiles).
-    SGL_DEVICE void advance_far(uint32_t step) {
-      stage += step;
-      phase ^= (stage / kNumStages) & 1u;
-      stage %= kNumStages;
+    SGL_DEVICE void advance() {
+      if (++stage == kNumStages) stage = 0, phase ^= 1u;
     }
   };
 
+  // sample strides (odd), the narrowest one whose sample of the block's span fits kSampleCap
+  static constexpr uint32_t kNumSampleStrides = 5;
+  static constexpr uint32_t sample_stride(uint32_t m) {
+    return m == 0 ? 65u : m == 1 ? 101u : m == 2 ? 129u : m == 3 ? 193u : 257u;
+  }
+  SGL_DEVICE static uint32_t sample_key(const BlockPlan& plan, uint32_t i) {
+    return plan.sample_base + i * plan.sample_stride;
+  }
+
+  // The block's plan: its key range in 128-key tiles and its sample (stride, base, at most kSampleCap samples).
   SGL_DEVICE static BlockPlan make_block_plan(const Fp4IndexerParams& p, uint32_t block_idx) {
     BlockPlan plan;
     uint32_t lo = 0xffffffffu, hi = 0, max_len = 0;
@@ -265,92 +242,86 @@ struct Fp4IndexerImpl {
     plan.sample_limit = 0;
     plan.dense = max_len <= kDenseLen;
     if (!plan.dense) {
-      // Single keys on an odd stride (top keys sit in runs: an 8-key block lands in one or misses it, which makes
-      // the threshold noisy): every 33rd key up to kShortSampleSpan keys, else the smallest stride that keeps the
-      // sample within kSampleTilesMax tiles; a per-block phase keeps the grid off any fixed alignment of the keys.
       uint32_t m = 0;
-      if (plan.span > kShortSampleSpan) {
-        m = 1;
-        while (m < 5 && div_ceil(plan.span, sample_stride(m)) > kSampleTilesMax * kTileKeys)
-          ++m;
+      while (m + 1 < kNumSampleStrides && div_ceil(plan.span, sample_stride(m)) > kSampleCap) {
+        ++m;
       }
       plan.sample_stride = sample_stride(m);
       plan.sample_map = m;
       plan.sample_limit = p.sample_limit[m];
       plan.sample_base = plan.kv_base + ((block_idx * 2654435761u) >> 8) % plan.sample_stride;
       const uint32_t n = plan.sample_base < hi ? div_ceil(hi - plan.sample_base, plan.sample_stride) : 1u;
+      // samples past n lie past every row: ceil(n / 128) tiles hold the sample set
       plan.num_samples = min(div_ceil(n, kTileKeys), kSampleTilesMax);
     }
     return plan;
   }
 
-  // Blocks are scheduled dynamically: the load warp takes the next block index from a global counter (longest
-  // blocks first: the counter walks the blocks backwards unless the first block is the longer end), publishes it and
-  // its plan in a small smem ring, and every other warp reads the same sequence from there.
-
-  // The CTA's k-th block, published by the load warp (no release: the load warp's own reads).
-  SGL_DEVICE static uint32_t sched_peek(Smem& smem, uint32_t k) {
-    ptx::mbar_wait_parity_suspend(&smem.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
-    return smem.sched_ids[k % kSchedDepth];
+  SGL_DEVICE static uint32_t sched_peek(GroupSmem& gs, uint32_t k) {
+    ptx::mbar_wait_parity_suspend(&gs.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
+    return gs.sched_ids[k % kSchedDepth];
   }
-
-  // A consumer warp's k-th block and its plan: the k-th published entry, released after the read.
-  SGL_DEVICE static uint32_t take_block(Smem& smem, uint32_t k, uint32_t lane_id, BlockPlan& plan) {
-    const uint32_t b = sched_peek(smem, k);
-    if (b != kSchedEnd) plan = smem.sched_plans[k % kSchedDepth];
+  SGL_DEVICE static uint32_t take_block(GroupSmem& gs, uint32_t k, uint32_t lane_id, BlockPlan& plan) {
+    const uint32_t b = sched_peek(gs, k);
+    if (b != kSchedEnd) plan = gs.sched_plans[k % kSchedDepth];
     __syncwarp();
-    if (lane_id == 0) ptx::mbar_arrive(&smem.sched_empty[k % kSchedDepth]);
+    if (lane_id == 0) ptx::mbar_arrive(&gs.sched_empty[k % kSchedDepth]);
     return b;
   }
 
-  // Block source of the load warp: entry 0 is the CTA's own block (blockIdx.x), entry j > 0 the block of the counter
-  // value taken when it is published (the counter hands out blocks from gridDim.x on; taking ahead would let a CTA
-  // hold several of the longest blocks).
   struct BlockProducer {
     uint32_t* sched = nullptr;
-    uint32_t published = 0;
+    uint32_t published = 0, unit = 0, num_units = 0;
     bool forward = false, ended = false;
-    SGL_DEVICE void init(const Fp4IndexerParams& params, uint32_t num_blocks) {
+    GroupSmem* peer = nullptr;
+    SGL_DEVICE void init(const Fp4IndexerParams& params, uint32_t num_blocks, uint32_t u, uint32_t nu) {
       sched = params.sched;
-      // longest blocks first: rows get longer towards the end of a request unless the first block is the longer end
+      unit = u;
+      num_units = nu;
       forward = make_block_plan(params, 0).num_tiles > make_block_plan(params, num_blocks - 1).num_tiles;
     }
-    // The block of schedule position i.
     SGL_DEVICE uint32_t block_at(uint32_t i, uint32_t num_blocks) const {
       return forward ? i : num_blocks - 1 - i;
     }
-    // Publishes entries up to j (one per call after the first).
     SGL_DEVICE void
-    publish_to(const Fp4IndexerParams& params, Smem& smem, uint32_t j, uint32_t lane_id, uint32_t num_blocks) {
+    publish_to(const Fp4IndexerParams& params, GroupSmem& gs, uint32_t j, uint32_t lane_id, uint32_t num_blocks) {
       for (; !ended && published <= j; ++published) {
         const uint32_t s = published % kSchedDepth;
-        ptx::mbar_wait_parity_suspend(&smem.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+        ptx::mbar_wait_parity_suspend(&gs.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+        if (kSplit && peer != nullptr)
+          ptx::mbar_wait_parity_suspend(&peer->sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
         uint32_t b = kSchedEnd;
         if (lane_id == 0) {
-          const uint32_t i = published == 0 ? blockIdx.x : gridDim.x + atomicAdd(sched, 1u);
+          const uint32_t i = published == 0 && unit < num_blocks ? unit : num_units + atomicAdd(sched, 1u);
+          BlockPlan plan;
           if (i < num_blocks) {
             b = block_at(i, num_blocks);
-            smem.sched_plans[s] = make_block_plan(params, b);
+            plan = make_block_plan(params, b);
           }
-          smem.sched_ids[s] = b;
-          ptx::mbar_arrive(&smem.sched_full[s]);  // release: the id and the plan are visible to the waiters
+          if constexpr (kSplit) {
+            if (peer != nullptr) {
+              // group 0 scans main tiles [0, half), group 1 [half, num_tiles)
+              const uint32_t half = (plan.num_tiles + 1) / 2;
+              if (b != kSchedEnd) {
+                BlockPlan p1 = plan;
+                p1.kv_base += half * kTileKeys;
+                p1.num_tiles -= half;
+                peer->sched_plans[s] = p1;
+                plan.num_tiles = half;
+              }
+              peer->sched_ids[s] = b;
+              ptx::mbar_arrive(&peer->sched_full[s]);
+            }
+          }
+          if (b != kSchedEnd) gs.sched_plans[s] = plan;
+          gs.sched_ids[s] = b;
+          ptx::mbar_arrive(&gs.sched_full[s]);
         }
         ended = __shfl_sync(warp::kFullMask, b, 0) == kSchedEnd;
       }
     }
   };
 
-  // Odd sample strides by index (see make_block_plan).
-  static constexpr uint32_t sample_stride(uint32_t m) {
-    return m == 0 ? 33u : m == 1 ? 65u : m == 2 ? 101u : m == 3 ? 129u : m == 4 ? 193u : 257u;
-  }
-  // Key of sample `i` of the block.
-  SGL_DEVICE static uint32_t sample_key(const BlockPlan& plan, uint32_t i) {
-    return plan.sample_base + i * plan.sample_stride;
-  }
-
-  // `rank`-th largest element of a 256-bin histogram (one warp): the bin and the rank within it.
-  // Returns false when the histogram holds fewer than `rank` elements.
   SGL_DEVICE static bool
   find_rank_bin(const uint32_t* hist, uint32_t rank, uint32_t lane_id, uint32_t& bin, uint32_t& rank_in_bin) {
     AlignedVector<uint32_t, 4> lo, hi;
@@ -367,7 +338,6 @@ struct Fp4IndexerImpl {
     for (uint32_t i = 0; i < 8; ++i) {
       local += count[i];
     }
-    // above[j]: elements in bins > 8 * lane_id + j; the highest bins live on the highest lanes
     uint32_t above = local;
 #pragma unroll
     for (uint32_t offset = 1; offset < kWarpThreads; offset <<= 1) {
@@ -395,288 +365,88 @@ struct Fp4IndexerImpl {
     return true;
   }
 
-  // kChunks groups of 128 scale words (one per row), in place: row r of each 32 x 16 B UTCCP chunk holds rows r,
-  // r + 32, r + 64, r + 96. Every load is issued before the one warp sync.
-  template <uint32_t kChunks>
-  SGL_DEVICE static void transpose_sf(uint32_t* sf, uint32_t lane_id) {
-    uint32_t values[kChunks][4];
+  // a[i] for a runtime i without dynamic register indexing (which would put the array in local memory)
+  SGL_DEVICE static uint32_t pick(const uint32_t (&a)[BLOCK_Q], uint32_t i) {
+    uint32_t v = a[0];
 #pragma unroll
-    for (uint32_t c = 0; c < kChunks; ++c) {
-#pragma unroll
-      for (uint32_t i = 0; i < 4; ++i) {
-        values[c][i] = sf[c * 128 + i * 32 + lane_id];
-      }
+    for (uint32_t j = 1; j < BLOCK_Q; ++j) {
+      v = i == j ? a[j] : v;
     }
-    __syncwarp();
-#pragma unroll
-    for (uint32_t c = 0; c < kChunks; ++c) {
-      device::AlignedVector<uint32_t, 4> v;
-#pragma unroll
-      for (uint32_t i = 0; i < 4; ++i) {
-        v[i] = values[c][i];
-      }
-      v.store(sf + c * 128 + lane_id * 4);
-    }
+    return v;
+  }
+
+  SGL_DEVICE static uint32_t bf16_code(uint32_t h) {
+    return h ^ ((h & 0x8000u) ? 0xffffu : 0x8000u);
   }
 
   SGL_DEVICE static void run(const Fp4IndexerParams& params, Smem& smem) {
     const uint32_t warp_id = __shfl_sync(warp::kFullMask, threadIdx.x / kWarpThreads, 0);
     const uint32_t lane_id = warp::get_lane_id();
     const uint32_t num_blocks = div_ceil(params.num_rows, BLOCK_Q);
-    // Warp group 2: the producers and a register donor; warp group 3: the drains (sub-partitions 0 and 3, away from
-    // the MMA and scale warps) and the select warps.
-    enum WarpRole : uint32_t {
-      WARP_LOAD = kNumMathWarps + 0,
-      WARP_MMA = kNumMathWarps + 1,
-      WARP_SF = kNumMathWarps + 2,
-      WARP_DRAIN_0 = kNumMathWarps + 4,
-      WARP_SELECT_0 = kNumMathWarps + 5,
-      WARP_SELECT_1 = kNumMathWarps + 6,
-      WARP_DRAIN_1 = kNumMathWarps + 7,
-    };
+    constexpr uint32_t kNumMathWarpsAll = kMathWarps * kNumGroups;
 
     if (warp_id == 0) {
       tcgen05::alloc(&smem.tmem_base, kNumTmemCols);
       tcgen05::fence_before_thread_sync();
     } else if (warp_id == 1) {
-      if (lane_id < kNumQStages) {
-        ptx::mbar_init(&smem.full_q_data[lane_id], 1);
-        ptx::mbar_init(&smem.full_q[lane_id], 1);
-        ptx::mbar_init(&smem.empty_q[lane_id], kNumMathWarps + 1);
-      }
-      if (lane_id < kNumKVStages) {
-        ptx::mbar_init(&smem.full_kv_data[lane_id], 1);
-        ptx::mbar_init(&smem.full_kv[lane_id], 1);
-        ptx::mbar_init(&smem.empty_kv[lane_id], 1);
-      }
-      if (lane_id < kNumTmemStages) {
-        ptx::mbar_init(&smem.full_tmem[lane_id], 1);
-        ptx::mbar_init(&smem.empty_tmem[lane_id], 128);
-      }
-      for (uint32_t i = lane_id; i < kDrainSlots; i += kWarpThreads) {
-        ptx::mbar_init(&smem.drain_full[i], kNumMathWarps);
-        ptx::mbar_init(&smem.drain_empty[i], kNumDrainWarps);
-      }
-      if (lane_id < 2) ptx::mbar_init(&smem.thr_full[lane_id], kNumSelectWarps);
-      if (lane_id < 2) ptx::mbar_init(&smem.thr_empty[lane_id], kNumDrainWarps);
-      if (lane_id < 2) ptx::mbar_init(&smem.blk_start[lane_id], 1);
-      for (uint32_t i = lane_id; i < sizeof(smem.hist) / 4; i += kWarpThreads) {
-        (&smem.hist[0][0][0][0])[i] = 0;
-      }
-      if (lane_id < kSchedDepth) {
-        ptx::mbar_init(&smem.sched_full[lane_id], 1);
-        ptx::mbar_init(&smem.sched_empty[lane_id], kSchedConsumers);
+#pragma unroll
+      for (uint32_t g = 0; g < kNumGroups; ++g) {
+        GroupSmem& gs = smem.g[g];
+        if (lane_id < kNumQStages) {
+          ptx::mbar_init(&gs.full_q[lane_id], 1);
+          ptx::mbar_init(&gs.empty_q[lane_id], kMathWarps + 1);
+        }
+        if (lane_id < kNumKVStages) {
+          ptx::mbar_init(&gs.full_kv[lane_id], 1);
+          ptx::mbar_init(&gs.empty_kv[lane_id], 1);
+        }
+        if (lane_id == 0) {
+          ptx::mbar_init(&gs.full_tmem, 1);
+          ptx::mbar_init(&gs.empty_tmem, kMathWarps);
+        }
+        if (lane_id < kSchedDepth) {
+          ptx::mbar_init(&gs.sched_full[lane_id], 1);
+          ptx::mbar_init(&gs.sched_empty[lane_id], kSchedConsumers + (kSplit && g == 1 ? 1 : 0));
+        }
+        for (uint32_t i = lane_id; i < sizeof(gs.hist) / 4; i += kWarpThreads) {
+          (&gs.hist[0][0][0])[i] = 0;
+        }
+        if (lane_id < 2 * BLOCK_Q) {
+          (&gs.cnt[0][0])[lane_id] = 0;
+          (&gs.fullest[0][0])[lane_id] = 0;
+        }
       }
       ptx::fence_barrier_init();
     } else if (warp_id == 2 && lane_id == 0) {
       ptx::prefetch_tensormap(&params.tmap_q);
-      ptx::prefetch_tensormap(&params.tmap_q_sf);
       ptx::prefetch_tensormap(&params.tmap_weights);
       ptx::prefetch_tensormap(&params.tmap_kv);
-      ptx::prefetch_tensormap(&params.tmap_sf_kv);
     }
     __syncthreads();
     tcgen05::fence_after_thread_sync();
-    const auto tmem_base = smem.tmem_base;
+    const uint32_t tmem_base = smem.tmem_base;
 
-    if (warp_id == WARP_LOAD) {
-      // The load warp: schedules and plans the blocks; per block it loads the next block's Q, Q scales and weights
-      // (TMA; rows past the end are zero-filled, their len is 0), then this block's sample tiles (cp.async) and main
-      // tiles (TMA).
-      ptx::setmaxnreg_dec<kLowRegs>();
-      Ring<kNumQStages> q_ring;
-      Ring<kNumKVStages> kv_ring;
-      BlockProducer producer;
-      producer.init(params, num_blocks);
-      // Entry k + 1 is published (a global atomic and the next plan) and its Q loaded during block k, once block k's
-      // sample tiles and first main tile are issued, so the atomic's round trip is off the sample gather's path.
-      producer.publish_to(params, smem, 0, lane_id, num_blocks);
-      const auto next_block = [&](uint32_t k) { return sched_peek(smem, k); };
-      const auto load_q = [&](uint32_t block_idx) {
-        ptx::mbar_wait_parity_suspend(&smem.empty_q[q_ring.stage], q_ring.phase ^ 1);
-        if (warp::elect_one_lane()) {
-          const auto q_stage = q_ring.stage;
-          const auto bar = &smem.full_q_data[q_stage];
-          const auto row0 = static_cast<int32_t>(block_idx * BLOCK_Q);
-          ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.q[q_stage]), &params.tmap_q, 0, row0 * kNumHeads, bar);
-          ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.sf_q[q_stage]), &params.tmap_q_sf, 0, row0, bar);
-          ptx::cp_async_bulk_tensor_2d(ptx::to_shared(smem.weights[q_stage]), &params.tmap_weights, 0, row0, bar);
-          ptx::mbar_arrive_expect_tx(bar, kQBytes + sizeof(smem.sf_q[0]) + sizeof(smem.weights[0]));
+    if (warp_id >= kNumMathWarpsAll) {
+      setmaxnreg_dec<kLowRegs>();
+      const uint32_t w = warp_id - kNumMathWarpsAll;  // TMA 0, UMMA 0, TMA 1, UMMA 1
+      const uint32_t g = w / 2;
+      GroupSmem& gs = smem.g[g];
+      if (w % 2 == 0) {
+        if constexpr (kSplit) {
+          load_warp(params, gs, lane_id, num_blocks, blockIdx.x, gridDim.x, g == 0 ? &smem.g[1] : nullptr, g == 0);
+        } else {
+          load_warp(
+              params, gs, lane_id, num_blocks, blockIdx.x * kNumGroups + g, gridDim.x * kNumGroups, nullptr, true);
         }
-        __syncwarp();
-        q_ring.advance();
-      };
-      const auto prepare_next = [&](uint32_t k) {
-        producer.publish_to(params, smem, k + 1, lane_id, num_blocks);
-        const auto next = sched_peek(smem, k + 1);
-        if (next < num_blocks) load_q(next);
-      };
-      load_q(producer.block_at(blockIdx.x, num_blocks));  // the grid never exceeds the blocks
-      for (uint32_t k = 0, block_idx = next_block(0); block_idx < num_blocks; block_idx = next_block(++k)) {
-        const BlockPlan plan = smem.sched_plans[k % kSchedDepth];
-        // Sample tiles: block b of each tile is one TMA box of 8 keys (512 B, one 64 B swizzle atom) issued by one
-        // lane; its scales come by cp.async from lane b (a TMA destination needs 128 B alignment).
-        for (uint32_t t = 0; t < plan.num_samples; ++t) {
-          ptx::mbar_wait_parity_suspend(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
-          const auto stage = kv_ring.stage;
-          const auto bar = &smem.full_kv_data[stage];
-          // lane l: the scales of samples 8 l .. 8 l + 7 (keys past the map read key 0: not a valid sample)
-#pragma unroll
-          for (uint32_t j = 0; j < 8; ++j) {
-            const uint32_t key = sample_key(plan, t * kTileKeys + lane_id * 8 + j);
-            ptx::cp_async_ca_4B(
-                ptx::to_shared(&smem.sf_kv[stage][lane_id * 8 + j]),
-                params.kv_sf + (key < plan.sample_limit ? key : 0u));
-          }
-          ptx::cp_async_mbarrier_arrive(bar);  // counted before the elected lane's arrive below
-          __syncwarp();
-          if (warp::elect_one_lane()) {
-            ptx::mbar_arrive_expect_tx(bar, kTileBytes);
-            const uint32_t key0 = sample_key(plan, t * kTileKeys);
-            ptx::cp_async_bulk_tensor_3d(
-                ptx::to_shared(smem.kv[stage]),
-                &params.tmap_kv_strided[plan.sample_map],
-                0,
-                static_cast<int32_t>(key0 % plan.sample_stride),
-                static_cast<int32_t>(key0 / plan.sample_stride),
-                bar);
-          }
-          __syncwarp();
-          kv_ring.advance();
-        }
-        // Main tiles by TMA (rows past the KV tensor are zero-filled).
-        for (uint32_t t = 0; t < plan.num_tiles; ++t) {
-          ptx::mbar_wait_parity_suspend(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
-          if (warp::elect_one_lane()) {
-            const auto stage = kv_ring.stage;
-            const auto key = static_cast<int32_t>(plan.kv_base + t * kTileKeys);
-            ptx::mbar_arrive_expect_tx(&smem.full_kv_data[stage], kTileBytes + kTileKeys * 4);
-            ptx::cp_async_bulk_tensor_2d(
-                ptx::to_shared(smem.kv[stage]), &params.tmap_kv, 0, key, &smem.full_kv_data[stage]);
-            ptx::cp_async_bulk_tensor_2d(
-                ptx::to_shared(smem.sf_kv[stage]), &params.tmap_sf_kv, key, 0, &smem.full_kv_data[stage]);
-          }
-          __syncwarp();
-          kv_ring.advance();
-          if (t == 0) prepare_next(k);
-        }
-        if (plan.num_tiles == 0) prepare_next(k);
+      } else {
+        mma_warp(gs, tmem_base + g * kGroupCols, lane_id, num_blocks);
       }
-      // Every CTA takes blocks until one past the end, so the counter ends at num_blocks - gridDim.x (the blocks past
-      // the first wave) + gridDim.x; the CTA whose compare sees that value (the last to take) resets it.
-      if (lane_id == 0) atomicCAS(params.sched, num_blocks, 0u);
-    } else if (warp_id == WARP_SF) {
-      // The scale warp: transposes each landed stage's scales into the UTCCP layout and copies them into the stage's
-      // TMEM columns, so the MMA warp only waits and issues.
-      ptx::setmaxnreg_dec<kLowRegs>();
-      Ring<kNumQStages> q_ring;
-      Ring<kNumKVStages> kv_ring;
-      BlockPlan plan;
-      for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx < num_blocks;
-           block_idx = take_block(smem, ++k, lane_id, plan)) {
-        const uint32_t q_stage = q_ring.stage;
-        // the MMAs of the previous use of the stage's TMEM columns completed before the stage was reloaded
-        ptx::mbar_wait_parity_suspend(&smem.full_q_data[q_stage], q_ring.phase);
-        tcgen05::fence_after_thread_sync();
-        transpose_sf<1>(smem.sf_q[q_stage], lane_id);
-        ptx::fence_proxy_async_shared();
-        __syncwarp();
-        if (warp::elect_one_lane()) {
-          tcgen05::cp_32x128b_warpx4(
-              tmem_base + kSfQCol + q_stage * 4, tcgen05::make_desc_sf_chunk(smem.sf_q[q_stage]).bits);
-          tcgen05::fence_before_thread_sync();
-          ptx::mbar_arrive(&smem.full_q[q_stage]);
-        }
-        __syncwarp();
-        q_ring.advance();
-        const uint32_t num_tiles = plan.num_samples + plan.num_tiles;
-        for (uint32_t t = 0; t < num_tiles; ++t) {
-          const uint32_t stage = kv_ring.stage;
-          // the MMAs of the stage's previous tile (its TMEM scale columns too) completed before it was reloaded
-          ptx::mbar_wait_parity_suspend(&smem.full_kv_data[stage], kv_ring.phase);
-          tcgen05::fence_after_thread_sync();
-          transpose_sf<kNumWG>(smem.sf_kv[stage], lane_id);
-          ptx::fence_proxy_async_shared();
-          __syncwarp();
-          if (warp::elect_one_lane()) {
-#pragma unroll
-            for (uint32_t part = 0; part < kNumWG; ++part) {
-              tcgen05::cp_32x128b_warpx4(
-                  tmem_base + kSfKvCol + stage * kSfKvStageCols + part * 4,
-                  tcgen05::make_desc_sf_chunk(smem.sf_kv[stage] + part * UMMA_M).bits);
-            }
-            tcgen05::fence_before_thread_sync();
-            ptx::mbar_arrive(&smem.full_kv[stage]);
-          }
-          __syncwarp();
-          kv_ring.advance();
-        }
-      }
-    } else if (warp_id == WARP_MMA) {
-      ptx::setmaxnreg_dec<kLowRegs>();
-      Ring<kNumQStages> q_ring;
-      Ring<kNumKVStages> kv_ring;
-      Ring<kNumTmemStages> tmem_ring;
-      const uint32_t idesc_0 = tcgen05::make_instr_desc_mxf4<UMMA_M, UMMA_N>().with_sf_id(0).bits;
-      const uint32_t idesc_1 = tcgen05::make_instr_desc_mxf4<UMMA_M, UMMA_N>().with_sf_id(2).bits;
-      // stage descriptors: the stage-0 descriptor advanced by the stage's byte offset
-      const auto a_desc_0 = tcgen05::make_desc_kmajor_sw64(smem.kv[0]);
-      const auto b_desc_0 = tcgen05::make_desc_kmajor_sw64(smem.q[0]);
-      BlockPlan plan;
-      for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx < num_blocks;
-           block_idx = take_block(smem, ++k, lane_id, plan)) {
-        const uint32_t q_stage = q_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_q[q_stage], q_ring.phase);
-        tcgen05::fence_after_thread_sync();
-        const uint32_t num_tiles = plan.num_samples + plan.num_tiles;
-        // The whole warp waits on the barriers (converged, suspended) and an elect.sync lane issues: one lane polling
-        // in a diverged warp is slow, and `lane_id == 0` instead of elect.sync makes ptxas wrap every tcgen05 op in
-        // a waterfall loop (64 heads: the MMA issue took ~4x longer)
-        const auto b_0 = b_desc_0.advance_bytes(q_stage * kQBytes);
-        const auto b_1 = b_0.advance_bytes(32);
-        const uint32_t taddr_sfb = tmem_base + kSfQCol + q_stage * 4;
-        for (uint32_t t = 0; t < num_tiles; ++t) {
-          const uint32_t stage = kv_ring.stage;
-          ptx::mbar_wait_parity_suspend(&smem.full_kv[stage], kv_ring.phase);
-          tcgen05::fence_after_thread_sync();
-          const auto a_desc = a_desc_0.advance_bytes(stage * kTileBytes);
-#pragma unroll
-          for (uint32_t half = 0; half < kNumWG; ++half) {
-            ptx::mbar_wait_parity_suspend(&smem.empty_tmem[tmem_ring.stage], tmem_ring.phase ^ 1);
-            tcgen05::fence_after_thread_sync();
-            if (warp::elect_one_lane()) {
-              const auto taddr_d = tmem_base + tmem_ring.stage * UMMA_N;
-              const auto taddr_sfa = tmem_base + kSfKvCol + stage * kSfKvStageCols + half * 4;
-              const auto a_0 = a_desc.advance_bytes(half * UMMA_M * kKeyBytes);
-              const auto a_1 = a_0.advance_bytes(32);
-              tcgen05::mma_mxf4_ss(taddr_d, a_0.bits, b_0.bits, idesc_0, taddr_sfa, taddr_sfb, 0);
-              tcgen05::mma_mxf4_ss(taddr_d, a_1.bits, b_1.bits, idesc_1, taddr_sfa, taddr_sfb, 1);
-              tcgen05::commit(&smem.full_tmem[tmem_ring.stage]);
-            }
-            __syncwarp();
-            tmem_ring.advance();
-          }
-          // the smem stage and its TMEM scale columns
-          if (warp::elect_one_lane()) tcgen05::commit(&smem.empty_kv[stage]);
-          __syncwarp();
-          kv_ring.advance();
-        }
-        if (warp::elect_one_lane()) tcgen05::commit(&smem.empty_q[q_stage]);
-        __syncwarp();
-        q_ring.advance();
-      }
-    } else if (warp_id == WARP_DRAIN_0 || warp_id == WARP_DRAIN_1) {
-      ptx::setmaxnreg_dec<kSpecRegs>();
-      drain(params, smem, lane_id, num_blocks, warp_id == WARP_DRAIN_0 ? 0u : 1u);
-    } else if (warp_id == WARP_SELECT_0 || warp_id == WARP_SELECT_1) {
-      ptx::setmaxnreg_dec<kSpecRegs>();
-      select(params, smem, lane_id, num_blocks, warp_id - WARP_SELECT_0);
-    } else if (warp_id >= kNumMathWarps) {
-      ptx::setmaxnreg_dec<kLowRegs>();  // warp group 2's register donor
     } else {
-      ptx::setmaxnreg_inc<kMathRegs>();
-      math_warps(params, smem, tmem_base, warp_id, lane_id, num_blocks);
-      ptx::bar_sync(BAR_MATH, kNumMathThreads);
+      setmaxnreg_inc<kMathRegs>();
+      const uint32_t g = warp_id / kMathWarps;
+      math_warps(
+          params, smem.g[g], smem.g[0], tmem_base + g * kGroupCols, warp_id % kMathWarps, lane_id, num_blocks, g);
+      ptx::bar_sync(kNumGroups + 1, kNumMathWarpsAll * 32);
       if (warp_id == 0) {
         tcgen05::fence_after_thread_sync();
         tcgen05::dealloc(tmem_base, kNumTmemCols);
@@ -684,656 +454,580 @@ struct Fp4IndexerImpl {
     }
   }
 
-  // Math warps: per tile, the bf16 score of this thread's key for every row of the block goes to the tile's staging
-  // slot for the drain (plus the hit masks once the thresholds are known, or the sample histogram), or straight to
-  // the slab in a dense block. The weights of a block are read from its Q stage, which is then released; the tiles
-  // (samples first) arrive in the MMA warp's order.
+  SGL_DEVICE static void load_warp(
+      const Fp4IndexerParams& params,
+      GroupSmem& gs,
+      uint32_t lane_id,
+      uint32_t num_blocks,
+      uint32_t unit,
+      uint32_t num_units,
+      GroupSmem* peer,  // kSplit, group 0: group 1's schedule ring, published with the second half of each block
+      bool produce) {   // false: kSplit group 1, which consumes the ring group 0 publishes
+    Ring<kNumQStages> q_ring;
+    Ring<kNumKVStages> kv_ring;
+    BlockProducer producer;
+    producer.init(params, num_blocks, unit, num_units);
+    producer.peer = peer;
+    if (produce) producer.publish_to(params, gs, 0, lane_id, num_blocks);
+    const auto load_q = [&](uint32_t block_idx) {
+      ptx::mbar_wait_parity_suspend(&gs.empty_q[q_ring.stage], q_ring.phase ^ 1);
+      const auto q_stage = q_ring.stage;
+      const auto bar = &gs.full_q[q_stage];
+      // Q scales into the UTCCP layout: column n = row * heads + head sits at word (n % 32) * 4 + n / 32
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        const uint32_t r = j / (kNumHeads / 32), h = j % (kNumHeads / 32) * 32 + lane_id;
+        const uint32_t row = min(block_idx * BLOCK_Q + r, params.num_rows - 1);
+        ptx::cp_async_ca_4B(ptx::to_shared(&gs.sf_q[q_stage][lane_id * 4 + j]), params.q_sf + row * kNumHeads + h);
+      }
+      ptx::cp_async_mbarrier_arrive(bar);
+      __syncwarp();
+      if (warp::elect_one_lane()) {
+        const auto row0 = static_cast<int32_t>(block_idx * BLOCK_Q);
+        ptx::mbar_arrive_expect_tx(bar, kQBytes + sizeof(gs.weights[0]));
+        ptx::cp_async_bulk_tensor_2d(ptx::to_shared(gs.q[q_stage]), &params.tmap_q, 0, row0 * kNumHeads, bar);
+        ptx::cp_async_bulk_tensor_2d(ptx::to_shared(gs.weights[q_stage]), &params.tmap_weights, 0, row0, bar);
+      }
+      __syncwarp();
+      q_ring.advance();
+    };
+    const auto prepare_next = [&](uint32_t k) {
+      if (produce) producer.publish_to(params, gs, k + 1, lane_id, num_blocks);
+      const auto next = sched_peek(gs, k + 1);
+      if (next != kSchedEnd) load_q(next);
+    };
+    {
+      const auto b0 = sched_peek(gs, 0);
+      if (b0 != kSchedEnd) load_q(b0);
+    }
+    for (uint32_t k = 0, block_idx = sched_peek(gs, 0); block_idx != kSchedEnd; block_idx = sched_peek(gs, ++k)) {
+      const BlockPlan plan = gs.sched_plans[k % kSchedDepth];
+      if (!produce) {  // a consumer of the ring: release the slot once the plan is read
+        __syncwarp();
+        if (lane_id == 0) ptx::mbar_arrive(&gs.sched_empty[k % kSchedDepth]);
+      }
+      for (uint32_t t = 0; t < plan.num_samples; ++t) {
+        ptx::mbar_wait_parity_suspend(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        const auto stage = kv_ring.stage;
+        const auto bar = &gs.full_kv[stage];
+        // tile row r = 32 j + lane: its scale at word (r % 32) * 4 + r / 32
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t key = sample_key(plan, t * kTileKeys + j * 32 + lane_id);
+          ptx::cp_async_ca_4B(
+              ptx::to_shared(&gs.sf_kv[stage][lane_id * 4 + j]), params.kv_sf + (key < plan.sample_limit ? key : 0u));
+        }
+        ptx::cp_async_mbarrier_arrive(bar);
+        __syncwarp();
+        if (warp::elect_one_lane()) {
+          ptx::mbar_arrive_expect_tx(bar, kTileBytes);
+          const uint32_t key0 = sample_key(plan, t * kTileKeys);
+          ptx::cp_async_bulk_tensor_3d(
+              ptx::to_shared(gs.kv[stage]),
+              &params.tmap_kv_strided[plan.sample_map],
+              0,
+              static_cast<int32_t>(key0 % plan.sample_stride),
+              static_cast<int32_t>(key0 / plan.sample_stride),
+              bar);
+        }
+        __syncwarp();
+        kv_ring.advance();
+      }
+      for (uint32_t t = 0; t < plan.num_tiles; ++t) {
+        ptx::mbar_wait_parity_suspend(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        const auto stage = kv_ring.stage;
+        const auto bar = &gs.full_kv[stage];
+        const uint32_t key0 = plan.kv_base + t * kTileKeys;
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t key = key0 + j * 32 + lane_id;
+          ptx::cp_async_ca_4B(
+              ptx::to_shared(&gs.sf_kv[stage][lane_id * 4 + j]), params.kv_sf + (key < params.num_kv ? key : 0u));
+        }
+        ptx::cp_async_mbarrier_arrive(bar);
+        __syncwarp();
+        if (warp::elect_one_lane()) {
+          ptx::mbar_arrive_expect_tx(bar, kTileBytes);
+          ptx::cp_async_bulk_tensor_2d(
+              ptx::to_shared(gs.kv[stage]), &params.tmap_kv, 0, static_cast<int32_t>(key0), bar);
+        }
+        __syncwarp();
+        kv_ring.advance();
+        if (t == 0) prepare_next(k);
+      }
+      if (plan.num_tiles == 0) prepare_next(k);
+    }
+    if (produce && lane_id == 0) {
+      const uint32_t last = max(num_blocks, num_units);
+      atomicCAS(params.sched, last, 0u);
+    }
+  }
+
+  SGL_DEVICE static void mma_warp(GroupSmem& gs, uint32_t tmem, uint32_t lane_id, uint32_t num_blocks) {
+    Ring<kNumQStages> q_ring;
+    Ring<kNumKVStages> kv_ring;
+    uint32_t tmem_phase = 0;
+    const uint32_t idesc_0 = tcgen05::make_instr_desc_mxf4<UMMA_M, UMMA_N>().with_sf_id(0).bits;
+    const uint32_t idesc_1 = tcgen05::make_instr_desc_mxf4<UMMA_M, UMMA_N>().with_sf_id(2).bits;
+    const auto a_desc_0 = tcgen05::make_desc_kmajor_sw64(gs.kv[0]);
+    const auto b_desc_0 = tcgen05::make_desc_kmajor_sw64(gs.q[0]);
+    BlockPlan plan;
+    for (uint32_t k = 0, block_idx = take_block(gs, 0, lane_id, plan); block_idx != kSchedEnd;
+         block_idx = take_block(gs, ++k, lane_id, plan)) {
+      const uint32_t q_stage = q_ring.stage;
+      ptx::mbar_wait_parity_suspend(&gs.full_q[q_stage], q_ring.phase);
+      tcgen05::fence_after_thread_sync();
+      ptx::fence_proxy_async_shared();  // the cp.async scale words, for the UTCCP
+      const uint32_t taddr_sfb = tmem + kSfQCol + q_stage * 4;
+      if (warp::elect_one_lane()) {
+        tcgen05::cp_32x128b_warpx4(taddr_sfb, tcgen05::make_desc_sf_chunk(gs.sf_q[q_stage]).bits);
+      }
+      __syncwarp();
+      const auto b_0 = b_desc_0.advance_bytes(q_stage * kQBytes);
+      const auto b_1 = b_0.advance_bytes(32);
+      const uint32_t num_tiles = plan.num_samples + plan.num_tiles;
+      for (uint32_t t = 0; t < num_tiles; ++t) {
+        const uint32_t stage = kv_ring.stage;
+        ptx::mbar_wait_parity_suspend(&gs.full_kv[stage], kv_ring.phase);
+        tcgen05::fence_after_thread_sync();
+        ptx::fence_proxy_async_shared();
+        const uint32_t taddr_sfa = tmem + kSfKvCol + stage * 4;
+        if (warp::elect_one_lane()) {
+          tcgen05::cp_32x128b_warpx4(taddr_sfa, tcgen05::make_desc_sf_chunk(gs.sf_kv[stage]).bits);
+        }
+        __syncwarp();
+        ptx::mbar_wait_parity_suspend(&gs.empty_tmem, tmem_phase ^ 1);
+        tcgen05::fence_after_thread_sync();
+        if (warp::elect_one_lane()) {
+          const auto a_0 = a_desc_0.advance_bytes(stage * kTileBytes);
+          const auto a_1 = a_0.advance_bytes(32);
+          tcgen05::mma_mxf4_ss(tmem, a_0.bits, b_0.bits, idesc_0, taddr_sfa, taddr_sfb, 0);
+          tcgen05::mma_mxf4_ss(tmem, a_1.bits, b_1.bits, idesc_1, taddr_sfa, taddr_sfb, 1);
+          tcgen05::commit(&gs.full_tmem);
+          tcgen05::commit(&gs.empty_kv[stage]);
+        }
+        __syncwarp();
+        tmem_phase ^= 1;
+        kv_ring.advance();
+      }
+      if (warp::elect_one_lane()) tcgen05::commit(&gs.empty_q[q_stage]);
+      __syncwarp();
+      q_ring.advance();
+    }
+  }
+
+  enum class Kind { SAMPLE, BOUND, INTERIOR };
+
+  SGL_DEVICE static Emit block_emit(const BlockPlan& plan) {
+    if (plan.dense) return Emit::KEYORDER;
+    uint32_t m = 0;
+#pragma unroll
+    for (uint32_t r = 0; r < BLOCK_Q; ++r) {
+      m = max(m, plan.len[r]);
+    }
+    return m <= kPackedMaxLen ? Emit::PACKED : Emit::WIDE;
+  }
+
   SGL_DEVICE static void math_warps(
       const Fp4IndexerParams& params,
-      Smem& smem,
-      uint32_t tmem_base,
-      uint32_t warp_id,
+      GroupSmem& gs,
+      GroupSmem& gs0,  // group 0's: kSplit keeps the block's row counters there
+      uint32_t tmem,
+      uint32_t mw,  // math warp within the group
       uint32_t lane_id,
-      uint32_t num_blocks) {
-    enum class Mask {
-      NO_MASK = 0,
-      BOUND_MASK = 1,
-      INTERIOR_MASK = 2,
-      DENSE_MASK = 3,
-    };
-
-    const uint32_t wg = warp_id / 4;
-    const uint32_t tile_pos = warp_id * kWarpThreads + lane_id;
-    const uint32_t tmem_lane = ((warp_id % 4) * kWarpThreads) << 16;
-    Ring<kNumTmemStages> tmem_ring;
-    tmem_ring.advance(wg);
-    Ring<kDrainSlots> slot_ring;
+      uint32_t num_blocks,
+      uint32_t g) {
+    const uint32_t wg = mw / 4;
+    const uint32_t r0 = kRowsPerWG * wg;  // my rows r0 .. r0 + kRowsPerWG - 1
+    const uint32_t tile_pos = (mw % 4) * 32 + lane_id;
+    const uint32_t taddr = tmem + (((mw % 4) * 32) << 16) + r0 * kNumHeads;
+    const uint32_t bar_id = 1 + g;
+    uint32_t tmem_phase = 0;
     BlockPlan plan;
-    uint32_t ns = 0;  // sampled blocks so far (thr_vals / hist parity)
-    for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx < num_blocks;
-         block_idx = take_block(smem, ++k, lane_id, plan)) {
-      const auto q_iter = k;
-      const auto q_stage = q_iter % kNumQStages, q_phase = (q_iter / kNumQStages) & 1u;
-      ptx::mbar_wait_parity_suspend(&smem.full_q_data[q_stage], q_phase);
-      bf16x2_t weights[BLOCK_Q][kNumWeightRegs];
+    for (uint32_t k = 0, block_idx = take_block(gs, 0, lane_id, plan); block_idx != kSchedEnd;
+         block_idx = take_block(gs, ++k, lane_id, plan)) {
+      const uint32_t q_stage = k % kNumQStages, q_phase = (k / kNumQStages) & 1u;
+      ptx::mbar_wait_parity_suspend(&gs.full_q[q_stage], q_phase);
+      bf16x2_t w[kRowsPerWG][kNumHeads / 2];
 #pragma unroll
-      for (uint32_t i = 0; i < BLOCK_Q; ++i) {
+      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
 #pragma unroll
-        for (uint32_t j = 0; j < kNumWeightRegs; ++j) {
-          weights[i][j] = smem.weights[q_stage][i * kNumWeightRegs + j];
+        for (uint32_t j = 0; j < kNumHeads / 2; ++j) {
+          w[i][j] = gs.weights[q_stage][(r0 + i) * (kNumHeads / 2) + j];
         }
       }
       __syncwarp();
-      if (lane_id == 0) ptx::mbar_arrive(&smem.empty_q[q_stage]);
-      float threshold[BLOCK_Q];
-      // One tile: TMEM -> reduce -> staged bf16 scores, plus the 32-key hit masks of every row (kMasks): none,
-      // masks with the row bounds, masks of a tile inside every row's range, or a dense block (the scores go straight
-      // to the slab, slot = key - start)
-      const auto tile = [&](uint32_t t, auto masks_t) {
-        constexpr Mask kMasks = decltype(masks_t)::value;
-        ptx::mbar_wait_parity_suspend(&smem.full_tmem[tmem_ring.stage], tmem_ring.phase);
-        tcgen05::fence_after_thread_sync();
-        const uint32_t taddr = tmem_base + tmem_ring.stage * UMMA_N + tmem_lane;
-        float accum[UMMA_N];  // (row, head) columns
+      if (lane_id == 0) ptx::mbar_arrive(&gs.empty_q[q_stage]);
+      float thr[kRowsPerWG];
+      uint32_t cnt[kRowsPerWG] = {};
+      uint32_t start[kRowsPerWG], len[kRowsPerWG];
 #pragma unroll
-        for (uint32_t c = 0; c < UMMA_N; c += kLoadCols) {
-          tcgen05::ld_32x32b<kLoadCols>(taddr + c, accum + c);
+      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+        start[i] = pick(plan.start, r0 + i);
+        len[i] = pick(plan.len, r0 + i);
+      }
+      const uint32_t par = k & 1u;
+      // my bank of row r0 as a 32-bit element offset (row r0 + i at + i kCap)
+      const uint32_t row_a = block_idx * BLOCK_Q + r0;
+      const uint32_t bank = (kSplit ? 4 * g : 0u) + mw % 4;
+      GroupSmem& gc = kSplit ? gs0 : gs;  // the block's row counters
+      const uint32_t bank_off = row_a * kCap + bank * kBankCap;
+      const uint32_t lt = opaque(lanemask_lt(), lane_id);
+      // per row the base of my bank, fixed for the block
+      int32_t* ibase[kRowsPerWG];
+      uint16_t* sbase[kRowsPerWG];
+      // rel = key - start per row, as a block constant plus t * kTileKeys
+      uint32_t rel0[kRowsPerWG], lenv[kRowsPerWG];
+#pragma unroll
+      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+        ibase[i] = params.cand_indices + bank_off + i * kCap;
+        sbase[i] = params.cand_scores + bank_off + i * kCap;
+        rel0[i] = plan.kv_base + tile_pos - start[i];
+        lenv[i] = len[i];
+      }
+      uint32_t taddr_b = taddr;
+      // the lane that releases the accumulator, chosen once per block (the tcgen05 ld / wait are .sync.aligned)
+      const bool leader = opaque(lane_id, lane_id) == 0;
+      // rel per row as a running value, advanced by kTileKeys every main tile (tiles run in order 0 .. num_tiles);
+      // the opaque copies keep these per-block constants in registers
+      uint32_t relc[kRowsPerWG];
+      {
+#pragma unroll
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          ibase[i] = opaque_ptr(ibase[i], lane_id);
+          sbase[i] = opaque_ptr(sbase[i], lane_id);
+          rel0[i] = opaque(rel0[i], lane_id);
+          lenv[i] = opaque(lenv[i], lane_id);
+        }
+        taddr_b = opaque(taddr, lane_id);
+#pragma unroll
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          relc[i] = rel0[i];
+        }
+      }
+
+      // ph_t: -1 waits on tmem_phase; 0 / 1 waits on that parity as a constant (the caller knows tmem_phase)
+      const auto tile_p = [&](uint32_t t, auto kind_t, auto emit_t, auto ph_t) {
+        constexpr Kind kKind = decltype(kind_t)::value;
+        constexpr Emit kEm = decltype(emit_t)::value;
+        constexpr int kPh = decltype(ph_t)::value;
+        if constexpr (kPh < 0) {
+          ptx::mbar_wait_parity_suspend(&gs.full_tmem, tmem_phase);
+        } else {
+          ptx::mbar_wait_parity_suspend<kPh>(&gs.full_tmem);
+        }
+        tmem_phase ^= 1;
+        tcgen05::fence_after_thread_sync();
+        float acc[kRowsPerWG * kNumHeads];
+#pragma unroll
+        for (uint32_t c = 0; c < kRowsPerWG * kNumHeads; c += kLoadCols) {
+          tcgen05::ld_32x32b<kLoadCols>(taddr_b + c, acc + c);
         }
         tcgen05::wait_ld();
         tcgen05::fence_before_thread_sync();
-        ptx::mbar_arrive(&smem.empty_tmem[tmem_ring.stage]);
-        tmem_ring.advance(kNumWG);
-        // DeepGEMM's bf16 head reduce: relu folded into the bf16x2 conversion, even head pairs on one bf16x2 FMA
-        // chain and odd ones on the other
-        uint32_t bits[BLOCK_Q];
+        // elect.sync is the warp's convergence point (no __syncwarp, no lane id in the loop)
+        if (leader) ptx::mbar_arrive(&gs.empty_tmem);
+        uint32_t bits[kRowsPerWG];
+        // interior tiles: every row's packs first; the FMA chains start from +0 = (the last pack & params.zero)
+        bf16x2_t a2[kRowsPerWG][kNumHeads / 2];
+        uint32_t z = 0;
+        if constexpr (kKind == Kind::INTERIOR && (kEm == Emit::PACKED || kEm == Emit::WIDE)) {
 #pragma unroll
-        for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-          const auto w = weights[i];
-          const auto score = accum + i * kNumHeads;
+          for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+#pragma unroll
+            for (uint32_t p = 0; p < kNumHeads / 2; ++p) {
+              a2[i][p] = cvt_relu_bf16x2_f32(make_float2(acc[i * kNumHeads + 2 * p], acc[i * kNumHeads + 2 * p + 1]));
+            }
+          }
+          asm("and.b32 %0, %1, %2;"
+              : "=r"(z)
+              : "r"(*reinterpret_cast<const uint32_t*>(&a2[kRowsPerWG - 1][kNumHeads / 2 - 1])), "r"(params.zero));
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          const auto score = acc + i * kNumHeads;
           bf16x2_t sum_0 = __floats2bfloat162_rn(0.0f, 0.0f), sum_1 = sum_0;
+          if constexpr (kKind == Kind::INTERIOR && (kEm == Emit::PACKED || kEm == Emit::WIDE)) {
+            // the FMA chain starts from +0 = (last pack & zero), so every pack issues before the first FMA (a run of
+            // packs, no pack / FMA alternation); same arithmetic as below
+            const auto& a = a2[i];
+            sum_0 = sum_1 = *reinterpret_cast<const bf16x2_t*>(&z);
 #pragma unroll
-          for (uint32_t p = 0; p < kNumHeads / 2; p += 2) {
-            const auto a_0 = ptx::cvt_relu_bf16x2_f32(make_float2(score[2 * p + 0], score[2 * p + 1]));
-            const auto a_1 = ptx::cvt_relu_bf16x2_f32(make_float2(score[2 * p + 2], score[2 * p + 3]));
-            sum_0 = __hfma2(a_0, w[p + 0], sum_0);
-            sum_1 = __hfma2(a_1, w[p + 1], sum_1);
+            for (uint32_t p = 0; p < kNumHeads / 2; p += 2) {
+              sum_0 = __hfma2(a[p + 0], w[i][p + 0], sum_0);
+              sum_1 = __hfma2(a[p + 1], w[i][p + 1], sum_1);
+            }
+          } else {
+#pragma unroll
+            for (uint32_t p = 0; p < kNumHeads / 2; p += 2) {
+              const auto a_0 = cvt_relu_bf16x2_f32(make_float2(score[2 * p + 0], score[2 * p + 1]));
+              const auto a_1 = cvt_relu_bf16x2_f32(make_float2(score[2 * p + 2], score[2 * p + 3]));
+              sum_0 = __hfma2(a_0, w[i][p + 0], sum_0);
+              sum_1 = __hfma2(a_1, w[i][p + 1], sum_1);
+            }
           }
           const auto sum = __hadd2_rn(sum_0, sum_1);
-          // the bf16 result x + y in both halves of the word (one HADD2): the low half is the stored score, the high
-          // half with the low bits cleared its float value for the hit test (no PRMT / shift per row)
           const bf16x2_t total = __hadd2_rn(__low2bfloat162(sum), __high2bfloat162(sum));
           bits[i] = *reinterpret_cast<const uint32_t*>(&total);
         }
-        if constexpr (kMasks == Mask::DENSE_MASK) {
-          const uint32_t key = plan.kv_base + t * kTileKeys + tile_pos;
+        if constexpr (kKind == Kind::SAMPLE) {
+          const uint32_t idx = t * kTileKeys + tile_pos;
+          const uint32_t key = sample_key(plan, idx);
 #pragma unroll
-          for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-            const uint32_t slot = key - plan.start[i];
-            if (slot < plan.len[i]) {
-              const auto off = static_cast<int64_t>(block_idx * BLOCK_Q + i) * kCap + slot;
-              // T = -inf rows hold every key in key order: the index of slot s is s, not stored
-              static_cast<uint16_t*>(params.cand_scores)[off] = static_cast<uint16_t>(bits[i]);
+          for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+            gs.samp[r0 + i][idx] = static_cast<uint16_t>(bits[i]);
+            if (key - start[i] < len[i] && key < plan.sample_limit) {
+              atomicAdd(&gs.hist[0][r0 + i][bf16_code(bits[i] >> 16) >> 8], 1u);
             }
           }
-          return;
-        }
-        ptx::mbar_wait_parity_suspend(&smem.drain_empty[slot_ring.stage], slot_ring.phase ^ 1);
-#pragma unroll
-        for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-          smem.drain_stage[slot_ring.stage][i][tile_pos] = static_cast<uint16_t>(bits[i]);
-        }
-        if constexpr (kMasks != Mask::NO_MASK) {
-          const uint32_t key = plan.kv_base + t * kTileKeys + tile_pos;
-          AlignedVector<uint32_t, BLOCK_Q> m;
-#pragma unroll
-          for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-            bool pass = __uint_as_float(bits[i] & 0xffff0000u) >= threshold[i];
-            if constexpr (kMasks == Mask::BOUND_MASK) pass = pass && key - plan.start[i] < plan.len[i];
-            m[i] = __ballot_sync(warp::kFullMask, pass);
-          }
-          if (lane_id == 0) m.store(&smem.drain_mask[slot_ring.stage][warp_id][0]);
         } else {
-          if (t < plan.num_samples) {
-            // the sample's high code byte into the threshold histogram (the drain's first level)
-            const uint32_t key = sample_key(plan, t * kTileKeys + tile_pos);
+          const uint32_t key = plan.kv_base + t * kTileKeys + tile_pos;
+          if constexpr (kEm == Emit::KEYORDER) {  // T = -inf dense block: every score at key - start
 #pragma unroll
-            for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-              if (key - plan.start[i] < plan.len[i] && key < plan.sample_limit) {
-                atomicAdd(&smem.hist[ns & 1u][0][i][bf16_code(bits[i] >> 16) >> 8], 1u);
+            for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+              const uint32_t slot = key - start[i];
+              st_global_u16_if(slot < len[i], params.cand_scores + (row_a * kCap + slot) + i * kCap, bits[i]);
+            }
+          } else {
+            bool pass[kRowsPerWG];
+            uint32_t m[kRowsPerWG];
+            uint32_t rel[kRowsPerWG];
+#pragma unroll
+            for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+              rel[i] = relc[i];
+              relc[i] += kTileKeys;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+              pass[i] = __uint_as_float(bits[i] & 0xffff0000u) >= thr[i];
+              if constexpr (kKind == Kind::BOUND) {
+                pass[i] = pass[i] && rel[i] < lenv[i];
+              }
+              m[i] = __ballot_sync(warp::kFullMask, pass[i]);
+            }
+            {
+              // per row: skip when hit-free; else lane prefix, one store bounded by the bank cap, cursor add.
+              // A bank that fills keeps counting; the block end flags the row overflow.
+              uint32_t any = 0;
+#pragma unroll
+              for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+                any |= m[i];
+              }
+              if (any != 0) {
+#pragma unroll
+                for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+                  const uint32_t slot = cnt[i] + __popc(m[i] & lt);
+                  const bool st = pass[i] && slot < kBankCap;
+                  const uint64_t ia = reinterpret_cast<uint64_t>(ibase[i]) + static_cast<uint64_t>(slot << 2);
+                  if constexpr (kEm == Emit::PACKED) {
+                    st_global_if(st, reinterpret_cast<void*>(ia), __byte_perm(rel[i], bits[i], 0x7610));
+                  } else {
+                    st_global_if(st, reinterpret_cast<void*>(ia), rel[i]);
+                    st_global_u16_if(st, sbase[i] + slot, bits[i]);
+                  }
+                  cnt[i] += __popc(m[i]);
+                }
               }
             }
           }
         }
-        __syncwarp();
-        if (lane_id == 0) ptx::mbar_arrive(&smem.drain_full[slot_ring.stage]);
-        slot_ring.advance();
       };
-      using NoMask = std::integral_constant<Mask, Mask::NO_MASK>;
-      using BoundMask = std::integral_constant<Mask, Mask::BOUND_MASK>;
-      using InteriorMask = std::integral_constant<Mask, Mask::INTERIOR_MASK>;
-      using DenseMask = std::integral_constant<Mask, Mask::DENSE_MASK>;
+
+      const auto tile = [&](uint32_t t, auto kind_t, auto emit_t) {
+        tile_p(t, kind_t, emit_t, std::integral_constant<int, -1>{});
+      };
+
       if (plan.dense) {
-#pragma unroll kMathUnroll
-        for (uint32_t t = 0; t < plan.num_tiles; ++t) {
-          tile(t, DenseMask{});
-        }
-        continue;
-      }
-      if (warp_id == 0 && lane_id == 0) ptx::mbar_arrive(&smem.blk_start[ns & 1u]);
-      // the sample tiles, then main tiles [0, mask_start): one loop (no masks, the tile index is unused)
-      const uint32_t mask_start = min(kMaskStart, plan.num_tiles);
-#pragma unroll 1
-      for (uint32_t t = 0; t < plan.num_samples + mask_start; ++t) {
-        tile(t, NoMask{});
-      }
-      if (mask_start < plan.num_tiles) {
-        ptx::mbar_wait_parity_suspend(&smem.thr_full[ns & 1u], (ns >> 1) & 1u);
 #pragma unroll
-        for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-          threshold[i] = smem.thr_vals[ns & 1u][i];
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          thr[i] = -INFINITY;
+        }
+      } else {
+#pragma unroll 1
+        for (uint32_t t = 0; t < plan.num_samples; ++t) {
+          tile(t, std::integral_constant<Kind, Kind::SAMPLE>{}, std::integral_constant<Emit, Emit::NONE>{});
+        }
+        ptx::bar_sync(bar_id, kMathThreads);
+        select(params, gs, plan, block_idx, mw, lane_id, bar_id);
+#pragma unroll
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          thr[i] = gs.thr[r0 + i];
         }
       }
-      // tiles [lo, hi) lie inside every row's range and skip the bounds test
+      // tiles [lo, hi) lie inside all of my rows
+      uint32_t lo = plan.num_tiles, hi = plan.num_tiles;
+      bool nonempty = true;
       uint32_t row_lo = 0, row_hi = 0xffffffffu;
 #pragma unroll
-      for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-        if (plan.len[i] > 0) row_lo = max(row_lo, plan.start[i]), row_hi = min(row_hi, plan.start[i] + plan.len[i]);
+      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+        nonempty = nonempty && len[i] > 0;
+        row_lo = max(row_lo, start[i]);
+        row_hi = min(row_hi, start[i] + len[i]);
       }
-      const uint32_t in_lo = row_hi > row_lo
-                                 ? min(max(div_ceil(row_lo - plan.kv_base, kTileKeys), mask_start), plan.num_tiles)
-                                 : plan.num_tiles;
-      const uint32_t in_hi =
-          row_hi > row_lo ? max(min((row_hi - plan.kv_base) / kTileKeys, plan.num_tiles), in_lo) : plan.num_tiles;
-      // rows with len 0 (past the last row) take the bounds path everywhere
-      bool all_rows = true;
-#pragma unroll
-      for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-        all_rows &= plan.len[i] > 0;
+      if (nonempty) {
+        if (row_hi > row_lo) {
+          lo = min(div_ceil(row_lo - plan.kv_base, kTileKeys), plan.num_tiles);
+          hi = max(min((row_hi - plan.kv_base) / kTileKeys, plan.num_tiles), lo);
+        }
       }
-      const uint32_t lo = all_rows ? in_lo : plan.num_tiles, hi = all_rows ? in_hi : plan.num_tiles;
-      // unrolled: one tile's reduce tail overlaps the next tile's TMEM wait and loads (as DeepGEMM's unroll 2)
-#pragma unroll kMathUnroll
-      for (uint32_t t = mask_start; t < lo; ++t) {
-        tile(t, BoundMask{});
-      }
-#pragma unroll kMathUnroll
-      for (uint32_t t = lo; t < hi; ++t) {
-        tile(t, InteriorMask{});
-      }
-#pragma unroll kMathUnroll
-      for (uint32_t t = max(hi, lo); t < plan.num_tiles; ++t) {
-        tile(t, BoundMask{});
-      }
-      ++ns;
-    }
-  }
-
-  // Hit bits of 8 staged bf16 scores (4 packed pairs) against a bf16 threshold pair: bit j for element j.
-  SGL_DEVICE static uint32_t hits8(const device::AlignedVector<uint32_t, 4>& v, uint32_t thr2) {
-    uint32_t m[4];
-#pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-      const uint32_t pair = v[k];
-      m[k] = __hge2_mask(*reinterpret_cast<const bf16x2_t*>(&pair), *reinterpret_cast<const bf16x2_t*>(&thr2));
-    }
-    // one flag byte per element (0xFF / 0x00) in element order, then signed dot products pack them into bits
-    const auto lo = __byte_perm(m[0], m[1], 0x7531);
-    const auto hi = __byte_perm(m[2], m[3], 0x7531);
-    const int bits_lo = __dp4a(static_cast<int>(lo), static_cast<int>(0xF8FCFEFFu), 0);
-    const int bits_hi = __dp4a(static_cast<int>(hi), static_cast<int>(0xF8FCFEFFu), 0);
-    return static_cast<uint32_t>(bits_lo) | (static_cast<uint32_t>(bits_hi) << 4);
-  }
-
-  // Ordered 16-bit code of bf16 bits (ascending in value, negatives below positives).
-  SGL_DEVICE static uint32_t bf16_code(uint32_t h) {
-    return h ^ ((h & 0x8000u) ? 0xffffu : 0x8000u);
-  }
-
-  // A select warp (owns the rows of drain warp `part`): per block, its rows' thresholds from the staged sample tiles
-  // (a 2-level 256-bin select of their bf16 codes), published for the math warps and the drains once the drains read
-  // the previous use of thr_vals[p]; then it frees the sample slots. In the selection lane l owns sample block l of a
-  // tile (one 16 B vector per row).
-  SGL_DEVICE static void
-  select(const Fp4IndexerParams& params, Smem& smem, uint32_t lane_id, uint32_t num_blocks, uint32_t part) {
-    constexpr uint32_t kRows = BLOCK_Q / kNumDrainWarps;
-    const uint32_t row_base = part * kRows;
-    uint32_t ns = 0;  // sampled blocks so far
-    Ring<kDrainSlots> slot_ring;
-    BlockPlan plan;
-    for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx < num_blocks;
-         block_idx = take_block(smem, ++k, lane_id, plan)) {
-      const uint32_t row0 = block_idx * BLOCK_Q + row_base;  // my first row
-      // my rows' bounds (part is warp-uniform: a select per row)
-      uint32_t start[kRows], len[kRows];
-#pragma unroll
-      for (uint32_t r = 0; r < kRows; ++r) {
-        start[r] = part == 0 ? plan.start[r] : plan.start[(kNumDrainWarps - 1) * kRows + r];
-        len[r] = part == 0 ? plan.len[r] : plan.len[(kNumDrainWarps - 1) * kRows + r];
-      }
-      if (plan.dense) continue;  // no thresholds
-      // sampled blocks alternate thr_vals / hist parities (ns counts them); thr_vals[par] is free once the drains read
-      // it for sampled block ns - 2
-      const uint32_t par = ns & 1u, phase = (ns >> 1) & 1u;
-      ++ns;
-      ptx::mbar_wait_parity_suspend(&smem.thr_empty[par], phase ^ 1u);
-      ptx::mbar_wait_parity_suspend(&smem.blk_start[par], phase);
-      // ---- threshold ----
-      auto& hist = smem.hist[par];
-      const auto sample_slot = [&](uint32_t t) {
-        Ring<kDrainSlots> r = slot_ring;
-        r.advance(t);
-        return r;
+      const auto main_tiles = [&](auto emit_t) {
+#pragma unroll 2
+        for (uint32_t t = 0; t < lo; ++t) {
+          tile(t, std::integral_constant<Kind, Kind::BOUND>{}, emit_t);
+        }
+        {
+          // interior pairs start on parity 0 (peel one tile otherwise): the two waits per pair use constant parities
+          using In = std::integral_constant<Kind, Kind::INTERIOR>;
+          uint32_t t = lo;
+          if (t < hi && tmem_phase != 0) tile(t++, In{}, emit_t);
+#pragma unroll 1
+          for (; t + 2 <= hi; t += 2) {
+            tile_p(t, In{}, emit_t, std::integral_constant<int, 0>{});
+            tile_p(t + 1, In{}, emit_t, std::integral_constant<int, 1>{});
+          }
+          if (t < hi) tile(t, In{}, emit_t);
+        }
+#pragma unroll 2
+        for (uint32_t t = hi; t < plan.num_tiles; ++t) {
+          tile(t, std::integral_constant<Kind, Kind::BOUND>{}, emit_t);
+        }
       };
-      // the math warps counted every sample tile's high bytes before releasing it
-      for (uint32_t t = 0; t < plan.num_samples; ++t) {
-        const auto r = sample_slot(t);
-        ptx::mbar_wait_parity_suspend(&smem.drain_full[r.stage], r.phase);
+      const Emit emit = block_emit(plan);
+      if (emit == Emit::KEYORDER) {
+        main_tiles(std::integral_constant<Emit, Emit::KEYORDER>{});
+      } else if (emit == Emit::PACKED) {
+        main_tiles(std::integral_constant<Emit, Emit::PACKED>{});
+      } else {
+        main_tiles(std::integral_constant<Emit, Emit::WIDE>{});
       }
-      float thr[kRows];
-      uint32_t pivot[kRows], pivot_rank[kRows], samples[kRows];
-#pragma unroll
-      for (uint32_t i = 0; i < kRows; ++i) {
-        AlignedVector<uint32_t, 4> lo, hi;
-        lo.load(&hist[0][row_base + i][8 * lane_id]);
-        hi.load(&hist[0][row_base + i][8 * lane_id + 4]);
-        uint32_t local = 0;
-#pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-          local += lo[j] + hi[j];
-        }
-        samples[i] = warp::reduce_sum(local);
-        thr[i] = -INFINITY;
-        pivot[i] = 0xffffffffu;
-        pivot_rank[i] = 0;
-        if (len[i] > params.topk && samples[i] > 0) {
-          const float j = static_cast<float>(params.topk) * static_cast<float>(samples[i]) / static_cast<float>(len[i]);
-          const float alpha = 4.5f * sqrtf(2.0f / j);
-          const uint32_t rank = static_cast<uint32_t>(ceilf((1.0f + alpha) * j));
-          uint32_t bin = 0, rank_in_bin = 0;
-          if (find_rank_bin(&hist[0][row_base + i][0], rank, lane_id, bin, rank_in_bin)) {
-            pivot[i] = bin;
-            pivot_rank[i] = rank_in_bin;
-          }
-        }
-      }
-      bool any_pivot = false;
-#pragma unroll
-      for (uint32_t i = 0; i < kRows; ++i) {
-        any_pivot |= pivot[i] != 0xffffffffu;
-      }
-      if (any_pivot) {
-        for (uint32_t t = 0; t < plan.num_samples; ++t) {
-          const auto r = sample_slot(t);
-#pragma unroll
-          for (uint32_t i = 0; i < kRows; ++i) {
-            AlignedVector<uint32_t, 4> v;
-            v.load(&smem.drain_stage[r.stage][row_base + i][8 * lane_id]);
-#pragma unroll
-            for (uint32_t j = 0; j < 8; ++j) {
-              const uint32_t code = bf16_code((v[j / 2] >> (16 * (j % 2))) & 0xffffu);
-              const uint32_t key = sample_key(plan, t * kTileKeys + 8 * lane_id + j);
-              if (key - start[i] < len[i] && key < plan.sample_limit && (code >> 8) == pivot[i]) {
-                atomicAdd(&hist[1][row_base + i][code & 0xffu], 1u);
-              }
-            }
-          }
-        }
-        __syncwarp();
-#pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          uint32_t bin = 0, rank_in_bin = 0;
-          if (pivot[i] != 0xffffffffu &&
-              find_rank_bin(&hist[1][row_base + i][0], pivot_rank[i], lane_id, bin, rank_in_bin)) {
-            const uint32_t code = (pivot[i] << 8) | bin;
-            thr[i] = __uint_as_float((code ^ ((code & 0x8000u) ? 0x8000u : 0xffffu)) << 16);  // bf16 code -> value
-          }
-        }
-      }
-      // my rows of the histograms are zero again before the thresholds are published: the math warps count the next
-      // samples of this parity only after waiting for them
-      {
-        AlignedVector<uint32_t, 4> zeros;
-        zeros.fill(0);
-#pragma unroll
-        for (uint32_t level = 0; level < 2; ++level) {
-#pragma unroll
-          for (uint32_t i = 0; i < kRows; ++i) {
-#pragma unroll
-            for (uint32_t v = lane_id; v < 256 / 4; v += kWarpThreads) {
-              zeros.store(&hist[level][row_base + i][v * 4]);
-            }
-          }
-        }
-      }
-      __syncwarp();  // every lane's zeros before lane 0's release
-      // publish the thresholds for the math warps and the drains, then free the sample slots
       if (lane_id == 0) {
 #pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          smem.thr_vals[par][row_base + i] = thr[i];
+        for (uint32_t i = 0; i < kRowsPerWG; ++i) {
+          atomicAdd(&gc.cnt[par][r0 + i], cnt[i]);
         }
-        ptx::mbar_arrive(&smem.thr_full[par]);  // release: thr_vals is visible to the waiting math warps
       }
-      __syncwarp();
-      for (uint32_t t = 0; t < plan.num_samples; ++t) {
-        if (lane_id == 0) ptx::mbar_arrive(&smem.drain_empty[slot_ring.stage]);
-        slot_ring.advance();
-      }
-      slot_ring.advance_far(plan.num_tiles);  // the drains' slots
-      if (lane_id < kRows) {
-        const uint32_t row = row0 + lane_id;
-        uint32_t num_samples = 0;
-        float th = 0.0f;
+      if (emit != Emit::KEYORDER && lane_id < kRowsPerWG) {
+        uint32_t raw = cnt[0];
 #pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          if (i == lane_id) th = thr[i], num_samples = samples[i];
+        for (uint32_t i = 1; i < kRowsPerWG; ++i) {
+          raw = lane_id == i ? cnt[i] : raw;
+        }
+        const uint32_t c = min(raw, kBankCap);
+        atomicMax(&gc.fullest[par][r0 + lane_id], raw);
+        const uint32_t row = row_a + lane_id;
+        if (row < params.num_rows) params.cand_meta[static_cast<int64_t>(row) * kMetaStride + bank] = c;
+      }
+      if constexpr (kSplit) {
+        ptx::bar_sync(kNumGroups + 2, 2 * kMathThreads);  // both groups' counts are in
+      } else {
+        ptx::bar_sync(bar_id, kMathThreads);
+      }
+      if (mw == 0 && lane_id < BLOCK_Q && (!kSplit || g == 0)) {
+        const uint32_t row = block_idx * BLOCK_Q + lane_id;
+        uint32_t c = gc.cnt[par][lane_id];
+        gc.cnt[par][lane_id] = 0;
+        const uint32_t fullest = gc.fullest[par][lane_id];
+        gc.fullest[par][lane_id] = 0;
+        if (emit == Emit::KEYORDER) c = pick(plan.len, lane_id);
+        // past the slab, or a bank that filled (the banks keep their first kBankCap entries)
+        const bool overflow = c > kCap || (emit != Emit::KEYORDER && fullest > kBankCap);
+        if (row < params.num_rows) {
+          params.cand_layout[row] = emit == Emit::KEYORDER ? 0 : emit == Emit::PACKED ? 1 : 2;
+          if (emit != Emit::KEYORDER) {
+            int32_t* const meta = params.cand_meta + static_cast<int64_t>(row) * kMetaStride;
+            meta[8] = 0;
+            meta[9] = static_cast<int32_t>(kBankCap);
+            meta[10] = static_cast<int32_t>(kBanks);
+          }
         }
         if (row < params.num_rows) {
-          params.row_thresholds[row] = th;
-          params.row_samples[row] = static_cast<int32_t>(num_samples);
-        }
-      }
-    }
-  }
-
-  // A drain warp (part 0 in warp group 2, part 1 in warp group 3; each owns the kRows rows [part * kRows, (part + 1)
-  // * kRows) of every block): per block, its rows' hits of every staged main tile filtered into the slab, against the
-  // select warps' thresholds. Register arrays are indexed by r in [0, kRows); smem and the slab by the block row
-  // row_base + r.
-  SGL_DEVICE static void
-  drain(const Fp4IndexerParams& params, Smem& smem, uint32_t lane_id, uint32_t num_blocks, uint32_t part) {
-    constexpr uint32_t kRows = BLOCK_Q / kNumDrainWarps;
-    const uint32_t row_base = part * kRows;
-    uint32_t ns = 0;  // sampled blocks so far
-    Ring<kDrainSlots> slot_ring;
-    BlockPlan plan;
-    for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx < num_blocks;
-         block_idx = take_block(smem, ++k, lane_id, plan)) {
-      const uint32_t row0 = block_idx * BLOCK_Q + row_base;  // my first row
-      // my rows' bounds (part is warp-uniform: a select per row)
-      uint32_t start[kRows], len[kRows];
-#pragma unroll
-      for (uint32_t r = 0; r < kRows; ++r) {
-        start[r] = part == 0 ? plan.start[r] : plan.start[(kNumDrainWarps - 1) * kRows + r];
-        len[r] = part == 0 ? plan.len[r] : plan.len[(kNumDrainWarps - 1) * kRows + r];
-      }
-      if (plan.dense) {
-        // the math warps stored every score: count = len, T = -inf
-        if (lane_id < kRows) {
-          const uint32_t row = row0 + lane_id;
-          uint32_t c = 0;
-#pragma unroll
-          for (uint32_t i = 0; i < kRows; ++i) {
-            if (i == lane_id) c = len[i];
-          }
-          if (row < params.num_rows) {
-            params.cand_count[row] = static_cast<int32_t>(c);
-            params.cand_overflow[row] = 0;
+          params.cand_count[row] = static_cast<int32_t>(c);
+          params.cand_overflow[row] = overflow ? 1 : 0;
+          if (plan.dense) {
             params.row_thresholds[row] = -INFINITY;
             params.row_samples[row] = 0;
           }
         }
-        continue;
       }
-      const uint32_t par = ns & 1u;
-      ptx::mbar_wait_parity_suspend(&smem.thr_full[par], (ns >> 1) & 1u);
-      ++ns;
-      float thr[kRows];
+    }
+  }
+
+  // The group's 8 math warps: warp mw takes row mw / kWarpsPerRow and part mw % kWarpsPerRow of its level-1 count;
+  // the row's first warp finishes its threshold.
+  SGL_DEVICE static void select(
+      const Fp4IndexerParams& params,
+      GroupSmem& gs,
+      const BlockPlan& plan,
+      uint32_t block_idx,
+      uint32_t mw,
+      uint32_t lane_id,
+      uint32_t bar_id) {
+    constexpr uint32_t kWarpsPerRow = kMathWarps / BLOCK_Q;
+    const uint32_t r = mw / kWarpsPerRow, h = mw % kWarpsPerRow;
+    const uint32_t start = pick(plan.start, r), len = pick(plan.len, r);
+    AlignedVector<uint32_t, 4> lo, hi;
+    lo.load(&gs.hist[0][r][8 * lane_id]);
+    hi.load(&gs.hist[0][r][8 * lane_id + 4]);
+    uint32_t local = 0;
 #pragma unroll
-      for (uint32_t i = 0; i < kRows; ++i) {
-        thr[i] = smem.thr_vals[par][row_base + i];
+    for (uint32_t j = 0; j < 4; ++j) {
+      local += lo[j] + hi[j];
+    }
+    const uint32_t samples = warp::reduce_sum(local);
+    uint32_t pivot = 0xffffffffu, pivot_rank = 0;
+    if (len > params.topk && samples > 0) {
+      const float j = static_cast<float>(params.topk) * static_cast<float>(samples) / static_cast<float>(len);
+      const float alpha = 4.5f * sqrtf(2.0f / j);
+      const uint32_t rank = static_cast<uint32_t>(ceilf((1.0f + alpha) * j));
+      uint32_t bin = 0, rank_in_bin = 0;
+      if (find_rank_bin(&gs.hist[0][r][0], rank, lane_id, bin, rank_in_bin)) {
+        pivot = bin;
+        pivot_rank = rank_in_bin;
       }
-      __syncwarp();
-      if (lane_id == 0) ptx::mbar_arrive(&smem.thr_empty[par]);
-      slot_ring.advance(plan.num_samples);  // the select warps free the sample slots
-      // ---- main tiles ----
-      uint32_t thr2[kRows];
+    }
+    if (pivot != 0xffffffffu) {
+      const uint32_t num_vec = plan.num_samples * (kTileKeys / 8);
+      for (uint32_t v = h * 32 + lane_id; v < num_vec; v += 32 * kWarpsPerRow) {
+        AlignedVector<uint32_t, 4> x;
+        x.load(&gs.samp[r][8 * v]);
 #pragma unroll
-      for (uint32_t i = 0; i < kRows; ++i) {
-        const uint32_t h = __float_as_uint(thr[i]) >> 16;  // bf16-exact (a code value or -inf)
-        thr2[i] = h | (h << 16);
-      }
-      uint32_t count[kRows];  // my rows' candidates
-      if constexpr (kRows == 1) {
-        // One row per drain warp (64 heads). A pass covers kDrainPass tiles; lane l owns the row's 32-key word of
-        // tile l / 8 that math warp l % 8 reduced: its hit bits come from that warp's mask (or, for tiles staged
-        // before the threshold was published, from the staged scores), a scan over the lanes gives the slab slots,
-        // and max(hits per word) rounds of one score load and two predicated stores write them (highest key first,
-        // from the word's last slot down).
-        static_assert(kDrainPass * kNumMathWarps == kWarpThreads, "one mask word per lane and pass");
-        const uint32_t my_u = lane_id / kNumMathWarps, my_w = lane_id % kNumMathWarps;
-#pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          count[i] = 0;
-        }
-        // kDrainPass tiles per pass, tiles [0, kMaskStart) (filtered from the staged scores) in passes of their own.
-        const uint32_t mask_start = min(kMaskStart, plan.num_tiles);
-        for (uint32_t t = 0; t < plan.num_tiles;) {
-          const bool from_scores = t < mask_start;
-          const uint32_t nt = min(kDrainPass, (from_scores ? mask_start : plan.num_tiles) - t);
-          for (uint32_t u = 0; u < nt; ++u) {
-            Ring<kDrainSlots> r = slot_ring;
-            r.advance(u);
-            // suspended: a spinning wait takes issue slots from the math warps of this SM sub-partition
-            ptx::mbar_wait_parity_suspend(&smem.drain_full[r.stage], r.phase);
+        for (uint32_t j = 0; j < 8; ++j) {
+          const uint32_t code = bf16_code((x[j / 2] >> (16 * (j % 2))) & 0xffffu);
+          const uint32_t key = sample_key(plan, 8 * v + j);
+          if (key - start < len && key < plan.sample_limit && (code >> 8) == pivot) {
+            atomicAdd(&gs.hist[1][r][code & 0xffu], 1u);
           }
-          Ring<kDrainSlots> my_ring = slot_ring;
-          my_ring.advance(my_u);
-          const uint32_t slot = my_ring.stage;
-          const uint32_t word_key = plan.kv_base + (t + my_u) * kTileKeys + my_w * kWarpThreads;
-#pragma unroll
-          for (uint32_t i = 0; i < kRows; ++i) {
-            uint32_t m = 0;
-            if (my_u < nt) {
-              if (from_scores) {
-#pragma unroll
-                for (uint32_t c = 0; c < kWarpThreads / 8; ++c) {
-                  AlignedVector<uint32_t, 4> v;
-                  v.load(&smem.drain_stage[slot][row_base + i][my_w * kWarpThreads + 8 * c]);
-                  const uint32_t key0 = word_key + 8 * c;
-                  const int32_t lo = min(max(static_cast<int32_t>(start[i] - key0), 0), 8);
-                  const int32_t hi = min(max(static_cast<int32_t>(start[i] + len[i] - key0), 0), 8);
-                  m |= (hits8(v, thr2[i]) & ((1u << hi) - 1u) & ~((1u << lo) - 1u)) << (8 * c);
-                }
-              } else {
-                m = smem.drain_mask[slot][my_w][row_base + i];
-              }
-            }
-            const uint32_t n = __popc(m);
-            const uint32_t inc = warp::inclusive_sum(n);
-            const uint32_t top = count[i] + inc - 1;  // the word's last slot
-            count[i] += __shfl_sync(warp::kFullMask, inc, kWarpThreads - 1);
-            const uint32_t rounds = __reduce_max_sync(warp::kFullMask, n);
-            const uint32_t key = word_key - start[i];
-            const uint16_t* const sp = &smem.drain_stage[slot][row_base + i][my_w * kWarpThreads];
-            uint16_t* const scores = static_cast<uint16_t*>(params.cand_scores) + static_cast<int64_t>(row0 + i) * kCap;
-            int32_t* const indices = params.cand_indices + static_cast<int64_t>(row0 + i) * kCap;
-            // round r writes the word's (r+1)-th highest hit to slot top - r; a row past kCap (rare) also tests lo
-            const uint32_t lo = top + 1 > kCap ? top + 1 - kCap : 0u;
-            const auto store_rounds = [&](auto capped_t) {
-              constexpr bool kCapped = decltype(capped_t)::value;
-              int32_t left = static_cast<int32_t>(n);  // hits of the word not yet written
-              for (uint32_t r0 = 0; r0 < rounds; r0 += kRoundUnroll) {
-                uint16_t* const ps = scores + (top - r0);
-                int32_t* const pi = indices + (top - r0);
-#pragma unroll
-                for (uint32_t k = 0; k < kRoundUnroll; ++k) {
-                  const uint32_t j = ptx::bfind(m | 1u);  // key 0 once the word is empty (the store is off)
-                  m &= ~(1u << j);
-                  const uint32_t h = sp[j];
-                  const bool store = left > static_cast<int32_t>(k) && (!kCapped || r0 + k >= lo);
-                  ptx::st_global_u16_if(store, ps - k, h);
-                  ptx::st_global_if(store, pi - k, key + j);
-                }
-                left -= kRoundUnroll;
-              }
-            };
-            if (count[i] > kCap) {  // uniform
-              store_rounds(std::true_type{});
-            } else {
-              store_rounds(std::false_type{});
-            }
-          }
-          __syncwarp();  // every score of the slots was read
-          if (lane_id == 0) {
-            Ring<kDrainSlots> r = slot_ring;
-            for (uint32_t u = 0; u < nt; ++u, r.advance()) {
-              ptx::mbar_arrive(&smem.drain_empty[r.stage]);
-            }
-          }
-          slot_ring.advance(nt);
-          t += nt;
-        }
-      } else {
-        // Several rows per drain warp (32 heads: two); one word per lane serializes them, so per tile lane l owns
-        // kLaneKeys keys of one of my rows (l / kRowLanes): their hit bits come from the math warp's mask (or, for
-        // tiles staged before the threshold was published, from the staged scores), a scan over the row's lanes gives
-        // the slab slots, and max(hits per lane) rounds of one score load and two predicated stores write them
-        // (highest key first, from the chain's last slot down).
-        constexpr uint32_t kRowLanes = kWarpThreads / kRows;   // 16
-        constexpr uint32_t kLaneKeys = kTileKeys / kRowLanes;  // 16
-        const uint32_t my_r = lane_id / kRowLanes, my_row = row_base + my_r, seg_lane = lane_id % kRowLanes;
-        const uint32_t first = seg_lane * kLaneKeys;  // my keys within the tile
-        const uint32_t word = first / kWarpThreads, shift = first % kWarpThreads;
-        uint32_t my_start = 0, my_len = 0, my_thr2 = 0, my_count = 0;
-#pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          if (i == my_r) my_start = start[i], my_len = len[i], my_thr2 = thr2[i];
-        }
-        uint16_t* const my_scores =
-            static_cast<uint16_t*>(params.cand_scores) + static_cast<int64_t>(row0 + my_r) * kCap;
-        int32_t* const my_indices = params.cand_indices + static_cast<int64_t>(row0 + my_r) * kCap;
-        constexpr uint32_t kLaneMask = kLaneKeys == 32 ? 0xffffffffu : (1u << kLaneKeys) - 1u;
-        // Tiles [0, kMaskStart): staged before the math warps had the thresholds, filtered here from the scores.
-        const uint32_t mask_start = min(kMaskStart, plan.num_tiles);
-        for (uint32_t t = 0; t < mask_start; ++t) {
-          // suspended: a spinning wait takes issue slots from the math warps of this SM sub-partition
-          ptx::mbar_wait_parity_suspend(&smem.drain_full[slot_ring.stage], slot_ring.phase);
-          const uint32_t slot_idx = slot_ring.stage;
-          const uint32_t tile_key = plan.kv_base + t * kTileKeys;
-          uint32_t m = 0;
-#pragma unroll
-          for (uint32_t c = 0; c < kLaneKeys / 8; ++c) {
-            AlignedVector<uint32_t, 4> v;
-            v.load(&smem.drain_stage[slot_idx][my_row][first + 8 * c]);
-            const uint32_t key0 = tile_key + first + 8 * c;
-            const int32_t lo = min(max(static_cast<int32_t>(my_start - key0), 0), 8);
-            const int32_t hi = min(max(static_cast<int32_t>(my_start + my_len - key0), 0), 8);
-            m |= (hits8(v, my_thr2) & ((1u << hi) - 1u) & ~((1u << lo) - 1u)) << (8 * c);
-          }
-          const uint32_t n = __popc(m);
-          const uint32_t inc = warp::inclusive_sum<kRowLanes>(n, seg_lane);
-          const uint32_t total = __shfl_sync(warp::kFullMask, inc, kRowLanes - 1, kRowLanes);
-          uint32_t sl = my_count + inc - n;
-          my_count += total;
-          const uint32_t rounds = __reduce_max_sync(warp::kFullMask, n);
-          for (uint32_t r = 0; r < rounds; ++r) {
-            const bool hit = m != 0;
-            const uint32_t j = (__ffs(m) - 1) & (kLaneKeys - 1);
-            m &= m - 1;
-            const uint32_t h = smem.drain_stage[slot_idx][my_row][first + j];
-            const bool store = hit && sl < kCap;
-            ptx::st_global_u16_if(store, my_scores + sl, h);
-            ptx::st_global_if(store, my_indices + sl, tile_key + first + j - my_start);
-            sl += hit ? 1u : 0u;
-          }
-          __syncwarp();  // every score of the slot was read
-          if (lane_id == 0) ptx::mbar_arrive(&smem.drain_empty[slot_idx]);
-          slot_ring.advance();
-        }
-        // Tiles [kMaskStart, end): the math warps' masks, kDrainPass tiles per pass (their chains interleave and
-        // share one round count).
-        for (uint32_t t = mask_start; t < plan.num_tiles; t += kDrainPass) {
-          const uint32_t nt = min(kDrainPass, plan.num_tiles - t);
-          uint32_t m[kDrainPass], slot_idx[kDrainPass];
-#pragma unroll
-          for (uint32_t u = 0; u < kDrainPass; ++u) {
-            Ring<kDrainSlots> r = slot_ring;
-            r.advance(u);
-            slot_idx[u] = r.stage;
-            m[u] = 0;
-            if (u < nt) {
-              ptx::mbar_wait_parity_suspend(&smem.drain_full[r.stage], r.phase);
-              m[u] = (smem.drain_mask[r.stage][word][my_row] >> shift) & kLaneMask;
-            }
-          }
-          // per chain: hits n, last slot top (the highest key goes there first), rounds >= lo land below kCap
-          uint32_t n[kDrainPass], top[kDrainPass], lo[kDrainPass], key[kDrainPass];
-          uint32_t most = 0;
-#pragma unroll
-          for (uint32_t u = 0; u < kDrainPass; ++u) {
-            n[u] = __popc(m[u]);
-            const uint32_t inc = warp::inclusive_sum<kRowLanes>(n[u], seg_lane);
-            const uint32_t total = __shfl_sync(warp::kFullMask, inc, kRowLanes - 1, kRowLanes);
-            top[u] = my_count + inc - 1;
-            lo[u] = top[u] + 1 > kCap ? top[u] + 1 - kCap : 0u;
-            key[u] = plan.kv_base + (t + u) * kTileKeys + first - my_start;
-            my_count += total;
-            most = max(most, n[u]);
-          }
-          const uint32_t rounds = __reduce_max_sync(warp::kFullMask, most);
-          // round r writes each chain's (r+1)-th highest hit to slot top - r; a row past kCap (rare) also tests lo
-          const auto store_rounds = [&](auto capped_t) {
-            constexpr bool kCapped = decltype(capped_t)::value;
-            const uint16_t* sp[kDrainPass];
-#pragma unroll
-            for (uint32_t u = 0; u < kDrainPass; ++u) {
-              sp[u] = &smem.drain_stage[slot_idx[u]][my_row][first];
-            }
-            int32_t left[kDrainPass];  // hits of the chain not yet written
-#pragma unroll
-            for (uint32_t u = 0; u < kDrainPass; ++u) {
-              left[u] = static_cast<int32_t>(n[u]);
-            }
-            for (uint32_t r0 = 0; r0 < rounds; r0 += kRoundUnroll) {
-#pragma unroll
-              for (uint32_t u = 0; u < kDrainPass; ++u) {
-                uint16_t* const ps = my_scores + (top[u] - r0);
-                int32_t* const pi = my_indices + (top[u] - r0);
-#pragma unroll
-                for (uint32_t k = 0; k < kRoundUnroll; ++k) {
-                  const uint32_t j = ptx::bfind(m[u] | 1u);  // key 0 once the chain is empty (the store is off)
-                  m[u] &= ~(1u << j);
-                  const uint32_t h = sp[u][j];
-                  const bool store = left[u] > static_cast<int32_t>(k) && (!kCapped || r0 + k >= lo[u]);
-                  ptx::st_global_u16_if(store, ps - k, h);
-                  ptx::st_global_if(store, pi - k, key[u] + j);
-                }
-                left[u] -= kRoundUnroll;
-              }
-            }
-          };
-          if (__any_sync(warp::kFullMask, my_count > kCap)) {
-            store_rounds(std::true_type{});
-          } else {
-            store_rounds(std::false_type{});
-          }
-          __syncwarp();  // every score of the slots was read
-          if (lane_id == 0) {
-            for (uint32_t u = 0; u < nt; ++u) {
-              ptx::mbar_arrive(&smem.drain_empty[slot_idx[u]]);
-            }
-          }
-          slot_ring.advance(nt);
-        }
-#pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          count[i] = __shfl_sync(warp::kFullMask, my_count, i * kRowLanes);
-        }
-      }
-      if (lane_id < kRows) {
-        const uint32_t row = row0 + lane_id;
-        uint32_t c = 0;
-#pragma unroll
-        for (uint32_t i = 0; i < kRows; ++i) {
-          if (i == lane_id) c = count[i];
-        }
-        if (row < params.num_rows) {
-          params.cand_count[row] = static_cast<int32_t>(c);
-          params.cand_overflow[row] = c > kCap ? 1 : 0;
         }
       }
     }
+    ptx::bar_sync(bar_id, kMathThreads);
+    if (h == 0) {
+      float thr = -INFINITY;
+      uint32_t bin = 0, rank_in_bin = 0;
+      if (pivot != 0xffffffffu && find_rank_bin(&gs.hist[1][r][0], pivot_rank, lane_id, bin, rank_in_bin)) {
+        const uint32_t code = (pivot << 8) | bin;
+        thr = __uint_as_float((code ^ ((code & 0x8000u) ? 0x8000u : 0xffffu)) << 16);
+      }
+      __syncwarp();
+      AlignedVector<uint32_t, 4> zeros;
+      zeros.fill(0);
+#pragma unroll
+      for (uint32_t level = 0; level < 2; ++level) {
+#pragma unroll
+        for (uint32_t v = lane_id; v < 256 / 4; v += kWarpThreads) {
+          zeros.store(&gs.hist[level][r][v * 4]);
+        }
+      }
+      if (lane_id == 0) {
+        gs.thr[r] = thr;
+        const uint32_t row = block_idx * BLOCK_Q + r;
+        if (row < params.num_rows) {
+          params.row_thresholds[row] = thr;
+          params.row_samples[row] = static_cast<int32_t>(samples);
+        }
+      }
+    }
+    ptx::bar_sync(bar_id, kMathThreads);
   }
 };
 
@@ -1346,9 +1040,13 @@ __global__ void __launch_bounds__(Impl::kNumThreads, 1)
 
 }  // namespace device::fp4_indexer
 
-template <uint32_t kNumHeads, uint32_t kNumKVStages, uint32_t kDrainSlots>
+template <uint32_t kNumHeads>
 struct Fp4IndexerKernel {
-  using Impl = device::fp4_indexer::Fp4IndexerImpl<kNumHeads, kNumKVStages, kDrainSlots>;
+  using Impl = device::fp4_indexer::Fp4IndexerImpl<kNumHeads, false>;
+  using SplitImpl = device::fp4_indexer::Fp4IndexerImpl<kNumHeads, true>;
+  // a launch of fewer blocks than this per SM splits every block over both groups of a CTA (blocks, not rows: measured
+  // on 64 heads, 768 2-row blocks run faster unsplit)
+  static constexpr uint32_t kSplitBlocksPerSm = 4;
 
   static void
   run(tvm::ffi::TensorView q_fp4,
@@ -1362,6 +1060,8 @@ struct Fp4IndexerKernel {
       tvm::ffi::TensorView cand_indices,
       tvm::ffi::TensorView cand_count,
       tvm::ffi::TensorView cand_overflow,
+      tvm::ffi::TensorView cand_layout,
+      tvm::ffi::TensorView cand_meta,
       tvm::ffi::TensorView row_thresholds,
       tvm::ffi::TensorView row_samples,
       tvm::ffi::TensorView sched,
@@ -1372,7 +1072,7 @@ struct Fp4IndexerKernel {
     auto N = SymbolicSize{"keys"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({R, kNumHeads, Impl::kKeyBytes})  //
+    TensorMatcher({R, kNumHeads, Impl::kKeyBytes})
         .with_dtype<int8_t>()
         .with_device(device_)
         .ensure_alignment(16)
@@ -1397,14 +1097,23 @@ struct Fp4IndexerKernel {
         .with_device(device_)
         .ensure_alignment(16)
         .verify(weights);
-    TensorMatcher({R})  //
+    TensorMatcher({R})
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(ks)
         .verify(ke)
         .verify(cand_count)
         .verify(cand_overflow)
+        .verify(cand_layout)
         .verify(row_samples);
+    TensorMatcher({R})  //
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .verify(row_thresholds);
+    TensorMatcher({R, Impl::kMetaStride})  //
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(cand_meta);
     TensorMatcher({R, Impl::kCap})  //
         .with_dtype<bf16_t>()
         .with_device(device_)
@@ -1413,15 +1122,15 @@ struct Fp4IndexerKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(cand_indices);
-    TensorMatcher({R})  //
-        .with_dtype<fp32_t>()
+    TensorMatcher({1})  //
+        .with_dtype<int32_t>()
         .with_device(device_)
-        .verify(row_thresholds);
+        .verify(sched);
     const auto num_rows = static_cast<uint32_t>(R.unwrap());
     const auto num_kv = static_cast<uint32_t>(N.unwrap());
     const DLDevice device = device_.unwrap();
     CHECK_HOST(num_rows > 0 && num_kv > 0 && topk > 0);
-    CHECK_HOST(num_kv % 4 == 0) << "the scale tensor map needs a multiple of 4 keys";
+    const uint32_t num_blocks = div_ceil(num_rows, Impl::BLOCK_Q);
 
     Fp4IndexerParams params{};
     params.tmap_q = tma::make_map(
@@ -1431,12 +1140,6 @@ struct Fp4IndexerKernel {
         {Impl::kKeyBytes},
         {Impl::kKeyBytes, Impl::UMMA_N},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_64B});
-    params.tmap_q_sf = tma::make_map(
-        q_sf.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_INT32,
-        {kNumHeads, num_rows},
-        {kNumHeads * 4ull},
-        {kNumHeads, Impl::BLOCK_Q});
     params.tmap_weights = tma::make_map(
         weights.data_ptr(),
         CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
@@ -1450,9 +1153,7 @@ struct Fp4IndexerKernel {
         {Impl::kKeyBytes},
         {Impl::kKeyBytes, Impl::kTileKeys},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_64B});
-    params.tmap_sf_kv = tma::make_map(
-        kv_sf.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_INT32, {num_kv, 1}, {num_kv * 4ull}, {Impl::kTileKeys, 1});
-    for (uint32_t m = 0; m < 6; ++m) {
+    for (uint32_t m = 0; m < Impl::kNumSampleStrides; ++m) {
       const uint64_t stride = Impl::sample_stride(m);
       params.tmap_kv_strided[m] = tma::make_map(
           kv_fp4.data_ptr(),
@@ -1463,36 +1164,39 @@ struct Fp4IndexerKernel {
           {.swizzle = CU_TENSOR_MAP_SWIZZLE_64B});
       params.sample_limit[m] = static_cast<uint32_t>(num_kv / stride * stride);
     }
-    params.q_fp4 = static_cast<const int8_t*>(q_fp4.data_ptr());
     params.q_sf = static_cast<const int32_t*>(q_sf.data_ptr());
-    params.kv_fp4 = static_cast<const int8_t*>(kv_fp4.data_ptr());
     params.kv_sf = static_cast<const int32_t*>(kv_sf.data_ptr());
-    params.weights = weights.data_ptr();
     params.ks = static_cast<const int32_t*>(ks.data_ptr());
     params.ke = static_cast<const int32_t*>(ke.data_ptr());
-    params.cand_scores = cand_scores.data_ptr();
-    params.cand_indices = static_cast<int32_t*>(cand_indices.data_ptr());
     params.cand_count = static_cast<int32_t*>(cand_count.data_ptr());
     params.cand_overflow = static_cast<int32_t*>(cand_overflow.data_ptr());
+    params.cand_scores = static_cast<uint16_t*>(cand_scores.data_ptr());
+    params.cand_indices = static_cast<int32_t*>(cand_indices.data_ptr());
+    params.cand_layout = static_cast<int32_t*>(cand_layout.data_ptr());
+    params.cand_meta = static_cast<int32_t*>(cand_meta.data_ptr());
     params.row_thresholds = static_cast<float*>(row_thresholds.data_ptr());
     params.row_samples = static_cast<int32_t*>(row_samples.data_ptr());
     params.num_rows = num_rows;
     params.num_kv = num_kv;
     params.topk = static_cast<uint32_t>(topk);
-    TensorMatcher({1})  // sched
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .verify(sched);
     params.sched = static_cast<uint32_t*>(sched.data_ptr());
+    params.zero = 0;
 
     const auto kernel = device::fp4_indexer::fp4_indexer_kernel<Impl>;
+    const auto split = device::fp4_indexer::fp4_indexer_kernel<SplitImpl>;
     const auto num_sms = init_once([&] {
       runtime::set_max_dynamic_smem(kernel, Impl::kSmemBytes);
+      runtime::set_max_dynamic_smem(split, SplitImpl::kSmemBytes);
       return runtime::get_sm_count(device.device_id);
     });
-    const uint32_t num_blocks = div_ceil(num_rows, Impl::BLOCK_Q);
-    const uint32_t grid = std::min(num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : num_sms, num_blocks);
-    LaunchKernel(grid, Impl::kNumThreads, device, Impl::kSmemBytes)(kernel, params);
+    const uint32_t max_ctas = num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : num_sms;
+    const uint32_t grid = std::min(max_ctas, div_ceil(num_blocks, Impl::kNumGroups));
+    if (num_blocks < kSplitBlocksPerSm * num_sms) {
+      LaunchKernel(std::min(max_ctas, num_blocks), SplitImpl::kNumThreads, device, SplitImpl::kSmemBytes)(
+          split, params);
+    } else {
+      LaunchKernel(grid, Impl::kNumThreads, device, Impl::kSmemBytes)(kernel, params);
+    }
   }
 };
 
