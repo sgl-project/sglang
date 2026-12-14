@@ -1300,6 +1300,11 @@ __global__ __launch_bounds__(BS) void k_refine(
     const uint32_t above = s_above;
     const uint32_t nraw = s_nraw;
     if (tx == 0) {
+      // The last block's reset cannot reach the RC_WIN / RC_CAND loads above:
+      // they are agent-scope atomics, and agent_release_fence's vmcnt(0) waits
+      // for their data to return before this increment issues.  An ACQ_REL
+      // increment would add the L2 writeback that fence avoids, about 6 us a
+      // call on 8-row requests (MI355X).
       agent_release_fence();
       const uint32_t d = __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       if (d + 1u == G) {

@@ -5,7 +5,8 @@ that predates the FP4 selector; it times what the DCP1 dispatch of that tree run
   fp4_topk: FlyDSL's FP4 logits then sgl_kernel's fast_topk_transform_fused (baseline);
             otherwise both FP4 paths on every case either can take: the scorer +
             selector (fp4_paged_mqa_topk) and FlyDSL's logits + topk_from_logits,
-            with "dispatched" naming the one fp4_topk_paged picks.
+            with "dispatched" naming the one fp4_topk_paged picks (neither below
+            its width floor). Every variant times the same seeded inputs.
   fp8_topk: the FP8 indexer's logits + histogram launch and topk_transform, which the
             FP4 selector must leave alone.
 One JSON line per case and variant. hot = one buffer set; cold = a distinct set per
@@ -184,8 +185,9 @@ def bench_fp4(baseline: bool):
         width = cols * PAGE
         total = seqs * cols + 3
         cap = max(width, TOPK)
-        g = torch.Generator(device="cuda").manual_seed(rows + width)
-        # fp4_decode_scored_topk's shape gate
+        g = torch.Generator(device="cuda")
+        # fp4_topk_paged's width and row limits, then fp4_decode_scored_topk's shape gate
+        taken = width >= 65536 and rows <= 32
         scored = seqs == 1 and rows_per_seq == 1
 
         def rand_bytes(*shape, low=0, high=256):
@@ -227,6 +229,11 @@ def bench_fp4(baseline: bool):
                 "idx": torch.empty(rows, cap, dtype=torch.int32, device="cuda"),
                 "val": torch.empty(rows, cap, device="cuda"),
             }
+
+        def fresh(stride=0):
+            # every variant, on either tree, times the same inputs
+            g.manual_seed(rows + width)
+            return lambda: build(stride)
 
         def flydsl(c):
             return fp4_index_hip.fp4_paged_mqa_logits(
@@ -283,21 +290,21 @@ def bench_fp4(baseline: bool):
             )
 
         if baseline:
-            emit("fp4_topk", case, "flydsl+fast_topk", build, fast_topk)
+            emit("fp4_topk", case, "flydsl+fast_topk", fresh(), fast_topk)
             continue
         if rows_per_seq in (1, 4, 8):
             emit(
                 "fp4_topk",
-                {**case, "dispatched": scored},
+                {**case, "dispatched": taken and scored},
                 "scorer+selector",
-                lambda: build(fp4_logits.hist_stride()),
+                fresh(fp4_logits.hist_stride()),
                 scorer_selector,
             )
         emit(
             "fp4_topk",
-            {**case, "dispatched": not scored},
+            {**case, "dispatched": taken and not scored},
             "flydsl+selector",
-            lambda: build(topk.hist_stride()),
+            fresh(topk.hist_stride()),
             logits_selector,
         )
 

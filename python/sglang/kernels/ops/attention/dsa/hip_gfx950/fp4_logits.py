@@ -76,8 +76,10 @@ def fp4_paged_mqa_topk(
 
     The scorer arguments are fp4_index_hip.fp4_paged_mqa_logits's: payload
     [pages, 4096] and scale [pages, 256] uint8, weights [rows, 32] fp32, and
-    request s owning block-table row s and the rows_per_seq <= 8 query rows from
-    query_start_loc[s], the same count for every request. Row r is mapped
+    request s owning block-table row s and query rows s * rows_per_seq onward,
+    rows_per_seq <= 8 for every request. Only query_start_loc's length is read:
+    its contents must be that uniform split, arange(0, rows + 1, rows_per_seq),
+    as every decode / verify caller builds it. Row r is mapped
     through page_table_1 row r. ghist [>=rows, hist_stride()] and cursor
     [>=rows, 32] int32 must be zero on entry and are left zero; cand_idx int32
     and cand_val fp32 are contiguous [>=rows, cap] scratch with

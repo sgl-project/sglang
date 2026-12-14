@@ -288,8 +288,9 @@ struct Fp4LogitsHistKernel {
   /// For each row with n = min(row_ends[r], row_cap) > TOPK, the only rows that
   /// topk_select.cuh reads: logits[r, k] for k < n, and the row's histogram
   /// added into ghist, whose rows are k histograms of 2^DSA_TOPK_HIST_BITS + 64
-  /// bins.  Other rows are left as they were.  A sequence's rows are
-  /// query_start_loc's, at most rows_per_seq <= 8 of them.
+  /// bins.  Other rows are left as they were.  Sequence s owns rows
+  /// s * rows_per_seq onward, rows_per_seq <= 8; query_start_loc must hold that
+  /// uniform split and only its length is checked.
   static void
   run(const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView q_scale,

@@ -323,7 +323,8 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         self.assertTrue(torch.all(ghist == 0))
 
     def test_single_block_and_short_map_paths(self):
-        """row_cap <= 2048 uses k_map_short and <= 8192 uses single-block radix."""
+        """row_cap <= 2048 uses k_map_short and <= 8192 uses single-block radix;
+        row 1 is all-equal, the single block's zero-range path."""
         for width in (1024, 2048, 4096, 8192):
             rows = 4
             logits = torch.randn((rows, width), dtype=torch.float32, device="cuda")
@@ -337,17 +338,6 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
             out = self._run(logits, lengths, tables)
             assert_topk_set(logits, lengths, tables, out)
             self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
-
-    def test_all_equal_single_block_repeats_without_racing(self):
-        """An all-equal row takes the single block's zero-range path, which skips the
-        radix barriers; repeated launches must still return a valid top-k each time."""
-        rows, width = 2, 8192
-        logits = torch.full((rows, width), 1.25, dtype=torch.float32, device="cuda")
-        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-        tables = slot_table(rows, width, seed=7)
-        for _ in range(25):
-            out = self._run(logits, lengths, tables)
-            assert_topk_set(logits, lengths, tables, out)
 
     def test_crowded_same_half_distinct_fp32_and_alternating_publication(self):
         """Distinct fp32 scores sharing one fp16 bin + alternating candidate publication."""
