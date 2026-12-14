@@ -2,6 +2,7 @@
 its start-up checks, and the hash property its shard indexing relies on. CPU only."""
 
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -62,6 +63,22 @@ def _startup(*, hip=True, gfx950=True, tp=4, dp=1):
         _resolve_engram_config(None)
 
 
+@contextmanager
+def _all_gather_rank0():
+    """Rank 0 of TP4 without DP attention, with --engram-config lookup all_gather."""
+    with (
+        patch(
+            "sglang.srt.layers.engram.resolve_engram_config",
+            return_value=EngramConfig(lookup="all_gather"),
+        ),
+        patch(
+            "sglang.srt.layers.engram.get_parallel",
+            return_value=SimpleNamespace(tp_size=4, tp_rank=0, attn_dp_size=1),
+        ),
+    ):
+        yield
+
+
 class TestEngramAllGatherConfig(CustomTestCase):
     def test_all_gather_is_a_lookup_value(self):
         config = EngramConfig.from_dict({"lookup": "all_gather"})
@@ -89,14 +106,7 @@ class TestEngramAllGatherStartup(CustomTestCase):
     def test_mxfp4_tables_fail_at_construction(self):
         bounds = tuple(range(0, 10 * COLUMNS + 1, 10))
         with (
-            patch(
-                "sglang.srt.layers.engram.resolve_engram_config",
-                return_value=EngramConfig(lookup="all_gather"),
-            ),
-            patch(
-                "sglang.srt.layers.engram.get_parallel",
-                return_value=SimpleNamespace(tp_size=4, tp_rank=0),
-            ),
+            _all_gather_rank0(),
             self.assertRaisesRegex(ValueError, "all_gather.*MXFP4"),
         ):
             EngramEmbedding(
