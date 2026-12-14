@@ -38,6 +38,10 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_mxfp8_dynamic
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import apply_module_patch
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -88,7 +92,7 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
-        out = torch.ops.npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)
 
@@ -216,9 +220,10 @@ class ModelSlimConfig(QuantizationConfig):
 
             is_dsv4 = is_deepseek_v4(hf_config)
         if is_dsv4:
-            from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+            from sglang.srt.model_loader.deepseek_v4_names import (
+                remap_weight_name_to_dpsk_hf_format as remap,
+            )
 
-            remap = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
             quant_config = {
                 (remap(k) if isinstance(k, str) else k): v
                 for k, v in quant_config.items()

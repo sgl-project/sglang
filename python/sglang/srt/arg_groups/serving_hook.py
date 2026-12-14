@@ -223,6 +223,7 @@ def handle_media_url_security(server_args: Any):
             cfg.media_url_timeout,
             cfg.allow_local_media_files,
             cfg.allow_private_media_hosts,
+            allowed_local_media_paths=cfg.allowed_local_media_paths,
         ),
     )
 
@@ -371,6 +372,10 @@ def handle_environment_variables(server_args: Any):
         )
     if cfg.enable_dsa_fp4_indexer and not is_gfx95_supported():
         raise ValueError("--enable-dsa-fp4-indexer requires gfx950 GPUs.")
+    if cfg.enable_dsa_fp4_indexer and cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-dsa-fp4-indexer is not supported with --enable-unified-memory."
+        )
     # FP8 W_o GEMM needs DeepGEMM JIT. Enable exactly where the runtime can
     # run it, mirroring the forward scale split: the default sm100 UE8M0
     # path, or explicit opt-in on sm90 (FP32 scales) and sm120 (UE8M0).
@@ -405,8 +410,16 @@ def handle_other_validations(server_args: Any):
 
     # Handle optimistic prefill validation
     if cfg.optimistic_prefill_attempts > 0 and cfg.disaggregation_mode == "prefill":
-        if cfg.pp_size > 1:
-            logger.warning("Optimistic prefill does not support pp_size > 1")
+        # Under PP only prefill_complete resolves parked requests on a PP-wide
+        # consensus; the other policies' yield paths act on per-stage polls.
+        if (
+            cfg.pp_size > 1
+            and cfg.disaggregation_decode_allocation_policy != "prefill_complete"
+        ):
+            logger.warning(
+                "Optimistic prefill supports pp_size > 1 only with "
+                "--disaggregation-decode-allocation-policy prefill_complete"
+            )
             declare_resolution(
                 server_args,
                 "_handle_other_validations",
@@ -584,6 +597,14 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             _speculative_draft_quantization_explicitly_set=cfg.speculative_draft_model_quantization
             is not None,
+        )
+    if cfg._moe_runner_backend_explicitly_set is None:
+        # The record, not the view: hooks and passes declare backends over auto
+        # later; a rebuilt record keeps the first resolution's answer.
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            _moe_runner_backend_explicitly_set=server_args.moe_runner_backend != "auto",
         )
     if cfg.speculative_draft_model_quantization is None:
         declare_resolution(

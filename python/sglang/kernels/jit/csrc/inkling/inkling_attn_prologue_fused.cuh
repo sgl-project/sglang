@@ -108,6 +108,7 @@ struct AttnPrologueParams {
   const void* __restrict__ v_weight;
   void* __restrict__ k_inter;  // [max_bs, q, W-1, Dkv]
   void* __restrict__ v_inter;
+  const int32_t* __restrict__ inter_rows;  // optional int32 [B] inter row per seq
   // norms
   const void* __restrict__ q_gamma;  // [head_dim]
   const void* __restrict__ k_gamma;  // [head_dim]
@@ -293,7 +294,8 @@ __global__ __launch_bounds__(1024, 1) void inkling_attn_prologue_kernel(const __
   }
 
   if (valid) {  // save_intermediate_conv_windows (raw copies)
-    auto* op = ip + static_cast<int64_t>(seq) * p.inter_stride_b + static_cast<int64_t>(tq) * p.inter_stride_t + ch;
+    const int64_t inter_row = p.inter_rows != nullptr ? p.inter_rows[seq] : static_cast<int64_t>(seq);
+    auto* op = ip + inter_row * p.inter_stride_b + static_cast<int64_t>(tq) * p.inter_stride_t + ch;
 #pragma unroll
     for (int w = 0; w < W1; ++w) {
       const int position = static_cast<int>(tq) + 1 + w;
@@ -396,7 +398,8 @@ struct AttnPrologueKernel {
       int64_t q_num,
       int64_t do_store,
       int64_t page_size,
-      tvm::ffi::TensorView log_tau) {
+      tvm::ffi::TensorView log_tau,
+      tvm::ffi::TensorView inter_rows) {
     using namespace host;
     const uint32_t T = static_cast<uint32_t>(qkvr.size(0));
     const uint32_t B = static_cast<uint32_t>(cache_indices.size(0));
@@ -416,6 +419,15 @@ struct AttnPrologueKernel {
         k_inter.stride(3) == 1 && v_inter.stride(3) == 1 && k_inter.stride(0) == v_inter.stride(0) &&
             k_inter.stride(1) == v_inter.stride(1) && k_inter.stride(2) == v_inter.stride(2),
         "inter buffers must be channel-contiguous with equal strides");
+    RuntimeCheck(
+        std::bit_cast<intptr_t>(k_inter.data_ptr()) % 16 == 0 &&
+            std::bit_cast<intptr_t>(v_inter.data_ptr()) % 16 == 0 && k_inter.stride(0) % kVecElems == 0 &&
+            k_inter.stride(1) % kVecElems == 0 && k_inter.stride(2) % kVecElems == 0,
+        "inter buffers must keep 16B alignment");
+    const bool do_inter_rows = inter_rows.numel() > 0;
+    if (do_inter_rows) {
+      RuntimeCheck(is_type<int32_t>(inter_rows.dtype()) && inter_rows.size(0) == B, "inter_rows must be int32 [B]");
+    }
     const uint32_t lanes = dq / kVecElems + 2 * (dkv / kVecElems);
     RuntimeCheck(lanes <= 1024, "token lanes must fit one block");
     if constexpr (USE_MXFP8) {
@@ -469,6 +481,7 @@ struct AttnPrologueKernel {
         .v_weight = v_weight.data_ptr(),
         .k_inter = k_inter.data_ptr(),
         .v_inter = v_inter.data_ptr(),
+        .inter_rows = do_inter_rows ? static_cast<const int32_t*>(inter_rows.data_ptr()) : nullptr,
         .q_gamma = q_gamma.data_ptr(),
         .k_gamma = k_gamma.data_ptr(),
         .log_tau = do_tau ? log_tau.data_ptr() : nullptr,
