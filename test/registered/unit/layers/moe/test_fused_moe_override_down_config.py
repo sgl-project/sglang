@@ -1,11 +1,15 @@
-"""A fused-MoE config override must be able to carry a separate down-projection config.
+"""Fused-MoE config resolution: down overrides and gfx115x fallback tiles.
 
 The Triton MoE tuner times every candidate up config under `override_config`, while
 the server pairs that up config with the `_down` config file. When the override
 dropped the down config, the tuner timed a pairing that serving never runs.
+
+The gfx115x fallback must stay limited to the measured Qwen4 block-FP8 shape:
+a wider predicate would silently change MI300/MI35x or other model shapes.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -13,6 +17,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 
+from sglang.srt.layers.moe.moe_runner import triton_utils  # noqa: E402
 from sglang.srt.layers.moe.moe_runner.triton_utils import (  # noqa: E402
     fused_moe_triton_config,
     override_config,
@@ -104,6 +109,130 @@ class TestDownConfigWithoutDownTable(CustomTestCase):
                 self.assertEqual(max_block_m, 64)
         # One nearest-key scan per call, and one max over the table in total.
         self.assertEqual(table.scans, 3 + 1)
+
+
+class TestGfx115BlockFp8DefaultConfig(CustomTestCase):
+    def setUp(self):
+        deterministic = SimpleNamespace(enable_deterministic_inference=False)
+        self.exec_patcher = mock.patch.object(
+            fused_moe_triton_config,
+            "get_exec",
+            return_value=SimpleNamespace(deterministic=deterministic),
+        )
+        self.exec_patcher.start()
+        # No checked-in JSON may mask the heuristic under test.
+        self.config_patcher = mock.patch.object(
+            fused_moe_triton_config, "get_moe_configs", return_value=None
+        )
+        self.config_patcher.start()
+
+    def tearDown(self):
+        self.config_patcher.stop()
+        self.exec_patcher.stop()
+        triton_utils._config_lookup = None
+
+    def _resolve(self, m=1, e=256, n=512, k=2048, block_shape=None):
+        if block_shape is None:
+            block_shape = [128, 128]
+        return try_get_optimal_moe_config(
+            (e, 2 * n, k),
+            (e, k, n),
+            8,
+            "fp8_w8a8",
+            m,
+            block_shape=block_shape,
+            return_down_config=True,
+        )
+
+    def test_measured_row_bands_apply_to_both_gemms(self):
+        with mock.patch.object(fused_moe_triton_config, "_is_gfx115", True):
+            for m, block_m in ((1, 16), (1024, 16), (1025, 32), (8192, 32)):
+                with self.subTest(m=m):
+                    up, (down, _) = self._resolve(m=m)
+                    expected = {
+                        "BLOCK_SIZE_M": block_m,
+                        "BLOCK_SIZE_N": 64,
+                        "BLOCK_SIZE_K": 128,
+                        "GROUP_SIZE_M": 1,
+                        "num_warps": 4,
+                        "num_stages": 2 if fused_moe_triton_config._is_hip else 3,
+                    }
+                    self.assertEqual(up, expected)
+                    # Without a _down.json, fused_experts_impl uses the up
+                    # config for the second GEMM (`down_config or config`).
+                    self.assertEqual(down or up, expected)
+
+    def test_unmeasured_platforms_and_shapes_keep_the_generic_default(self):
+        generic = {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 2 if fused_moe_triton_config._is_hip else 3,
+        }
+        cases = (
+            {"gfx115": False, "m": 1},
+            {"gfx115": True, "m": 8193},
+            {"gfx115": True, "e": 128},
+            {"gfx115": True, "e": 257},
+            {"gfx115": True, "n": 256},
+            {"gfx115": True, "k": 4096},
+            {"gfx115": True, "block_shape": [128, 64]},
+        )
+        for case in cases:
+            gfx115 = case["gfx115"]
+            kwargs = {key: value for key, value in case.items() if key != "gfx115"}
+            expected = {
+                **generic,
+                "BLOCK_SIZE_K": (
+                    kwargs["block_shape"][1] if "block_shape" in kwargs else 128
+                ),
+            }
+            with self.subTest(**case):
+                with mock.patch.object(fused_moe_triton_config, "_is_gfx115", gfx115):
+                    up, (down, _) = self._resolve(**kwargs)
+                self.assertEqual(up, expected)
+                self.assertEqual(down or up, expected)
+
+    def test_lookup_override_selects_the_graph_capture_row_band(self):
+        with mock.patch.object(fused_moe_triton_config, "_is_gfx115", True):
+            with triton_utils.override_config_lookup(2048, 8):
+                up, _ = self._resolve(m=1)
+        self.assertEqual(up["BLOCK_SIZE_M"], 32)
+
+    def test_tuned_json_and_deterministic_mode_take_precedence(self):
+        tuned = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64}
+        with (
+            mock.patch.object(fused_moe_triton_config, "_is_gfx115", True),
+            mock.patch.object(
+                fused_moe_triton_config, "get_moe_configs", return_value={1: tuned}
+            ),
+        ):
+            up, _ = self._resolve(m=1)
+        self.assertEqual(up, tuned)
+
+        deterministic = SimpleNamespace(enable_deterministic_inference=True)
+        with (
+            mock.patch.object(fused_moe_triton_config, "_is_gfx115", True),
+            mock.patch.object(
+                fused_moe_triton_config,
+                "get_exec",
+                return_value=SimpleNamespace(deterministic=deterministic),
+            ),
+        ):
+            up = fused_moe_triton_config.get_default_config(
+                1, 256, 512, 2048, 8, "fp8_w8a8", False, [128, 128]
+            )
+        self.assertEqual(
+            up,
+            {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 32,
+                "GROUP_SIZE_M": 8,
+            },
+        )
 
 
 if __name__ == "__main__":

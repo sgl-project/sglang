@@ -10,12 +10,19 @@ import torch
 import triton
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_device_name,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+    use_gfx115_kernels,
+)
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_xpu = is_xpu()
+_is_gfx115 = use_gfx115_kernels()
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
 
 
@@ -284,6 +291,23 @@ def get_default_config(
                 "num_warps": 4,
                 "num_stages": 2 if _is_hip else 3,
             }
+            if (
+                _is_gfx115
+                and M <= 8192
+                and E == 256
+                and N == 512
+                and K == 2048
+                and block_shape == [128, 128]
+            ):
+                # Qwen4-35B-A3B TP=1, measured on Radeon 8060S / ROCm 7.2.4 /
+                # Triton 3.7.0. BM16 is fastest through 1,024 rows; BM32 wins
+                # at 2,048 and 4,096 rows. Keep the generic tiles above for
+                # larger prefills and all other shapes.
+                config.update(
+                    BLOCK_SIZE_M=16 if M <= 1024 else 32,
+                    BLOCK_SIZE_N=64,
+                    GROUP_SIZE_M=1,
+                )
     else:
         config = {
             "BLOCK_SIZE_M": 64,
