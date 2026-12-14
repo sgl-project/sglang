@@ -117,13 +117,17 @@ class TestSchedulerWiring(CustomTestCase):
 
     def test_a_dense_stage_refuses_with_the_gathered_reason(self):
         worker = SimpleNamespace(
-            model_runner=SimpleNamespace(model=_module()),
+            model_runner=SimpleNamespace(model=_module(marked=True)),
             weight_update_runners=lambda: [],
         )
+        calls = []
         group = SimpleNamespace(
-            world_size=2, all_gather_object=lambda obj: [None, REASON]
+            world_size=2,
+            all_gather_object=lambda obj: (calls.append(obj), [obj, None])[1],
         )
         manager = self._init(worker, group)
+        # The gather must carry this stage's own reason, not a made-up one.
+        self.assertEqual(calls, [REASON])
         self.assertEqual(manager.pp_weight_update_rejection, REASON)
         output = manager.update_weights_from_disk(_request())
         self.assertFalse(output.success)
