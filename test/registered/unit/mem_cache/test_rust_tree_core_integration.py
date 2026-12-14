@@ -16,7 +16,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.tree_slots import core_window_evictable, core_window_protected
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 from sglang.srt.disaggregation.kv_events import (
@@ -282,6 +282,70 @@ def test_insert_then_match_back_returns_the_exact_indices(backend):
     assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
     assert matched.last_visited_node_id == result.last_device_node
     assert matched.full_device_match_len is None
+
+
+def _record_match_keys(monkeypatch, token_ids: array) -> list:
+    real = mem_cache.MatchParamsBinding
+    keys = []
+
+    def match_params(key, **kwargs):
+        base = key.obj if isinstance(key, memoryview) else key
+        # Keep the key's type, base and tokens, not the key, so no view outlives the call.
+        keys.append((type(key), base is token_ids, list(key)))
+        return real(key, **kwargs)
+
+    monkeypatch.setattr(mem_cache, "MatchParamsBinding", match_params)
+    return keys
+
+
+def test_capped_match_hands_the_binding_a_view_and_leaves_its_ids_resizable(
+    monkeypatch,
+):
+    """Fails when a capped key reaches the binding copied, mis-capped or still viewed after the match."""
+    core = _tree_core()
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=3)))
+    assert keys == [(memoryview, True, [1, 2, 3])]
+    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
+    # The scheduler extends a request's ids in place, which raises BufferError while a view is held.
+    token_ids.extend(array("q", [6, 7]))
+
+
+@pytest.mark.parametrize("limit", [None, 3, 4])
+def test_uncapped_match_hands_the_binding_its_token_array(monkeypatch, limit):
+    """Fails when a key with no cap, or one at or past its length, reaches the binding as a view."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=limit)))
+    assert keys == [(array, True, [1, 2, 3])]
+
+
+def test_failed_capped_insert_leaves_its_ids_resizable():
+    """Fails when begin_insert holds a capped key's view in a frame a kept exception keeps."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    with pytest.raises(ValueError) as failed:
+        core.begin_insert(
+            InsertParams(
+                key=RadixKey(token_ids, limit=3),
+                value=torch.tensor([10], dtype=torch.int64),
+            )
+        )
+    # The kept exception keeps the failed call's frame, which must not hold a view of the ids.
+    token_ids.extend(array("q", [6]))
+    assert failed.type is ValueError
+
+
+def test_capped_insert_without_a_value_stores_its_token_ids():
+    """Fails when a capped insert without a value stores more than its first `limit` token ids."""
+    core = _tree_core()
+    _pump_insert(core, InsertParams(key=RadixKey(array("q", [7, 8, 9, 10]), limit=3)))
+    matched = core.match_prefix(MatchPrefixParams(key=_key([7, 8, 9, 10])))
+    assert matched.device_prefix_len == 3
+    assert _path_indices(core, matched.last_device_node).tolist() == [7, 8, 9]
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])

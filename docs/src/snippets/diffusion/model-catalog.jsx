@@ -119,6 +119,9 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Ideogram 4",
       modelIds: [
+        "ideogram-ai/Ideogram-4.6-dev",
+        "ideogram-ai/Ideogram-4.6-dev-fp8",
+        "ideogram-ai/Ideogram-4.6-dev-nf4",
         "ideogram-ai/ideogram-4-fp8",
         "ideogram-ai/ideogram-4-nf4",
         "Comfy-Org/Ideogram-4",
@@ -287,6 +290,12 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
     },
     {
+      name: "Vidu S3",
+      modelIds: ["GensPI/Vidu-S3"],
+      cookbook: "/cookbook/diffusion/GensPI/Vidu-S3",
+      note: "Offline Avatar and Editing, Mini and Pro.",
+    },
+    {
       name: "MAGI-2-preview",
       modelIds: ["sand-ai/MAGI-2-preview"],
       cookbook: "/cookbook/diffusion/MAGI/MAGI-2",
@@ -407,6 +416,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
       cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
+    },
+    {
+      name: "LingBot-VLA-2.0",
+      modelIds: ["robbyant/lingbot-vla-v2-6b", "robbyant/lingbot-vla-v2-6b-robotwin"],
+      cookbook: "/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0",
     },
     {
       name: "Motubrain 2.0",

@@ -4,26 +4,67 @@ These run on the B300 lane; the other model wrappers there run on H100.
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.multimodal_gen.runtime.layers.attention.backends import sdpa as sdpa_backend
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
     FusedUpsample2xConv,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-# Diffusion-only PRs use one B300. The full GPU suite also covers this path.
+# These tests import diffusion extras and only need a single B300.
 register_cuda_ci(est_time=10, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
-register_cuda_ci(est_time=10, stage="base-c", runner_config="8-gpu-b300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="These fast paths require Blackwell SM103",
 )
+
+
+@torch.no_grad()
+def test_packed_dynamic_cudnn_sdpa_runs_each_segment_alone():
+    # mixed lengths: dynamic cuDNN never batches them, and every segment must
+    # match its own call bitwise
+    lengths = [64, 0, 64, 32, 784, 32, 64]
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = sdpa_backend.DynamicCudnnSDPAImpl(
+        16, 80, causal=False, softmax_scale=80**-0.5
+    )
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    try:
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+    assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 @torch.no_grad()
@@ -202,6 +243,74 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
             assert torch.equal(_attn_fast_forward(attention, x), reference)
         assert kernel.call_count == 2
     assert not gate.high
+
+
+@torch.inference_mode()
+def test_anima_modulation_reuse_respects_weight_epoch_and_budget():
+    from unittest.mock import patch
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.cache.conditioning import (
+        ConditioningCache,
+        invalidate_conditioning_caches,
+    )
+
+    torch.manual_seed(17)
+    owner = torch.nn.Module().eval()
+    owner._unquantized = True
+    owner.norms = (
+        torch.nn.ModuleList(
+            [
+                anima.AnimaAdaLayerNorm(2048, rank=16, gated=gated)
+                for gated in (True, False)
+            ]
+        )
+        .cuda()
+        .bfloat16()
+        .eval()
+    )
+    for weight in owner.norms.parameters():
+        weight.normal_(std=0.025)
+    embedded = torch.randn(1, 2048, dtype=torch.bfloat16, device="cuda")
+    temb = torch.randn_like(embedded).repeat(1, 3)
+    lookup = anima.AnimaTransformer3DModel._shared_step_modulations
+    size = 5 * embedded.nbytes
+    cache = ConditioningCache(max_bytes=size, max_entries=1)
+
+    def check(time, embedding=embedded):
+        result = lookup(owner, owner.norms, embedding, time)
+        expected = [n.project_modulation(embedding, time) for n in owner.norms]
+        assert len(result) == len(expected)
+        for cached, projected in zip(result, expected, strict=True):
+            assert len(cached) == len(projected)
+            assert all(
+                torch.equal(a, b) for a, b in zip(cached, projected, strict=True)
+            )
+        return result[0][0]
+
+    with patch.object(anima, "get_world_size", return_value=1), cache.scope():
+        original = check(temb)
+        assert torch.equal(original, check(temb.clone()))
+        assert (cache.misses, cache.hits) == (1, 1)
+        check(temb + 1)
+        assert torch.equal(original, check(temb))
+        assert cache.stats()["evictions"] == 2
+        changed = embedded.clone()
+        changed[0, -1] += 1
+        check(temb, changed)
+        assert (cache.misses, cache.hits) == (4, 1)
+        assert torch.equal(original, check(temb, embedded.clone()))
+        assert (cache.misses, cache.hits) == (5, 1)
+        assert lookup(owner, owner.norms, embedded, temb.float()) is None
+        strided = torch.stack((temb, temb), dim=-1)[..., 0]
+        assert lookup(owner, owner.norms, embedded, strided) is None
+        invalidate_conditioning_caches([owner])
+        owner.norms[0].linear_2.weight.zero_()
+        assert not torch.equal(original, check(temb))
+        with owner.norms[0].linear_2.register_forward_hook(lambda *args: None):
+            assert lookup(owner, owner.norms, embedded, temb) is None
+        with ConditioningCache(max_bytes=size - 1).scope():
+            assert lookup(owner, owner.norms, embedded, temb) is None
 
 
 if __name__ == "__main__":

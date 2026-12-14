@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 _DECODE_GRAPH_PHASES = ("decode", "target_verify", "draft_decode", "draft_extend")
 
 
+# Keys that change the admission cap: they resize the min-free-slots default
+# and reopen a batch marked full under the old cap.
+_ADMISSION_CAP_KEYS = frozenset({"pp_max_micro_batch_size", "max_running_requests_cap"})
+
+
 class UpdateRejected(Exception):
     """A requested update is not applicable to this scheduler."""
 
@@ -97,12 +102,24 @@ class SchedulerInternalStateController:
         mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
+        # Last chunks this PP prefill stage sent at forward end
+        # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND).
+        early_send = self.scheduler.disagg_prefill_early_send_stats
+        if early_send is not None:
+            state["pp_pd_prefill_early_sends"] = early_send["early"]
         state["decode_cuda_graph_bs"] = (
             self.scheduler.tp_worker.get_decode_cuda_graph_bs()
         )
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc_queue is not None:
+            state["decode_prefix_reuse"] = {
+                "published": prealloc_queue.published_destinations,
+                "prefix": prealloc_queue.prefix_destinations,
+                "prefix_tokens": prealloc_queue.prefix_destination_tokens,
+            }
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:
@@ -164,6 +181,10 @@ class SchedulerInternalStateController:
                 handler = handlers.get(key)
                 if handler is None:
                     raise UpdateRejected(f"Updating {key} is not supported.")
+                # A validator that does not expect None would raise on it and
+                # take down the scheduler loop.
+                if value is None and not handler.accepts_none:
+                    raise UpdateRejected(f"Updating {key} to null is not supported.")
                 handler.validate(key, value)
         except UpdateRejected as rejection:
             logger.warning(str(rejection))
@@ -176,12 +197,20 @@ class SchedulerInternalStateController:
         if overrides:
             get_context().override(source="update_server_args", **overrides)
             logger.info(f"Config updated via context override: {overrides}")
+            if overrides.keys() & _ADMISSION_CAP_KEYS:
+                self.scheduler.init_min_free_slots_delayer()
+                # A batch marked full under the old cap would stay closed until
+                # a running request leaves, even if the cap went up.
+                self.scheduler.running_batch.batch_is_full = False
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
         return {
             "pp_max_micro_batch_size": _UpdateHandler(
                 self._validate_pp_micro_batch_size, _override
+            ),
+            "max_running_requests_cap": _UpdateHandler(
+                self._validate_max_running_requests_cap, _override, accepts_none=True
             ),
             "speculative_accept_threshold_single": _UpdateHandler(
                 self._validate_accept_threshold, self._apply_accept_threshold
@@ -190,7 +219,9 @@ class SchedulerInternalStateController:
                 self._validate_accept_threshold, self._apply_accept_threshold
             ),
             "dspark_force_budget_frac": _UpdateHandler(
-                self._validate_dspark_budget_frac, self._apply_dspark_budget_frac
+                self._validate_dspark_budget_frac,
+                self._apply_dspark_budget_frac,
+                accepts_none=True,
             ),
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
@@ -200,6 +231,29 @@ class SchedulerInternalStateController:
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size
         if value < 1 or value > upper:
+            raise UpdateRejected(
+                f"Updating {key} to {value} is rejected because it is out of "
+                f"the valid range [1, {upper}]."
+            )
+
+    def _validate_max_running_requests_cap(self, key: str, value: Any) -> None:
+        # None lifts the cap. The cap is global, like --max-running-requests,
+        # and a rank share above max_running_requests would need memory that
+        # startup did not reserve.
+        if value is None:
+            return
+        if get_parallel().pp_size > 1:
+            raise UpdateRejected(
+                f"Updating {key} is rejected under pipeline parallelism; "
+                "update pp_max_micro_batch_size instead."
+            )
+        attn_dp_size = get_parallel().attn_dp_size
+        upper = (self.scheduler.max_running_requests + 1) * attn_dp_size - 1
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not (1 <= value <= upper)
+        ):
             raise UpdateRejected(
                 f"Updating {key} to {value} is rejected because it is out of "
                 f"the valid range [1, {upper}]."
@@ -287,9 +341,11 @@ class _UpdateHandler:
         self,
         validate: Callable[[str, Any], None],
         apply: Callable[[str, Any], Optional[Dict[str, Any]]],
+        accepts_none: bool = False,
     ) -> None:
         self.validate = validate
         self.apply = apply
+        self.accepts_none = accepts_none
 
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
