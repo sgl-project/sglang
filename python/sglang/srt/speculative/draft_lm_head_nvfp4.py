@@ -10,10 +10,11 @@ import logging
 import torch
 from torch import nn
 
+from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+    apply_fp4_marlin_linear,
     prepare_nvfp4_layer_for_marlin,
 )
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4A16LinearMethod
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,28 @@ def quantize_nvfp4(
     return packed, block_scales, global_scale
 
 
+class Nvfp4DraftLmHeadMethod(QuantizeMethodBase):
+    """Runs the packed draft copy; the inherited load hooks are no-ops, since a
+    weight reload's post-processing must not re-pack it."""
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return apply_fp4_marlin_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            weight_global_scale=layer.weight_global_scale,
+            workspace=layer.workspace,
+            size_n=layer.output_size_per_partition,
+            size_k=layer.input_size_per_partition,
+            bias=bias,
+        )
+
+
 def _marlin_nvfp4(weight: torch.Tensor) -> nn.Module:
     """Quantize `weight` and repack it into the NVFP4 Marlin layout."""
     packed, block_scales, global_scale = quantize_nvfp4(weight)
@@ -85,7 +108,7 @@ def make_nvfp4_draft_lm_head(source: nn.Module) -> nn.Module:
     head.workspace = marlin.workspace
     head.params_dtype = weight.dtype
     head.output_size_per_partition, head.input_size_per_partition = weight.shape
-    head.quant_method = ModelOptNvFp4A16LinearMethod(quant_config=None)
+    head.quant_method = Nvfp4DraftLmHeadMethod()
     logger.info(
         "Draft lm_head quantized to NVFP4 for the draft: %s rows, %.2f GB -> %.2f GB.",
         weight.shape[0],

@@ -107,7 +107,10 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
-from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.pp_draft_embedding import (
+    resolve_draft_embed_and_head,
+    resolve_target_embed_and_head,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -186,6 +189,9 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
+    # A class default: StandaloneDraftWorker skips this __init__.
+    draft_lm_head_nvfp4: bool = False
+
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -260,7 +266,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
         self.target_embed_and_head_shared = False
-        self.draft_lm_head_nvfp4 = False
         self._maybe_share_embed_before_pool_sizing()
 
     def _maybe_share_embed_before_pool_sizing(self):
@@ -483,7 +488,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             refresh_nvfp4_draft_lm_head,
         )
 
-        _, head = self._resolve_shared_embed_and_head()
+        # The target getter only: the draft resolver may reload the draft's
+        # embedding from the checkpoint on a PP stage without one.
+        _, head = resolve_target_embed_and_head(self.target_worker.model_runner.model)
         if self.hot_token_id is not None:
             head = head[self.hot_token_id]
         refresh_nvfp4_draft_lm_head(self.draft_runner.model.lm_head, head)
