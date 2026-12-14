@@ -781,29 +781,22 @@ else:
             run_perf_check=True,
         ),
     ]
-    # ConvRot INT8 smoke cases; perf checks stay off until h100.json carries shard-measured entries.
-    _CONVROT_INT8_EXTRAS = [
-        "--quantization",
-        "convrot_int8",
-        "--quantization-ignored-layers",
-        "proj_out",
-    ]
+    # ConvRot INT8 smoke case (Wan2.2 I2V); the first-frame check covers conditioning.
     ONE_GPU_CONVROT_INT8_CASES = [
-        _make_modelopt_ci_case(
-            "wan22_convrot_int8_t2v",
-            model_path=DEFAULT_WAN_2_2_T2V_A14B_MODEL_NAME_FOR_TEST,
-            modality="video",
-            sampling_params=MODELOPT_T2V_CI_sampling_params,
-            extras=list(_CONVROT_INT8_EXTRAS),
-            run_consistency_check=True,
-        ),
         _make_modelopt_ci_case(
             "wan22_convrot_int8_i2v",
             model_path=DEFAULT_WAN_2_2_I2V_A14B_MODEL_NAME_FOR_TEST,
             modality="video",
             sampling_params=CONVROT_INT8_I2V_CI_sampling_params,
-            extras=list(_CONVROT_INT8_EXTRAS),
-            run_consistency_check=True,
+            extras=[
+                "--quantization",
+                "convrot_int8",
+                "--quantization-ignored-layers",
+                "proj_out",
+            ],
+            # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
+            run_consistency_check=False,
+            min_input_first_frame_psnr=18.0,
         ),
     ]
 

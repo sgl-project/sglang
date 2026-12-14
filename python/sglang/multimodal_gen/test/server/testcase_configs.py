@@ -967,7 +967,8 @@ CONVROT_INT8_I2V_CI_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
     output_size="496x496",
     num_frames=17,
-    extras={"num_inference_steps": 12, "seed": 0},
+    # "exact" is the level the H100 baselines were measured at.
+    extras={"num_inference_steps": 12, "seed": 0, "quality": "exact"},
 )
 
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
@@ -1249,6 +1250,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    min_input_first_frame_psnr: float | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1262,6 +1264,7 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        min_input_first_frame_psnr=min_input_first_frame_psnr,
     )
 
 
