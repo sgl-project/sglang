@@ -279,9 +279,9 @@ class TestPrioritySchedulingMultipleRunningRequests(CustomTestCase):
 
         THE BUG:
         In schedule_policy.py line 700, the code was using:
-            self.rem_total_token_offset -= self._get_running_request_total_token_offset(req)
+            self.rem_total_token_offset -= running_request_token_offset(req, ratio)
         Instead of:
-            self.rem_total_token_offset -= self._get_running_request_total_token_offset(running_req)
+            self.rem_total_token_offset -= running_request_token_offset(running_req, ratio)
 
         WHY THIS TEST CATCHES THE BUG:
         - Request 1 (preempted): 8000 tokens - This is what SHOULD be freed

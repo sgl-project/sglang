@@ -21,6 +21,8 @@ A layer-wise load lands in device slots private to the loading request and joins
 only when that request inserts it like any computed KV. A failed load therefore
 reaches nothing but its own requests, which the scheduler aborts.
 Prefetch publishes complete KV before admission and recomputes failed reads.
+Owned (:mod:`owned_load`) reads before admission like prefetch, into slots the
+request keeps like layer-wise.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.owned_load import OwnedLoads
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -383,6 +386,9 @@ class _PendingOffload(NamedTuple):
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
 
+    # Request-owned loads; None outside load_mode "owned".
+    owned: Optional[OwnedLoads] = None
+
     def __init__(
         self,
         cache: UnifiedRadixCache,
@@ -409,10 +415,19 @@ class UnifiedCacheLinkerWrapper:
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
-        if self.load_mode == "prefetch" and cache.pp_size > 1:
-            raise ValueError("External linker prefetch currently requires PP=1.")
-        if self.load_mode == "prefetch" and self.kv_sharded:
-            raise ValueError("External linker prefetch does not support KV sharding.")
+        if self.load_mode in ("prefetch", "owned") and cache.pp_size > 1:
+            raise ValueError(
+                f"External linker load_mode {self.load_mode!r} currently requires PP=1."
+            )
+        if self.load_mode in ("prefetch", "owned") and self.kv_sharded:
+            raise ValueError(
+                f"External linker load_mode {self.load_mode!r} does not support "
+                "KV sharding."
+            )
+        if self.load_mode == "owned" and cache.supports_mamba():
+            raise ValueError(
+                "External linker load_mode 'owned' does not support Mamba state."
+            )
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -446,6 +461,9 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
         self.pp_boundary_miss_count = 0
         self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
+
+        if self.load_mode == "owned":
+            self.owned = OwnedLoads(self)
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -492,8 +510,8 @@ class UnifiedCacheLinkerWrapper:
                 req.external_cache_hit_length or 0, device_hit_len
             )
         self.hit_markers.pop(req.rid, None)
-        if self.load_mode == "prefetch":
-            # Prefetch is issued on enqueue; only completed GPU KV is matchable.
+        if self.load_mode in ("prefetch", "owned"):
+            # Read before admission; a match reports device KV only.
             return result
         if frozen_boundary and known_hit_len is None:
             req.external_cache_hit_length = 0
@@ -682,6 +700,9 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
+        if self.owned is not None:
+            self.owned.enqueue(req)
+            return
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
@@ -801,6 +822,8 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
+        if self.owned is not None:
+            return self.owned.size(pool)
         return sum(
             len(transfer.device_indices)
             for state in self.prefetches.values()
@@ -808,7 +831,22 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    def reads_in_flight(self) -> bool:
+        """Whether a read issued before admission still owns device slots."""
+        return bool(self.prefetches) or (self.owned is not None and self.owned.busy())
+
+    def kv_room(self) -> int:
+        """Full-attention KV slots a new read can take: free or evictable, as
+        prefill admission counts them."""
+        cache = self.cache
+        return cache.token_to_kv_pool_allocator.available_size() + (
+            cache.evictable_size()
+        )
+
     def check_prefetch_events(self) -> None:
+        if self.owned is not None:
+            self.owned.poll()
+            return
         if not self.prefetches:
             return
         if self.prefetch_async_lookup:
@@ -1454,6 +1492,11 @@ class UnifiedCacheLinkerWrapper:
         With ``reqs`` (a PP verdict batch) every rank votes once per batch row,
         so the verdict has the same shape on every stage.
         """
+        if self.owned is not None:
+            # Owned loads landed before admission; the batch that took them
+            # has built its inputs, so the references can go.
+            for rid in self.owned.take_committed_rids():
+                self.private_load_indices.pop(rid, None)
         rids, self.inflight_load_rids = self.inflight_load_rids, []
         if reqs is None and not rids:
             return []
@@ -1505,6 +1548,8 @@ class UnifiedCacheLinkerWrapper:
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
+        if self.owned is not None:
+            self.owned.clear()
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.rejected_pp_loads.clear()
@@ -1527,6 +1572,8 @@ class UnifiedCacheLinkerWrapper:
         rid = request.rid
         self.hit_markers.pop(rid, None)
         self._cancel_prefetch(request, reason="released")
+        if self.owned is not None:
+            self.owned.release(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and (
