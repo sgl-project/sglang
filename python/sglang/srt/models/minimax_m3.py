@@ -1823,6 +1823,23 @@ class MiniMaxM3Attention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
+        if getattr(hidden_states, "is_low_batch_front_output", False):
+            # The fused attention front already ran the QKV projection, head
+            # norms and RoPE and stored K/V and index-K; the queries are FP8.
+            rows = hidden_states.q_fp8.shape[0]
+            unused = hidden_states.q_fp8.new_empty(
+                (rows, self.head_dim), dtype=torch.bfloat16
+            )
+            inner_state = (
+                hidden_states.q_fp8,
+                unused,
+                unused,
+                hidden_states.index_q_fp8,
+                unused,
+                None,
+                forward_batch,
+            )
+            return None, forward_batch, inner_state
         fused_out = None
         if self._fused_qkv_index is not None:
             if getattr(hidden_states, "is_norm_mxfp8_output", False):
@@ -2010,8 +2027,8 @@ class MiniMaxM3Attention(nn.Module):
             extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
             precached = forward_batch.minimax_m3_precached_sparse_layers
             if _is_cuda and precached is not None and self.attn.layer_id in precached:
-                # The merged store kernel or the fused QKV epilogue already wrote
-                # K, V and index-K; the tensors here may be placeholders.
+                # The merged store kernel, the fused QKV epilogue or the fused attention
+                # front already wrote K, V and index-K; the tensors here may be placeholders.
                 extra["save_kv_cache"] = False
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
@@ -2713,6 +2730,13 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         if _uses_push_plane_fusion():
+            if envs.SGLANG_MINIMAX_M3_LOW_BATCH_FRONT.get():
+                from sglang.srt.models.minimax_common.nvidia.low_batch_front import (
+                    layer as low_batch_front,
+                )
+
+                # Collective over the TP group, before graph capture.
+                low_batch_front.build_fronts(self.model)
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )
