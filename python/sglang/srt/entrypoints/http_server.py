@@ -301,8 +301,8 @@ async def init_multi_tokenizer() -> ServerArgs:
 
     publish(server_args, role="tokenizer")
 
-    video_gpu_ids = (server_args.mm_process_config or {}).get("video", {}).get(
-        "worker_gpu_ids"
+    video_gpu_ids = (server_args.mm_process_config or {}).get(
+        "video_worker_gpu_ids"
     )
     if video_gpu_ids is not None:
         device = assign_video_worker_device(video_gpu_ids, torch.cuda)
@@ -3507,8 +3507,8 @@ def _setup_and_run_http_server(
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
                 video_gpu_ids = (server_args.mm_process_config or {}).get(
-                    "video", {}
-                ).get("worker_gpu_ids")
+                    "video_worker_gpu_ids"
+                )
                 with (
                     video_worker_gpu_lease_scope(video_gpu_ids),
                     skip_main_reimport_in_spawned_workers(),
