@@ -12,7 +12,9 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
 )
 from sglang.kernels.ops.mamba.qwen4_short_conv import (
     can_fuse_qwen4_varlen_conv,
+    can_fuse_qwen4_verify_conv,
     fused_qwen4_varlen_conv,
+    fused_qwen4_verify_conv,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp
@@ -20,7 +22,7 @@ from sglang.srt.models.qwen4_exp import _use_qwen4_varlen_prefill
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 requires_cuda = unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 
@@ -394,6 +396,485 @@ class TestQwen4ShortConv(CustomTestCase):
                     ForwardMode.EXTEND, metadata[0], *dispatch_args
                 )
             )
+
+    def test_fused_verify_conv_numeric_strided_and_kernel_size_one(self):
+        generator = torch.Generator(device="cuda").manual_seed(19)
+        for kernel_size, dilation in ((4, 3), (5, 1), (1, 1)):
+            for weight_dtype in (torch.bfloat16, torch.float32):
+                for with_intermediate in (True, False):
+                    for use_inter_indices in (False, True):
+                        if use_inter_indices and not with_intermediate:
+                            continue
+                        with self.subTest(
+                            kernel_size=kernel_size,
+                            dilation=dilation,
+                            weight_dtype=weight_dtype,
+                            with_intermediate=with_intermediate,
+                            use_inter_indices=use_inter_indices,
+                        ):
+                            requests, width, channels = 3, 4, 129
+                            state_len = (kernel_size - 1) * dilation
+                            x = torch.randn(
+                                (requests * width, channels),
+                                device="cuda",
+                                dtype=torch.bfloat16,
+                                generator=generator,
+                            )
+                            residual = torch.randn(
+                                (requests * width, channels),
+                                device="cuda",
+                                dtype=torch.bfloat16,
+                                generator=generator,
+                            )
+                            weight = torch.randn(
+                                (channels, 1, kernel_size),
+                                device="cuda",
+                                dtype=weight_dtype,
+                                generator=generator,
+                            )
+                            # Strided KVArena-style state slice
+                            arena = torch.randn(
+                                (6, channels + 32, state_len),
+                                device="cuda",
+                                dtype=torch.float32,
+                                generator=generator,
+                            )
+                            state = arena[:, :channels, :]
+                            state_indices = torch.tensor(
+                                [2, 5, 0], device="cuda", dtype=torch.long
+                            )
+                            valid = torch.tensor(
+                                [
+                                    True,
+                                    True,
+                                    True,
+                                    False,
+                                    True,
+                                    True,
+                                    False,
+                                    False,
+                                    False,
+                                    False,
+                                    False,
+                                    False,
+                                ],
+                                device="cuda",
+                                dtype=torch.bool,
+                            )
+                            intermediate = (
+                                torch.full(
+                                    (6, width, channels, state_len),
+                                    -9.0,
+                                    device="cuda",
+                                    dtype=torch.bfloat16,
+                                )
+                                if with_intermediate
+                                else None
+                            )
+                            inter_indices = (
+                                torch.tensor(
+                                    [5, 1, 3],
+                                    device="cuda",
+                                    dtype=torch.int32
+                                    if weight_dtype == torch.float32
+                                    else torch.long,
+                                )
+                                if use_inter_indices
+                                else None
+                            )
+
+                            self.assertTrue(
+                                can_fuse_qwen4_verify_conv(
+                                    x,
+                                    residual,
+                                    weight,
+                                    state,
+                                    state_indices,
+                                    valid,
+                                    width,
+                                    dilation,
+                                    intermediate,
+                                    intermediate_state_indices=inter_indices,
+                                )
+                            )
+                            actual = fused_qwen4_verify_conv(
+                                x,
+                                residual,
+                                weight,
+                                state,
+                                state_indices,
+                                valid,
+                                width,
+                                dilation,
+                                intermediate,
+                                intermediate_state_indices=inter_indices,
+                            )
+
+                            sel = state.index_select(0, state_indices).to(x.dtype)
+                            conv_in = torch.cat(
+                                [
+                                    sel,
+                                    x.view(requests, width, channels).transpose(1, 2),
+                                ],
+                                dim=-1,
+                            )
+                            conv_out = (
+                                F.conv1d(
+                                    conv_in.float(),
+                                    weight.to(x.dtype).float(),
+                                    dilation=dilation,
+                                    groups=channels,
+                                )
+                                .transpose(1, 2)
+                                .reshape(-1, channels)
+                                .to(x.dtype)
+                            )
+                            ref = torch.where(
+                                valid.unsqueeze(-1), F.silu(conv_out) + residual, 0
+                            )
+                            torch.testing.assert_close(
+                                actual.float(), ref.float(), rtol=0.02, atol=0.05
+                            )
+                            if with_intermediate and state_len > 0:
+                                expected_inter = (
+                                    conv_in.unfold(2, state_len, 1)[:, :, 1 : width + 1]
+                                    .permute(0, 2, 1, 3)
+                                    .contiguous()
+                                )
+                                expected_inter = torch.where(
+                                    valid.view(requests, width, 1, 1),
+                                    expected_inter,
+                                    torch.zeros_like(expected_inter),
+                                )
+                                if use_inter_indices:
+                                    written_rows = set(inter_indices.tolist())
+                                    for req_i, dst_row in enumerate(
+                                        inter_indices.tolist()
+                                    ):
+                                        self.assertTrue(
+                                            torch.equal(
+                                                intermediate[dst_row],
+                                                expected_inter[req_i],
+                                            )
+                                        )
+                                    for untouched_row in range(intermediate.shape[0]):
+                                        if untouched_row not in written_rows:
+                                            self.assertTrue(
+                                                bool(
+                                                    (
+                                                        intermediate[untouched_row]
+                                                        == -9.0
+                                                    ).all()
+                                                )
+                                            )
+                                else:
+                                    self.assertTrue(
+                                        torch.equal(
+                                            intermediate[:requests], expected_inter
+                                        )
+                                    )
+
+    def test_fused_verify_conv_empty_nan_and_cuda_graph(self):
+        requests, width, channels, kernel_size, dilation = 2, 4, 128, 4, 3
+        state_len = (kernel_size - 1) * dilation
+        weight = torch.randn(
+            (channels, 1, kernel_size), device="cuda", dtype=torch.bfloat16
+        )
+        state = torch.randn(
+            (6, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+
+        # Empty tokens=0 early return
+        empty_x = torch.empty((0, channels), device="cuda", dtype=torch.bfloat16)
+        empty_idx = torch.empty((0,), device="cuda", dtype=torch.long)
+        empty_valid = torch.empty((0,), device="cuda", dtype=torch.bool)
+        empty_out = fused_qwen4_verify_conv(
+            empty_x,
+            empty_x,
+            weight,
+            state,
+            empty_idx,
+            empty_valid,
+            width,
+            dilation,
+            None,
+        )
+        self.assertEqual(empty_out.shape, (0, channels))
+
+        # NaN, -inf, and +inf propagation through _silu_bf16
+        x_edge = torch.randn(
+            (requests * width, channels), device="cuda", dtype=torch.bfloat16
+        )
+        res_edge = torch.zeros_like(x_edge)
+        x_edge[0, 0] = float("nan")
+        x_edge[0, 1] = float("-inf")
+        x_edge[0, 2] = float("inf")
+        w_one = torch.ones((channels, 1, 1), device="cuda", dtype=torch.bfloat16)
+        s_empty = torch.empty((6, channels, 0), device="cuda", dtype=torch.bfloat16)
+        valid_all = torch.ones((requests * width,), device="cuda", dtype=torch.bool)
+        idx = torch.tensor([1, 2], device="cuda", dtype=torch.long)
+        edge_out = fused_qwen4_verify_conv(
+            x_edge, res_edge, w_one, s_empty, idx, valid_all, width, 1, None
+        )
+        self.assertTrue(torch.isnan(edge_out[0, 0]))
+        self.assertTrue(torch.isnan(edge_out[0, 1]))
+        self.assertTrue(bool(torch.isinf(edge_out[0, 2]) and edge_out[0, 2] > 0))
+        self.assertFalse(torch.isnan(edge_out[1]).any())
+
+        # CUDA graph capture and replay
+        x = torch.randn(
+            (requests * width, channels), device="cuda", dtype=torch.bfloat16
+        )
+        res = torch.randn_like(x)
+        inter_graph = torch.zeros(
+            (6, width, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+        inter_ref = torch.zeros_like(inter_graph)
+        fused_qwen4_verify_conv(
+            x, res, weight, state, idx, valid_all, width, dilation, inter_graph
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = fused_qwen4_verify_conv(
+                x, res, weight, state, idx, valid_all, width, dilation, inter_graph
+            )
+        inter_graph.zero_()
+        x.normal_()
+        res.normal_()
+        graph.replay()
+        ref_out = fused_qwen4_verify_conv(
+            x, res, weight, state, idx, valid_all, width, dilation, inter_ref
+        )
+        self.assertTrue(torch.equal(g_out, ref_out))
+        self.assertTrue(torch.equal(inter_graph, inter_ref))
+
+    def test_fused_verify_conv_predicates_and_value_errors(self):
+        requests, width, channels, kernel_size, dilation = 2, 4, 64, 4, 3
+        state_len = (kernel_size - 1) * dilation
+        x = torch.randn(
+            (requests * width, channels), device="cuda", dtype=torch.bfloat16
+        )
+        res = torch.randn_like(x)
+        weight = torch.randn(
+            (channels, 1, kernel_size), device="cuda", dtype=torch.bfloat16
+        )
+        state = torch.randn(
+            (6, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+        idx = torch.tensor([1, 2], device="cuda", dtype=torch.long)
+        valid = torch.ones((requests * width,), device="cuda", dtype=torch.bool)
+        inter = torch.zeros(
+            (6, width, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+        args = (x, res, weight, state, idx, valid, width, dilation, inter)
+        self.assertTrue(can_fuse_qwen4_verify_conv(*args))
+
+        # Unsupported dtype, invalid width, bad intermediate_state_indices
+        self.assertFalse(
+            can_fuse_qwen4_verify_conv(
+                x.half(), res.half(), weight, state, idx, valid, width, dilation, inter
+            )
+        )
+        self.assertFalse(
+            can_fuse_qwen4_verify_conv(
+                x, res, weight, state, idx, valid, 0, dilation, inter
+            )
+        )
+        self.assertFalse(
+            can_fuse_qwen4_verify_conv(
+                *args,
+                intermediate_state_indices=torch.tensor(
+                    [0, 1], device="cuda", dtype=torch.float32
+                ),
+            )
+        )
+
+        # Overlapping / expanded intermediate cache strides must be rejected
+        expanded_inter = inter[:1].expand(6, width, channels, state_len)
+        self.assertFalse(
+            can_fuse_qwen4_verify_conv(
+                x, res, weight, state, idx, valid, width, dilation, expanded_inter
+            )
+        )
+        overlapping_inter = torch.as_strided(
+            inter,
+            size=(6, width, channels, state_len),
+            stride=(width * channels, channels, 1, 1),
+        )
+        self.assertFalse(
+            can_fuse_qwen4_verify_conv(
+                x, res, weight, state, idx, valid, width, dilation, overlapping_inter
+            )
+        )
+
+        # Out-of-range / negative slot & cache row sentinels do not write OOB
+        before_inter = inter.clone()
+        fused_qwen4_verify_conv(
+            x,
+            res,
+            weight,
+            state,
+            torch.tensor([-1, 99], device="cuda", dtype=torch.long),
+            valid,
+            width,
+            dilation,
+            inter,
+            intermediate_state_indices=torch.tensor(
+                [-1, 99], device="cuda", dtype=torch.long
+            ),
+        )
+        self.assertTrue(torch.equal(inter, before_inter))
+
+        # Entry point raises ValueError on invalid inputs
+        with self.assertRaises(ValueError):
+            fused_qwen4_verify_conv(
+                x.half(), res.half(), weight, state, idx, valid, width, dilation, inter
+            )
+
+    def test_ple_layer_forward_target_verify_dispatch_and_parity(self):
+        """Verify Qwen4ExpPLELayer.forward engages fused_qwen4_verify_conv and matches unfused."""
+        hidden_size, hc_count = 512, 2
+        channels = hidden_size * hc_count
+        kernel_size, dilation, width = 4, 3, 2
+        state_len = (kernel_size - 1) * dilation
+        requests = 2
+        tokens = requests * width
+
+        layer = qwen4_exp.Qwen4ExpPLELayer.__new__(qwen4_exp.Qwen4ExpPLELayer)
+        torch.nn.Module.__init__(layer)
+        layer.layer_id = 0
+        layer.hidden_size = hidden_size
+        layer.hc_count = hc_count
+        layer.conv_channels = channels
+        layer.short_conv_state_len = state_len
+        layer.short_conv_dilation = dilation
+        layer._prefetch_state = None
+        layer.norm_key = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+            channels, eps=1e-6, group_size=hidden_size
+        ).to(device="cuda", dtype=torch.bfloat16)
+        layer.norm_query = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+            channels, eps=1e-6, group_size=hidden_size
+        ).to(device="cuda", dtype=torch.bfloat16)
+        layer.norm_conv = qwen4_exp.Qwen4ExpPLEGroupedNorm(
+            channels, eps=1e-6, group_size=hidden_size
+        ).to(device="cuda", dtype=torch.bfloat16)
+        layer.conv1d = SimpleNamespace(
+            weight=torch.randn(
+                (channels, 1, kernel_size), device="cuda", dtype=torch.bfloat16
+            )
+        )
+        layer.key_proj = lambda e: (
+            e.repeat(1, hc_count) if e.shape[-1] == hidden_size else e,
+            None,
+        )
+        layer.value_proj = lambda e: (e[:, :hidden_size], None)
+
+        state = torch.randn(
+            (6, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+        windows = torch.zeros(
+            (6, width, channels, state_len), device="cuda", dtype=torch.bfloat16
+        )
+        view = SimpleNamespace(
+            layer_cache=lambda _: state,
+            layer_intermediate_cache=lambda _: windows,
+        )
+        router = SimpleNamespace(
+            read=lambda *_: SimpleNamespace(view=view, view_layer_id=0)
+        )
+
+        emb = torch.randn((tokens, hidden_size), device="cuda", dtype=torch.bfloat16)
+        hs = torch.randn((tokens, channels), device="cuda", dtype=torch.bfloat16)
+        fb = SimpleNamespace(
+            _original_forward_mode=None,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+        )
+        batch = qwen4_exp._PLEBatch(
+            mode=ForwardMode.TARGET_VERIFY,
+            use_decode_fast_path=False,
+            physical_tokens=tokens,
+            processed_tokens=tokens,
+            lengths=torch.full((requests,), width, device="cuda", dtype=torch.long),
+            valid_rows=torch.ones(requests, device="cuda", dtype=torch.bool),
+            tokens_per_seq=width,
+            req_indices=torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.long),
+            token_offsets=torch.tensor([0, 1, 0, 1], device="cuda", dtype=torch.long),
+            valid_tokens=torch.tensor(
+                [True, True, True, False], device="cuda", dtype=torch.bool
+            ),
+            state_indices=torch.tensor([1, 2], device="cuda", dtype=torch.long),
+            query_start_loc=None,
+            ngram_context=None,
+            ngram_eos_token_id=None,
+        )
+
+        with (
+            patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False),
+            patch.object(
+                qwen4_exp,
+                "get_token_to_kv_pool",
+                return_value=SimpleNamespace(layer_router=router),
+            ),
+            patch.object(
+                qwen4_exp,
+                "fused_qwen4_verify_conv",
+                wraps=qwen4_exp.fused_qwen4_verify_conv,
+            ) as mock_verify,
+        ):
+            windows.zero_()
+            layer.ple_embedding = Mock(return_value=emb, enable_ple_fusion=True)
+            out_on = layer(hs, fb, batch)
+            win_on = windows[:requests].clone()
+            self.assertEqual(mock_verify.call_count, 1)
+
+            windows.zero_()
+            layer.ple_embedding = Mock(return_value=emb, enable_ple_fusion=False)
+            out_off = layer(hs, fb, batch)
+            win_off = windows[:requests].clone()
+            self.assertEqual(mock_verify.call_count, 1)
+
+        torch.testing.assert_close(
+            out_on.float(), out_off.float(), rtol=0.02, atol=0.05
+        )
+        self.assertTrue(torch.equal(win_on, win_off))
+
+        # When layernorm_sp is active, TARGET_VERIFY must take the SP path and
+        # skip fused_qwen4_verify_conv.
+        with (
+            patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=True),
+            patch.object(
+                qwen4_exp.layernorm_sp,
+                "shard_token_rows",
+                side_effect=lambda x, **_: x,
+            ),
+            patch.object(
+                qwen4_exp.layernorm_sp,
+                "all_gather_token_rows",
+                side_effect=lambda x, **_: x,
+            ),
+            patch.object(
+                qwen4_exp,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=None),
+            ),
+            patch.object(
+                qwen4_exp,
+                "get_token_to_kv_pool",
+                return_value=SimpleNamespace(layer_router=router),
+            ),
+            patch.object(
+                qwen4_exp,
+                "fused_qwen4_verify_conv",
+                wraps=qwen4_exp.fused_qwen4_verify_conv,
+            ) as mock_verify_sp,
+        ):
+            windows.zero_()
+            layer.ple_embedding = Mock(return_value=emb, enable_ple_fusion=True)
+            out_sp = layer(hs, fb, batch)
+            self.assertEqual(mock_verify_sp.call_count, 0)
+            self.assertTrue(torch.equal(out_sp, out_off))
 
 
 if __name__ == "__main__":
