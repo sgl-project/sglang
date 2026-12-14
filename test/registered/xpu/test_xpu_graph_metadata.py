@@ -390,6 +390,51 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
         self.assertNotIn("intel_xpu", CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS)
 
+    def _make_mla_backend(self, req_slots, num_heads=40, max_kv_len=32768):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = True
+        backend.page_size = 128
+        backend.max_kv_len = max_kv_len
+        backend.max_num_pages = -(-max_kv_len // 128)
+        backend.is_encoder_decoder = False
+        backend.device = "cpu"
+        backend.num_local_heads = num_heads
+        backend.req_to_token = torch.zeros((req_slots, 8), dtype=torch.int32)
+        backend.workspace_decode = torch.empty(0, dtype=torch.uint8)
+        backend.workspace_prefill = torch.empty(0, dtype=torch.uint8)
+        return backend
+
+    def test_mla_workspace_size_overflow_fails_loudly(self):
+        """A negative size from the kernel's int32 computation raises, not torch.empty."""
+        backend = self._make_mla_backend(req_slots=16)
+        for kind in ("decode", "prefill"):
+            with self.subTest(kind=kind):
+                with patch(
+                    f"sglang.srt.layers.attention.xpu_backend.flash_mla_{kind}_get_workspace_size",
+                    return_value=-2058313728,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "overflowed"):
+                        getattr(backend, f"_ensure_mla_{kind}_workspace")(2049)
+
+    def test_mla_workspaces_preallocated_once_and_never_rebound(self):
+        """Large request pools (int32 overflow with num_kv_splits=-1) must not crash init,
+        must create both workspaces, and no later call may rebind them (identity check)."""
+        for req_slots in (16, 257, 2049, 4097):
+            with self.subTest(req_slots=req_slots):
+                backend = self._make_mla_backend(req_slots)
+                backend.init_cuda_graph_state(max_bs=8, max_num_tokens=8)
+                decode_ws = backend.workspace_decode
+                prefill_ws = backend.workspace_prefill
+                backend.init_prefill_cuda_graph_state(max_num_tokens=8, max_req_slots=8)
+                # Eager / replay calls up to (and beyond) the request-pool size.
+                for batch_size in (1, 4, 8, 64, req_slots):
+                    backend._ensure_mla_decode_workspace(batch_size)
+                    backend._ensure_mla_prefill_workspace(batch_size)
+                self.assertIs(backend.workspace_decode, decode_ws)
+                self.assertIs(backend.workspace_prefill, prefill_ws)
+
     def test_decode_full_graph_context_optimization_and_bakes_bound(self):
         """Verify capture bakes variant-specific max_seq_len_k bounds and replay updates dynamically."""
         page_size = 64
@@ -402,6 +447,8 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.max_num_pages = -(-max_context_len // page_size)
         backend.is_encoder_decoder = False
         backend.device = "cpu"
+        # __init__ always sets use_mla; this fixture bypasses __init__.
+        backend.use_mla = False
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
