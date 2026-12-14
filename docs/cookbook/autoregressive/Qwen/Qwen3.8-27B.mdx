@@ -248,7 +248,11 @@ row back to Auto.
   calling a boot hung.
 - **Faster first launch on RTX PRO 6000**: the RTX PRO 6000 commands set
   `SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1`
-  ([#55888](https://github.com/sgl-project/sglang/pull/55888)). While the server
+  ([#55888](https://github.com/sgl-project/sglang/pull/55888)). It takes effect on
+  builds of `main` that include #55888 (merged December 12, 2026), such as a
+  source install from `main` or the `lmsysorg/sglang:dev` nightly image; the
+  `lmsysorg/sglang:latest` image (December 1) predates it and ignores the
+  variable, so the launch runs at its usual speed there. While the server
   imports and resolves its arguments, 8 threads read the checkpoint from disk into
   the Linux page cache (the operating system's in-memory copy of files), so the
   weight loader no longer waits on one disk read at a time. With the BF16
