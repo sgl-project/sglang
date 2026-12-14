@@ -491,10 +491,10 @@ impl Actor {
                 if let Ok(caps) = caps {
                     if owner.caps.as_ref().map(|c| &c.epoch) != Some(&caps.epoch) {
                         owner.prefetch_backoff_until = None;
-                    }
-                    for job in self.intents.values_mut().flat_map(|i| &mut i.jobs) {
-                        if job.url == url && job.caps.epoch != caps.epoch {
-                            job.mark_owner_lost();
+                        for job in self.intents.values_mut().flat_map(|i| &mut i.jobs) {
+                            if job.url == url && job.caps.epoch != caps.epoch {
+                                job.mark_owner_lost();
+                            }
                         }
                     }
                     let mut namespaces = self.namespaces.write().unwrap();
@@ -518,9 +518,21 @@ impl Actor {
                 if current.owner_lost {
                     return;
                 }
-                if job.action == "sglang.prefetch" && job.done() {
-                    let update = &job.receipt["update"];
-                    if let Some(owner) = self.owners.get_mut(&job.url) {
+                if let Some(owner) = self.owners.get_mut(&job.url) {
+                    // A new, identity-checked receipt already proves the current
+                    // epoch. Errors and cached receipts must not delay recovery.
+                    if owner.available
+                        && job.last_error.is_none()
+                        && !Arc::ptr_eq(&current.receipt, &job.receipt)
+                        && owner
+                            .caps
+                            .as_ref()
+                            .is_some_and(|c| c.epoch == job.caps.epoch)
+                    {
+                        owner.discovery = Some(Instant::now());
+                    }
+                    if job.action == "sglang.prefetch" && job.done() {
+                        let update = &job.receipt["update"];
                         match (update["status"].as_str(), update["code"].as_str()) {
                             (Some("deferred"), Some("queue_pressure" | "capacity")) => {
                                 owner.prefetch_backoff_until =

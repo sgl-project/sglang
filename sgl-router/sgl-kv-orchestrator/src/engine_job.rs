@@ -132,6 +132,20 @@ impl Job {
                 || self.refresh_at.is_some_and(|at| Instant::now() >= at))
     }
 
+    // The Engine fences release by revision. Recheck after a conflict,
+    // an explicit refresh request, or expiry of the observed lease.
+    fn can_release_observed_claim(&self) -> bool {
+        self.cancel_requested
+            && self.release_attempt == 0
+            && self.claim_observed
+            && self.terminal()
+            && self.claim["state"] == "active"
+            && self.claim["owner_epoch"] == self.caps.epoch
+            && self.claim["claim_id"].as_str() == self.claim_id()
+            && self.claim["revision"].as_u64() == Some(self.claim_revision())
+            && self.refresh_at.is_some_and(|at| at > Instant::now())
+    }
+
     pub fn request_claim_refresh(&mut self) {
         if self.claim_id().is_some() && !self.done() {
             self.claim_observed = false;
@@ -200,13 +214,15 @@ impl Job {
         let Some(claim_id) = self.claim_id() else {
             return Ok(());
         };
-        let claim = client
-            .command(
-                &self.url,
-                &json!({"kind":"claim","context":context,"claim_id":claim_id}),
-            )
-            .await?;
-        self.observe_claim(claim)?;
+        if !self.can_release_observed_claim() {
+            let claim = client
+                .command(
+                    &self.url,
+                    &json!({"kind":"claim","context":context,"claim_id":claim_id}),
+                )
+                .await?;
+            self.observe_claim(claim)?;
+        }
         if self.done() || !self.cancel_requested {
             return Ok(());
         }
@@ -355,6 +371,16 @@ mod tests {
         assert_eq!(job.released_revision, Some(2));
         job.released_revision = None;
         job.payload = json!({"mode":"acquire","claim_id":"c","revision":1}).into();
+        job.cancel_requested = true;
+        let claim = json!({"state":"active","owner_epoch":"1","claim_id":"c","revision":1,"remaining_ttl":10.0});
+        job.observe_claim(claim.clone()).unwrap();
+        assert!(job.can_release_observed_claim());
+        job.request_claim_refresh();
+        assert!(!job.can_release_observed_claim());
+        job.observe_claim(claim).unwrap();
+        job.release_attempt = 1;
+        assert!(!job.can_release_observed_claim());
+        job.cancel_requested = false;
         job.observe_claim(json!({"active":true,"remaining_ttl":0.0}))
             .unwrap();
         assert!(job.needs_poll());

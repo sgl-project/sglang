@@ -40,7 +40,9 @@ fn reply(a: &mut Actor, status: &str, code: &str) {
 fn pressure_only_blocks_speculation_until_a_successful_prefetch() {
     for code in ["capacity", "queue_pressure", "invalid_target"] {
         let mut a = actor();
+        a.owners.get_mut("a").unwrap().discovery = None;
         reply(&mut a, "deferred", code);
+        assert!(a.owners["a"].discovery.is_some());
         route(&mut a, 2);
         if code != "invalid_target" {
             assert!(a.polls.is_empty());
