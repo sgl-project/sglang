@@ -1,5 +1,5 @@
 use super::*;
-use crate::cache_action::{CacheAction, MambaEvictExcessPathStates};
+use crate::cache_action::{CacheAction, DeviceFrees, MambaEvictExcessPathStates};
 use crate::components::{
     FULL, Family, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent, native_family,
 };
@@ -62,7 +62,7 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -88,7 +88,7 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -137,6 +137,8 @@ fn insert_overlap_default_consumes_nothing() {
             namespace: Default::default(),
             value: Tensor::from_slice(&[0i64, 1, 2]),
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             prev_prefix_len: 0,
             swa_evicted_seqlen: 0,
             swa_branching_seqlen: None,

@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for multimodal weight-loading utilities."""
 
+import fnmatch
+import json
 import os
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from huggingface_hub import constants, parse_local_safetensors_file_metadata
 from huggingface_hub.errors import LocalEntryNotFoundError
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file as safetensors_save_file
 
 from sglang.multimodal_gen.runtime.loader.utils import (
@@ -20,10 +25,20 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_component_sizes,
     dit_parameter_count,
 )
+from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers import safetensors_mmap
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    SafetensorsMmapReader,
+    on_device_or_cpu,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     _disable_runai_streamer_rank_discovery_collective,
     get_lock,
+    load_safetensors_file,
     safetensors_weights_iterator,
+)
+from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
+    compute_tensor_sha256,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     filter_duplicate_precision_variant_safetensors,
@@ -221,7 +236,13 @@ class TestDitParameterCount(CustomTestCase):
             partial = Path(tmpdir) / "partial"
             _write_sharded_transformer(partial)
             (partial / "transformer" / "shard-2.safetensors").unlink()
-            header = SimpleNamespace(parameter_count={"F32": 10, "BF16": 2})
+            both_reading = Barrier(2, timeout=10)
+
+            def header(*, repo_id, filename, revision):
+                self.assertEqual((repo_id, revision), ("org/model", "abc"))
+                both_reading.wait()
+                return SimpleNamespace(parameter_count={"F32": 10, "BF16": 2})
+
             for snapshot in (
                 Mock(side_effect=LocalEntryNotFoundError("not cached")),
                 Mock(return_value=str(partial)),
@@ -233,7 +254,7 @@ class TestDitParameterCount(CustomTestCase):
                     patch(f"{_LOADER_UTILS}.hf_hub_download", return_value=str(index)),
                     patch(
                         f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
-                        return_value=header,
+                        side_effect=header,
                     ) as parse,
                 ):
                     self.assertEqual(
@@ -242,14 +263,32 @@ class TestDitParameterCount(CustomTestCase):
                         ),
                         24,
                     )
-                    self.assertEqual(
+                    self.assertCountEqual(
                         [call.kwargs["filename"] for call in parse.call_args_list],
                         [
                             "transformer/shard-1.safetensors",
                             "transformer/shard-2.safetensors",
                         ],
                     )
-                    self.assertEqual(parse.call_args.kwargs["revision"], "abc")
+
+    def test_one_bad_hub_shard_does_not_report_a_partial_size(self):
+        def header(*, filename, **kwargs):
+            if filename.endswith("shard-2.safetensors"):
+                raise OSError("range request failed")
+            return SimpleNamespace(parameter_count={"F32": 10})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index = Path(tmpdir) / "index.json"
+            index.write_text(_TWO_SHARD_INDEX)
+            with (
+                patch.dict(os.environ, {"SGLANG_USE_MODELSCOPE": "0"}),
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")),
+                patch(f"{_LOADER_UTILS}.hf_hub_download", return_value=str(index)),
+                patch(f"{_LOADER_UTILS}.parse_safetensors_file_metadata", header),
+            ):
+                self.assertIsNone(
+                    dit_parameter_count("org/model", subfolder=None, revision=None)
+                )
 
     def test_unreachable_hub_or_modelscope_leaves_the_dit_unsized(self):
         for use_modelscope, hub_download in (
@@ -288,8 +327,62 @@ def _write_pipeline(root: Path) -> None:
     )
 
 
+def _write_nested_vae_partition(root: Path) -> None:
+    """MiniMax-H3's FL2VA layout: video_vae holds code at its top level and its
+    weights in source/, where the pipeline's VAE selector points the loader."""
+    _write_pipeline(root)
+    vae = root / "video_vae"
+    (vae / "source").mkdir(parents=True)
+    (vae / "config.json").write_text("{}")
+    (vae / "autoencoder.py").write_text("")
+    safetensors_save_file({"v": torch.zeros(8)}, vae / "source" / "model.safetensors")
+    index = json.loads((root / "model_index.json").read_text())
+    index["video_vae"] = ["diffusers", "V"]
+    (root / "model_index.json").write_text(json.dumps(index))
+
+
+def _select_source_weights(component, paths):
+    return (
+        [f"{component}/source/model.safetensors"] if component == "video_vae" else paths
+    )
+
+
 class TestCheckpointComponentSizes(CustomTestCase):
     SIZES = {"transformer": (17, 58), "text_encoder": (4, 16)}
+
+    def test_batchnorm_step_counter_does_not_unsize_the_checkpoint(self):
+        # FLUX.2's VAE stores a BatchNorm, whose num_batches_tracked is int64
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            (root / "vae").mkdir()
+            bn = torch.nn.BatchNorm2d(8)
+            safetensors_save_file(
+                {f"bn.{k}": v for k, v in bn.state_dict().items()},
+                root / "vae" / "diffusion_pytorch_model.safetensors",
+            )
+            index = json.loads((root / "model_index.json").read_text())
+            index["vae"] = ["diffusers", "V"]
+            (root / "model_index.json").write_text(json.dumps(index))
+
+            self.assertEqual(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None),
+                {**self.SIZES, "vae": (32, 128)},
+            )
+
+    def test_list_valued_pipeline_setting_is_not_a_component(self):
+        # Qwen-Image-2.1-Turbo keeps its sampling grid in model_index.json
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            index = json.loads((root / "model_index.json").read_text())
+            index["sample_sigmas"] = [1.0, 0.978453, 0.414568]
+            (root / "model_index.json").write_text(json.dumps(index))
+
+            self.assertEqual(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None),
+                self.SIZES,
+            )
 
     def test_sizes_every_weighted_component(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -311,6 +404,22 @@ class TestCheckpointComponentSizes(CustomTestCase):
                     self.SIZES,
                 )
         self.assertTrue(snapshot_download.call_args.kwargs["local_files_only"])
+
+    def test_cached_partition_is_sized_without_requiring_other_partitions(self):
+        # sglang downloads only FL2VA/** for MiniMax-H3 fl2va; Ref2VA is absent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_pipeline(Path(tmpdir) / "FL2VA")
+            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot_download:
+                self.assertEqual(
+                    checkpoint_component_sizes(
+                        "org/model", subfolder="FL2VA", revision="abc"
+                    ),
+                    self.SIZES,
+                )
+        self.assertEqual(
+            snapshot_download.call_args.kwargs["allow_patterns"],
+            ["FL2VA/model_index.json"],
+        )
 
     def test_partial_download_other_formats_or_quantized_weights_are_unsized(self):
         cases = {
@@ -336,8 +445,181 @@ class TestCheckpointComponentSizes(CustomTestCase):
                     checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
                 )
 
-    def test_uncached_repo_is_unsized(self):
-        with patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")):
+    def test_cold_partial_and_warm_hub_snapshots_have_identical_sizes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "upstream"
+            cached = Path(tmpdir) / "cache"
+            _write_pipeline(repo / "sub")
+            info = SimpleNamespace(
+                sha="pinned",
+                siblings=[
+                    SimpleNamespace(rfilename=p.relative_to(repo).as_posix())
+                    for p in repo.rglob("*")
+                    if p.is_file()
+                ],
+            )
+
+            def fetch_json(repo_id, filename, *, revision):
+                self.assertEqual((repo_id, revision), ("org/model", "pinned"))
+                self.assertTrue(filename.endswith(".json"))
+                return str(repo / filename)
+
+            def header(*, repo_id, filename, revision):
+                self.assertEqual((repo_id, revision), ("org/model", "pinned"))
+                return parse_local_safetensors_file_metadata(repo / filename)
+
+            def size():
+                return checkpoint_component_sizes(
+                    "org/model", subfolder="sub", revision="branch"
+                )
+
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, return_value=str(cached)),
+                patch(f"{_LOADER_UTILS}.model_info", return_value=info) as listing,
+                patch(f"{_LOADER_UTILS}.hf_hub_download", side_effect=fetch_json),
+                patch(
+                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+                    side_effect=header,
+                ) as headers,
+            ):
+                self.assertEqual(size(), self.SIZES)
+                listing.assert_called_once_with(
+                    "org/model",
+                    revision="branch",
+                    timeout=constants.HF_HUB_ETAG_TIMEOUT,
+                )
+                self.assertEqual(headers.call_count, 3)
+                shutil.copytree(repo, cached)
+                encoder = Path("sub/text_encoder/model.safetensors")
+                (cached / encoder).unlink()
+                self.assertEqual(size(), self.SIZES)
+                self.assertEqual(listing.call_count, 2)
+                shutil.copyfile(repo / encoder, cached / encoder)
+                listing.reset_mock()
+                headers.reset_mock()
+                self.assertEqual(size(), self.SIZES)
+                listing.assert_not_called()
+                headers.assert_not_called()
+
+    def test_partition_with_nested_vae_weights_is_sized_from_cache_without_the_network(
+        self,
+    ):
+        """A partition whose VAE weights sit below the component folder must be
+        sized from a local directory or a warm cache that holds only that
+        partition, with no Hub request; a cold cache sizes it from the Hub."""
+        sizes = {**self.SIZES, "video_vae": (8, 32)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "upstream"
+            cached = Path(tmpdir) / "cache"
+            for partition in ("FL2VA", "Ref2VA"):
+                _write_nested_vae_partition(repo / partition)
+            listing = [
+                p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file()
+            ]
+            shutil.copytree(repo / "FL2VA", cached / "FL2VA")
+
+            def warm_snapshot(*, repo_id, revision, allow_patterns, local_files_only):
+                # an online snapshot_download leaves the whole repo listing in the
+                # cache, so a pattern matching an absent partition fails the lookup
+                wanted = [
+                    f
+                    for f in listing
+                    if any(fnmatch.fnmatch(f, pattern) for pattern in allow_patterns)
+                ]
+                if not all((cached / f).is_file() for f in wanted):
+                    raise LocalEntryNotFoundError("incomplete snapshot")
+                return str(cached)
+
+            def size(model_path, select=_select_source_weights):
+                return checkpoint_component_sizes(
+                    model_path,
+                    subfolder="FL2VA",
+                    revision=None,
+                    select_vae_weight_files=select,
+                )
+
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=warm_snapshot),
+                patch(f"{_LOADER_UTILS}.model_info") as hub_listing,
+                patch(f"{_LOADER_UTILS}.hf_hub_download") as hub_json,
+                patch(f"{_LOADER_UTILS}.parse_safetensors_file_metadata") as headers,
+            ):
+                self.assertEqual(size(str(repo)), sizes)
+                self.assertEqual(size("org/model"), sizes)
+                # without the selector the VAE has no weights the loader would read
+                self.assertIsNone(size(str(repo), select=lambda c, paths: paths))
+                (cached / "FL2VA/video_vae/source/model.safetensors").unlink()
+                self.assertIsNone(size(str(cached)))
+                for hub_call in (hub_listing, hub_json, headers):
+                    hub_call.assert_not_called()
+
+            info = SimpleNamespace(
+                sha="pinned", siblings=[SimpleNamespace(rfilename=f) for f in listing]
+            )
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
+                patch(f"{_LOADER_UTILS}.model_info", return_value=info),
+                patch(
+                    f"{_LOADER_UTILS}.hf_hub_download",
+                    side_effect=lambda repo_id, filename, *, revision: str(
+                        repo / filename
+                    ),
+                ),
+                patch(
+                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+                    side_effect=lambda *, repo_id, filename, revision: (
+                        parse_local_safetensors_file_metadata(repo / filename)
+                    ),
+                ),
+            ):
+                self.assertEqual(size("org/model"), sizes)
+
+    def test_missing_numbered_shard_without_an_index_is_not_a_size(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            (root / "text_encoder/model.safetensors").rename(
+                root / "text_encoder/model-00001-of-00002.safetensors"
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_shard_index_without_shards_is_unsized_not_zero(self):
+        # `hf download --include "*.json"` fetches a model's index but not its
+        # shards; such a folder is not a weightless tokenizer or scheduler
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            for shard in (root / "transformer").glob("*.safetensors"):
+                shard.unlink()
+            for shard in (root / "text_encoder").glob("*.safetensors"):
+                shard.unlink()
+            (root / "text_encoder" / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"e": "model.safetensors"}}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_checkpoint_without_any_sized_component_is_unsized(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for weightless in ("tokenizer", "scheduler"):
+                (root / weightless).mkdir()
+                (root / weightless / "config.json").write_text("{}")
+            (root / "model_index.json").write_text(
+                '{"tokenizer": ["transformers", "K"], "scheduler": ["diffusers", "S"]}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_unreachable_uncached_repo_is_unsized(self):
+        with (
+            patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("miss")),
+            patch(f"{_LOADER_UTILS}.model_info", side_effect=OSError("offline")),
+        ):
             self.assertIsNone(
                 checkpoint_component_sizes("org/model", subfolder=None, revision=None)
             )
@@ -484,6 +766,92 @@ class TestCheckpointReadFailure(unittest.TestCase):
                             )
                         )
                         torch.testing.assert_close(loaded["weight"], torch.ones(2))
+
+
+class TestLoadOntoDeviceSafetensorsRejects(unittest.TestCase):
+    """safetensors rejects unsupported out-of-tree device names,
+    so loads onto such a device must read on CPU and then move."""
+
+    # PyTorch's default name for an out-of-tree backend.
+    _UNSUPPORTED_DEVICE = "privateuseone:0"
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.path = str(Path(tmpdir.name) / "model.safetensors")
+        self.tensors = {
+            "a.weight": torch.ones(2, 3),
+            "b.weight": torch.zeros(4, dtype=torch.bfloat16),
+        }
+        safetensors_save_file(self.tensors, self.path)
+        with self.assertRaises(SafetensorError):
+            with safe_open(self.path, framework="pt", device=self._UNSUPPORTED_DEVICE):
+                pass
+
+    def _assert_loads_onto_the_device(self, load) -> None:
+        # No backend is registered for the device, so record each move instead.
+        moved_to = []
+
+        def record_move(tensor: torch.Tensor, device: str) -> torch.Tensor:
+            moved_to.append(device)
+            return tensor
+
+        with patch.object(torch.Tensor, "to", record_move):
+            loaded = load()
+        self.assertEqual(moved_to, [self._UNSUPPORTED_DEVICE] * len(self.tensors))
+        self.assertEqual(set(loaded), set(self.tensors))
+        for name, expected in self.tensors.items():
+            torch.testing.assert_close(loaded[name], expected, rtol=0, atol=0)
+
+    def test_weights_iterator_loads_onto_the_plan_device(self):
+        plan = WeightLoadPlan(
+            checkpoint_load_device=torch.device(self._UNSUPPORTED_DEVICE)
+        )
+        self._assert_loads_onto_the_device(
+            lambda: dict(
+                safetensors_weights_iterator(
+                    [self.path], use_runai_model_streamer=False, weight_load_plan=plan
+                )
+            )
+        )
+
+    def test_load_safetensors_file_loads_onto_the_device(self):
+        self._assert_loads_onto_the_device(
+            lambda: load_safetensors_file(self.path, device=self._UNSUPPORTED_DEVICE)
+        )
+
+    def test_device_safetensors_accepts_is_not_staged_through_cpu(self):
+        # Opening on "cuda:0" needs no GPU; reading would.
+        handle, move_to = on_device_or_cpu(
+            partial(safe_open, self.path, framework="pt"), device="cuda:0"
+        )
+        with handle:
+            self.assertIsNone(move_to)
+
+    def test_reader_passes_a_device_safetensors_accepts_straight_through(self):
+        # The key filter skips every tensor, so opening on cuda:0 needs no GPU.
+        with patch.object(safetensors_mmap, "safe_open", wraps=safe_open) as spy:
+            loaded = list(
+                SafetensorsMmapReader().iter_weights(
+                    [self.path],
+                    device="cuda:0",
+                    to_cpu=False,
+                    key_filter=lambda _: False,
+                    show_progress=False,
+                )
+            )
+        self.assertEqual(loaded, [])
+        spy.assert_called_once_with(self.path, framework="pt", device="cuda:0")
+
+
+class TestPostTrainingTensorChecksum(unittest.TestCase):
+    def test_scalar_bfloat16_tensor_has_sha256_checksum(self):
+        scalar = torch.tensor(1.0, dtype=torch.bfloat16)
+
+        digest = compute_tensor_sha256(scalar)
+
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, compute_tensor_sha256(scalar))
 
 
 if __name__ == "__main__":
