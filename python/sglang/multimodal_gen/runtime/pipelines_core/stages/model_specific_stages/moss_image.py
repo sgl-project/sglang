@@ -103,35 +103,49 @@ class MOSSImageDenoisingStage(DenoisingStage):
             ],
         )
 
-    def _can_pair_cfg(self, model, x, batch, policy, args):
+    def _supports_paired_cfg_execution(self, model, x, batch, args) -> bool:
+        """Pair the FFN only for single-image BF16 inference on a resident model."""
+        if not (
+            x.is_cuda
+            and torch.version.hip is None
+            and x.dtype == torch.bfloat16
+            and x.shape[0] == 1
+            and torch.is_inference_mode_enabled()
+        ):
+            return False
+
+        # Both branches must run eagerly on the same GPU.
         if (
-            type(model) is not MOSSImageTransformer
-            or batch.sampling_params.quality != "lossless"
-            or self._has_extra_slg(batch.sampling_params)
-            or type(policy) is not CFGPolicy
-            or len(policy.branches) != 2
-            or not x.is_cuda
-            or torch.version.hip is not None
-            or x.dtype != torch.bfloat16
-            or x.shape[0] != 1
-            or not torch.is_inference_mode_enabled()
-            or args.num_gpus != 1
+            args.num_gpus != 1
             or args.enable_cfg_parallel
             or args.enable_breakable_cuda_graph
             or args.enable_torch_compile
             or args.use_fsdp_inference
-            or args.lora_path
-            or args.lora_paths
-            or batch.sampling_params.lora
-            or not args.disable_autocast
-            or model._sequence_parallel
-            or is_layerwise_offloaded_module(model)
-            or self._cache_dit_enabled
-            or batch.enable_teacache
-            or batch.enable_spectrum
-            or self._step_precision is not None
         ):
             return False
+
+        if args.lora_path or args.lora_paths or batch.sampling_params.lora:
+            return False
+        if not args.disable_autocast:
+            return False
+        if model._sequence_parallel or is_layerwise_offloaded_module(model):
+            return False
+
+        if self._cache_dit_enabled or batch.enable_teacache or batch.enable_spectrum:
+            return False
+        return self._step_precision is None
+
+    def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+        if type(model) is not MOSSImageTransformer:
+            return False
+        params = batch.sampling_params
+        if params.quality != "lossless" or self._has_extra_slg(params):
+            return False
+        if type(policy) is not CFGPolicy or len(policy.branches) != 2:
+            return False
+        if not self._supports_paired_cfg_execution(model, x, batch, args):
+            return False
+
         pos, neg = policy.branches
         if (
             not pos.is_conditional
@@ -139,6 +153,7 @@ class MOSSImageDenoisingStage(DenoisingStage):
             or pos.kwargs.get("skip_layers")
         ):
             return False
+
         rows = 0
         for branch in policy.branches:
             cond = branch.kwargs.get("prepared_conditioning")
