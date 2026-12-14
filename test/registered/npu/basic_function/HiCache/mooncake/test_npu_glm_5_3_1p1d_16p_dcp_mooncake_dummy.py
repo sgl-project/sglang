@@ -11,13 +11,13 @@ NOT exercise the w8a8 quantization path:
   smaller MoE intermediate) and turns quantization off, so the random weights
   are plain bf16.
 
-It does NOT measure accuracy. It covers PD hand-off, decode DCP relayout, PP>1,
+It does NOT measure accuracy. It covers PD hand-off, decode DCP relayout,
 the NEXTN draft path, ``ascend_ops`` MoE A2A, and the L2 host / L3 Mooncake
 HiCache tiers via the shared-prefix (GSP) hit-rate check.
 
 Topology per pool (16 NPUs per node):
 
-* Prefill: ``tp=8, pp=2, ep=8, attn_dp=8`` (attn_tp=1);
+* Prefill: ``tp=8, pp=1, ep=8, attn_dp=8`` (attn_tp=1);
 * Decode:  ``tp=16, attn_dp=4, dcp=4, ep=16`` (attn_tp=4, dcp nests inside it).
 """
 
@@ -64,8 +64,7 @@ NPU_TEST_RESOURCE_INFO = {
 # --- Truncation knobs -------------------------------------------------------
 # Keep enough layers that the MLA KV pools stay reasonably sized for the L2/L3
 # hit-rate bench while still fitting comfortably on one node per pool. 16 layers
-# keeps the first dense layers and a mix of full/shared DSA indexer layers; the
-# pp=2 split is chosen on a non-shared indexer layer in setUpClass.
+# keeps the first dense layers and a mix of full/shared DSA indexer layers.
 DUMMY_NUM_LAYERS = 16
 DUMMY_NUM_EXPERTS = 32
 DUMMY_EXPERTS_PER_TOKEN = 8
@@ -84,8 +83,6 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "0",
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
-    # SGLANG_PP_LAYER_PARTITION is set in setUpClass from the truncated layer
-    # count and the checkpoint's indexer_types.
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
@@ -174,8 +171,10 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "--enable-dp-lm-head",
     "--moe-dense-tp",
     1,
+    # Prefill PP must match decode's (default 1): the DCP relayout validation
+    # compares per-entry KV geometry, which a pipeline stage split misaligns.
     "--pp-size",
-    2,
+    1,
     "--speculative-algorithm",
     "NEXTN",
     "--speculative-num-steps",
@@ -271,30 +270,11 @@ def _read_text_config(model_path):
     return raw, raw["text_config"] if nested else raw, nested
 
 
-def _build_pp_partition(indexer_types, num_layers):
-    """Pick a pp=2 split that starts on a non-shared DSA indexer layer.
-
-    A shared-index layer reuses the previous layer's top-k indices, so a
-    pipeline stage boundary on one would go through the PP proxy-topk path.
-    Align the boundary with a ``full`` indexer layer, like the 4-node case.
-    """
-    half = max(1, num_layers // 2)
-    if isinstance(indexer_types, list) and len(indexer_types) >= num_layers:
-        for delta in range(num_layers):
-            for candidate in (half + delta, half - delta):
-                if (
-                    1 <= candidate < num_layers
-                    and indexer_types[candidate] != "shared"
-                ):
-                    return f"{candidate},{num_layers - candidate}"
-    return f"{half},{num_layers - half}"
-
-
 def _build_dummy_override():
     """Build the model-override JSON that shrinks GLM-5.3 for a dummy run.
 
-    Returns ``(override_json, num_layers, pp_partition)``. Per-layer type lists
-    are sliced to the truncated layer count, matching the dummy launch scripts.
+    Per-layer type lists are sliced to the truncated layer count, matching the
+    dummy launch scripts.
     """
     _, text, nested = _read_text_config(GLM_5_3_W8A8_MODEL_PATH)
     first_dense = int(text.get("first_k_dense_replace") or 0)
@@ -316,14 +296,11 @@ def _build_dummy_override():
         if isinstance(value, list):
             text_override[key] = value[:num_layers]
 
-    pp_partition = _build_pp_partition(
-        text_override.get("indexer_types"), num_layers
-    )
     if nested:
         override = {"text_config": text_override, "quantization_config": None}
     else:
         override = text_override
-    return json.dumps(override), num_layers, pp_partition
+    return json.dumps(override)
 
 
 class TestNPUGLM5_3_1P1D_16P_DCP_HICACHE_HIT_RATE_DUMMY(
@@ -357,7 +334,7 @@ class TestNPUGLM5_3_1P1D_16P_DCP_HICACHE_HIT_RATE_DUMMY(
                 ("memfabric_hybrid", "lib"), ("mooncake", None)
             ),
         }
-        dummy_override, _, pp_partition = _build_dummy_override()
+        dummy_override = _build_dummy_override()
 
         dummy_args = [
             "--trust-remote-code",
@@ -378,7 +355,6 @@ class TestNPUGLM5_3_1P1D_16P_DCP_HICACHE_HIT_RATE_DUMMY(
             "decode_args": [*GLM_5_3_DCP_PD_SEP_DECODE_ARGS, *dummy_args],
             "prefill_envs": {
                 **GLM_5_3_DCP_PD_SEP_PREFILL_ENVS,
-                "SGLANG_PP_LAYER_PARTITION": pp_partition,
                 **mooncake_envs,
             },
             "decode_envs": {
