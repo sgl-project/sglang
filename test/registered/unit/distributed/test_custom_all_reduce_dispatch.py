@@ -96,7 +96,7 @@ class TestRocmCustomAllReduceDispatch(CustomTestCase):
                 self.assertIs(car._uses_aiter_only_collectives(), attn_dp)
 
     def test_cuda_follows_env_only(self):
-        with patch.multiple(car, _is_cuda=True, _is_hip=False):
+        with patch.multiple(car, _is_cuda=True, _is_hip=False, _is_sail=False):
             self.assertTrue(car._use_custom_all_reduce_v2(None, None))
             with envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(False):
                 self.assertFalse(car._use_custom_all_reduce_v2(None, None))
@@ -140,6 +140,34 @@ class TestGfx1250InboxRanges(CustomTestCase):
             self.assertIs(inbox.choose(one_shot_max + 16), expected)
             self.assertIsNone(inbox.choose(max(one_shot_max, two_shot_max) + 16))
             self.assertIsNone(inbox.choose(24))
+
+
+class TestSailCustomAllReduceDispatch(CustomTestCase):
+    def test_sail_skips_v2_and_disables_nvls_symm_mem(self):
+        import sglang.srt.distributed.device_communicators.symm_workspace as sw
+        import sglang.srt.distributed.device_communicators.triton_symm_mem_ag as tsa
+
+        with (
+            patch.multiple(car, _is_cuda=True, _is_hip=False, _is_sail=True),
+            patch.object(car_v2, "can_use_custom_all_reduce_v2", return_value=True),
+            envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2.override(True),
+        ):
+            self.assertIs(
+                car.dispatch_custom_allreduce(None, torch.device("cuda", 0)),
+                car.CustomAllreduce,
+            )
+
+        with patch("sglang.srt.utils.is_sail", return_value=True):
+            self.assertFalse(
+                sw.is_symm_workspace_supported(
+                    SimpleNamespace(group_name="tp"), torch.device("cuda", 0)
+                )
+            )
+
+        sail_platform = SimpleNamespace(is_cuda=True, is_sail=True)
+        with patch.object(tsa, "get_platform", return_value=sail_platform):
+            gatherer = tsa.MultimemAllGatherer(max_tokens=16)
+            self.assertIsNone(gatherer._state)
 
 
 if __name__ == "__main__":
