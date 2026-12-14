@@ -173,12 +173,17 @@ class LagunaConfig(PretrainedConfig):
             if (num_attention_heads_per_layer)
             else [num_attention_heads] * num_hidden_layers
         )
-        if len(self.num_attention_heads_per_layer) != num_hidden_layers:
-            raise ValueError(
-                "num_attention_heads_per_layer must have one entry per layer: "
-                f"expected num_hidden_layers={num_hidden_layers}, "
-                f"got {len(self.num_attention_heads_per_layer)}."
-            )
+        for name, schedule in (
+            ("layer_types", self.layer_types),
+            ("mlp_layer_types", self.mlp_layer_types),
+            ("num_attention_heads_per_layer", self.num_attention_heads_per_layer),
+        ):
+            if len(schedule) != num_hidden_layers:
+                raise ValueError(
+                    f"{name} must have one entry per layer: "
+                    f"expected num_hidden_layers={num_hidden_layers}, "
+                    f"got {len(schedule)}."
+                )
 
         # SGLang's hybrid-SWA core reads `swa_*` KV/head_dim from hf_text_config.
         # Per-layer Q-head count is read directly from num_attention_heads_per_layer.
