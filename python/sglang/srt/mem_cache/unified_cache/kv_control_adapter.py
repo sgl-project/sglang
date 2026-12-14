@@ -61,6 +61,10 @@ class UnifiedCacheExecutor:
         self.config = self.control_state.config
         self.engine_id, self.engine_epoch = engine_id, engine_epoch
         windows = cache.window_slots()
+        self.control_state.windows = {
+            ct: cache.components[ct].full_window_pages * self.core.page_size
+            for ct in windows
+        }
         window_sizes = "+".join(
             str(cache.components[slot].sliding_window_size) for slot in windows
         )
@@ -153,7 +157,7 @@ class UnifiedCacheExecutor:
 
     @property
     def protected_tokens(self):
-        return self.core.components_by_type[BASE_COMPONENT_TYPE].pinned_tokens
+        return self.control_state.pinned[BASE_COMPONENT_TYPE]
 
     def _prefix_key(self, target, *, clip=False):
         self._check(target)
@@ -212,18 +216,30 @@ class UnifiedCacheExecutor:
                         "missing", "PIN prefix is not resident on the GPU"
                     )
                 trim = physical_end - matched
-            additional = 0
             node = self.core.node_by_id(leaf)
-            while node is not self.core.root_node:
-                cd = node.component_data[BASE_COMPONENT_TYPE]
-                if not cd.pin_ref:
-                    additional += len(cd.value) - (trim if node.id == leaf else 0)
-                node = node.parent
-            capacity = self._gpu_kv_capacity_tokens()
-            if self.protected_tokens + additional > int(
-                capacity * self.max_pinned_gpu_ratio
-            ):
-                raise ControlError("capacity", "GPU PIN budget exceeded")
+            extra = {}
+            for ct, part, width in self.control_state.segments(node, trim):
+                data = part.component_data[ct]
+                if data.value is None:
+                    raise ControlError(
+                        "missing", "PIN window is not resident on the GPU"
+                    )
+                if not data.pin_ref:
+                    extra[ct] = extra.get(ct, 0) + width
+            for ct, additional in extra.items():
+                if ct == BASE_COMPONENT_TYPE:
+                    capacity = self._gpu_kv_capacity_tokens()
+                else:
+                    pool = self.cache.components[ct].window_sub_pool
+                    capacity, _ = (
+                        self.cache.token_to_kv_pool_allocator.window_capacity_and_available(
+                            pool
+                        )
+                    )
+                if self.control_state.pinned[ct] + additional > int(
+                    capacity * self.max_pinned_gpu_ratio
+                ):
+                    raise ControlError("capacity", "GPU PIN budget exceeded")
             return (
                 leaf,
                 trim,
@@ -237,17 +253,26 @@ class UnifiedCacheExecutor:
                 ),
             )
 
+        def split(node, offset):
+            prefix, action = self.core._split_node(node.key, node, offset)
+            if action is not None:
+                self.cache._apply_cache_action(action)
+            return prefix
+
         def prepare_anchor():
             leaf, trim, outcome = self.prepare_shards(prepare)
+            node = self.core.node_by_id(leaf)
             if trim:
-                node = self.core.node_by_id(leaf)
-                prefix, action = self.core._split_node(
-                    node.key, node, len(node.key) - trim
-                )
-                if action is not None:
-                    self.cache._apply_cache_action(action)
-                leaf = prefix.id
-            return leaf, outcome
+                node = split(node, len(node.key) - trim)
+            # Make each lock boundary exact before taking a native tree receipt.
+            for span in sorted(set(self.control_state.windows.values())):
+                cur = node
+                while cur.parent is not None and span > len(cur.key):
+                    span -= len(cur.key)
+                    cur = cur.parent
+                if cur.parent is not None and 0 < span < len(cur.key):
+                    split(cur, len(cur.key) - span)
+            return node.id, outcome
 
         return self.protection.apply(
             ref, payload, prepare_anchor, self.cache.session_refs.pin
@@ -313,14 +338,15 @@ class UnifiedCacheExecutor:
         salt = self._hash_salt(target)
         page = self.core.page_size
         hashes = target.content.page_hashes
-        pages = len(hashes)
-        while (
-            pages
-            and self.control_state.match(hashes[pages - 1], pages * page, salt, page)
-            is None
-        ):
-            pages -= 1
-        return pages * page, hashes[pages:]
+        for pages in range(len(hashes), 0, -1):
+            hit = self.control_state.match(hashes[pages - 1], pages * page, salt, page)
+            if hit is not None:
+                leaf, trim = hit
+                start = self.control_state.reusable(
+                    self.core.node_by_id(leaf), trim, pages * page
+                )
+                return start, hashes[start // page :]
+        return 0, hashes
 
     def start(self, work: ExecutionRequest) -> ExecutionUpdate:
         linker = self.cache.linker

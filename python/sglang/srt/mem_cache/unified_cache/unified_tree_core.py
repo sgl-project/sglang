@@ -2529,8 +2529,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
 
         cd = node.component_data[comp.component_type]
-        if cd.pin_ref and EvictLayer.DEVICE in target:
-            return False
         # A comp whose TRUE internal priority outranks the trigger is only a
         # candidate because leaf-collapse flattened priorities; a lock on it is
         # a legitimate pin and must be spared. A lock on a strictly-lower-
@@ -2704,9 +2702,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         if node is self.root_node or node.evicted:
             return False
-        if node.component_data[ct].pin_ref or any(
-            cd.lock_ref > 0 for cd in node.component_data
-        ):
+        if any(cd.lock_ref > 0 for cd in node.component_data):
             return False
         if any(
             child.component_data[ct].value is not None
@@ -2729,7 +2725,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node is self.root_node
             or node.evicted
             or node.write_back_queued
-            or node.component_data[ct].pin_ref
             or any(cd.lock_ref > 0 for cd in node.component_data)
             or (
                 node.write_through_pending_id is not None
@@ -3656,7 +3651,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 cd = n.component_data[ct]
                 if cd.value is not None:
                     toks = self.components_by_type[ct].reclaimable_value_len(n)
-                    if cd.lock_ref > 0 or cd.pin_ref:
+                    if cd.lock_ref > 0:
                         protected += toks
                     else:
                         evictable += toks

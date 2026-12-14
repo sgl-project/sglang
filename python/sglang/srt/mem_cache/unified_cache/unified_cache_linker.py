@@ -1110,7 +1110,12 @@ class UnifiedCacheLinkerWrapper:
         """Convert legacy token targets to the same page keys as queue lookahead."""
         page = self.cache.page_size
         key = key.page_aligned(page)
-        start, anchor, physical = self.cache.tree_core.match_full_device_prefix(key)
+        core = self.cache.tree_core
+        start, anchor, physical = core.match_full_device_prefix(key)
+        if start:
+            start = core.control_state.reusable(
+                core.node_by_id(anchor), physical - start, start
+            )
         if start == len(key):
             return start, ()
         # A mid-node match cannot use the node's final digest as the seed.

@@ -126,6 +126,71 @@ class TestKVControlCache(CustomTestCase):
         self.cache.reset()
         assert not self.cache.tree_core.control_state.pages
 
+    def test_pin_protects_window_and_prefetch_detects_window_eviction(self):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        cfg = ServiceConfig(namespace="ns")
+        req = self.params.req_to_token_pool
+        opts = dict(
+            size=64, size_swa=16, page_size=1, dtype=torch.float16, device="cpu"
+        )
+        pool = SWAKVPool(
+            **opts,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+        )
+        self.alloc = SWATokenToKVPoolAllocator(**opts, kvcache=pool, need_sort=False)
+        self.alloc.state = req.state
+        kv_storage_of(req, self.alloc).bind_window_retention(2, {"swa": 0})
+        slots = tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=2)
+        self.cache = UnifiedRadixCache(
+            replace(
+                self.params,
+                page_size=1,
+                sliding_window_size=2,
+                tree_slots=slots,
+                token_to_kv_pool_allocator=self.alloc,
+                kv_control_config=cfg.cache_config(),
+            )
+        )
+        self.service = KVControlService(self.cache, cfg, clock=self.clock)
+        self.control = self.service.control
+        store = self.link()
+        leaf = self.insert(range(8))
+        hashes = leaf.get_prefix_hash_values(leaf)[:4]
+        tokens = range(4)
+        assert self.submit("pin", tokens).status == "completed"
+        assert self.submit("pin", tokens, caller="peer").status == "completed"
+        window = next(iter(self.alloc.window_pool_names()))
+        evict = EvictParams(window_num_tokens={window: 8})
+        self.cache.evict(evict)
+        assert match_prefix(self.cache, tokens).device_prefix_len == 4
+        assert self.control.executor.control_state.pinned[ComponentType.SWA] == 2
+        self.clock.return_value += 5
+        self.service.progress()
+        self.cache.evict(evict)
+        assert match_prefix(self.cache, tokens).device_prefix_len == 0
+        assert self.submit("pin", tokens, claim_id="stale").status == "missing"
+        compat = dict(self.service.capabilities()["public_protocol"]["prefix"])
+        compat.pop("token_material")
+        compat.update(hash_scheme=PAGE_HASH_SCHEME, cache_salt=None)
+        target = dict(
+            kind="prefix",
+            compatibility=compat,
+            start_token=0,
+            end_token=4,
+            page_hashes=hashes,
+        )
+        for params in ({"target": target}, {}):
+            assert self.submit("prefetch", tokens, **params).status == "running"
+        self.cache.linker._storage_hint_worker.shutdown()
+        self.service.progress()
+        store.prefetch_to_storage_memory.assert_called_once()
+
     def test_reset_and_lease_deadline(self):
         assert UnifiedRadixCache(self.params).tree_core.control_state is None
         self.insert()

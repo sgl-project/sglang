@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from threading import get_ident
 
 from sglang.srt.managers.kv_control.contracts import (
@@ -11,6 +12,7 @@ from sglang.srt.managers.kv_control.contracts import (
     Identifier,
     validated,
 )
+from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -21,6 +23,9 @@ class CacheControlState:
         self.config = config
         self.generation = 0
         self.pages = {}
+        self.windows = {}
+        self.pinned = Counter()
+        self.locks = {}
         self._binding: tuple[str, str] | None = None
         self._binding_generation = -1
 
@@ -41,6 +46,50 @@ class CacheControlState:
     def reset(self):
         self.generation += 1
         self.pages.clear()
+        self.pinned.clear()
+        self.locks.clear()
+
+    def reusable(self, node, trim, length):
+        """Back up to the last endpoint with every required window resident."""
+        if not self.windows:
+            return length
+        covered = 0
+        while node.parent is not None:
+            width = len(node.key) - trim
+            if any(
+                covered < span and node.component_data[ct].value is None
+                for ct, span in self.windows.items()
+            ):
+                length -= covered + width
+                covered = 0
+            else:
+                covered += width
+                if covered >= max(self.windows.values()):
+                    break
+            node, trim = node.parent, 0
+        return length
+
+    def segments(self, node, trim=0):
+        """FULL covers the entire path. Each window only needs its aligned tail."""
+        covered = 0
+        while node.parent is not None:
+            width = len(node.key) - trim
+            yield BASE_COMPONENT_TYPE, node, width
+            for ct, span in self.windows.items():
+                if covered < span:
+                    yield ct, node, min(width, span - covered)
+            covered += width
+            node, trim = node.parent, 0
+
+    def account(self, leaf, delta):
+        # Normal tree lock receipts enforce eviction exclusion. The separate
+        # count charges overlapping control leases only once per component.
+        for ct, node, width in self.segments(leaf):
+            data = node.component_data[ct]
+            data.pin_ref += delta
+            assert data.pin_ref >= 0
+            if data.pin_ref == (1 if delta > 0 else 0):
+                self.pinned[ct] += delta * width
 
     def index(self, node):
         # A split moves only the prefix. Distances from the end of the

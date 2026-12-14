@@ -10,7 +10,6 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 if TYPE_CHECKING:
@@ -49,12 +48,17 @@ class UnifiedSessionRefTracker:
             component.reset_session_state()
 
     def pin(self, handle: tuple[str, str], leaf: NodeId) -> None:
-        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].pin_leaf(
-            handle, self.tree_core.node_by_id(leaf)
-        )
+        core = self.tree_core
+        state = core.control_state
+        state.locks[handle] = core.inc_lock_ref(leaf).to_dec_params()
+        state.account(core.node_by_id(leaf), 1)
 
     def unpin(self, handle: tuple[str, str]) -> None:
-        self.tree_core.components_by_type[BASE_COMPONENT_TYPE].unpin_leaf(handle)
+        core = self.tree_core
+        state = core.control_state
+        if (receipt := state.locks.pop(handle, None)) is not None:
+            state.account(core.node_by_id(receipt.node_id), -1)
+            core.dec_lock_ref(receipt.node_id, receipt)
 
     def session_id_for_req(self, req: Req) -> Optional[str]:
         session_id = req.session_id
