@@ -46,6 +46,7 @@ def kda_batch_invariant_unserved_feature(
     enable_hierarchical_cache: bool,
     external_prefix_cache: bool,
     dcp_enabled: bool,
+    attn_dp_enabled: bool,
     enable_mixed_chunk: bool,
     enable_two_batch_overlap: bool,
     enable_nvidia_megakernel: bool,
@@ -54,6 +55,7 @@ def kda_batch_invariant_unserved_feature(
     cuda_graph_persistence: bool,
     radix_cache_enabled: bool,
     enable_mamba_extra_buffer: bool,
+    enable_mamba_extra_buffer_lazy: bool,
     mamba_track_interval: int,
     cache_chunk_size: int,
     state_chunk_size: int,
@@ -84,6 +86,8 @@ def kda_batch_invariant_unserved_feature(
         )
     if dcp_enabled:
         return "decode context parallel (not validated)"
+    if attn_dp_enabled:
+        return "DP attention (padded rows are not validated)"
     if enable_mixed_chunk:
         return "--enable-mixed-chunk (decode tokens ride in an extend batch)"
     if enable_two_batch_overlap:
@@ -110,6 +114,8 @@ def kda_batch_invariant_unserved_feature(
                 "--mamba-radix-cache-strategy no_buffer, which caches a slot at "
                 "any token; use extra_buffer or --disable-radix-cache"
             )
+        if enable_mamba_extra_buffer_lazy:
+            return "--mamba-radix-cache-strategy extra_buffer_lazy (not validated)"
         for name, value in (
             ("--mamba-track-interval", mamba_track_interval),
             ("the mamba cache chunk size", cache_chunk_size),
@@ -168,6 +174,7 @@ def kda_batch_invariant_fallback_reason(
         external_prefix_cache=memory.enable_lmcache
         or memory.radix_cache_backend is not None,
         dcp_enabled=get_parallel().dcp_enabled,
+        attn_dp_enabled=get_parallel().attn_dp_enabled,
         enable_mixed_chunk=get_schedule().enable_mixed_chunk,
         enable_two_batch_overlap=launch.two_batch_overlap,
         enable_nvidia_megakernel=get_exec().kernel.enable_nvidia_megakernel,
@@ -176,6 +183,7 @@ def kda_batch_invariant_fallback_reason(
         cuda_graph_persistence=get_exec().graph.cuda_graph_persistence is not None,
         radix_cache_enabled=not memory.disable_radix_cache,
         enable_mamba_extra_buffer=mamba.enable_mamba_extra_buffer,
+        enable_mamba_extra_buffer_lazy=mamba.enable_mamba_extra_buffer_lazy,
         mamba_track_interval=mamba.mamba_track_interval,
         cache_chunk_size=mamba_cache_chunk_size(),
         state_chunk_size=state_chunk_size,

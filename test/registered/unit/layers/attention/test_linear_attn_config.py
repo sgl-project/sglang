@@ -295,6 +295,7 @@ class TestKDABatchInvariantPolicy(CustomTestCase):
             enable_hierarchical_cache=False,
             external_prefix_cache=False,
             dcp_enabled=False,
+            attn_dp_enabled=False,
             enable_mixed_chunk=False,
             enable_two_batch_overlap=False,
             enable_nvidia_megakernel=False,
@@ -303,6 +304,7 @@ class TestKDABatchInvariantPolicy(CustomTestCase):
             cuda_graph_persistence=False,
             radix_cache_enabled=True,
             enable_mamba_extra_buffer=True,
+            enable_mamba_extra_buffer_lazy=False,
             mamba_track_interval=256,
             cache_chunk_size=64,
             state_chunk_size=64,
@@ -333,6 +335,7 @@ class TestKDABatchInvariantPolicy(CustomTestCase):
             dict(disaggregation_mode="decode"),
             dict(enable_hierarchical_cache=True),
             dict(dcp_enabled=True),
+            dict(attn_dp_enabled=True),
             dict(enable_mixed_chunk=True),
             dict(enable_two_batch_overlap=True),
             dict(enable_nvidia_megakernel=True),
@@ -343,6 +346,7 @@ class TestKDABatchInvariantPolicy(CustomTestCase):
             dict(state_chunk_size=24),
             # no_buffer caches the live slot at any token.
             dict(enable_mamba_extra_buffer=False),
+            dict(enable_mamba_extra_buffer_lazy=True),
             dict(mamba_track_interval=100),
             dict(cache_chunk_size=24),
         ):
