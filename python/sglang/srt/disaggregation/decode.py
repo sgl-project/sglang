@@ -1814,6 +1814,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
         if self.scheduler.enable_lora:
+            if self.scheduler.enable_lora_overlap_loading:
+                # Decode never runs the prefill admission round, so adapter
+                # loads started by an earlier preallocation round finish here,
+                # at the same point on every rank.
+                self.scheduler.lora_overlap_loader.finish_pending_loads()
             running_batches = (
                 self.scheduler.running_mbs
                 if is_pp_mode
