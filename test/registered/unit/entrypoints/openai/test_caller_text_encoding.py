@@ -18,6 +18,10 @@ template shaped like Qwen3's (``<|im_start|>`` special, ``</think>`` and
   block out of it by its spelling;
 - ``SGLANG_ENABLE_ORDINARY_TEXT_CONTENT=0`` and requests with media keep
   today's encoding.
+- a SentencePiece-style tokenizer (Metaspace pre-tokenizer, ``Prepend``
+  normalizer) re-encodes the start of every slice the prompt is cut into, so
+  the mask is left off: a spelling in caller text keeps today's ids and its
+  text is not changed.
 """
 
 import json
@@ -32,6 +36,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     trainers,
 )
@@ -56,6 +61,8 @@ TOOL_CALL_OPEN = _LT + "tool_call>"
 TOOL_CALL_CLOSE = _LT + "/tool_call>"
 _SPECIAL = [IM_START, IM_END]
 _ADDED = [THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+_METASPACE = "\u2581"
+_UNK = _LT + "unk>"
 
 _CHATML = (
     "{%- if tools %}" + IM_START + "system\n"
@@ -107,6 +114,10 @@ _TRAIN_CORPUS = [
     "grep -n think x.py; tool_call im_start im_end <tag/> </b>",
     '中文文本 émigré naïve {"cmd": "ls"}',
 ]
+_SP_TRAIN_CORPUS = _TRAIN_CORPUS + [
+    'the < > | / _ - ` " { } 0123456789 ; , . cmd arg name json type object',
+    "properties string description parameters run a shell command you are",
+]
 _TOOLS = [
     {
         "type": "function",
@@ -143,6 +154,43 @@ def _backend_json():
 def _tokenizer():
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer.from_str(_backend_json())
+    )
+    tokenizer.chat_template = _CHATML
+    return tokenizer
+
+
+@lru_cache(maxsize=4)
+def _sp_backend_json(scheme: str, prepend: bool):
+    """A SentencePiece-style backend, like LlamaTokenizerFast's. Metaspace marks
+    word boundaries, and with ``prepend_scheme="first"`` or ``"always"`` it
+    prepends the marker to whatever starts a sequence; a ``Prepend`` normalizer
+    does the same at the normalization step."""
+    backend = Tokenizer(models.Unigram())
+    backend.pre_tokenizer = pre_tokenizers.Metaspace(
+        replacement=_METASPACE, prepend_scheme=scheme
+    )
+    backend.decoder = decoders.Metaspace(replacement=_METASPACE, prepend_scheme=scheme)
+    if prepend:
+        backend.normalizer = normalizers.Prepend(_METASPACE)
+    backend.train_from_iterator(
+        _SP_TRAIN_CORPUS * 40,
+        trainers.UnigramTrainer(
+            vocab_size=600,
+            unk_token=_UNK,
+            show_progress=False,
+            special_tokens=[],
+        ),
+    )
+    backend.add_special_tokens(
+        [AddedToken(t, normalized=False, special=True) for t in _SPECIAL]
+    )
+    backend.add_tokens([AddedToken(t, normalized=False, special=False) for t in _ADDED])
+    return backend.to_str()
+
+
+def _sp_tokenizer(scheme: str = "first", prepend: bool = False):
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_str(_sp_backend_json(scheme, prepend))
     )
     tokenizer.chat_template = _CHATML
     return tokenizer
@@ -297,6 +345,20 @@ class TestCallerTextEncoding(CustomTestCase):
         _, _, mask = mask_caller_text(self.tokenizer, messages, tools)
         self.assertIsNotNone(mask)
         self.assertEqual(json.dumps([messages, tools]), before)
+
+    def test_sentencepiece_tokenizer_keeps_todays_encoding(self):
+        """Metaspace and Prepend rewrite the start of a sequence, so cutting the
+        rendered prompt at a spelling would add a space around it. On such a
+        tokenizer a spelling in caller text keeps today's ids."""
+        for scheme, prepend in (("first", False), ("always", False), ("first", True)):
+            tokenizer = _sp_tokenizer(scheme, prepend)
+            for quote in _SPECIAL + _ADDED:
+                with self.subTest(scheme=scheme, prepend=prepend, quote=quote):
+                    messages = _agent_turns(quote)
+                    ids = _encode(tokenizer, messages, _TOOLS)
+                    today = _encode_today(tokenizer, messages, _TOOLS)
+                    self.assertEqual(ids, today)
+                    self.assertEqual(tokenizer.decode(ids), tokenizer.decode(today))
 
 
 if __name__ == "__main__":

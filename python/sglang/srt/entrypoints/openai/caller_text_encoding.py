@@ -16,6 +16,13 @@ change, and each spelling is encoded with the base vocabulary only, as the
 ordinary text it is. A request without such a spelling is encoded exactly as
 before.
 
+Cutting is only id-preserving when the normalizer and the pre-tokenizer act on
+each piece independently of its place in the sequence. SentencePiece-style
+backends -- a Metaspace pre-tokenizer that prepends its word separator
+(``prepend_scheme="first"`` or ``"always"``) or a ``Prepend`` normalizer --
+rewrite whatever starts a sequence, so each slice would gain a space and the
+mask is left off: those tokenizers keep today's encoding.
+
 Caller text is the content of system, developer, user and tool messages, tool
 call names and arguments, and the tool schemas. An assistant message's own
 content is left alone: templates parse a reasoning block out of it by its
@@ -25,18 +32,24 @@ Gated by ``SGLANG_ENABLE_ORDINARY_TEXT_CONTENT``.
 """
 
 import copy
+import json
 import logging
 import re
 import secrets
 import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
+from sglang.srt.entrypoints.openai.parallel_prompt_encode import _pre_tokenizer_safe
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
 # Roles whose content a template renders as received.
 _CALLER_ROLES = frozenset({"system", "developer", "user", "tool", "function"})
+
+# Normalizers that rewrite the start of a sequence, so a slice cut out of the
+# middle of the prompt normalizes differently from the whole text.
+_UNSAFE_NORMALIZERS = frozenset({"Prepend"})
 
 _ENCODERS: "weakref.WeakKeyDictionary[Any, Optional[_SpellingEncoder]]" = (
     weakref.WeakKeyDictionary()
@@ -78,15 +91,46 @@ class _SpellingEncoder:
                 if self.backend.pre_tokenizer is not None
                 else [(text, None)]
             )
-            ids = [
-                t.id for piece, _ in pieces for t in self.backend.model.tokenize(piece)
-            ]
-            if not ids or self.tokenizer.decode(ids) != spelling:
-                ids = None
+            # Both steps must leave the spelling alone. Metaspace and Prepend
+            # prepend a word separator at position 0, and ``decode`` drops a
+            # leading one, so the decode check below would accept ids that
+            # decode to the spelling with a space in front of it.
+            if text == spelling and "".join(piece for piece, _ in pieces) == text:
+                ids = [
+                    t.id
+                    for piece, _ in pieces
+                    for t in self.backend.model.tokenize(piece)
+                ]
+                if not ids or self.tokenizer.decode(ids) != spelling:
+                    ids = None
         except Exception:
             ids = None
         self._ids[spelling] = ids
         return ids
+
+
+def _normalizer_safe(cfg: Optional[Dict[str, Any]]) -> bool:
+    if cfg is None:
+        return True
+    if cfg.get("type") == "Sequence":
+        return all(_normalizer_safe(c) for c in cfg.get("normalizers", []))
+    return cfg.get("type") not in _UNSAFE_NORMALIZERS
+
+
+def _cut_safe(backend: Any) -> bool:
+    """Whether the rendered prompt can be cut at a spelling and each slice
+    encoded on its own: the normalizer and the pre-tokenizer must act on each
+    piece independently of its place in the sequence."""
+    try:
+        cfg = json.loads(backend.to_str())
+    except Exception:
+        logger.debug(
+            "Cannot read the backend configuration of %r", backend, exc_info=True
+        )
+        return False
+    return _normalizer_safe(cfg.get("normalizer")) and _pre_tokenizer_safe(
+        cfg.get("pre_tokenizer")
+    )
 
 
 def _encoder_for(tokenizer: Any) -> Optional[_SpellingEncoder]:
@@ -96,7 +140,11 @@ def _encoder_for(tokenizer: Any) -> Optional[_SpellingEncoder]:
         pass
     encoder = None
     backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is not None and hasattr(backend, "get_added_tokens_decoder"):
+    if (
+        backend is not None
+        and hasattr(backend, "get_added_tokens_decoder")
+        and _cut_safe(backend)
+    ):
         try:
             encoder = _SpellingEncoder(tokenizer, backend)
         except Exception:
