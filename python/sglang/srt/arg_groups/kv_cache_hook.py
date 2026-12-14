@@ -181,6 +181,61 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
         )
 
 
+def handle_mlx_quantized_kv_cache_compatibility(server_args: Any) -> None:
+    """``--kv-cache-dtype mlx_q8`` / ``mlx_q4`` require Apple Silicon MLX,
+    ``head_dim % 64 == 0``, and no attention sinks."""
+    cfg = resolving_view(server_args)
+    if cfg.kv_cache_dtype not in ("mlx_q8", "mlx_q4"):
+        return
+
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+    from sglang.srt.utils.device import is_mps
+
+    if not (is_mps() and use_mlx()) or cfg.device not in (None, "mps"):
+        raise ValueError(
+            f"--kv-cache-dtype {cfg.kv_cache_dtype} is supported on the Apple "
+            "Silicon MLX backend only (requires MPS with SGLANG_USE_MLX=1)."
+        )
+
+    model_config = model_config_of(server_args)
+    head_dim = getattr(model_config, "head_dim", None)
+    if head_dim is None or head_dim <= 0 or head_dim % 64 != 0:
+        raise ValueError(
+            f"--kv-cache-dtype {cfg.kv_cache_dtype} requires head_dim to be a "
+            f"positive multiple of 64 (MLX affine quantization group_size=64); "
+            f"got head_dim={head_dim}."
+        )
+    for dim_attr in ("v_head_dim", "swa_head_dim", "swa_v_head_dim"):
+        dim_val = getattr(model_config, dim_attr, None)
+        if dim_val is not None and (dim_val <= 0 or dim_val % 64 != 0):
+            raise ValueError(
+                f"--kv-cache-dtype {cfg.kv_cache_dtype} requires {dim_attr} to "
+                f"be a positive multiple of 64; got {dim_attr}={dim_val}."
+            )
+
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", hf_config)
+    has_sinks = bool(getattr(model_config, "has_attention_sinks", False)) or any(
+        getattr(obj, attr, None) not in (None, 0, False)
+        for obj in (hf_config, hf_text_config)
+        if obj is not None
+        for attr in (
+            "num_sinks",
+            "attention_sinks",
+            "has_attention_sinks",
+            "learnable_sink",
+            "add_swa_attention_sink_bias",
+            "add_full_attention_sink_bias",
+        )
+    )
+    if has_sinks:
+        raise ValueError(
+            f"--kv-cache-dtype {cfg.kv_cache_dtype} does not support models "
+            "with attention sinks (mlx_lm quantized_scaled_dot_product_attention "
+            "does not support sinks)."
+        )
+
+
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
     """``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
     (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
@@ -1133,6 +1188,11 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "--prefill-only-disable-kv-cache does not currently support "
             "--kv-cache-dtype=mxfp8 because the MXFP8 pool stores separate "
             "scale-factor buffers."
+        )
+    if cfg.kv_cache_dtype in ("mlx_q8", "mlx_q4"):
+        raise ValueError(
+            "--prefill-only-disable-kv-cache does not support "
+            f"--kv-cache-dtype={cfg.kv_cache_dtype}."
         )
     if registered_kv_cache_storage_dtype(cfg.kv_cache_dtype) is not None:
         raise ValueError(
