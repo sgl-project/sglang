@@ -20,10 +20,10 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
-    est_time=4800,
+    est_time=2400,
     suite="",
     nightly=True,
-    disabled="accuracy testcase",
+    disabled="mooncake testcase",
 )
 
 # Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
@@ -165,7 +165,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-ratio",
-    8,
+    4,
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
@@ -289,10 +289,10 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_HICACHE_HIT_RATE(
             "prefill_args": [
                 *GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
                 # Cap the device KV pool so the 32k-token GSP workload overflows
-                # L1 and exercises the L2 host tier. The 8x host pool (about
-                # 524k tokens) is large enough to keep reused prefixes, while the
-                # three prefixes and the 32-deep in-flight set (~1M tokens) keep
-                # evicting past L2, so the overflow reaches the L3 store.
+                # L1 and exercises the L2 host tier. The 4x host pool (about
+                # 262k tokens) plus the device pool stay below the ~393k unique
+                # prefix tokens, so reused prefixes hit L2 while the excess keeps
+                # evicting into the L3 store.
                 "--max-total-tokens",
                 65536,
                 "--hicache-storage-backend-extra-config",
@@ -330,7 +330,7 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_HICACHE_HIT_RATE(
             gsp_num_groups=self.gsp_num_groups,
             gsp_prompts_per_group=self.gsp_prompts_per_group,
             seed=100,
-            warmup_requests=16,
+            warmup_requests=4,
             cache_report=True,
         )
         assert_metrics(self, metrics)
