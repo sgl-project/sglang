@@ -61,9 +61,7 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         quant_ops.dynamic_mx_quant.assert_not_called()
         matmul_ops.quant_matmul.assert_called_once()
         self.assertIs(matmul_ops.quant_matmul.call_args.args[0], qx)
-        self.assertIs(
-            matmul_ops.quant_matmul.call_args.kwargs["pertoken_scale"], xs
-        )
+        self.assertIs(matmul_ops.quant_matmul.call_args.kwargs["pertoken_scale"], xs)
         self.assertEqual(out.shape, (6, 64))
 
     def test_dtype_utils_keeps_tensor_dtype_separate_from_npu_enum(self):
@@ -136,6 +134,105 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         )
         with patch.object(qwen3_5, "_is_npu", True):
             self.assertFalse(qwen3_5._linear_uses_npu_mxfp8(lora_wrapped))
+
+    def test_qwen2_moe_mlp_honors_native_silu_selection(self):
+        from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
+        from sglang.kernels.spec import KernelBackend
+        from sglang.srt.environ import envs
+        from sglang.srt.layers import activation as act_mod
+        from sglang.srt.models import qwen2_moe
+
+        gate_up = torch.randn((4, 128), dtype=torch.bfloat16)
+        x_in = torch.randn((4, 64), dtype=torch.bfloat16)
+        qx = torch.empty((4, 64), dtype=torch.float8_e4m3fn)
+        xs = torch.empty((4, 1, 2), dtype=torch.uint8)
+        out_tensor = torch.randn((4, 64), dtype=torch.bfloat16)
+
+        def _build_mlp(act_fn):
+            mlp = qwen2_moe.Qwen2MoeMLP.__new__(qwen2_moe.Qwen2MoeMLP)
+            torch.nn.Module.__init__(mlp)
+            mlp.gate_up_proj = MagicMock(return_value=(gate_up, None))
+            mlp.down_proj = MagicMock(return_value=(out_tensor, None))
+            mlp.down_proj.quant_method = SimpleNamespace(
+                w8a8_block_fp8_linear=npu_w8a8_mxfp8_linear
+            )
+            del mlp.down_proj.base_layer
+            mlp.act_fn = act_fn
+            mlp._enable_silu_fp4_quant_fusion = False
+            mlp._enable_npu_swiglu_mx_quant = None
+            return mlp
+
+        fake_exec_on_policy = SimpleNamespace(
+            deterministic=SimpleNamespace(rl_on_policy_target="fsdp")
+        )
+        fake_exec_default = SimpleNamespace(
+            deterministic=SimpleNamespace(rl_on_policy_target=None)
+        )
+        npu_ops = MagicMock()
+        npu_ops.npu_swiglu_mx_quant.return_value = (qx, xs)
+
+        with (
+            patch.object(act_mod, "publish_role", return_value="target"),
+            patch.object(act_mod, "get_exec", return_value=fake_exec_on_policy),
+        ):
+            native_act = act_mod.SiluAndMul()
+        self.assertEqual(native_act._forward_method, native_act.forward_native)
+
+        with (
+            patch.object(act_mod, "publish_role", return_value="target"),
+            patch.object(act_mod, "get_exec", return_value=fake_exec_default),
+        ):
+            default_act = act_mod.SiluAndMul()
+        self.assertIsNone(default_act._forward_method)
+
+        mlp_on_policy = _build_mlp(native_act)
+        mlp_default = _build_mlp(default_act)
+
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(envs.SGLANG_NPU_ENABLE_MXFP8_FUSION, "get", return_value=True),
+            patch.object(torch.ops, "npu", npu_ops, create=True),
+        ):
+            # Pinned native activation (rl_on_policy_target) must skip fused kernel.
+            self.assertFalse(mlp_on_policy._can_run_npu_swiglu_mx_quant(gate_up))
+            with patch.object(
+                native_act, "forward_native", wraps=native_act.forward_native
+            ) as mock_native:
+                native_act._forward_method = mock_native
+                res = mlp_on_policy.forward(x_in)
+            self.assertIs(res, out_tensor)
+            npu_ops.npu_swiglu_mx_quant.assert_not_called()
+            mock_native.assert_called_once_with(gate_up)
+            self.assertIsInstance(
+                mlp_on_policy.down_proj.call_args.args[0], torch.Tensor
+            )
+            native_act._forward_method = native_act.forward_native
+
+            # Default unpinned activation routes to the fused NPU SwiGLU+MXFP8 kernel.
+            self.assertTrue(mlp_default._can_run_npu_swiglu_mx_quant(gate_up))
+            res_fused = mlp_default.forward(x_in)
+            self.assertIs(res_fused, out_tensor)
+            npu_ops.npu_swiglu_mx_quant.assert_called_once()
+            self.assertEqual(mlp_default.down_proj.call_args.args[0], (qx, xs))
+
+            # torch.compile swap must still honor pre-compile pinning without
+            # blocking unpinned fusion.
+            native_act.enter_torch_compile(num_tokens=4)
+            default_act.enter_torch_compile(num_tokens=4)
+            try:
+                self.assertFalse(mlp_on_policy._can_run_npu_swiglu_mx_quant(gate_up))
+                self.assertTrue(mlp_default._can_run_npu_swiglu_mx_quant(gate_up))
+            finally:
+                native_act.leave_torch_compile()
+                default_act.leave_torch_compile()
+
+            # Global SGLANG_FORCE_FUSED_OP_BACKEND=torch also disables the fusion.
+            prev_forced = get_fused_op_backend()
+            set_fused_op_backend(KernelBackend.TORCH)
+            try:
+                self.assertFalse(mlp_default._can_run_npu_swiglu_mx_quant(gate_up))
+            finally:
+                set_fused_op_backend(prev_forced)
 
     def test_add_norm_npu_mxfp8_dispatch(self):
         fn = _norm_quant_kernel("npu_mxfp8")

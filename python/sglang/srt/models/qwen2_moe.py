@@ -27,10 +27,12 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
 )
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
@@ -282,6 +284,18 @@ class Qwen2MoeMLP(nn.Module):
             return False
         # LoRA wrappers expect floating-point activations rather than (qx, xs) tuples.
         if hasattr(self.down_proj, "base_layer"):
+            return False
+        # Honor native activation pinning (e.g. rl_on_policy_target in SiluAndMul.__init__
+        # or SGLANG_FORCE_FUSED_OP_BACKEND=torch).
+        act_method = (
+            getattr(self.act_fn, "_original_forward_method", None)
+            if getattr(self.act_fn, "is_torch_compile", False)
+            else getattr(self.act_fn, "_forward_method", None)
+        )
+        native_act = getattr(self.act_fn, "forward_native", None)
+        if (
+            native_act is not None and act_method == native_act
+        ) or get_fused_op_backend() is KernelBackend.TORCH:
             return False
         if self._enable_npu_swiglu_mx_quant is None:
             enabled = False
