@@ -1,23 +1,32 @@
 """Unit tests for the FlashInfer KDA prefill kernel wrapper and its dispatch.
 
-Both cases are regressions from serving Kimi-K3 with the radix cache on
-SM103. FlashInfer's ``recurrent_kda`` runs one of two kernels for a packed
+The grouped-kernel cases cover regressions from serving Kimi-K3 with the radix
+cache on SM103. FlashInfer's ``recurrent_kda`` runs one of two kernels for a packed
 prefill: the flash prefill kernel when some sequence extends more than one
 token, and the grouped recurrent kernel otherwise. The grouped kernel binds
 ``dt_bias`` with a unit leading stride and reads the state pool as bf16.
 """
 
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import DEFAULT, Mock, patch
 
 import torch
 
-from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
+from sglang.srt.layers.attention.linear.kda_backend import (
+    KDAAttnBackend,
+    KDAKernelDispatcher,
+)
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
     FlashInferKDAPrefillKernel,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -174,6 +183,122 @@ class TestFlashInferKDAPrefillDispatch(CustomTestCase):
 
         self.assertEqual(flashinfer_kernel.calls, 1)
         self.assertEqual(triton_kernel.calls, 0)
+
+
+class TestFlashInferKDAPrefillWarmup(CustomTestCase):
+    def test_eager_prefill_reuses_warmed_variants(self):
+        """Eager prefills must hit the startup cache even after a PD role switch."""
+        lower_bound = -4.5
+        kernel = FlashInferKDAPrefillKernel.__new__(FlashInferKDAPrefillKernel)
+        linear_backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        linear_backend.kernel_dispatcher = SimpleNamespace(extend_kernel=kernel)
+        linear_backend._model_runner = SimpleNamespace(dtype=torch.bfloat16)
+        linear_backend.state_layer_indices = {1: 0}
+        linear_backend.state_pool = SimpleNamespace(
+            mamba_cache=SimpleNamespace(temporal=torch.empty(1, 2, H, V, K))
+        )
+        backend = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        backend.linear_attn_backend = linear_backend
+        runner = Mock(
+            model_runner=SimpleNamespace(
+                device="cuda",
+                model_config=None,
+                attn_backend=backend,
+                model=RadixLinearAttention(
+                    1, H, H, H, K, K, V, lower_bound=lower_bound
+                ),
+            )
+        )
+        runner._prewarm_flashinfer_kda_prefill.side_effect = lambda: (
+            BaseRunner._prewarm_flashinfer_kda_prefill(runner)
+        )
+
+        compiled = set()
+
+        def recurrent_kda(**kwargs):
+            compiled.add(
+                (
+                    kwargs["backend"],
+                    kwargs["lower_bound"],
+                    kwargs["initial_state"].dtype,
+                    kwargs["ssm_state_indices"] is not None,
+                    kwargs["state_checkpoints"] is not None,
+                    kwargs["checkpoint_state_indices"] is not None,
+                )
+            )
+            checkpoints = kwargs["state_checkpoints"]
+            if checkpoints is not None:
+                checkpoints.zero_()
+            return torch.zeros_like(kwargs["v"]), None
+
+        kernel._recurrent_kda = recurrent_kda
+        with (
+            patch.multiple(
+                "sglang.srt.model_executor.runner.base_runner",
+                attach_flashinfer_managed_autotune_cache=DEFAULT,
+                hybrid_gdn_config=Mock(return_value=None),
+                prepare_megakernel=DEFAULT,
+                should_run_flashinfer_autotune=Mock(return_value=False),
+            ),
+            patch(
+                "sglang.srt.model_executor.runner.base_runner.get_model",
+                return_value=SimpleNamespace(
+                    linear_attn_backends=SimpleNamespace(
+                        prefill=LinearAttnKernelBackend.FLASHINFER
+                    )
+                ),
+                create=True,
+            ),
+            patch("sglang.srt.model_executor.runner.base_runner.get_disagg") as disagg,
+            patch(
+                "sglang.srt.layers.attention.linear.kda_backend.get_exec"
+            ) as execution,
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill"
+                ".flashinfer_kda_min_engine_seqs",
+                return_value=20,
+            ),
+        ):
+            execution.return_value.mamba.enable_mamba_extra_buffer = True
+            for mode, allow_switch, expected in (
+                ("null", False, 2),
+                ("decode", False, 0),
+                ("decode", True, 2),
+            ):
+                with self.subTest(mode=mode, allow_switch=allow_switch):
+                    compiled.clear()
+                    runner.model_runner._kernel_warmed_up = False
+                    disagg.return_value = SimpleNamespace(
+                        disaggregation_mode=mode, enable_pd_role_switch=allow_switch
+                    )
+                    BaseRunner._warmup(runner)
+                    self.assertEqual(len(compiled), expected)
+            warmed = compiled.copy()
+            disagg.return_value.disaggregation_mode = "prefill"
+
+            for num_tokens, track in ((1024, False), (1000, True)):
+                inputs = _make_inputs(num_tokens=num_tokens, seq_lens=[num_tokens])
+                if track:
+                    boundaries = num_tokens // 64
+                    inputs.update(
+                        track_state=torch.empty(1, H, V, K),
+                        track_ssm_h_batch_src=torch.tensor([0]),
+                        state_checkpoint_cu_starts=torch.tensor([0, boundaries]),
+                        num_state_checkpoints=1,
+                        state_checkpoint_every_n_tokens=64,
+                        state_checkpoint_indices=torch.tensor(
+                            [-1] * (boundaries - 1) + [0], dtype=torch.int32
+                        ),
+                    )
+                kernel.extend(
+                    **inputs,
+                    A_log=torch.zeros(H),
+                    dt_bias=torch.zeros(H, K),
+                    lower_bound=lower_bound,
+                    return_intermediate_states=True,
+                )
+
+        self.assertEqual(compiled, warmed)
 
 
 if __name__ == "__main__":

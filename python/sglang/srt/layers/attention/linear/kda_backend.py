@@ -1,4 +1,6 @@
 import importlib.util
+import math
+import time
 from functools import cached_property
 from typing import Optional, Tuple, Union
 
@@ -678,6 +680,49 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     dtype=torch.int32,
                     device=model_runner.device,
                 )
+
+    def prewarm_flashinfer_extend(self, model: torch.nn.Module) -> None:
+        from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+            FlashInferKDAPrefillKernel,
+        )
+
+        kernel = self.kernel_dispatcher.extend_kernel
+        if not isinstance(kernel, FlashInferKDAPrefillKernel):
+            return
+        state = self.state_pool.mamba_cache.temporal
+        num_heads, value_dim, key_dim = state.shape[-3:]
+        if (
+            self._model_runner.dtype != torch.bfloat16
+            or state.dtype not in (torch.bfloat16, torch.float32)
+            or (value_dim, key_dim) != (128, 128)
+        ):
+            return
+        lower_bounds = {
+            float(layer.lower_bound)
+            for layer in model.modules()
+            if isinstance(layer, RadixLinearAttention)
+            and layer.layer_id in self.state_layer_indices
+            and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads == num_heads
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+            and layer.lower_bound is not None
+            and math.isfinite(layer.lower_bound)
+            and layer.lower_bound < 0
+        }
+        if not lower_bounds:
+            return
+
+        enable_checkpoints = get_exec().mamba.enable_mamba_extra_buffer
+        start = time.perf_counter()
+        for lower_bound in sorted(lower_bounds):
+            kernel.prewarm_extend(
+                lower_bound=lower_bound,
+                state_dtype=state.dtype,
+                enable_checkpoints=enable_checkpoints,
+                device=state.device,
+            )
+        rank0_log(
+            f"Prewarmed FlashInfer KDA prefill in {time.perf_counter() - start:.1f} s."
+        )
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
