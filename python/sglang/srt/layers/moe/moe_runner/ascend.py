@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUUnquantMoEMethod,
     NPUW4A4MXFP4MoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
@@ -244,7 +245,9 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
-            isinstance(kernel, _NPUBlockFp8MoEKernel)
+            isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
+            and config.activation == "silu"
+            and config.is_gated
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):

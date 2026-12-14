@@ -6153,6 +6153,10 @@ def _dequant_fp8_wo_a_streaming(
 
     for name, tensor in weights:
         if name.endswith(".wo_a.weight"):
+            # BF16 exports have no scale. Stream each projection as it arrives.
+            if tensor.dtype == torch.bfloat16:
+                yield name, tensor
+                continue
             prefix = name[: -len(".weight")]
             bucket = pending.setdefault(prefix, {})
             scale = bucket.pop("scale", None)
