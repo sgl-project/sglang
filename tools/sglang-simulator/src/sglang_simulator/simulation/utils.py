@@ -22,13 +22,26 @@ def calc_input_token_metrics(
 def calc_iteration_metrics(
     iteration_stats: list[dict], request_metrics: dict | None = None
 ) -> dict:
-    """Aggregate per-iteration simulator latency into result metrics."""
+    """Aggregate per-iteration simulator latency into result metrics.
+
+    Uses ``l2_visible_load_latency`` (the post-pipelining H2D stall exposed on
+    the critical path) when present, falling back to raw ``l2_load_latency``
+    for older iteration records.
+    """
     iterations = len(iteration_stats)
     forward_s = sum(
         float(item.get("forward_latency", 0) or 0) for item in iteration_stats
     )
     l2_load_s = sum(
-        float(item.get("l2_load_latency", 0) or 0) for item in iteration_stats
+        float(
+            (
+                item["l2_visible_load_latency"]
+                if item.get("l2_visible_load_latency") is not None
+                else item.get("l2_load_latency", 0)
+            )
+            or 0
+        )
+        for item in iteration_stats
     )
     cpu_s = sum(float(item.get("cpu_overhead", 0) or 0) for item in iteration_stats)
     total_s = forward_s + l2_load_s + cpu_s

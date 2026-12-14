@@ -9,10 +9,13 @@ the fixture only launches the server; the kit owns the `test_*` methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
 - `SessionShareHistoryKitMixin`: a session that shares its history on every turn
   (`SessionParams.share_history`) fills the prefix cache for other requests.
+- `SessionForkKitMixin`: a fork of a session (a negative `SessionParams.offset`)
+  answers as the same context sent in full.
 """
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -449,9 +452,8 @@ class AbortLeakReproKitMixin:
         )
 
 
-class SessionShareHistoryKitMixin:
-    """A session that sets `SessionParams.share_history` on every turn puts its KV
-    into the prefix cache, and a sessionless request with its context reuses it."""
+class _SessionRequestsMixin:
+    """Request helpers of the share-history and fork kits, with no tests."""
 
     # The reused prefix must answer as a fresh prefill does: the same tokens, and
     # logprobs within this gap. Shared KV of output tokens is written by decode,
@@ -477,6 +479,11 @@ class SessionShareHistoryKitMixin:
         if turn > 0 and ids[0] == self.tokenizer.bos_token_id:
             ids = ids[1:]
         return ids
+
+
+class SessionShareHistoryKitMixin(_SessionRequestsMixin):
+    """A session that sets `SessionParams.share_history` on every turn puts its KV
+    into the prefix cache, and a sessionless request with its context reuses it."""
 
     def test_shared_history_serves_a_request_with_the_same_context(self):
         requests.post(self.base_url + "/flush_cache")
@@ -522,3 +529,100 @@ class SessionShareHistoryKitMixin:
             )
         )
         self.assertLessEqual(gap, self.logprob_atol)
+
+
+class SessionForkKitMixin(_SessionRequestsMixin):
+    """A fork (a negative `SessionParams.offset`) answers as the same context sent
+    in full: exactly, or within `logprob_atol` with `share_history`."""
+
+    def test_fork_answers_as_the_same_context_sent_in_full(self):
+        for share_history in (False, True):
+            with self.subTest(share_history=share_history):
+                self._check_forks(share_history)
+
+    def _check_forks(self, share_history: bool) -> None:
+        requests.post(self.base_url + "/flush_cache")
+        resp = requests.post(
+            self.base_url + "/open_session",
+            json={"capacity_of_str_len": 100000, "streaming": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        session_id = resp.json()
+        suffix = self.tokenizer.encode(" Now answer the question:")
+        if suffix[0] == self.tokenizer.bos_token_id:
+            suffix = suffix[1:]
+
+        def fork(rid: str, dropped: int) -> dict:
+            params = {"id": session_id, "rid": rid, "offset": -dropped}
+            resp = self._session_generate(suffix, session_params=params)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            return resp.json()
+
+        context: list = []
+        turns: list = []  # (rid, context length through the turn)
+        forks: list = []  # (label, the context the fork stands for, its answer)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for turn in range(6):
+                params = {"id": session_id, "rid": turns[-1][0] if turns else None}
+                if share_history:
+                    params["share_history"] = True
+                turn_ids = self._turn_ids(turn)
+                # While this turn runs, fork the turn before it.
+                racing = None
+                if turns:
+                    previous_rid, previous_len = turns[-1]
+                    racing = (
+                        context[: previous_len - 1] + suffix,
+                        executor.submit(fork, previous_rid, 1),
+                    )
+                resp = self._session_generate(turn_ids, session_params=params)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                result = resp.json()
+                if racing is not None:
+                    label = f"turn {turn - 1} while turn {turn} ran"
+                    forks.append((label, racing[0], racing[1].result()))
+                rid = result["meta_info"]["id"]
+                output_ids = result["output_ids"]
+                context += turn_ids + output_ids
+                turns.append((rid, len(context)))
+                # An offset of 0 would append, so a fork drops at least one token.
+                for dropped in sorted({1, max(1, len(output_ids) // 2)}):
+                    forks.append(
+                        (
+                            f"turn {turn} minus {dropped} tokens",
+                            context[: len(context) - dropped] + suffix,
+                            fork(rid, dropped),
+                        )
+                    )
+            early_rid, early_len = turns[1]
+            forks.append(
+                (
+                    "turn 1 after the last",
+                    context[: early_len - 1] + suffix,
+                    fork(early_rid, 1),
+                )
+            )
+
+        resp = requests.post(
+            self.base_url + "/close_session", json={"session_id": session_id}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        for i, (label, full_context, answer) in enumerate(forks):
+            self.assertEqual(
+                answer["meta_info"]["prompt_tokens"], len(full_context), label
+            )
+            in_full = self._session_generate(
+                full_context, extra_key=f"from-scratch-{i}"
+            ).json()
+            self.assertEqual(in_full["meta_info"]["cached_tokens"], 0, label)
+            self.assertEqual(answer["output_ids"], in_full["output_ids"], label)
+            gap = max(
+                abs(a[0] - b[0])
+                for a, b in zip(
+                    answer["meta_info"]["output_token_logprobs"],
+                    in_full["meta_info"]["output_token_logprobs"],
+                )
+            )
+            atol = self.logprob_atol if share_history else 0.0
+            self.assertLessEqual(gap, atol, label)

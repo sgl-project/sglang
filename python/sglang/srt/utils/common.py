@@ -53,8 +53,8 @@ from typing import (
 from unittest import SkipTest
 from unittest.case import _ShouldStop
 
+import meteorjson
 import numpy as np
-import orjson
 import torch
 from packaging import version as pkg_version
 from torch.utils._contextlib import _DecoratorContextManager
@@ -66,6 +66,16 @@ from sglang.srt.runtime_context import (
 
 logger = logging.getLogger(__name__)
 torch_release = pkg_version.parse(torch.__version__).release
+
+
+def configure_torch_cuda_env(*, borrow_graph_pool: bool) -> None:
+    """Set worker defaults before spawning; distributed selects NCCL at import."""
+    # NCCL2 breaks EPLB (#45456) and registers borrowed graph segments twice.
+    os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
+    if borrow_graph_pool:
+        # Prewarm one workspace outside the borrow pool, as on torch 2.14.
+        # Without caching, every chunk GEMM asks the arena for scratch again.
+        os.environ.setdefault("TORCH_CUBLAS_WORKSPACE_CACHE", "1")
 
 
 @lru_cache(maxsize=1)
@@ -470,9 +480,9 @@ class BumpAllocator:
 
 def load_json_config(data: str):
     try:
-        return orjson.loads(data)
+        return meteorjson.loads(data)
     except JSONDecodeError:
-        return orjson.loads(Path(data).read_text())
+        return meteorjson.loads(Path(data).read_text())
 
 
 def dispose_tensor(x: torch.Tensor):
