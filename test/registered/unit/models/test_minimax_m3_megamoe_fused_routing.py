@@ -1,0 +1,322 @@
+"""Unit tests for the MiniMax-M3 MegaMoE fused routing gate
+(SGLANG_OPT_MEGAMOE_FUSED_ROUTING) -- no server, no model loading, no kernel."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.kernels.ops.moe import megamoe_route_stage
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe import mega_moe
+from sglang.srt.models import minimax_m3
+from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
+from sglang.test.test_utils import CustomTestCase
+
+ROWS, EXPERTS, HIDDEN, TOP_K = 4, 128, 512, 4
+
+
+def _moe(**topk_overrides):
+    topk_config = SimpleNamespace(
+        top_k=TOP_K,
+        scoring_func="sigmoid",
+        renormalize=True,
+        use_grouped_topk=False,
+        num_shared_topk_slots=0,
+        custom_routing_function=None,
+        torch_native=False,
+        allow_routed_experts_capture=True,
+        routed_scaling_factor=None,
+        apply_routed_scaling_factor_on_output=True,
+    )
+    for key, value in topk_overrides.items():
+        setattr(topk_config, key, value)
+    return SimpleNamespace(
+        layer_id=3,
+        e_score_correction_bias=SimpleNamespace(data=torch.zeros(EXPERTS)),
+        experts=SimpleNamespace(
+            _mega_moe_nvfp4=True,
+            _mega_moe_w4a4=False,
+            _minimax_activation="swigluoai",
+        ),
+        topk=SimpleNamespace(topk_config=topk_config, is_draft=False),
+        config=SimpleNamespace(
+            hidden_size=HIDDEN, intermediate_size=2 * HIDDEN, num_experts_per_tok=TOP_K
+        ),
+    )
+
+
+class TestMegaMoEFusedRoutingGate(CustomTestCase):
+    def setUp(self):
+        self.hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
+        self.logits = torch.zeros(ROWS, EXPERTS)
+        self.batch = SimpleNamespace(num_token_non_padded=None)
+        self.buf = SimpleNamespace(topk_idx=torch.zeros(16, TOP_K, dtype=torch.int32))
+        self.recorder = mock.Mock()
+        self.stage = mock.Mock()
+        patches = [
+            mock.patch.object(
+                minimax_m3,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(enable_eplb=False, ep_dispatch_algorithm=None)
+                ),
+            ),
+            mock.patch.object(
+                minimax_m3,
+                "get_global_expert_distribution_recorder",
+                return_value=self.recorder,
+            ),
+            mock.patch.object(mega_moe, "mega_moe_symm_buffer", return_value=self.buf),
+            mock.patch.object(megamoe_route_stage, "covered", return_value=True),
+            mock.patch.object(megamoe_route_stage, "route_and_stage_nvfp4", self.stage),
+            mock.patch(
+                "sglang.srt.layers.moe.topk.resolve_routing_inputs",
+                return_value=(None, None),
+            ),
+            mock.patch(
+                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
+                return_value=None,
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _eligible(self, moe):
+        # Built once per layer in __init__, gated by the switch.
+        return MiniMaxM3MoE._mega_moe_fused_routing_config_ok(moe)
+
+    def _run(self, moe):
+        return MiniMaxM3MoE._route_and_stage_mega_moe(
+            moe, self.hidden, self.logits, self.batch
+        )
+
+    def test_off_by_default(self):
+        self.assertFalse(envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.get())
+
+    def test_stages_and_records_the_selection(self):
+        self.assertTrue(self._eligible(_moe()))
+        self.assertIs(self._run(_moe()), self.buf)
+        self.stage.assert_called_once()
+        args, kwargs = self.stage.call_args
+        self.assertIs(args[0], self.logits)
+        self.assertIs(args[2], self.hidden)
+        self.assertIs(args[3], self.buf)
+        self.assertEqual(args[4], TOP_K)
+        self.assertEqual(kwargs["routed_scaling_factor"], 1.0)
+        self.assertTrue(kwargs["renormalize"])
+        self.assertTrue(kwargs["apply_routed_scaling_factor_on_output"])
+        # The buffer lookup reuses the MMA type the gate already resolved.
+        self.assertEqual(
+            mega_moe.mega_moe_symm_buffer.call_args.kwargs["mma_type"], "nvfp4xnvfp4"
+        )
+        # The recorder sees the ids the kernel stored for this rank's rows.
+        recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
+        self.assertEqual(tuple(recorded.shape), (ROWS, TOP_K))
+
+    def test_configs_the_kernel_does_not_cover(self):
+        for overrides in (
+            dict(scoring_func="softmax"),
+            dict(renormalize=False),
+            dict(use_grouped_topk=True),
+            dict(num_shared_topk_slots=1),
+            dict(custom_routing_function=lambda *a: None),
+            dict(torch_native=True),
+        ):
+            with self.subTest(**{k: str(v) for k, v in overrides.items()}):
+                self.assertFalse(self._eligible(_moe(**overrides)))
+        moe = _moe()
+        moe.e_score_correction_bias = None
+        self.assertFalse(self._eligible(moe))
+        moe = _moe()
+        moe.topk.enable_waterfill = True
+        self.assertFalse(self._eligible(moe))
+
+    def test_other_expert_formats(self):
+        moe = _moe()
+        moe.experts._mega_moe_nvfp4 = False
+        moe.experts._mega_moe_w4a4 = True
+        self.assertIsNone(self._run(moe))
+        self.stage.assert_not_called()
+
+    def test_eplb_and_simulation_are_load_time(self):
+        with mock.patch.object(
+            minimax_m3,
+            "get_exec",
+            return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=True)),
+        ):
+            self.assertFalse(self._eligible(_moe()))
+        with envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.override(True):
+            self.assertFalse(self._eligible(_moe()))
+
+    def test_capture_keeps_the_stock_chain(self):
+        with mock.patch(
+            "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
+            return_value=object(),
+        ):
+            self.assertIsNone(self._run(_moe()))
+            # A layer that never captures is not held back by the capturer.
+            self.assertIs(self._run(_moe(allow_routed_experts_capture=False)), self.buf)
+        self.assertEqual(self.stage.call_count, 1)
+
+    def test_expert_placement_and_uncovered_inputs(self):
+        with mock.patch(
+            "sglang.srt.layers.moe.topk.resolve_routing_inputs",
+            return_value=(None, object()),
+        ):
+            self.assertIsNone(self._run(_moe()))
+        with mock.patch.object(megamoe_route_stage, "covered", return_value=False):
+            self.assertIsNone(self._run(_moe()))
+        self.stage.assert_not_called()
+
+
+class TestForwardMegaMoEStaging(CustomTestCase):
+    """forward_mega_moe hands the staged buffer to the runner, and never calls
+    the staging method with the switch off."""
+
+    def setUp(self):
+        self.hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
+        self.batch = SimpleNamespace(
+            num_token_non_padded=None,
+            forward_mode=SimpleNamespace(is_decode=lambda: True),
+        )
+        self.runner = mock.Mock(return_value=torch.ones(ROWS, HIDDEN))
+        patches = [
+            mock.patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+            mock.patch.object(mega_moe, "run_mega_routed_experts", self.runner),
+            mock.patch.object(minimax_m3, "get_is_capture_mode", return_value=False),
+            mock.patch.object(
+                minimax_m3,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=False)),
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _moe(self, switch, staged):
+        moe = _moe()
+        moe.mega_moe_fused_routing = switch
+        moe.alt_stream = None
+        moe.shared_experts = None
+        moe.trtllm_decode_with_mega_moe = False
+        moe.experts._minimax_activation = "swigluoai"
+        moe.config.swiglu_limit = None
+        moe._forward_shared_experts = lambda h: None
+        moe._compute_router_logits = lambda h: torch.zeros(ROWS, EXPERTS)
+        moe._add_shared = lambda out, shared, forked: out
+        moe._route_and_stage_mega_moe = mock.Mock(return_value=staged)
+        moe.topk = mock.Mock(
+            return_value=SimpleNamespace(
+                topk_ids=torch.zeros(ROWS, TOP_K, dtype=torch.int32),
+                topk_weights=torch.zeros(ROWS, TOP_K),
+            )
+        )
+        return moe
+
+    def test_switch_off_does_not_call_the_staging_method(self):
+        moe = self._moe(switch=False, staged=object())
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe._route_and_stage_mega_moe.assert_not_called()
+        moe.topk.assert_called_once()
+        kwargs = self.runner.call_args.kwargs
+        self.assertIsNone(kwargs["buf"])
+        self.assertFalse(kwargs["inputs_staged"])
+
+    def test_staged_buffer_goes_to_the_runner(self):
+        buf = object()
+        moe = self._moe(switch=True, staged=buf)
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe._route_and_stage_mega_moe.assert_called_once()
+        moe.topk.assert_not_called()
+        args, kwargs = self.runner.call_args
+        self.assertIsNone(args[2])
+        self.assertIs(kwargs["buf"], buf)
+        self.assertTrue(kwargs["inputs_staged"])
+
+    def test_fallback_when_not_staged(self):
+        moe = self._moe(switch=True, staged=None)
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe.topk.assert_called_once()
+        kwargs = self.runner.call_args.kwargs
+        self.assertIsNone(kwargs["buf"])
+        self.assertFalse(kwargs["inputs_staged"])
+
+
+class TestMegaMoESymmBufferArgs(CustomTestCase):
+    def _call(self, **kwargs):
+        experts = SimpleNamespace(
+            num_experts=EXPERTS, _mega_moe_nvfp4=True, _mega_moe_w4a4=False
+        )
+        parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group="g"))
+        with (
+            mock.patch.object(mega_moe, "_get_mega_moe_symm_buffer") as get_buf,
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ),
+        ):
+            mega_moe.mega_moe_symm_buffer(
+                experts,
+                hidden_size=HIDDEN,
+                intermediate_size=2 * HIDDEN,
+                top_k=TOP_K,
+                **kwargs,
+            )
+        return get_buf.call_args.kwargs
+
+    def test_caller_values_are_used(self):
+        kwargs = self._call(num_max_tokens_per_rank=7, mma_type="fp8xfp4")
+        self.assertEqual(kwargs["num_max_tokens_per_rank"], 7)
+        self.assertEqual(kwargs["mma_type"], "fp8xfp4")
+
+    def test_defaults_resolve_from_env_and_experts(self):
+        with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(9):
+            kwargs = self._call()
+        self.assertEqual(kwargs["num_max_tokens_per_rank"], 9)
+        self.assertEqual(kwargs["mma_type"], "nvfp4xnvfp4")
+
+
+class TestCovered(CustomTestCase):
+    def _covered(self, logits, bias, hidden, top_k=TOP_K, *, sm=10):
+        arch = SimpleNamespace(is_sm_at_least=lambda major: sm >= major)
+        with mock.patch.object(megamoe_route_stage, "current_arch", return_value=arch):
+            return megamoe_route_stage.covered(logits, bias, hidden, top_k)
+
+    def test_shapes_and_dtypes(self):
+        logits = torch.zeros(ROWS, EXPERTS)
+        bias = torch.zeros(EXPERTS)
+        hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
+        self.assertTrue(self._covered(logits, bias, hidden))
+        self.assertFalse(self._covered(logits, bias, hidden, sm=9))
+        self.assertFalse(self._covered(logits, bias, hidden, top_k=33))
+        self.assertFalse(self._covered(logits.double(), bias, hidden))
+        self.assertFalse(self._covered(logits, bias.half(), hidden))
+        self.assertFalse(self._covered(logits, bias, hidden.float()))
+        # Expert counts outside the routing kernel's range.
+        self.assertFalse(self._covered(torch.zeros(ROWS, 96), torch.zeros(96), hidden))
+        self.assertFalse(
+            self._covered(torch.zeros(ROWS, 1024), torch.zeros(1024), hidden)
+        )
+        # Hidden sizes the quantizer's row layout does not take.
+        for width in (384, 8448):
+            self.assertFalse(
+                self._covered(
+                    logits, bias, torch.zeros(ROWS, width, dtype=torch.bfloat16)
+                )
+            )
+        self.assertFalse(
+            self._covered(
+                logits, bias, torch.zeros(ROWS + 1, HIDDEN, dtype=torch.bfloat16)
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
