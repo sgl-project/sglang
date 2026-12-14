@@ -64,7 +64,7 @@ while [[ $# -gt 0 ]]; do
       echo "  AMD_CI_GPU_ARCH=mi35x|mi30x"
       echo "      GPU architecture for runners whose hostname is not linux-<arch>-gpu-N (non-ARC hosts)."
       echo "  HF_ENDPOINT=http://NODE_IP:PORT"
-      echo "      Optional HF caching proxy. Passed into the container only if it answers /healthz with 200; otherwise downloads go to huggingface.co. Must not be a loopback address."
+      echo "      Optional HF caching proxy. Passed into the container only if a container on the same network gets 200 from /healthz; otherwise downloads go to huggingface.co. Checked once at start, with no fallback if the proxy goes away mid-job. Plain http only for this node's own address (hostname -I or NODE_IP); loopback is rejected."
       echo "  HF_HUB_DISABLE_XET=0|1"
       echo "      Passed through when set. Defaults to 1 when HF_ENDPOINT is used, so blobs are not fetched from Xet storage around the proxy."
       exit 0
@@ -315,7 +315,7 @@ esac
 
 # shellcheck source=scripts/ci/utils/hf_proxy_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/hf_proxy_env.sh"
-hf_proxy_env bridge
+hf_proxy_env bridge "${IMAGE}"
 
 echo "Launching container: $CI_CONTAINER_NAME"
 docker run -dt --user root --device=/dev/kfd ${DEVICE_FLAG} \

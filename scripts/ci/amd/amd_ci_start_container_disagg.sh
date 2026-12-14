@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
       echo ""
       echo "Environment:"
       echo "  HF_ENDPOINT=http://NODE_IP:PORT"
-      echo "      Optional HF caching proxy. Passed into the container only if it answers /healthz with 200; otherwise downloads go to huggingface.co."
+      echo "      Optional HF caching proxy. Passed into the container only if a container on the same network gets 200 from /healthz; otherwise downloads go to huggingface.co. Checked once at start, with no fallback if the proxy goes away mid-job. Plain http only for this node's own address (hostname -I or NODE_IP)."
       echo "  HF_HUB_DISABLE_XET=0|1"
       echo "      Passed through when set. Defaults to 1 when HF_ENDPOINT is used, so blobs are not fetched from Xet storage around the proxy."
       exit 0
@@ -320,7 +320,7 @@ echo "Mount args: $MOUNT_ARGS"
 
 # shellcheck source=scripts/ci/utils/hf_proxy_env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/hf_proxy_env.sh"
-hf_proxy_env host
+hf_proxy_env host "${IMAGE}"
 
 echo "Launching container: ci_sglang"
 docker run -dt --user root \
