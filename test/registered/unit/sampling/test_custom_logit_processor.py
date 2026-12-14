@@ -29,6 +29,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     InklingThinkingBudgetLogitProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
     apply_custom_logit_processor,
+    output_ids_with_uncommitted,
 )
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
@@ -936,6 +937,23 @@ class TestUncommittedOutputIdsReadAsOutput(CustomTestCase):
         )
         st = req.page_guard_state
         self.assertEqual((st.seen, st.marks, st.last), (2, 1, 0))
+
+
+class TestUncommittedOutputIdsMalformed(CustomTestCase):
+    """A malformed __uncommitted_output_ids__ (e.g. the int 1 from a client)
+    must read as no uncommitted tokens, not raise inside the forward pass."""
+
+    def test_malformed_uncommitted_reads_as_none(self):
+        req = SimpleNamespace(output_ids=array("q", [7, 8]))
+        for value in (1, "ab", [1, "x"], {"a": 1}, [2**70]):
+            self.assertEqual(
+                list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: value})),
+                [7, 8],
+            )
+        self.assertEqual(
+            list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: [9]})),
+            [7, 8, 9],
+        )
 
 
 if __name__ == "__main__":

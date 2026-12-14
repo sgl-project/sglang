@@ -13,6 +13,11 @@ import msgspec
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
+# Defined next to the SamplingParams check that keeps clients from sending it;
+# re-exported here for the speculative / overlap callers.
+from sglang.srt.sampling.sampling_params import (
+    UNCOMMITTED_OUTPUT_IDS_KEY as UNCOMMITTED_OUTPUT_IDS_KEY,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -22,17 +27,30 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key on each speculative verify row and each overlap decode row: the
-# tokens the queued results have yet to append to req.output_ids, then a verify
-# row's draft path.
-UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
+# custom_params[UNCOMMITTED_OUTPUT_IDS_KEY] on each speculative verify row and
+# each overlap decode row: the tokens the queued results have yet to append to
+# req.output_ids, then a verify row's draft path.
+
+
+def _uncommitted_output_ids(params: Dict[str, Any]):
+    """The row's uncommitted tokens, or () when absent or not a list of ints.
+
+    Only the engine sets this key (SamplingParams.verify rejects it from
+    clients), so a malformed value must not take down the scheduler."""
+    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    if not uncommitted or not isinstance(uncommitted, (list, tuple, array)):
+        return ()
+    try:
+        return array("q", uncommitted)
+    except (TypeError, OverflowError):
+        return ()
 
 
 def output_ids_with_uncommitted(req: Req, params: Dict[str, Any]) -> array:
-    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    uncommitted = _uncommitted_output_ids(params)
     if not uncommitted:
         return req.output_ids
-    return req.output_ids + array("q", uncommitted)
+    return req.output_ids + uncommitted
 
 
 @lru_cache(maxsize=None)
@@ -402,7 +420,7 @@ def _page_guard_action(
         return None
     return _page_guard(
         req,
-        params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ()),
+        _uncommitted_output_ids(params),
         page_token_id=page_token_id,
         max_page_tokens=max_page_tokens,
         eos_id=eos_id,
