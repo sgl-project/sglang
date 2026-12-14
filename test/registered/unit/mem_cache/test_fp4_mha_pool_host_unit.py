@@ -9,6 +9,7 @@ from unittest import mock
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
     NVFP4KVCacheMethod,
@@ -478,7 +479,12 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             is_page_first_layout=True,
             model_name=storage_model_name("m" * 81, host, torch.float4_e2m1fn_x2),
         )
-        with tempfile.TemporaryDirectory() as directory:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None),
+            envs.SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE.override("0"),
+            envs.SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE.override("0"),
+        ):
             backend = HiCacheFastFile(config, file_path=directory)
             try:
                 backend.register_mem_pool_host(host)
