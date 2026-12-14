@@ -467,6 +467,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         self._check_held_back_commit(by_request_unit=True)
 
     def _check_held_back_commit(self, *, by_request_unit):
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
         from sglang.srt.speculative.eagle_post_verify_graphs import _PostVerifyGraphs
 
         rows, slots, steps, width = self.ROWS, self.SLOTS, self.STEPS, self.WIDTH
@@ -494,12 +495,16 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             mamba_track_indices=None,
             request_units=forward_units if by_request_unit else None,
         )
+        # The commit reads request row zero for padding even with no padded rows.
+        # Keep its unit distinct from the sink (0) and live units (5, 6, 9, 10).
+        request_ids = IdSpace(key=("request", None), write=lambda rows: rows + 1)
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(
                     model_config=None,
                     model=None,
                     attn_backend=hybrid,
+                    runner_ids=SimpleNamespace(request_ids=lambda: request_ids),
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
