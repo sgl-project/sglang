@@ -3,7 +3,10 @@ import math
 from dataclasses import field
 from typing import Any
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 
 
 @dataclasses.dataclass
@@ -24,6 +27,18 @@ class LTX2SamplingParams(SamplingParams):
     # Audio specific
     generate_audio: bool = True
     use_diffusion_decoder: bool = False
+
+    # IC-LoRA reference conditioning (one-stage pipeline). Each path is a video,
+    # or an image used as a one-frame reference. The references are VAE-encoded
+    # at (height, width) / reference_downscale_factor and appended as clean
+    # tokens (timestep 0) after the target tokens; they are dropped before
+    # decoding. reference_downscale_factor is one int for every reference or a
+    # list with one per reference; None reads the active LoRA's safetensors
+    # metadata (`reference_downscale_factor`), else uses 1.
+    reference_video_path: str | list[str] | None = None
+    reference_downscale_factor: int | list[int] | None = None
+    # Turn off audio<->video cross-attention, e.g. for IC-LoRAs trained video-only.
+    isolate_modalities: bool = False
 
     # Denoising parameters
     guidance_scale: float = 4.0
@@ -46,7 +61,21 @@ class LTX2SamplingParams(SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return frozenset({"use_diffusion_decoder"})
+        return frozenset(
+            {
+                "use_diffusion_decoder",
+                "reference_video_path",
+                "reference_downscale_factor",
+                "isolate_modalities",
+            }
+        )
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "reference_video_path": MediaFieldSpec(localize=True),
+        }
 
     def _validate(self) -> None:
         super()._validate()
@@ -54,6 +83,37 @@ class LTX2SamplingParams(SamplingParams):
             raise ValueError("generate_audio must be a boolean")
         if not self.generate_audio:
             raise ValueError("LTX-2 always generates synchronized audio")
+        if not isinstance(self.isolate_modalities, bool):
+            raise ValueError("isolate_modalities must be a boolean")
+        if self.reference_video_path is not None:
+            if isinstance(self.reference_video_path, tuple):
+                self.reference_video_path = list(self.reference_video_path)
+            paths = (
+                self.reference_video_path
+                if isinstance(self.reference_video_path, list)
+                else [self.reference_video_path]
+            )
+            if not paths or any(not isinstance(p, str) or not p for p in paths):
+                raise ValueError(
+                    "reference_video_path must be a non-empty string or list of non-empty strings, "
+                    f"got {self.reference_video_path!r}"
+                )
+        if self.reference_downscale_factor is not None:
+            if isinstance(self.reference_downscale_factor, tuple):
+                self.reference_downscale_factor = list(self.reference_downscale_factor)
+            factors = (
+                self.reference_downscale_factor
+                if isinstance(self.reference_downscale_factor, list)
+                else [self.reference_downscale_factor]
+            )
+            if not factors or any(
+                isinstance(f, bool) or not isinstance(f, int) or f < 1
+                for f in factors
+            ):
+                raise ValueError(
+                    "reference_downscale_factor must be a positive int or list of positive ints, "
+                    f"got {self.reference_downscale_factor!r}"
+                )
 
     def prepare_synthetic_warmup_request_for_queue(
         self, req: Any, server_args: Any
