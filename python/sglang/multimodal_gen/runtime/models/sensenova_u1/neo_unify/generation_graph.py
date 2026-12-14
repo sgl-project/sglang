@@ -89,7 +89,8 @@ class _GenerationStack(nn.Module):
         )
 
     def forward(self, hidden_states, indexes, negative_indexes=None):
-        if negative_indexes is not None:
+        paired_cfg = negative_indexes is not None
+        if paired_cfg:
             hidden_states = torch.cat((hidden_states, hidden_states))
             indexes = torch.stack((indexes, negative_indexes))
         for layer in self.model.layers[: self.model.config.num_hidden_layers]:
@@ -103,7 +104,7 @@ class _GenerationStack(nn.Module):
                 use_cache=True,
                 update_cache=False,
                 graph_attention=self.attend,
-                paired_cfg=negative_indexes is not None,
+                paired_cfg=paired_cfg,
             )
         return hidden_states
 
