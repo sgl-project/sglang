@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     fused_rope_wo_a_bf16,
 )
 from sglang.kernels.ops.gemm import low_latency_mxfp8_linear
+from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
     can_fuse_commit_kv_norm_mxfp8,
@@ -45,7 +46,11 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
 )
-from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
+    batch_invariant_or_deterministic,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -908,11 +913,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
-    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
-        stage0 = self.stages[0]
-        projected, _ = stage0.main_proj(main_hidden)
-        return stage0.main_norm(projected)
-
     def write_target_hidden_kv(
         self,
         *,
@@ -930,52 +930,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
         from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
-        from sglang.srt.layers.quantization.mxfp8_input import (
-            accepts_mxfp8_swizzled_input,
-            batch_invariant_or_deterministic,
-        )
 
-        stage0 = self.stages[0]
-        proj = stage0.main_proj
         use_low_latency = (
             megakernel_enabled() and not batch_invariant_or_deterministic()
         )
-        projected = None
-        method = proj.quant_method
-        if (
-            use_low_latency
-            and isinstance(method, Fp8LinearMethod)
-            and accepts_mxfp8_swizzled_input(proj, method)
-            and method.mxfp8_dense_backend.is_flashinfer_cutedsl()
-        ):
-            projected = low_latency_mxfp8_linear(
-                main_hidden, proj.weight, proj.weight_scale_inv_swizzled
-            )
-        if projected is None:
-            projected, _ = proj(main_hidden)
+        projected = self._project_main_hidden(main_hidden, use_low_latency)
         wkv_linears = [stage.self_attn.wkv for stage in self.stages]
-        norm = stage0.main_norm
-        if (
-            use_low_latency
-            and isinstance(norm, RMSNorm)
-            and norm.weight.dtype == torch.bfloat16
-            and can_fuse_commit_kv_norm_mxfp8(
-                projected=projected, wkv_linears=wkv_linears
-            )
-        ):
-            from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
-
-            _, q, scales = rmsnorm_mxfp8(
-                projected,
-                norm.weight,
-                norm.variance_epsilon,
-                cast_x_before_out_mul=norm.cast_x_before_out_mul,
-                return_bf16=False,
-            )
-            main_x = Mxfp8SwizzledInput(q, scales)
-        else:
-            main_x = norm(projected)
+        main_x = self._commit_kv_input(projected, wkv_linears, use_low_latency)
         return CommitKvProj.execute(
             main_x=main_x,
             wkv_linears=wkv_linears,
@@ -987,6 +948,52 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             ),
             use_low_latency=use_low_latency,
         )
+
+    def _project_main_hidden(
+        self, main_hidden: torch.Tensor, use_low_latency: bool
+    ) -> torch.Tensor:
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        proj = self.stages[0].main_proj
+        method = proj.quant_method
+        if (
+            use_low_latency
+            and isinstance(method, Fp8LinearMethod)
+            and accepts_mxfp8_swizzled_input(proj, method)
+            and method.mxfp8_dense_backend.is_flashinfer_cutedsl()
+        ):
+            projected = low_latency_mxfp8_linear(
+                main_hidden, proj.weight, proj.weight_scale_inv_swizzled
+            )
+            if projected is not None:
+                return projected
+        projected, _ = proj(main_hidden)
+        return projected
+
+    def _commit_kv_input(
+        self,
+        projected: torch.Tensor,
+        wkv_linears: list[nn.Module],
+        use_low_latency: bool,
+    ) -> torch.Tensor | Mxfp8SwizzledInput:
+        norm = self.stages[0].main_norm
+        if (
+            use_low_latency
+            and isinstance(norm, RMSNorm)
+            and norm.weight.dtype == torch.bfloat16
+            and can_fuse_commit_kv_norm_mxfp8(
+                projected=projected, wkv_linears=wkv_linears
+            )
+        ):
+            _, q, scales = rmsnorm_mxfp8(
+                projected,
+                norm.weight,
+                norm.variance_epsilon,
+                cast_x_before_out_mul=norm.cast_x_before_out_mul,
+                return_bf16=False,
+            )
+            return Mxfp8SwizzledInput(q, scales)
+        return norm(projected)
 
     def store_commit_kv(
         self,
