@@ -65,8 +65,8 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     contiguous_runs,
+    contiguous_units,
     dcp_pack_windows,
-    group_concurrent_contiguous,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -76,7 +76,6 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
@@ -177,7 +176,7 @@ class _DcpEntryCopy(msgspec.Struct, frozen=True):
     dst: MooncakeBufferKey
     dst_offset: int
     token_bytes: int
-    # group_units() rows of (first src token, first dst token, token count).
+    # contiguous_units() rows of (first src token, first dst token, token count).
     units: np.ndarray
 
     def to_copy(self) -> Copy:
@@ -650,6 +649,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return (-1, False)
         if ret == 0:
+            logger.info_once("[Staging] Sending KV through the decode staging buffer")
             self.send_chunk_ready(
                 room=req.room,
                 chunk_idx=chunk_idx,
@@ -744,13 +744,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 or self.kv_args.kv_layer_ids
             )
             dst_slot_ids = dst_slot_layer_ids or dst_layer_ids
-            pairs = build_transfer_entry_pairs(
-                src_slot_ids,
-                dst_slot_ids,
-                num_layers * 2,
-                len(dst_slot_ids),
-            )
-            dst_num_layers = len(dst_slot_ids) // 2
+            if src_slot_ids or dst_slot_ids:
+                pairs = build_transfer_entry_pairs(
+                    src_slot_ids,
+                    dst_slot_ids,
+                    num_layers * 2,
+                    len(dst_slot_ids),
+                )
+                dst_num_layers = len(dst_slot_ids) // 2
+            else:
+                # Without layer ids (plain MHA) pair as get_mha_kv_ptrs_with_pp does:
+                # a decode holding every layer takes this stage's slots from its start.
+                dst_info = self.decode_kv_args_table[mooncake_session_id]
+                dst_num_layers = len(dst_info.dst_kv_ptrs) // 2
+                start = (
+                    0
+                    if dst_num_layers == num_layers
+                    else self.kv_args.prefill_start_layer
+                )
+                # A decode's draft entries need not have staging slots, so they would
+                # shift the V offset; refuse them rather than write a wrong slot.
+                if dst_info.num_draft_entries or start + num_layers > dst_num_layers:
+                    raise RuntimeError(
+                        "Positional staging pairing does not cover this layout: "
+                        f"stage has {num_layers} layers from layer {start}, decode "
+                        f"has {dst_num_layers} layers and "
+                        f"{dst_info.num_draft_entries} draft entries"
+                    )
+                pairs = [(i, start + i) for i in range(num_layers)] + [
+                    (num_layers + i, dst_num_layers + start + i)
+                    for i in range(num_layers)
+                ]
         else:
             pairs = None
             dst_num_layers = num_layers
@@ -1645,7 +1669,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     packed_ptrs, src_units = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
                     pack_offset_bytes += src_rows.size * width * len(index_k.src_ptrs)
-            units = group_units(*group_concurrent_contiguous(src_units, dst_units))
+            units = contiguous_units(src_units, dst_units)
             copies += [
                 _DcpEntryCopy(
                     src=src,
@@ -1911,11 +1935,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
                 sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-        units = group_units(
-            *group_concurrent_contiguous(
-                src_token_indices, plan.target_dst_token_indices
-            )
-        )
+        units = contiguous_units(src_token_indices, plan.target_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
@@ -1952,10 +1972,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = group_units(
-            *group_concurrent_contiguous(
-                plan.draft_src_token_indices, plan.draft_dst_token_indices
-            )
+        units = contiguous_units(
+            plan.draft_src_token_indices, plan.draft_dst_token_indices
         )
         copies, slices = [], []
         for entry in draft_entries:
@@ -2047,9 +2065,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if packed is None:
             return None
         packed_ptrs, packed_indices = packed
-        units = group_units(
-            *group_concurrent_contiguous(packed_indices, plan.draft_dst_token_indices)
-        )
+        units = contiguous_units(packed_indices, plan.draft_dst_token_indices)
         return [
             _DcpEntryCopy(
                 src=src,
