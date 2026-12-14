@@ -25,6 +25,7 @@ ROOM = 7
 def _manager(probe_rc: int = -1, idle_timeout: float = 600.0) -> MooncakeKVManager:
     manager = MooncakeKVManager.__new__(MooncakeKVManager)
     manager.session_lock = threading.Lock()
+    manager.sends_in_flight = {}
     manager.failed_sessions = {SESSION}
     manager.session_failures = defaultdict(int, {SESSION: 1})
     manager.failed_session_probes = {}

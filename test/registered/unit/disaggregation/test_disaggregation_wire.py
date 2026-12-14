@@ -173,6 +173,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.max_transfer_batch_indices = 0
                     manager.bootstrap_port = 1234
                     manager.session_lock = threading.Lock()
+                    manager.sends_in_flight = {}
                     manager.failure_lock = threading.Lock()
                     manager.failed_sessions = set()
                     manager.session_failures = defaultdict(int)
@@ -749,6 +750,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.enable_trace = manager.enable_staging = False
         manager.bootstrap_port = 1234
         manager.session_lock = threading.Lock()
+        manager.sends_in_flight = {}
         manager.failure_lock = threading.Lock()
         manager.failed_sessions = set()
         manager.session_failures = defaultdict(int)
@@ -1008,6 +1010,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.enable_deferred_decode_kv_release = False
         manager.bootstrap_port = 1234
         manager.failure_lock = manager.session_lock = threading.Lock()
+        manager.sends_in_flight = {}
         manager.failure_records = {}
         manager.failed_sessions = set()
         manager.state_layout_rejections = {}
@@ -1249,6 +1252,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.max_transfer_batch_indices = 0
         prefill.bootstrap_port = 1234
         prefill.session_lock = threading.Lock()
+        prefill.sends_in_flight = {}
         prefill.failure_lock = threading.Lock()
         prefill.failed_sessions = set()
         prefill.session_failures = defaultdict(int)

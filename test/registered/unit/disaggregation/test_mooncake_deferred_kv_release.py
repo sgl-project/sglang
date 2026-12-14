@@ -155,6 +155,7 @@ class TestMooncakeAbortNotification(
         manager.pp_size = manager.attn_cp_size = 1
         manager._staging_outstanding = defaultdict(int)
         manager.session_lock = threading.Lock()
+        manager.sends_in_flight = {}
         manager.session_failures = defaultdict(int)
         manager.failed_session_probes = {}
         manager.failed_sessions = set()

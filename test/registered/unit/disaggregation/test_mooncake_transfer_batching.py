@@ -1,10 +1,11 @@
 import concurrent.futures
 import ctypes
+import time
 import unittest
 from collections import defaultdict
 from functools import partial
 from queue import SimpleQueue
-from threading import Event, Lock
+from threading import Condition, Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,7 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
+    FastQueue,
     TransferKVChunk,
     contiguous_units,
     group_concurrent_contiguous,
@@ -954,6 +956,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_aux_item_lens=[16],
             num_draft_entries=None,
         )
+        session_lock = Lock()
         manager = SimpleNamespace(
             enable_trace=False,
             enable_staging=False,
@@ -962,7 +965,9 @@ class TestMooncakeEarlySend(CustomTestCase):
             request_status={room: KVPoll.WaitingForInput for room in rooms},
             transfer_infos={room: {"peer": peer} for room in rooms},
             _prefill_unique_rank=lambda: 0,
-            session_lock=Lock(),
+            session_lock=session_lock,
+            sends_in_flight={},
+            stalled_send_done=Condition(session_lock),
             failed_sessions=set(),
             # Read under session_lock alongside failed_sessions on every
             # non-dummy req, and invoked by the worker's except path.
@@ -1062,6 +1067,236 @@ class TestMooncakeEarlySend(CustomTestCase):
                 manager, queue, MagicMock(), staging_buffer=object()
             )
         self.assertEqual(order, ["wait", "gather"])
+
+
+class _CountingQueue(FastQueue):
+    def __init__(self):
+        super().__init__()
+        self.gets = 0
+
+    def get(self):
+        self.gets += 1
+        return super().get()
+
+
+class TestMooncakeStalledSession(CustomTestCase):
+    """A send stuck on a dead decode holds one worker: the other workers
+    re-queue that session's chunks instead of blocking on it as well."""
+
+    STALL = 0.1
+
+    def setUp(self):
+        for name, value in (
+            ("_STALLED_SEND_S", self.STALL),
+            ("_STALLED_SEND_POLL_S", 0.05),
+        ):
+            patcher = patch(f"sglang.srt.disaggregation.mooncake.conn.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _harness(self, behaviours):
+        """Workers whose send to a session runs behaviours[session](index)."""
+        manager, _ = TestMooncakeEarlySend._worker(None)
+        manager.request_status.clear()
+        manager.transfer_infos.clear()
+        self.registration = manager.decode_kv_args_table.pop("peer")
+        self.registration.dst_tp_rank = 0
+        self.sends = []
+        self.active = defaultdict(int)
+        self.peak = defaultdict(int)
+        lock = Lock()
+
+        def send_kvcache(session, indices, *args, **kwargs):
+            with lock:
+                self.sends.append((session, indices[0]))
+                self.active[session] += 1
+                self.peak[session] = max(self.peak[session], self.active[session])
+            try:
+                return behaviours[session](indices[0])
+            finally:
+                with lock:
+                    self.active[session] -= 1
+
+        def conclude(*, bootstrap_room, status=KVPoll.Failed, **_):
+            manager.request_status[bootstrap_room] = status
+
+        vars(manager).update(
+            send_kvcache=send_kvcache,
+            send_aux=lambda req, *args: self.sends.append(("aux", req.room)) or 0,
+            conclude_failure=conclude,
+            conclude_transfer=conclude,
+            kv_shard_state_peer_only=False,
+            _is_aux_writer=lambda **kwargs: True,
+            req_to_decode_prefix_len={},
+        )
+        return manager
+
+    def _room(self, manager, room, session, chunks=1):
+        """Register a room bound for session; return its chunks, last one with aux."""
+        manager.request_status[room] = KVPoll.WaitingForInput
+        manager.decode_kv_args_table[session] = self.registration
+        manager.transfer_infos[room] = {
+            session: SimpleNamespace(
+                is_dummy=False,
+                endpoint="127.0.0.1",
+                dst_port=80,
+                mooncake_session_id=session,
+                dst_device_kv_indices=None,
+                dst_kv_indices=list(range(chunks)),
+                room=room,
+                required_dst_info_num=1,
+            )
+        }
+        return [
+            TransferKVChunk(
+                room,
+                [room * 100 + i],
+                slice(i, i + 1),
+                i == chunks - 1,
+                0 if i == chunks - 1 else None,
+                None,
+            )
+            for i in range(chunks)
+        ]
+
+    def _start(self, manager, index, chunks):
+        queue = _CountingQueue()
+        for chunk in chunks:
+            queue.put(chunk)
+        thread = Thread(
+            target=MooncakeKVManager.transfer_worker,
+            args=(manager, queue, MagicMock(), None, index),
+            daemon=True,
+        )
+        thread.start()
+
+        def stop():
+            queue.put(None)
+            thread.join(timeout=10)
+
+        self.addCleanup(stop)
+        return queue
+
+    @staticmethod
+    def _wait(predicate, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.005)
+        return True
+
+    def _stall_worker_zero(self, manager, session):
+        """Run worker 0 into a send to session and hold it past the threshold."""
+        self._start(manager, 0, self._room(manager, 10, session))
+        self.assertTrue(self._wait(lambda: self.active[session] == 1))
+        time.sleep(2 * self.STALL)
+
+    def test_dead_session_holds_one_worker(self):
+        timeout = 1.0
+
+        def dead(index):
+            time.sleep(timeout)
+            return -1
+
+        manager = self._harness({"dead": dead, "live": lambda index: 0})
+        stalled_at = time.monotonic()
+        self._stall_worker_zero(manager, "dead")
+        live, queues = [], []
+        for i in (1, 2, 3):
+            live += [20 + i, 30 + i]
+            queues.append(
+                self._start(
+                    manager,
+                    i,
+                    self._room(manager, 10 + i, "dead")
+                    + self._room(manager, 20 + i, "live")
+                    + self._room(manager, 30 + i, "live"),
+                )
+            )
+        start = time.monotonic()
+        status = manager.request_status
+        self.assertTrue(
+            self._wait(lambda: all(status[r] == KVPoll.Success for r in live))
+        )
+        self.assertLess(time.monotonic() - start, timeout / 2)
+        self.assertTrue(
+            self._wait(lambda: all(status[10 + i] == KVPoll.Failed for i in range(4)))
+        )
+        self.assertLess(time.monotonic() - stalled_at, timeout + 0.5)
+        self.assertEqual(self.peak["dead"], 1)
+        self.assertEqual([s for s in self.sends if s[0] == "dead"], [("dead", 1000)])
+        self.assertTrue(self._wait(lambda: not manager._staging_outstanding))
+        # Waiting out the stall polls the deferred chunk, it does not spin.
+        for queue in queues:
+            self.assertLess(queue.gets, 4 * timeout / 0.05)
+
+    def test_slow_session_sends_deferred_chunks_in_order(self):
+        release = Event()
+        manager = self._harness(
+            {"slow": lambda index: 0 if index != 1000 else int(not release.wait(10))}
+        )
+        waiting = Event()
+
+        class Notified(Condition):
+            def wait(self, timeout=None):
+                waiting.set()
+                return super().wait(timeout)
+
+        manager.stalled_send_done = Notified(manager.session_lock)
+        self._stall_worker_zero(manager, "slow")
+        first, *rest = self._room(manager, 11, "slow", chunks=3)
+        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_POLL_S", 10):
+            queue = self._start(manager, 1, [first])
+            # The worker holds the deferred first chunk while it waits, so
+            # the later chunks are queued ahead of it.
+            self.assertTrue(waiting.wait(10))
+            for chunk in rest:
+                queue.put(chunk)
+            release.set()
+            self.assertTrue(
+                self._wait(lambda: manager.request_status[11] == KVPoll.Success)
+            )
+        self.assertEqual(manager.request_status[10], KVPoll.Success)
+        self.assertEqual(
+            [s for s in self.sends if s[1] in (11, 1100, 1101, 1102)],
+            [("slow", 1100), ("slow", 1101), ("slow", 1102), ("aux", 11)],
+        )
+        self.assertTrue(self._wait(lambda: not manager._staging_outstanding))
+
+    def test_abort_while_deferred_drops_the_chunk(self):
+        release = Event()
+        manager = self._harness(
+            {"slow": lambda index: int(index == 1000 and not release.wait(10))}
+        )
+        self._stall_worker_zero(manager, "slow")
+        queue = self._start(manager, 1, self._room(manager, 11, "slow"))
+        self.assertTrue(self._wait(lambda: queue.gets >= 3))
+        self.assertEqual(manager._staging_outstanding[11], 1)
+        manager.request_status[11] = KVPoll.Failed
+        self.assertTrue(self._wait(lambda: 11 not in manager._staging_outstanding))
+        manager._maybe_ack_drained_abort.assert_any_call(11)
+        release.set()
+        # The worker goes on serving the session once the stall ends.
+        queue.put(self._room(manager, 12, "slow")[0])
+        self.assertTrue(
+            self._wait(lambda: manager.request_status[12] == KVPoll.Success)
+        )
+        self.assertNotIn(1100, [s[1] for s in self.sends])
+
+    def test_failed_send_does_not_defer_a_recovered_session(self):
+        behaviours = {"decode": lambda index: time.sleep(2 * self.STALL) or -1}
+        manager = self._harness(behaviours)
+        self._start(manager, 0, self._room(manager, 10, "decode"))
+        self.assertTrue(self._wait(lambda: manager.request_status[10] == KVPoll.Failed))
+        # The failed-session probe reaches the decode again.
+        with manager.session_lock:
+            manager.failed_sessions.discard("decode")
+        behaviours["decode"] = lambda index: 0
+        self._start(manager, 1, self._room(manager, 11, "decode"))
+        self.assertTrue(
+            self._wait(lambda: manager.request_status[11] == KVPoll.Success, 2)
+        )
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):

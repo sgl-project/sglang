@@ -1222,6 +1222,7 @@ class TestAllocationIntegration(CustomTestCase):
         if not isinstance(mgr._staging_outstanding, defaultdict):
             mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
+        mgr.sends_in_flight = {}
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
@@ -1700,6 +1701,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr = self.prefill
         mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
+        mgr.sends_in_flight = {}
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
