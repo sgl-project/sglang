@@ -324,9 +324,10 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
 
     def test_rotary_factor_must_match_the_resolved_head_dims(self):
         """Both branches rotate qk_rope_head_dim of each head_dim head and the flat
-        schema drops their factors, so a factor the resolved dims disagree with must
-        fail wherever the checkpoint and the override split the factor and the dims;
-        a rotary width neither of them gives is 64."""
+        schema drops their factors, so a factor must be judged on the head dims left
+        once the override is applied, wherever the checkpoint and the override split
+        the factor and the dims; a rotary width neither of them gives is 64, and a
+        head_dim neither gives is the runtime's 512, not DeepseekV3Config's copy."""
         head_only = {"head_dim": 512}
         sources = (
             # (head dims the checkpoint gives, those the JSON override gives,
@@ -334,6 +335,10 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
             (head_only, {}, "checkpoint"),
             (RELEASED_HEAD_DIMS, {}, "override"),
             ({}, head_only, "checkpoint"),
+            ({"qk_rope_head_dim": 64}, head_only, "checkpoint"),
+            ({"qk_rope_head_dim": 64}, {}, "checkpoint"),
+            ({"qk_rope_head_dim": 64}, {"num_hidden_layers": 43}, "checkpoint"),
+            ({"head_dim": 256}, head_only, "checkpoint"),
         )
         for (checkpoint_dims, override_dims, factor_in), branch in itertools.product(
             sources, ("main", "compress")
@@ -357,6 +362,27 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
                     ValueError, f"rope_scaling.{branch}.partial_rotary_factor=0.25"
                 ):
                     load(factor=0.25)
+
+    def test_head_dims_must_be_positive_integers(self):
+        """A zero or null head dim from the checkpoint or an override must fail at load;
+        an override's must not pass on the loaded value and reach the head-dim math."""
+        keys = ("qk_rope_head_dim", "head_dim")
+        cases = (
+            *itertools.product(("checkpoint", "override"), keys, (0, -64)),
+            # transformers refuses a null qk_rope_head_dim itself; it is a typed field.
+            ("override", "head_dim", None),
+        )
+        for source, key, bad in cases:
+            values, overrides = _checkpoint(**RELEASED_HEAD_DIMS), {}
+            if source == "checkpoint":
+                values[key] = bad
+            else:
+                overrides[key] = bad
+            with (
+                self.subTest(source=source, key=key, bad=bad),
+                self.assertRaisesRegex(ValueError, f"{key}={bad}"),
+            ):
+                self._load(values, model_override_args=overrides)
 
     def test_override_rotary_width_is_judged_on_the_checkpoint_factors(self):
         """The flat schema drops the checkpoint's factors, so an override widening the
@@ -402,12 +428,12 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
         self.assertEqual(get_rope_config(config), (theta, {**params, "factor": 32}))
 
     def test_checkpoint_without_head_dims_keeps_its_rotary_factors(self):
-        """A checkpoint giving neither head dim resolves to DeepseekV3Config's 64/64,
-        which the minimal configs pair with the released 0.125; they must still load."""
+        """A checkpoint giving neither head dim resolves to the runtime's 64 of 512,
+        which the minimal configs' released 0.125 agrees with; they must still load."""
         values = _checkpoint()
         values["rope_scaling"]["main"]["partial_rotary_factor"] = 0.125
         config = self._load(values)
-        self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 64))
+        self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 512))
 
     def test_partial_overrides_stay_consistent(self):
         rope = {"main": {"rope_theta": 2e4}, "compress": {"factor": 32}}

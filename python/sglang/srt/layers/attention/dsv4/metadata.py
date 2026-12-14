@@ -127,7 +127,6 @@ def copy_metadata(
 ):
     # copied_fields: the caller copies these itself; named for the coverage check.
     assign_fields = assign_fields or []
-    copied_fields = copied_fields or []
 
     for field_name in check_eq_fields:
         src_val = getattr(src, field_name)
@@ -151,7 +150,9 @@ def copy_metadata(
     for field_name in assign_fields:
         setattr(dst, field_name, getattr(src, field_name))
 
-    provided_fields = check_eq_fields + copy_fields + assign_fields + copied_fields
+    provided_fields = check_eq_fields + copy_fields + assign_fields
+    if copied_fields:
+        provided_fields += copied_fields
     provided_fields_unique = set(provided_fields)
     assert len(provided_fields) == len(provided_fields_unique), (
         f"{provided_fields=} has dup"
@@ -425,13 +426,13 @@ class PagedIndexerMetadata:
             "deep_gemm_varlen",
             "use_bf16_indexer",
         ]
-        copied_fields = []
+        copied_fields = None
         if self.use_bf16_indexer:
             # A captured BF16 graph reads each chunk's top-k plan by address, so
             # a replay keeps the captured chunk layout and refreshes the plans.
             check_eq_fields.append("rows_per_chunk")
             assign_fields.append("mqa_logits_budget_bytes")
-            copied_fields.append("topk_metadata_chunks")
+            copied_fields = ["topk_metadata_chunks"]
         else:
             assign_fields += [
                 "rows_per_chunk",
