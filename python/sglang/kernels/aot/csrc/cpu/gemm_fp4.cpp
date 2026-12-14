@@ -958,7 +958,11 @@ convert_mxfp4_w4a8_int8_weight_packed_impl(at::Tensor& weight, at::Tensor& scale
           uint8_t* ng = nib_row + g * 32;
           const int e_g = static_cast<int>(s_row[g]);
 
-          if (e_g >= e_floor) {
+          if (e_g > e_max) {
+            // All-zero group whose stored scale exceeds e_max: zero nibbles and shift 0.
+            dst_gs[g * BLOCK_N + n0] = 0;
+            std::memset(ng, 0, 32);
+          } else if (e_g >= e_floor) {
             const int shift = e_g - e_floor;
             dst_gs[g * BLOCK_N + n0] = static_cast<uint8_t>(shift << 4);
             const int8_t* lut = kMxfp4ToInt8Lut64 + shift * 16;

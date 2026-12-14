@@ -576,6 +576,67 @@ class TestFusedExperts:
         rel_l2 = (out.float() - ref_out.float()).norm() / ref_out.float().norm()
         assert rel_l2 < 0.03, f"MXFP4_W4A8_INT8 rel_l2={rel_l2:.5f} exceeds 0.03"
 
+    def test_mxfp4_w4a8_int8_zero_group_high_scale(self):
+        e, m, n, k, topk = 2, 4, 64, 128, 2
+        a = torch.randn((m, k), dtype=dtype) / 10
+        w1_u8 = torch.randint(0, 256, (e, 2 * n, k // 2), dtype=torch.uint8)
+        w1_s = torch.randint(113, 116, (e, 2 * n, k // 32), dtype=torch.uint8)
+        w2_u8 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8)
+        w2_s = torch.randint(113, 116, (e, k, n // 32), dtype=torch.uint8)
+
+        # Put all-zero groups (+/-0 nibbles) with scale 127 (>> e_max ~115).
+        w1_u8[:, :, :16] = 0x80
+        w1_s[:, :, 0] = 127
+        w2_u8[:, :, :16] = 0x08
+        w2_s[:, :, 0] = 127
+
+        topk_weight, topk_ids = make_routing(m, e, topk, dtype=dtype)
+
+        w1_p16, w1_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        w2_p16, w2_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        ref_out = run_fused_experts(
+            a,
+            w1_p16,
+            w2_p16,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A16,
+            w1_scale=w1_s16,
+            w2_scale=w2_s16,
+            is_vnni=True,
+            activation="silu",
+            inplace=False,
+        )
+
+        w1_p8, w1_cs, w1_sh = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        w2_p8, w2_cs, w2_sh = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        assert int(w1_sh.max()) <= 48 and int(w2_sh.max()) <= 48
+        out = run_fused_experts(
+            a,
+            w1_p8,
+            w2_p8,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A8_INT8,
+            w1_scale=w1_cs,
+            w2_scale=w2_cs,
+            w1_zp=w1_sh,
+            w2_zp=w2_sh,
+            is_vnni=True,
+            activation="silu",
+            inplace=False,
+        )
+        rel_l2 = (out.float() - ref_out.float()).norm() / ref_out.float().norm()
+        assert rel_l2 < 0.03, f"MXFP4_W4A8_INT8 rel_l2={rel_l2:.5f} exceeds 0.03"
+
     @pytest.mark.parametrize("M", [1, 6, 1024])
     @pytest.mark.parametrize("N", [512])
     @pytest.mark.parametrize("K", [256])
