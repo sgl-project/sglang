@@ -181,6 +181,10 @@ class SchedulerInternalStateController:
                 handler = handlers.get(key)
                 if handler is None:
                     raise UpdateRejected(f"Updating {key} is not supported.")
+                # A validator that does not expect None would raise on it and
+                # take down the scheduler loop.
+                if value is None and not handler.accepts_none:
+                    raise UpdateRejected(f"Updating {key} to null is not supported.")
                 handler.validate(key, value)
         except UpdateRejected as rejection:
             logger.warning(str(rejection))
@@ -206,7 +210,7 @@ class SchedulerInternalStateController:
                 self._validate_pp_micro_batch_size, _override
             ),
             "max_running_requests_cap": _UpdateHandler(
-                self._validate_running_request_cap, _override
+                self._validate_running_request_cap, _override, accepts_none=True
             ),
             "speculative_accept_threshold_single": _UpdateHandler(
                 self._validate_accept_threshold, self._apply_accept_threshold
@@ -215,7 +219,9 @@ class SchedulerInternalStateController:
                 self._validate_accept_threshold, self._apply_accept_threshold
             ),
             "dspark_force_budget_frac": _UpdateHandler(
-                self._validate_dspark_budget_frac, self._apply_dspark_budget_frac
+                self._validate_dspark_budget_frac,
+                self._apply_dspark_budget_frac,
+                accepts_none=True,
             ),
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
@@ -335,9 +341,11 @@ class _UpdateHandler:
         self,
         validate: Callable[[str, Any], None],
         apply: Callable[[str, Any], Optional[Dict[str, Any]]],
+        accepts_none: bool = False,
     ) -> None:
         self.validate = validate
         self.apply = apply
+        self.accepts_none = accepts_none
 
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
