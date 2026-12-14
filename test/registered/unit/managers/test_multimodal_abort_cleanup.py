@@ -10,8 +10,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers import mm_schedule
+from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.io_struct import (
     AbortReq,
     TokenizedGenerateReqInput,
@@ -37,7 +37,7 @@ from sglang.test.scheduler_test_utils import (
     idle_sampling_params_pool,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -99,7 +99,6 @@ def _queued_scheduler(req):
     if req is not None:
         move([req], scheduler.waiting_queue)
     scheduler.mm_receiver = None
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.tree_cache = MagicMock()
     scheduler.beam_coordinator = MagicMock()
     scheduler.ipc_channels = MagicMock()
@@ -231,6 +230,96 @@ def test_other_rank_materialization_failure_releases_local_proxies(vmm_pool):
         assert recv.mm_inputs is None
     vmm_pool._recycle_chunks()
     assert not vmm_pool.occupied_chunks
+
+
+def _gather_vmm_errors(local_error, world_size, peer_errors, exchange=None):
+    """Run the VMM error agreement of one rank against mocked peers.
+
+    `peer_errors[r]` is rank r's error (`local_error` goes in slot 0). Returns
+    the agreed list and the mocks of the flag and object collectives.
+    """
+    rank_errors = [local_error, *peer_errors]
+    any_failed = int(any(error is not None for error in rank_errors))
+
+    def all_reduce(flag, op, group):
+        assert flag.dtype == torch.int32 and flag.shape == (1,)
+        assert op == torch.distributed.ReduceOp.MAX
+        flag.fill_(max(int(flag.item()), any_failed))
+
+    def gather(errors, local_error, group):
+        errors[:] = rank_errors
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.dp_tp_cpu_group = object()
+    with (
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=world_size),
+        patch.object(
+            scheduler_module, "get_shm_exchange", return_value=exchange
+        ) as get_exchange,
+        patch.object(
+            torch.distributed, "all_reduce", side_effect=all_reduce
+        ) as reduce_flag,
+        patch.object(
+            torch.distributed, "all_gather_object", side_effect=gather
+        ) as all_gather,
+    ):
+        errors = scheduler._gather_vmm_materialization_errors(local_error)
+    if world_size > 1:
+        get_exchange.assert_called_once_with(
+            scheduler.dp_tp_cpu_group, kind="vmm_errors"
+        )
+    return errors, reduce_flag, all_gather
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_materialization_errors_gather_only_across_peers(world_size):
+    """A one-rank group answers locally; a larger group still hears every peer."""
+    errors, reduce_flag, all_gather = _gather_vmm_errors(
+        None, world_size, ["peer copy failed"] * (world_size - 1)
+    )
+    assert errors == [None] + ["peer copy failed"] * (world_size - 1)
+    assert all_gather.called == (world_size > 1)
+    assert reduce_flag.called == (world_size > 1)
+
+
+def test_materialization_success_agrees_with_one_flag_collective():
+    """When every rank materialized, one int32 MAX all-reduce settles it."""
+    errors, reduce_flag, all_gather = _gather_vmm_errors(None, 8, [None] * 7)
+    assert errors == [None] * 8
+    all_gather.assert_not_called()
+    reduce_flag.assert_called_once()
+
+
+def test_materialization_success_agrees_through_the_shm_exchange():
+    """With the shared-memory exchange, no gloo collective runs at all."""
+    exchange = MagicMock()
+    exchange.allgather.return_value = [[0]] * 8
+    errors, reduce_flag, all_gather = _gather_vmm_errors(
+        None, 8, [None] * 7, exchange=exchange
+    )
+    assert errors == [None] * 8
+    all_gather.assert_not_called()
+    reduce_flag.assert_not_called()
+    exchange.allgather.assert_called_once_with([0])
+
+
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_materialization_failure_on_one_rank_names_that_rank(use_shm):
+    """A failure flagged by any rank still collects every rank's message."""
+    peer_errors = [None] * 7
+    peer_errors[2] = "RuntimeError: copy failed"  # group rank 3
+    exchange = None
+    if use_shm:
+        exchange = MagicMock()
+        exchange.allgather.return_value = [[0], [0], [0], [1], [0], [0], [0], [0]]
+    errors, reduce_flag, all_gather = _gather_vmm_errors(
+        None, 8, peer_errors, exchange=exchange
+    )
+    assert errors == [None, *peer_errors]
+    assert [rank for rank, error in enumerate(errors) if error] == [3]
+    all_gather.assert_called_once()
+    assert reduce_flag.called != use_shm
 
 
 def test_repeated_cancellation_during_publication_does_not_leak(vmm_pool):

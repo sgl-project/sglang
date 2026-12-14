@@ -138,7 +138,9 @@ class LLaDAImageTextEncoderRunner:
             skip_tokenizer_init=True,
             dtype="bfloat16",
             tp_size=1,
-            attention_backend="llada2_cfg_flashinfer",
+            attention_backend=(
+                "ascend" if device.type == "npu" else "llada2_cfg_flashinfer"
+            ),
             disable_cuda_graph=True,
             disable_radix_cache=True,
             chunked_prefill_size=-1,
@@ -271,7 +273,10 @@ class LLaDAImageTextEncoderRunner:
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
         from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.common import release_kv_cache
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -346,7 +351,6 @@ class LLaDAImageTextEncoderRunner:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             model_config=self.worker.model_config,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             dllm_config=None,
         )
