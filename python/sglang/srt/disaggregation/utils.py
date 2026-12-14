@@ -2206,6 +2206,45 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
     }
 
 
+_PD_KV_CACHE_DTYPE_STR = {
+    torch.float16: "fp16",
+    torch.bfloat16: "bf16",
+    torch.float32: "fp32",
+    torch.float8_e4m3fn: "fp8_e4m3",
+    torch.float8_e4m3fnuz: "fp8_e4m3",
+    torch.float8_e5m2: "fp8_e5m2",
+    torch.int8: "int8",
+}
+
+_PD_KV_CACHE_DTYPE_ALIASES = {
+    "bfloat16": "bf16",
+    "float16": "fp16",
+    "float32": "fp32",
+}
+
+
+def get_pd_kv_cache_dtype(
+    kv_cache_dtype_str: str,
+    token_to_kv_pool,
+    fallback_dtype: Optional[torch.dtype] = None,
+) -> str:
+    """Resolve the KV cache dtype wire label for PD handshake and checksums.
+
+    ``model_runner.kv_cache_dtype_str`` keeps ``"auto"`` for unquantized pools
+    so attention backends can gate FP8 casts/descales, but PD peers must
+    advertise the actual storage dtype so incompatible FP16/BF16 pools are
+    rejected rather than matching on ``"auto" == "auto"``.
+    """
+    if kv_cache_dtype_str == "auto":
+        actual_dtype = getattr(token_to_kv_pool, "dtype", None)
+        if actual_dtype is None:
+            actual_dtype = fallback_dtype
+        if actual_dtype is not None:
+            return _PD_KV_CACHE_DTYPE_STR.get(actual_dtype, str(actual_dtype))
+        return kv_cache_dtype_str
+    return _PD_KV_CACHE_DTYPE_ALIASES.get(kv_cache_dtype_str, kv_cache_dtype_str)
+
+
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     """The KV byte layout both PD roles must share, for pools that have more than one."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool

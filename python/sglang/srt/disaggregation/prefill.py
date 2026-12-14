@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
+    get_pd_kv_cache_dtype,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
     is_abort_failure_reason,
@@ -468,8 +469,12 @@ class PrefillBootstrapQueue:
             if self.scheduler.rust_server is not None
             else None
         )
-        kv_args.kv_cache_dtype_str = (
-            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
+        kv_args.kv_cache_dtype_str = get_pd_kv_cache_dtype(
+            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str,
+            self.token_to_kv_pool,
+            fallback_dtype=getattr(
+                self.scheduler.tp_worker.model_runner, "kv_cache_dtype", None
+            ),
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
         layer_shard_enabled = getattr(

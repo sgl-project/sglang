@@ -80,6 +80,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
+    get_pd_kv_cache_dtype,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
     is_mla_backend,
@@ -896,8 +897,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank
-        kv_args.kv_cache_dtype_str = (
-            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
+        kv_args.kv_cache_dtype_str = get_pd_kv_cache_dtype(
+            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str,
+            self.token_to_kv_pool,
+            fallback_dtype=getattr(
+                self.scheduler.tp_worker.model_runner, "kv_cache_dtype", None
+            ),
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
         transfer_kv_pool = (
@@ -1586,7 +1591,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                has_info = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except RuntimeError as e:
+                logger.error(
+                    "Incompatible prefill server %s: %s",
+                    bootstrap_addr,
+                    e,
+                )
+                for decode_req in reqs:
+                    decode_req.awaiting_prefill_dp_rank = False
+                    if decode_req.kv_receiver is not None:
+                        decode_req.kv_receiver.abort()
+                    bootstrap_room = getattr(decode_req.req, "bootstrap_room", None)
+                    if bootstrap_room is not None and hasattr(
+                        self.kv_manager, "record_failure"
+                    ):
+                        self.kv_manager.record_failure(bootstrap_room, str(e))
+                self._ensure_last_attempt_time.pop(bootstrap_addr, None)
+                continue
+
+            if has_info:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
