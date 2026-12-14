@@ -240,18 +240,23 @@ class UnifiedCacheExecutor:
                     capacity * self.max_pinned_gpu_ratio
                 ):
                     raise ControlError("capacity", "GPU PIN budget exceeded")
-            return (
-                leaf,
-                trim,
+            spans = {BASE_COMPONENT_TYPE: matched, **self.control_state.windows}
+            outcomes = tuple(
                 TargetOutcome(
                     coverage=TokenRange(
-                        start_token=0, end_token=matched, component="full"
+                        start_token=max(0, matched - span),
+                        end_token=matched,
+                        component=ct.name.lower(),
                     ),
+                    coverage_kind="tokens" if ct == BASE_COMPONENT_TYPE else "window",
+                    window_size=self.control_state.windows.get(ct),
                     status=Status.COMPLETED,
                     location=Location(tier="gpu", engine_id=self.engine_id),
                     completed_steps=("protection_active",),
-                ),
+                )
+                for ct, span in spans.items()
             )
+            return leaf, trim, outcomes
 
         def split(node, offset):
             prefix, action = self.core._split_node(node.key, node, offset)
@@ -293,7 +298,8 @@ class UnifiedCacheExecutor:
         for req in self.waiting_queue:
             ids = req.origin_input_ids
             if (
-                req.cache_salt != leaf.key.cache_salt
+                not isinstance(ids, array)
+                or req.cache_salt != leaf.key.cache_salt
                 or req.extra_key is not None
                 or req.media_prefix_identity.boundaries
                 or len(ids) <= length

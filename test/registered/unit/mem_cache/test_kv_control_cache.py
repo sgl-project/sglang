@@ -163,7 +163,12 @@ class TestKVControlCache(CustomTestCase):
         leaf = self.insert(range(8))
         hashes = leaf.get_prefix_hash_values(leaf)[:4]
         tokens = range(4)
-        assert self.submit("pin", tokens).status == "completed"
+        pin = self.submit("pin", tokens)
+        assert pin.status == "completed"
+        full, swa = pin.update.target_outcomes
+        assert full.coverage.start_token == 0 and full.coverage.end_token == 4
+        assert swa.coverage_kind == "window" and swa.window_size == 2
+        assert swa.coverage.start_token == 2 and swa.coverage.end_token == 4
         assert self.submit("pin", tokens, caller="peer").status == "completed"
         window = next(iter(self.alloc.window_pool_names()))
         evict = EvictParams(window_num_tokens={window: 8})
@@ -249,6 +254,7 @@ class TestKVControlCache(CustomTestCase):
                 queue.pop()
             self.service.progress()
             assert self.control.executor.protected_tokens == 0
+        assert leases.handoffs == 2 and leases.handoff_timeouts == 1
         assert self.submit("pin", claim_id="unmatched").status == "completed"
         self.clock.return_value += 5
         self.service.progress()
