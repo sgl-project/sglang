@@ -1,4 +1,4 @@
-"""Two-batch overlap for one eager attention source and one CAM window."""
+"""Two-batch overlap for one TP1 attention source and one CAM window."""
 
 import logging
 from copy import copy
@@ -47,6 +47,37 @@ def _split_cache(bundle, children):
             out_c128_loc=bundle.out_c128_loc[start128:end128],
         )
         start4, start128 = end4, end128
+
+
+def bind_decode_slots(parent, child, rows):
+    """Split the live allocator bundle at the padded graph's batch cut.
+
+    The runner pads lengths and request indices to a graph bucket. The
+    allocator returns only live slots, and compact streams do not have
+    one element per request. Padded lengths must never consume a slot.
+    """
+    start = rows.start or 0
+    stop = start + child.batch_size
+    live = parent.batch_size - parent.num_padding
+    child.num_padding = stop - max(start, min(live, stop))
+    child.positions = parent.positions[rows]
+    bundle = parent.out_cache_loc_dsv4
+    lengths = parent.seq_lens_cpu[: min(live, stop)].tolist()
+
+    def compact(loc, ratio):
+        if loc is None:
+            return None
+        first = sum(n > 0 and n % ratio == 0 for n in lengths[:start])
+        count = sum(n > 0 and n % ratio == 0 for n in lengths[start:])
+        return loc[first : first + count]
+
+    child.out_cache_loc_dsv4 = replace(
+        bundle,
+        out_full_loc=bundle.out_full_loc[rows],
+        out_swa_loc=bundle.out_swa_loc[rows],
+        out_c4_loc=compact(bundle.out_c4_loc, 4),
+        out_c128_loc=compact(bundle.out_c128_loc, 128),
+    )
 
 
 def prepare_local_batch(batch):

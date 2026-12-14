@@ -220,13 +220,15 @@ def validate_attention(args, model):
     if getattr(args, "enable_two_batch_overlap", False) and (
         args.tp_size != 1
         or args.speculative_algorithm is not None
-        or (not args.disable_decode_cuda_graph and not bf16)
+        or (
+            not args.disable_decode_cuda_graph and not bf16 and cfg.transport != "async"
+        )
         or not args.disable_prefill_cuda_graph
         or (bf16 and shape.dense < 1)
     ):
         raise ValueError(
             "AFD two-batch overlap needs TP1 without speculation and eager "
-            "prefill, plus eager V4 decode or a V2 dense prefix"
+            "prefill, plus Async CAM for V4 decode graphs or a V2 dense prefix"
         )
     cfg.source_rank(
         args.tp_size - 1, args.tp_size, replicas=getattr(args, "dp_size", 1)

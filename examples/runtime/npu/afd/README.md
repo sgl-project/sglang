@@ -95,13 +95,13 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_HCCL_BUFFSIZE` | 256 | HCCL buffer size in MiB. |
 | `AFD_CHUNK_SIZE` | 128 × DP | Global SGLang prefill chunk size. Keep the per-DP size divisible by 128. |
 | `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 or `bf16` for V2. |
-| `AFD_TRANSPORT` | async | Use `camp2p` with `AFD_FFN_GRAPH=0` for a synchronous single-source deployment. |
+| `AFD_TRANSPORT` | async | Use `camp2p` with `AFD_FFN_GRAPH=0` for synchronous transmission from independent sources. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
 | `AFD_FFN_GRAPH` | 1 | Set to 0 to run the layered FFN eagerly. |
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
-| `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. Use eager V4 attention. BF16 V2 also supports decode graphs. |
+| `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM and BF16 V2 also support decode graphs. |
 
 With overlap enabled, SGLang partitions the attention batch and splits the
 full, SWA, C4 and C128 slot lists. Each layer sends one microbatch's routed
@@ -111,6 +111,12 @@ inside a request at a non-C128 boundary stay unsplit. For V4 P/D one
 can set `AFD_DBO=1` on prefill alone and use `AFD_DECODE_GRAPH=1`
 on decode. Set role-specific options in their respective shells. DBO
 can increase latency substantially on small decode batches.
+
+V4 Async CAM can also combine `AFD_DBO=1` and `AFD_DECODE_GRAPH=1`.
+Graph replay divides the padded batch at the capture-time cut. Each half
+receives the live SWA slots and the compact C4/C128 slots for requests
+crossing the corresponding token boundary. Padded rows consume no slots.
+Use eager prefill. V4 CAMP2P still requires eager attention for DBO.
 
 The fused activation requires Triton-Ascend (tested with
 `3.6.0+dev20261105160244`). It reads the current expert counts on device
@@ -385,6 +391,38 @@ hash, selected indices, token counts, cache hits and per-request times.
 Exclude the warmup row (repeat -1) when pooling results. For throughput
 divide total tokens by total measured time across repeats.
 
+### Full prefill-only workload
+
+The following single point uses all 1,536 rows, 16 warmup requests and
+a one-token response per request. Use a fresh mixed service with enough
+memory for the longest prompt. In both shells set these options in
+addition to the environment above.
+
+```bash
+export AFD_TP=2 AFD_DP=2 AFD_FFN=8 AFD_CHUNK_SIZE=8192
+export AFD_CAM_TOKENS=512 AFD_HCCL_BUFFSIZE=512
+export AFD_FFN_GRAPH=1 AFD_SUBMIT_BATCH_SIZE=8 AFD_FUSED_ACTIVATION=1
+# FFN shell
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15 bash examples/runtime/npu/afd/launch.sh f-mixed
+# Attention shell
+ASCEND_RT_VISIBLE_DEVICES=6,7 bash examples/runtime/npu/afd/launch.sh mixed \
+  --max-running-requests 48 --max-total-tokens 393216 --context-length 65536 \
+  --disable-radix-cache --watchdog-timeout 900
+# Client
+python test/manual/npu/afd/bench.py --dataset "$WORKLOAD" \
+  --sha256 1ebccbd149bc8f28568d3d5eced3911d2a9473fb015bdb829b898a26abf63d08 \
+  --url http://127.0.0.1:32616 --count 1536 --warmup 16 --restart-after-warmup \
+  --rates 2 --concurrency 32 --progress 32 --output formal.jsonl
+```
+
+Restarting the input order after warmup reuses the first 16 prompts.
+Disable prefix caching and check for zero cached tokens. The measured
+15,803,063 input tokens include one prompt of length 63,778. The client
+offers Poisson arrivals at 2 requests/s with up to 32 in flight. TTFT
+starts when the client thread begins a request and excludes waiting for
+a free thread. Measured throughput includes the final drain. The upstream
+sweep normally uses an uncapped client, multiple rates and repeats.
+
 ## Limits
 
 * V4 requires ModelSlim symmetric per-channel W8A8 or packed W4A8 with a positive
@@ -393,8 +431,9 @@ divide total tokens by total measured time across repeats.
   or Mega FFN. Use `test_experts.py --expert-quant w4a8 --experts-per-shard 8`
   with the corresponding checkpoint. A5 Mega kernels are outside this port.
 * Use independent contiguous EP partitions, PP=CP=1, no redundant experts,
-  no shared-expert fusion and no local MoE A2A on A. Full-model validation
-  uses TP1. TP2 and attention DP2 have reduced-model smoke coverage only.
+  no shared-expert fusion and no local MoE A2A on A. Full-model V4 P/D validation
+  uses TP1 on each side. Mixed-service prefill also ran with TP2 and
+  attention DP2.
 * All peers must agree on the checkpoint, configuration except offset,
   HCCL buffer size and CAM capacity. For the included 128-token example,
   `BATCH_SIZE_FACTOR=0.00390625` provides 1024 rows for at most 768 routes.

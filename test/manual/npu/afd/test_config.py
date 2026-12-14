@@ -228,6 +228,10 @@ class TestAFD(unittest.TestCase):
             "speculative_algorithm": None,
         }
         validate_attention(SimpleNamespace(**args), self.model)
+        validate_attention(
+            SimpleNamespace(**(args | {"disable_decode_cuda_graph": False})),
+            self.model,
+        )
         graph = args | {
             "afd_config": json.dumps(asdict(replace(self.cfg, transport="camp2p"))),
             "enable_two_batch_overlap": False,
@@ -235,6 +239,11 @@ class TestAFD(unittest.TestCase):
             "dp_size": 2,
         }
         validate_attention(SimpleNamespace(**graph), self.model)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            validate_attention(
+                SimpleNamespace(**(graph | {"enable_two_batch_overlap": True})),
+                self.model,
+            )
         for bad in (
             {"tp_size": 2},
             {"disable_prefill_cuda_graph": False},
@@ -245,7 +254,6 @@ class TestAFD(unittest.TestCase):
         for bad in (
             {"tp_size": 2},
             {"speculative_algorithm": "DSPARK"},
-            {"disable_decode_cuda_graph": False},
             {"disable_prefill_cuda_graph": False},
         ):
             with self.assertRaisesRegex(ValueError, "overlap"):

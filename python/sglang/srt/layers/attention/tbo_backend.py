@@ -137,6 +137,18 @@ class TboAttnBackend(AttentionBackend):
                 tok_slice=tok_slice,
                 token_num_per_seq=token_num_per_seq,
             )
+            if (
+                forward_mode.is_decode()
+                and getattr(fb_view, "out_cache_loc_dsv4", None) is not None
+            ):
+                from sglang.srt.runtime_context import get_disagg
+
+                if get_disagg().afd_config is not None:
+                    from sglang.srt.hardware_backend.npu.afd.overlap import (
+                        bind_decode_slots,
+                    )
+
+                    bind_decode_slots(fb_view, child_fb_view, tok_slice)
             child.init_forward_metadata_out_graph(
                 forward_batch=child_fb_view, in_capture=False
             )
