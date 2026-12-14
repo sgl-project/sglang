@@ -1799,8 +1799,7 @@ class KVCacheConfigurator:
         placement = self._fused_draft_decision().placement
         if placement is None:
             return None
-        region = placement.region(sub_pool_name)
-        if region is None:
+        if sub_pool_name not in placement.parts:
             return None
         plan = plan_kv_storage(
             self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
@@ -4164,7 +4163,7 @@ class KVCacheConfigurator:
             sized = size_plan(
                 self._unified_plan,
                 msgspec.structs.replace(
-                    inp, max_total_tokens=full, max_running_requests=running
+                    inp, max_total_tokens=full, running_cap=running
                 ),
                 frozen=frozen,
             )
