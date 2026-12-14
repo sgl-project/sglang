@@ -1,0 +1,192 @@
+From e41632be78f107603536ab6620c9bed590191fa4 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sun, 13 Dec 2026 23:50:44 -0500
+Subject: [PATCH] 0004 GC weight prefetch (small-M bit 5): L2-prefetch the
+ first routed task's weights during dispatch
+
+GC-MoE-style dispatch/compute overlap inside MegaMoE (route b of the gcmoe lane). With small-M bit 5
+(DG_MEGA_MOE_SMALL_M |= 32), the weight TMA warp, once it has issued its CTA's first routed task's
+pipeline stages, issues cp.async.bulk.prefetch.tensor L2 prefetches of that task's next weight and SFB
+k-blocks (budget DG_MEGA_MOE_GC_PREFETCH_UNITS x 8 KiB per CTA, default 40 = 320 KiB; flag bits 16-23),
+so HBM streams expert weights while the rows are still being dispatched. DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1
+(bit 24) applies it to every routed task. Loads, MMAs and their order are unchanged: output is bitwise the
+same as without the bit. Shuffled/interleaved weights and the shared expert are untouched. Bits 6-8 are
+reserved for the green-context lanes. Adds tma::prefetch_nd (mirror of copy_nd's atom loop).
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      | 15 +++++-
+ .../include/deep_gemm/common/tma_copy.cuh     | 18 +++++++
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 53 ++++++++++++++++++-
+ deep_gemm/mega/__init__.py                    |  7 ++-
+ 4 files changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 3e68066..5044f86 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -328,7 +328,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
+ }
+ 
+ // Small-M decode features of the FP8 x FP4 kernel (`kSmallMFlags`): `DG_MEGA_MOE_SMALL_M` bits 0 (concurrent
+-// combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger) and 4 (mailbox dispatch) for launches of
++// combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger), 4 (mailbox dispatch) and 5 (patch 0004:
++// GC weight prefetch; bits 6-8 reserved for the GC lanes) for launches of
+ // at most `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both
+ // variables are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do
+ // not fit). Bit 4 (a different cross-rank dispatch protocol: every rank must launch the same `num_tokens`) needs at
+@@ -372,7 +373,17 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                            const int& num_sms = 0) {
+     uint32_t flags = 0;
+     if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
+-        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & 23u;
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u);
++    // Patch 0004 bit 5 (GC weight prefetch): per-CTA L2 prefetch budget in 8 KiB units in flag bits 16-23
++    // (`DG_MEGA_MOE_GC_PREFETCH_UNITS`, 0 = the kernel default of 40 = 320 KiB) and every routed task instead of the
++    // first one (`DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1`, bit 24); read per call like the flags
++    if (flags & 32u) {
++        const int units = deep_jit::get_env<int>("DG_MEGA_MOE_GC_PREFETCH_UNITS", 0);
++        DG_HOST_ASSERT(units >= 0 and units <= 255);
++        flags |= static_cast<uint32_t>(units) << 16;
++        if (deep_jit::get_env<int>("DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS", 0))
++            flags |= 1u << 24;
++    }
+     if ((flags & 16u) and not is_mega_moe_mailbox_supported(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                                             num_tokens, hidden, num_topk, num_shared_experts,
+                                                             use_x_scales, num_sms, config))
+diff --git a/deep_gemm/include/deep_gemm/common/tma_copy.cuh b/deep_gemm/include/deep_gemm/common/tma_copy.cuh
+index 286bf64..97a1441 100644
+--- a/deep_gemm/include/deep_gemm/common/tma_copy.cuh
++++ b/deep_gemm/include/deep_gemm/common/tma_copy.cuh
+@@ -88,6 +88,24 @@ copy_nd(void const* desc_ptr, cutlass::arch::ClusterTransactionBarrier* barrier_
+     }
+ }
+ 
++// L2 prefetch (`cp.async.bulk.prefetch.tensor.<N>d.L2.global`) of the same atoms `copy_nd` would load at
++// `(inner_idx, outer_coords...)`; no shared memory, no barrier, no transaction bytes (patch 0004, GC weight prefetch)
++template <uint32_t BLOCK_INNER, uint32_t kSwizzleMode, typename dtype_t, uint32_t kNumDimensions, typename... coord_ts>
++CUTLASS_DEVICE void
++prefetch_nd(void const* desc_ptr, const uint32_t& inner_idx, const coord_ts&... outer_coords) {
++    DG_STATIC_ASSERT(sizeof...(coord_ts) + 1 == kNumDimensions, "Invalid coordinates");
++    using Ops = LoadOps<kNumDimensions>;
++    constexpr uint32_t kPackFactor = get_smem_pack_factor<dtype_t>();
++    constexpr uint32_t BLOCK_INNER_ATOM_STORAGE = get_inner_block_atom_size<BLOCK_INNER, kSwizzleMode, kPackFactor, dtype_t>();
++    constexpr uint32_t BLOCK_INNER_ATOM_LOGICAL = BLOCK_INNER_ATOM_STORAGE * kPackFactor;
++    DG_STATIC_ASSERT(BLOCK_INNER % BLOCK_INNER_ATOM_LOGICAL == 0, "TMA inner block must contain whole atoms");
++    #pragma unroll
++    for (uint32_t i = 0; i < BLOCK_INNER / BLOCK_INNER_ATOM_LOGICAL; ++ i) {
++        Ops::Load::PREFETCH::copy(desc_ptr, static_cast<int32_t>(inner_idx + i * BLOCK_INNER_ATOM_LOGICAL),
++                                  static_cast<int32_t>(outer_coords)...);
++    }
++}
++
+ template <uint32_t BLOCK_INNER, uint32_t BLOCK_OUTER,
+           uint32_t kSwizzleMode,
+           typename dtype_t, bool kIs3DTMA = false,
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 7e544b4..6f5602e 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -250,7 +250,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kEarlyPDLTrigger = (kSmallMFlags & 4u) != 0;
+     constexpr bool kPhaseTimers = (kSmallMFlags & 8u) != 0;
+     constexpr bool kMailboxDispatch = (kSmallMFlags & 16u) != 0;
+-    DG_STATIC_ASSERT(kSmallMFlags < 32, "Unknown small-M flags");
++    //  - bit 5 `kGCWeightPrefetch` (patch 0004, GC-MoE-style dispatch/compute overlap): as soon as the weight TMA warp
++    //    holds its CTA's first routed task (the expert counts are known, the rows may still be in flight), it issues
++    //    L2 prefetches (`cp.async.bulk.prefetch.tensor`) of that task's weight and SF k-blocks past the pipeline
++    //    stages, so HBM streams expert weights while the dispatch pushes and pulls the rows. Bits 16-23 of the flags
++    //    hold the per-CTA budget in 8 KiB units (0 = `kGCDefaultPrefetchUnits`); bit 24 applies it to every routed
++    //    task instead of the first one only. Loads, MMAs and their order are unchanged: the output is bitwise the same
++    //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit), bit 7 for gcmoe
++    constexpr bool kGCWeightPrefetch = (kSmallMFlags & 32u) != 0;
++    constexpr uint32_t kGCDefaultPrefetchUnits = 40;
++    constexpr uint32_t kGCPrefetchUnits = ((kSmallMFlags >> 16) & 0xffu) != 0 ? ((kSmallMFlags >> 16) & 0xffu) : kGCDefaultPrefetchUnits;
++    constexpr bool kGCPrefetchAllTasks = (kSmallMFlags & (1u << 24)) != 0;
++    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512 and (kSmallMFlags >> 25) == 0, "Unknown small-M flags");
++    DG_STATIC_ASSERT(kGCWeightPrefetch or (kSmallMFlags >> 16) == 0, "GC prefetch options without bit 5");
++    DG_STATIC_ASSERT((kSmallMFlags & (64u | 128u | 256u)) == 0, "Reserved small-M bits");
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+     constexpr uint32_t kCombineReadyArrivalIndex = 2;
+     constexpr uint32_t kOutputReadyArrivalIndex = 3;
+@@ -1468,6 +1481,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+         // GEMM TMA load warp for weights with SF
+         task_info_t task_info;
++        bool gc_is_first_routed_task = true;
+         while (scheduler.get_next_task(task_info)) {
+             const auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
+                                           task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights :
+@@ -1488,6 +1502,39 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
+             const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
+ 
++            // GC weight prefetch (bit 5): the k-blocks past the stages that this task's loop below cannot hold yet.
++            // Only the default routed layout (the Ergo / MegaMoE one); shuffled or interleaved weights and the shared
++            // expert are left alone
++            uint32_t gc_prefetch_end = 0;
++            if constexpr (kGCWeightPrefetch and not kUseShuffledWeights and not kUseInterleavedWeights) {
++                if (not task_info.is_shared() and (kGCPrefetchAllTasks or gc_is_first_routed_task)) {
++                    constexpr uint32_t kBytesPerKBlock = LOAD_BLOCK_N * WEIGHT_BLOCK_K_BYTES + BLOCK_N * 4;
++                    constexpr uint32_t kBudgetKBlocks = kGCPrefetchUnits * 8192u / kBytesPerKBlock > 0 ?
++                                                        kGCPrefetchUnits * 8192u / kBytesPerKBlock : 1u;
++                    gc_prefetch_end = num_k_blocks < kNumStages + kBudgetKBlocks ? num_k_blocks : kNumStages + kBudgetKBlocks;
++                    gc_is_first_routed_task = false;
++                }
++            }
++            const auto gc_prefetch = [&]() {
++                if constexpr (kGCWeightPrefetch and not kUseShuffledWeights and not kUseInterleavedWeights) {
++                    if (cute::elect_one_sync()) {
++                        for (uint32_t k = kNumStages; k < gc_prefetch_end; ++ k) {
++                            const uint32_t pk_idx = k * BLOCK_K_BYTES;
++                            const uint32_t psfb_k_idx = task_info.local_expert_idx * shape_sfb_k + k * (BLOCK_K / kSFChunkK);
++                            if constexpr (kPackedFP4Weights) {
++                                tma::prefetch_nd<BLOCK_K, kSwizzleK64Mode, cutlass::float_e2m1_t, 4>(
++                                    tensor_map_b_ptr, pk_idx, half_n_idx, half_idx, expert_idx);
++                            } else {
++                                tma::prefetch_nd<BLOCK_K_BYTES, kSwizzleBMode, b_dtype_t, 4>(
++                                    tensor_map_b_ptr, pk_idx, half_n_idx, half_idx, expert_idx);
++                            }
++                            tma::prefetch_nd<BLOCK_N, 0, uint32_t, 2>(tensor_map_sfb_ptr, n_block_idx * BLOCK_N, psfb_k_idx);
++                        }
++                    }
++                    __syncwarp();
++                }
++            };
++
+             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                 // Wait consumer release
+                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+@@ -1633,6 +1680,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     }
+                 }
+                 __syncwarp();
++
++                // GC weight prefetch: once this task's first stages are issued, stream the rest of its budget to L2
++                if (k_block_idx + 1 == kNumStages and gc_prefetch_end > kNumStages)
++                    gc_prefetch();
+             }
+         }
+     } else if (warp_idx == kNumDispatchWarps + 2) {
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index e1753b8..9f07331 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -26,7 +26,12 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #   mailbox_dispatch: at most 16 tokens per rank; each rank pushes its tokens into the destinations' mailboxes and the
+ #     routes are turned into lists locally (no count barrier, no remote pull). A different cross-rank protocol: every
+ #     rank must launch with the same number of tokens. Dropped where unsupported (see `is_mega_moe_mailbox_supported`)
+-SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16}
++#   gc_weight_prefetch (patch 0004, GC-MoE-style dispatch/compute overlap): the weight TMA warp L2-prefetches its first
++#     routed task's weight and SF k-blocks past the pipeline stages as soon as the task is known, while the rows are
++#     still being dispatched (bitwise the same output). `DG_MEGA_MOE_GC_PREFETCH_UNITS` (per-CTA budget in 8 KiB
++#     units, 0 = 40) and `DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1` (every routed task) tune it
++SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16,
++                    'gc_weight_prefetch': 32}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+ # `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
+ MEGA_MOE_PHASE_TIMER_SLOTS = (
+-- 
+2.34.1
+

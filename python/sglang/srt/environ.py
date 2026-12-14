@@ -2083,6 +2083,17 @@ class Envs:
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank (dg-0.2.9 README).
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
+    # GC-MoE-style MegaMoE mechanisms (gcmoe-vr lanes, default 0 = off): DeepGEMM
+    # small-M bits ORed into SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M (same row limit, same
+    # check against deep_gemm.mega.SMALL_M_FEATURES). 32 = gc_weight_prefetch
+    # (dg-0.2.9 patch 0004: the weight TMA warp L2-prefetches its first routed
+    # task's next weight k-blocks while the rows are still being dispatched; loads
+    # and MMAs unchanged, bitwise the same output). 64 / 256 reserved for the
+    # green-context split, 128 for gcmoe.
+    SGLANG_OPT_ERGO_GCMOE = EnvInt(0)
+    # Per-CTA L2 prefetch budget of bit 32 in 8 KiB units (1-255; 0 = DeepGEMM's
+    # default 40 = 320 KiB). Sets DG_MEGA_MOE_GC_PREFETCH_UNITS.
+    SGLANG_OPT_ERGO_GCMOE_PREFETCH_UNITS = EnvInt(0)
     # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
     # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
     # quant into the symmetric buffer) on a side stream forked at the MoE input,
