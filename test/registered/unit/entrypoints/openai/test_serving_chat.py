@@ -76,7 +76,6 @@ from sglang.srt.parser.template_detection import (
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
-    REQUEST_REASONING_END_TOKEN_IDS_KEY,
     REQUEST_REASONING_GATED_EBNF_KEY,
     get_request_answer_frame,
     get_request_reasoning_in_grammar,
