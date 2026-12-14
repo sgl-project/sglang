@@ -1113,7 +1113,10 @@ class PrefillBootstrapQueue:
                     continue
                 bootstrapped_reqs.append(req)
                 req.time_stats.set_wait_queue_entry_time()
-                req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
+                if not req.is_retracted:
+                    req.arrival_processed_tokens = (
+                        self.scheduler.processed_tokens_counter
+                    )
             else:
                 # A sender past the handshake while its request still waits here
                 # (a racing n>1 fan-out) fails that request, not the scheduler.

@@ -8,6 +8,7 @@ from collections import Counter
 from typing import TYPE_CHECKING, List, Optional, Set
 
 from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker
+from sglang.srt.observability.req_time_stats import initial_wait_queue_entry_time
 from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ class FcfsRanker(BaseRanker):
             waiting_queue.sort(
                 key=lambda x: (
                     x.priority * self.priority_sign,
-                    x.time_stats.wait_queue_entry_time,
+                    initial_wait_queue_entry_time(x.time_stats),
                 )
             )
 

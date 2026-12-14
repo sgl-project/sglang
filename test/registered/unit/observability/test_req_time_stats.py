@@ -290,6 +290,18 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         stats.set_forward_entry_time(self.T0 + 1.20)
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.2)
+        self.assertAlmostEqual(stats.first_wait_queue_entry_time, self.T0 + 1.00)
+
+    def test_retracted_request_preserves_first_wait_queue_entry_time(self):
+        stats = self._stats()
+        stats.set_wait_queue_entry_time(self.T0 + 0.00)
+        stats.set_forward_entry_time(self.T0 + 0.10)
+        stats.set_wait_queue_entry_time(self.T0 + 1.00)
+
+        self.assertAlmostEqual(stats.first_wait_queue_entry_time, self.T0 + 0.00)
+        self.assertAlmostEqual(stats.wait_queue_entry_time, self.T0 + 1.00)
+        stats.set_forward_entry_time(self.T0 + 1.50)
+        self.assertAlmostEqual(stats.get_queueing_time(), 0.6)
 
 
 class TestStorageAdmissionWait(CustomTestCase):

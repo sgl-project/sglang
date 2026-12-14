@@ -595,5 +595,163 @@ class TestLpmWithPriority(_ServerArgsTestCase):
                     self.assertIs(req.last_node, last_node, req.rid)
 
 
+class TestRetractPreservesAgingCredit(_ServerArgsTestCase):
+    def _make_enqueue_host(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+        )
+
+        host = Scheduler.__new__(Scheduler)
+        host.waiting_queue = IndexedReqList(ListKind.WAITING)
+        host.processed_tokens_counter = 0
+        host.uocr_runtime = None
+        host.max_queued_requests = None
+        host.enable_priority_scheduling = False
+        host.abort_on_priority_when_disabled = False
+        host.invariant_checker = SimpleNamespace(expect_output=lambda _r: None)
+        host._flush_linker_ingress_batch = lambda: None
+        host._uses_pp_linker_boundary = lambda: False
+        host._prefetch_kvcache = lambda _r: None
+        return host
+
+    def test_retracted_request_keeps_token_and_wall_arrival_across_policies(self):
+        from sglang.srt.managers.schedule_policies.rankers.cache_agnostic import (
+            FcfsRanker,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.uniboost import (
+            UniBoostRanker,
+        )
+
+        host = self._make_enqueue_host()
+        retracted = _make_req("retracted", "", list(range(1000)), priority=1)
+        fresh = _make_req("fresh", "", list(range(2000, 2900)), priority=1)
+        for req in (retracted, fresh):
+            req.num_matched_prefix_tokens = 0
+
+        with patch(
+            "sglang.srt.observability.req_time_stats.time.perf_counter",
+            side_effect=[10.0, 20.0, 30.0],
+        ):
+            host.processed_tokens_counter = 0
+            host._add_request_to_queue(retracted, is_retracted=False)
+
+            # Admitted, then newer request arrives after enough tokens for
+            # token-based aging to outweigh the 100-token work difference.
+            host.waiting_queue._leave([retracted])
+            retracted._list = None
+            host.processed_tokens_counter = 15_000
+            host._add_request_to_queue(fresh, is_retracted=False)
+
+            # Retracted back to waiting queue at processed_tokens=20_000, t=30.0.
+            host.processed_tokens_counter = 20_000
+            host._add_request_to_queue(retracted, is_retracted=True)
+
+        self.assertEqual(retracted.arrival_processed_tokens, 0)
+        self.assertAlmostEqual(retracted.time_stats.first_wait_queue_entry_time, 10.0)
+        self.assertAlmostEqual(retracted.time_stats.wait_queue_entry_time, 30.0)
+
+        tree_cache = RadixCache.create_simulated()
+        with self.subTest("hrrn"):
+            q = [fresh, retracted]
+            HrrnRanker().sort(q, set(), processed_tokens=20_000)
+            self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+        with self.subTest("shortest-prefill-first with aging"):
+            q = [fresh, retracted]
+            ShortestPrefillFirstRanker(tree_cache, aging_factor=1.0).sort(
+                q, set(), processed_tokens=20_000
+            )
+            self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+        with self.subTest("uniboost wall-clock and rank-invariant"):
+            for rank_invariant in (False, True):
+                q = [fresh, retracted]
+                UniBoostRanker(
+                    tree_cache,
+                    gamma=1.0,
+                    gamma_ada=None,
+                    rank_invariant=rank_invariant,
+                ).sort(q, set(), processed_tokens=20_000)
+                self.assertEqual(
+                    [r.rid for r in q],
+                    ["retracted", "fresh"],
+                    f"rank_invariant={rank_invariant}",
+                )
+        with self.subTest("fcfs with equal priority"):
+            q = [fresh, retracted]
+            FcfsRanker(priority_sign=-1).sort(q, set())
+            self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+
+    def test_bare_requeue_after_reset_for_retract_preserves_aging_across_policies(self):
+        """Priority preemption and retract_all call req.reset_for_retract()
+        followed by bare _add_request_to_queue(req) (default is_retracted=False);
+        both arrival_processed_tokens and first_wait_queue_entry_time must stay
+        intact so single-rank and rank-invariant policies agree."""
+        from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.uniboost import (
+            UniBoostRanker,
+        )
+
+        host = self._make_enqueue_host()
+        retracted = _make_req("retracted", "", list(range(1000)), priority=1)
+        fresh = _make_req("fresh", "", list(range(2000, 2900)), priority=1)
+        for req in (retracted, fresh):
+            req.num_matched_prefix_tokens = 0
+
+        with patch(
+            "sglang.srt.observability.req_time_stats.time.perf_counter",
+            side_effect=[10.0, 20.0, 30.0],
+        ):
+            host.processed_tokens_counter = 0
+            host._add_request_to_queue(retracted)
+
+            host.waiting_queue._leave([retracted])
+            retracted._list = None
+            host.processed_tokens_counter = 15_000
+            host._add_request_to_queue(fresh)
+
+            # Simulate priority preemption / retract_all bare requeue path.
+            retracted.reset_for_retract()
+            self.assertTrue(retracted.is_retracted)
+            host.processed_tokens_counter = 20_000
+            host._add_request_to_queue(retracted)
+
+        self.assertEqual(retracted.arrival_processed_tokens, 0)
+        self.assertAlmostEqual(retracted.time_stats.first_wait_queue_entry_time, 10.0)
+        self.assertAlmostEqual(retracted.time_stats.wait_queue_entry_time, 30.0)
+
+        tree_cache = RadixCache.create_simulated()
+        for rank_invariant in (True, False):
+            with self.subTest(policy="uniboost", rank_invariant=rank_invariant):
+                q = [fresh, retracted]
+                UniBoostRanker(
+                    tree_cache,
+                    gamma=1.0,
+                    gamma_ada=None,
+                    rank_invariant=rank_invariant,
+                    priority_sign=1,
+                ).sort(q, set(), processed_tokens=20_000)
+                self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+        with self.subTest(policy="hrrn"):
+            q = [fresh, retracted]
+            HrrnRanker().sort(q, set(), processed_tokens=20_000)
+            self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+        with self.subTest(policy="shortest-prefill-first"):
+            q = [fresh, retracted]
+            ShortestPrefillFirstRanker(tree_cache, aging_factor=1.0).sort(
+                q, set(), processed_tokens=20_000
+            )
+            self.assertEqual([r.rid for r in q], ["retracted", "fresh"])
+
+
 if __name__ == "__main__":
     unittest.main()

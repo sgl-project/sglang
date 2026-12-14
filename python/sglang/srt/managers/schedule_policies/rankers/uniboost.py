@@ -12,6 +12,7 @@ from sglang.srt.managers.schedule_policies.rankers.base import (
     HeadWindowMatch,
     prefill_work,
 )
+from sglang.srt.observability.req_time_stats import initial_wait_queue_entry_time
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -81,7 +82,7 @@ class UniBoostRanker(BaseRanker):
             # Processed prefill tokens advance identically on every rank.
             arrival = self.alpha_s_per_token * r.arrival_processed_tokens
         else:
-            arrival = r.time_stats.wait_queue_entry_time
+            arrival = initial_wait_queue_entry_time(r.time_stats)
         gamma = self._current_gamma()
         # A resumed chunk may have no work left; b(0) is unbounded.
         gamma_w = gamma * self.alpha_s_per_token * max(work, 1)

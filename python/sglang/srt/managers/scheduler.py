@@ -423,6 +423,7 @@ from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
+    initial_wait_queue_entry_time,
     set_schedule_time_batch,
     set_time_batch,
 )
@@ -4596,7 +4597,8 @@ class Scheduler(
             ):
                 return
             req.time_stats.set_wait_queue_entry_time()
-            req.arrival_processed_tokens = self.processed_tokens_counter
+            if not (is_retracted or req.is_retracted):
+                req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -4690,7 +4692,7 @@ class Scheduler(
             direction = 1 if self.schedule_low_priority_values_first else -1
             key_fn = lambda req: (
                 direction * req.priority,
-                req.time_stats.wait_queue_entry_time,
+                initial_wait_queue_entry_time(req.time_stats),
             )
             candidate_req = max(self.waiting_queue, key=key_fn)
             abort_existing_req = (

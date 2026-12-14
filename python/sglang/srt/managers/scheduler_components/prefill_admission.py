@@ -71,7 +71,10 @@ from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingReques
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
-from sglang.srt.observability.req_time_stats import RequestStage
+from sglang.srt.observability.req_time_stats import (
+    RequestStage,
+    initial_wait_queue_entry_time,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -1729,7 +1732,7 @@ class PrefillAdder:
             valid_running_reqs,
             key=lambda x: (
                 x.priority * (-priority_sign),
-                -x.time_stats.wait_queue_entry_time,
+                -initial_wait_queue_entry_time(x.time_stats),
             ),
         )
 
