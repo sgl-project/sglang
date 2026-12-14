@@ -328,6 +328,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             latencies, wait = self._merge_gen_token_latencies(p_stat, d_stat)
             # The prefill pass owns arrival, queueing and cache-hit accounting.
             stat = RequestStats(**p_stat)
+            stat.output_length = d_stat.get("output_length", stat.output_length)
             stat.gen_token_latencies = latencies
             stat.last_event_time = stat.created_time + sum(latencies)
             stat.decode_first_token_wait = wait

@@ -3,7 +3,7 @@
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -269,6 +269,8 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
         self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
+        self.assertEqual(cut.num_correct_drafts.tolist(), [2, 0, 2])
+        self.assertEqual(cut.cap_trim_lens.tolist(), [1, 0, 0])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),
             accept=cut,
@@ -276,6 +278,19 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             bs=3,
         )
         self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
+        estimator = Mock()
+        features = torch.zeros(3, 1)
+        DSparkWorkerV2._observe_acceptance(
+            SimpleNamespace(_acceptance_estimator=estimator, gamma=3),
+            features=features,
+            accept=cut,
+            layout=None,
+        )
+        estimator.observe.assert_called_once()
+        observed = estimator.observe.call_args.kwargs
+        self.assertIs(observed["features"], features)
+        self.assertEqual(observed["num_correct_drafts"].tolist(), [3, 0, 2])
+        self.assertEqual(observed["num_graded_drafts"].tolist(), [3, 3, 3])
 
     def test_first_row_only_tree_returns_a_new_accept_and_leaves_the_input(self):
         accept = TreeAccept(
