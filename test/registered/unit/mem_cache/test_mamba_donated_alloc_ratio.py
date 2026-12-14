@@ -1101,6 +1101,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             )
 
             lm_cache = LMCacheUnifiedRadixCache.__new__(LMCacheUnifiedRadixCache)
+            lm_cache._mamba_component = None
             lm_cache._publish_external_loaded_prefix = lambda _r, token_ids_len: (
                 lm_seen.append(token_ids_len)
             )
