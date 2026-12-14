@@ -2432,6 +2432,34 @@ def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None
             module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
 
 
+def without_logits_layout(output: Any) -> Any:
+    # A persisted graph's output holds tensors; restore_deferred_logits_layout rebuilds it.
+    if (
+        isinstance(output, LogitsProcessorOutput)
+        and output.next_token_logits_layout is not None
+    ):
+        return dataclasses.replace(output, next_token_logits_layout=None)
+    return output
+
+
+def restore_deferred_logits_layout(*, model: nn.Module, output: Any) -> Any:
+    """The layout of a deferred vocab shard follows from the configuration alone,
+    so a captured or restored graph output gets it from its processor."""
+    if (
+        not isinstance(output, LogitsProcessorOutput)
+        or output.next_token_logits is None
+        or output.beam_normalizer is not None
+    ):
+        return output
+    logits = output.next_token_logits
+    for module in model.modules():
+        if isinstance(module, LogitsProcessor) and module.is_deferred_shard(logits):
+            return dataclasses.replace(
+                output, next_token_logits_layout=module._deferred_vocab_layout(logits)
+            )
+    return output
+
+
 def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
     """Returns how many LogitsProcessors got their state;
     logits dtype is known only at forward, so ``dtype`` is the model (lm_head) dtype."""

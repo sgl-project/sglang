@@ -9,6 +9,8 @@ from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
     LogitsProcessorOutput,
+    restore_deferred_logits_layout,
+    without_logits_layout,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -126,6 +128,40 @@ class TestLogitsLayout(CustomTestCase):
             m2.assert_called_once()
             self.assertIs(out_full.next_token_logits, full)
             self.assertIsNone(out_full.next_token_logits_layout)
+
+    def test_persisted_graph_output_gets_its_deferred_layout_back(self):
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+            lp.defer_verify_gather = True
+            lp.valid_vocab_size = 14
+            model = torch.nn.Module()
+            model.logits_processor = lp
+            layout = LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=8, valid=6, vocab_size=16),
+                softcap=None,
+                valid_vocab_size=14,
+            )
+            shard = torch.ones((2, 8), dtype=torch.bfloat16)
+            captured = LogitsProcessorOutput(
+                next_token_logits=shard, next_token_logits_layout=layout
+            )
+            stored = without_logits_layout(captured)
+            self.assertIs(stored.next_token_logits, shard)
+            self.assertIsNone(stored.next_token_logits_layout)
+
+            fake_tp = SimpleNamespace(rank_in_group=1, world_size=2)
+            with mock.patch(
+                "sglang.srt.layers.logits_processor.get_parallel",
+                return_value=SimpleNamespace(tp_group=fake_tp),
+            ):
+                restored = restore_deferred_logits_layout(model=model, output=stored)
+                full = LogitsProcessorOutput(next_token_logits=torch.ones((2, 16)))
+                kept = restore_deferred_logits_layout(model=model, output=full)
+            self.assertIs(restored.next_token_logits, shard)
+            self.assertEqual(restored.next_token_logits_layout, layout)
+            self.assertIsNone(kept.next_token_logits_layout)
 
     def test_deferred_gather_and_local_argmax_respect_valid_vocab_size(self):
         with published_topology():
