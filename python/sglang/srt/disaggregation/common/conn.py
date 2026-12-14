@@ -193,19 +193,21 @@ class _RebootstrapHTTPAdapter(requests.adapters.HTTPAdapter):
         super().__init__(*args, **kwargs)
 
     def _configure_pool_manager(self, manager):
-        base_pool_cls = manager.pool_classes_by_scheme["http"]
-        # requests caches proxy managers, so a manager may already carry the
-        # partial installed by an earlier call.
-        if isinstance(base_pool_cls, partial):
-            base_pool_cls = base_pool_cls.func
-        # Copy the scheme map rather than mutating urllib3's global default.
-        manager.pool_classes_by_scheme = {
-            **manager.pool_classes_by_scheme,
-            "http": partial(
+        # Wrap every scheme: the prefill URL is http-only, but ProxyManager
+        # keys the pool by the proxy's own scheme, so an https:// forward
+        # proxy dials through the manager's https pool.
+        scheme_map = {}
+        for scheme, base_pool_cls in manager.pool_classes_by_scheme.items():
+            # requests caches proxy managers, so a manager may already carry
+            # the partial installed by an earlier call.
+            if isinstance(base_pool_cls, partial):
+                base_pool_cls = base_pool_cls.func
+            scheme_map[scheme] = partial(
                 _rebootstrap_pool_cls(base_pool_cls),
                 connected_timeout=self.connected_timeout,
-            ),
-        }
+            )
+        # Replace the scheme map rather than mutating urllib3's global default.
+        manager.pool_classes_by_scheme = scheme_map
 
     def init_poolmanager(self, *args, **kwargs):
         super().init_poolmanager(*args, **kwargs)

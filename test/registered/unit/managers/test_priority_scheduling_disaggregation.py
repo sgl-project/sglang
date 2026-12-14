@@ -961,6 +961,36 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         self.assertIsInstance(pool, _RebootstrapHTTPConnectionPool)
         self.assertEqual(pool.connected_timeout, mgr.waiting_timeout)
 
+    def test_https_proxy_pool_restores_write_timeout(self):
+        # With HTTP_PROXY=https://proxy:8443, ProxyManager keys the pool by
+        # the proxy's own scheme, so the http destination dials through the
+        # manager's https pool. That pool must carry the write-timeout restore
+        # too, or prefix uploads fall back to the 5 s connect budget.
+        from urllib3.connectionpool import HTTPSConnectionPool
+
+        from sglang.srt.disaggregation.common.conn import (
+            _RebootstrapConnectionMixin,
+            _RebootstrapConnectionPoolMixin,
+        )
+
+        mgr = self._new_manager()
+        session = mgr._get_prefill_recompute_session()
+        self.addCleanup(session.close)
+        adapter = session.get_adapter("http://prefill/generate")
+
+        manager = adapter.proxy_manager_for("https://proxy:8443")
+        pool = manager.connection_from_host("prefill", 80, scheme="http")
+        self.addCleanup(pool.close)
+
+        self.assertIsInstance(pool, HTTPSConnectionPool)
+        self.assertIsInstance(pool, _RebootstrapConnectionPoolMixin)
+        self.assertEqual(pool.connected_timeout, mgr.waiting_timeout)
+        self.assertEqual((pool.host, pool.port), ("proxy", 8443))
+
+        connection = pool._new_conn()
+        self.assertIsInstance(connection, _RebootstrapConnectionMixin)
+        self.assertEqual(connection.connected_timeout, mgr.waiting_timeout)
+
     def test_socks_proxy_keeps_its_connection_class(self):
         # With ALL_PROXY=socks5h://..., requests routes through urllib3's
         # SOCKSProxyManager, whose connections take ``_socks_options`` and dial
