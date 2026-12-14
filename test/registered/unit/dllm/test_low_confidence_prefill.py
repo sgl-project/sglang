@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.mixin.req import DllmReqPhase
-from sglang.srt.managers.schedule_batch import Req as ScheduleReq
+from sglang.srt.managers.req import Req as ScheduleReq
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,7 +15,6 @@ class Req:
     def __init__(
         self, ids, *, prefill=True, prefix=0, incomplete=False, state=None, end=None
     ):
-        self.ids = array("q", ids)
         self.prefix_len = prefix
         self.origin_input_ids = array("q", ids)
         self.extend_end = len(ids) if end is None else end
@@ -26,8 +25,8 @@ class Req:
     def is_dllm_prefill(self):
         return self.prefill
 
-    def get_fill_ids(self):
-        return self.ids
+    def get_extend_ids(self):
+        return self.origin_input_ids[self.prefix_len : self.extend_end]
 
 
 class TestPrefillTokens(CustomTestCase):
@@ -49,14 +48,16 @@ class TestPrefillTokens(CustomTestCase):
             self.check(Req([4, 5, 6, 7]), Req([8, 9, 10, 11])),
             [[4, 5, 6, 7], [8, 9, 10, 11]],
         )
-        self.assertEqual(self.check(Req([0, 4, 5, 6, 7], prefix=1)), [[4, 5, 6, 7]])
+        self.assertEqual(
+            self.check(Req([99, 4, 5, 6, 7, 99], prefix=1, end=5)), [[4, 5, 6, 7]]
+        )
 
     def test_real_request_fields(self):
         req = ScheduleReq.__new__(ScheduleReq)
-        req.origin_input_ids = array("q", [0, 4, 5, 6, 7])
-        req.full_untruncated_fill_ids = req.origin_input_ids
-        req.prefix_len = 1
-        req.extend_end = 5
+        req.origin_input_ids = array("q", range(12))
+        req.full_untruncated_fill_ids = req.origin_input_ids + array("q", [99] * 4)
+        req.prefix_len = 4
+        req.extend_end = 8
         req.dllm_phase = DllmReqPhase.STAGING_PREFILL
         req.dllm_incomplete_ids = array("q")
         req.dllm_algo_state = None
