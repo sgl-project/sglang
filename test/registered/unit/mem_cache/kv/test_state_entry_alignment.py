@@ -3,6 +3,7 @@
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
@@ -22,14 +23,16 @@ from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of, setup_allocator_context
+from sglang.test.unified_allocator_fixtures import (
+    arena_of,
+    draft_part,
+    setup_allocator_context,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -126,14 +129,15 @@ class TestStateEntryAlignment(CustomTestCase):
             (torch.float32, torch.bfloat16),
         ):
             with self.subTest(target=target_dtype, draft=draft_dtype):
-                draft = DraftStateRegion(
-                    lane_num=3,
-                    state=DraftStateGeometry(
+                draft = draft_part(
+                    StateGeometry(
                         conv_state_shapes=((1, 3),),
                         conv_dtype=torch.bfloat16,
                         temporal_state_shape=(3,),
                         temporal_dtype=draft_dtype,
                     ),
+                    lanes=3,
+                    host="mamba",
                 )
                 spec = MambaSubPoolSpec(
                     name="mamba",
@@ -146,7 +150,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     extra_parts=(
                         TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
                     ),
-                    draft_region=draft,
+                    draft_part=draft,
                 )
                 full = replay_plan().owner().spec
                 arena = arena_of(
@@ -154,9 +158,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     sub_pool_specs=[full, spec],
                     device="cpu",
                     enable_memory_saver=False,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"mamba": [3]}, regions={"mamba": draft}
-                    ),
+                    fused_draft=FusedDraftPlacement.from_parts({"mamba": draft}),
                 )
                 target_conv, target = spec.views(arena)
                 draft_conv, drafted = spec.draft_views(arena)
@@ -265,28 +267,37 @@ class TestStateEntryAlignment(CustomTestCase):
         granule = ADDRESS_GRANULE_BYTES
 
         def on_granule(view, base):
-            offset = view.data_ptr() - base.data_ptr()
+            # Granules count from the storage's first byte, not from address 0.
+            self.assertEqual(view.untyped_storage().data_ptr(), base.data_ptr())
+            offset = view.storage_offset() * view.element_size()
             self.assertEqual(offset % granule, 0)
             for stride in view.stride()[:2]:
                 self.assertEqual(stride * view.element_size() % granule, 0)
 
         def backing(entry_bytes, rows):
-            raw = torch.zeros(granule + rows * entry_bytes, dtype=torch.uint8)
-            base = raw[(-raw.data_ptr()) % granule :]
-            return SimpleNamespace(raw=base, extent_entries=lambda name: rows)
+            # A storage that starts 64 bytes past a granule boundary: physically
+            # aligned for every consumer, but not to the granule.
+            n = rows * entry_bytes
+            host = np.zeros(n + 2 * granule, dtype=np.uint8)
+            start = (64 - host.ctypes.data) % granule
+            raw = torch.from_numpy(host[start : start + n])
+            self.assertEqual(raw.data_ptr() % granule, 64)
+            self.assertEqual(raw.storage_offset(), 0)
+            return SimpleNamespace(raw=raw, extent_entries=lambda name: rows)
 
         for target_dtype, draft_dtype in (
             (torch.bfloat16, torch.float32),
             (torch.float32, torch.bfloat16),
         ):
-            draft = DraftStateRegion(
-                lane_num=3,
-                state=DraftStateGeometry(
+            draft = draft_part(
+                StateGeometry(
                     conv_state_shapes=((1, 3),),
                     conv_dtype=torch.bfloat16,
                     temporal_state_shape=(3,),
                     temporal_dtype=draft_dtype,
                 ),
+                lanes=3,
+                host="mamba",
             )
             common = dict(
                 name="mamba",
@@ -311,7 +322,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     MambaSubPoolSpec(
                         **common,
                         extra_parts=(cursor,),
-                        draft_region=draft,
+                        draft_part=draft,
                         address_granule=granule,
                     ),
                 ),
@@ -322,7 +333,7 @@ class TestStateEntryAlignment(CustomTestCase):
                         **{
                             **common,
                             "extra_parts": spec.extra_parts,
-                            "draft_region": spec.draft_region,
+                            "draft_part": spec.draft_part,
                         }
                     )
                     self.assertLess(unaligned.entry_bytes(), granule)
@@ -330,7 +341,7 @@ class TestStateEntryAlignment(CustomTestCase):
                     arena = backing(spec.entry_bytes(), 4)
                     _, target = spec.views(arena)
                     on_granule(target, arena.raw)
-                    if spec.draft_region is not None:
+                    if spec.draft_part is not None:
                         _, drafted = spec.draft_views(arena)
                         on_granule(drafted, arena.raw)
                         self.assertGreater(drafted.data_ptr(), target.data_ptr())
@@ -357,7 +368,8 @@ class TestStateEntryAlignment(CustomTestCase):
                     name="ssm", shape=(4, *state), dtype=torch.float32, layer_ids=(0, 1)
                 ),
             ),
-            row_alignments=(("ssm", granule),),
+            row_alignments=(("ssm", 32),),
+            offset_alignments=(("ssm", granule),),
         )
         self.assertEqual(spec.entry_bytes() % granule, 0)
         arena = backing(spec.entry_bytes(), 3)
@@ -365,6 +377,10 @@ class TestStateEntryAlignment(CustomTestCase):
         for layer in range(2):
             on_granule(ssm[layer], arena.raw)
         self.assertEqual(ssm.stride(0) * ssm.element_size() % granule, 0)
+        # A backing whose address breaks a physical row alignment is refused.
+        misaligned = SimpleNamespace(raw=arena.raw[16:], extent_entries=lambda name: 1)
+        with self.assertRaisesRegex(ValueError, "row alignment"):
+            spec.part_views(misaligned)
 
 
 if __name__ == "__main__":
