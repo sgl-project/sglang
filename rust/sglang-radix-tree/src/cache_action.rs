@@ -73,7 +73,9 @@ pub struct FreeDeviceKVFullOnly {
 
 /// Update cache-side write bookkeeping after a node split:
 ///
-///     parent -> node    =>    parent -> new_node -> new_child
+/// ```text
+/// parent -> node    =>    parent -> new_node -> new_child
+/// ```
 ///
 /// old_node_id (the pre-split node) is replaced by new_node_id + new_child_node_id.
 #[derive(Debug)]
