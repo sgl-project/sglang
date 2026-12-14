@@ -421,8 +421,7 @@ class BoundRMSNormNoWeight(RMSNormNoWeight):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        eps = self.eps if self.eps is not None else torch.finfo(x.dtype).eps
-        return self._forward_method(x, eps)
+        return self._forward_method(x, self.eps)
 
 
 # Copied and adapted from sglang
