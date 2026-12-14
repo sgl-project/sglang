@@ -16,6 +16,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
+    MiniMaxM3DecoderLayer,
     MiniMaxM3Model,
 )
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
@@ -25,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 ARCH = ["MiniMaxM3SparseForConditionalGeneration"]
 NVFP4 = SimpleNamespace(
@@ -219,6 +220,14 @@ class TestMiniMaxM31Forward(CustomTestCase):
         torch.testing.assert_close(output, torch.full((1, 2), 113.0))
         self.assertEqual(len(captured), 2)
 
+    def test_binding_next_layer_keeps_parameter_names(self):
+        """Binding a layer to the next layer's norm and attention must not register
+        them as its submodules; that renames their parameters and the loader skips them."""
+        layer = object.__new__(MiniMaxM3DecoderLayer)
+        nn.Module.__init__(layer)
+        layer.bind_next_for_mega_moe(nn.LayerNorm(2), nn.Linear(2, 2))
+        self.assertEqual(list(layer.named_parameters()), [])
+
     def test_router_quant_overlap_passes_pre_quant_with_ready_event(self):
         from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
 
@@ -391,7 +400,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.page_size = obj.idx_head_dim = 128
         obj.req_to_token = torch.arange(1024).reshape(2, 512)
         obj._msa_v1_attention_workspace = None
-        obj._msa_v1_qmul4_available = True
+        obj._msa_v1_q8kv4_decode_available = True
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
@@ -454,7 +463,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.page_size = obj.idx_head_dim = 128
         obj.req_to_token = None
         obj._msa_v1_attention_workspace = None
-        obj._msa_v1_qmul4_available = True
+        obj._msa_v1_q8kv4_decode_available = True
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None

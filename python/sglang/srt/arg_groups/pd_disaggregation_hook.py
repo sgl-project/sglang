@@ -103,6 +103,16 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 f"{cfg.disaggregation_transfer_backend!r}."
             )
 
+    if cfg.disaggregation_decode_radix_cache_prompt_only and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        raise ValueError(
+            "--disaggregation-decode-radix-cache-prompt-only requires "
+            "--disaggregation-mode decode and "
+            "--disaggregation-decode-enable-radix-cache"
+        )
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
             if cfg.enable_hisparse:

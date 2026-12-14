@@ -1380,6 +1380,9 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             pre_permute_deepep_ll_to_deep_gemm,
         )
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.deepep import (
+            DeepEPLLDispatchOutput,
+        )
 
         ids = torch.tensor([[1, 0]], dtype=torch.int32)
         weights = torch.tensor([[0.25, 0.75]])
@@ -1393,7 +1396,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             scale = None if scale_width is None else torch.empty((2, 3, scale_width))
             state = {}
             payload = pre_permute_deepep_ll_to_deep_gemm(
-                (x, scale, ids, weights, counts, 1),
+                DeepEPLLDispatchOutput(x, scale, ids, weights, counts, 1),
                 None,
                 MoeRunnerConfig(top_k=2),
                 state,

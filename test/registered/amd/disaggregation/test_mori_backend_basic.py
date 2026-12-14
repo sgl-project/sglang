@@ -6,9 +6,11 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
+from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
 from sglang.srt.disaggregation.mori.buffers import BufferKeys
+from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -41,12 +43,12 @@ class TestMoriDCP(unittest.TestCase):
             b"",
             b"8",
             b"3",
-            mori_conn.pack_int_lists([[17, 23]], "I"),
+            pack_int_lists([[17, 23]], "I"),
             struct.pack("<3I", 11, 17, 23),
         ]
 
-        with patch.object(mori_conn, "EngineDesc", _EngineDesc):
-            info = mori_conn.KVArgsRegisterInfo.from_zmq(payload)
+        with patch.object(mori_legacy, "EngineDesc", _EngineDesc):
+            info = mori_legacy.parse_register(payload)
 
         self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (8, 3))
         self.assertEqual(info.dst_state_layer_ids, [[17, 23]])
@@ -121,7 +123,8 @@ class TestMoriDCP(unittest.TestCase):
         info = mori_conn.KVArgsRegisterInfo(
             endpoint="127.0.0.1",
             dst_port=1,
-            engine_desc=SimpleNamespace(key="peer"),
+            engine_key="peer",
+            engine_desc=b"",
             dst_kv_mem_descs=[],
             dst_aux_mem_descs=[],
             dst_state_mem_descs=[],

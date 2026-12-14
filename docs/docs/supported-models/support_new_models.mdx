@@ -61,7 +61,7 @@ should give the same text output and very similar prefill logits:
   ```
 - Get the SGLang output:
   ```bash Command
-  python3 -m sglang.benchmark.one_batch --correct --model [new model]
+  python3 -m sglang.benchmark.model_batch --correct --model [new model]
   ```
 
 ### Add the Model to the Test Suite

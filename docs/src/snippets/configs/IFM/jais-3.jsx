@@ -12,7 +12,7 @@ export const config = {
 
   supportedHardware: ["h100", "xeon"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   runModes: ["python"],
 
@@ -59,7 +59,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}} \\
   --model {{MODEL_NAME}} --served-model-name {{MODEL_NAME}} \\
@@ -95,7 +95,6 @@ sgl-eval run gsm8k \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     // CP is unsupported/unvalidated for the xLLM path. DP-attention and
     // alternate MoE backends are also intentionally omitted until validated.
     attention: {

@@ -98,6 +98,7 @@ pub mod test_support {
             CoreConfig {
                 response_capacity: 1,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -175,6 +176,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),
@@ -193,6 +195,7 @@ mod tests {
             server_args,
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         let (started_tx, started) = flume::unbounded();

@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.device import tensor_from_pointer as tensor_from_pointer
 
 logger = logging.getLogger(__name__)
 
@@ -67,22 +68,6 @@ def check_drv(result_tuple, label):
     if err != drv.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"{label}: {err}")
     return result_tuple[1] if len(result_tuple) > 1 else None
-
-
-def tensor_from_pointer(
-    pointer: int,
-    nbytes: int,
-    *,
-    shape=None,
-    dtype: torch.dtype = torch.uint8,
-    device_id: int,
-) -> torch.Tensor:
-    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
-    device = torch.device("cuda", device_id)
-    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
-    if shape is None:
-        shape = (nbytes,)
-    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
 
 
 def is_vmm_pointer(ptr: int) -> bool:

@@ -3,7 +3,7 @@ in the launch that binds the pages to their virtual ids.
 
 The pool is viewed as int64 words (MHA and MLA page envelopes are
 8-byte-aligned), one wide element per lane; grid = (num_pages, page word
-blocks).
+blocks), grid Y capped and strided over.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.copy_pages import page_blocks, page_grid
+
 
 @triton.jit
 def _zero_pages_kernel(
@@ -23,11 +25,12 @@ def _zero_pages_kernel(
     BLOCK: tl.constexpr,
 ):
     m = tl.program_id(0)
-    blk = tl.program_id(1)
     pg = tl.load(pages_ptr + m).to(tl.int64)
-    offs = blk * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < page_words
-    tl.store(buf_ptr + pg * page_words + offs, 0, mask=mask)
+    for blk in range(
+        tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
+    ):
+        offs = blk * BLOCK + tl.arange(0, BLOCK)
+        tl.store(buf_ptr + pg * page_words + offs, 0, mask=offs < page_words)
 
 
 _BLOCK = 2048
@@ -50,8 +53,9 @@ def zero_pages(
     assert page_bytes % 8 == 0, f"page_bytes {page_bytes} not int64-aligned"
     page_words = page_bytes // 8
     words = raw[: num_pages * page_bytes].view(torch.int64)
-    grid = (m, triton.cdiv(page_words, _BLOCK))
-    _zero_pages_kernel[grid](words, pages.to(torch.int64), page_words, BLOCK=_BLOCK)
+    _zero_pages_kernel[page_grid(m, page_words, _BLOCK)](
+        words, pages.to(torch.int64), page_words, BLOCK=_BLOCK
+    )
 
 
 # Page-id slices start at any element offset and the frontier start moves with
@@ -73,19 +77,21 @@ def _bind_zero_pages_kernel(
     BLOCK: tl.constexpr,
 ):
     m = tl.program_id(0)
-    blk = tl.program_id(1)
     if HAS_PAGES:
         pg = tl.load(pages_ptr + m).to(tl.int64)
     else:
         pg = start_page.to(tl.int64) + m
-    if blk == 0:
+    if tl.program_id(1) == 0:
         v = tl.load(virtual_ptr + m).to(tl.int64)
         tl.store(v2p_ptr + v, pg)
         tl.store(p2v_ptr + pg, v)
         if not HAS_PAGES:
             tl.store(out_ptr + m, pg)
-    offs = blk * BLOCK + tl.arange(0, BLOCK)
-    tl.store(buf_ptr + pg * page_words + offs, 0, mask=offs < page_words)
+    for blk in range(
+        tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
+    ):
+        offs = blk * BLOCK + tl.arange(0, BLOCK)
+        tl.store(buf_ptr + pg * page_words + offs, 0, mask=offs < page_words)
 
 
 def bind_zero_pages(
@@ -124,7 +130,7 @@ def bind_zero_pages(
     page_words = page_bytes // 8
     words = raw[: num_pages * page_bytes].view(torch.int64)
     out = torch.empty(m, dtype=torch.int64, device=device) if pages is None else pages
-    _bind_zero_pages_kernel[(m, triton.cdiv(page_words, _BLOCK))](
+    _bind_zero_pages_kernel[page_grid(m, page_words, _BLOCK)](
         words,
         virtual_pages,
         out,

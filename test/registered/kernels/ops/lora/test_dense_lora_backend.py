@@ -83,6 +83,7 @@ def _batch(seq_lens, slots, decode: bool):
         spec_info=None,
         return_logprob=False,
         extend_logprob_start_lens_cpu=None,
+        is_prefill_only=False,
     )
     return fb, list(slots), list(RANKS), list(SCALINGS)
 

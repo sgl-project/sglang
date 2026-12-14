@@ -44,7 +44,6 @@ from sglang.kernels.ops.gemm.inkling2_nvfp4 import (
     routed_expert_matmul,
     routed_swiglu_expert_matmul,
 )
-from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 from sglang.kernels.ops.moe import inkling2_experts_sm120 as experts_sm120
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120 as moe_lowm_sm120
 from sglang.kernels.ops.moe.inkling2_moe import (
@@ -69,6 +68,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
 from sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120 import (
     mxfp8_weight_scales,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -746,6 +746,7 @@ class Inkling2Experts(nn.Module):
             counts,
             offsets,
             schedule,
+            max_expert_rows=x.shape[0],
         )
         accumulator, x_amax = routed_swiglu_expert_matmul(
             accumulator,
@@ -761,6 +762,7 @@ class Inkling2Experts(nn.Module):
             offsets,
             x.dtype,
             schedule,
+            max_expert_rows=x.shape[0],
         )
         return accumulator, (x_amax, self.w2_amax, self.w2_outer_scale_denominator)
 
@@ -806,6 +808,221 @@ class Inkling2Experts(nn.Module):
         )
         return exchange.combine(src2dst, top_k)
 
+    def _combine_marlin_partials(self, partial_fn, tokens, width, out_dtype, combine):
+        group = get_parallel().moe_ep_group
+        if self.multicast_combine:
+            bf16 = tokens > BF16_COMBINE_MIN_TOKENS
+            out = oneshot_all_reduce_input(
+                group,
+                tokens,
+                width,
+                torch.bfloat16 if bf16 else torch.float32,
+                tag="moe" if bf16 else "moe_f32",
+            )
+            sums = partial_fn(
+                out=(
+                    out
+                    if out is not None
+                    else multicast_all_reduce_input(
+                        group, (tokens, width), torch.float32
+                    )
+                )
+            )
+            if out is not None:
+                combined = oneshot_all_reduce(
+                    sums, group, acc_f32=bf16, tag="moe" if bf16 else "moe_f32"
+                )
+            else:
+                combined = multicast_all_reduce(sums, group)
+        else:
+            combined = group.all_reduce(partial_fn(out=None))
+        if not combine:
+            return RoutedOutput(combined, self._identity[:tokens], 1)
+        return combined.to(out_dtype)
+
+    def _forward_source_grouped(
+        self,
+        x,
+        weights,
+        flat,
+        tokens,
+        top_k,
+        num_local,
+        start,
+        nvfp4,
+        combine,
+    ):
+        """Hopper large-M path: dequantize Marlin experts on the fly into BF16,
+        run native WGMMA grouped GEMM (torch._grouped_mm) over compact sorted
+        local rows, and reduce in exact top-k order. Zero D2H sync for full
+        prefill CUDA graph capture and replay."""
+        hidden_size = x.shape[1]
+        w13_n = self.output_sizes["w13"]
+        w2_n = self.output_sizes["w2"]
+        inter = w13_n // 2
+        caps = (self.gate_cap, self.up_cap)
+        gammas = weights.contiguous().flatten()
+        if gammas.dtype != torch.float32:
+            gammas = gammas.float()
+        if nvfp4:
+            xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
+        else:
+            xq = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=False)
+        (
+            local_offs,
+            local_offsets,
+            local_dst2src,
+            local_src2dst,
+            local_expert,
+            local_gamma,
+            x_sorted,
+        ) = marlin_sm90.prefill_route_gather(flat, gammas, xq, start, num_local, top_k)
+        del xq
+        w13_bf16 = marlin_sm90.dequant(self._marlin["w13"], w13_n, hidden_size)
+        acc = torch._grouped_mm(
+            x_sorted,
+            w13_bf16.transpose(1, 2),
+            offs=local_offs,
+            out_dtype=torch.bfloat16,
+        )
+        del x_sorted, w13_bf16
+        if nvfp4:
+            hidden_act, hidden_amax = marlin_sm90.swiglu_fake_quantize_compact(
+                acc,
+                local_dst2src,
+                local_expert,
+                local_gamma,
+                local_offsets,
+                (x_amax, self.w13_amax, self.w13_outer_scale_denominator),
+                num_local,
+                top_k,
+                caps,
+            )
+            scales = (hidden_amax, self.w2_amax, self.w2_outer_scale_denominator)
+        else:
+            hidden_act = marlin_sm90.swiglu_fake_quantize_compact_mxfp8(
+                acc, local_gamma, local_offsets, num_local, caps
+            )
+            scales = (None, None, None)
+        del acc
+        w2_bf16 = marlin_sm90.dequant(self._marlin["w2"], w2_n, inter)
+        down = torch._grouped_mm(
+            hidden_act,
+            w2_bf16.transpose(1, 2),
+            offs=local_offs,
+            out_dtype=torch.bfloat16,
+        )
+        del hidden_act, w2_bf16
+        return self._combine_marlin_partials(
+            partial(
+                marlin_sm90.sorted_partial,
+                down,
+                flat,
+                local_src2dst,
+                scales,
+                start,
+                num_local,
+                top_k,
+            ),
+            tokens,
+            w2_n,
+            x.dtype,
+            combine,
+        )
+
+    def _forward_source_decode_compact(
+        self,
+        x,
+        weights,
+        flat,
+        tokens,
+        top_k,
+        num_local,
+        start,
+        nvfp4,
+        combine,
+    ):
+        """Hopper compact decode/low-M Marlin MoE pipeline: single-pass CUDA
+        fake-quantize, 1-CTA local counting sort + 16-row m_block scheduler,
+        direct Marlin->MMA persistent GEMMs without Stream-K/C_tmp/smem weight
+        staging, single-pass compact SwiGLU+quant, and CUDA top-k partial
+        reduction. Zero D2H sync for full CUDA graph capture and replay."""
+        n = flat.numel()
+        w13_n = self.output_sizes["w13"]
+        w2_n = self.output_sizes["w2"]
+        caps = (self.gate_cap, self.up_cap)
+        gammas = weights.contiguous().flatten()
+        if gammas.dtype != torch.float32:
+            gammas = gammas.float()
+        if nvfp4:
+            xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
+        else:
+            xq = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=False)
+        meta = marlin_sm90.decode_route(flat, gammas, start, num_local)
+        (
+            local_offsets,
+            local_dst2src,
+            local_src2dst,
+            local_expert,
+            local_gamma,
+            *_,
+        ) = meta
+        acc = marlin_sm90.decode_gemm(
+            xq,
+            self._marlin["w13"],
+            w13_n,
+            meta,
+            input_sorted=False,
+            top_k=top_k,
+            n_rows=n,
+        )
+        del xq
+        if nvfp4:
+            hidden_act, hidden_amax = marlin_sm90.swiglu_fake_quantize_compact(
+                acc,
+                local_dst2src,
+                local_expert,
+                local_gamma,
+                local_offsets,
+                (x_amax, self.w13_amax, self.w13_outer_scale_denominator),
+                num_local,
+                top_k,
+                caps,
+            )
+            scales = (hidden_amax, self.w2_amax, self.w2_outer_scale_denominator)
+        else:
+            hidden_act = marlin_sm90.swiglu_fake_quantize_compact_mxfp8(
+                acc, local_gamma, local_offsets, num_local, caps
+            )
+            scales = (None, None, None)
+        del acc
+        down = marlin_sm90.decode_gemm(
+            hidden_act,
+            self._marlin["w2"],
+            w2_n,
+            meta,
+            input_sorted=True,
+            top_k=1,
+            n_rows=n,
+        )
+        del hidden_act
+        return self._combine_marlin_partials(
+            partial(
+                marlin_sm90.sorted_partial,
+                down,
+                flat,
+                local_src2dst,
+                scales,
+                start,
+                num_local,
+                top_k,
+            ),
+            tokens,
+            w2_n,
+            x.dtype,
+            combine,
+        )
+
     def _forward_source(self, x, weights, ids, combine):
         """Marlin experts on rows in source (token, top-k) order: Marlin
         gathers token rows itself, so tokens are quantized once and never reordered."""
@@ -813,8 +1030,56 @@ class Inkling2Experts(nn.Module):
         num_local = self.w13_weight.shape[0]
         nvfp4 = self._marlin["w13"][2] is not None
         start = self.ep_rank * num_local
-        flat = ids.flatten()
+        flat = ids.contiguous().flatten()
+        if flat.dtype != torch.int32:
+            flat = flat.to(torch.int32)
         n = flat.numel()
+        w13_n = self.output_sizes["w13"]
+        w2_n = self.output_sizes["w2"]
+        batch_invariant = is_batch_invariant_mode_enabled()
+        if not batch_invariant and marlin_sm90.uses_grouped_gemm(
+            self._marlin["w13"],
+            self._marlin["w2"],
+            tokens,
+            num_local,
+            top_k,
+            self.num_global_experts,
+            x.shape[1],
+            w13_n,
+            w2_n,
+        ):
+            return self._forward_source_grouped(
+                x,
+                weights,
+                flat,
+                tokens,
+                top_k,
+                num_local,
+                start,
+                nvfp4,
+                combine,
+            )
+        if not batch_invariant and marlin_sm90.uses_decode_compact(
+            self._marlin["w13"],
+            self._marlin["w2"],
+            tokens,
+            num_local,
+            top_k,
+            x.shape[1],
+            w13_n,
+            w2_n,
+        ):
+            return self._forward_source_decode_compact(
+                x,
+                weights,
+                flat,
+                tokens,
+                top_k,
+                num_local,
+                start,
+                nvfp4,
+                combine,
+            )
         if n <= ROUTE_MAX_IDS:
             _, dst2src, _, counts, offsets, *_ = route_metadata(
                 flat, weights.flatten(), start, num_local, self.num_global_experts
@@ -838,10 +1103,10 @@ class Inkling2Experts(nn.Module):
             matmul = partial(marlin_sm90.gemm, routing=routing)
         caps = (self.gate_cap, self.up_cap)
         if nvfp4:
-            xq, x_amax = experts_sm90.fake_quantize(x.contiguous())
+            xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
         else:
-            xq = experts_sm90.fake_quantize_mxfp8(x.contiguous())
-        acc = matmul(xq, self._marlin["w13"], self.output_sizes["w13"], top_k=top_k)
+            xq = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=False)
+        acc = matmul(xq, self._marlin["w13"], w13_n, top_k=top_k)
         if nvfp4:
             hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
                 acc,
@@ -859,45 +1124,22 @@ class Inkling2Experts(nn.Module):
                 acc, flat, weights.flatten(), start, num_local, caps
             )
             scales = (None, None, None)
-        down = matmul(hidden, self._marlin["w2"], self.output_sizes["w2"], top_k=1)
-        group = get_parallel().moe_ep_group
-        if self.multicast_combine:
-            bf16 = tokens > BF16_COMBINE_MIN_TOKENS
-            out = oneshot_all_reduce_input(
-                group,
-                tokens,
-                down.shape[1],
-                torch.bfloat16 if bf16 else torch.float32,
-                tag="moe" if bf16 else "moe_f32",
-            )
-            sums = marlin_sm90.source_partial(
+        down = matmul(hidden, self._marlin["w2"], w2_n, top_k=1)
+        return self._combine_marlin_partials(
+            partial(
+                marlin_sm90.source_partial,
                 down,
                 flat,
                 scales,
                 start,
                 num_local,
                 top_k,
-                out=(
-                    out
-                    if out is not None
-                    else multicast_all_reduce_input(
-                        group, (tokens, down.shape[1]), torch.float32
-                    )
-                ),
-            )
-            if out is not None:
-                combined = oneshot_all_reduce(
-                    sums, group, acc_f32=bf16, tag="moe" if bf16 else "moe_f32"
-                )
-            else:
-                combined = multicast_all_reduce(sums, group)
-        else:
-            combined = group.all_reduce(
-                marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
-            )
-        if not combine:
-            return RoutedOutput(combined, self._identity[:tokens], 1)
-        return combined.to(x.dtype)
+            ),
+            tokens,
+            down.shape[1],
+            x.dtype,
+            combine,
+        )
 
     def _mxfp8_routed(self, x, dst2src, top_k, gammas, metadata, tokens):
         gate_up = mxfp8_routed_matmul(

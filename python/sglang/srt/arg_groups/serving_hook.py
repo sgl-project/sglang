@@ -372,6 +372,10 @@ def handle_environment_variables(server_args: Any):
         )
     if cfg.enable_dsa_fp4_indexer and not is_gfx95_supported():
         raise ValueError("--enable-dsa-fp4-indexer requires gfx950 GPUs.")
+    if cfg.enable_dsa_fp4_indexer and cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-dsa-fp4-indexer is not supported with --enable-unified-memory."
+        )
     # FP8 W_o GEMM needs DeepGEMM JIT. Enable exactly where the runtime can
     # run it, mirroring the forward scale split: the default sm100 UE8M0
     # path, or explicit opt-in on sm90 (FP32 scales) and sm120 (UE8M0).

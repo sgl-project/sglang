@@ -14,6 +14,9 @@ Each model role (`ModelRole.TARGET`, `ModelRole.DRAFT`) has one immutable `Model
 | `get_model().linear_attn_backends` | decode, prefill and verify kernels for GDN, KDA and lightning layers | `bound_linear_attn_backends()` |
 | `get_model().shared_experts` | the shared-expert layout (`SharedExpertsConfig`) | `current_shared_experts()`, `get_num_fused_shared_experts()` |
 | `get_model().moe_backends` | MoE runner, all-to-all backend, FP4 allgather, draft-only construction choices (`MoeBackends`) | `get_moe_runner_backend()`, `get_moe_a2a_backend()`, `is_draft_moe_model()` |
+| `get_model().quantization` | the quantization method the model resolved (`ModelConfig.quantization`: the launch's `--quantization`, or the method detected from the checkpoint) | the leaf itself; `target_model_quantization()` from code on a draft that asks about the target |
+
+`quantization` names the method the model resolved, not the precision of every layer: a model class may still build some modules without the inherited quant config, as some MTP drafts do.
 
 Every runner of one model shares its role's entry; multi-layer EAGLE's step runners all use the draft entry.
 
@@ -33,6 +36,7 @@ Every runner of one model shares its role's entry; multi-layer EAGLE's step runn
 | `MoeFlags.speculative_runner_backend`, `speculative_a2a_backend`, `in_speculative_scope`, `speculative_context` | the draft role's `moe_backends` entry, read through the accessors above |
 | `runner.linear_attn_backends` | `get_model().linear_attn_backends` |
 | `model.shared_experts_config` | `get_model().shared_experts` |
+| `get_flags().moe.quantization` | `get_model().quantization` inside the model's scope |
 
 In `get_flags().moe`, `runner_backend`, `runner_backend_explicit`, `a2a_backend` and `disable_fp4_allgather` are the served model's choices as configured: each model's `moe_backends` starts from them, and model code reads `get_model().moe_backends` instead. The other fields, such as `deepep_mode`, `deepep_config`, `tbo_enabled` and `sbo_enabled`, are process-wide settings and are still read from the flags.
 
@@ -77,6 +81,13 @@ with get_context().override_server_args():
 
 - A scope selects an entry and restores the previous values on exit, including on exceptions. It cannot resize weights, buffers or captured graphs built under another entry.
 - In a serving process that installed the table, reading a per-model value outside every scope raises. Tools and tests that install no table see the startup defaults for the MoE values and the shared-expert layout; a linear-attention backend always needs a bound kernel choice.
+- `get_model().quantization` is the exception: it is also a launch option, so a read outside every scope does not raise and returns the launch's `--quantization`. Three reads, three meanings:
+
+  | Read | Returns |
+  |---|---|
+  | `get_model().quantization` inside a model scope | the resolved method of the model whose scope is current |
+  | `get_model().quantization` outside every scope | the launch's `--quantization` |
+  | `target_model_quantization()` | the target's resolved method when the table is installed, otherwise the launch's `--quantization`, whatever scope is current |
 - Draft work that runs under the target's scope reads the target's values without any error. A missing `draft_model_scope()` is therefore not always detected; the unit test `test/registered/unit/spec/test_draft_model_calls_scoped.py` checks only calls made through the name `draft_model`.
 
 ## Speculative algorithm plugins

@@ -47,6 +47,11 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
+        if any(
+            getattr(param, "_sglang_host_mapped", False)
+            for param in self.get_model().parameters()
+        ):
+            return False, "Engram host_uva cannot seed a remote instance."
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
             logger.error(reason)

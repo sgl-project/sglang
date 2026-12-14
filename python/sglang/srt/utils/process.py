@@ -18,7 +18,9 @@ from __future__ import annotations
 import ctypes
 import itertools
 import logging
+import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -33,6 +35,7 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "available_cpu_count",
     "kill_process_tree",
     "set_ulimit",
     "delete_directory",
@@ -189,6 +192,117 @@ def delete_directory(dirpath):
         shutil.rmtree(dirpath)
     except OSError as e:
         logger.warning("Failed to delete directory %s: %s", dirpath, e.strerror)
+
+
+def available_cpu_count() -> int:
+    """CPUs this process can keep busy: its affinity, capped by its cgroup's CPU quota.
+
+    A container limited to a few CPUs still sees every host CPU in its affinity,
+    which is what thread pools size themselves by.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota()
+    return count if quota is None else max(1, min(count, math.ceil(quota)))
+
+
+def _cgroup_cpu_quota(
+    *,
+    proc_cgroup: str = "/proc/self/cgroup",
+    mountinfo: str = "/proc/self/mountinfo",
+) -> Optional[float]:
+    """The CPU quota, in CPUs, set on this process's own cgroup.
+
+    None if unlimited or unknown. A cgroup mount can expose a subtree of the
+    hierarchy, so the process's path is taken relative to the mounted root that
+    contains it. Quotas on parent cgroups are deliberately not read.
+    """
+    try:
+        with open(proc_cgroup) as f:
+            entries = f.read().splitlines()
+        with open(mountinfo) as f:
+            mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
+    except (OSError, ValueError, IndexError):
+        return None
+    quotas = []
+    for entry in entries:
+        _, controllers, path = entry.split(":", 2)
+        if controllers == "":
+            fstype, controller, read = "cgroup2", None, _read_cgroup2_quota
+        elif "cpu" in controllers.split(","):
+            fstype, controller, read = "cgroup", "cpu", _read_cgroup1_quota
+        else:
+            continue
+        directories = _cgroup_directories(
+            mounts, path=path, fstype=fstype, controller=controller
+        )
+        # Several mounts showing the path may cover one another, so none is trusted.
+        if len(directories) != 1:
+            continue
+        mount_point, parts = directories[0]
+        quota = read(os.path.join(mount_point, *parts))
+        if quota is not None:
+            quotas.append(quota)
+    return min(quotas, default=None)
+
+
+def _parse_mountinfo_line(line: str) -> tuple[str, str, str, set[str]]:
+    """(root, mount point, fstype, super options) of one /proc/self/mountinfo line."""
+    fields, _, tail = line.partition(" - ")
+    fields, tail = fields.split(), tail.split()
+    return (
+        _unescape_mount_path(fields[3]),
+        _unescape_mount_path(fields[4]),
+        tail[0],
+        set(tail[2].split(",")),
+    )
+
+
+def _unescape_mount_path(value: str) -> str:
+    # mountinfo writes space, tab, newline and backslash as octal escapes.
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _cgroup_directories(
+    mounts: list[tuple[str, str, str, set[str]]],
+    *,
+    path: str,
+    fstype: str,
+    controller: Optional[str],
+) -> list[tuple[str, list[str]]]:
+    """Each mount point showing `path`, with `path`'s parts below that mount's root."""
+    directories = []
+    for root, mount_point, mount_fstype, options in mounts:
+        if mount_fstype != fstype or (controller and controller not in options):
+            continue
+        relative = os.path.relpath(path, root)
+        if relative == ".." or relative.startswith("../"):
+            continue
+        parts = [part for part in relative.split("/") if part not in ("", ".")]
+        directories.append((mount_point, parts))
+    return directories
+
+
+def _read_cgroup2_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.max")) as f:
+            quota, period = f.read().split()
+    except (OSError, ValueError):
+        return None
+    return None if quota == "max" else int(quota) / int(period)
+
+
+def _read_cgroup1_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.cfs_quota_us")) as f:
+            quota = int(f.read())
+        with open(os.path.join(directory, "cpu.cfs_period_us")) as f:
+            period = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return None if quota <= 0 else quota / period
 
 
 def set_gpu_proc_affinity(gpu_id: int):

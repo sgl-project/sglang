@@ -38,7 +38,7 @@ def _lower_kv_commit(mx, args, kwargs):
 _KV_COMMIT_LOWERING = MlxLowering(name="kv_commit", fn=_lower_kv_commit)
 
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_mlx_ci(est_time=1, suite="extra-unit-test-mlx")
 
 # The Torch/MLX bridge needs Torch >= 2.13 and MLX on MPS; the parity suite

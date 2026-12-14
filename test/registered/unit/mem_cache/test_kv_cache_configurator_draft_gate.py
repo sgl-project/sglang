@@ -47,13 +47,15 @@ from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
+    MLADraftRegion,
 )
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pure_swa_radix_cache import PureSWARadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -82,6 +84,9 @@ from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     MultiLayerEagleWorkerV2,
 )
 from sglang.test.tree_slots import tree_slots_of
+
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
 
 class _CapturedSizes(Exception):
@@ -162,7 +167,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
-        store_dtype = _store_dtype_for(kv_dtype)
+        store_dtype = store_dtype_for(kv_dtype)
         region = (
             DenseDraftRegion(
                 lane_num=1,
@@ -200,7 +205,7 @@ class TestDraftBindingDispatch(CustomTestCase):
                 counts={host: [1]},
                 regions={host: region},
                 # These pools name their window sub-pool `swa`.
-                hosted={"swa": "window"} if host == "swa" else None,
+                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
             if region is not None
             else None
@@ -375,6 +380,28 @@ class TestDraftBindingDispatch(CustomTestCase):
                 max_total_num_tokens=alloc.size_full,
                 kv_dtype=torch.float8_e5m2,
             )
+
+    def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
+        """A latent part is checked like a dense one: binding compares the
+        draft's resolved KV dtype with the dtype the part declares."""
+        region = MLADraftRegion(
+            lane_num=1,
+            kv_lora_rank=16,
+            qk_rope_head_dim=8,
+            store_dtype=torch.uint8,
+            kv_dtype=torch.float8_e4m3fn,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+        alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
+        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.spec_algorithm = SpeculativeAlgorithm.EAGLE3
+        cfg.kv_cache_dtype = torch.float8_e4m3fn
+        self.assertIs(cfg._fused_draft_from_target_buffer(alloc), placement)
+        cfg.kv_cache_dtype = torch.bfloat16
+        with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
+            cfg._fused_draft_from_target_buffer(alloc)
 
     def test_compact_dflash_draft_fuses_with_a_private_req_table(self):
         """Compact-window DFLASH passes req_to_token_pool=None (it keeps a

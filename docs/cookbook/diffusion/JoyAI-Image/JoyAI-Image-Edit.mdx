@@ -4,6 +4,7 @@ description: "Deploy JoyAI-Image-Edit with SGLang Diffusion for instruction-guid
 metatags:
     description: "Serve JoyAI-Image-Edit for instruction-guided image editing, object moves, rotations, and camera changes with SGLang Diffusion."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

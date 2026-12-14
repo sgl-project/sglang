@@ -25,9 +25,9 @@ embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
 
 
-def init_mm_embedding_cache(max_size: int = 0):
+def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
     global embedding_cache
-    embedding_cache = MultiModalStaticCache(max_size)
+    embedding_cache = MultiModalStaticCache(max_size, host_size)
 
 
 def clear_mm_embedding_cache() -> None:

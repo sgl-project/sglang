@@ -79,6 +79,9 @@ class PageInterleaveHostPool:
             "sharded host slots must follow the owners of the device pages "
             "they back up; pass the first page's owner class"
         )
+        if need_size == 0:
+            # An SWA-only transfer holds no KV pages.
+            return torch.empty((0,), dtype=torch.int64)
         return self._slots.alloc_cyclic(start_class=start_owner, need_size=need_size)
 
     @synchronized

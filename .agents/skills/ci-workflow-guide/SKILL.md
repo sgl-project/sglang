@@ -26,7 +26,7 @@ The workflow files settle any disagreement with this guide. Counts that change w
   - **Kind**: optional, what the suite holds (`kernel-unit`, `diffusion`, `diffusion-unit`, `disaggregation`). It comes before `test`, never after; on CUDA it is part of `stage` (`stage="base-b-diffusion"` -> `base-b-diffusion-test-1-gpu-large`).
   - **Hardware**: omitted for NVIDIA, otherwise a suffix after the runner (`base-b-test-1-gpu-small-amd-mi35x`, `extra-b-test-2-npu-a3`).
 - **runner_config**: a runner-pool key (`1-gpu-small`, `4-gpu-h100`, `2-gpu-gb300`); `scripts/ci/runner_configs.yml` maps it to the physical runner label and install. Runner configs are independent of tiers: any tier can run any runner config. A stage's kind (`diffusion` in `base-b-diffusion`) can replace the install through `kind_installs`; `scripts/ci/runner_configs.py` resolves the pair.
-- **Test group**: a directory under `test/registered/` (`hicache` -> `test/registered/hicache/`) or a named file set in `scripts/ci/rerun_test_groups.json`, as `/rerun-group` resolves it.
+- **Test group**: a directory under `test/registered/` (`hicache` -> `test/registered/hicache/`) or a named file set in `scripts/ci/rerun_test_groups.json`, as `/rerun-group` resolves it. A named group's entry ending in `/` takes every `test_*.py` below that directory; `scripts/ci/rerun_groups.py` resolves it.
 
 ---
 
@@ -163,6 +163,10 @@ The `Compute partitions` step summary lists every suite's size and `max_parallel
 ### Change detection
 
 On `pull_request_target`, `_pr-test-detect-changes.yml` runs `dorny/paths-filter` on the PR's file list from the API (no checkout); `schedule` and `run_all_tests` force every output true. `main_package` gates the base stages; `sgl_kernel` builds the PR-local kernel wheel, runs the kernel suites, and switches B200 jobs to the kernel-build runner labels; `jit_kernel` and `multimodal_gen` gate their workflows. The full output list is in `_pr-test-check-changes.yml`.
+
+`vlm` gates the VLM lane. VLM-only code is `srt/multimodal` that `text_path_multimodal` does not list, plus `test/registered/{vlm,unit/multimodal,e2e/multimodal}/`. It sits outside `main_package`, so a PR that touches only that code runs the CPU stage and the `vlm-test` jobs, not the base stages. A lane is a `_pr-test-stage.yml` job with `test_group` and `suites` (`vlm-test-1-gpu-small` draws on `base-b-test-1-gpu-small,extra-a-test-1-gpu-small`). It runs that group's files from those suites, and `compute_partitions.py` drops the `base-*` suites when `main_package` already runs them. `test_vlm_import_boundary.py` fails when a text-path module imports VLM-only code, or when a test in those directories has no lane. With `run-ci-nv-extra`, a VLM-only PR still runs only the lane, as diffusion- and cookbook-only PRs do; to run the whole extra tier on one, a maintainer dispatches `PR Test (Extra)` on the PR's branch with `run_all_tests=true`, which forces `main_package` (dispatch takes only branches in `sgl-project/sglang`). Media code that srt and diffusion share lives in `python/sglang/media_input/` and `python/sglang/kernels/ops/mm/`; `shared_media` lists those plus the srt modules not moved there yet, and the `multimodal_gen` filters include it. The text path imports all of it, so a change there also runs the base stages. `test_shared_media_imports.py` fails when multimodal_gen reaches media code outside `shared_media`, when `shared_media` lists an srt module it no longer reaches, or when `media_input` imports `srt/multimodal` or `multimodal_gen`.
+
+`cookbook_commands` gates the `cli-test-cpu` lane, a `_pr-test-stage-cpu.yml` job. `python/sglang/cli/_commands/` is generated from the Cookbook and read only by the `cli` group's CPU tests, so a PR that changes nothing else runs that group's files of `base-a-test-cpu`, not the whole suite. With `main_package`, `base-a-test-cpu` runs them and the lane has no partition.
 
 ### Concurrency
 

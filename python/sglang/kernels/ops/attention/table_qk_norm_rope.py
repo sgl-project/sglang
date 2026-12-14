@@ -20,6 +20,7 @@ def _table_qk_norm_rope_kernel(
     q_size,
     k_out_ptr,
     v_out_ptr,
+    q_out_ptr,
     NHQ: tl.constexpr,
     NH: tl.constexpr,
     D: tl.constexpr,
@@ -29,6 +30,7 @@ def _table_qk_norm_rope_kernel(
     MROPE: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
     KV_OUT: tl.constexpr,
+    Q_OUT: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
@@ -98,6 +100,9 @@ def _table_qk_norm_rope_kernel(
     if KV_OUT:
         k_row = (k_out_ptr + (t * (NH - NHQ) + heads - NHQ) * D)[:, None]
         row = tl.where(is_q, row, k_row)
+    if Q_OUT:
+        q_row = (q_out_ptr + (t * NHQ + heads) * D)[:, None]
+        row = tl.where(is_q, q_row, row)
     tl.store(row + half_ar, o1.to(tl.bfloat16), mask=mask)
     tl.store(row + HALF + half_ar, o2.to(tl.bfloat16), mask=mask)
 
@@ -116,6 +121,7 @@ def table_qk_norm_rope_(
     match_cuda: bool = False,
     axis_map: Optional[torch.Tensor] = None,
     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    q_out: Optional[torch.Tensor] = None,
 ) -> None:
     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
 
@@ -134,7 +140,8 @@ def table_qk_norm_rope_(
     match ``triton_mrope_fused``.
 
     With ``kv_out`` = (k, v), contiguous ``[T, num_k_heads * head_dim]`` each, the normed / roped K and a copy
-    of V are written there instead of into ``qkv`` (not with ``match_cuda``).
+    of V are written there instead of into ``qkv`` (not with ``match_cuda``). Likewise with ``q_out``,
+    contiguous ``[T, num_q_heads * head_dim]``, for the normed / roped Q.
     """
     if match_cuda:
         assert head_dim in (64, 128, 256)
@@ -188,6 +195,7 @@ def table_qk_norm_rope_(
         num_q_heads * head_dim,
         k_out,
         v_out,
+        q_out,
         NHQ=num_q_heads,
         NH=num_heads,
         D=head_dim,
@@ -197,5 +205,6 @@ def table_qk_norm_rope_(
         MROPE=axis_map is not None,
         HEADS_PER_PROGRAM=heads_per_program,
         KV_OUT=kv_out is not None,
+        Q_OUT=q_out is not None,
         num_warps=num_warps,
     )

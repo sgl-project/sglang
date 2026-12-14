@@ -517,6 +517,7 @@ def minimax_h3_denoise_loop(
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
+    on_denoised: Callable[[int, torch.Tensor], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -529,6 +530,9 @@ def minimax_h3_denoise_loop(
     independently testable with a plain callable. ``renoise_generator``
     switches both modalities from the Euler blend to the few-step re-noising
     update, drawing each step's fresh noise from it, video rows first.
+    ``on_denoised`` receives each step's video target rows of the denoised
+    estimate (the updated rows where the update keeps no estimate), valid
+    only until the next step.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -701,6 +705,13 @@ def minimax_h3_denoise_loop(
                         sigma_ratio=video_sigma_ratios[step],
                         one_minus_sigma_ratio=video_one_minus_sigma_ratios[step],
                         denoised_scratch=video_denoised_scratch,
+                    )
+                if on_denoised is not None:
+                    on_denoised(
+                        step,
+                        video_target
+                        if rollout_ctx is not None or renoise_generator is not None
+                        else video_denoised_scratch,
                     )
 
                 audio_target = audio_rows[audio_target_slice]

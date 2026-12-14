@@ -28,7 +28,6 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
@@ -45,6 +44,7 @@ from sglang.srt.utils import (
     is_musa,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 from .fused_moe_triton_config import get_config_dtype_str, try_get_optimal_moe_config
@@ -57,7 +57,7 @@ _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 
@@ -933,7 +933,13 @@ def _fused_moe_kernel_sequence(
     elif activation == "gelu" and not is_gated:
         intermediate_cache2 = F.gelu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        gemm1_out = intermediate_cache1.view(-1, N)
+        if gemm1_limit is not None:
+            # Nemotron Shortcut: relu(c * tanh(x / c))^2, the soft clamp taken in FP32.
+            gemm1_out = (gemm1_limit * torch.tanh(gemm1_out.float() / gemm1_limit)).to(
+                gemm1_out.dtype
+            )
+        intermediate_cache2 = torch.square(F.relu(gemm1_out))
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 

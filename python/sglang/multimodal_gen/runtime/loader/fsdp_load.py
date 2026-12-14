@@ -456,6 +456,7 @@ def maybe_load_fsdp_model(
                 weight_dir_list,
                 key_filter=checkpoint_key_filter,
                 weight_load_plan=weight_load_plan,
+                load_group=None if use_fsdp else replicated_group,
             )
         else:
             weight_iterator = safetensors_weights_iterator(

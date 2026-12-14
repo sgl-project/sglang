@@ -1,7 +1,7 @@
 // One entry per cell `match` tuple. Accuracy is per-cell measured (keyed to
 // config.accuracyLabels), taken at reasoning effort max (0.99) on the balanced
 // recipe for each platform. Speed is pending — fill tokens_per_sec_per_gpu /
-// ttft_ms / tpot_ms once bench_serving has been run per cell.
+// ttft_ms / tpot_ms once server_traffic has been run per cell.
 //
 // Accuracy provenance: BFCL v3 / MMAU / MMMU-Pro / AIME25 (pass@1, avg of 8) /
 // NIAH single-needle / HLE (self-judge, text subset). NVIDIA cells ran on the

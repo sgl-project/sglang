@@ -16,13 +16,15 @@ from sglang.srt.multimodal.evs import EVSProcessor
 from sglang.srt.multimodal.internvl_utils import get_video_target_size_and_feature_size
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.nano_nemotron_vl import (
+    DESIRED_FPS,
+    MAX_FRAMES,
     NanoNemotronVLImageProcessor,
     _resolve_video_sizing,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestNanoNemotronVLProcessor(CustomTestCase):
@@ -48,6 +50,8 @@ class TestNanoNemotronVLProcessor(CustomTestCase):
             img_end_token_id=20,
             PLACEHOLDER_ID=0,
             audio_extractor=None,
+            desired_fps=DESIRED_FPS,
+            max_frames=MAX_FRAMES,
             video_temporal_patch_size=1,
             num_image_token=4,
             dynamic_resolution=True,

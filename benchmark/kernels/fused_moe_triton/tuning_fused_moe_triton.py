@@ -6,7 +6,7 @@ import json
 import time
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import ray
 import torch
@@ -14,6 +14,7 @@ import triton
 from common_utils import (
     BenchmarkConfig,
     get_config_filename,
+    get_config_n,
     get_configs_compute_bound,
     get_default_batch_sizes,
     get_model_config,
@@ -22,6 +23,7 @@ from common_utils import (
 )
 from ray.experimental.tqdm_ray import tqdm
 
+from sglang.kernels.ops.moe.fused_moe_triton_kernels import clear_b_tma_desc_cache
 from sglang.srt.hf_transformers import get_config
 from sglang.srt.layers.moe.fused_moe_triton import override_config
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -42,6 +44,33 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 
 
+def get_runtime_down_config(
+    num_tokens: int,
+    num_experts: int,
+    shard_intermediate_size: int,
+    dtype_str: Optional[str],
+    per_channel_quant: bool,
+    block_shape: Optional[List[int]],
+    is_gated: bool,
+    use_int4_w4a16: bool,
+) -> Optional[Dict[str, Any]]:
+    """The `_down` config the server pairs with any up config at this batch size, or
+    None when no `_down` config file exists and the server reuses the up config."""
+    down_configs = get_moe_configs(
+        num_experts,
+        get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
+        dtype_str,
+        block_shape[0] if block_shape else 0,
+        block_shape[1] if block_shape else 0,
+        per_channel_quant=per_channel_quant,
+        down_moe=True,
+        reuse_up_config=False,
+    )
+    if down_configs is None:
+        return None
+    return down_configs[min(down_configs.keys(), key=lambda x: abs(x - num_tokens))]
+
+
 def benchmark_config(
     config: BenchmarkConfig,
     num_tokens: int,
@@ -59,7 +88,11 @@ def benchmark_config(
     num_iters: int = 100,
     activation: str = "silu",
     is_gated: bool = True,
+    down_config: Optional[Dict[str, Any]] = None,
 ) -> float:
+    # Weights here are per-call, so a cached TMA descriptor only pins the
+    # previous candidate's dead w1/w2; drop them before allocating new ones.
+    clear_b_tma_desc_cache()
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     # w2 takes the activation output: half of w1's rows when gated, all of them otherwise
     down_size = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
@@ -188,7 +221,7 @@ def benchmark_config(
             swiglu_limit=10.0 if is_dsv4 else None,
         )
 
-        with override_config(config):
+        with override_config(config, down_config=down_config):
             fused_moe(
                 x,
                 w1,
@@ -284,16 +317,14 @@ class BenchmarkWorker:
             dtype,
             use_int8_w8a16=use_int8_w8a16,
             use_fp8_w8a8=use_fp8_w8a8,
+            use_int8_w8a8=use_int8_w8a8,
             use_int4_w4a16=use_int4_w4a16,
         )
-        # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-        # is the intermediate size after silu_and_mul.
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
-        N = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
         op_config = get_moe_configs(
             num_experts,
-            N,
+            get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
             dtype_str,
             block_n,
             block_k,
@@ -312,6 +343,16 @@ class BenchmarkWorker:
             )
         else:
             config = op_config[min(op_config.keys(), key=lambda x: abs(x - num_tokens))]
+        down_config = get_runtime_down_config(
+            num_tokens,
+            num_experts,
+            shard_intermediate_size,
+            dtype_str,
+            per_channel_quant,
+            block_shape,
+            is_gated=is_gated,
+            use_int4_w4a16=use_int4_w4a16,
+        )
         with torch.cuda.device(self.device_id) if is_hip() else nullcontext():
             kernel_time = benchmark_config(
                 config,
@@ -329,6 +370,9 @@ class BenchmarkWorker:
                 block_shape,
                 activation=activation,
                 is_gated=is_gated,
+                # With no `_down` file the server runs down with the up config,
+                # USE_TMA included, so time exactly that.
+                down_config=down_config if down_config is not None else config,
             )
         return config, kernel_time
 
@@ -352,6 +396,29 @@ class BenchmarkWorker:
     ) -> Dict[str, int]:
         best_config = None
         best_time = float("inf")
+        dtype_str = get_config_dtype_str(
+            dtype,
+            use_int8_w8a16=use_int8_w8a16,
+            use_int4_w4a16=use_int4_w4a16,
+            use_fp8_w8a8=use_fp8_w8a8,
+            use_int8_w8a8=use_int8_w8a8,
+        )
+        # Each candidate is an up config; the down GEMM keeps the config the server will
+        # pair it with, so the measured time is the one serving will see.
+        down_config = get_runtime_down_config(
+            num_tokens,
+            num_experts,
+            shard_intermediate_size,
+            dtype_str,
+            per_channel_quant,
+            block_shape,
+            is_gated=is_gated,
+            use_int4_w4a16=use_int4_w4a16,
+        )
+        print(
+            f"Tuning batch_size={num_tokens} against down config "
+            f"{down_config if down_config is not None else '(none; down reuses each candidate)'}"
+        )
         with (
             torch.get_device_module().device(self.device_id)
             if _is_xpu or _is_hip
@@ -376,6 +443,11 @@ class BenchmarkWorker:
                         num_iters=10,
                         activation=activation,
                         is_gated=is_gated,
+                        # With no `_down` file the server runs down with the
+                        # up config, USE_TMA included, so time exactly that.
+                        down_config=(
+                            down_config if down_config is not None else config
+                        ),
                     )
                 except (triton.runtime.autotuner.OutOfResources, RuntimeError):
                     # Some configurations may be invalid and fail to compile.

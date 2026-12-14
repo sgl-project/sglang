@@ -1,6 +1,6 @@
 """prefill admission for retained Unlimited-OCR v2 document windows"""
 
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 
 
 class UocrPrefillAdder(PrefillAdder):

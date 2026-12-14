@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     _DIGEST_CHUNK_BYTES,
     ConditioningCache,
+    DeferredCudaInput,
     cached_condition_image,
     cached_conditioning,
     cached_encoder_call,
@@ -129,6 +130,103 @@ class Encoder(EncoderTensorParallelMixin, torch.nn.Module):
         if attention_mask is not None:
             result = result * attention_mask
         return BaseEncoderOutput(last_hidden_state=result, hidden_states=(result,))
+
+
+@torch.no_grad()
+def test_deferred_cuda_backend_and_policy_bypass(monkeypatch):
+    model = Encoder().eval()
+    cache = ConditioningCache(4096)
+    monkeypatch.setattr(torch.version, "cuda", "13.4")
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert not DeferredCudaInput.enabled(model)
+    with cache.scope():
+        assert not DeferredCudaInput.enabled(model)
+        with use_gpu_conditioning_hash():
+            assert DeferredCudaInput.enabled(model)
+            assert not DeferredCudaInput.enabled(model.train())
+            model.eval()
+            with torch.enable_grad():
+                assert not DeferredCudaInput.enabled(model)
+            # ROCm uses the CUDA device type too; even a present CUDA tag cannot opt it in.
+            monkeypatch.setattr(torch.version, "hip", "7.0")
+            assert not DeferredCudaInput.enabled(model)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA digest and transfer",
+)
+@torch.no_grad()
+def test_deferred_cuda_exact_cache_identity():
+    cache = ConditioningCache(4096)
+    model = Encoder().eval()
+    device = torch.device("cuda", torch.cuda.current_device())
+    host = torch.ones((1 << 20) + 5)
+    native = host.to(device, torch.bfloat16)
+    pending = DeferredCudaInput(host, device, torch.bfloat16)
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return torch.ones(1, device=device)
+
+    def lookup(value):
+        return cache.run(model, "forward", (), {"pixels": value}, compute)
+
+    with cache.scope(), use_gpu_conditioning_hash():
+        lookup(native)
+        lookup(pending)
+        cache.clear()
+        lookup(pending)
+        lookup(native)
+        assert len(calls) == 2
+        host.view(torch.int32)[-1] ^= 1  # Still the same consumed BF16.
+        lookup(pending)
+        assert len(calls) == 2
+        host.view(torch.int32)[-1] ^= 1 << 16
+        lookup(pending)
+        lookup(DeferredCudaInput(host.view(1, -1), device, torch.bfloat16))
+        lookup(DeferredCudaInput(host, device, torch.float32))
+        lookup([pending])
+        lookup((pending,))
+        assert len(calls) == 7
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA-type device")
+@pytest.mark.parametrize("bypass", ["hip", "strided", "disabled"])
+def test_h3_encode_ids_bypass_passes_eager_tensors(monkeypatch, bypass):
+    from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+        MiniMaxH3Qwen3VLEncoder,
+    )
+
+    class Stub(torch.nn.Module):
+        device = torch.device("cuda", torch.cuda.current_device())
+        hidden_dim = 3
+        conditioning_projection = None
+
+        def forward(self, **kwargs):
+            assert all(type(v) is torch.Tensor for v in kwargs.values())
+            assert kwargs["video_grid_thw"].device.type == "cpu"
+            assert kwargs["input_ids"].device == self.device
+            pixels = kwargs["pixel_values_videos"]
+            assert pixels.dtype == torch.bfloat16 and pixels.device == self.device
+            return SimpleNamespace(last_hidden_state=pixels[None])
+
+    pixels = torch.arange(12, dtype=torch.float32).reshape(2, 6)[:, ::2]
+    if bypass != "strided":
+        pixels = pixels.contiguous()
+    if bypass == "hip":
+        monkeypatch.setattr(torch.version, "hip", "7.0")
+    with ConditioningCache(4096).scope(enabled=bypass != "disabled"):
+        with use_gpu_conditioning_hash():
+            output = MiniMaxH3Qwen3VLEncoder.encode_ids(
+                Stub().eval(),
+                torch.arange(2),
+                pixel_values_videos=pixels,
+                video_grid_thw=torch.ones(1, 3, dtype=torch.long),
+                position_ids=torch.arange(2),
+            )
+    assert torch.equal(output.cpu(), pixels.bfloat16())
 
 
 class VAE(torch.nn.Module):

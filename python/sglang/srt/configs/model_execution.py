@@ -61,8 +61,8 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     moe_backends: Optional[MoeBackends] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
-    # The quantization method the model is built with. Every rank reads it for
-    # every role, including a draft built on one pipeline stage only.
+    # This model's resolved quantization method, bound as
+    # ``get_model().quantization`` in its scope (None when unquantized).
     quantization: Optional[str] = None
 
 
@@ -77,13 +77,13 @@ def resolve_model_execution_configs(
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
     if use_mlx():
-        # MLX workers load and quantize the model natively: there is no
-        # PyTorch quant config or kernel choice to resolve.
+        # MLX quantizes natively; record the launch's method for each role.
         return MappingProxyType(
             {
                 role: ModelExecutionConfig(
                     moe_backends=build_moe_backends(role),
                     shared_experts=SharedExpertsConfig(),
+                    quantization=_launch_quantization(role),
                 )
                 for role in model_configs
             }
@@ -106,6 +106,14 @@ def resolve_model_execution_configs(
             for role, model_config in model_configs.items()
         }
     )
+
+
+def _launch_quantization(role: ModelRole) -> Optional[str]:
+    from sglang.srt.runtime_context import get_model, get_spec
+
+    if role is ModelRole.DRAFT:
+        return get_spec().speculative_draft_model_quantization
+    return get_model().quantization
 
 
 def _recurrent_state_config(
@@ -233,6 +241,17 @@ def draft_moe_backend_names() -> tuple[str, str]:
     )
 
 
+def target_model_quantization() -> Optional[str]:
+    """The target's resolved quantization method, even in a draft scope.
+    Without an installed entry, use the launch's resolved ``--quantization``."""
+    from sglang.srt.runtime_context import published_quantization
+
+    entry = model_execution_config(ModelRole.TARGET)
+    if entry is not None:
+        return entry.quantization
+    return published_quantization()
+
+
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
     """The installed entry for ``role``, None if none was resolved (including
     before anything was published)."""
@@ -250,6 +269,8 @@ def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
             entry.linear_attn_backends if entry is not None else None
         )
     }
+    if entry is not None:
+        values["quantization"] = entry.quantization
     if entry is not None and entry.shared_experts is not None:
         values["shared_experts"] = entry.shared_experts
     if entry is not None and entry.moe_backends is not None:

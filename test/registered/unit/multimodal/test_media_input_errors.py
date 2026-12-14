@@ -27,7 +27,7 @@ from sglang.srt.multimodal.processors.kimi_common import KimiGridMMDataMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _image_bytes(fmt: str, size=(8, 8)) -> bytes:
@@ -214,6 +214,7 @@ class TestImageDecodeErrors(CustomTestCase):
     def test_decompression_bomb_on_the_artifact_path(self):
         processor = MediaArtifactCacheMixin()
         processor.gpu_image_decode = False
+        processor.apply_exif_orientation = True
         snapshot = snapshot_media(_image_bytes("PNG", size=(64, 64)))
         with (
             patch.object(Image, "MAX_IMAGE_PIXELS", 100),

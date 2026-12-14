@@ -13,7 +13,7 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=12, stage="base-a", runner_config="cpu")
 
 
 class TestMuseSparkProjectionSupport(CustomTestCase):
@@ -74,6 +74,23 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             self.assertFalse(self.supported())
         with patch.object(self.comm.request, "push_slot_bytes", 16 * 4096 * 2 - 1):
             self.assertFalse(self.supported())
+
+    def test_all_gather_bounds_and_fallbacks(self):
+        def supported(m=16, n=8192):
+            return gather.all_gather_supported(self.comm, m, n)
+
+        for m in (1, gather.MAX_TOKENS):
+            self.assertTrue(supported(m))
+        self.assertFalse(supported(0))
+        self.assertFalse(supported(gather.MAX_TOKENS + 1))
+        self.assertFalse(supported(n=8 * 8 * 3 + 8))  # not a multiple of world * vec
+        self.assertFalse(gather.all_gather_supported(None, 16, 8192))
+        with patch.object(self.comm, "has_multicast", False):
+            self.assertFalse(supported())
+        with patch.object(self.comm, "world_size", 1):
+            self.assertFalse(supported())
+        with patch.object(self.comm.request, "push_slot_bytes", 16 * 8192 * 2 - 1):
+            self.assertFalse(supported())
 
 
 if __name__ == "__main__":

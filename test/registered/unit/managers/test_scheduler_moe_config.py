@@ -90,10 +90,7 @@ class TestSchedulerMoeConfig(CustomTestCase):
             scheduler.init_moe_gemm_config()
 
     def test_moe_draft_of_a_dense_target_runs_the_users_runner(self):
-        """With a dense target the MoE flags were never seeded, so an MoE draft
-        built its layers with auto, as not passed explicitly, even under
-        --moe-runner-backend flashinfer_cutlass. The draft is built with the MoE
-        choices resolved for it, which inherit the user's runner."""
+        """A MoE draft of a dense target inherits the user's resolved runner and explicitness."""
         from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
         from sglang.srt.runtime_context import get_model
 

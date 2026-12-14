@@ -44,14 +44,16 @@ from sglang.kernels.ops.communication.all_reduce import (
     Communicator,
     IPCManager,
     custom_all_reduce,
+    custom_all_reduce_rmsnorm,
     get_all_reduce_module,
+    get_all_reduce_rmsnorm_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmGraphInputManager,
     compute_graph_capture_bases,
@@ -94,6 +96,19 @@ _is_hip = is_hip()
 
 _ALIGN_BYTES = 1024
 _MAX_GRAPH_INPUTS = 131072
+# Fused all-reduce + add + RMSNorm on gfx1250 TP8 (hidden 7168, CUDA graphs,
+# back to back and with a 5 us late rank): the fused 1shot matches
+# all-reduce + norm back to back and wins by 1.4-2.2 us with the late rank up to
+# 256 KB, then loses by up to 3 us; the fused 2shot wins from 448 KB (7.8 us at
+# 756 KB, where the all-reduce alone still takes 1shot_push), and in between
+# every option is within ~1 us.
+_FUSED_RMSNORM_1SHOT_MAX_BYTES = 256 * 1024
+# At TP2 and TP4 (hidden 4096, CUDA graphs) the fused 2shot is at best even
+# with all-reduce + norm and up to 7 us behind, while the fused 1shot wins up
+# to 2 MB at TP2 (0.9-1.7 us) and 1 MB at TP4 (0.2-2 us); above these the two
+# run apart.
+_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES = {2: 2 << 20, 4: 1 << 20}
+_FUSED_RMSNORM_PARTIALS = 4096
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -230,6 +245,15 @@ class _Gfx1250Inbox:
 def _is_gfx1250(device: torch.device) -> bool:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return torch.cuda.get_device_properties(index).gcnArchName.startswith("gfx1250")
+
+
+def _fused_rmsnorm_requested() -> bool:
+    """Whether the server runs all-reduce fusion (--enable-rocm-allreduce-fusion)."""
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    return get_exec().comm.enable_aiter_allreduce_fusion
 
 
 # (JIT module, algorithm name, multicast) of one eager launch
@@ -430,6 +454,13 @@ class CustomAllReduceV2:
             dtype=torch.uint64,
             device=self.device,
         )
+        # fused 1shot all-reduce + RMSNorm (gfx1250 only): one tagged sum of
+        # squares per 32-vector segment of a row
+        self._rmsnorm_partials: Optional[torch.Tensor] = None
+        if is_gfx1250_supported():
+            self._rmsnorm_partials = torch.zeros(
+                _FUSED_RMSNORM_PARTIALS, dtype=torch.int64, device=self.device
+            )
         register_v2_push_slot_bytes(group, self._max_push_size)
         _lease = request_symm_workspace(
             group,
@@ -500,6 +531,10 @@ class CustomAllReduceV2:
         self._pending_graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
         self._num_registered_rows = 0
         self._in_capture = False  # inside capture()
+        if self._rmsnorm_partials is not None and _fused_rmsnorm_requested():
+            # a build error stops every rank here, not one rank mid-collective
+            for dtype in (torch.bfloat16, torch.float16):
+                get_all_reduce_rmsnorm_module(dtype, self.world_size)
         self.disabled = False
 
     @cached_property
@@ -715,6 +750,93 @@ class CustomAllReduceV2:
             graph_params=graph_row,
             use_multicast=use_multicast,
         )
+
+    def fused_allreduce_rmsnorm(
+        self,
+        input: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """All-reduce ``input``, add ``residual`` and RMSNorm the sum.
+
+        Returns ``(output, residual_out)``, or None outside gfx1250 or when the
+        all-reduce would not take the push plane; the caller then all-reduces
+        and norms separately. Up to ``_FUSED_RMSNORM_1SHOT_MAX_BYTES`` the
+        fused 1shot_push runs, above it the fused 2shot_push, whichever push
+        algorithm the plain all-reduce would take. At the world sizes in
+        ``_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES`` only the fused 1shot_push
+        runs, up to that size.
+        """
+        # _rmsnorm_partials is allocated on gfx1250 only
+        if self.disabled or self._rmsnorm_partials is None or input.dim() != 2:
+            return None
+        # the kernel is not a registered op, so compiled and piecewise-graph
+        # regions take the unfused all-reduce op
+        if torch.compiler.is_compiling() or is_in_tc_piecewise_cuda_graph():
+            return None
+        if input.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if residual.shape != input.shape or residual.dtype != input.dtype:
+            return None
+        if weight.dtype != input.dtype or weight.shape != input.shape[1:]:
+            return None
+        if not (
+            input.is_contiguous()
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            return None
+        num_rows, hidden = input.shape
+        row_bytes = hidden * input.element_size()
+        # the kernel holds a row in one 1024-thread block, 4 vectors per thread
+        if num_rows == 0 or row_bytes % 16 or row_bytes > 1024 * 4 * 16:
+            return None
+        # the kernel moves 16-byte vectors; the route ignores addresses, so that
+        # every rank takes the same kernel
+        input, residual, weight = (
+            t if t.data_ptr() % 16 == 0 else t.clone()
+            for t in (input, residual, weight)
+        )
+        nbytes = num_rows * row_bytes
+        if self.forced_algo is not None:
+            algo = self.forced_algo
+        else:
+            choice = choose_algo(
+                self.config, nbytes, can_use_graph=self._can_use_graph()
+            )
+            # hier_2shot_push also reports TWO_SHOT_PUSH; on partition pairs its
+            # pair + cross stages beat the flat 2shot_push this kernel runs
+            if choice is None or choice.use_hier or choice.algo is None:
+                return None
+            if not choice.algo.is_push():
+                return None
+            small_tp_max = _FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(self.world_size)
+            if small_tp_max is not None:
+                if nbytes > small_tp_max:
+                    return None
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            elif nbytes <= _FUSED_RMSNORM_1SHOT_MAX_BYTES:
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            else:
+                algo = AllReduceAlgo.TWO_SHOT_PUSH
+        if algo == AllReduceAlgo.ONE_SHOT_PUSH:
+            # a slot holds a rank's whole input; a partial per 512-byte segment
+            segments = -(-row_bytes // 512)
+            if nbytes > self._max_push_size:
+                return None
+            if num_rows * segments > self._rmsnorm_partials.numel():
+                return None
+            return custom_all_reduce_rmsnorm(
+                self.obj, input, residual, weight, eps, algo, self._rmsnorm_partials
+            )
+        if algo != AllReduceAlgo.TWO_SHOT_PUSH:
+            return None
+        # a slot holds the partial and the reduced copy of each rank's rows
+        rows_per_rank = -(-num_rows // self.world_size)
+        if 2 * rows_per_rank * row_bytes > self._max_push_size:
+            return None
+        return custom_all_reduce_rmsnorm(self.obj, input, residual, weight, eps, algo)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._num_registered_rows + len(self._pending_graph_inputs)

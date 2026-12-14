@@ -207,7 +207,10 @@ def _run_once(runner, gpu, token_lora_mapping, *, use_cuda_graph=False):
 
 
 def _workspace_buffer_names(runner) -> set[str]:
+    """Stage buffers of the runner's last forward and what its workspace keeps."""
     workspace = runner.workspace
-    return {key[0] for key in workspace._eager_buffers} | {
-        key[0] for key in workspace._graph_storage
-    }
+    return (
+        set(runner._stage_layout_cache[-1].slots)
+        | {key[0] for key in workspace._eager_buffers}
+        | {key[0] for key in workspace._graph_storage}
+    )

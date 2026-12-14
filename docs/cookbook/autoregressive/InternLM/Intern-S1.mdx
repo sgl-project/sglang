@@ -3,6 +3,7 @@ title: Intern-S1
 metatags:
     description: "Deploy Intern-S1 with SGLang - community contribution guide for InternLM's Intern-S1 model deployment."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
 
 import { InternS1Deployment } from '/src/snippets/autoregressive/intern-s1-deployment.jsx';

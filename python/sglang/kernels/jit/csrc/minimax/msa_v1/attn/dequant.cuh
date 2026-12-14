@@ -30,7 +30,10 @@ constexpr int32_t kRowsPerWarp = 4;
 constexpr int32_t kRowsPerBlock = kWarpsPerBlock * kRowsPerWarp;
 constexpr int64_t kMaxFullPageBatch = 4096;
 
-#if (__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4)
+// ptxas rejects the QMUL4 PTX (mul.e4m3x4.e2m1x4.e4m3x4) for sm_107a; msa_v1_compact_dequant.py defines
+// SGLANG_MSA_V1_FORCE_FP16_DEQUANT on SM107 so the FP16 fallback below is compiled instead.
+#if !defined(SGLANG_MSA_V1_FORCE_FP16_DEQUANT) && \
+    ((__CUDACC_VER_MAJOR__ > 13) || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
 #define SGLANG_MSA_V1_HAS_QMUL4 1
 #else
 #define SGLANG_MSA_V1_HAS_QMUL4 0

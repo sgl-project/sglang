@@ -10,8 +10,8 @@ from sglang.kernels.ops.speculative.lilicorr import MAX_FUSED_CANDIDATE_TOPK
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.models.dflash import candidate_topk
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,

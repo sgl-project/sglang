@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.storage.kvcr.host_layout import (
     storage_namespace,
 )
 from sglang.srt.mem_cache.storage.kvcr.inventory import KVCRInventory
+from sglang.srt.mem_cache.storage.kvcr.telemetry import IntervalStats, TelemetryLog
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,9 @@ _EXTRA_CONFIG_KEYS = frozenset(
         "control_host",
         "control_port",
         "enable_remote_hint",
+        "enable_telemetry",
         "extra_backend_tag",
+        "fetch_hinted_trailing",
         "local_dram_bytes",
         "local_dram_pool_pages",
         "nixl_listen_port",
@@ -232,6 +235,11 @@ class KVCRStore(HiCacheStorage):
         if unknown:
             logger.warning("KVCR ignores unknown extra-config keys: %s", unknown)
         self._remote_hint = _bool_option(self._extra, "enable_remote_hint")
+        self._fetch_hinted_trailing = _bool_option(
+            self._extra, "fetch_hinted_trailing", default=True
+        )
+        self._enable_telemetry = _bool_option(self._extra, "enable_telemetry")
+        self._telemetry = None
         if self._remote_hint and get_parallel().nnodes > 1:
             # Peers reach shard k at shard 0's advertised host, port + k.
             raise ValueError(
@@ -310,6 +318,8 @@ class KVCRStore(HiCacheStorage):
         if type(nixl_base_port) is not int or not 0 < nixl_base_port <= 65535:
             raise ValueError("KVCR nixl_listen_port must be a valid integer port")
         self._nixl_port = nixl_base_port + offset
+        # Telemetry lines name the rank by this port offset.
+        self._rank = offset
         # Both ranges add the same offset to their base; DP replicas up to this
         # one span (dp_rank + 1) strides, so the bases must be that far apart.
         span = (self.config.dp_rank + 1) * dp_stride
@@ -709,6 +719,7 @@ class KVCRStore(HiCacheStorage):
                         startup_timeout_seconds=self._extra.get(
                             "startup_timeout_seconds"
                         ),
+                        enable_telemetry=self._enable_telemetry,
                     ),
                     bindings=KVCRBindings(
                         request_pin=self._pinning.request_pin,
@@ -721,6 +732,9 @@ class KVCRStore(HiCacheStorage):
                             self._record_inventory
                             if self._inventory is not None
                             else None
+                        ),
+                        stats_factory=(
+                            IntervalStats if self._enable_telemetry else None
                         ),
                     ),
                     backend_configs=KVCRBackendConfigs(
@@ -746,6 +760,8 @@ class KVCRStore(HiCacheStorage):
                 os._exit(1)
             self._maps = mappings
             resources.pop_all()
+        if self._enable_telemetry:
+            self._telemetry = TelemetryLog(self._rank)
         # Peer source operations also need the public main-side poll while this
         # worker is idle. Polling only from a local read/write strands source
         # pin/refusal and lease-release callbacks until another request arrives.
@@ -915,6 +931,8 @@ class KVCRStore(HiCacheStorage):
             with self._completion:
                 busy = bool(self._drain_completed())
                 self._completion.notify_all()
+                if self._telemetry is not None:
+                    self._telemetry.maybe_log(self._runner)
             wait = (
                 _POLL_INTERVAL_SECONDS if busy else min(wait * 2, self._idle_poll_max)
             )
@@ -1069,13 +1087,14 @@ class KVCRStore(HiCacheStorage):
         for transfer in required:
             status = statuses.get(id(transfer))
             trailing = None
-            # FETCHABLE only means a router hint named the logical page; it
-            # does not prove the peer holds this pool's checkpoint. A resume
-            # boundary needs that state, so trailing pools count local hits.
+            # FETCHABLE: a hint named the page, so a peer may hold it. Trailing
+            # pools trust that unless fetch_hinted_trailing is off; a wrong
+            # guess discards the hybrid prefetch, as for a full page.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))
-                accepted = (QueryStatus.HIT,)
+                if not self._fetch_hinted_trailing:
+                    accepted = (QueryStatus.HIT,)
             elif transfer.hit_policy != PoolHitPolicy.ALL_PAGES:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             exists = (
@@ -1120,6 +1139,13 @@ class KVCRStore(HiCacheStorage):
             self._poll_thread.join()
         with self._lock:
             if self._runner is not None:
+                if self._telemetry is not None:
+                    # KVCR applies its progress-thread metrics only in
+                    # poll_completed: drain once since the poll thread's last
+                    # drain, then log the last interval.
+                    self._drain_completed()
+                    self._completion.notify_all()
+                    self._telemetry.maybe_log(self._runner, force=True)
                 try:
                     self._runner.close()
                 except Exception:

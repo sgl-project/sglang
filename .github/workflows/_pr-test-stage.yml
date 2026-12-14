@@ -14,6 +14,18 @@ on:
         description: 'Caller job key, the suite {stage}-test-{runner_config}; used for partitions[suite] lookup.'
         type: string
         required: true
+      gate:
+        description: 'check_changes output that gates the job in place of main_package or sgl_kernel; empty keeps those.'
+        type: string
+        default: ''
+      suites:
+        description: 'For a lane: comma list of the suites it draws from. compute_partitions.py reads it here, and partitions[self_name].suites names the ones that run.'
+        type: string
+        default: ''
+      test_group:
+        description: 'For a lane: group in scripts/ci/rerun_test_groups.json; only its files in the suites run.'
+        type: string
+        default: ''
       runner_config:
         description: 'Key in scripts/ci/runner_configs.yml. With the stage, resolves install script, artifact version, install timeout, runs-on label, and rdma_devices.'
         type: string
@@ -83,6 +95,9 @@ on:
 # workflow-level env across the workflow_call boundary, so anything pr-test.yml
 # defines must be redeclared here for the called job to see the same context.
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
   NCCL_NVLS_ENABLE: "0"
   # base-a runs the fwd-occupancy sanity kit; async-assert probes add GPU work
@@ -101,12 +116,14 @@ env:
   HF_HUB_ETAG_TIMEOUT: 300
   SKIP_PR_TEST_HEALTH_CHECK: ${{ (inputs.scheduled || fromJson(inputs.caller_inputs).skip_pr_test_health_check || fromJson(inputs.caller_inputs).test_parallel_dispatch || fromJson(inputs.caller_inputs).run_all_tests) && 'true' || 'false' }}
   PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
-  USE_VENV: false
+  # Trial branch: each job installs into its own /tmp venv (deleted after the job), so torch 2.15 never lands in the runners' shared env.
+  USE_VENV: "1"
 
 jobs:
   run:
     name: ${{ inputs.self_name }} (${{ matrix.partition }})
-    # Runs on schedule / parallel-dispatch / non-failed PR with main_package or sgl_kernel changes.
+    # Runs on schedule / parallel-dispatch / non-failed PR with main_package or sgl_kernel changes,
+    # or a lane's gate. A lane with no files to run has no partitions entry.
     # `runner_filter` is matched here rather than in each caller's job `if`: a
     # caller that declares its runners as a matrix cannot, since job-level `if`
     # sees github/needs/vars/inputs but not `matrix`. Callers that never declare
@@ -118,7 +135,8 @@ jobs:
        fromJson(inputs.caller_inputs).runner_filter == 'all' ||
        fromJson(inputs.caller_inputs).runner_filter == inputs.runner_config) &&
       ((github.event_name == 'schedule' || fromJson(inputs.caller_inputs).test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
-      (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).sgl_kernel == 'true')
+      (inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).sgl_kernel == 'true') ||
+       inputs.gate != '' && fromJson(inputs.check_changes)[inputs.gate] == 'true' && fromJson(inputs.partitions)[inputs.self_name] != null)
     # runs-on resolved from runs_on_map; check-changes already substituted
     # $b200_runner (see runner_configs.py --map). rdma_devices is exported
     # below in a setup step via $GITHUB_ENV.
@@ -280,9 +298,16 @@ jobs:
           # Left unconditional because an `env:` key cannot be omitted, and an empty
           # value would reach the runai streamer as a malformed limit.
           RUNAI_STREAMER_MEMORY_LIMIT: 0
+          SUITES: ${{ fromJson(inputs.partitions)[inputs.self_name].suites || inputs.self_name }}
+          TEST_GROUP: ${{ inputs.test_group }}
         run: |
+          only_files=()
+          if [ -n "$TEST_GROUP" ]; then
+            python3 scripts/ci/rerun_groups.py "$TEST_GROUP" --output "$RUNNER_TEMP/test-group-files.txt"
+            only_files=(--only-file-list "$RUNNER_TEMP/test-group-files.txt")
+          fi
           cd test
-          python3 run_suite.py --hw cuda --suite ${{ inputs.self_name }} \
+          python3 run_suite.py --hw cuda --suite "$SUITES" "${only_files[@]}" \
             --auto-partition-id ${{ matrix.partition }} \
             --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} \
             --partition-model-file /tmp/partition-model.json \

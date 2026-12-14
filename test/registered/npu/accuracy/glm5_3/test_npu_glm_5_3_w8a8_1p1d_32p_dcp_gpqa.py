@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 
@@ -6,12 +7,17 @@ import requests
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
     TestNpuAccuracyMultiNodePdSepTestCaseBase,
 )
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
+    NIC_NAME,
+    check_role,
+    get_mooncake_master_server_address,
+)
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     GLM_5_3_W8A8_MODEL_PATH,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
+    resolve_local_ip,
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
@@ -31,7 +37,6 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
     # "DEEPEP_HCCL_BUFFSIZE": "2500",
@@ -43,6 +48,17 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     # "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # The prefill ranks finish Mooncake store setup minutes apart; the HiCache
+    # sync groups are built over a world HCCL domain right after, so the
+    # default 120s connect timeout would expire on the early ranks.
+    "HCCL_CONNECT_TIMEOUT": "1800",
+    "HCCL_EXEC_TIMEOUT": "1800",
+    # L3 store client: MemFabric TENT transport over the NPU device path. The
+    # store endpoint travels in the extra-config JSON and MC_TENT_CONF, both
+    # built in setUpClass.
+    "MF_STORE_PROTOCOL": "device_sdma",
+    # Keep the storage engine independent of the PD Mooncake transfer engine.
+    "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
 }
 
 GLM_5_3_DCP_PD_SEP_DECODE_ENVS = {
@@ -125,9 +141,25 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "--enable-hierarchical-cache",
     "--hicache-io-backend",
     "kernel_ascend",
+    # Ratio-based sizing keeps the L2 host pool proportional to the device pool.
+    # A fixed --hicache-size 80 allocated ~88 GB of host pool per rank, which
+    # exhausted the host huge pages and made the Mooncake store's HalMemCreate
+    # fall back to 2MB pages (12+ minutes per rank, or a hard hang).
     "--hicache-ratio",
     1.2,
+    "--hicache-mem-layout",
+    "page_first",
+    "--hicache-write-policy",
+    "write_through",
+    "--hicache-storage-prefetch-policy",
+    "wait_complete",
+    "--hicache-storage-backend",
+    "mooncake",
     "--enable-cache-report",
+    # Store setup blocks a scheduler for minutes; the 300s default would keep
+    # dumping thread stacks instead of letting startup finish.
+    "--watchdog-timeout",
+    9000,
     # EPLB is disabled for now: the community build rejects EPLB when pp-size > 1,
     # and the prefill side runs pp-size=4. Restore this block once that conflict is resolved.
     # "--enable-eplb",
@@ -219,8 +251,6 @@ GLM_5_3_DCP_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": GLM_5_3_DCP_PD_SEP_PREFILL_ENVS,
     "decode_envs": GLM_5_3_DCP_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--policy",
-        "round_robin",
         "--request-timeout-secs",
         7200,
         "--disable-circuit-breaker",
@@ -303,7 +333,25 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
     def setUpClass(cls):
         # The Mooncake disaggregation transfer backend runs on both the prefill
         # and the decode node, so both get the TENT config and the
-        # memfabric/mooncake library path of this pod.
+        # memfabric/mooncake library path of this pod. Only the prefill node
+        # runs the L3 store client: the store config is one JSON passed through
+        # --hicache-storage-backend-extra-config (once it carries
+        # master_server_address the client ignores the MOONCAKE_* env vars).
+        # The master runs on the first prefill pod; each scheduler rank
+        # contributes global_segment_size // (tp_size * pp_size), so 16gb over
+        # tp8 x pp4 = 32 ranks gives 512 MiB per rank. Those 32 ranks span the
+        # 2 prefill nodes, i.e. 16 ranks and ~8 GiB per node, matching the
+        # other NPU L3 cases without starving the L2 host pool.
+        l3_config = json.dumps(
+            {
+                "master_server_address": get_mooncake_master_server_address(),
+                "metadata_server": "P2PHANDSHAKE",
+                "protocol": "ascend",
+                "global_segment_size": "16gb",
+                "local_hostname": resolve_local_ip(),
+                "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-dcp",
+            }
+        )
         mooncake_envs = {
             # TENT transport over the NPU device path.
             "MC_USE_TENT": "1",
@@ -317,6 +365,11 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
         }
         cls.model_config = {
             **GLM_5_3_DCP_PD_SEP_MODEL_CONFIG,
+            "prefill_args": [
+                *GLM_5_3_DCP_PD_SEP_MODEL_CONFIG["prefill_args"],
+                "--hicache-storage-backend-extra-config",
+                l3_config,
+            ],
             "prefill_envs": {
                 **GLM_5_3_DCP_PD_SEP_MODEL_CONFIG["prefill_envs"],
                 **mooncake_envs,

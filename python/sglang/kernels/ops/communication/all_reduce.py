@@ -271,6 +271,60 @@ def custom_all_reduce(
 
 
 @cache_once
+def get_all_reduce_rmsnorm_module(dtype: torch.dtype, world_size: int) -> Module:
+    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    return load_jit(
+        "custom_all_reduce_rmsnorm",
+        *args,
+        cuda_files=["distributed/custom_all_reduce_rmsnorm.cuh"],
+        cuda_wrappers=[("all_reduce_rmsnorm", f"AllReduceRMSNormKernel<{args}>::run")],
+    )
+
+
+@debug_kernel_api
+def custom_all_reduce_rmsnorm(
+    comm: Communicator,
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    algo: AllReduceAlgo = AllReduceAlgo.TWO_SHOT_PUSH,
+    partials: torch.Tensor | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``residual_out = all_reduce(input) + residual``;
+    ``output = rmsnorm(residual_out) * weight``, over the push plane with
+    ``algo`` (1shot_push or 2shot_push).
+
+    1shot_push needs ``partials``: a rank-local int64 buffer of at least
+    ``rows * ceil(hidden * itemsize / 16 / 32)`` entries, owned by the caller
+    and used only by this kernel on ``comm``. It must start zero-filled, as a
+    stale word carrying the current round's tag reads as published; after that
+    the round tags make a reset unnecessary.
+
+    :returns: ``(output, residual_out)``
+    """
+    assert algo.is_push(), algo
+    if partials is None:
+        assert algo == AllReduceAlgo.TWO_SHOT_PUSH, "1shot_push needs partials"
+        partials = torch.empty(0, dtype=torch.int64, device=input.device)
+    module = get_all_reduce_rmsnorm_module(input.dtype, comm.world_size)
+    output = torch.empty_like(input)
+    residual_out = torch.empty_like(residual)
+    module.all_reduce_rmsnorm(
+        comm,
+        input,
+        residual,
+        weight,
+        output,
+        residual_out,
+        partials,
+        eps,
+        algo.algo_name,
+    )
+    return output, residual_out
+
+
+@cache_once
 def get_fused_parallel_qknorm_module(
     dtype: torch.dtype, world_size: int, q_dim: int, k_dim: int
 ) -> Module:

@@ -67,13 +67,19 @@ def _qwen3_moe_family_overrides(server_args: Any, hf_config: Any) -> dict:
                 and cfg.moe_a2a_backend in ("none", "flashinfer_nvlink_one_sided")
                 and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
             )
+            use_lora_w4a16 = (
+                cfg.moe_runner_backend in ("lora_marlin", "lora_cutedsl")
+                and cfg.moe_a2a_backend == "none"
+            )
             if (
                 cfg.moe_runner_backend not in ("auto", "marlin")
                 and not use_cutedsl_w4a16
+                and not use_lora_w4a16
             ):
                 raise ValueError(
                     "W4A16_NVFP4 MoE layers require --moe-runner-backend=marlin, "
-                    "or flashinfer_cutedsl with --moe-a2a-backend=none/flashinfer_nvlink_one_sided "
+                    "lora_marlin, lora_cutedsl, or flashinfer_cutedsl with "
+                    "--moe-a2a-backend=none/flashinfer_nvlink_one_sided "
                     "and SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
                 )
             if cfg.moe_runner_backend == "auto":

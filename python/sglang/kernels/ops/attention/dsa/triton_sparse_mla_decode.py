@@ -8,13 +8,16 @@ on DSA shapes:
   output:  [1, bs, H, D_V]  bf16
 """
 
+import functools
+
 import torch
+import triton
+from packaging.version import Version
 
 from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _FP8_MAX,
     _LOG2E,
     _PREFERRED_BLOCK_K,
-    _as_scaled_fp8_kv,
     _cu_count,
     _gfx950_sparse_mla_kv_splits,
     _gfx950_sparse_mla_num_warps,
@@ -23,17 +26,42 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _next_pow2,
     _no_async_copy,
     _page_offsets_fit_i32,
+    _prepare_mla_kv_format,
     _reduce_d_chunk,
     _row_strides,
     _sparse_mla_block_k,
     _sparse_mla_fused_kernel,
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
-    _validate_input_dtypes,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _fp8_lengths_split_pipe_stages() -> int:
+    """PIPE_STAGES for an FP8 split-K launch with ``lengths`` (DCP decode).
+
+    Workaround for a compiler bug; the kernel itself is correct. On gfx950,
+    Triton 3.9.0 compiles this launch with three stages (the default) into
+    code that returns wrong results, different on every run: two chained MFMA
+    instructions of different kinds end up too close together, without the
+    wait the hardware needs between them. Two stages only change the order in
+    which the compiler emits the loop; in that order the two are far enough
+    apart. That is checked in the generated assembly, not guaranteed.
+
+    The real fix is in the compiler (llvm/llvm-project#218363), which Triton
+    3.9.0 does not include. Two stages are used only on Triton 3.9.x, where
+    they were checked. Other versions keep three stages: on 3.8.0 two stages
+    hit the same bug, and later versions are expected to have the fix
+    (test_dcp_owned_asm_gfx95.py covers this launch).
+    """
+    if not is_gfx95_supported():
+        return 3
+    triton_version = Version(Version(triton.__version__).base_version)
+    return 2 if Version("3.9") <= triton_version < Version("3.10") else 3
 
 
 def _gfx950_sparse_mla_decode_tile_config(
@@ -90,6 +118,7 @@ def triton_sparse_mla_decode_splitk(
     lengths: torch.Tensor | None = None,
     expected_topk: int | None = None,
     natural_lse: bool = False,
+    kv_format: str = "auto",
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K Triton sparse MLA decode (DSv4 pattern).
 
@@ -104,10 +133,14 @@ def triton_sparse_mla_decode_splitk(
              transform_index_page_table_dcp (transform_index.py) or dcp_local_topk.
     expected_topk: typical lengths value, which sizes the split count instead of topk
     natural_lse: return the LSE in natural log, -inf for a row with no key
+    kv_format: "auto" (BF16/FP8) or "mxfp4" (BF16 Q + uint8 [pages,1,400] packed
+        rows with BF16-aligned stride >= 400 and bounded [-30, 30] E8M0 scales).
     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
     """
-    kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
-    is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
+    kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
+        q_nope, q_rope, kv, d_v, kv_format
+    )
+    kv_mxfp4 = kv_format == "mxfp4"
     use_fp8_dot = is_fp8 and not kv_scaled
     bs, H, d_v_in = q_nope.shape
     assert d_v_in == d_v
@@ -205,7 +238,7 @@ def triton_sparse_mla_decode_splitk(
                 _FP8_MAX,
                 topk=topk,
                 H=H,
-                KV_DIM=kv_dim,
+                KV_DIM=kv_row_stride,
                 D_V=d_v,
                 D_TAIL=d_tail,
                 NUM_GROUPS=num_groups,
@@ -217,6 +250,8 @@ def triton_sparse_mla_decode_splitk(
                 USE_TOPK_LENGTH=lengths is not None,
                 TOPK_TAIL_INVALID=lengths is not None,
                 KV_SCALED=kv_scaled,
+                KV_MXFP4=kv_mxfp4,
+                MXFP4_HW_UNPACK=mxfp4_hw_unpack,
                 BLOCK_H=BLOCK_H,
                 BLOCK_K=BLOCK_K,
                 USE_I64_PAGE=not (
@@ -266,7 +301,7 @@ def triton_sparse_mla_decode_splitk(
             _FP8_MAX,
             topk=topk,
             H=H,
-            KV_DIM=kv_dim,
+            KV_DIM=kv_row_stride,
             D_V=d_v,
             D_TAIL=d_tail,
             NUM_GROUPS=num_groups,
@@ -275,9 +310,16 @@ def triton_sparse_mla_decode_splitk(
             STRIDE_QR_T=stride_qr_t,
             STRIDE_QR_H=stride_qr_h,
             USE_FP8_DOT=use_fp8_dot,
+            KV_MXFP4=kv_mxfp4,
+            MXFP4_HW_UNPACK=mxfp4_hw_unpack,
             KV_SPLITS=kv_splits,
             BLOCK_H=BLOCK_H,
             BLOCK_K=BLOCK_K,
+            PIPE_STAGES=(
+                _fp8_lengths_split_pipe_stages()
+                if lengths is not None and use_fp8_dot
+                else 3
+            ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
             KV_SCALED=kv_scaled,

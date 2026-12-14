@@ -273,7 +273,7 @@ Parameters:
 - `label_token_ids`: Token IDs to compute probabilities for
 - `apply_softmax`: Whether to apply softmax to get normalized probabilities (default: False)
 - `item_first`: Whether items come first in concatenation order (default: False)
-- `model`: Model name
+- `model`: Model name. Use `base:adapter` to select a loaded LoRA adapter.
 
 `query` and `items` also accept token ids, with `query` set to `[]` when each item is a complete prompt. `label_token_ids` can be one list per item. `temperature` divides the label logits before the softmax and needs `apply_softmax`, and `return_token_logprobs` adds `token_logprobs`, the full-vocabulary log-probabilities of the labels.
 

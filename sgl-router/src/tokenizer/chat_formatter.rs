@@ -445,18 +445,13 @@ impl ChatFormatter {
             .context("a DeepSeek prompt is segmented")?;
         Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
     }
-    fn effective_effort(&self, request: &JsonValue) -> Option<JsonValue> {
-        request_effort(request).or_else(|| {
-            self.worker_defaults
-                .get("reasoning_effort")
-                .filter(|v| !v.is_null())
-                .cloned()
-        })
-    }
-
     /// Request kwargs plus the thinking/effort defaults SGLang derives from
     /// `reasoning` / `reasoning_effort` (`protocol.py::normalize_reasoning_inputs`).
-    fn template_kwargs(&self, request: &JsonValue) -> Result<ChatTemplateKwargs> {
+    fn template_kwargs(
+        &self,
+        request: &JsonValue,
+        mistral_common: bool,
+    ) -> Result<ChatTemplateKwargs> {
         let mut kwargs: ChatTemplateKwargs = match request.get("chat_template_kwargs") {
             None | Some(JsonValue::Null) => ChatTemplateKwargs::new(),
             Some(v) => serde_json::from_value(v.clone()).context("chat_template_kwargs")?,
@@ -507,8 +502,13 @@ impl ChatFormatter {
         for (key, value) in &self.worker_defaults {
             kwargs.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        if let Some(effort) = self.effective_effort(request) {
-            kwargs.entry("reasoning_effort".into()).or_insert(effort);
+        if let Some(effort) = request_effort(request) {
+            if mistral_common {
+                // mistral-common resolves request effort before server defaults.
+                kwargs.insert("reasoning_effort".into(), effort);
+            } else {
+                kwargs.entry("reasoning_effort".into()).or_insert(effort);
+            }
         }
         for (key, value) in &self.defaults {
             kwargs.entry(key.clone()).or_insert_with(|| value.clone());
@@ -518,13 +518,17 @@ impl ChatFormatter {
 
     /// Rendered prompt plus the assistant continuation prefix SGLang tokenizes
     /// separately (`_handle_last_assistant_message`).
-    fn render_parts(&self, request: &JsonValue) -> Result<(RenderedPrompt, String)> {
+    fn render_parts(
+        &self,
+        request: &JsonValue,
+        mistral_common: bool,
+    ) -> Result<(RenderedPrompt, String)> {
         if let Some(formatter) = &self.processor {
             return formatter
                 .render_request(request.clone(), &self.worker_defaults)
                 .context("render chat");
         }
-        let kwargs = self.template_kwargs(request)?;
+        let kwargs = self.template_kwargs(request, mistral_common)?;
         let continuing = request["continue_final_message"] == true;
         let mut messages: Vec<JsonValue> = request["messages"]
             .as_array()
@@ -558,7 +562,7 @@ impl ChatFormatter {
     /// images renders with its image placeholders (the engine expands each from
     /// the image's pixels), so these ids count the prompt without its images.
     pub fn encode(&self, tokenizer: &Tokenizer, request: &JsonValue) -> Result<Vec<u32>> {
-        self.encode_rendered(tokenizer, request).map(|(ids, _)| ids)
+        self.encode_for_worker(tokenizer, request, false, false)
     }
 
     /// [`Self::encode`] for routing: a chat with images carries, after each
@@ -571,8 +575,18 @@ impl ChatFormatter {
         tokenizer: &Tokenizer,
         request: &JsonValue,
     ) -> Result<Vec<u32>> {
-        let (ids, images) = self.encode_rendered(tokenizer, request)?;
-        if images.is_empty() {
+        self.encode_for_worker(tokenizer, request, true, false)
+    }
+
+    pub(super) fn encode_for_worker(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<Vec<u32>> {
+        let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        if !routing || images.is_empty() {
             return Ok(ids);
         }
         Ok(super::tag_images(
@@ -587,6 +601,7 @@ impl ChatFormatter {
         &self,
         tokenizer: &Tokenizer,
         request: &JsonValue,
+        mistral_common: bool,
     ) -> Result<(Vec<u32>, Vec<String>)> {
         if let Some(formatter) = self.processor.as_ref() {
             // A text chat renders once and encodes on the router's tokenizer, errors
@@ -612,7 +627,7 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request)?;
+        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
@@ -643,7 +658,7 @@ impl ChatFormatter {
 
     /// Use `encode` for token ids to preserve continuation boundaries.
     pub fn render(&self, request: &JsonValue) -> Result<String> {
-        let (prompt, prefix) = self.render_parts(request)?;
+        let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
 }
@@ -1326,6 +1341,46 @@ mod tests {
                 "defaults={defaults}, request={req}"
             );
         }
+    }
+
+    #[test]
+    fn mistral_common_request_effort_wins_over_server_default() {
+        let enc = jinja(json!({"chat_template": "{{ reasoning_effort }}"}))
+            .with_defaults(&serde_json::from_value(json!({"reasoning_effort":"none"})).unwrap());
+        let tokenizer =
+            crate::tokenizer::adapter::load("tests/fixtures/tiny_tokenizer.json").unwrap();
+        let mut req = request(json!([{"role":"user","content":"hi"}]));
+        let high = crate::tokenizer::adapter::encode(&tokenizer, "high").unwrap();
+        let none = crate::tokenizer::adapter::encode(&tokenizer, "none").unwrap();
+        assert_eq!(high.len(), none.len());
+        assert_ne!(high, none);
+        for routing in [false, true] {
+            for controls in [
+                json!({"reasoning_effort":"high"}),
+                json!({"chat_template_kwargs":{"reasoning_effort":"high"}}),
+            ] {
+                let mut req = req.clone();
+                req.as_object_mut()
+                    .unwrap()
+                    .extend(controls.as_object().unwrap().clone());
+                assert_eq!(
+                    enc.encode_for_worker(&tokenizer, &req, routing, true)
+                        .unwrap(),
+                    high
+                );
+                assert_eq!(
+                    enc.encode_for_worker(&tokenizer, &req, routing, false)
+                        .unwrap(),
+                    none
+                );
+            }
+        }
+        req["chat_template_kwargs"] = json!({"reasoning_effort":null});
+        assert_eq!(
+            enc.encode_for_worker(&tokenizer, &req, false, true)
+                .unwrap(),
+            none
+        );
     }
 
     #[test]

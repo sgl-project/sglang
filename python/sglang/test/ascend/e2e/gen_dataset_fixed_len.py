@@ -408,7 +408,7 @@ def generate_random_dataset(
     output_len=1024,
     range_ratio=1,
 ):
-    """Generate a random dataset with logic matching bench_serving's --dataset-name random.
+    """Generate a random dataset with logic matching server_traffic's --dataset-name random.
 
     Samples real conversation text from the ShareGPT dataset as prompts, adjusting
     to the target token length via truncation or repetition. Input/output lengths

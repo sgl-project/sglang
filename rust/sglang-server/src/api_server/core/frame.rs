@@ -54,6 +54,7 @@ impl From<ChunkEvent> for CoreOutput {
             prompt_tokens,
             cached_tokens,
             reasoning_tokens,
+            spec_verify_ct: _,
             text,
             completion_tokens,
             stop_token_trimmed,
@@ -285,6 +286,8 @@ pub(crate) enum HealthStatus {
     Healthy,
     NotReady,
     Stalled,
+    /// A runtime thread died of a panic; no probe was sent.
+    ThreadPanicked,
     /// A graceful drain has begun; no probe was sent.
     Draining,
 }

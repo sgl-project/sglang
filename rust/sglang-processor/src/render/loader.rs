@@ -15,7 +15,7 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
+    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
     preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 
@@ -150,6 +150,7 @@ impl ChatFormatter {
         );
         let qwen38 = config["chat_template"].as_str().filter(|t| is_qwen38(t));
         let step3p5 = config["chat_template"].as_str().is_some_and(is_step3p5);
+        let beam = config["chat_template"].as_str().is_some_and(is_beam);
         let thinking = ThinkingTemplates::from_config(config);
         let mut render_config = config.clone();
         let message_context = if glm53 {
@@ -158,6 +159,8 @@ impl ChatFormatter {
             preserve_messages(&mut render_config, "__sglang_minimax_m3_messages")
         } else if qwen38.is_none() && step3p5 {
             preserve_messages(&mut render_config, "__sglang_step3p5_messages")
+        } else if qwen38.is_none() && beam {
+            preserve_messages(&mut render_config, "__sglang_beam_messages")
         } else {
             String::new()
         };
@@ -202,6 +205,11 @@ impl ChatFormatter {
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),
+            }
+        } else if beam {
+            Self::Beam {
+                formatter,
+                message_context,
             }
         } else {
             let developer_errors = DeveloperErrors::probe(config, &formatter);

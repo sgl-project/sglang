@@ -201,7 +201,7 @@ Use the SGLang benchmarking suite to test model performance with different workl
 ### 5.1 Basic Benchmark Command
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --dataset-name random \
   --num-prompts 1000 \

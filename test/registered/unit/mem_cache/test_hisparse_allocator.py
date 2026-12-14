@@ -15,7 +15,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHiSparseDecodeRemap(CustomTestCase):
@@ -205,11 +205,11 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
         )
 
     def test_mooncake_transfer_metadata_carries_device_page_indices(self):
-        from sglang.srt.disaggregation.mooncake.conn import TransferInfo
+        from sglang.srt.disaggregation.mooncake.wire.legacy import parse_transfer
 
         host_pages = np.array([7, 8], dtype=np.int32)
         device_pages = np.array([21, 22], dtype=np.int32)
-        info = TransferInfo.from_zmq(
+        info = parse_transfer(
             [
                 b"9",
                 b"127.0.0.1",

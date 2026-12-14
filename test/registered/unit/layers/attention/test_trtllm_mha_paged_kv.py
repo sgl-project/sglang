@@ -36,7 +36,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _strided_rows(num_slots, row_shape, slot_stride):
@@ -90,7 +90,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         backend.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: access
         )
-        backend.runner_ids = SimpleNamespace(is_translating=False)
+        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(

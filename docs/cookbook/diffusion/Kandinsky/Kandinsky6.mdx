@@ -2,13 +2,14 @@
 title: Kandinsky6
 description: "Deploy Kandinsky 6.0 for joint text- and image-conditioned video and audio generation."
 modalities: [video, audio]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Kandinsky/kandinsky6.jsx';
 
-<DiffusionModelTags tags={["video + audio", "text-to-video", "image-conditioning", "5 seconds"]} />
+<DiffusionModelTags tags={["video + audio", "text-to-video", "image-to-video", "5 seconds"]} />
 
 ## 1. Quick start
 

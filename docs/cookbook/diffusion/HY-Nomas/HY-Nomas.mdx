@@ -6,6 +6,7 @@ metatags:
 tag: EXPERIMENTAL
 modalities: [video]
 use_cases: [robotics]
+capabilities: [world-model]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

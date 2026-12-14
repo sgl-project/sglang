@@ -4,6 +4,8 @@ description: Serve FLUX.3 Image Klein text-to-image generation and image editing
 metatags:
     description: "Serve FLUX.3 Image Klein, Black Forest Labs' 5.6B text-to-image and image editing model, with SGLang Diffusion."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [i2i]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

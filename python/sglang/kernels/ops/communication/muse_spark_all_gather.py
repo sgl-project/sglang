@@ -88,6 +88,20 @@ def gemm_ag_supported(
     )
 
 
+def all_gather_supported(
+    comm: Optional[WorkspaceLease], num_tokens: int, hidden_size: int
+) -> bool:
+    """Whether :func:`all_gather` can gather ``num_tokens`` bf16 rows of ``hidden_size``."""
+    return (
+        comm is not None
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and 1 <= num_tokens <= MAX_TOKENS
+        and hidden_size % (comm.world_size * _VEC) == 0
+        and num_tokens * hidden_size * 2 <= comm.request.push_slot_bytes
+    )
+
+
 def all_gather(
     comm: WorkspaceLease,
     local: torch.Tensor,

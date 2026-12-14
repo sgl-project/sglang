@@ -32,7 +32,7 @@ from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 _STARTUP_MODULE = (
@@ -41,7 +41,7 @@ _STARTUP_MODULE = (
 
 
 class _CanonicalModel:
-    pass
+    supports_startup_weight_overlap = True
 
 
 class _ExternalModel:
@@ -185,10 +185,6 @@ class TestStartupWeightLoadSelector(CustomTestCase):
                     resolved_model_class or _CanonicalModel,
                     architecture,
                 ),
-            ),
-            patch(
-                f"{_STARTUP_MODULE}._get_canonical_model_class",
-                return_value=_CanonicalModel,
             ),
         ):
             return StartupWeightLoadManager.create(

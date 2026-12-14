@@ -61,6 +61,7 @@ from openai.types.shared.response_format_json_object import ResponseFormatJSONOb
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -72,6 +73,11 @@ from pydantic import (
     model_validator,
 )
 from typing_extensions import Literal
+
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    set_request_answer_frame,
+)
 
 try:
     from xgrammar import StructuralTag
@@ -281,9 +287,18 @@ class JsonSchemaResponseFormat(BaseModel):
     strict: Optional[StrictBool] = None
 
 
+JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
+
+
 class ResponseFormat(BaseModel):
     type: Literal["text", "json_object", "json_schema"]
     json_schema: Optional[JsonSchemaResponseFormat] = None
+
+
+def _set_answer_allows_tools(params: Dict, tools: Optional[list], tool_choice) -> None:
+    """A JSON answer may give way to tool calls when the request offers tools."""
+    if tools and tool_choice != "none":
+        set_request_answer_frame(params, ANSWER_FRAME_ALLOWS_TOOLS)
 
 
 class StructuresResponseFormat(BaseModel):
@@ -547,6 +562,20 @@ class ChatCompletionMessageContentTextPart(BaseModel):
     text: str
 
 
+class ChatCompletionMessageContentThinkingPart(BaseModel):
+    type: Literal["thinking", "reasoning"]
+    thinking: Optional[str] = None
+    text: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_payload(self):
+        if (self.thinking is None) == (self.text is None):
+            raise ValueError(
+                "thinking parts require exactly one of 'thinking' or 'text'"
+            )
+        return self
+
+
 class ChatCompletionMessageContentImageURL(BaseModel):
     url: str
     detail: Optional[Literal["auto", "low", "high"]] = "auto"
@@ -663,6 +692,7 @@ class ChatCompletionMessageContentToolReferenceBlock(BaseModel):
 
 ChatCompletionMessageContentPart = Union[
     ChatCompletionMessageContentTextPart,
+    ChatCompletionMessageContentThinkingPart,
     ChatCompletionMessageContentImagePart,
     ChatCompletionMessageContentVideoPart,
     ChatCompletionMessageContentAudioPart,
@@ -774,10 +804,45 @@ class ChatCompletionMessageGenericParam(BaseModel):
             return v_lower
         raise ValueError("'role' must be a string")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reasoning_alias(cls, data):
+        # Prior-turn reasoning may arrive as `reasoning`; reasoning_content wins
+        # if both are given.
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("role"), str)
+            and data["role"].lower() == "assistant"
+            and isinstance(data.get("reasoning"), str)
+            and data.get("reasoning_content") is None
+        ):
+            data = {**data, "reasoning_content": data["reasoning"]}
+        return data
+
+    @model_validator(mode="after")
+    def validate_thinking_parts_role(self):
+        if self.role != "assistant" and isinstance(self.content, list):
+            for part in self.content:
+                if isinstance(part, ChatCompletionMessageContentThinkingPart):
+                    raise ValueError(
+                        "thinking content parts are only valid in assistant messages"
+                    )
+        return self
+
 
 class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
+
+    @model_validator(mode="after")
+    def validate_thinking_parts_role(self):
+        if isinstance(self.content, list):
+            for part in self.content:
+                if isinstance(part, ChatCompletionMessageContentThinkingPart):
+                    raise ValueError(
+                        "thinking content parts are only valid in assistant messages"
+                    )
+        return self
 
 
 ChatCompletionMessageParam = Union[
@@ -868,19 +933,30 @@ ReasoningEffortTier = Literal[
 # The typed /v1/responses stream events validate against OpenAI's narrower
 # ``Reasoning.effort``; echoing a tier outside this set kills the stream.
 ECHOABLE_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+
+
+def _alias_off_effort(effort: Any) -> Any:
+    """Map "off", Qwen4's documented name for the "none" tier, onto it."""
+    return "none" if effort == "off" else effort
+
+
 # Chat Completions and /v1/tokenize additionally accept a fine-grained float in
 # [0.0, 0.99] as an sglang extension (not part of the OpenAI schema, so the
 # /v1/responses surface deliberately keeps the string tiers only). Single-sourced
 # so these surfaces cannot drift apart.
-ReasoningEffortType = Optional[
-    Union[
-        ReasoningEffortTier,
-        Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
-    ]
+ReasoningEffortType = Annotated[
+    Optional[
+        Union[
+            ReasoningEffortTier,
+            Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
+        ]
+    ],
+    BeforeValidator(_alias_off_effort),
 ]
 
 
 def _parse_effort(effort: Any, field: str) -> Union[str, float]:
+    effort = _alias_off_effort(effort)
     if isinstance(effort, str) and effort in get_args(ReasoningEffortTier):
         return effort
     if isinstance(effort, (int, float)) and not isinstance(effort, bool):
@@ -917,6 +993,7 @@ class DocSplitOptions(BaseModel):
 
 
 class ChatCompletionRequest(PDRoutingFields):
+    _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
@@ -926,6 +1003,8 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
+    _continuation_prefix: Optional[str] = PrivateAttr(default=None)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -974,6 +1053,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
+    # Whether prompt construction left generation inside an open <think> block.
+    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
@@ -983,6 +1064,7 @@ class ChatCompletionRequest(PDRoutingFields):
     # Indices of the messages the client sent a non-empty `tools` on, including
     # user messages, whose model drops the field.
     _message_tools_indices: List[int] = PrivateAttr(default_factory=list)
+    _joined_assistant_indices: frozenset[int] = PrivateAttr(default=frozenset())
     parallel_tool_calls: bool = True
     return_hidden_states: Union[bool, Literal["last"]] = False
     return_routed_experts: bool = False
@@ -1139,9 +1221,12 @@ class ChatCompletionRequest(PDRoutingFields):
             raise ValueError(f"{info.field_name} must not be a boolean")
         return value
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_inputs(cls, values: Dict):
+    def normalize_reasoning_inputs(cls, values, handler):
+        if not isinstance(values, dict):
+            return handler(values)
+        values = values.copy()
         r = values.get("reasoning")
         thinking = None
 
@@ -1174,7 +1259,7 @@ class ChatCompletionRequest(PDRoutingFields):
                 )
             thinking_type = thinking_config.get("type")
 
-        effort = values.get("reasoning_effort")
+        effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
             thinking = effort != "none"
         if thinking_type is not None:
@@ -1182,10 +1267,15 @@ class ChatCompletionRequest(PDRoutingFields):
         elif isinstance(thinking_config, dict) and thinking is None:
             thinking = True
 
+        enable_thinking_from_effort = False
         if thinking is not None:
-            ctk = values.get("chat_template_kwargs")
-            if not isinstance(ctk, dict):
-                ctk = {}
+            supplied_kwargs = values.get("chat_template_kwargs")
+            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
+            enable_thinking_from_effort = (
+                "enable_thinking" not in ctk
+                and effort is not None
+                and thinking_type is None
+            )
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
@@ -1193,7 +1283,9 @@ class ChatCompletionRequest(PDRoutingFields):
             ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
@@ -1234,6 +1326,15 @@ class ChatCompletionRequest(PDRoutingFields):
             }
 
         return values
+
+    def continuation_prefix(self) -> str:
+        """The text continue_final_message resumes: the prefix rendering took from
+        the final assistant message, else its string content. Content left as
+        parts is not a prefix."""
+        if self._continuation_prefix is not None:
+            return self._continuation_prefix
+        content = self.messages[-1].content if self.messages else None
+        return content if isinstance(content, str) else ""
 
     @property
     def effective_max_tokens(self) -> Optional[int]:
@@ -1313,7 +1414,7 @@ class ChatCompletionRequest(PDRoutingFields):
             forces_tool_call
             and renderer_handles_response_format
             and response_format
-            and response_format.type in ("json_object", "json_schema")
+            and response_format.type in JSON_RESPONSE_FORMATS
         ):
             response_format = None
 
@@ -1333,6 +1434,9 @@ class ChatCompletionRequest(PDRoutingFields):
             sampling_params["structural_tag"] = convert_json_schema_to_str(
                 response_format.model_dump(by_alias=True)
             )
+
+        if "json_schema" in sampling_params:
+            _set_answer_allows_tools(sampling_params, self.tools, self.tool_choice)
 
         # Check if there are already existing output constraints
         has_existing_constraints = (
@@ -1749,6 +1853,9 @@ class DecisionRequest(BaseModel):
     # Pins the server-owned prompt wording. A different served version is refused.
     prompt_format_version: Optional[int] = None
     return_prompt_token_ids: bool = False
+    read_kwargs: Optional[Dict[str, Any]] = Field(
+        default=None, description="Model-specific options for decision reads."
+    )
     model: str = DEFAULT_MODEL_NAME
 
     @field_validator("questions")
@@ -2060,6 +2167,8 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
@@ -2132,16 +2241,15 @@ class ResponsesRequest(PDRoutingFields):
         "repetition_penalty": 1.0,
     }
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_to_thinking(cls, values):
+    def normalize_reasoning_to_thinking(cls, values, handler):
         """Turn reasoning.effort == "none" into a thinking toggle, as
         ChatCompletionRequest does. Both keys are set: families differ
         ("thinking" for deepseek/kimi, "enable_thinking" for qwen3/glm)."""
         if not isinstance(values, dict):
-            return values
-        # mode="before", so reasoning is still raw: a dict from JSON, or a
-        # built param object when constructed in Python.
+            return handler(values)
+        # Inspect the raw dict or the parameter object used by Python callers.
         r = values.get("reasoning")
         effort = None
         if isinstance(r, dict):
@@ -2149,16 +2257,21 @@ class ResponsesRequest(PDRoutingFields):
         elif isinstance(r, ResponseReasoningParam):
             effort = r.effort
 
+        enable_thinking_from_effort = False
         if effort == "none":
+            values = values.copy()
             existing = values.get("chat_template_kwargs")
             existing = existing if isinstance(existing, dict) else {}
+            enable_thinking_from_effort = "enable_thinking" not in existing
             # existing last: an explicit caller value wins.
             values["chat_template_kwargs"] = {
                 "thinking": False,
                 "enable_thinking": False,
                 **existing,
             }
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
@@ -2233,6 +2346,23 @@ class ResponsesRequest(PDRoutingFields):
 
     def has_json_schema_constraint(self) -> bool:
         return self._json_schema_from_text_format(self.text) is not None
+
+    def chat_response_format(self) -> Optional[ResponseFormat]:
+        """``text.format`` in the Chat Completions ``response_format`` shape."""
+        response_format = self.text.format if self.text is not None else None
+        if isinstance(response_format, ResponseFormatJSONObject):
+            return ResponseFormat(type="json_object")
+        if isinstance(response_format, ResponseFormatTextJSONSchemaConfig):
+            return ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat(
+                    name=response_format.name,
+                    description=response_format.description,
+                    schema=response_format.schema_,
+                    strict=response_format.strict,
+                ),
+            )
+        return None
 
     def effective_tool_choice(self) -> Union[str, Dict[str, Any]]:
         """``tool_choice`` reduced to what the server can actually honor: of the
@@ -2312,6 +2442,7 @@ class ResponsesRequest(PDRoutingFields):
         json_schema = self._json_schema_from_text_format(self.text)
         if json_schema is not None:
             params["json_schema"] = json_schema
+            _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
         has_existing_constraints = (
             params.get("regex")

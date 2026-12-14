@@ -688,6 +688,10 @@ def _merged_experts_fused_moe_lora_add_impl(
         experts_shared_outer_loras_b,
         b_stage_config["BLOCK_SIZE_M"],
     )
+    if "USE_TMA" in b_stage_config:
+        # The base runner's tuning flag is not a kernel argument; copy so the
+        # cached table row keeps it.
+        b_stage_config = {k: v for k, v in b_stage_config.items() if k != "USE_TMA"}
 
     invoke_fused_moe_kernel(
         intermediate.view(-1, max_lora_rank),

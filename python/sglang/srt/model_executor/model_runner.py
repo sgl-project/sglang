@@ -120,6 +120,9 @@ from sglang.srt.kv_canary.runner.canary_manager import CanaryManager, context_tu
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
 from sglang.srt.layers import deep_gemm_wrapper, model_parallel
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.attention.linear.verify_scratch_writers import (
+    check_verify_scratch_writers,
+)
 from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
@@ -239,7 +242,9 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    DecodeCudaGraphRunner,
     EagerRunner,
+    PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_executor.weight_checker import WeightChecker
@@ -470,6 +475,8 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -496,6 +503,8 @@ class ModelRunner:
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
+        self.post_capture_transient_bytes = 0
+        self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
 
         self.init_startup_observability()
 
@@ -1152,6 +1161,7 @@ class ModelRunner:
         self.req_to_token_pool = result.req_to_token_pool
         self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
+        self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
         if self.is_hybrid_swa:
@@ -1222,6 +1232,57 @@ class ModelRunner:
             ),
         )
 
+    def replay_post_capture_shape(self, phase: str) -> None:
+        """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
+        as a served batch."""
+        pp_proxy_tensors = None
+        if phase == "decode":
+            runner = self.decode_cuda_graph_runner
+            if not isinstance(runner, DecodeCudaGraphRunner):
+                return
+            size = runner.max_bs
+            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+        else:
+            runner = self.prefill_cuda_graph_runner
+            if not isinstance(runner, PrefillCudaGraphRunner):
+                return
+            size = max(runner.capture_num_tokens)
+            forward_batch, _ = runner.capture_prepare(size)
+            # A served text batch carries token ids only. The capture batch points
+            # input_embeds at the runner's static slot (multimodal-classified
+            # models), which the replay fills itself and which marks the batch
+            # as not replayable.
+            forward_batch.input_embeds = None
+        if not runner.can_run_graph(forward_batch):
+            # Post-capture sizing assumes every shape replays a graph; this one
+            # does not, so the resize keeps the eager activation reserve.
+            self.post_capture_unreplayable_shapes.append((phase, size))
+            logger.warning(
+                "Post-capture KV sizing: the %s CUDA graph rejected its largest "
+                "captured shape (%d) as a served batch (can_run_graph=False: "
+                "forward_mode=%s, batch_size=%d, num_tokens=%d, input_embeds=%s, "
+                "replace_embeds=%s, return_logprob=%s, dp_global_num_tokens=%s); "
+                "keeping the eager activation reserve",
+                phase,
+                size,
+                forward_batch.forward_mode,
+                forward_batch.batch_size,
+                len(forward_batch.input_ids),
+                forward_batch.input_embeds is not None,
+                forward_batch.replace_embeds is not None,
+                forward_batch.return_logprob,
+                forward_batch.global_num_tokens_cpu,
+            )
+            return
+        output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+        if not output.can_run_graph:
+            logger.warning(
+                "Post-capture KV sizing: %s warmup at size %d ran eagerly; "
+                "the measured transient includes eager activations",
+                phase,
+                size,
+            )
+
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
         resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
         self.max_total_num_tokens = resize.max_total_num_tokens
@@ -1266,6 +1327,24 @@ class ModelRunner:
 
         ElasticEPStateManager.instance().reset()
 
+    def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
+        if not (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            return None
+
+        if self.fused_sparse_kv_manager is None:
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                FusedSparseKVCacheManager,
+            )
+
+            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
+                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+            )
+            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+        return self.fused_sparse_kv_manager
+
     @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
@@ -1287,6 +1366,7 @@ class ModelRunner:
         backends = build_attention_backends(model_runner=self)
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
+        check_verify_scratch_writers(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
@@ -1303,7 +1383,6 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1323,7 +1402,10 @@ class ModelRunner:
 
         n_prepared = 0
         for m in self.model.modules():
-            if not isinstance(m, DeepseekV2AttentionMLA) or m.w_kc is None:
+            if (
+                not getattr(m, "supports_dcp_replicated_q_proj", False)
+                or m.w_kc is None
+            ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
             # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
@@ -1538,7 +1620,9 @@ class ModelRunner:
                     self.model_config, self.load_config
                 )
             self._unresolved_role_config = ModelExecutionConfig(
-                moe_backends=moe_backends, shared_experts=shared_experts
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
             )
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
@@ -1772,18 +1856,11 @@ class ModelRunner:
         return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
 
     def model_context(self):
-        """Select the per-model values of this runner's current model.
-
-        Values come from the entry resolved for the runner's role before its
-        model was built (none without one); the previous values are restored
-        on exit, including on exceptions.
-        """
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
     def weight_update_scope(self):
-        """The scope a weight update of this runner runs in: its model scope,
-        which selects the MoE choices its layers were built with, since
-        post-processing prepares the reloaded weights for them."""
+        """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
@@ -1853,6 +1930,9 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
@@ -2081,6 +2161,9 @@ class ModelRunner:
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -2264,6 +2347,9 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
+        if isinstance(err, str):
+            raise RuntimeError(err)
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -2680,6 +2766,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,

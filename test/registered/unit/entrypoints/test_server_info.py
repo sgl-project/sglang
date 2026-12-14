@@ -41,7 +41,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _stub_tokenizer_manager(
@@ -102,7 +102,10 @@ def _call_server_info_with(
         published = True
         tokenizer_manager.record_config_updates("test", **config_updates)
     try:
-        chat = SimpleNamespace(supports_inline_system=supports_inline_system)
+        chat = SimpleNamespace(
+            supports_inline_system=supports_inline_system,
+            supports_mistral_common_thinking=False,
+        )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))
         )
@@ -175,6 +178,7 @@ class TestServerInfoTransportParity(CustomTestCase):
                     "version",
                     "frontend",
                     "supports_inline_system",
+                    "supports_mistral_common_thinking",
                 ):
                     self.assertIn(field, http_info)
                     http_info.pop(field)

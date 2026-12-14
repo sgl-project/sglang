@@ -38,6 +38,7 @@ import torch.nn as nn
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
+    get_request_lora_graph_key,
     replay_token_scope,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
@@ -71,7 +72,8 @@ def _map_tensors(obj, fn):
     if torch.is_tensor(obj):
         return fn(obj)
     if isinstance(obj, tuple):
-        return tuple(_map_tensors(o, fn) for o in obj)
+        mapped = [_map_tensors(o, fn) for o in obj]
+        return type(obj)(*mapped) if hasattr(obj, "_fields") else tuple(mapped)
     if isinstance(obj, list):
         return [_map_tensors(o, fn) for o in obj]
     if isinstance(obj, dict):
@@ -101,6 +103,10 @@ def _flatten_tensors(obj, out: list):
     elif is_dataclass(obj) and not isinstance(obj, type):
         for field in fields(obj):
             _flatten_tensors(getattr(obj, field.name), out)
+
+
+# not a valid kwarg name, so it cannot collide with a captured input
+_REQUEST_LORA_KEY = "<request_lora>"
 
 
 def _flatten_kwargs(kwargs: dict[str, Any]) -> list[torch.Tensor]:
@@ -276,7 +282,8 @@ class BaseBreakableCudaGraphRunner:
         signature afterwards (already captured or newly captured), ``False``
         when capture is disabled/blocked or failed (the caller then runs eager).
         """
-        if self._disabled_reason is not None:
+        # graphs belong to the server's own adapters; request adapters run eager
+        if self._disabled_reason is not None or get_request_lora_graph_key():
             return False
         key = self._signature(kwargs)
         if key in self._blocked:
@@ -331,7 +338,8 @@ class BaseBreakableCudaGraphRunner:
 
     def _log_signature_miss(self, key: tuple) -> None:
         """One-shot diagnostic: serving signature missed every captured graph."""
-        if self._miss_logged or not self.entries:
+        # warmup captures only the server's own adapters; request adapters run eager
+        if self._miss_logged or not self.entries or dict(key)[_REQUEST_LORA_KEY]:
             return
         self._miss_logged = True
         key_d = dict(key)
@@ -443,7 +451,9 @@ class BaseBreakableCudaGraphRunner:
         objects are keyed by identity to avoid replaying a graph whose eager
         break points still reference a previous request's state object.
         """
-        return _signature_kwargs(kwargs)
+        return _signature_kwargs(kwargs) + (
+            (_REQUEST_LORA_KEY, get_request_lora_graph_key()),
+        )
 
     @contextlib.contextmanager
     def _tp_graph_capture(self):

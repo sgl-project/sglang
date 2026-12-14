@@ -110,6 +110,10 @@ class CustomSpecAlgo:
         # Whether target EXTEND has no later speculative shared-buffer reader.
         return False
 
+    def supports_decode_radix_cache(self) -> bool:
+        # Opt in once the draft's KV is known to stay inside the target pool.
+        return False
+
     def supports_ragged_verify(self) -> bool:
         return False
 

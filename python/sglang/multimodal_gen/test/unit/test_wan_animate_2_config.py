@@ -12,6 +12,7 @@ import logging
 import math
 import os
 from dataclasses import fields, replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1849,6 +1850,37 @@ def test_server_warmup_request_denoises_one_clip_of_a_synthetic_driving_video(tm
     assert _single_clip_schedule(inputs) == [inputs.clip_len]
     # The synthetic driving video is silent, so warmup must not decode audio for it.
     assert inputs.enable_audio is False
+
+
+def test_representative_media_warmup_matches_served_attention_grids(tmp_path):
+    from PIL import Image
+
+    fixtures = Path(__file__).resolve().parents[1] / "server/fixtures/wan_animate"
+    args = _server_args(str(tmp_path))
+    args.warmup_sampling_params = {
+        "image_path": str(fixtures / "reference.png"),
+        "video_path": str(fixtures / "driving.mp4"),
+        "clip_len": 37,
+        "enable_audio": False,
+    }
+    with patch(
+        "sglang.multimodal_gen.runtime.warmup_request_builder.get_pipeline_config_classes",
+        return_value=(Wan_Animate_2_14B_Config, Wan_Animate_2_14B_SamplingParam),
+    ):
+        (req,) = build_warmup_reqs(
+            args, warmup_resolutions=["576x1024"], server_based_warmup=True
+        )
+    inputs = _WanAnimate2Inputs.from_request(req)
+    with Image.open(inputs.reference_image_path) as image:
+        reference = np.asarray(image.convert("RGB"))
+    frames = read_reference_video_frames(inputs.reference_video_path, inputs.fps)
+    assert len(frames) == 24
+    assert inputs.clip_len == 37
+    assert inputs.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+    area = inputs.width * inputs.height
+    assert resize_by_area(reference, area)[0].shape[:2] == (1024, 576)
+    assert resize_by_area(frames[0], area)[0].shape[:2] == (1008, 576)
+    assert not list(tmp_path.iterdir())
 
 
 def test_warmup_requests_with_different_clip_lengths_keep_separate_driving_videos(

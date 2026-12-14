@@ -39,6 +39,12 @@ _num_sms = cache_once(get_device_core_count)
 
 
 @cache_once
+def _has_clusters(device_index: int) -> bool:
+    """Whether the row can be split over a thread-block cluster (SM90+)."""
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
+@cache_once
 def _rows_per_wave(device_index: int, threads: int, quant: bool) -> int:
     with torch.cuda.device(device_index):
         ctas = int(_module(threads).max_active_ctas(quant))
@@ -47,11 +53,13 @@ def _rows_per_wave(device_index: int, threads: int, quant: bool) -> int:
 
 def _pick_config(m: int, device: torch.device, quant: bool) -> Tuple[int, int]:
     """(threads, CTAs per row): split rows over a cluster while the grid is small,
-    else the thread count that needs the fewest waves."""
-    if m <= SPLIT4_MAX_ROWS:
-        return (128, 5) if quant else (160, 4)
-    if _num_sms(device.index) < m <= SPLIT2_MAX_ROWS:
-        return 160, 2
+    else the thread count that needs the fewest waves. Without clusters (SM80)
+    every row takes one CTA."""
+    if _has_clusters(device.index):
+        if m <= SPLIT4_MAX_ROWS:
+            return (128, 5) if quant else (160, 4)
+        if _num_sms(device.index) < m <= SPLIT2_MAX_ROWS:
+            return 160, 2
     threads = min(
         (640, 320, 160),
         key=lambda threads: -(-m // _rows_per_wave(device.index, threads, quant)),

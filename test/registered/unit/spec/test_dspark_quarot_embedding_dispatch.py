@@ -167,6 +167,23 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                     capture.hidden_states, expected, rtol=0, atol=0
                 )
 
+    def test_configure_embed_dtype_selects_cast_on_mismatch(self):
+        m = DSparkDraftModel.__new__(DSparkDraftModel)
+        nn.Module.__init__(m)
+        m.is_nemotron_35_draft = m.supports_vocab_parallel_draft_logits = False
+        cap = _CaptureLayer()
+        cap.input_layernorm = nn.LayerNorm(4, dtype=torch.bfloat16)
+        m.layers, m.draft_config = nn.ModuleList([cap]), SimpleNamespace(is_mla=False)
+        lm = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        emb = lambda dt: nn.Embedding(4, 4, dtype=dt)
+        m.attach_shared_modules(embed_tokens=emb(torch.bfloat16), lm_head=lm)
+        self.assertIsNone(m._embed_cast_dtype)
+        m.attach_shared_modules(embed_tokens=emb(torch.float32), lm_head=lm)
+        self.assertEqual(m._embed_cast_dtype, torch.bfloat16)
+        with self.assertRaises(_ForwardBoundaryReached):
+            DFlashDraftModel.forward(m, torch.tensor([0]), None, None)
+        self.assertEqual(cap.hidden_states.dtype, torch.bfloat16)
+
 
 if __name__ == "__main__":
     unittest.main()

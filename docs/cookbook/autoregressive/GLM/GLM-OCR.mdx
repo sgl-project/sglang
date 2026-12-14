@@ -3,6 +3,8 @@ title: GLM-OCR
 metatags:
     description: "Deploy GLM-OCR with SGLang - state-of-the-art OCR performance for complex document understanding."
 modalities: [text]
+use_cases: [ocr]
+capabilities: [vlm, mllm, text-recognition, document-parsing]
 ---
 
 ## 1. Model Introduction

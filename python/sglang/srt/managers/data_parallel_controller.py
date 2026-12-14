@@ -1024,7 +1024,18 @@ class DataParallelController:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
     def event_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        poll_timeout_ms = 100
+        if watchdog_timeout is not None:
+            # Wake to feed the watchdog even when requests stop arriving.
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
+
         while True:
+            self.soft_watchdog.feed()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
                 try:

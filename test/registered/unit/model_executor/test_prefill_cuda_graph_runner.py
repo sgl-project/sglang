@@ -3,7 +3,7 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -38,7 +38,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _static_pool_translator():
@@ -621,6 +621,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                         prefix_lens=[0, 0],
                         return_logprob=False,
                         multimodal_inputs=mm_inputs,
+                        reqs=[],
+                        has_bidir_reqs=False,
                     )
                     self.assertEqual(
                         _local_prefill_cuda_graph_vote(
@@ -662,6 +664,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             contains_mm_inputs=lambda: False,
             return_logprob=False,
             extend_prefix_lens_cpu=[8],
+            bidir_blocks=None,
         )
 
         # Prefix hits in BCG/TC-piecewise and ordinary non-MLA FullCG use the
@@ -692,6 +695,77 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
 
+    def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner.has_mha_companion_layers = False
+        runner._capture_chunked_prefix = False
+
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4,
+            extend_prefix_lens_cpu=[0],
+            bidir_blocks=[(2, 4)],
+        )
+        self.assertFalse(runner.can_run_graph(batch))
+        batch.bidir_blocks = None
+        self.assertTrue(runner.can_run_graph(batch))
+
+        schedule_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 1,
+            extend_num_tokens=4,
+            input_embeds=None,
+            replace_embeds=None,
+            prefix_lens=[0],
+            return_logprob=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(bidir_prefix_len=2)],
+            has_bidir_reqs=True,
+            decoding_reqs=None,
+        )
+        self.assertFalse(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+        schedule_batch.reqs = [SimpleNamespace(bidir_prefix_len=-1)]
+        schedule_batch.has_bidir_reqs = False
+        self.assertTrue(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+
 
 class TestExtendForwardKwargs(CustomTestCase):
     def test_input_embeds_take_the_model_dtype(self):
@@ -720,11 +794,19 @@ class TestExtendForwardKwargs(CustomTestCase):
 
 class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
     @staticmethod
-    def _runner(counter, is_full_backend=True):
+    def _runner(counter, is_full_backend=True, layer_split=False):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = is_full_backend
+        pool = (
+            runner_module.LayerSplitDSATokenToKVPool.__new__(
+                runner_module.LayerSplitDSATokenToKVPool
+            )
+            if layer_split
+            else SimpleNamespace()
+        )
+        pool.layer_transfer_counter = counter
         runner.model_runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=counter),
+            token_to_kv_pool=pool,
             model=torch.nn.Module(),
         )
         return runner
@@ -758,6 +840,34 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.start()
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+    def test_layer_split_breakable_replay_uses_counter_registered_after_capture(self):
+        runner = self._runner(None, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter = LayerWiseLoadCounter(num_layers=3)
+        counter.set_consumer(counter.update_producer())
+        runner.model_runner.token_to_kv_pool.layer_transfer_counter = counter
+        replayed = threading.Event()
+
+        def replay():
+            runner._wait_for_layer_loads()
+            replayed.set()
+
+        waiter = threading.Thread(target=replay, daemon=True)
+        waiter.start()
+        for layer in range(2):
+            counter.complete(0, layer)
+        self.assertFalse(replayed.wait(timeout=0.2))
+        counter.complete(0, 2)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(replayed.is_set())
+
+    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
+        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
+        runner = self._runner(counter, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)

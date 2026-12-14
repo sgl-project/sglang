@@ -121,7 +121,7 @@ produce identical results — choose the most convenient one.
       <td>Set <code>num_steps</code>, auto-stops and generates output</td>
     </tr>
     <tr>
-      <td>C: bench_serving --profile</td>
+      <td>C: server_traffic --profile</td>
       <td>No</td>
       <td>No</td>
       <td>Benchmark + profiling in one command</td>
@@ -194,15 +194,15 @@ curl http://127.0.0.1:30000/generate \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
 ```
 
-#### Method C: bench_serving --profile
+#### Method C: server_traffic --profile
 
-Use SGLang's built-in `bench_serving` with the `--profile` flag.
+Use SGLang's built-in `server_traffic` with the `--profile` flag.
 **Automatically handles `/start_profile` and `/stop_profile`** — no manual API
 calls needed.
 
 ```bash Command
 # With --profile-steps: auto-stops after N steps and generates output
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model /path/to/your/model \
@@ -216,7 +216,7 @@ python -m sglang.benchmark.serving \
   --profile-output-dir ./sglang_profile
 
 # Without --profile-steps: /stop_profile sent automatically after benchmark
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model /path/to/your/model \
@@ -231,12 +231,12 @@ python -m sglang.benchmark.serving \
 
 <Note>
 `--profile-steps N` sends `"num_steps": N` to the server's `/start_profile`, so
-the server auto-stops and parses data after N steps — bench_serving skips
+the server auto-stops and parses data after N steps — server_traffic skips
 sending `/stop_profile`.
 </Note>
 
 <Note>
-`bench_serving --profile` creates a timestamp subdirectory inside
+`server_traffic --profile` creates a timestamp subdirectory inside
 `--profile-output-dir` (e.g., `<output_dir>/<timestamp>/`). The output path is
 shown in the server log as `Profiling done. Traces are saved to: <path>`.
 </Note>
@@ -245,7 +245,7 @@ shown in the server log as `Profiling done. Traces are saved to: <path>`.
 On Ascend NPU, SGLang's compatibility helper applies the profiler replacements through the available `torch_npu` patch API, including versions where that API has moved into an internal module. PyTorch Profiler's CUDA activity is redirected to NPU, so `activities: ["CPU", "GPU"]` captures NPU operator events.
 </Note>
 
-**`bench_serving --profile` parameters:**
+**`server_traffic --profile` parameters:**
 
 <table>
   <thead>
@@ -284,11 +284,11 @@ curl http://127.0.0.1:30000/generate \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
 ```
 
-A simpler and more reliable approach is to use `bench_serving --profile`, which
+A simpler and more reliable approach is to use `server_traffic --profile`, which
 handles both steps automatically:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model /path/to/your/model \
@@ -307,7 +307,7 @@ python3 -m sglang.benchmark.serving \
 Advanced options like `--profile-by-stage` are also supported. On Ascend NPU,
 trace flushing is asynchronous and may take a while — the CLI may occasionally
 block waiting for flush. If it times out, use Method B (API auto-stop) or
-Method C (bench_serving --profile) instead.
+Method C (server_traffic --profile) instead.
 </Note>
 
 **`sglang.profiler` CLI parameters:**
@@ -454,7 +454,7 @@ Waiting for 10 steps and the trace to be flushed.... (profile_by_stage=False)
 
 The directory structure is
 `<output_dir>/<hostname>_<pid>_<timestamp>_ascend_pt/`. When using Method C
-(`bench_serving --profile`), a timestamp subdirectory is added:
+(`server_traffic --profile`), a timestamp subdirectory is added:
 `<output_dir>/<timestamp>/<hostname>_<pid>_<timestamp>_ascend_pt/`. Always check the server log for the exact path:
 `Profiling done. Traces are saved to: <path>`.
 

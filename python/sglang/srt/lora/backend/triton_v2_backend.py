@@ -33,6 +33,9 @@ class _BatchInfo:
     seg_indptr: torch.Tensor
     token_slots: torch.Tensor
     use_cuda_graph: bool  # Static metadata for either graph family, including warmup.
+    use_graph_workspace: bool = (
+        False  # Graph-stable workspace scratch for active capture.
+    )
     num_tokens: int = 0
     tokens_per_request: int = 0
     has_active_lora: bool = False  # Inkling's shared sink skips inactive eager batches.
@@ -215,6 +218,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             bucket_len=batch.token_slots.numel(),
         )
         batch.num_tokens = num_tokens
+        batch.use_graph_workspace = batch.use_cuda_graph
         self.batch_info = batch
         self.runner.begin_batch(
             token_slots=batch.token_slots,
@@ -226,7 +230,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
                 if forward_batch.forward_mode.is_extend()
                 else Phase.DECODE
             ),
-            graph_mode=batch.use_cuda_graph,
+            graph_mode=batch.use_graph_workspace,
             is_prefill_graph=use_prefill_cuda_graph,
         )
         if self.lm_head_runner is not None:

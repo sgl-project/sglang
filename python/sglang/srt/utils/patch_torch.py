@@ -17,11 +17,10 @@ import torch
 from torch.multiprocessing import reductions
 
 from sglang.srt.utils.common import torch_release
-from sglang.srt.utils.device import is_mlu, is_musa, is_npu
+from sglang.srt.utils.device import is_mlu, is_npu
 
 _is_mlu = is_mlu()
 _is_npu = is_npu()
-_is_musa = is_musa()
 
 if _is_npu:
     from torch_npu.multiprocessing import reductions as npu_reductions

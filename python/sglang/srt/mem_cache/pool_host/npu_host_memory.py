@@ -329,6 +329,7 @@ def reserve_mla_split_host_memory(
     dtype: torch.dtype,
     v_dtype: torch.dtype,
     buffers: MLASplitBuffers,
+    extra_bytes: int = 0,
 ) -> None:
     """Reserve the split MLA host buffers before allocating them."""
     if not is_npu():
@@ -358,7 +359,7 @@ def reserve_mla_split_host_memory(
     if buffers.index_scales is not None:
         total_bytes += num_indexer_rows * buffers.index_scales.dtype.itemsize
 
-    backend.ensure_capacity(total_bytes, torch.npu.current_device())
+    backend.ensure_capacity(total_bytes + extra_bytes, torch.npu.current_device())
 
 
 def reserve_dsv4_paged_host_memory(

@@ -264,14 +264,16 @@ for (const path of walk(CONFIGS)) {
     validateResolved(selectionOf(), "commandBuilder default");
     const recipeIds = new Set();
     const recipeSignatures = new Set();
+    const baseDims = (config.overlayDims || []).filter((dim) => dim.scope === "base");
     for (const [index, recipe] of (builder.resource?.verifiedRecipes || []).entries()) {
       if (!recipe.id || recipeIds.has(recipe.id)) fail(where, `verifiedRecipes[${index}] has a duplicate/missing id`);
       recipeIds.add(recipe.id);
+      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const signature = [recipe.hw, recipe.nodes, recipe.gpus_per_node, recipe.placement,
-        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree].join("|");
+        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree,
+        ...baseDims.map((dim) => selection[dim.id])].join("|");
       if (recipeSignatures.has(signature)) fail(where, `verifiedRecipes[${index}] duplicates ${signature}`);
       recipeSignatures.add(signature);
-      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const topology = builder.resource.autoTopology(selection);
       const errors = builder.resource.validateTopology(selection, topology);
       if (!Array.isArray(errors) || errors.length) {

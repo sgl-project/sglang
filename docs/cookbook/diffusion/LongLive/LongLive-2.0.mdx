@@ -2,11 +2,12 @@
 title: LongLive 2.0
 description: "Serve LongLive 2.0 distilled text-to-video and image-to-video models with SGLang-diffusion."
 modalities: [video]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 
-<DiffusionModelTags tags={["video", "text/image-to-video", "4-step", "multi-shot", "Wan2.2 5B"]} />
+<DiffusionModelTags tags={["video", "text-to-video", "image-to-video", "4-step", "multi-shot", "Wan2.2 5B"]} />
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/nvidia/longlive2.jsx';

@@ -7,7 +7,7 @@ import numpy as np
 import requests
 
 from sglang.benchmark.datasets.random import sample_random_requests
-from sglang.benchmark.serving import RequestFuncOutput
+from sglang.benchmark.traffic_requests import RequestFuncOutput
 from sglang.benchmark.utils import get_tokenizer, remove_prefix
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=20 * 60 * 60)
@@ -29,7 +29,7 @@ def calculate_tpot(latency, ttft, completion_tokens):
 
 
 def calculate_tpot_statistics(tpots):
-    """Aggregate TPOT samples using the same NumPy definitions as bench_serving."""
+    """Aggregate TPOT samples using the same NumPy definitions as server_traffic."""
     if not tpots:
         return {
             "average_tpot": 0.0,

@@ -81,7 +81,7 @@ Run in front of two engines with cache-aware routing:
   --host 0.0.0.0 --port 30000 \
   --model-id qwen3 \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
-  --chat-routing reorg --policy cache_aware
+  --policy cache_aware
 ```
 
 Send a request:
@@ -158,14 +158,16 @@ engine's [native gRPC](#native-grpc) API.
 | --- | --- |
 | Model | `--model-id`, `--model-alias`, `--tokenizer-path`, `--no-tokenizer` |
 | Engines | `--worker-urls`, or `--service-discovery` with `--selector` (plain) or `--prefill-selector` + `--decode-selector` (P/D) |
-| Routing | `--chat-routing reorg`, `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
+| Routing | `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
 | Admission | `--max-inflight-requests`, `--max-waiting-requests`, `--max-pending-prefill-tokens`, `--max-running-usage`, `--max-kv-usage` |
 | Reliability | `--retry-max-attempts`, `--request-timeout-secs`, `--stale-request-timeout-secs` |
 | KV signals | `--cache-prefix-provider`, `--kv-indexer-endpoint`, `--kv-peer-selector` |
 
-Omitting `--chat-routing` keeps the legacy routing path (default
-`--policy round_robin`). This README and [ARCHITECTURE.md](ARCHITECTURE.md)
-describe `--chat-routing reorg`.
+This README and [ARCHITECTURE.md](ARCHITECTURE.md) describe the default
+routing path. `--chat-routing legacy` keeps the previous one, with its
+`round_robin` default and the policies and flags only it supports, until a
+later release removes it; see
+[upgrading](REFERENCE.md#upgrading-from-the-legacy-routing-path).
 
 An sgl-model-gateway flag that sgl-router does not define, such as
 `--pd-disaggregation` or `--json-log`, fails at startup with an error that
@@ -223,7 +225,7 @@ affinity), see [EXAMPLES.md](EXAMPLES.md).
 Static workers, plain engines:
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000
 ```
 
@@ -231,7 +233,7 @@ Kubernetes discovery, plain engines (omit the namespace to watch all
 namespaces, which needs cluster-wide RBAC):
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --service-discovery --service-discovery-namespace prod \
   --selector app=engines-qwen3
 ```
@@ -239,7 +241,7 @@ sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
 Kubernetes discovery, P/D engines with session affinity:
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy session_aware \
+sgl-router --model-id qwen3 --policy session_aware \
   --service-discovery --service-discovery-namespace prod \
   --prefill-selector app=engines-qwen3,role=prefill \
   --decode-selector app=engines-qwen3,role=decode \
@@ -250,7 +252,7 @@ Length-tiered buckets from a file (schema and a full example in
 [ARCHITECTURE.md](ARCHITECTURE.md#example-c-pd-buckets-from-a-file)):
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --service-discovery --service-discovery-namespace prod \
   --prefill-selector app=engines-qwen3,role=prefill \
   --decode-selector app=engines-qwen3,role=decode \

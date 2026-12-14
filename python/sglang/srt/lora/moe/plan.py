@@ -43,6 +43,9 @@ class RouteBuilderFamily(str, Enum):
     STANDARD = "standard"
     # Build the shared route on the workspace side stream.
     PARALLEL_SHARED_OUTER = "parallel_shared_outer"
+    # For providers that opt in, build the routes on the gate/up side stream, beside
+    # the base stage; for the others this is PARALLEL_SHARED_OUTER.
+    BESIDE_BASE = "beside_base"
 
 
 class AFamily(str, Enum):
@@ -294,6 +297,15 @@ class MoePlan:
                 "output)"
             )
 
+    @property
+    def down_a_uses_provider_rows(self) -> bool:
+        """Fused B+activation feeds grouped down-A through the provider's row map,
+        so no pair-major activation is written."""
+        return (
+            self.act.family is ActFamily.B_ACTIVATION
+            and self.down_a.family is AFamily.GROUPED
+        )
+
     def route_requirements(self) -> frozenset[RouteRequirement]:
         requirements: set[RouteRequirement] = set()
         for stage in (
@@ -464,6 +476,11 @@ class TileTable:
 
     def __init__(self, rules: list[tuple[int, MoeLoraLaunchConfig]]) -> None:
         self._rules = rules
+
+    @property
+    def bounds(self) -> tuple[int, ...]:
+        """Upper token bounds of the table's tile rules, ascending."""
+        return tuple(bound for bound, _ in self._rules)
 
     def config_for(self, num_tokens: int) -> MoeLoraLaunchConfig:
         for bound, config in self._rules:

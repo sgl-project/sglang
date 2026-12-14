@@ -689,15 +689,22 @@ def _fwd_grouped_kernel_stage1(
     # tile) instead of one per split, and each takes the splits split_kv_id,
     # split_kv_id + SPLIT_STRIDE, ... up to the request's own count. Every split is
     # computed and stored exactly as with one program per split.
+    # With SPLIT_STRIDE == 0 the bounds are constants, so the one-pass loop folds
+    # away and the kernel compiles to the same code as without the loop.
     if SPLIT_STRIDE > 0:
+        split_first = split_kv_id
         split_last = kv_splits
         split_step: tl.constexpr = SPLIT_STRIDE
     else:
-        split_last = split_kv_id + 1
+        split_first: tl.constexpr = 0
+        split_last: tl.constexpr = 1
         split_step: tl.constexpr = 1
-    split_first = split_kv_id
-    for split_kv_id in tl.range(split_first, split_last, split_step):
-        split_kv_start = kv_len_per_split * split_kv_id
+    for split_iter in tl.range(split_first, split_last, split_step):
+        if SPLIT_STRIDE > 0:
+            split_id = split_iter
+        else:
+            split_id = split_kv_id
+        split_kv_start = kv_len_per_split * split_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
@@ -849,7 +856,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o = (
                 cur_batch * stride_mid_ob
                 + cur_head[:, None] * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
                 + offs_dv[None, :]
             )
 
@@ -862,7 +869,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o_1 = (
                 cur_batch * stride_mid_ob
                 + cur_head * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
             ) // Lv
 
             tl.store(

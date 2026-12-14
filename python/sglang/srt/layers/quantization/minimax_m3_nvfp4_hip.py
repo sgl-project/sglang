@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunner, MoeRunnerConfig
@@ -22,8 +22,6 @@ class AiterTunedLmHeadMethod(UnquantizedEmbeddingMethod):
 
     def __init__(self):
         super().__init__()
-        # bound here: the module-level tgemm import follows get_bool_env_var, which reads
-        # SGLANG_USE_AITER more narrowly than the envs check that selects this method
         from aiter.tuned_gemm import tgemm
 
         self._tgemm = tgemm
@@ -46,7 +44,7 @@ def uses_aiter_tuned_lm_head(layer: torch.nn.Module) -> bool:
     # the bf16 lm_head rows ship in the M3.1 in-tree aiter table the model installs; an
     # fp32 lm_head and the deterministic / on-policy modes keep LogitsProcessor's GEMM
     platform = get_platform()
-    if not (platform.is_hip and platform.is_gfx95 and envs.SGLANG_USE_AITER.get()):
+    if not (use_aiter() and platform.is_gfx95):
         return False
     exec_ = get_exec()
     return (

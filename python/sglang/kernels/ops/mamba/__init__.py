@@ -39,6 +39,28 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="mamba.mamba2_replayssm_verify",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "verify_mamba2_replayssm_spec"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.mamba2_replayssm_commit",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "commit_mamba2_replayssm_after_verify"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="mamba.causal_conv1d_fn",
         backend=KernelBackend.TRITON,
         target=(

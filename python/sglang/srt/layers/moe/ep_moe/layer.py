@@ -47,6 +47,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip, is_npu, is_sail
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
@@ -58,7 +59,7 @@ if TYPE_CHECKING:
 
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 
 logger = logging.getLogger(__name__)
@@ -134,7 +135,8 @@ class DeepEPMoE(FusedMoE):
             backend is not None
             and backend.is_flashinfer_cutedsl()
             and quant_config is not None
-            and quant_config.get_name() in ("modelopt_fp4", "modelopt_mixed")
+            and quant_config.get_name()
+            in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
         ):
             self.deprecate_flag = True
         elif (

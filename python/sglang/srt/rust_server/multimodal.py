@@ -9,12 +9,12 @@ import logging
 import pickle
 import struct
 import threading
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Protocol, Tuple
 
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_mm, get_parallel, get_serving
+from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel, get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -123,6 +123,33 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode(spec).decode()
 
 
+class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
+    max_frames: int
+    max_bytes: int
+    audio_token_id: int
+    audio_start_id: int
+    audio_end_id: int
+
+    def rust_json(self) -> str:
+        return msgspec.json.encode(
+            {
+                "family": "qwen3_asr",
+                "audio_token_id": self.audio_token_id,
+                "audio_start_id": self.audio_start_id,
+                "audio_end_id": self.audio_end_id,
+            }
+        ).decode()
+
+
+RustMmModelSpec = RustMmSpec | RustMmAudioSpec
+
+
+class _AudioResolver(Protocol):
+    def __call__(
+        self, *, processor: Any, hf_config: Any
+    ) -> Optional[RustMmAudioSpec]: ...
+
+
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     """The Python half of one Rust MM family (an arm of
     `sglang_mm::registry::pipeline_from_spec`): which models it serves.
@@ -138,12 +165,85 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     model_types: FrozenSet[str]
     # HF image processors the Rust resize reproduces bit-exactly, each mapped
     # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
-    image_processors: Dict[str, str]
+    image_processors: Dict[str, str] = msgspec.field(default_factory=dict)
+    # Returns the native audio spec or None. A refused opt-in logs its reason.
+    audio_resolver: Optional[_AudioResolver] = None
 
     def serves(self, mm_processor_cls: Any, model_type: Optional[str]) -> bool:
+        if model_type not in self.model_types:
+            return False
         module_name, _, class_name = self.mm_processor.partition(":")
         cls = getattr(importlib.import_module(module_name), class_name)
-        return mm_processor_cls is cls and model_type in self.model_types
+        return mm_processor_cls is cls
+
+
+def _resolve_qwen3_asr_spec(
+    *, processor: Any, hf_config: Any
+) -> Optional[RustMmAudioSpec]:
+    if not envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get():
+        return None
+
+    parallel = get_parallel()
+    if (
+        parallel.nnodes,
+        parallel.tp_size,
+        parallel.pp_size,
+        parallel.num_dp_ranks,
+    ) != (1, 1, 1, 1) or get_disagg().disaggregation_mode != "null":
+        logger.warning(
+            "rust server: Rust audio disabled: requires unified single-rank serving"
+        )
+        return None
+    if get_mm().mm_process_config:
+        logger.warning("rust server: Rust audio disabled: --mm-process-config is set")
+        return None
+
+    extractor = getattr(processor, "feature_extractor", None)
+    expected = {
+        "sampling_rate": 16_000,
+        "n_fft": 400,
+        "hop_length": 160,
+        "feature_size": 128,
+        "n_samples": 480_000,
+        "padding_value": 0.0,
+        "padding_side": "right",
+        "dither": 0.0,
+    }
+    if type(extractor).__name__ != "WhisperFeatureExtractor" or any(
+        getattr(extractor, name, None) != value for name, value in expected.items()
+    ):
+        logger.warning(
+            "rust server: Rust audio disabled: unsupported Whisper extractor config"
+        )
+        return None
+    tokenizer = processor.tokenizer
+    tokens = ("<|audio_pad|>", "<|audio_start|>", "<|audio_end|>")
+    ids = tokenizer.convert_tokens_to_ids(list(tokens))
+    if None in ids or tuple(tokenizer.convert_ids_to_tokens(ids)) != tokens:
+        logger.warning(
+            "rust server: Rust audio disabled: missing tokenizer audio markers"
+        )
+        return None
+    thinker = hf_config.thinker_config
+    configured_ids = (
+        thinker.audio_token_id,
+        thinker.audio_start_token_id,
+        thinker.audio_end_token_id,
+    )
+    if tuple(ids) != configured_ids:
+        logger.warning(
+            "rust server: Rust audio disabled: audio token IDs differ from model config"
+        )
+        return None
+    logger.info("rust server: experimental Rust audio enabled (family=qwen3_asr)")
+    return RustMmAudioSpec(
+        max_frames=extractor.n_samples,
+        # 30 s of 16 kHz PCM16 is 960,000 bytes. 1 MiB leaves room for WAV headers.
+        max_bytes=1 << 20,
+        audio_token_id=ids[0],
+        audio_start_id=ids[1],
+        audio_end_id=ids[2],
+    )
 
 
 RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
@@ -165,6 +265,12 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
             "Qwen2VLImageProcessorFast": "aten_u8",
             "Qwen2VLImageProcessorPil": "pil",
         },
+    ),
+    RustMmFamily(
+        name="qwen3_asr",
+        mm_processor="sglang.srt.multimodal.processors.qwen3_asr:Qwen3ASRMultimodalProcessor",
+        model_types=frozenset(("qwen3_asr",)),
+        audio_resolver=_resolve_qwen3_asr_spec,
     ),
 )
 
@@ -385,8 +491,8 @@ class RustMmProcessor:
             import_processors(mm_process_pkg, overwrite=True)
         self._processor = processor or get_processor_wrapper()
 
-    def resolve_spec(self) -> Optional[RustMmSpec]:
-        """The :class:`RustMmSpec` for this model, or ``None`` when it has no
+    def resolve_spec(self) -> Optional[RustMmModelSpec]:
+        """The resolved vision or audio spec, or ``None`` when it has no
         Rust pipeline.
 
         Carries only resolved settings — patch geometry, pixel limits,
@@ -399,11 +505,19 @@ class RustMmProcessor:
         mm_processor_cls = get_mm_processor_cls(
             hf_config, model_config=self.model_config
         )
-        family = rust_mm_family_for(
-            mm_processor_cls, getattr(hf_config, "model_type", None)
-        )
+        model_type = getattr(hf_config, "model_type", None)
+        family = rust_mm_family_for(mm_processor_cls, model_type)
         if family is None:
+            if envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get() and any(
+                f.audio_resolver is not None and model_type in f.model_types
+                for f in RUST_MM_FAMILIES
+            ):
+                logger.warning(
+                    "rust server: Rust audio disabled: Python processor override"
+                )
             return None
+        if family.audio_resolver is not None:
+            return family.audio_resolver(processor=self._processor, hf_config=hf_config)
         image_processor = getattr(self._processor, "image_processor", None)
         resample = family.image_processors.get(type(image_processor).__name__)
         if resample is None:
@@ -504,18 +618,17 @@ class RustMmProcessor:
         )
 
     @staticmethod
-    def wrap_encoded(spec: RustMmSpec, buffers):
+    def wrap_encoded(spec: RustMmModelSpec | None, buffers):
         """Drain-time adapter: wrap one request's ``mm.*`` buffers (a
         ``{name: numpy array | ShmBuffer}`` mapping from ``recv_requests``) into
         the scheduler's ``MultimodalProcessorOutput``. Wrapping only -- load,
         resize, patchify, token expansion and M-RoPE all ran in Rust.
 
-        The buffers are ``mm.feature.{i}`` per item (shaped ``[rows,
-        feature_dim]`` f32, inline or shm), ``mm.mrope`` (``[3, seq_len]``
-        int64), and ``mm.meta``, a msgpack sidecar decoding to ``{"items":
-        [{"modality", "hash", "identity", "offsets", "model_specific_data"}, ...],
-        "token_ids", "mrope_delta"}`` with the items in buffer order. External
-        model packages receive the same layout and wrap it their own way.
+        Each item has a shaped ``mm.feature.{i}`` buffer and can also have
+        inline ``mm.aux.{i}.{j}`` tensors. The ``mm.meta`` msgpack sidecar lists
+        the names of those tensors, along with item metadata and token IDs.
+        When present, ``mm.mrope`` carries the ``[3, seq_len]`` int64 positions.
+        ``spec`` supplies vision or audio token IDs when the processor omits them.
 
         Runs on the scheduler loop, so it must stay copy-free *and* hash-free:
         the inline numpy arrays own the Rust buffers, ``torch.from_numpy`` just
@@ -547,17 +660,31 @@ class RustMmProcessor:
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
                     item.set_pad_value()
-            output = MultimodalProcessorOutput(
-                mm_items=items,
-                im_token_id=spec.image_token_id,
-                im_start_id=spec.vision_start_token_id,
-                im_end_id=spec.vision_end_token_id,
-                video_token_id=spec.video_token_id,
-                mrope_positions=torch.from_numpy(buffers["mm.mrope"]),
-                mrope_position_delta=torch.tensor(
+            token_ids = meta["token_ids"]
+            if token_ids is not None:
+                output = MultimodalProcessorOutput(mm_items=items, **token_ids)
+            elif isinstance(spec, RustMmSpec):
+                output = MultimodalProcessorOutput(
+                    mm_items=items,
+                    im_token_id=spec.image_token_id,
+                    im_start_id=spec.vision_start_token_id,
+                    im_end_id=spec.vision_end_token_id,
+                    video_token_id=spec.video_token_id,
+                )
+            elif isinstance(spec, RustMmAudioSpec):
+                output = MultimodalProcessorOutput(
+                    mm_items=items,
+                    audio_token_id=spec.audio_token_id,
+                    audio_start_id=spec.audio_start_id,
+                    audio_end_id=spec.audio_end_id,
+                )
+            else:
+                output = MultimodalProcessorOutput(mm_items=items)
+            if meta["mrope_delta"] is not None:
+                output.mrope_positions = torch.from_numpy(buffers["mm.mrope"])
+                output.mrope_position_delta = torch.tensor(
                     [[meta["mrope_delta"]]], dtype=torch.long
-                ),
-            )
+                )
         except BaseException:
             for stub in stubs:
                 stub.close_and_unlink()
@@ -594,15 +721,21 @@ class RustMmProcessor:
             )
             stubs.append(stub)
             feature = stub
-        grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
-        t, h, w = item["model_specific_data"][grid]
+        model_data = {}
+        if item["modality"] in ("image", "video"):
+            grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
+            t, h, w = item["model_specific_data"][grid]
+            model_data[grid] = torch.tensor([[t, h, w]], dtype=torch.long)
+        for ordinal, name in enumerate(item.get("auxiliary_tensor_names", ())):
+            array = buffers[f"mm.aux.{index}.{ordinal}"]
+            model_data[name] = torch.from_numpy(array)
         return MultimodalDataItem(
             modality=_MODALITIES[item["modality"]],
             feature=feature,
             hash=item["hash"],
             identity=bytes(item["identity"]),
             offsets=[tuple(span) for span in item["offsets"]],
-            model_specific_data={grid: torch.tensor([[t, h, w]], dtype=torch.long)},
+            model_specific_data=model_data,
         )
 
 

@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import (
     DispatchMoeRunnerCore,
     FusedOpPool,
@@ -16,6 +17,7 @@ from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunn
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
     get_moe_runner_backend,
     register_moe_runner_backend_name,
     resolve_moe_runner_backend,
@@ -82,7 +84,8 @@ class MoeRunner:
                 "--moe-runner-backend hpc_ops for this model."
             )
 
-        if get_moe_a2a_backend().is_deepep_v2() and not runner_backend.is_deep_gemm():
+        a2a_backend = get_moe_a2a_backend()
+        if a2a_backend.is_deepep_v2() and not runner_backend.is_deep_gemm():
             raise ValueError(
                 "--moe-a2a-backend deepep_v2 requires the deep_gemm MoE runner, "
                 f"but this MoE layer's quantization method selected the "
@@ -92,6 +95,32 @@ class MoeRunner:
                 "FP8 blockwise-quantized or BF16 checkpoint, or "
                 "--moe-a2a-backend deepep."
             )
+
+        if (
+            a2a_backend.is_ascend_fuseep()
+            or (
+                a2a_backend.is_ascend_ops()
+                and get_moe_ascend_ops_config().uses_fused_op
+            )
+        ) and envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get():
+            from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+                NPUW4A8Int8MoEMethod,
+                NPUW8A8Int8MoEMethod,
+            )
+
+            if isinstance(
+                getattr(config.layer, "w13_kernel", None),
+                (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod),
+            ):
+                backend = (
+                    "ascend_fuseep"
+                    if a2a_backend.is_ascend_fuseep()
+                    else "ascend_ops fused_op (MegaMoE)"
+                )
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
+                    f"with {backend}, which executes its own expert GEMMs"
+                )
 
         self.fused_func = None
         # Platform whose permute overrides apply on lookup; None uses the shared
@@ -189,7 +218,7 @@ class MoeRunner:
 
         # Skip fused func if LoRA is enabled (LoRA requires non-fused path)
         if not lora_enabled:
-            a2a_backend_name = get_moe_a2a_backend().value
+            a2a_backend_name = a2a_backend.value
             runner_backend_name = runner_backend.value
 
             # TODO(cwan): add a server argument to disable fused func

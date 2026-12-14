@@ -265,7 +265,7 @@ The service is multimodal (`--enable-multimodal`), so the benchmark uses the mul
 
 MODEL_PATH=/path/to/Kimi-K2.6-w4a8
 
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name image \
     --backend sglang-oai-chat \
     --model "${MODEL_PATH}" \

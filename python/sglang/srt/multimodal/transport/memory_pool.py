@@ -368,6 +368,21 @@ class StreamOrderedMmFeaturePool:
             raise
         return lease, destination
 
+    def copy_lease_to_host(
+        self, *, start: int, nbytes: int, ready_byte_offset: int, generation: int
+    ) -> torch.Tensor:
+        """Copy a lease's bytes to host once its producer copy has landed."""
+        # torch.cuda.device() does not bind a context in a new thread,
+        # and the driver wait below needs one.
+        torch.cuda.set_device(self.device_id)
+        stream_wait_value32(
+            self.device_id,
+            self.base_address + ready_byte_offset,
+            generation,
+            self.transport_name,
+        )
+        return self.byte_tensor[start : start + nbytes].to("cpu", copy=True)
+
     def cancel_lease(
         self,
         *,

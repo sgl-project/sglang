@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.utils.vision import (
     local_video_path,
     rgb_hwc_uint8,
 )
+from sglang.srt.multimodal.media_budget import check_decoded_bytes
 
 
 class ControlClipDecode(RequestResource):
@@ -125,6 +126,7 @@ class ControlClipDecode(RequestResource):
                                     f"Control video frames must all decode to "
                                     f"{list(self._frame_shape)}, got {list(frame_shape)}."
                                 )
+                            check_decoded_bytes(len(self._raw) + pixels.nbytes)
                             self._raw.extend(raw_view)
                             self._decoded = index + 1
                             self._changed.notify_all()

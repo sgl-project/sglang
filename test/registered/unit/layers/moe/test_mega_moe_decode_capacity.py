@@ -7,7 +7,7 @@ collectives and graph replay are out of scope.
 """
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -18,7 +18,7 @@ import sglang.srt.layers.moe.mega_moe_flydsl as mega
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 LARGE = 16384
 DECODE = 512
@@ -62,9 +62,6 @@ def runtime(monkeypatch):
     monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: state.global_tokens)
     monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
     monkeypatch.setattr(mega, "_ep_rank_world", lambda: (state.rank, 8))
-    utils = ModuleType("sglang.srt.models.deepseek_common.utils")
-    utils._use_aiter = True
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
 
     class FakeMegaMoEV2:
         def __init__(self, **kwargs):

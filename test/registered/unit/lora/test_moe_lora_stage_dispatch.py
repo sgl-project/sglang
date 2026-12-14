@@ -50,7 +50,7 @@ def test_a_family_writes_its_bridge():
     )
     owner = SimpleNamespace(
         workspace=SimpleNamespace(
-            tensor=lambda _, shape, **kw: torch.empty(shape, **kw)
+            stage=lambda _, shape, **kw: torch.empty(shape, **kw)
         ),
         lora_delta_dtype=torch.float32,
     )

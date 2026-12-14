@@ -11,6 +11,7 @@
 //! already carries `input_ids` it skips tokenization (handled upstream in the
 //! TokenizerManager `classify`); otherwise the prompt text is encoded here.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use sglang_processor::{DynamoTokenizer, ProcessorError, TextTokenizer};
@@ -20,6 +21,7 @@ use crate::message::response::ResponseItem;
 use crate::message::types::TokenIds;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::wiring::TmEvent;
+use crate::utils::threads::ThreadPanics;
 use crate::utils::{error::Error, fsm::Event};
 
 /// Load the tokenizer shared (Arc-backed) by the encode pool and detok shards.
@@ -51,21 +53,44 @@ fn widen(encoded: Result<Vec<i32>, ProcessorError>) -> Result<TokenIds, Error> {
     }
 }
 
+/// The tokenizer pool's name, its threads' prefix and its panics' label.
+pub(crate) const TOKENIZER_POOL: &str = "tokenizer";
+
 /// One tokenizer worker: pulls a `Request` off the shared inbox, fills
 /// `input_ids`, returns it to the TokenizerManager. Pinned; backend shared.
 pub struct TokenizerWorker {
     rx: flume::Receiver<Request>,
     tm: flume::Sender<TmEvent>,
     tokenizer: Arc<dyn TextTokenizer>,
+    panics: Arc<ThreadPanics>,
 }
 
 impl TokenizerWorker {
-    pub fn new(
+    pub(crate) fn new(
         rx: flume::Receiver<Request>,
         tm: flume::Sender<TmEvent>,
         tokenizer: Arc<dyn TextTokenizer>,
+        panics: Arc<ThreadPanics>,
     ) -> Self {
-        Self { rx, tm, tokenizer }
+        Self {
+            rx,
+            tm,
+            tokenizer,
+            panics,
+        }
+    }
+
+    /// Run `encode`; a panic in it fails the request as an internal error
+    /// and is counted in [`ThreadPanics`]. Health is not affected, and the
+    /// worker goes on, so the requests queued behind it are still answered.
+    fn guarded(&self, encode: impl FnOnce() -> Result<TokenIds, Error>) -> Result<TokenIds, Error> {
+        // The worker serves on after a panic here, so state shared across
+        // requests (the tokenizer's caches) must tolerate poisoning, and a
+        // lazy init a request can reach must be infallible.
+        catch_unwind(AssertUnwindSafe(encode)).unwrap_or_else(|payload| {
+            self.panics.record_request_panic(TOKENIZER_POOL, &*payload);
+            Err(Error::Internal("tokenization panicked".into()))
+        })
     }
 }
 
@@ -75,13 +100,13 @@ impl Runnable for TokenizerWorker {
             // A tokenize request is answered here, through its own sink: it is
             // not registered with a detok shard and does not return to intake.
             if let RequestKind::Tokenize(input) = &req.kind {
-                let encoded = match input {
+                let encoded = self.guarded(|| match input {
                     TokenizeInput::Text {
                         text,
                         add_special_tokens,
                     } => widen(self.tokenizer.encode(text, *add_special_tokens)),
                     TokenizeInput::Chat(chat) => widen(chat.encode(&*self.tokenizer)),
-                };
+                });
                 let item = match encoded {
                     Ok(ids) => ResponseItem::TokenIds(ids),
                     Err(err) => ResponseItem::Error(err),
@@ -96,32 +121,34 @@ impl Runnable for TokenizerWorker {
             // goes back as `Failed`, so intake rejects it and releases its
             // tracking entry instead of leaving the client hung.
             let event = if let RequestKind::Generate(g) = &mut req.kind {
-                // Size the scheduler's stop-match window in TOKENS, as Python's
-                // `normalize(tokenizer)` does.
-                let stop_tokens = g
-                    .sampling_params
-                    .stop_strs
-                    .iter()
-                    // A stop that won't encode falls back to its byte length rather
-                    // than failing the request: still an over-estimate, never an
-                    // under-estimate, so the scheduler cannot miss that stop.
-                    .map(|s| {
-                        self.tokenizer
-                            .encode(s, false)
-                            .map_or(s.len(), |ids| ids.len())
-                    })
-                    .max();
-                if let Some(n) = stop_tokens {
-                    g.sampling_params.stop_str_max_len = n;
-                }
-                let encoded = match g.chat_prompt.take() {
-                    Some(chat) => widen(chat.encode(&*self.tokenizer)),
-                    // As Python, an empty prompt is a 400, not a tokenize error's 500.
-                    None => match g.text.as_deref().unwrap_or("") {
-                        "" => Err(Error::Validation("prompt cannot be empty".into())),
-                        text => widen(self.tokenizer.encode(text, true)),
-                    },
-                };
+                let encoded = self.guarded(|| {
+                    // Size the scheduler's stop-match window in TOKENS, as Python's
+                    // `normalize(tokenizer)` does.
+                    let stop_tokens = g
+                        .sampling_params
+                        .stop_strs
+                        .iter()
+                        // A stop that won't encode falls back to its byte length rather
+                        // than failing the request: still an over-estimate, never an
+                        // under-estimate, so the scheduler cannot miss that stop.
+                        .map(|s| {
+                            self.tokenizer
+                                .encode(s, false)
+                                .map_or(s.len(), |ids| ids.len())
+                        })
+                        .max();
+                    if let Some(n) = stop_tokens {
+                        g.sampling_params.stop_str_max_len = n;
+                    }
+                    match g.chat_prompt.take() {
+                        Some(chat) => widen(chat.encode(&*self.tokenizer)),
+                        // As Python, an empty prompt is a 400, not a tokenize error's 500.
+                        None => match g.text.as_deref().unwrap_or("") {
+                            "" => Err(Error::Validation("prompt cannot be empty".into())),
+                            text => widen(self.tokenizer.encode(text, true)),
+                        },
+                    }
+                });
                 match encoded {
                     Ok(ids) => {
                         g.input_ids = Some(ids);
@@ -199,7 +226,7 @@ mod tests {
             .expect("send");
         drop(req_tx); // closes the loop after one request
 
-        TokenizerWorker::new(req_rx, tm_tx, Arc::new(WordTokenizer)).run();
+        TokenizerWorker::new(req_rx, tm_tx, Arc::new(WordTokenizer), Default::default()).run();
 
         let TmEvent::Tokenized(req) = tm_rx.try_recv().expect("returned") else {
             panic!("expected Tokenized");
@@ -235,7 +262,7 @@ mod tests {
             .expect("send");
         drop(req_tx);
 
-        TokenizerWorker::new(req_rx, tm_tx, Arc::new(WordTokenizer)).run();
+        TokenizerWorker::new(req_rx, tm_tx, Arc::new(WordTokenizer), Default::default()).run();
 
         let TmEvent::Tokenized(req) = tm_rx.try_recv().expect("returned, not dropped") else {
             panic!("expected Tokenized");
@@ -246,6 +273,115 @@ mod tests {
             "{:?}",
             req.state
         );
+    }
+
+    /// A tokenizer panic fails only its request, as an internal error (a
+    /// generate request back to intake `Failed`, a tokenize request through
+    /// its sink), and counts in the tokenizer's `request` series; health is
+    /// not affected. The worker goes on: the requests after the panics, on
+    /// the same worker, are tokenized as usual.
+    #[test]
+    fn tokenizer_panic_fails_the_request_and_the_worker_goes_on() {
+        /// Panics on "boom"; one token per word otherwise.
+        struct PanicsOnBoom;
+        impl TextTokenizer for PanicsOnBoom {
+            fn encode(
+                &self,
+                text: &str,
+                add_special_tokens: bool,
+            ) -> Result<Vec<i32>, ProcessorError> {
+                if text == "boom" {
+                    panic!("injected tokenizer panic");
+                }
+                WordTokenizer.encode(text, add_special_tokens)
+            }
+        }
+        let counter = crate::api_server::core::ExtensionCounter::register(
+            "sglang:frontend_thread_panics_total",
+            "",
+        );
+        let series = |kind| [("thread_pool", TOKENIZER_POOL), ("kind", kind)];
+        let before = counter.value(&series("request")).unwrap_or(0);
+        let deaths_before = counter.value(&series("thread_death"));
+
+        let (req_tx, req_rx) = flume::unbounded::<Request>();
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let tokenize = |text: &str| {
+            let (sink_tx, sink_rx) = mpsc::channel(4);
+            let request = Request {
+                rid: format!("t-{text}").as_str().into(),
+                state: RequestState::Queued,
+                sink: ResponseSink::Local(sink_tx),
+                kind: RequestKind::Tokenize(TokenizeInput::Text {
+                    text: text.into(),
+                    add_special_tokens: true,
+                }),
+            };
+            (request, sink_rx)
+        };
+        let generate = |rid: &str, text: &str| Request {
+            rid: rid.into(),
+            state: RequestState::Tokenizing {
+                then: AfterTokenize::PreSend,
+            },
+            sink: ResponseSink::Local(mpsc::channel(4).0),
+            kind: RequestKind::Generate(Box::new(GenerateRequest {
+                rid: rid.into(),
+                text: Some(text.into()),
+                ..Default::default()
+            })),
+        };
+        let (bad_tokenize, mut bad_sink) = tokenize("boom");
+        let (good_tokenize, mut good_sink) = tokenize("hi there");
+        for request in [
+            bad_tokenize,
+            generate("g-bad", "boom"),
+            generate("g-good", "hello big world"),
+            good_tokenize,
+        ] {
+            req_tx.send(request).expect("send");
+        }
+        drop(req_tx);
+
+        let panics = Arc::new(ThreadPanics::default());
+        TokenizerWorker::new(req_rx, tm_tx, Arc::new(PanicsOnBoom), panics.clone()).run();
+
+        assert!(
+            matches!(
+                bad_sink.try_recv(),
+                Ok(ResponseItem::Error(Error::Internal(_)))
+            ),
+            "the panicking tokenize request is answered"
+        );
+        let TmEvent::Tokenized(bad) = tm_rx.try_recv().expect("returned, not dropped") else {
+            panic!("expected Tokenized");
+        };
+        assert_eq!(bad.rid.as_str(), "g-bad");
+        assert!(
+            matches!(bad.state, RequestState::Failed(Error::Internal(_))),
+            "{:?}",
+            bad.state
+        );
+        let TmEvent::Tokenized(good) = tm_rx.try_recv().expect("returned") else {
+            panic!("expected Tokenized");
+        };
+        assert_eq!(good.rid.as_str(), "g-good");
+        assert!(
+            !matches!(good.state, RequestState::Failed(_)),
+            "{:?}",
+            good.state
+        );
+        let RequestKind::Generate(g) = &good.kind else {
+            panic!("expected generate");
+        };
+        assert_eq!(g.input_ids.as_deref(), Some(&[1, 1, 1][..]));
+        match good_sink.try_recv() {
+            Ok(ResponseItem::TokenIds(ids)) => assert_eq!(ids, vec![1, 1]),
+            other => panic!("expected token ids, got {other:?}"),
+        }
+        assert!(!panics.thread_died(), "health is not affected");
+        assert_eq!(counter.value(&series("request")), Some(before + 2));
+        assert_eq!(counter.value(&series("thread_death")), deaths_before);
     }
 
     /// One id per text (its length), after a BOS (id 0) when specials are
@@ -285,7 +421,8 @@ mod tests {
                 })
                 .expect("send");
             drop(req_tx);
-            TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer)).run();
+            TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer), Default::default())
+                .run();
             let TmEvent::Tokenized(req) = tm_rx.try_recv().expect("returned") else {
                 panic!("expected Tokenized");
             };
@@ -329,7 +466,8 @@ mod tests {
                 })
                 .expect("send");
             drop(req_tx);
-            TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer)).run();
+            TokenizerWorker::new(req_rx, tm_tx, Arc::new(MarkedTokenizer), Default::default())
+                .run();
             assert!(tm_rx.try_recv().is_err(), "answered here, not by intake");
             match sink_rx.try_recv() {
                 Ok(ResponseItem::TokenIds(ids)) => ids,

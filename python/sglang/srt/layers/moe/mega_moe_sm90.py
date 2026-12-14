@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.models.deepseek_common.utils import _device_sm
+from sglang.srt.utils import get_device_sm
+
+_device_sm = get_device_sm()
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer

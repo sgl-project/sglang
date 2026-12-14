@@ -2,6 +2,8 @@ import os
 import subprocess
 import unittest
 
+import requests
+
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
     BENCHMARK_TOOL_DEFAULT,
     TestNpuAccuracyTestCaseBase,
@@ -13,10 +15,12 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 from sglang.utils import wait_for_server
 
-register_npu_ci(est_time=3600, suite="extra-c-acc-test-16-npu-a3", nightly=True)
+# GPQA generations have a long tail (~80k output tokens); 7200 gives
+# run_suite a 10800 s per-case budget.
+register_npu_ci(est_time=7200, suite="extra-c-acc-test-16-npu-a3", nightly=True)
 
 register_npu_ci(
-    est_time=3600,
+    est_time=7200,
     suite="full-acc-test-16-npu-a3",
     nightly=True,
 )
@@ -73,7 +77,13 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.68,
+    # The GPQA requests ask for max_tokens=125000, i.e. a KV pool of at least
+    # ~125.6k tokens at 13.6 KB/token. The pool is sized from this fraction
+    # before graph capture, so the prefill graph does not give memory back:
+    # 0.59 left only 82k tokens on a runner that was ~1.2 GB short, and every
+    # request was rejected with HTTP 400 (accuracy scored 0.0). 0.62 keeps
+    # >= ~215k tokens even in that worst case.
+    0.62,
     "--prefill-max-requests",
     192,
     "--max-prefill-tokens",
@@ -85,9 +95,9 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--attn-dp-size",
     16,
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill":"allgather","decode":"low_latency"}',
     "--quantization",
     "modelslim",
     "--enable-dp-lm-head",
@@ -95,6 +105,12 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "bfloat16",
     "--load-balance-method",
     "round_robin",
+    "--cuda-graph-backend-prefill",
+    "breakable",
+    # Single 128-token bucket: this is the memory profile validated on
+    # 26.0.rc3 without OOM during prefill-graph capture.
+    "--cuda-graph-bs-prefill",
+    128,
     "--speculative-algorithm",
     "DSPARK",
     "--speculative-draft-model-path",
@@ -170,6 +186,21 @@ class TestNPUDeepSeekV4FlashW8A88PGPQA(TestNpuAccuracyTestCaseBase):
         ]
         cls.process = subprocess.Popen(command, env=env)
         wait_for_server(cls.base_url, timeout=cls.server_timeout, process=cls.process)
+
+        # A request is capped at min(context_length, KV pool), so a pool smaller
+        # than max_tokens makes the server reject every GPQA request with HTTP
+        # 400 and the run silently scores 0. Fail here with the real reason.
+        max_tokens = cls.generation_config["max_tokens"]
+        server_info = requests.get(f"{cls.base_url}/server_info", timeout=60).json()
+        token_capacity = min(
+            state["memory_usage"]["token_capacity"]
+            for state in server_info["internal_states"]
+        )
+        assert token_capacity > max_tokens + 1024, (
+            f"KV pool holds {token_capacity} tokens, which cannot cover "
+            f"max_tokens={max_tokens} plus the prompt; raise "
+            "--mem-fraction-static or lower max_tokens."
+        )
 
     def test_npu_deepseek_v4_flash_w8a8_8p_gpqa(self):
         """Run NPU accuracy test for DeepSeek-V4-Flash W8A8 8p DSPARK GPQA."""

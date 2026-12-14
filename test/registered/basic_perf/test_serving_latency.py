@@ -7,7 +7,7 @@ from sglang.test.kits.perf_bench_kit import at_most, check_perf
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     CustomTestCase,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_cuda_ci(est_time=185, stage="nightly", runner_config="1-gpu-large")
@@ -16,7 +16,7 @@ register_amd_ci(est_time=165, suite="nightly-test-1-gpu-amd", nightly=True)
 
 class TestServingLatency(CustomTestCase):
     def test_online_latency_default(self):
-        res = run_bench_serving(
+        res = run_bench_server_traffic(
             model=DEFAULT_MODEL_NAME_FOR_TEST,
             num_prompts=100,
             request_rate=1,

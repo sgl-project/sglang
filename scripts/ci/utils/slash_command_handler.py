@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import amd_suites as _amd_suites  # noqa: E402
 import npu_suites as _npu_suites  # noqa: E402
 import partition_rerun_tests as _partition  # noqa: E402
+import rerun_groups as _rerun_groups  # noqa: E402
 import runner_configs as _runner_configs  # noqa: E402
 
 # ci_register.py imports nothing from sglang, so it loads without the package.
@@ -848,17 +849,10 @@ def resolve_test_group_specs(group_name):
             isinstance(test_spec, str) for test_spec in test_specs
         ):
             return [], f"Invalid definition for test group `{group_name}`."
-        missing = [
-            test_spec
-            for test_spec in test_specs
-            if not os.path.isfile(os.path.join("test", test_spec))
-        ]
-        if missing:
-            return [], (
-                f"Named test group `{group_name}` references missing files: "
-                + ", ".join(f"`test/{path}`" for path in missing)
-            )
-        return test_specs, None
+        try:
+            return _rerun_groups.resolve_entries(test_specs, repo_root="."), None
+        except ValueError as e:
+            return [], f"Named test group `{group_name}`: {e}."
 
     group_dir = os.path.join("test", "registered", group_name)
     if not os.path.isdir(group_dir):

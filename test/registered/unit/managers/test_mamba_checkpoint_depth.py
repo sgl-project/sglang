@@ -14,17 +14,22 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
+import torch
+
+from sglang.kernels.ops.mamba.sconv_tracking import (
+    exact_track_seqlen,
+    track_window_ends,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     _MambaRadixCacheV2TrackEntry,
 )
-from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
@@ -33,7 +38,7 @@ from sglang.srt.server_args import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 CHUNK = 64
 
@@ -45,6 +50,7 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
+    share_history: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -65,6 +71,7 @@ def _prepare_extend(
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
     req.mamba_branching_seqlen = None
+    req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
     batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
@@ -252,17 +259,20 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         runtime limits (here a shortest-prefill reservation) must not cut a
         continuing request below the checkpoint grid, nor starve it there."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
-        from sglang.srt.managers.schedule_policy import SchedulePolicy
+        from sglang.srt.managers.schedule_policies.planner import (
+            SchedulePlanner,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
+        )
 
         # The chunk reservation reads the encoder replay flag.
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
-        policy = object.__new__(SchedulePolicy)
-        policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
-        policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
-        policy.shortest_prefill_aging_factor = 0.0
-        policy.shortest_prefill_load_scaling = None
+        planner = object.__new__(SchedulePlanner)
+        planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
+        planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -278,7 +288,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = policy.shortest_prefill_chunk_limit(
+            limit = planner.chunked_req_limit(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
             self.assertEqual(limit, 32)
@@ -314,6 +324,39 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 f"no donation at {prefix_len=} {trunc_len=}",
             )
             prefix_len += trunc_len
+
+
+class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
+    """A turn that publishes its session's KV starts off the page grid, so it
+    saves its state at the last page boundary the extend crosses, exactly."""
+
+    def test_a_turn_off_the_grid_tracks_the_last_page_boundary_exactly(self):
+        # Tokens 300..879 on a 256-token page: the boundary is 768.
+        entry, req = _prepare_extend(
+            tree_page=256, prefix_len=300, extend_len=579, share_history=True
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(entry.track_seqlen, exact_track_seqlen(768))
+        self.assertEqual(entry.track_seqlen, -770)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
+
+    def test_a_boundary_less_than_a_state_chunk_into_the_extend_tracks_nothing(self):
+        # 500..570 crosses 512 only 12 tokens in: the conv state there is not
+        # inside the extend.
+        self.assertIsNone(
+            _track_seqlen(
+                tree_page=256, prefix_len=500, extend_len=70, share_history=True
+            )
+        )
+
+    def test_a_tracked_window_ends_at_the_last_chunk_or_the_exact_depth(self):
+        # Rows: on the chunk grid, tracks nothing, grid with a prefix, exact depth.
+        ends = track_window_ends(
+            track_seqlens=torch.tensor([200, -1, 879, exact_track_seqlen(768)]),
+            prefix_lens=torch.tensor([0, 1000, 300, 300]),
+            chunk_size=CHUNK,
+        )
+        self.assertEqual(ends.tolist(), [192, -1024, 576, 468])
 
 
 class TestMambaTrackPosition(unittest.TestCase):

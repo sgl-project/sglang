@@ -7,6 +7,9 @@ import torch
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    leave_use_dtype,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     restore_weight_snapshot,
 )
@@ -15,6 +18,7 @@ from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     get_updatable_modules,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.layers.attention.vision_utils import release_packed_segment_indices
 
 logger = init_logger(__name__)
 
@@ -80,6 +84,8 @@ def _move_unregistered_tensors(module: torch.nn.Module, device: str) -> None:
 
 
 def _release_device_state(module: torch.nn.Module) -> None:
+    # A use's dtype copies hold the originals, which would stay on the GPU.
+    leave_use_dtype(module)
     # Graph pools, captured outputs and reusable workspaces stay on the GPU
     # after the weights move.
     for submodule in module.modules():
@@ -175,6 +181,8 @@ class MemoryOccupationController:
                 restore_map[name] = device
 
         self._move_modules(list(restore_map.keys()), "cpu")
+        # gather indices that packed vision attention caches per layout
+        release_packed_segment_indices()
         self._clear_torch_device_cache()
         return restore_map
 

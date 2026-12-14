@@ -4,6 +4,8 @@ description: Generate videos with native SANA-Video 2B and SANA-Video 2.0 5B pip
 metatags:
     description: "Run Efficient-Large-Model/SANA-Video_2B_480p_diffusers text-to-video generation with SGLang Diffusion."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [i2v]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

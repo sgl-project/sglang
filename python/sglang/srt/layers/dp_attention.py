@@ -25,6 +25,10 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_rank_to_dp_rank,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attn_tp_push_comm import (
+    push_all_gather_into_tensor,
+    push_reduce_scatter_tensor,
+)
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -799,9 +803,7 @@ def _dp_gather_via_all_gather(
     scattered_local_tokens = local_tokens.tensor_split(get_parallel().attn_tp_size)[
         get_parallel().attn_tp_rank
     ]
-    get_parallel().attn_tp_group.reduce_scatter_tensor(
-        scattered_local_tokens, local_tokens
-    )
+    attn_tp_reduce_scatter_tensor(scattered_local_tokens, local_tokens)
     if use_world:
         all_gather_single(
             global_tokens,
@@ -1342,9 +1344,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 )
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
-            parallel.attn_tp_group.all_gather_into_tensor(
-                output, scattered_local_tokens
-            )
+            attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -1509,6 +1509,8 @@ def dp_reduce_scatterv_async(
 
 
 def attn_tp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
+    if push_reduce_scatter_tensor(output, input):
+        return output
     return get_parallel().attn_tp_group.reduce_scatter_tensor(output, input)
 
 
@@ -1521,6 +1523,8 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    if push_all_gather_into_tensor(output, input):
+        return output
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
@@ -1553,6 +1557,13 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     return get_parallel().attn_tp_group.all_gather(
         input, output_tensor_list=output_list
     )
+
+
+def lm_head_vp_spans_replicas() -> bool:
+    """Whether a --lm-head-vp-size group holds ranks of more than one attention replica."""
+    parallel = get_parallel()
+    replica_size = parallel.attn_tp_size * parallel.attn_cp_size
+    return parallel.attn_dp_size > 1 and parallel.lm_head_vp_size > replica_size
 
 
 def require_mlp_tp_gather(*, moe_a2a_backend=None):
@@ -1611,6 +1622,9 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # batch actually being run and costs more in expert-GEMM tiles than
             # the trim saves. With uniform buckets the per-tier fan-in is exact.
             # Scoped to the opt-in gate so the default path is untouched.
+            return True
+        elif lm_head_vp_spans_replicas():
+            # The LM head's captured row exchange needs the same bucket on every replica.
             return True
         else:
             return (

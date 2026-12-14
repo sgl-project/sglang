@@ -48,9 +48,11 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.managers.io_struct import LoRAUpdateOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     get_exec,
+    get_flags,
     get_forward,
     get_lora,
     get_parallel,
@@ -167,6 +169,10 @@ class LoRAManager:
                 "Right-sized shared MoE LoRA CUDA graph buffers "
                 f"(max_tokens={max_moe_tokens})"
             )
+        self._reserve_moe_stage_slab(
+            is_prefill=False,
+            max_tokens=max_moe_tokens,
+        )
 
         # ===== TO BE REFACTORED ====
         # Pre-create the experimental LoRA two-stream side stream now (gated) so the
@@ -180,7 +186,11 @@ class LoRAManager:
         # ===== END TO BE REFACTORED ====
 
     def init_prefill_cuda_graph_batch_info(
-        self, max_num_tokens: int, max_num_requests: Optional[int] = None
+        self,
+        max_num_tokens: int,
+        max_num_requests: Optional[int] = None,
+        *,
+        decode_max_num_tokens: Optional[int] = None,
     ):
         """Allocate static LoRA metadata and MoE scratch before prefill capture."""
         self.lora_backend.init_prefill_cuda_graph_batch_info(
@@ -196,6 +206,41 @@ class LoRAManager:
                     prefill=True,
                 )
                 break
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+
+        # Prefill captures first, so cover decode graphs too when they are enabled.
+        decode_max_tokens = (
+            0
+            if not decode_max_num_tokens
+            or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+            else decode_max_num_tokens
+        )
+        self._reserve_moe_stage_slab(
+            is_prefill=True,
+            max_tokens=max_num_tokens,
+            decode_max_tokens=decode_max_tokens,
+        )
+
+    def _reserve_moe_stage_slab(
+        self,
+        *,
+        is_prefill: bool,
+        max_tokens: int,
+        decode_max_tokens: int = 0,
+    ) -> None:
+        """Size each lora_* layer's stage-slab reserve for this graph family."""
+        for module in self.base_model.modules():
+            if isinstance(module, FusedMoEWithLoRA):
+                module.reserve_lora_stage_slab(
+                    is_prefill=is_prefill,
+                    max_tokens=max_tokens,
+                    decode_max_tokens=decode_max_tokens,
+                    max_loras=self.max_loras_per_batch,
+                )
 
     @property
     def supports_prefill_cuda_graph(self) -> bool:
@@ -562,6 +607,18 @@ class LoRAManager:
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_cuda_graph()
         )
+        workspace = getattr(self.lora_backend, "lora_workspace", None)
+        if workspace is not None:
+            # Dense and MoE LoRA use graph storage only while a graph runner captures.
+            # The full prefill backend enters capture mode after this call.
+            batch_info = self.lora_backend.batch_info
+            batch_info.use_graph_workspace = batch_info.use_cuda_graph and (
+                get_is_capture_mode() or get_flags().dp.capturing_prefill_graph
+            )
+            workspace.begin_forward(
+                graph_mode=batch_info.use_graph_workspace,
+                is_prefill_graph=use_prefill_cuda_graph,
+            )
         if self.attn_dp_enabled:
             self.lora_backend.prepare_global_lora_batch(forward_batch)
             if forward_batch.forward_mode.is_idle():

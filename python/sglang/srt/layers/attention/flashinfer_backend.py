@@ -862,9 +862,18 @@ class FlashInferAttnBackend(AttentionBackend):
 
             token_pos_in_items_ptr.append(pos_within_item.to(torch.uint16))
 
-            forward_batch.positions[seq_start + first_delim : seq_end] = (
+            token_slice = slice(seq_start + first_delim, seq_end)
+            forward_batch.positions[token_slice] = (
                 prefix_len + pos_within_item - 1
             ).to(device, non_blocking=True)
+            if forward_batch.mrope_positions is not None and (
+                forward_batch.mm_inputs is None or forward_batch.mm_inputs[i] is None
+            ):
+                # MRoPE text consumes these axes instead of scalar positions.
+                # Preserve spatial axes and clamp only rotary-cache indices.
+                forward_batch.mrope_positions[:, token_slice] = forward_batch.positions[
+                    token_slice
+                ].clamp_min(0)
 
             seq_start = seq_end
 
@@ -2269,7 +2278,14 @@ class FlashInferIndicesUpdaterPrefill:
             raise RuntimeError(
                 "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
             )
-        if prefix_lens is None:
+        if (
+            prefix_lens is None
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND
+        ):
+            prefix_lens = seq_lens - spec_info.num_tokens_per_req
+            prefix_is_full_seq = False
+        elif prefix_lens is None:
             num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
             # Spec verify keeps its query block outside seq_lens, so an unset
             # prefix means the whole sequence is already-cached prefix.

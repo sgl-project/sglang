@@ -15,7 +15,8 @@ torch-compat-header = "torch_compat.h"
 
 [lib]
 name = "mem_cache"
-crate-type = ["cdylib"]
+# cdylib: the Python extension; rlib: for crates that link the core and embed its extension module.
+crate-type = ["cdylib", "rlib"]
 
 # Keep this crate in its own workspace: tch needs libtorch at build time,
 # which the rest of the rust/ workspace does not.
@@ -25,7 +26,8 @@ crate-type = ["cdylib"]
 hashbrown = "0.16"
 pyo3 = { version = "0.29", optional = true }
 sha2 = "0.10"
-tch = "=0.24.0"
+# Cargo.lock pins the tch this crate is built and tested with; a dependent workspace resolves its own.
+tch = ">=0.24.0"
 thiserror = "1"
 
 # Hardware SHA extensions; identical digests.

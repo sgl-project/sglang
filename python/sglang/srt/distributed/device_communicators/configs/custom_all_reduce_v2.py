@@ -295,13 +295,20 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     }
 
 
-# SM90 (Hopper, H100/H200). Tuned on H200.
+# SM90 (Hopper, H100/H200). Tuned on 8x H200 (132 SMs, NVLS multicast); every
+# cutoff is the last swept size its algorithm won, in graph and eager mode.
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    def config(world_size: int, *, graph: tuple, eager: tuple) -> AllReduceConfig:
+    def config(
+        world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int
+    ) -> AllReduceConfig:
         return AllReduceConfig(
-            graph=_pack_heuristic(*graph),
-            eager=_pack_heuristic(*eager),
+            graph=_pack_heuristic(*graph)._replace(
+                two_shot_push_threshold=two_shot_push
+            ),
+            eager=_pack_heuristic(*eager)._replace(
+                two_shot_push_threshold=two_shot_push
+            ),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
             num_mc_blocks=None if world_size < 4 else 128 // world_size,
@@ -310,38 +317,45 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     return {
         2: config(
             2,
-            graph=(16.00 * MB, 128.0 * MB, 128.0 * MB),
-            eager=(32.00 * MB, 128.0 * MB, 128.0 * MB),
+            graph=(2.000 * MB, 128.0 * MB, 128.0 * MB),
+            eager=(2.000 * MB, 64.00 * MB, 64.00 * MB),
+            two_shot_push=16 * MB,
         ),
         3: config(
             3,
-            graph=(1.250 * MB, 1.250 * MB, 128.0 * MB),
-            eager=(3.000 * MB, 3.000 * MB, 16.00 * MB),
+            graph=(256.0 * KB, 256.0 * KB, 64.00 * MB),
+            eager=(256.0 * KB, 256.0 * KB, 12.00 * MB),
+            two_shot_push=16 * MB,
         ),
         4: config(
             4,
-            graph=(384.0 * KB, 384.0 * KB, 128.0 * MB),
-            eager=(896.0 * KB, 896.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 64.00 * MB),
+            eager=(128.0 * KB, 128.0 * KB, 12.00 * MB, Range(0, 32 * MB)),
+            two_shot_push=16 * MB,
         ),
         5: config(
             5,
-            graph=(192.0 * KB, 192.0 * KB, 32.00 * MB),
-            eager=(384.0 * KB, 384.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            eager=(128.0 * KB, 128.0 * KB, 12.00 * MB, Range(0, 32 * MB)),
+            two_shot_push=8 * MB,
         ),
         6: config(
             6,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(8 * MB, 32 * MB)),
-            eager=(192.0 * KB, 192.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 24.00 * MB, Range(0, 32 * MB)),
+            eager=(128.0 * KB, 128.0 * KB, 16.00 * MB, Range(0, 32 * MB)),
+            two_shot_push=8 * MB,
         ),
         7: config(
             7,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(1 * MB, 32 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(0, 32 * MB)),
+            graph=(128.0 * KB, 128.0 * KB, 16.00 * MB, Range(0, 32 * MB)),
+            eager=(128.0 * KB, 128.0 * KB, 12.00 * MB, Range(0, 32 * MB)),
+            two_shot_push=6 * MB,
         ),
         8: config(
             8,
-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
-            eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+            graph=(64.00 * KB, 64.00 * KB, 32.00 * MB, Range(0, 64 * MB)),
+            eager=(64.00 * KB, 64.00 * KB, 16.00 * MB, Range(0, 64 * MB)),
+            two_shot_push=2 * MB,
         ),
     }
 

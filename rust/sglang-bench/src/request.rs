@@ -7,7 +7,7 @@
 //! every stream and becomes the bottleneck well before the server does.
 //!
 //! The three wire protocols are read exactly as their Python counterparts in
-//! `serving.py` do, including where each one takes its timestamps and how it
+//! `server_traffic.py` do, including where each one takes its timestamps and how it
 //! attributes inter-token latency.
 
 use std::time::Instant;

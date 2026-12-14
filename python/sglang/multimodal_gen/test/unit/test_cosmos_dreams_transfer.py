@@ -617,6 +617,7 @@ class TestTransferFramesAndHistory(unittest.TestCase):
         _CountingVae.causal_prefix_frames = staticmethod(
             AutoencoderKLWan.causal_prefix_frames
         )
+        _CountingVae._fresh_feature_cache = AutoencoderKLWan._fresh_feature_cache
         _CountingVae.encode = AutoencoderKLWan.encode
         _CountingVae.encode_causal_groups = AutoencoderKLWan.encode_causal_groups
         _CountingVae._encode_causal_groups = AutoencoderKLWan._encode_causal_groups

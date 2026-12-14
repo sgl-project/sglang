@@ -5,7 +5,7 @@ CPU-only unit tests for quantized checkpoints on the weight-cache path.
   loader for pre-quantized ModelOpt checkpoints, and refuses ModelOpt
   quantization at load time, which only ModelOptModelLoader runs.
 - Daemon: WeightCacheDaemon and launch_weight_cache_daemons read resolved
-  server arguments, so model overrides reach the daemon's CacheConfig.
+  server arguments, so model overrides reach the daemon's LoadSpec.
 
 The checkpoints are config files only, laid out like ModelOpt exports and
 gpt-oss-20b. GPU-dependent facts are set as on a B200: the platform, the mxfp4
@@ -426,7 +426,7 @@ class TestDaemonReadsResolvedArgs(_CheckpointCase):
             self.assertEqual(view.moe_runner_backend, "flashinfer_mxfp4")
             for field in _DAEMON_FIELDS:
                 self.assertEqual(getattr(daemon, field), getattr(view, field), field)
-            # The dtype both sides put into CacheConfig (str(model_config.dtype)):
+            # The dtype both sides put into LoadSpec (str(model_config.dtype)):
             # the engine's ModelConfig comes from ModelConfig.from_server_args.
             engine = ModelConfig.from_server_args(server_args)
             self.assertEqual(engine.dtype, torch.bfloat16)

@@ -252,11 +252,13 @@ For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https:/
 
 ## Ascend NPU Guidance
 ### Guidance on SGLang configuration in Ascend NPU
-- `--moe-a2a-backend` only supports `deepep` and `ascend_fuseep` backends,
+- `--moe-a2a-backend` supports `deepep`, `ascend_fuseep`, and `ascend_ops` backends.
 
     - `deepep`: The mechanism is consistent with the above description.
 
     - `ascend_fuseep`: Offer a large fused operator which integrates all operations between dispatch and combine to boost MoE computation. Only used for decode stage in PD Disaggregation Mode.
+
+    - `ascend_ops`: Use NPU-native prefill and decode paths. The optional `--moe-ascend-ops-config` selects prefill (`alltoallv` or `allgather`) and decode (`low_latency`) behavior; either phase can use MegaMoE `fused_op`. Defaults are `alltoallv` prefill plus `low_latency` decode. See [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features#expert-parallelism) for the configuration and constraints.
 
 - `--moe-runner-backend` parameter does not need to be configured.
 

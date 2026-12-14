@@ -100,13 +100,16 @@ class KimiK3ImagePreprocessArtifact:
     grid_thw: tuple[int, int, int]
     feature: Optional[torch.Tensor]
     deferred: Optional[KimiK3DeferredPreprocessing] = None
+    checkpoint_retry: bool = False
 
     @property
     def has_feature(self) -> bool:
         return self.feature is not None
 
-    def cache_value(self) -> KimiK3ImagePreprocessArtifact:
-        """Return the CPU-cacheable copy; never retain a CUDA tensor."""
+    def cache_value(self) -> Optional[KimiK3ImagePreprocessArtifact]:
+        """Do not retain a CPU retry in the ROCm float resize cache."""
+        if self.checkpoint_retry:
+            return None
         if self.feature is None or self.feature.device.type == "cpu":
             return self
         return replace(self, feature=None)

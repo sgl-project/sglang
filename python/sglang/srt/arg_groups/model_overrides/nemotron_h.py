@@ -85,10 +85,18 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
             and get_platform().is_sm100
             and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
         )
-        if cfg.moe_runner_backend not in ("auto", "marlin") and not use_cutedsl_w4a16:
+        use_lora_w4a16 = cfg.moe_runner_backend == "lora_marlin" or (
+            cfg.moe_runner_backend == "lora_cutedsl" and get_platform().is_sm100
+        )
+        if (
+            cfg.moe_runner_backend not in ("auto", "marlin")
+            and not use_cutedsl_w4a16
+            and not use_lora_w4a16
+        ):
             raise ValueError(
                 "W4A16_NVFP4 MoE layers require --moe-runner-backend=marlin, "
-                "or flashinfer_cutedsl on SM100-family GPUs with "
+                "lora_marlin, lora_cutedsl (on SM100-family GPUs), or "
+                "flashinfer_cutedsl on SM100-family GPUs with "
                 "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
             )
         if cfg.moe_runner_backend == "auto":

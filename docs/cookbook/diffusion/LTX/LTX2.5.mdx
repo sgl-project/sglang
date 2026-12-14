@@ -4,6 +4,7 @@ description: Run LTX-2.5 video + audio generation with SGLang Diffusion.
 metatags:
     description: "Deploy and use the LTX-2.5 video and audio generation model with SGLang Diffusion, including one-stage, two-stage, image-to-video, auto-duration, and diffusion-decoder examples."
 modalities: [video, audio]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

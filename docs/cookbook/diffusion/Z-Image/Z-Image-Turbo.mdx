@@ -4,6 +4,7 @@ description: "Deploy Z-Image-Turbo with SGLang - community contribution guide fo
 metatags:
     description: "Deploy Z-Image-Turbo with SGLang - community contribution guide for Z-Image's fast image generation model."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

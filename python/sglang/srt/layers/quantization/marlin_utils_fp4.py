@@ -394,6 +394,11 @@ def _repack_moe_fp4_weight_for_marlin(
     return torch.stack(tensor_list)
 
 
+# Input scale bytes per chunk of experts. Measured on 256 experts of
+# [1024, 128] BF16 scales: peak extra memory below the per-expert loop's.
+_SCALE_CHUNK_BYTES = 4 * 1024 * 1024
+
+
 def _permute_moe_fp4_scales_for_marlin(
     scales: torch.Tensor,
     *,
@@ -403,17 +408,27 @@ def _permute_moe_fp4_scales_for_marlin(
     group_size: int,
     process_scales: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    tensor_list = []
-    for i in range(num_experts):
-        scale = scales[i].T.contiguous()
+    # The permutation and every process_scales work on whole rows of one expert,
+    # so a chunk of experts goes through at once: a few host syncs per chunk, not
+    # per expert. Chunks bound the temporaries to about _SCALE_CHUNK_BYTES each.
+    expert_bytes = scales[0].numel() * scales.element_size()
+    chunk = max(1, _SCALE_CHUNK_BYTES // expert_bytes)
+    out = None
+    for start in range(0, num_experts, chunk):
+        end = min(start + chunk, num_experts)
+        scale = scales[start:end].transpose(1, 2).contiguous()
         marlin_scales = marlin_permute_scales(
             s=scale,
             size_k=size_k,
             size_n=size_n,
             group_size=group_size,
         )
-        tensor_list.append(process_scales(marlin_scales))
-    return torch.stack(tensor_list)
+        processed = process_scales(marlin_scales)
+        processed = processed.reshape(end - start, -1, processed.shape[-1])
+        if out is None:
+            out = processed.new_empty((num_experts, *processed.shape[1:]))
+        out[start:end] = processed
+    return out
 
 
 def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:

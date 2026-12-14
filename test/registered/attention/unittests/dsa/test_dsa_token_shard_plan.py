@@ -35,10 +35,14 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_key_lens,
     dsa_token_shard_redistribute_heads,
     dsa_token_shard_restore_tokens,
+    get_dsa_token_shard_plan,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     plan_dsa_token_shard,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -125,6 +129,24 @@ class TestDsaTokenShardPlan(CustomTestCase):
             dsa_token_shard_key_lens(forward_batch, plan, torch.device("cpu")).tolist(),
             [105, 207],
         )
+
+    def test_graph_keeps_full_queries_even_with_a_cached_plan(self):
+        """Capture must not shard queries the eager replay break can read full-width."""
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[512],
+            extend_prefix_lens_cpu=[0],
+            input_ids=torch.zeros(512, dtype=torch.int64),
+            attn_cp_metadata=None,
+        )
+        with get_parallel().override(attn_tp_size=4, attn_tp_rank=3, dcp_enabled=False):
+            with prefill_graph_scope(full_graph=False):
+                self.assertIsNone(get_dsa_token_shard_plan(batch))
+            eager_plan = get_dsa_token_shard_plan(batch)
+            self.assertIsNotNone(eager_plan)
+            with prefill_graph_scope(full_graph=False, raw_num_tokens=512):
+                self.assertIsNone(get_dsa_token_shard_plan(batch))
+            self.assertIs(get_dsa_token_shard_plan(batch), eager_plan)
 
 
 class _ScriptedAllToAllGroup:

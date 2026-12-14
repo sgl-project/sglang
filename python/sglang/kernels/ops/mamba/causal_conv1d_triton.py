@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Union
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -458,6 +459,44 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             tl.store(o_ptrs, acc, mask=mask_x_1d)
 
 
+def _token_major_conv_operands(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contiguous ``(tokens, dim)`` input and output buffers for a channel-last ``x``.
+
+    A compiled graph may copy a view operand into a contiguous buffer while the kernel
+    keeps the strides read at trace time; contiguous operands keep the two in agreement.
+    """
+    x_tokens = x.t().contiguous()
+    return x_tokens, torch.empty_like(x_tokens)
+
+
+def _is_dense(t: torch.Tensor) -> bool:
+    """Whether ``t`` is provably contiguous; a layout that depends on an unbacked
+    size is not."""
+    expected_stride = 1
+    for size, stride in zip(t.shape[::-1], t.stride()[::-1]):
+        if guard_or_false(size == 1):
+            continue
+        if not guard_or_false(stride == expected_stride):
+            return False
+        expected_stride = expected_stride * size
+    return True
+
+
+def _launch_storage(t: torch.Tensor) -> torch.Tensor:
+    """The contiguous tensor that ``t``'s strides describe, or ``t`` if there is none.
+
+    A compiled graph may copy a view operand into a contiguous buffer that the strides
+    read at trace time do not describe. KDA passes conv states and conv windows, and
+    GDN and Mamba pass verify inputs, as views that swap the last two dims of a
+    contiguous tensor; the kernels launch on that tensor instead.
+    """
+    if not _is_dense(t):
+        storage = t.transpose(-1, -2)
+        if _is_dense(storage):
+            return storage
+    return t
+
+
 def _causal_conv1d_fn_triton(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -524,18 +563,28 @@ def _causal_conv1d_fn_triton(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
+    compiling = torch.compiler.is_compiling()
+    o_ptr = None
+    if compiling and x.stride(0) == 1:
+        x_ptr, o_ptr = _token_major_conv_operands(x)
+        x = x_ptr.t()
+    else:
+        x_ptr = x
+
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
     if output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
-        out = torch.empty(
+        out = o_ptr = torch.empty(
             (dim // output_split_size, cu_seqlen, output_split_size),
             dtype=x.dtype,
             device=x.device,
         )
+    elif o_ptr is not None:
+        out = o_ptr.t()
     else:
-        out = torch.empty_like(x)
+        out = o_ptr = torch.empty_like(x)
     _, width = weight.shape
     state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
@@ -614,14 +663,18 @@ def _causal_conv1d_fn_triton(
 
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices
-        x,
+        x_ptr,
         weight,
         bias,
-        conv_states,
+        (
+            _launch_storage(conv_states)
+            if compiling and conv_states is not None
+            else conv_states
+        ),
         cache_indices,
         has_initial_state,
         query_start_loc,
-        out,
+        o_ptr,
         block_table,
         # Matrix dimensions
         dim,
@@ -1373,6 +1426,15 @@ def causal_conv1d_update(
     if unsqueeze:
         # make it (batch, dim, seqlen) with seqlen == 1
         x = x.unsqueeze(-1)
+    compiling = torch.compiler.is_compiling()
+    x_storage = x
+    if compiling:
+        x_storage = _launch_storage(x)
+        if not _is_dense(x_storage):
+            # Token-major, like eager's output for this stride order: Mamba2
+            # verify views the output's transpose as (tokens, dim).
+            x_storage = x.transpose(-1, -2).contiguous()
+            x = x_storage.transpose(-1, -2)
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
@@ -1479,21 +1541,32 @@ def causal_conv1d_update(
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
 
+    conv_state_storage, window_storage, out_storage = (
+        conv_state,
+        intermediate_conv_window,
+        out,
+    )
+    if compiling:
+        conv_state_storage = _launch_storage(conv_state)
+        out_storage = _launch_storage(out)
+        if intermediate_conv_window is not None:
+            window_storage = _launch_storage(intermediate_conv_window)
+
     _causal_conv1d_update_kernel[grid](
         # Pointers to matrices
-        x,
+        x_storage,
         weight,
         bias,
-        conv_state,
+        conv_state_storage,
         cache_seqlens,
         conv_state_indices,
         num_accept_tokens,
-        intermediate_conv_window if intermediate_conv_window is not None else x,
+        window_storage if window_storage is not None else x_storage,
         intermediate_state_indices,
         retrieve_next_token,
         retrieve_next_sibling,
         retrieve_parent_token,
-        out,
+        out_storage,
         # Matrix dimensions
         batch,
         dim,

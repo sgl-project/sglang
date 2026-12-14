@@ -25,7 +25,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _handle_pd_request(mode, req):
@@ -178,6 +178,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         offset=None,
                         replace=False,
                         drop_previous_output=False,
+                        share_history=None,
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),

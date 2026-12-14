@@ -21,7 +21,7 @@ import requests as http_requests
 import uvicorn
 import zmq
 from fastapi import Body, FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -59,6 +59,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import configure_logger
 from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)

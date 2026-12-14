@@ -69,6 +69,10 @@ class ZImageArchConfig(DiTArchConfig):
                 2,
                 3,
             ),
+            # ComfyUI / native Z-Image LoRAs keep the original checkpoint names: one
+            # fused `attention.qkv` (Q, K, V stacked like `to_qkv`) and `attention.out`.
+            r"(.*)\.attention\.qkv\.(lora_A|lora_B|alpha)$": r"\1.attention.to_qkv.\2",
+            r"(.*)\.attention\.out\.(lora_A|lora_B|alpha)$": r"\1.attention.to_out.0.\2",
             r"(.*)\.feed_forward\.w1\.weight$": (r"\1.feed_forward.w13.weight", 0, 2),
             r"(.*)\.feed_forward\.w3\.weight$": (r"\1.feed_forward.w13.weight", 1, 2),
             r"(.*)\.feed_forward\.w1\.(lora_A|lora_B|alpha)$": (

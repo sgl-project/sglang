@@ -52,6 +52,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.numerics_policy import uses_aten_rms_norm
 from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
@@ -300,12 +301,16 @@ def _apply_rotary(
 
 
 class Kandinsky6QKNorm(nn.RMSNorm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fuse_weight = self.normalized_shape == (128,) and uses_aten_rms_norm()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             x.is_cuda
             and torch.version.hip is None
             and x.dtype == torch.float32
-            and self.normalized_shape == (128,)
+            and self._fuse_weight
             and not torch.is_grad_enabled()
         ):
             # matching dtypes enables native fusion without changing parameter

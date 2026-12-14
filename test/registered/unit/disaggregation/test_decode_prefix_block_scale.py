@@ -1,0 +1,84 @@
+"""PD prefill sends block scales only for the pages past the decode's cached
+prefix, as it sends their KV: the decode radix cache's prefix pages keep their
+own scales."""
+
+import sys
+from array import array
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import torch
+
+from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+PAGE_SIZE = 4
+# The request's pages in token order; their slots fill req_to_token row 0.
+PROMPT_PAGES = [5, 2, 7, 3]
+
+
+def _scheduler() -> SchedulerDisaggregationPrefillMixin:
+    scheduler = SchedulerDisaggregationPrefillMixin()
+    scheduler.enable_staging = False
+    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+    scheduler.transfer_backend = TransferBackend.MOONCAKE
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+        page_size=PAGE_SIZE,
+        translate_kv_indices_for_transfer=lambda indices: indices,
+        storage=None,
+    )
+    slots = [page * PAGE_SIZE + i for page in PROMPT_PAGES for i in range(PAGE_SIZE)]
+    scheduler.req_to_token_pool = SimpleNamespace(req_to_token=torch.tensor([slots]))
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+        kv_manager=SimpleNamespace(
+            kv_args=SimpleNamespace(
+                state_types=[StateType.BLOCK_SCALE], state_sub_pools=[None]
+            )
+        )
+    )
+    scheduler.disagg_metadata_buffers = MetadataBuffers(
+        size=1,
+        hidden_size=1,
+        hidden_states_dtype=torch.float32,
+        max_sampling_mask_tokens=1,
+    )
+    return scheduler
+
+
+@pytest.mark.parametrize("cached_pages", [0, 2])
+def test_block_scales_cover_only_the_pages_past_the_decode_prefix(cached_pages):
+    scheduler = _scheduler()
+    prompt_len = len(PROMPT_PAGES) * PAGE_SIZE
+    req = Req("block-scale", "", array("q", range(prompt_len)), SamplingParams())
+    req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=prompt_len)
+    req.metadata_buffer_index = 0
+    # A decode bootstraps from this prefill, so the metadata row is written.
+    req.bootstrap_host = "decode"
+    req.extend_end = prompt_len
+    req.output_ids.append(2)
+    req.disagg_decode_prefix_len = cached_pages * PAGE_SIZE
+    req.start_send_idx = req.disagg_decode_prefix_len
+    req.disagg_kv_sender = Mock()
+    req.disagg_kv_sender.supports_host_tensor_indices = False
+
+    scheduler._send_kv(req, prompt_len)
+
+    req.disagg_kv_sender.send.assert_called_once()
+    kv_pages, state_indices = req.disagg_kv_sender.send.call_args.args
+    suffix = PROMPT_PAGES[cached_pages:]
+    np.testing.assert_array_equal(kv_pages, suffix)
+    assert len(state_indices) == 1
+    np.testing.assert_array_equal(state_indices[0], suffix)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

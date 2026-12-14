@@ -206,9 +206,67 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
         patch("ctypes.CDLL"),
         patch.object(state, "_share", side_effect=share),
+        patch.object(state, "_peer_writes_delivered", return_value=True),
     ):
         state.init(object())
         state.get_staging(8, torch.bfloat16)
         _PipelinePool(state, torch.bfloat16, 8, 8, 2)
     # flags, timeout flag, staging, pipeline receive/output boxes and counters
     assert [any(t is s for s in shareable) for t in exported] == [True] * 7
+
+
+@pytest.mark.parametrize("lands", [True, False])
+def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
+    """CUDA reports peer access between two RTX PRO 6000s on different CPU
+    sockets, yet a stream write into the peer's memory never lands there; the
+    transport's waits on such a peer never return, so it must stay off."""
+    state = IpcA2AMultiState()
+    real_zeros, real_tensor = torch.zeros, torch.tensor
+    probes = []
+
+    def share(t, group):
+        probes.append(t)
+        return [t, real_zeros(t.shape, dtype=t.dtype)]
+
+    def write(stream, flag, value):
+        flag.fill_(value)  # into rank 1's copy
+        if lands:
+            probes[0][1] = value  # rank 1's symmetric write into mine
+
+    memops = MagicMock()
+    memops.write.side_effect = write
+    with (
+        patch(f"{_MULTI}._PEER_WRITE_TIMEOUT_S", 0.05),
+        patch(
+            f"{_MULTI}.ipc_shareable_zeros",
+            side_effect=lambda *shape, dtype: real_zeros(*shape, dtype=dtype),
+        ),
+        patch(
+            f"{_MULTI}.torch.zeros",
+            side_effect=lambda *shape, dtype, device: real_zeros(*shape, dtype=dtype),
+        ),
+        patch(
+            f"{_MULTI}.torch.tensor",
+            side_effect=lambda data, dtype, device: real_tensor(data, dtype=dtype),
+        ),
+        patch(f"{_MULTI}.torch.cuda.current_device", return_value=0),
+        patch(f"{_MULTI}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_MULTI}.torch.cuda.synchronize"),
+        patch(f"{_MULTI}.torch.cuda.Stream"),
+        patch(f"{_MULTI}.dist.get_rank", return_value=0),
+        patch(f"{_MULTI}.dist.get_world_size", return_value=2),
+        patch(f"{_MULTI}.dist.all_reduce"),
+        patch(f"{_MULTI}.dist.barrier"),
+        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(f"{_MULTI}._StreamMemOps", return_value=memops),
+        patch(f"{_MULTI}.load_ipc_a2a_sync"),
+        patch("ctypes.CDLL"),
+        patch.object(state, "_share", side_effect=share),
+    ):
+        if lands:
+            state.init(object())
+            assert state.inited
+        else:
+            with pytest.raises(_Unsupported, match="never arrived"):
+                state.init(object())
+            assert not state.inited

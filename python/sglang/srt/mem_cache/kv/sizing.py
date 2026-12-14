@@ -66,7 +66,6 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
     window_tokens: int
     state_units: Tuple[Tuple[str, int], ...]
     max_running_requests: int
-    scratch_rows: int
     request_rows: int
     # The request table's req_to_token row width.
     req_to_token_row_width: int
@@ -100,55 +99,18 @@ def _request_estimate(plan, inp):
 
 
 def _fixed_terms(plan, inp, running, strategy):
-    scratch_rows = running + 1
-    request_rows = scratch_rows + inp.pre_alloc_rows
+    request_rows = running + 1 + inp.pre_alloc_rows
     row_bytes = 4 * inp.req_to_token_row_width
     row_bytes += sum(
         4 + 8 * strategy.tracking_slots
         for s in plan.sub_pools
         if isinstance(s.lifetime, StateLifetime)
     )
-    terms = [FixedAllocation(name="request_table", bytes=row_bytes * request_rows)]
-    terms.extend(
-        FixedAllocation(name=d.part.name, bytes=d.part.row_bytes * scratch_rows)
-        for d in plan.scratch
-    )
-    return tuple(terms)
+    return (FixedAllocation(name="request_table", bytes=row_bytes * request_rows),)
 
 
-def _derived_terms(plan, chain_bytes):
-    return tuple(
-        FixedAllocation(
-            name=f"{d.sub_pool}.{d.part.name}",
-            bytes=(
-                chain_bytes
-                // (
-                    plan.sub_pool(d.sub_pool).unit
-                    * plan.sub_pool(d.sub_pool).spec.entry_bytes()
-                )
-            )
-            * d.part.row_bytes,
-        )
-        for d in plan.derived_parts
-    )
-
-
-def _chain_budget(plan, budget, fixed, alignment):
-    # Page-indexed storage spans every physical page of the reserved arena.
-    low, high = 0, max(0, budget - sum(t.bytes for t in fixed)) // alignment
-    while low < high:
-        mid = (low + high + 1) // 2
-        chain = mid * alignment
-        if (
-            chain
-            + sum(t.bytes for t in _derived_terms(plan, chain))
-            + sum(t.bytes for t in fixed)
-            <= budget
-        ):
-            low = mid
-        else:
-            high = mid - 1
-    return low * alignment
+def _chain_budget(budget, fixed, alignment):
+    return max(0, budget - sum(t.bytes for t in fixed)) // alignment * alignment
 
 
 def _window_units(sub_pool, full, inp, running, page):
@@ -277,7 +239,7 @@ def _targets_for_running(
     )
     if frozen is None:
         chain = (
-            _chain_budget(plan, budget, fixed, inp.alignment)
+            _chain_budget(budget, fixed, inp.alignment)
             if explicit_chain is None
             else explicit_chain
         )
@@ -320,7 +282,7 @@ def size_plan(
         chain += sum((inp.state_slots or 0) * s.spec.entry_bytes() for s in states)
         chain += sum(running * s.spec.entry_bytes() for s in plan.requests())
         explicit_chain = chain // inp.alignment * inp.alignment
-        budget = chain + sum(t.bytes for t in (*fixed, *_derived_terms(plan, chain)))
+        budget = chain + sum(t.bytes for t in fixed)
     terms = (
         ()
         if inp.context_len is None
@@ -366,13 +328,12 @@ def size_plan(
         frozen,
     )
     if frozen is None:
-        fixed += _derived_terms(plan, chain)
         if explicit_chain is not None:
             budget = chain + sum(t.bytes for t in fixed)
-        scratch_rows, request_rows = running + 1, running + inp.pre_alloc_rows + 1
+        request_rows = running + inp.pre_alloc_rows + 1
         req_to_token_row_width = inp.req_to_token_row_width
     else:
-        scratch_rows, request_rows = frozen.scratch_rows, frozen.request_rows
+        request_rows = frozen.request_rows
         req_to_token_row_width = frozen.req_to_token_row_width
     check_bs1_floor(total_bytes=chain, floor_terms=terms, where="size_plan")
     if full <= 0 or running <= 0:
@@ -384,7 +345,6 @@ def size_plan(
         window_tokens=window,
         state_units=tuple(units.items()),
         max_running_requests=running,
-        scratch_rows=scratch_rows,
         request_rows=request_rows,
         req_to_token_row_width=req_to_token_row_width,
         fixed=fixed,

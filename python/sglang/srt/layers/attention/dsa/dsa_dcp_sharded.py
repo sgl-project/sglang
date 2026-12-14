@@ -208,10 +208,17 @@ class DcpTopKMerge:
 
     @classmethod
     def create(
-        cls, group, max_rows: int, topk: int, dcp_rank: int
+        cls,
+        group,
+        max_rows: int,
+        topk: int,
+        dcp_rank: int,
+        cand_k: Optional[int] = None,
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
-        megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        megakernel), top-k is 2048, and its GPUs share NVLink multicast.
+        ``cand_k``: candidates per rank the buffer holds; None picks the per-world
+        default (the K3.1 megakernel's split merge passes its own)."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -234,7 +241,8 @@ class DcpTopKMerge:
         ):
             print_info_once("DSA DCP top-k merge off: ranks span NVLink domains")
             return None
-        cand_k = _DCP_MERGE_CAND_K_BY_WORLD.get(world, _DCP_MERGE_CAND_K)
+        if cand_k is None:
+            cand_k = _DCP_MERGE_CAND_K_BY_WORLD.get(world, _DCP_MERGE_CAND_K)
         buffer = symm_mem.empty(
             dcp_topk_merge_buffer_numel(world, max_rows, topk, cand_k),
             dtype=torch.int64,

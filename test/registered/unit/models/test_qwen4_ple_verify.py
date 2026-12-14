@@ -1,4 +1,5 @@
-"""Qwen4 PLE verify padding must not overwrite live request state."""
+"""Qwen4 PLE verify padding must not overwrite live request state, and an aborted
+forward leaves no prefetch pending."""
 
 import unittest
 from contextlib import contextmanager
@@ -190,6 +191,62 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                     untouched = [1, 2, 3, 5] if pp_spec else [3, 4, 5, 6]
                     self.assertTrue(scratch[untouched].eq(-99).all())
                     torch.testing.assert_close(case.ngram.context, before)
+
+
+class _FailingLayer:
+    ple = None
+
+    @contextmanager
+    def hc_norms(self, prepared_input, next_reader):
+        yield SimpleNamespace(output=None)
+
+    def __call__(self, **kwargs):
+        raise RuntimeError("layer failed")
+
+
+class TestQwen4ExpAbortedForward(CustomTestCase):
+    def test_a_forward_that_raises_drops_the_next_layers_prefetch(self):
+        ple = qwen4_exp.Qwen4ExpPLELayer.__new__(qwen4_exp.Qwen4ExpPLELayer)
+        torch.nn.Module.__init__(ple)
+        ple._prefetch_state = None
+        ple._prefetch_stream = "prefetch stream"
+        waited = []
+
+        def start_prefetch(batch, forward_batch):
+            ple._prefetch_state = "pending"
+
+        ple.start_prefetch = start_prefetch
+        model = qwen4_exp.Qwen4ExpModel.__new__(qwen4_exp.Qwen4ExpModel)
+        torch.nn.Module.__init__(model)
+        model.layers = [_FailingLayer(), SimpleNamespace(ple=ple)]
+        model._start_layer, model._end_layer = 0, 2
+        model.has_ple = True
+        model.ple_ngram_size = model.ple_ngram_eos_token_id = None
+        model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: True)
+        )
+        with (
+            patch.object(qwen4_exp.residual_batch, "start"),
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+            patch.object(qwen4_exp, "_prepare_ple_batch", return_value=None),
+            patch.object(
+                qwen4_exp.torch,
+                "get_device_module",
+                return_value=SimpleNamespace(
+                    current_stream=lambda: SimpleNamespace(wait_stream=waited.append)
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "layer failed"),
+        ):
+            model.forward(
+                input_ids=torch.zeros(1, dtype=torch.long),
+                positions=None,
+                forward_batch=forward_batch,
+                inputs_embeds=torch.zeros(1, 1),
+            )
+        self.assertIsNone(ple._prefetch_state)
+        self.assertEqual(waited, ["prefetch stream"])
 
 
 if __name__ == "__main__":

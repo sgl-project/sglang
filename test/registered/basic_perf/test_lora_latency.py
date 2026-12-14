@@ -12,7 +12,7 @@ from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     CustomTestCase,
     admin_post,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_cuda_ci(est_time=270, stage="nightly", runner_config="1-gpu-large")
@@ -103,7 +103,7 @@ class TestLoRALatency(CustomTestCase):
                 await asyncio.sleep(1)
 
         background_task = lora_loader_unloader_task if enable_background_task else None
-        res = run_bench_serving(
+        res = run_bench_server_traffic(
             model=DEFAULT_MODEL_NAME_FOR_TEST,
             num_prompts=400,
             request_rate=8,

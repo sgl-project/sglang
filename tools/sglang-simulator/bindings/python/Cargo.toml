@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "sgl-router-policy-python"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "sgl_router_policy"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "=0.27.2", features = ["abi3-py310"] }
+sgl-router = { path = "../../../../sgl-router" }
+url = "2"
+
+[features]
+extension-module = ["pyo3/extension-module"]

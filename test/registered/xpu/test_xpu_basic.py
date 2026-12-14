@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
     CustomTestCase,
     is_in_ci,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 register_xpu_ci(est_time=300, suite="extra-test-1-gpu-xpu")
@@ -36,7 +36,7 @@ class TestXPUBasic(CustomTestCase):
         if is_in_ci():
             args += ["--input", "64", "--output", "4"]
 
-        _, decode_throughput, _ = run_bench_one_batch(
+        _, decode_throughput, _ = run_bench_model_batch(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN, args
         )
         self.assertGreater(decode_throughput, 0, "XPU decode throughput must be > 0")

@@ -63,9 +63,7 @@ class GeneratedSharedPrefixDataset(BaseDataset):
         group_distribution = getattr(args, "gsp_group_distribution", "uniform")
         zipf_alpha = getattr(args, "gsp_zipf_alpha", None)
 
-        # Defensive validation for in-process callers that construct a
-        # Namespace by hand and bypass the argparse boundary in
-        # serving.py. The CLI hook enforces the same rules first.
+        # Programmatic callers skip the CLI's checks of these flags.
         if group_distribution not in ("uniform", "zipf"):
             raise ValueError(
                 f"--gsp-group-distribution must be 'uniform' or 'zipf', "

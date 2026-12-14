@@ -1,14 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """SANA-Video text-to-video pipeline."""
 
+from dataclasses import replace
+
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+    RESIDENT,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_video import (
+    SanaVideoTransformer3DModel,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages import (
+    DenoisingStage,
     InputValidationStage,
     TextEncodingStage,
 )
@@ -119,6 +130,64 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
         return batch
 
 
+class SanaVideoDenoisingStage(DenoisingStage):
+    def set_profile_stage_name(self, stage_name: str) -> None:
+        # Keep legacy profiler labels alongside the registered denoising_stage name.
+        if stage_name == type(self).__name__:
+            stage_name = DenoisingStage.__name__
+        super().set_profile_stage_name(stage_name)
+
+    def _run_denoising_step(self, ctx, step, batch, server_args):
+        policy = ctx.cfg_policy
+        pipeline = self.pipeline() if self.pipeline is not None else None
+        if (
+            type(policy) is not CFGPolicy
+            or len(policy.branches) != 2
+            or any(type(branch) is not CFGBranch for branch in policy.branches)
+            or not policy.branches[0].is_conditional
+            or policy.branches[1].is_conditional
+            or (ctx.extra.get("cfg_gate_state") or {}).get("active")
+            or not ctx.latents.is_cuda
+            or ctx.latents.shape[0] != 1
+            or ctx.target_dtype != torch.bfloat16
+            or type(step.current_model) is not SanaVideoTransformer3DModel
+            or step.current_model.training
+            or torch.is_grad_enabled()
+            or batch.sampling_params.quality != "lossless"
+            or batch.enable_teacache
+            or batch.enable_spectrum
+            or self._cache_dit_enabled
+            or server_args.num_gpus != 1
+            or server_args.enable_breakable_cuda_graph
+            or server_args.enable_torch_compile
+            or server_args.use_fsdp_inference
+            or server_args.residency_mode("transformer") != RESIDENT
+            or self._dit_streams_when_serving(step.current_model)
+            or server_args.quantization
+            or server_args.component_quantizations
+            or pipeline is None
+            or pipeline.is_lora_set()
+        ):
+            return super()._run_denoising_step(ctx, step, batch, server_args)
+        # Both standard CFG branches receive the same tensors in the base step.
+        # The first cross-attention is the first operation that reads text.
+        prefix = []
+        ctx.cfg_policy = replace(
+            policy,
+            branches=[
+                replace(
+                    branch, kwargs={**branch.kwargs, "first_block_cfg_prefix": prefix}
+                )
+                for branch in policy.branches
+            ],
+        )
+        try:
+            return super()._run_denoising_step(ctx, step, batch, server_args)
+        finally:
+            ctx.cfg_policy = policy
+            prefix.clear()
+
+
 class SanaVideoPipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "SanaVideoPipeline"
     _required_config_modules = [
@@ -140,7 +209,16 @@ class SanaVideoPipeline(LoRAPipeline, ComposedPipelineBase):
         )
         self.add_standard_timestep_preparation_stage()
         self.add_standard_latent_preparation_stage()
-        self.add_standard_denoising_stage()
+        self.add_stage_factory(
+            RoleType.DENOISER,
+            lambda: SanaVideoDenoisingStage(
+                self.get_module("transformer"),
+                self.get_module("scheduler"),
+                pipeline=self,
+                vae=self.get_module("vae"),
+            ),
+            "denoising_stage",
+        )
         self.add_standard_decoding_stage()
 
 

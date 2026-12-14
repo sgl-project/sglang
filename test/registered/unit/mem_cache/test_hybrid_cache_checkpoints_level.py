@@ -14,6 +14,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -23,6 +24,7 @@ from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
+from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -36,7 +38,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 PROMPT = list(range(1, 17))
 
@@ -65,24 +67,24 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to):
+def _running_req(cache, allocator, pool, up_to, prompt=PROMPT):
     req = Req(
         rid="running",
         origin_input_text="",
-        origin_input_ids=array("q", PROMPT),
+        origin_input_ids=array("q", prompt),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     acquire_rows(pool, pool.state, [req])
     req.output_ids = array("q")
     req.refresh_fill_ids()
-    req.kv.kv_committed_len = len(PROMPT)
-    req.kv.kv_allocated_len = len(PROMPT)
+    req.kv.kv_committed_len = len(prompt)
+    req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     if cache.enable_mamba_extra_buffer:
         req.kv.mamba_last_track_seqlen = up_to
     pool.write(
-        (req.kv.req_pool_idx, slice(0, len(PROMPT))),
-        allocator.alloc(len(PROMPT)),
+        (req.kv.req_pool_idx, slice(0, len(prompt))),
+        allocator.alloc(len(prompt)),
     )
     req.last_node = cache.root_node_handle()
     req.lock = None
@@ -97,6 +99,89 @@ def _cached_len(cache, tokens):
 
 
 class TestRequestEndCheckpoints(CustomTestCase):
+    def test_branch_prefill_keeps_tail_after_short_decode(self):
+        """A branch must not consume the only snapshot of a short response's
+        prompt, leaving the next turn to recompute beyond the branch."""
+        shapes = [
+            (prompt_len, chunk_limit, None)
+            for prompt_len, chunk_limit in itertools.product((15, 16), (None, 64, 12))
+        ] + [(16, 64, 16)]
+        for level, lazy, (prompt_len, chunk_limit, alignment) in itertools.product(
+            (2, 3), (False, True), shapes
+        ):
+            with self.subTest(
+                level=level,
+                lazy=lazy,
+                prompt_len=prompt_len,
+                chunk_limit=chunk_limit,
+                alignment=alignment,
+            ):
+                cache, allocator, pool = _build(
+                    level, enable_mamba_extra_buffer_lazy=lazy
+                )
+                req = _running_req(cache, allocator, pool, up_to=0)
+                req.origin_input_ids = array("q", PROMPT[:prompt_len])
+                req.refresh_fill_ids()
+                req.mamba_branching_seqlen = 8
+                req.kv.mamba_last_track_seqlen = None
+                batch = ScheduleBatch(reqs=[req])
+                batch.tree_cache = cache
+                batch.req_to_token_pool = pool
+                batch.token_to_kv_pool_allocator = allocator
+                batch.model_config = SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=4)
+                )
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy=(
+                        "extra_buffer_lazy" if lazy else "extra_buffer"
+                    ),
+                    _mamba_cache_chunk_size=4,
+                    mamba_track_interval=32,
+                    hybrid_cache_checkpoints_level=level,
+                ):
+                    continued = False
+                    for _ in range(4):
+                        adder = PrefillAdder(
+                            page_size=4,
+                            tree_cache=cache,
+                            token_to_kv_pool_allocator=allocator,
+                            running_batch=None,
+                            new_token_ratio=1.0,
+                            rem_input_tokens=64,
+                            rem_chunk_tokens=chunk_limit,
+                        )
+                        if continued:
+                            adder.add_chunked_req(req)
+                        else:
+                            adder.add_one_req(
+                                req,
+                                has_chunked_req=False,
+                                truncation_align_size=alignment,
+                            )
+                        self.assertIn(req, adder.can_run_list)
+                        batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+                        req.kv.kv_committed_len = req.extend_end
+                        cache.checkpoint(req, up_to=req.extend_end)
+                        req.prefix_len = req.extend_end
+                        if req.extend_end == prompt_len:
+                            break
+                        continued = True
+                    self.assertEqual(req.extend_end, prompt_len)
+                    # Finish before another decode tracking boundary is reached.
+                    req.output_ids.append(99)
+                    req.refresh_fill_ids()
+                    req.finished_reason = FINISH_LENGTH(length=1)
+                    cache.checkpoint(req, up_to=prompt_len)
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:prompt_len]), prompt_len // 4 * 4
+                    )
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:8] + [999]),
+                        8 if alignment is None else 0,
+                    )
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
+
     def test_level3_publishes_running_checkpoint(self):
         cache, allocator, pool = _build(3)
         req = _running_req(cache, allocator, pool, up_to=8)
@@ -155,6 +240,54 @@ class TestRequestEndCheckpoints(CustomTestCase):
             req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
             cache.checkpoint(req, up_to=len(PROMPT))
         self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_deferred_frees_hold_a_trimmed_state_not_a_duplicate_checkpoint(self):
+        """A prefill checkpoint whose frees are deferred (its last chunk may still
+        be on the wire) frees a duplicate checkpoint slot at once, and holds the
+        older state its path cap trims until the deferred frees apply."""
+        for extra_buffer in (False, True):
+            for later_turn in (False, True):
+                with self.subTest(extra_buffer=extra_buffer, later_turn=later_turn):
+                    cache, allocator, pool = _build(
+                        2, page_size=1, enable_mamba_extra_buffer=extra_buffer
+                    )
+                    prompt = PROMPT + list(range(17, 33)) if later_turn else PROMPT
+                    held = []
+                    with get_disagg().override(disaggregation_mode="prefill"):
+                        first = _running_req(cache, allocator, pool, len(PROMPT))
+                        cache.checkpoint(first, up_to=len(PROMPT))
+                        cache.unlock(first.lock)
+                        req = _running_req(cache, allocator, pool, len(prompt), prompt)
+                        free_slots = pool.mamba_allocator.available_size()
+                        with cache.defer_device_frees(held):
+                            cache.checkpoint(req, up_to=len(prompt))
+                    self.assertEqual(_cached_len(cache, prompt), len(prompt))
+                    held_states = [
+                        action
+                        for action in held
+                        if isinstance(action, FreeComponentDeviceSlot)
+                    ]
+                    # The later turn's state took a slot; the trimmed one is not back.
+                    self.assertEqual(len(held_states), int(later_turn))
+                    self.assertEqual(
+                        pool.mamba_allocator.available_size(),
+                        free_slots - int(later_turn),
+                    )
+                    cache.apply_deferred_frees(held)
+                    self.assertEqual(pool.mamba_allocator.available_size(), free_slots)
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
+
+    def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
+        """A streaming turn's finish inserts nothing, so a deferred checkpoint
+        would never reach the tree."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=8)
+        req.shares_history = True
+        cache.checkpoint(req, up_to=8)
+        self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
         cache.sanity_check()
 

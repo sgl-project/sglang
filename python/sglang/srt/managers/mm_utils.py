@@ -112,14 +112,31 @@ def try_add_to_buffer(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         return tensor
 
 
+def join_padded_mm_turn(
+    prefix: array, padded_turn: array, mm_inputs: MultimodalInputs
+) -> array:
+    """Append a padded turn to a saved prefix; encoder slots stay at position 0."""
+    encoder_len = mm_inputs.num_image_tokens
+    if encoder_len:
+        return padded_turn[:encoder_len] + prefix + padded_turn[encoder_len:]
+    return prefix + padded_turn
+
+
 def duplicate_pad_mm_input_ids(
     input_ids: array,
     mm_inputs: MultimodalInputs,
     pad_input_ids_func: Callable[[array, MultimodalInputs], array],
+    *,
+    prefix_len: int = 0,
 ) -> array:
     """Validate and duplicate model-padded tokens for scheduler ownership."""
-    padded_ids = pad_input_ids_func(input_ids, mm_inputs)
+    # A session's saved prefix already contains the *previous* images' keys.
+    # Both the new media list and its offsets describe only the appended turn.
+    turn_ids = input_ids[prefix_len:] if prefix_len else input_ids
+    padded_ids = pad_input_ids_func(turn_ids, mm_inputs)
     assert_int64_array(padded_ids, "pad_input_ids result")
+    if prefix_len:
+        return join_padded_mm_turn(input_ids[:prefix_len], padded_ids, mm_inputs)
     # Preserve scheduler ownership: no-op models return the unpadded input,
     # and other models can retain the result in multimodal metadata.
     return padded_ids[:]
@@ -156,8 +173,19 @@ def pad_mm_token_pairs(
     last_idx = 0
     data_idx = -1
 
-    start_indices = [i for i, x in enumerate(input_ids) if x in start_token_ids]
-    end_indices = [i for i, x in enumerate(input_ids) if x in end_tokens_ids]
+    # Start and end markers are distinct ids; a token matching both is treated as a start.
+    ids_view = np.frombuffer(input_ids, dtype=np.int64)
+    start_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in start_token_ids:
+        if t is not None:
+            start_mask |= ids_view == t
+    end_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in end_tokens_ids:
+        if t is not None:
+            end_mask |= ids_view == t
+    end_mask &= ~start_mask
+    start_indices = np.flatnonzero(start_mask).tolist()
+    end_indices = np.flatnonzero(end_mask).tolist()
 
     if len(start_indices) != len(end_indices):
         return input_ids
@@ -1513,7 +1541,7 @@ def _compact_inline_tensors(value, memo=None):
     """
     if memo is None:
         memo = {}
-    if isinstance(value, torch.Tensor):
+    if type(value) is torch.Tensor:
         if (
             value.is_cpu
             and value.layout == torch.strided

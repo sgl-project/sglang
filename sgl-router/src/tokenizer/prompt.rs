@@ -29,6 +29,15 @@ pub fn request_tokens_for(
     model_id: &ModelId,
     value: &serde_json::Value,
 ) -> Option<RequestTokens> {
+    request_tokens_for_worker(tokenizers, model_id, value, false)
+}
+
+pub(crate) fn request_tokens_for_worker(
+    tokenizers: &TokenizerRegistry,
+    model_id: &ModelId,
+    value: &serde_json::Value,
+    mistral_common: bool,
+) -> Option<RequestTokens> {
     if has_caller_input_ids(value) {
         // A flat u32 array (empty included) supplies routing tokens; anything
         // else yields none, leaving validation to the engine.
@@ -41,7 +50,9 @@ pub fn request_tokens_for(
     if tokenizers.has_chat_formatter(&model_id.0)
         && value.get("messages").is_some_and(|m| m.is_array())
     {
-        if let Some(ids) = tokenizers.encode_chat_for_routing(&model_id.0, value) {
+        if let Some(ids) =
+            tokenizers.encode_chat_for_worker(&model_id.0, value, true, mistral_common)
+        {
             return Some(RequestTokens {
                 ids,
                 rendered_from_chat: true,

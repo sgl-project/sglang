@@ -141,6 +141,7 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     # Arm PDEATHSIG before any vendor code runs: everything below can block,
     # and a child that hangs there would outlive a dead launcher.
     from sglang.multimodal_gen.runtime.utils.process import (
+        cache_package_distributions,
         defer_full_gc_for_imports,
         hold_nvml,
         kill_itself_when_parent_died,
@@ -155,7 +156,7 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     if spec.rank == 0:
         _warn_if_runtime_imported_early()
 
-    with defer_full_gc_for_imports():
+    with cache_package_distributions(), defer_full_gc_for_imports():
         # Platform initialization is the first extensible runtime action. In
         # particular it precedes plugin callbacks and hook target resolution, both
         # of which may import arbitrary runtime modules.

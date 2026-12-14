@@ -18,6 +18,7 @@ use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
+use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
@@ -36,6 +37,11 @@ use sglang_processor::dynamo_renderer::RenderedPrompt;
 /// per-request `env::var` would take a lock on the hot path for a constant.
 static MAX_BATCH_REQS_PER_HTTP_REQ: LazyLock<i64> =
     LazyLock::new(|| env_i64("SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ", 4096));
+
+/// [`MAX_BATCH_REQS_PER_HTTP_REQ`]; a negative value disables it.
+pub(crate) fn max_batch_reqs_per_http_req() -> i64 {
+    *MAX_BATCH_REQS_PER_HTTP_REQ
+}
 
 fn batch_size_exceeds_limit(batch_size: usize, limit: i64) -> bool {
     limit >= 0 && batch_size as u128 > limit as u128
@@ -91,6 +97,45 @@ fn is_set<T: OneOrManyItem>(
     }
 }
 
+/// `GenerateReqInput` fields outside the schema that Python acts on, so
+/// dropping one would silently change the answer. Decoding drops unknown keys,
+/// so the `/generate` handler checks these on the raw body: a set value is a
+/// 400, and an unset one passes (`null`, `false`, `""`, a watermark config
+/// with `enabled: false`, or a list of only those, as a batch sends one per
+/// prompt). `test_parity.py` classifies every field outside the schema,
+/// including the ones dropped by design.
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+    "decision_layout",
+    "token_ids_logprob_rows",
+    "token_indices_to_pool",
+    "watermark",
+];
+
+/// A 400 for the first of [`REFUSED_BODY_FIELDS`] a raw `/generate` body sets.
+pub fn check_refused_body_fields(body: &serde_json::Value) -> Result<(), Error> {
+    fn set(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+            serde_json::Value::String(text) => !text.is_empty(),
+            serde_json::Value::Array(items) => items.iter().any(set),
+            // Python serves a watermark config that turns watermarking off.
+            serde_json::Value::Object(config) => {
+                config.get("enabled") != Some(&serde_json::Value::Bool(false))
+            }
+            _ => true,
+        }
+    }
+    let refused = REFUSED_BODY_FIELDS
+        .into_iter()
+        .find(|field| body.get(field).is_some_and(set));
+    refused.map_or(Ok(()), |field| Err(unsupported_field(field)))
+}
+
+/// The 400 for a field Python acts on and this server does not.
+fn unsupported_field(field: &str) -> Error {
+    Error::Validation(format!("{field} is not supported by the Rust server"))
+}
+
 pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
@@ -132,7 +177,25 @@ pub fn into_requests(
         custom_logit_processor,
         return_sampling_mask,
         return_prompt_token_ids,
-        ..
+        // Named one by one, with no `..` rest, so a field the schema gains
+        // fails to compile here until it is read, refused, or dropped below
+        // with why.
+        //
+        // Ignored by design: Python adds these to its metric labels only under
+        // `--tokenizer-metrics-allowed-custom-labels`, which Rust-server mode
+        // refuses at startup.
+        custom_labels: _,
+        // Ignored by design: read only by multimodal processors (Unlimited-OCR
+        // for `images_config`, LLaVA for `modalities`) of models with no Rust
+        // pipeline, which Rust-server mode refuses at startup.
+        images_config: _,
+        modalities: _,
+        // Ignored by design: Python reads it only with `return_routed_experts`
+        // set, which matters only under `--enable-return-routed-experts`,
+        // refused at startup. Known difference: with `return_routed_experts`
+        // set, Python still 400s a start outside the prompt; this server
+        // accepts it.
+        routed_experts_start_len: _,
     } = req;
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
@@ -268,9 +331,7 @@ pub fn into_requests(
         ),
     ];
     if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
-        return Err(Error::Validation(format!(
-            "{field} is not supported by the Rust server"
-        )));
+        return Err(unsupported_field(field));
     }
 
     // A list is per-item; a single object broadcasts to every item.
@@ -547,7 +608,12 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
+                // Native `/generate` sets it from a request extension.
+                ext: None,
+                // Native `/generate` sets it from its header.
+                prefill_received_ts: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
+                unpushed: None,
             }
         },
     )
@@ -792,9 +858,22 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
+    /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
+    pub ext: Option<crate::GenerateExt>,
+    /// When this P/D decode's prefill received the request, in epoch
+    /// seconds: native `/generate` reads it from the router's
+    /// `x-override-pd-prefill-received-ts`, and the time to first token
+    /// counts from it. Never sent to the scheduler.
+    pub prefill_received_ts: Option<f64>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+    /// Counts the request, with the input ids it was accepted with, as
+    /// accepted and not pushed yet in `/v1/loads` (`num_unreceived_*`), from
+    /// its acceptance until the stage that pushes it takes it, or until the
+    /// request is dropped before that.
+    pub unpushed: Option<Unpushed>,
 }
 
 /// Python's `return_flat_raw_top_logprobs` (prompt rows),
@@ -846,7 +925,7 @@ impl DispatchFinishTime {
 
 /// Python's `SessionParams`: where a turn sits in its session. Positional on
 /// the wire (`array_like=True`): `[id, rid, offset, replace,
-/// drop_previous_output]`.
+/// drop_previous_output, share_history]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionParams {
@@ -860,6 +939,9 @@ pub struct SessionParams {
     pub replace: Option<bool>,
     /// Drop the previous turn's generated tokens from the context.
     pub drop_previous_output: Option<bool>,
+    /// Every turn of a streaming session puts the session's history into the
+    /// prefix cache; otherwise only its first prompt is shared.
+    pub share_history: Option<bool>,
 }
 
 impl SessionParams {
@@ -880,12 +962,13 @@ impl SessionParams {
 impl serde::Serialize for SessionParams {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut tuple = serializer.serialize_tuple(5)?;
+        let mut tuple = serializer.serialize_tuple(6)?;
         tuple.serialize_element(&self.id)?;
         tuple.serialize_element(&self.rid)?;
         tuple.serialize_element(&self.offset)?;
         tuple.serialize_element(&self.replace)?;
         tuple.serialize_element(&self.drop_previous_output)?;
+        tuple.serialize_element(&self.share_history)?;
         tuple.end()
     }
 }
@@ -1103,17 +1186,21 @@ impl GenerateRequest {
 
     /// Every non-scalar payload as a named buffer, in the shape the Python
     /// drain attaches: `input_ids` (already the scheduler's int64),
-    /// `token_ids_logprob` when present, then whatever the MM worker left in
-    /// `mm_buffers`. Pure moves -- no id is read here, and the header, the last
-    /// thing built from this request, never carries them.
+    /// `token_ids_logprob` when present, `ext` when a layer set one, then
+    /// whatever the MM worker left in `mm_buffers`. Pure moves -- no id is
+    /// read here, and the header, the last thing built from this request,
+    /// never carries them.
     pub fn take_buffers(&mut self) -> Vec<Buffer> {
-        let mut buffers = Vec::with_capacity(2 + self.mm_buffers.len());
+        let mut buffers = Vec::with_capacity(3 + self.mm_buffers.len());
         buffers.push(Buffer::inline(
             "input_ids",
             self.input_ids.take().unwrap_or_default(),
         ));
         if let Some(ids) = self.token_ids_logprob.take() {
             buffers.push(Buffer::inline("token_ids_logprob", ids));
+        }
+        if let Some(ext) = self.ext.take() {
+            buffers.push(Buffer::inline("ext", ext.0));
         }
         buffers.append(&mut self.mm_buffers);
         buffers
@@ -1168,6 +1255,8 @@ pub(crate) fn check_prompt_copies(
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
+    // The OpenAI routes bound `n` by the same cap before they copy, so this
+    // guards any other caller rather than them.
     if batch_size_exceeds_limit(n, *MAX_BATCH_REQS_PER_HTTP_REQ) {
         return Err(Error::Validation(format!(
             "batch size {n} exceeds the maximum of {}",
@@ -1529,7 +1618,7 @@ mod tests {
     /// has not ported. `deny_unknown_fields` turned every one of them into a 400,
     /// so a client that worked against the Python server broke here — and the
     /// wire-compat fields (`image_data`, `return_routed_experts`) had to be
-    /// declared and dropped by hand just to let `bench_serving` through.
+    /// declared and dropped by hand just to let `server_traffic` through.
     /// FastAPI's pydantic dataclass drops extras, so ignoring them is the parity
     /// behavior; a typo being silently ignored is the same trade Python makes.
     /// `session_id` only names a radix-native session, which this server does
@@ -1605,7 +1694,7 @@ mod tests {
     /// top-level `session_id`; an unknown key or a non-object is a 400.
     #[test]
     fn session_params_are_parsed_and_keep_the_clients_rid() {
-        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true}}"#;
+        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true, "share_history": true}}"#;
         let (ps, _) = requests(body).unwrap();
         assert_eq!(
             ps[0].rid.as_str(),
@@ -1620,6 +1709,7 @@ mod tests {
                 offset: Some(-1),
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             })
         );
         assert_eq!(ps[0].input_ids.as_deref(), Some([].as_slice()));
@@ -1673,12 +1763,12 @@ mod tests {
         );
     }
 
-    /// The native `bench_serving` payload (a `GenerateReqInput` superset) parses:
+    /// The native `server_traffic` payload (a `GenerateReqInput` superset) parses:
     /// its optional `lora_path` is null, `return_routed_experts` is
     /// accepted-but-ignored, and a null `image_data` means "no multimodal
     /// input", so `split` succeeds while the real fields survive.
     #[test]
-    fn accepts_bench_serving_payload() {
+    fn accepts_server_traffic_payload() {
         let (ps, is_batch) = requests(
             r#"{"text": "hi", "sampling_params": {"max_new_tokens": 8},
                 "stream": true, "lora_path": null, "return_logprob": false,

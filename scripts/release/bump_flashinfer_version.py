@@ -10,7 +10,6 @@ from utils import compare_versions, get_repo_root, normalize_version, validate_v
 FILES_TO_UPDATE = [
     Path("python/pyproject.toml"),
     Path("docker/Dockerfile"),
-    Path("docker/Dockerfile.cu134"),
     Path("python/sglang/srt/entrypoints/engine.py"),
 ]
 

@@ -1,0 +1,266 @@
+"""Unit tests for sglang.srt.hardware_backend.npu.dsv4.dsv4_rope."""
+
+import sys
+import unittest
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import torch
+
+from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope as r
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
+
+_ROPE_OPS = "sgl_kernel_npu.operators.rope"
+
+
+def _freqs(max_pos=8, dim=4):
+    real = torch.zeros(max_pos, dim)
+    imag = torch.zeros(max_pos, dim)
+    return torch.complex(real, imag)
+
+
+def _bump_position(freqs, pos):
+    freqs[pos, :] = torch.complex(
+        torch.ones(freqs.shape[1]), torch.zeros(freqs.shape[1])
+    )
+
+
+class TestForFreqs(CustomTestCase):
+    def setUp(self):
+        r.Dsv4NpuRoPE._instances.clear()
+
+    def tearDown(self):
+        r.Dsv4NpuRoPE._instances.clear()
+
+    def test_singleton(self):
+        freqs = _freqs()
+        first = r.Dsv4NpuRoPE.for_freqs(freqs)
+        second = r.Dsv4NpuRoPE.for_freqs(freqs)
+        self.assertIs(first, second)
+
+    def test_init_fields(self):
+        freqs = _freqs()
+        inst = r.Dsv4NpuRoPE(freqs, "rotary")
+        self.assertIs(inst.freqs_cis, freqs)
+        self.assertEqual(inst.rotary_emb, "rotary")
+        self.assertIsNone(inst._real_imag)
+        self.assertEqual(inst._tables, {})
+
+
+class TestRealImag(CustomTestCase):
+    def test_contiguous_and_cached(self):
+        freqs = _freqs()
+        _bump_position(freqs, 1)
+        inst = r.Dsv4NpuRoPE(freqs)
+        real, imag = inst._contig_real_imag()
+        self.assertTrue(real.is_contiguous())
+        self.assertEqual(real.shape, (8, 4))
+        self.assertEqual(real[1, 0].item(), 1.0)
+        again = inst._contig_real_imag()
+        self.assertIs(again, inst._real_imag)
+
+
+class TestBufferNames(CustomTestCase):
+    def test_bfloat16(self):
+        cos, sin = r.Dsv4NpuRoPE._buffer_names(torch.bfloat16)
+        self.assertEqual(cos, "_npu_interleaved_rope_cos_cache_bfloat16")
+        self.assertEqual(sin, "_npu_interleaved_rope_sin_cache_bfloat16")
+
+    def test_float32(self):
+        cos, _ = r.Dsv4NpuRoPE._buffer_names(torch.float32)
+        self.assertEqual(cos, "_npu_interleaved_rope_cos_cache_float32")
+
+
+class TestRegisterOrSetBuffer(CustomTestCase):
+    def test_registers_new(self):
+        owner = torch.nn.Module()
+        inst = r.Dsv4NpuRoPE(_freqs(), owner)
+        inst._register_or_set_buffer("somename", torch.zeros(2))
+        self.assertIn("somename", owner._buffers)
+
+    def test_sets_existing(self):
+        owner = torch.nn.Module()
+        owner.register_buffer("somename", torch.zeros(2), persistent=False)
+        inst = r.Dsv4NpuRoPE(_freqs(), owner)
+        new = torch.ones(3)
+        inst._register_or_set_buffer("somename", new)
+        self.assertIs(owner.somename, new)
+
+    def test_plain_object(self):
+        owner = SimpleNamespace()
+        inst = r.Dsv4NpuRoPE(_freqs(), owner)
+        inst._register_or_set_buffer("somename", torch.ones(2))
+        self.assertTrue(torch.equal(owner.somename, torch.ones(2)))
+
+
+class TestEnsureTables(CustomTestCase):
+    def test_builds_without_owner(self):
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4))
+        cos, sin = inst.ensure_tables(torch.bfloat16)
+        self.assertEqual(cos.shape, (8, 8))
+        self.assertEqual(sin.shape, (8, 8))
+        # cached on second call
+        cos2, sin2 = inst.ensure_tables(torch.bfloat16)
+        self.assertIs(cos, cos2)
+
+    def test_no_build_raises(self):
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4))
+        with self.assertRaises(RuntimeError):
+            inst.ensure_tables(torch.bfloat16, allow_build=False)
+
+    def test_owner_buffers_built_and_reused(self):
+        owner = torch.nn.Module()
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4), owner)
+        cos, sin = inst.ensure_tables(torch.bfloat16)
+        self.assertIn("_npu_interleaved_rope_cos_cache_bfloat16", owner._buffers)
+        cos2, sin2 = inst.ensure_tables(torch.bfloat16)
+        self.assertIs(cos, cos2)
+
+    def test_rebuilds_on_wrong_shape(self):
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4))
+        inst.ensure_tables(torch.bfloat16)
+        inst._tables[(torch.bfloat16, inst.freqs_cis.device)] = (
+            torch.zeros(1, 1),
+            torch.zeros(1, 1),
+        )
+        cos, _ = inst.ensure_tables(torch.bfloat16)
+        self.assertEqual(cos.shape, (8, 8))
+
+
+class TestGetCosSin(CustomTestCase):
+    def test_gathers_positions(self):
+        freqs = _freqs(8, 4)
+        _bump_position(freqs, 2)
+        inst = r.Dsv4NpuRoPE(freqs)
+        cos, sin = inst.get_cos_sin(torch.tensor([2]), torch.bfloat16)
+        self.assertEqual(cos.shape, (1, 8))
+        self.assertEqual(cos[0, 0].item(), 1.0)
+
+    def test_inverse_negates_sin(self):
+        freqs = _freqs(8, 4)
+        freqs[0, :] = torch.complex(torch.zeros(4), torch.ones(4))
+        inst = r.Dsv4NpuRoPE(freqs)
+        _, sin = inst.get_cos_sin(torch.tensor([0]), torch.bfloat16, inverse=True)
+        self.assertEqual(sin[0, 0].item(), -1.0)
+
+    def test_view_4d(self):
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4))
+        cos, sin = inst.get_cos_sin(torch.tensor([0, 1]), torch.bfloat16, view_4d=True)
+        self.assertEqual(cos.shape, (2, 1, 1, 8))
+
+    def test_dtype_conversion(self):
+        inst = r.Dsv4NpuRoPE(_freqs(8, 4))
+        cos, sin = inst.get_cos_sin(
+            torch.tensor([0]), torch.bfloat16, cache_dtype=torch.float32
+        )
+        self.assertEqual(cos.dtype, torch.bfloat16)
+
+
+class TestApplyRotaryMulInplace(CustomTestCase):
+    def _patch(self):
+        mod = ModuleType(_ROPE_OPS)
+        setattr(mod, "inplace_partial_rotary_mul", MagicMock())
+        return mod, patch.dict(sys.modules, {_ROPE_OPS: mod})
+
+    def test_q_only(self):
+        mod, ctx = self._patch()
+        with ctx:
+            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                torch.zeros(2, 2, 8),
+                None,
+                torch.zeros(2, 1, 1, 4),
+                torch.zeros(2, 1, 1, 4),
+                qk_nope_dim=4,
+            )
+        mod.inplace_partial_rotary_mul.assert_called_once()
+        _, kwargs = mod.inplace_partial_rotary_mul.call_args
+        self.assertEqual(kwargs["partial_slice"], [4, 8])
+
+    def test_kv_3d(self):
+        mod, ctx = self._patch()
+        with ctx:
+            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                torch.zeros(2, 2, 8),
+                torch.zeros(2, 1, 8),
+                torch.zeros(2, 1, 1, 4),
+                torch.zeros(2, 1, 1, 4),
+            )
+        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
+
+    def test_kv_4d(self):
+        mod, ctx = self._patch()
+        with ctx:
+            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                torch.zeros(2, 2, 8),
+                torch.zeros(2, 1, 1, 8),
+                torch.zeros(2, 1, 1, 4),
+                torch.zeros(2, 1, 1, 4),
+            )
+        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
+
+
+class TestPrimeAndLookup(CustomTestCase):
+    def setUp(self):
+        r.Dsv4NpuRoPE._instances.clear()
+        self.freqs = _freqs(8, 4)
+        _bump_position(self.freqs, 0)
+        # Pre-build the bf16 tables so the no-build paths can find them.
+        r.Dsv4NpuRoPE.for_freqs(self.freqs, None).ensure_tables(torch.bfloat16)
+
+    def tearDown(self):
+        r.Dsv4NpuRoPE._instances.clear()
+
+    def test_prime_populates_memo(self):
+        attn = [SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None)]
+        fb = SimpleNamespace()
+        positions = torch.tensor([0])
+        r.prime_rope_cos_sin(attn, fb, positions)
+        memo = getattr(fb, r._ROPE_MEMO_ATTR)
+        key_fwd = (id(self.freqs), torch.bfloat16, False)
+        key_inv = (id(self.freqs), torch.bfloat16, True)
+        self.assertIn(key_fwd, memo)
+        self.assertIn(key_inv, memo)
+        # inverse entry negates sin
+        self.assertTrue(torch.equal(memo[key_inv][2], -memo[key_fwd][2]))
+
+    def test_prime_dedups_by_freqs(self):
+        attn = [
+            SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None),
+            SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None),
+        ]
+        fb = SimpleNamespace()
+        inst = r.Dsv4NpuRoPE.for_freqs(self.freqs, None)
+        with patch.object(inst, "get_cos_sin", wraps=inst.get_cos_sin) as getter:
+            r.prime_rope_cos_sin(attn, fb, torch.tensor([0]))
+        getter.assert_called_once()
+        self.assertEqual(len(getattr(fb, r._ROPE_MEMO_ATTR)), 2)
+
+    def test_lookup_hits_memo(self):
+        attn = [SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None)]
+        fb = SimpleNamespace()
+        positions = torch.tensor([0])
+        r.prime_rope_cos_sin(attn, fb, positions)
+        cos, sin = r.rope_cos_sin(self.freqs, None, fb, positions, torch.bfloat16)
+        self.assertEqual(cos.shape, (1, 1, 1, 8))
+
+    def test_lookup_miss_rebuilds(self):
+        fb = SimpleNamespace()
+        positions = torch.tensor([0])
+        # no memo set -> falls through to get_cos_sin
+        cos, sin = r.rope_cos_sin(self.freqs, None, fb, positions, torch.bfloat16)
+        self.assertEqual(cos.shape, (1, 1, 1, 8))
+
+    def test_lookup_fp32_cache_dtype(self):
+        fb = SimpleNamespace()
+        positions = torch.tensor([0])
+        # ensure fp32 table exists, then look up with fp32 dtype
+        r.Dsv4NpuRoPE.for_freqs(self.freqs, None).ensure_tables(torch.float32)
+        cos, _ = r.rope_cos_sin(self.freqs, None, fb, positions, torch.float32)
+        self.assertEqual(cos.dtype, torch.float32)
+
+
+if __name__ == "__main__":
+    unittest.main()

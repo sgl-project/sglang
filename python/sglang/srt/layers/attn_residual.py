@@ -24,7 +24,7 @@ import triton.language as tl
 
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.layers.utils.common import bind_or_assign
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 _is_gfx95 = is_gfx95_supported()

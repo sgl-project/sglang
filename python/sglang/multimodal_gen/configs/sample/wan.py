@@ -469,7 +469,6 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
     ) -> None:
         """Give the synthetic warmup request the driving video the generic builder does not
         supply, sized so the request denoises exactly one clip."""
-        del server_args
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_animate_2.preprocess import (
             single_clip_reference_video_len,
             write_reference_video,
@@ -487,13 +486,19 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         # the stage reads clip_len and the compiled attention is specialized per clip
         # geometry, so warm up at the production clip length unless more frames were asked.
         clip_len = _round_clip_len(max(int(req.num_frames), self.clip_len))
+        req.clip_len = clip_len
+        req.num_frames = clip_len
+        if req.video_path:
+            # Keep the operator's representative aspect ratio and audio selection.
+            return
         num_video_frames = single_clip_reference_video_len(clip_len)
         fps = int(req.fps)
 
-        # Same directory and lifetime as the warmup image; the name carries the frame count
-        # because every warmup request is built before the first one runs.
+        # Don't write next to a supplied reference: it can be read-only.
+        from sglang.multimodal_gen.runtime.server_warmup import _warmup_uploads_dir
+
         video_path = os.path.join(
-            os.path.dirname(image_path),
+            _warmup_uploads_dir(server_args),
             f"warmup_driving_video_{num_video_frames}f_{fps}fps.mp4",
         )
         write_reference_video(
@@ -503,8 +508,6 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         )
 
         req.video_path = video_path
-        req.clip_len = clip_len
-        req.num_frames = clip_len
         # The synthetic driving video has no audio track.
         req.enable_audio = False
 

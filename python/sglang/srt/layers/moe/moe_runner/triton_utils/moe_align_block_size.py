@@ -19,14 +19,14 @@ if _is_cuda or _is_hip or _is_xpu or _is_musa:
     from sglang.kernels.ops.moe import moe_align_block_size as sgl_moe_align_block_size
 
 if _is_cuda:
+    from sglang.kernels.ops.moe.moe_align import (
+        moe_align_single_cta,
+        select_single_cta_threads,
+    )
     from sglang.kernels.ops.moe.moe_align_small_numel import (
         SMALL_NUMEL_LIMIT,
         moe_align_small_numel,
     )
-
-# Where the CUDA kernel's own small-batch single-block path stops: its
-# per-thread histogram costs 4 * (buckets + 1) ** 2 bytes of shared memory.
-_CUDA_SMALL_BATCH_MAX_BUCKETS = 64
 
 
 def moe_align_block_size(
@@ -88,26 +88,25 @@ def moe_align_block_size(
                 "Inactive-prefix counts require CUDA alignment with at most 8191 experts and the +1 bucket convention"
             )
     # ===== TO BE REFACTORED ====
-    if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pad_expert_ids:
+    use_lora_jit = False
+    if (
+        _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not pad_expert_ids
+        and not ignore_invalid_expert
+    ):
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
-        if lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get() and num_experts <= 8191:
+        use_lora_jit = lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get()
+        if use_lora_jit and num_experts <= 8191:
             from sglang.kernels.ops.lora.moe.virtual_experts import (
                 _align_block_size_jit,
             )
 
-            if return_inactive_prefix_count:
-                return _align_block_size_jit(
-                    topk_ids,
-                    block_size,
-                    num_experts,
-                    return_inactive_prefix_count=return_inactive_prefix_count,
-                    map_invalid_experts_to_sentinel=False,
-                )
             return _align_block_size_jit(
                 topk_ids,
                 block_size,
                 num_experts,
+                return_inactive_prefix_count=return_inactive_prefix_count,
                 map_invalid_experts_to_sentinel=False,
             )
     # ===== END TO BE REFACTORED ====
@@ -116,7 +115,7 @@ def moe_align_block_size(
         max_num_tokens_padded = topk_ids.numel() * block_size
     else:
         max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
-    # The align kernel pads sorted_ids with int4 stores.
+    # Keep the output capacity aligned for vector stores.
     max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
 
     sorted_ids = torch.empty(
@@ -132,24 +131,31 @@ def moe_align_block_size(
         device=topk_ids.device,
     )
 
-    # In EP, expert_ids for filtered experts are -1. We have num_experts + 1 ids in total.
-    cumsum_buffer = torch.empty(
-        (num_experts + 2,), dtype=torch.int32, device=topk_ids.device
-    )
-
-    # Tiny-batch fast path (bs=1 decode): one single-CTA triton launch replaces
-    # the generic align + count_and_sort pair, covering the corner the CUDA
-    # small-batch kernel cannot reach. Below that bucket limit the CUDA kernel
-    # is already a single launch and does O(numel) work where this one does
-    # O(numel ** 2) pairwise, so leave that side to it. ignore_invalid_expert is
-    # a different contract from the "+1 offset" convention this kernel implements.
-    if (
-        _is_cuda
-        and topk_ids.numel() <= SMALL_NUMEL_LIMIT
-        and num_experts + 1 > _CUDA_SMALL_BATCH_MAX_BUCKETS
-        and not ignore_invalid_expert
-        and not pad_expert_ids
-    ):
+    pairwise_available = _is_cuda and not (ignore_invalid_expert or pad_expert_ids)
+    if _is_cuda:
+        threads = select_single_cta_threads(
+            topk_ids.numel(),
+            num_experts + 1,
+            device_index=topk_ids.get_device(),
+            sorted_ids_to_pad=max_num_tokens_padded,
+            pairwise_available=pairwise_available,
+        )
+        if threads is not None:
+            moe_align_single_cta(
+                topk_ids,
+                num_experts + 1,
+                block_size,
+                sorted_ids,
+                expert_ids,
+                num_tokens_post_pad,
+                pad_sorted_token_ids=True,
+                write_inactive_prefix_count=return_inactive_prefix_count,
+                pad_expert_ids=pad_expert_ids,
+                ignore_invalid_expert=ignore_invalid_expert,
+                cta_threads=threads,
+            )
+            return sorted_ids, expert_ids, num_tokens_post_pad
+    if pairwise_available and topk_ids.numel() <= SMALL_NUMEL_LIMIT:
         moe_align_small_numel(
             topk_ids,
             num_experts + 1,
@@ -162,14 +168,10 @@ def moe_align_block_size(
         return sorted_ids, expert_ids, num_tokens_post_pad
 
     # ===== TO BE REFACTORED ====
-    use_jit_align = return_inactive_prefix_count or pad_expert_ids
-    if _SGLANG_EXPERIMENTAL_LORA_OPTI:
-        from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
-
-        use_jit_align = (
-            use_jit_align or lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get()
-        )
-    if use_jit_align:
+    cumsum_buffer = torch.empty(
+        (num_experts + 2,), dtype=torch.int32, device=topk_ids.device
+    )
+    if return_inactive_prefix_count or pad_expert_ids or use_lora_jit:
         from sglang.kernels.ops.moe.moe_align import (
             moe_align_block_size as jit_moe_align_block_size,
         )

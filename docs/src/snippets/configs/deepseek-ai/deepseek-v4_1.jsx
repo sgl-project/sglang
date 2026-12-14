@@ -17,10 +17,10 @@ export const config = {
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h200", "b200", "b300", "gb300", "mi355x", "rtxpro6000", "a3", "a5"],
+  supportedHardware: ["h200", "b200", "b300", "gb300", "vera-rubin", "mi355x", "rtxpro6000", "a3", "a5"],
 
-  // RTX PRO 6000 (SM120, Blackwell workstation) is not in the shared catalog.
   hardware: [
+    { id: "vera-rubin", label: "Vera Rubin", vram: "288GB", vendor: "rubin" },
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
 
@@ -70,10 +70,13 @@ export const config = {
     b200:  "lmsysorg/sglang:latest",
     b300:  "lmsysorg/sglang:latest",
     gb300: "lmsysorg/sglang:latest",
+    "vera-rubin": "nvcr.io/nvidia/sglang:26.11-py3",
     mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111",
     // First nightly with #45261, which SM120 needs to start this model.
     rtxpro6000: "lmsysorg/sglang:nightly-dev-20261119-6b374a55",
   },
+
+  dockerHostNetworkWhen: (sel) => sel.hw === "vera-rubin",
 
   // Initialize the Ascend environment before launching on A5.
   pythonSetupCommand: (sel) => sel.hw === "a5"
@@ -453,7 +456,22 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       ],
     },
 
-    // 1017 reuses the original recipes; GPU validation is pending.
+    // One Vera Rubin compute tray (4 × VR200).
+    {
+      match: { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // These 1017 recipes reuse the original recipes; GPU validation is pending.
     {
       match: { hw: "gb300", variant: "flash-1017", quant: "fp4", strategy: "low-latency", nodes: "single" },
       nnodes: 1,
@@ -717,8 +735,8 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     {
       match: { hw: "a3", variant: "flash-1017", quant: "w8a8", strategy: "balanced", nodes: "single" },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
         "STREAMS_PER_DEVICE=32",
@@ -778,8 +796,8 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     {
       match: { hw: "a5", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "HCCL_OP_EXPANSION_MODE=AIV",
         "HCCL_SOCKET_IFNAME={{HCCL_INTERFACE}}",

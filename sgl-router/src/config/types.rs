@@ -25,6 +25,7 @@ pub struct ProxyConfig {
     /// Maximum silence between streamed upstream chunks before the stream fails.
     pub stream_idle_timeout_secs: u64,
     /// Dispatch attempts per request, including the first; 1 disables retries.
+    /// Defaults to 2: one retry on a worker the request has not tried.
     pub max_attempts: NonZeroU32,
     /// Backoff before the first retry, doubling per retry up to `max_backoff_ms`.
     pub initial_backoff_ms: u64,
@@ -65,7 +66,7 @@ impl Default for ProxyConfig {
         Self {
             request_timeout_secs: default_proxy_request_timeout_secs(),
             stream_idle_timeout_secs: 180,
-            max_attempts: NonZeroU32::MIN,
+            max_attempts: NonZeroU32::new(2).unwrap(),
             initial_backoff_ms: 50,
             max_backoff_ms: 2000,
             decode_dispatch_limit: None,
@@ -94,10 +95,12 @@ impl Default for InflightLoadConfig {
     }
 }
 
+/// Worker selection path. `Reorg` is the bucket engine ARCHITECTURE.md
+/// describes; `Legacy` keeps the pre-bucket policies for one more release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ChatRoutingKind {
-    #[default]
     Legacy,
+    #[default]
     Reorg,
 }
 
@@ -315,6 +318,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Native gRPC listener on `host`; `None` disables it.
     pub grpc_port: Option<u16>,
+    /// Require local lowering for HTTP requests served through OpenAI chat or completions.
+    pub strict_openai_lowering: bool,
     /// Pause after SIGTERM with `/readyz` returning 503 before stopping accepts.
     /// Allows endpoint removal or readiness-probe failures to reach load balancers.
     /// Leave time in the pod grace period for in-flight draining; 0 disables the pause.
@@ -353,6 +358,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             grpc_port: None,
+            strict_openai_lowering: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
             worker_auth: None,

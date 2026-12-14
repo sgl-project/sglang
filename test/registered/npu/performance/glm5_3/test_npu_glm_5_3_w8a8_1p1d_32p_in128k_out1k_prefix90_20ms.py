@@ -163,7 +163,7 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
     "decode_args": GLM_5_3_PD_SEP_DECODE_ARGS,
     "prefill_envs": GLM_5_3_PD_SEP_PREFILL_ENVS,
     "decode_envs": GLM_5_3_PD_SEP_DECODE_ENVS,
-    "router_args": ["--policy", "round_robin"],
+    "router_args": [],
     "router_envs": {},
 }
 

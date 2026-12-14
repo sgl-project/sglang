@@ -892,7 +892,7 @@ For per-flag support status, see [Supported Features](/docs/hardware-platforms/a
 ## See Also
 
 - [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) — Benchmark commands
-  (bench_serving, Evalscope, AISBench) and how to read TTFT/TPOT
+  (server_traffic, Evalscope, AISBench) and how to read TTFT/TPOT
 - [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) — Validate output quality
   after quantization or speculative decoding
 - [Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling) — Find kernel-level bottlenecks

@@ -6,6 +6,7 @@ metatags:
 tag: REALTIME
 modalities: [video]
 use_cases: [robotics]
+capabilities: [world-model, i2v]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

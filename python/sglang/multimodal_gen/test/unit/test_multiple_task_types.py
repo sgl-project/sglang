@@ -2,6 +2,7 @@
 """Capability selection and real HTTP parsing, with model execution stubbed."""
 
 import argparse
+import base64
 import io
 import pickle
 from dataclasses import dataclass, replace
@@ -237,6 +238,15 @@ def png_bytes():
     return buf.getvalue()
 
 
+# Only admission runs here. Inline media keeps these requests independent of
+# the server's local file policy, which has its own snapshot and denial tests.
+_CLIP = "data:video/mp4;base64,Y2xpcA=="
+
+
+def _image_uri():
+    return "data:image/png;base64," + base64.b64encode(png_bytes()).decode("ascii")
+
+
 @pytest.mark.parametrize(
     "http_client", [(Cosmos3Config, Cosmos3SamplingParams)], indirect=True
 )
@@ -261,8 +271,8 @@ def test_cosmos3_image_endpoint_selects_image_task(http_client, task):
     "conditioning,task",
     [
         ({}, Task.TI2V),
-        ({"input_reference": "/tmp/image.png"}, Task.TI2V),
-        ({"video_path": "/tmp/clip.mp4"}, Task.V2V),
+        ({"input_reference": _image_uri()}, Task.TI2V),
+        ({"video_path": _CLIP}, Task.V2V),
     ],
 )
 def test_cosmos3_video_endpoint_preserves_conditioning(http_client, conditioning, task):
@@ -334,7 +344,7 @@ def test_video_transports_keep_selected_task(http_client, multipart):
         "prompt": "video",
         "task_type": "f2v",
         "size": "64x64",
-        "video_path": "/tmp/clip.mp4",
+        "video_path": _CLIP,
     }
     if multipart:
         response = client.post(
@@ -370,7 +380,7 @@ def test_wan_s2v_rejects_cache_flags_it_would_ignore(
     payload = {
         "prompt": "a woman sings",
         "size": "1024x704",
-        "audio_path": "/tmp/talk.wav",
+        "audio_path": "data:audio/wav;base64,YXVkaW8=",
         "enable_teacache": "true" if multipart else True,
     }
     if multipart:
@@ -381,7 +391,7 @@ def test_wan_s2v_rejects_cache_flags_it_would_ignore(
         )
     else:
         response = client.post(
-            "/v1/videos", json={**payload, "input_reference": "/tmp/ref.png"}
+            "/v1/videos", json={**payload, "input_reference": _image_uri()}
         )
     assert response.status_code == 400, response.text
     assert "enable_teacache" in response.json()["detail"]
@@ -398,7 +408,7 @@ def test_http_rejects_invalid_tasks_before_model_execution(http_client):
         ("images/generations", {"task_type": "i2i"}),
         ("videos", {"task_type": "t2i"}),
         ("videos", {"task_type": "v2v"}),
-        ("videos", {"task_type": "t2v", "video_path": "/tmp/clip.mp4"}),
+        ("videos", {"task_type": "t2v", "video_path": _CLIP}),
         ("videos", {"task_type": "unknown"}),
     ]:
         response = client.post("/v1/" + endpoint, json={"prompt": "invalid", **payload})

@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import sys
 import unittest
@@ -170,7 +170,7 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         module = weight_updater.__name__
         with (
             patch(
-                f"{module}.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
             patch(f"{module}.LoadConfig"),
@@ -211,9 +211,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                     "sglang.srt.checkpoint_engine.checkpoint_engine_worker": worker_module
                 },
             ),
-            patch.object(
-                weight_updater,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):

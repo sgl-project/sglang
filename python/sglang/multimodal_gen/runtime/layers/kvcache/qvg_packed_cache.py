@@ -50,7 +50,7 @@ def _qvg_functions():
             "Quant-VideoGen KV-cache quantization requires its optional "
             "runtime dependencies. Install them with: "
             "pip install 'sglang[diffusion-qvg]' && "
-            "pip install --no-deps quant-videogen==0.1.0."
+            "python scripts/install_quant_videogen.py from the SGLang checkout."
         ) from e
     return triton_prq_quantize_tensor, triton_prq_dequantize_tensor
 

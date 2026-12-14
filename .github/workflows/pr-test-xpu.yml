@@ -28,8 +28,10 @@ on:
 concurrency:
   # Scheduled runs share one group so pushes never cancel them and a stalled runner holds at
   # most one pending run. A PR keys on its number: under pull_request_target github.ref is the base.
+  # Push runs on main finish instead of being cancelled by the next merge; a newer merge only
+  # replaces the pending run, which then tests every commit merged since.
   group: pr-test-xpu-${{ github.event_name == 'schedule' && 'schedule' || github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' && github.event_name != 'schedule' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' && github.event_name != 'schedule' && github.event_name != 'push' }}
 
 # Read-only for every job that runs PR code.
 permissions:

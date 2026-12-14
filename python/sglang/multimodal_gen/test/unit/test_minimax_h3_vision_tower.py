@@ -2,6 +2,7 @@
 """MiniMax-H3 vision tower layout and native TP1 parity."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -25,12 +26,19 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_vdn import (
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     global_force_attn_backend_context_manager,
 )
-from sglang.multimodal_gen.runtime.models.encoders import minimax_h3_qwen3vl
+from sglang.multimodal_gen.runtime.models.encoders import (
+    minimax_h3_qwen3vl,
+    qwen_vl_vision,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    derive_parallel_widths,
+    get_context,
+    get_parallel,
+)
 
 
 @pytest.mark.parametrize(
@@ -80,8 +88,35 @@ def test_encoder_builds_the_tower_its_config_selects(
     assert built["vision_replicated"] is switch
 
 
+@pytest.fixture
+def published_server_args():
+    # the gpu worker publishes srt server args before any tower runs
+    with get_context().override_server_args():
+        yield
+
+
+def _tensor_parallel_scope(size: int, rank: int):
+    # the widths use_tensor_parallel_group publishes for a folded TP group
+    return get_parallel().override(
+        tp_size=size,
+        tp_rank=rank,
+        tp_group=None,
+        attn_tp_rank=rank,
+        moe_tp_rank=rank,
+        **derive_parallel_widths(
+            tp_size=size,
+            attn_cp_size=1,
+            attn_dp_size=1,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            dcp_size=1,
+            dcp_enabled=False,
+        ),
+    )
+
+
 @torch.inference_mode()
-def test_replicated_video_tower_matches_native_tp1() -> None:
+def test_replicated_video_tower_matches_native_tp1(published_server_args) -> None:
     config = SimpleNamespace(
         hidden_size=16,
         intermediate_size=24,
@@ -100,18 +135,28 @@ def test_replicated_video_tower_matches_native_tp1() -> None:
     grid = torch.tensor([[1, 2, 4], [2, 2, 2]])
     patches = torch.randn(16, 12, generator=generator)
 
-    with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
-        with get_parallel().override(tp_size=1, tp_rank=0, tp_group=None):
+    with (
+        global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA),
+        patch.object(
+            qwen_vl_vision,
+            "_vision_qkv_backend",
+            wraps=qwen_vl_vision._vision_qkv_backend,
+        ) as select_backend,
+    ):
+        with _tensor_parallel_scope(1, 0):
             native = Qwen3VLVisionTransformer(config)
+            assert select_backend.call_args.kwargs["allow_fa3"] is True
             for param in native.parameters():
                 param.uniform_(-0.25, 0.25, generator=generator)
             expected = native(patches, grid)
 
         for size, rank in [(1, 0), (2, 0), (2, 1)]:
-            with get_parallel().override(tp_size=size, tp_rank=rank, tp_group=None):
+            with _tensor_parallel_scope(size, rank):
+                select_backend.reset_mock()
                 tower = Qwen3VLVisionTransformer(config, replicated=True)
+                assert select_backend.call_args.kwargs["allow_fa3"] is False
                 tower.load_state_dict(native.state_dict())
-                group = "tp" if size == 1 else "replicated"
+                group = "attn_tp" if size == 1 else "replicated"
                 assert tower.blocks[0].attn.qkv_proj.parallel_group == group
                 actual = tower(patches, grid)
 

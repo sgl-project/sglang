@@ -181,6 +181,44 @@ class TestKdaDecodeMtp(CustomTestCase):
                 torch.testing.assert_close(strided[0], dense[0], atol=0, rtol=0)
                 torch.testing.assert_close(strided[1], dense[1], atol=0, rtol=0)
 
+    def test_request_scratch_rows_past_int32_elements(self):
+        """Scratch whose rows are a whole request entry apart, the last past
+        2**31 elements, is written at request units that are not batch
+        positions exactly as compact scratch."""
+        if torch.cuda.mem_get_info()[0] < 14 * 2**30:
+            self.skipTest("needs 14 GiB of free device memory")
+        num_requests, num_spec, rows = 3, 5, 4
+        steps = 1 + num_spec
+
+        def run(intermediate):
+            kwargs = _make_inputs(num_requests, num_spec)
+            kwargs["intermediate_state_indices"] = torch.tensor(
+                [1, 3, 0], device="cuda", dtype=torch.int32
+            )
+            conv = kwargs["intermediate_conv_q"]
+            for name in (
+                "intermediate_conv_q",
+                "intermediate_conv_k",
+                "intermediate_conv_v",
+            ):
+                kwargs[name] = conv.new_zeros(rows, *conv.shape[1:])
+            return fused_kda_decode_mtp_dspark(intermediate_ssm=intermediate, **kwargs)
+
+        _, _, heads, key_dim = _make_inputs(1, num_spec)["x_v"].shape
+        state_elems = heads * key_dim * key_dim
+        entry = ((2**31 // (rows - 1)) // state_elems + 1) * state_elems
+        compact = torch.zeros(rows, steps, heads, key_dim, key_dim, device="cuda")
+        expected = run(compact)
+        raw = torch.zeros(rows * entry, device="cuda")
+        strided = raw.as_strided(
+            compact.shape, (entry, state_elems, key_dim * key_dim, key_dim, 1)
+        )
+        self.assertGreater(3 * strided.stride(0), 2**31)
+        out = run(strided)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        for unit in (0, 1, 3):
+            torch.testing.assert_close(strided[unit], compact[unit], atol=0, rtol=0)
+
     def test_streaming_state_matches_resident(self):
         for onorm in (False, True):
             with self.subTest(onorm=onorm):

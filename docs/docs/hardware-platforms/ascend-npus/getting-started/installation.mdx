@@ -362,6 +362,13 @@ The output must be `default=ascend`. If it prints `default=runc`:
 or set `"default-runtime": "ascend"` in `/etc/docker/daemon.json` and restart Docker.
 2. If `ascend` is missing from `Runtimes:`, rerun the installation above and restart Docker.
 
+<Note>
+Use a **release** package from the releases page, not a pre-release or beta build. If `docker run` fails with
+`ascend-docker-cli: /usr/lib64/libc.so.6: version 'GLIBC_2.38' not found`, the installed package was built against a
+newer glibc than the host provides. See
+[Container fails to start with a GLIBC version error](#container-fails-to-start-with-a-glibc-version-error).
+</Note>
+
 **What the runtime handles and what stays in the command:**
 
 | Handled automatically by the runtime | Still set by the `docker run` command |
@@ -906,6 +913,28 @@ The launch commands in this guide pass a Hugging Face model ID (e.g., `meta-llam
 
 When running in Docker, the `drun` alias mounts `~/.cache/` from the host, so weights already in the host's Hugging
 Face cache are visible inside the container.
+
+### Container fails to start with a GLIBC version error
+
+After installing Ascend Docker Runtime, `docker run` fails in the prestart hook:
+
+```text
+docker: Error response from daemon: OCI runtime create failed: runc create failed: unable to start container process:
+error during container init: error running hook 0:/usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-hook, ...:
+/usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-cli: /usr/lib64/libc.so.6: version `GLIBC_2.38' not found
+(required by /usr/local/Ascend/Ascend-Docker-Runtime/ascend-docker-cli)
+```
+
+The `ascend-docker-cli` binary in the installed package was built against a newer glibc than the host provides, so the
+hook cannot run. Replace the package with a compatible one:
+
+1. Check which package you downloaded from the [MindCluster releases page](https://gitcode.com/Ascend/mind-cluster/releases):
+   - If it is a pre-release or beta build (tagged pre-release, or with `beta` in the package name), install the latest
+     release instead. It is marked with a green **Latest version** tag.
+   - If it is already the latest release, it may target a newer OS than the host. Install a slightly older release
+     instead.
+2. Rerun the [installation commands](#install-ascend-docker-runtime) with the replacement package, restart Docker, and
+   start the container again.
 
 ## Next Steps
 

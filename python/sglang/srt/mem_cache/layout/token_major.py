@@ -22,6 +22,17 @@ ENTRY_ALIGN_BYTES = 32
 ROW_ALIGN_BYTES = 16
 
 
+def store_dtype_for(kv_cache_dtype: torch.dtype) -> torch.dtype:
+    """The dtype a KV cache dtype's rows are stored as: fp8 rows as uint8."""
+    if kv_cache_dtype in (
+        torch.float8_e5m2,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+    ):
+        return torch.uint8
+    return kv_cache_dtype
+
+
 def _prod(shape: Sequence[int]) -> int:
     out = 1
     for s in shape:

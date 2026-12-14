@@ -41,7 +41,7 @@ def run_partition(scheduler, req):
     error = None
     torch.cuda.reset_peak_memory_stats()
     try:
-        result = scheduler.worker.pipeline.forward(req, scheduler.server_args)
+        result = scheduler.worker.forward_request(req)
         if isinstance(result, OutputBatch):
             if result.error:
                 raise RuntimeError(result.error)

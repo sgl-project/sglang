@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax H3 image output resize: the device path must equal Pillow byte for byte.
+"""MiniMax H3 image output resize: the device paths must equal Pillow byte for byte.
 
-The algorithm (integer tap matrices + float64 matmuls) also runs on the CPU, so
-most checks are CPU-runnable; the same checks run on a CUDA/ROCm device when one
-is present.
+NVIDIA CUDA resizes with ``mm.resize_rgb``. ROCm keeps the integer tap matrices
+and float64 matmuls (``_gpu_lanczos_resize_chw``), which run on any device: their
+checks run on the CPU and on an NVIDIA GPU when one is present.
 """
 
 import numpy as np
+import PIL
 import pytest
 import torch
 from PIL import Image
@@ -19,6 +20,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+# mm.resize_rgb runs on NVIDIA CUDA only (it rejects HIP) and reproduces Pillow 12,
+# which python/pyproject.toml pins.
+requires_pillow12_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or not PIL.__version__.startswith("12."),
+    reason="needs NVIDIA CUDA and Pillow 12",
+)
 
 # (input h, input w, output h, output w): the production tier (2.02x down), an
 # integral and non-integral down-scale, an upscale, one identity axis, odd sizes.
@@ -69,6 +78,11 @@ def _clear_verdicts():
     image_canvas._GPU_RESIZE_VERDICT.clear()
 
 
+def _pillow_chw(q: torch.Tensor, width: int, height: int) -> torch.Tensor:
+    array = q.permute(1, 2, 0).cpu().numpy()
+    return torch.from_numpy(_pillow(array, width, height)).permute(2, 0, 1)
+
+
 @pytest.mark.parametrize(
     "in_size,out_size", [(2720, 1344), (97, 53), (64, 64), (50, 120)]
 )
@@ -101,6 +115,7 @@ def test_tap_matrices_reproduce_pillow_with_integer_math(geometry):
 @pytest.mark.parametrize("geometry", GEOMETRIES)
 @pytest.mark.parametrize("kind", ["noise", "natural"])
 def test_matmul_resize_equals_pillow(device, geometry, kind):
+    # The ROCm path, run directly on whatever device is here.
     _skip_big_on_cpu(device, geometry)
     in_h, in_w, out_h, out_w = geometry
     array = _noise(in_h, in_w, seed=7) if kind == "noise" else _natural_like(in_h, in_w)
@@ -112,33 +127,92 @@ def test_matmul_resize_equals_pillow(device, geometry, kind):
     )
 
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("geometry", GEOMETRIES[:3])
-def test_self_check_accepts_exact_resize_and_caches_verdict(device, geometry):
-    _skip_big_on_cpu(device, geometry)
+def _as_hip(monkeypatch):
+    """Take the ROCm branch: set ``torch.version.hip`` and make the shared kernel fail."""
+    monkeypatch.setattr(torch.version, "hip", "6.4.0")
+
+    def no_shared_kernel(*args, **kwargs):
+        raise AssertionError("ROCm must not call mm.resize_rgb")
+
+    monkeypatch.setattr(image_canvas, "get_kernel", no_shared_kernel)
+    calls = []
+    real = image_canvas._gpu_lanczos_resize_chw
+
+    def counted(q, width, height):
+        calls.append(q.device.type)
+        return real(q, width, height)
+
+    monkeypatch.setattr(image_canvas, "_gpu_lanczos_resize_chw", counted)
+    return calls
+
+
+def test_hip_resizes_with_the_matmul_path(monkeypatch):
+    calls = _as_hip(monkeypatch)
+    array = _natural_like(97, 131)
+    q = torch.from_numpy(array).permute(2, 0, 1).contiguous()
+    got = image_canvas._device_lanczos_resize(q, 53, 61)
+    np.testing.assert_array_equal(got.permute(1, 2, 0).numpy(), _pillow(array, 53, 61))
+    assert image_canvas._gpu_resize_is_exact(97, 131, 61, 53, torch.device("cpu"))
+    assert calls == ["cpu", "cpu"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("out_hw", [(128, 224), (100, 150), (300, 500)])
+def test_hip_resize_output_runs_the_matmul_path_on_device(monkeypatch, out_hw):
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU", "1")
+    calls = _as_hip(monkeypatch)
+    pixels = _decoded_like("cuda")
+    out_h, out_w = out_hw
+    got = minimax_h3_resize_image_output(pixels, out_w, out_h)
+    assert torch.equal(got, _reference_output(pixels, out_w, out_h))
+    # one self-check, then one resize per image, all on the device
+    assert calls == ["cuda"] * (1 + pixels.shape[0])
+
+
+@requires_pillow12_nvidia
+@pytest.mark.parametrize("geometry", GEOMETRIES)
+@pytest.mark.parametrize("kind", ["noise", "natural"])
+def test_device_resize_equals_pillow(geometry, kind):
     in_h, in_w, out_h, out_w = geometry
-    dev = torch.device(device)
+    array = _noise(in_h, in_w, seed=7) if kind == "noise" else _natural_like(in_h, in_w)
+    q = torch.from_numpy(array).cuda().permute(2, 0, 1)
+    got = image_canvas._device_lanczos_resize(q, out_w, out_h)
+    assert got.dtype == torch.uint8 and got.shape == (3, out_h, out_w)
+    assert got.is_contiguous()
+    np.testing.assert_array_equal(
+        got.permute(1, 2, 0).cpu().numpy(), _pillow(array, out_w, out_h)
+    )
+
+
+@requires_pillow12_nvidia
+@pytest.mark.parametrize("geometry", GEOMETRIES[:3])
+def test_self_check_accepts_exact_resize_and_caches_verdict(geometry):
+    in_h, in_w, out_h, out_w = geometry
+    dev = torch.device("cuda")
     assert image_canvas._gpu_resize_is_exact(in_h, in_w, out_h, out_w, dev)
     assert (in_h, in_w, out_h, out_w, dev.type) in image_canvas._GPU_RESIZE_VERDICT
 
 
-def test_self_check_rejects_a_resize_that_differs_from_pillow(monkeypatch):
-    real = image_canvas._gpu_lanczos_resize_chw
+def test_self_check_accepts_a_resize_equal_to_pillow(monkeypatch):
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", _pillow_chw)
+    assert image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
+
+def test_self_check_rejects_a_resize_that_differs_from_pillow(monkeypatch):
     def off_by_one(q, width, height):
-        out = real(q, width, height)
+        out = _pillow_chw(q, width, height)
         out[0, 0, 0] ^= 1
         return out
 
-    monkeypatch.setattr(image_canvas, "_gpu_lanczos_resize_chw", off_by_one)
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", off_by_one)
     assert not image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
 
 def test_self_check_rejects_a_resize_that_raises(monkeypatch):
     def boom(q, width, height):
-        raise RuntimeError("no float64 matmul on this device")
+        raise RuntimeError("the kernel does not run on this device")
 
-    monkeypatch.setattr(image_canvas, "_gpu_lanczos_resize_chw", boom)
+    monkeypatch.setattr(image_canvas, "_device_lanczos_resize", boom)
     assert not image_canvas._gpu_resize_is_exact(64, 96, 32, 48, torch.device("cpu"))
 
 

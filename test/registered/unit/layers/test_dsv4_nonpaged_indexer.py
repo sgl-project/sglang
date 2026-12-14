@@ -1,5 +1,7 @@
+import gc
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _INDEXER = "sglang.srt.layers.attention.dsv4.indexer"
 _METADATA = "sglang.srt.layers.attention.dsv4.metadata"
@@ -372,6 +374,37 @@ class TestChunkedTopKMatchesUnchunked(CustomTestCase):
         for rows_per_chunk in (1, 7, 16, rows - 1):
             with self.subTest(rows_per_chunk=rows_per_chunk):
                 self.assertTrue(torch.equal(run(rows_per_chunk), expected))
+
+
+class TestTopKHelperTensorsStayBounded(CustomTestCase):
+    """The torch top-k fallback sees a new logits width almost every eager step,
+    since the width follows the longest sequence. Helper tensors it keeps across
+    calls must stay bounded by the longest width, not grow with every width seen."""
+
+    def test_retained_helpers_stay_within_a_few_times_the_longest_width(self):
+        real_arange = torch.arange
+        created = []
+
+        def arange(*args, **kwargs):
+            tensor = real_arange(*args, **kwargs)
+            created.append(weakref.ref(tensor))
+            return tensor
+
+        topk, page_size, rows = 64, 64, 2
+        widths = range(page_size, 400 * page_size + 1, page_size)
+        with patch.object(torch, "arange", arange):
+            for width in widths:
+                topk_transform_pytorch_vectorized(
+                    torch.randn(rows, width),
+                    torch.full((rows,), width, dtype=torch.int32),
+                    torch.zeros((rows, width // page_size), dtype=torch.int32),
+                    torch.empty((rows, topk), dtype=torch.int32),
+                    page_size,
+                    None,
+                )
+        gc.collect()
+        retained = sum(t.numel() for ref in created if (t := ref()) is not None)
+        self.assertLessEqual(retained, 4 * (max(widths) + topk + rows))
 
 
 class TestChunkedPagedDecode(CustomTestCase):

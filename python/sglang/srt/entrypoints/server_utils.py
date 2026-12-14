@@ -57,16 +57,20 @@ def set_prometheus_multiproc_dir():
 
 
 def add_prometheus_middleware(app):
-    # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from sglang.srt.observability.prometheus_exposition import (
+        PrometheusExpositionProcess,
+        make_offloaded_metrics_app,
+    )
 
-    registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    renderer = PrometheusExpositionProcess()
+    metrics_route = Mount("/metrics", make_offloaded_metrics_app(renderer))
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
     app.routes.append(metrics_route)
+    # Callers with a lifespan await renderer.aclose() on shutdown; otherwise the
+    # helper exits when this process does.
+    return renderer
 
 
 class UvicornAccessLogFilter(logging.Filter):

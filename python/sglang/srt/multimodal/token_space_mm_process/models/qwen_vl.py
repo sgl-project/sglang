@@ -54,6 +54,8 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
         "Qwen4ExpForConditionalGeneration",
     )
     auto_mm_io_worker_num = 16
+    # The legacy QwenVLImageProcessor serves these towers with the same flag.
+    pixel_values_in_model_dtype = True
 
     def __init__(self, hf_config):
         super().__init__(hf_config)

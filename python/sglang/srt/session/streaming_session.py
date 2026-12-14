@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -10,7 +11,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
 
@@ -45,11 +49,19 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
+    tree_namespace: tuple = ()
 
 
 def is_virtual_node(node: Any) -> bool:
     """A slot's stand-in node: locking it is a no-op."""
     return isinstance(node, _VirtualNode)
+
+
+def _tree_namespace(req: Req) -> tuple:
+    """What a request's radix keys are scoped by besides their tokens, read off
+    `RadixKey.from_req` so it follows the keys the tree stores."""
+    key = RadixKey.from_req(req, array("q"))
+    return (key.extra_key, key.cache_salt, key.media_identity)
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
@@ -128,15 +140,33 @@ class StreamingSession:
                 self.release_session(req.session.session_id)
                 return None
 
+        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
+        # already applied). min handles retract retry where committed_len
+        # can exceed len(token_ids) by 1.
+        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
+
+        resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
+            # No checkpoint where the record ends: match the tree like a
+            # first turn.
+            self.release_session(req.session.session_id)
+            return None
+
         # Lend the record; the slot keeps the tree lock. A rejected chunked
         # request matches again next cycle and borrows the same record. The
         # row stays parked until `take`: a match is not admission.
         req.kv = slot.kv
-
-        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
-        # already applied). min handles retract retry where committed_len
-        # can exceed len(token_ids) by 1.
-        prefix_len = min(req.kv.kv_committed_len, len(params.key))
+        if resumes_from_checkpoint and params.cow_mamba:
+            # The turn's first forward copies it into the working slot.
+            position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
+            req.kv.mamba_cow_src_index = (
+                req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
+            )
+        # Under another key namespace (new media, another cache salt) a second
+        # tree path would own the session's pages twice.
+        req.shares_history = req.shares_history and (
+            _tree_namespace(req) == slot.tree_namespace
+        )
 
         # Streaming sessions are append-only (session_controller rollback
         # ensures turns always points to the last successful req).
@@ -194,6 +224,8 @@ class StreamingSession:
         )
         target = len(req.origin_input_ids) + finished_len
         self._trim_overshoot(req, finished_len)
+        if self._resumes_from_checkpoint(req.kv):
+            self._end_at_checkpoint(req)
 
         req.detach_kv()
         req.swa_branching_seqlen = None
@@ -212,9 +244,10 @@ class StreamingSession:
     def checkpoints_into_tree(self, req: Req) -> bool:
         """Whether a checkpoint of ``req`` inserts into the tree: always outside
         a streaming turn, and in a turn only while its slot publishes the first
-        prompt (`try_checkpoint`). Reads only; callers may ask ahead."""
+        prompt (`try_checkpoint`) or the turn shares its history. Reads only;
+        callers may ask ahead."""
         slot = self.borrowed_slot(req)
-        return slot is None or slot.publishes_prompt
+        return slot is None or slot.publishes_prompt or req.shares_history
 
     def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
         # A turn publishes nothing of its own, except the first prompt: the slot
@@ -241,7 +274,9 @@ class StreamingSession:
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
-        slot = SessionSlot(kv=req.kv, publishes_prompt=True)
+        slot = SessionSlot(
+            kv=req.kv, publishes_prompt=True, tree_namespace=_tree_namespace(req)
+        )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 
@@ -302,6 +337,30 @@ class StreamingSession:
     def _lock_to_slot(self, req: Req, slot: SessionSlot) -> None:
         slot.lock, req.lock = req.lock, None
         req.last_node = slot.virtual_node
+
+    def _resumes_from_checkpoint(self, kv: ReqKvInfo) -> bool:
+        """Whether a turn starts from the record's latest state checkpoint
+        instead of its working state. A speculative verify writes the working
+        state at the depth it accepted, which is not where the turn ends: the
+        bonus token is not in it, and a draft accepted past the stop, or by
+        the step in flight at the finish, is."""
+        return kv.holds_mamba and get_spec().speculative_algorithm is not None
+
+    def _end_at_checkpoint(self, req: Req) -> None:
+        """The record ends at its latest state checkpoint within the turn; the
+        next turn recomputes the tokens after it. With no such checkpoint the
+        record keeps its end and names none."""
+        tracking = tracking_up_to(
+            self.cache.req_to_token_pool, req.kv, req.kv.kv_allocated_len
+        )
+        if self.cache.token_to_kv_pool_allocator.state.ckpt_pool is not None:
+            # The staged copy reads its source from the quantized checkpoint
+            # pool, which holds no tracking slot.
+            tracking = TrackingAdvance(boundary=None, forget_previous=True)
+        self._storage().advance(req, tracking=tracking)
+        checkpoint_len = req.kv.mamba_last_track_seqlen
+        if checkpoint_len is not None:
+            self._free_tail(req.kv, checkpoint_len)
 
     def _free_tail(self, kv: ReqKvInfo, prefix_len: int) -> None:
         """Free [prefix_len, allocated) before alloc_for_extend overwrites it:

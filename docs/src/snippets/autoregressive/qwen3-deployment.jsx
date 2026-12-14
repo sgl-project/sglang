@@ -357,6 +357,10 @@ export const Qwen3Deployment = () => {
       cmd += ' \\\n  --tool-call-parser qwen';
     }
 
+    if (modelsize === '32b' && hardware === 'h200') {
+      cmd += ' \\\n  --enable-mixed-chunk';
+    }
+
     if (hardware === 'b300') {
       cmd += ' \\\n  --enforce-disable-flashinfer-allreduce-fusion';
     }

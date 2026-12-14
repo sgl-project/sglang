@@ -104,14 +104,22 @@ def test_route_metadata_cuda_matches_triton(monkeypatch, tokens, skewed):
 
 @sm100_or_sm103
 @pytest.mark.parametrize(
-    "tokens,skewed,width",
-    [(1, False, 4608), (16, False, 4608), (256, False, 4608), (512, True, 4608)]
-    + [(64, False, 2304), (512, True, 2304)],
+    "tokens,skewed,width,max_expert_rows",
+    [(1, False, 4608, None), (16, False, 4608, None)]
+    + [(256, False, 4608, None), (512, True, 4608, None)]
+    + [(64, False, 2304, None), (512, True, 2304, None)]
+    + [
+        (tokens, False, width, tokens)
+        for tokens in (1, 8, 9, 16, 31, 32, 33)
+        for width in (4608, 2304)
+    ],
 )
-def test_cute_routed_gemm_matches_reference(tokens, skewed, width):
+def test_cute_routed_gemm_matches_reference(tokens, skewed, width, max_expert_rows):
     """The routed NVFP4 GEMM's raw accumulator is the FP32 product of the 4over6
     quantized token rows and the dequantized expert weights; skewed routing fills
-    multi-block experts and partial subtiles."""
+    multi-block experts and partial subtiles. Distinct routing also checks the
+    bounded tile against the tile128 accumulator, including the 32/33 boundary.
+    """
     from sglang.kernels.ops.gemm import inkling2_nvfp4 as nvfp4
     from sglang.kernels.ops.moe.inkling2_route import route_metadata
 
@@ -124,10 +132,18 @@ def test_cute_routed_gemm_matches_reference(tokens, skewed, width):
     ).int()
     if skewed:
         ids = (LOCAL + ids % 16).int()
+    elif max_expert_rows is not None:
+        # Preserve distinct IDs while routing every token to one local expert,
+        # so the boundary cases actually fill that expert's 8/9/32/33 rows.
+        ids = (ids - ids[:, :1] + LOCAL) % EXPERTS
     weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
     _, dst2src, _, counts, offsets, _, schedule, _ = route_metadata(
         ids.flatten(), weights.flatten(), LOCAL, LOCAL, EXPERTS
     )
+    if max_expert_rows is not None:
+        # Only distinct per-token expert IDs justify a token-count bound.
+        assert not skewed
+        assert int(counts.max()) == max_expert_rows
     n = 2 * 2304 if width == 4608 else 4608
     x = torch.randn(tokens, width, device="cuda", generator=g).bfloat16()
     weight = torch.randint(
@@ -136,16 +152,27 @@ def test_cute_routed_gemm_matches_reference(tokens, skewed, width):
     weight_scales = (
         torch.rand(LOCAL, n, width // 16, device="cuda", generator=g) * 2 + 0.25
     ).to(torch.float8_e4m3fn)
+    scales = swizzle_blockscale(weight_scales).flatten(1)
     acc, x_amax = nvfp4.routed_expert_matmul(
         x,
         dst2src,
         TOP_K,
         weight,
-        swizzle_blockscale(weight_scales).flatten(1),
+        scales,
         counts,
         offsets,
         schedule,
+        max_expert_rows=max_expert_rows,
     )
+    if max_expert_rows is not None:
+        tile128_acc, tile128_amax = nvfp4.routed_expert_matmul(
+            x, dst2src, TOP_K, weight, scales, counts, offsets, schedule
+        )
+        lo, hi = int(offsets[0]), int(offsets[-1])
+        # Other ranks' rows are intentionally uninitialized in both outputs.
+        assert hi > lo
+        assert torch.equal(acc[lo:hi], tile128_acc[lo:hi])
+        assert torch.equal(x_amax[lo:hi], tile128_amax[lo:hi])
     _assert_nvfp4_routed_rows(
         acc, x_amax, x, dst2src, TOP_K, weight, weight_scales, offsets
     )

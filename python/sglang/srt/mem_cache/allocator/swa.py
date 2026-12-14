@@ -185,6 +185,28 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return self._swa_req_ring
 
     @property
+    def frees_follow_forward_stream(self) -> bool:
+        # A subclass can add pools or reuse paths, so it answers for itself.
+        return (
+            type(self) is SWATokenToKVPoolAllocator and self._members_follow_forward()
+        )
+
+    @property
+    def frees_act_at_once(self) -> bool:
+        return (
+            self.full_attn_allocator.frees_act_at_once
+            or self.swa_attn_allocator.frees_act_at_once
+        )
+
+    def _members_follow_forward(self) -> bool:
+        """Whether both pools free behind the forward stream, with no request ring."""
+        return (
+            not self._swa_req_ring
+            and self.full_attn_allocator.frees_follow_forward_stream
+            and self.swa_attn_allocator.frees_follow_forward_stream
+        )
+
+    @property
     def swa_ring_cost_tokens(self) -> int:
         return self._swa_ring_cost
 
@@ -214,10 +236,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Free room for a decode-node preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met, for the
-        caller to attach to whichever request it was admitting. Separate
-        buffers make the sliding-window side the only one that needs
-        reclaiming here, since the full side is priced by the caller's budget
-        and state slots (in a pool of their own) by the caller's state check.
+        caller to attach to whichever request it was admitting. Reclaims the
+        sliding-window side, then the full side, whose evictable pages a decode
+        radix cache also credits to the caller's budget. State slots live in a
+        pool of their own, priced by the caller's state check.
         """
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
@@ -234,7 +256,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return (
                 f"SWA eviction insufficient: needed={swa_tokens}, available={available}"
             )
-        return None
+        return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
         return (

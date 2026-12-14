@@ -3,6 +3,7 @@ from array import array
 from dataclasses import replace
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InitLoadBackParams,
@@ -45,6 +46,8 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 from sglang.test.kits.unified_radix_cache.hicache import (
     UnifiedRadixCacheHiCacheFixtures,
 )
+from sglang.test.mem_cache_utils import finish_req
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=12, suite="base-b-test-1-gpu-small-amd")
@@ -1283,6 +1286,164 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
 
 define_config_test_classes(UnifiedRadixCacheHiCacheSuite, globals())
+
+
+class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
+    """A FULL+MAMBA prefix ending at a chunk boundary must still reach host
+    backup after a cache hit whose final extend is shorter than the Mamba chunk,
+    without inserting an untracked request state."""
+
+    _rid = 0
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL, ComponentType.MAMBA),
+        enable_mamba_extra_buffer=True,
+        mamba_cache_size=60,
+        kv_size=2048,
+        max_context_len=2048,
+    )
+
+    def _new_req(self, req_to_token_pool, tokens):
+        req = self._make_req(req_to_token_pool)
+        req.origin_input_ids = array("q", tokens)
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", tokens)
+        req.kv.cache_protected_len = 0
+        req.extra_key = None
+        return req
+
+    def _finish_with_one_token(self, cache, allocator, req_to_token_pool, req, tokens):
+        kv_len = len(tokens)
+        req.output_ids = array("q", [2000])
+        req.full_untruncated_fill_ids = array("q", tokens + [2000])
+        req.prefix_len = kv_len
+        req.extend_end = kv_len + 1
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(kv_len, kv_len + 1)), allocator.alloc(1)
+        )
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = kv_len + 1
+        finish_req(cache, req, kv_len + 1)
+
+    def _seed_chunk_boundary_prefix(self, cache, allocator, req_to_token_pool, tokens):
+        """First chunk commits the whole prefix via the chunked insert; the
+        one-token final extend is too short to track a new Mamba state."""
+        req = self._new_req(req_to_token_pool, tokens)
+        req.prefix_len = 0
+        req.extend_end = len(tokens)
+        kv_len = len(tokens)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, kv_len)), allocator.alloc(kv_len)
+        )
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = kv_len
+        req.kv.mamba_last_track_seqlen = kv_len
+        req.last_node = cache.root_node_handle()
+        cache.checkpoint(req, up_to=kv_len)
+        boundary_node = req.last_node
+        self.assertNotEqual(boundary_node, cache.root_node_handle())
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        return req, boundary_node
+
+    def _match_prefix_req(self, cache, req_to_token_pool, tokens):
+        req = self._new_req(req_to_token_pool, tokens)
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        kv_len = len(tokens)
+        self.assertEqual(match.device_prefix_len, kv_len)
+        req.prefix_len = match.device_prefix_len
+        req.last_node = match.last_device_node
+        req.lock = cache.lock(match.last_device_node)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, kv_len)), cache.prefix_device_indices(req)
+        )
+        req.kv.set_row_len(kv_len)
+        req.kv.protect_prefix(kv_len)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        return req
+
+    def test_chunk_boundary_prefix_backed_up_after_finish(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, write_policy="write_through_selective")
+        # The shared fixture suppresses automatic backups; restore this policy's
+        # two-request threshold. Repeated checkpoints of one request count once.
+        cache.write_through_threshold = 2
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+
+        req, boundary_node = self._seed_chunk_boundary_prefix(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+        self.assertFalse(cache.tree_core.is_backuped(boundary_node))
+
+        # The second request hits the entire boundary prefix and finishes without
+        # tracking another state. Its hit must still trigger the host backup.
+        req = self._match_prefix_req(cache, req_to_token_pool, tokens)
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+
+        self.assertTrue(cache.tree_core.is_backuped(boundary_node))
+        cache.writing_check()
+        cache.sanity_check()
+
+    def test_untracked_finish_over_matched_prefix_inserts_no_state(self):
+        """Prefix entirely from match_prefix, final extend below the chunk
+        grid: the committed node already holds the state, so the finish-time
+        insert must report mamba_exist and release the request's slot."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache)
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+        req, boundary_node = self._seed_chunk_boundary_prefix(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        cache.write_through_threshold = 1
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+        state_before = node_device_value(cache, boundary_node, ComponentType.MAMBA)
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        req2 = self._match_prefix_req(cache, req_to_token_pool, tokens)
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req2, tokens)
+
+        self.assertIs(
+            node_device_value(cache, boundary_node, ComponentType.MAMBA), state_before
+        )
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        cache.writing_check()
+        cache.sanity_check()
+
+    def test_untracked_finish_after_boundary_mamba_eviction_inserts_no_state(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache)
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(True):
+            req, boundary_node = self._seed_chunk_boundary_prefix(
+                cache, allocator, req_to_token_pool, tokens
+            )
+            self.assertEqual(
+                node_device_lock_ref(cache, boundary_node, ComponentType.MAMBA), 0
+            )
+            result = cache.evict(EvictParams(mamba_num=1))
+            self.assertEqual(result.mamba_num_evicted, 1)
+            self.assertIsNone(
+                node_device_value(cache, boundary_node, ComponentType.MAMBA)
+            )
+            self.assertIsNotNone(
+                node_device_value(cache, boundary_node, ComponentType.FULL)
+            )
+
+            self._finish_with_one_token(
+                cache, allocator, req_to_token_pool, req, tokens
+            )
+
+        self.assertIsNone(node_device_value(cache, boundary_node, ComponentType.MAMBA))
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        cache.writing_check()
+        cache.sanity_check()
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ class TokenSpaceServingSpec:
     # Device every medium of a video request preprocesses and decodes on, unless
     # mm_process_config sets video_preprocessing_device; None keeps the defaults.
     video_preprocessing_device: Optional[str] = None
+    # Set only where every served vision tower casts pixel values to the model
+    # dtype before any arithmetic, as BaseMultimodalProcessor's flag of that name.
+    pixel_values_in_model_dtype: bool = False
 
     def __init__(self, hf_config):
         self.hf_config = hf_config

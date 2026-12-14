@@ -1,12 +1,4 @@
-"""A real model class decides each role's shared-expert layout under the MoE
-choices that role's layers are built with.
-
-DeepSeek-V3's fusion gate rejects a DeepEP all-to-all backend, so an EAGLE
-draft that builds with its own DeepEP backend gets an unfused layout while the
-target (no all-to-all) fuses its shared expert. The platform is pinned to an
-sm100 CUDA device; the gate, the fusable count and the per-role MoE choices
-are the production ones.
-"""
+"""On SM100, DeepSeek-V3 fuses the target's shared expert, but not an EAGLE draft's with DeepEP."""
 
 import unittest
 from types import SimpleNamespace

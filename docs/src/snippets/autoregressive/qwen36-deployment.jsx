@@ -250,8 +250,9 @@ export const Qwen36Deployment = () => {
       mambaCache: speculative === 'enabled' ? 'v2' : values.mambaCache,
     };
 
-    // RTX Spark (35B-A3B NVFP4 only): user-tested recipe; single GPU, no --attention-backend,
-    // flashinfer_cutlass MoE runner, --mem-fraction-static 0.8, no speculative decoding.
+    // RTX Spark (35B-A3B NVFP4 only): single GPU, no --attention-backend,
+    // marlin MoE runner (keeps 16-bit activations for W4A16_NVFP4 MoE layers),
+    // --mem-fraction-static 0.8, no speculative decoding.
     if (hardware === 'rtx-spark') {
       let cmd = `sglang serve --model-path nvidia/Qwen3.6-${sizeConfig.baseName}-NVFP4`;
       const reasoningRule = options.reasoning.commandRule(values.reasoning);
@@ -260,7 +261,7 @@ export const Qwen36Deployment = () => {
       if (toolcallRule) cmd += ` \\\n  ${toolcallRule}`;
       cmd += ` \\\n  --mamba-radix-cache-strategy extra_buffer`;
       cmd += ` \\\n  --mem-fraction-static ${hwConfig.mem}`;
-      cmd += ` \\\n  --moe-runner-backend flashinfer_cutlass`;
+      cmd += ` \\\n  --moe-runner-backend marlin`;
       return cmd;
     }
 

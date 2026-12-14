@@ -244,6 +244,22 @@ def is_sail() -> bool:
     )
 
 
+def tensor_from_pointer(
+    pointer: int,
+    nbytes: int,
+    *,
+    shape=None,
+    dtype: torch.dtype = torch.uint8,
+    device_id: int,
+) -> torch.Tensor:
+    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
+    device = current_platform.get_device(device_id)
+    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
+    if shape is None:
+        shape = (nbytes,)
+    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
+
+
 def is_float4_e2m1fn_x2(dtype) -> bool:
     """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)
@@ -500,14 +516,9 @@ def get_available_gpu_memory(
 
         if empty_cache:
             empty_device_cache(torch.xpu)
-        # TODO(XPU): Use `free_gpu_memory, _ = torch.xpu.mem_get_info(gpu_id)` directly
-        # once `torch.xpu.mem_get_info` is reliable across all XPU platforms/drivers
-        # (pytorch/pytorch#157989, #161381, #194576).
-        try:
-            free_gpu_memory, total_gpu_memory = torch.xpu.mem_get_info(gpu_id)
-        except (RuntimeError, AttributeError):
-            total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
-            free_gpu_memory = total_gpu_memory
+        from sglang.srt.platforms.xpu import query_xpu_memory_info
+
+        free_gpu_memory, total_gpu_memory = query_xpu_memory_info(gpu_id)
         allocator_free = max(0, total_gpu_memory - torch.xpu.memory_reserved(gpu_id))
         free_gpu_memory = min(free_gpu_memory, allocator_free)
 

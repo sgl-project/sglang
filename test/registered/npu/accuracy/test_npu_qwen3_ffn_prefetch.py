@@ -17,7 +17,7 @@ def _run_prefill(rank, server_args, port_args):
     from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
     from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
 
-    from sglang.benchmark import one_batch
+    from sglang.benchmark import model_batch
     from sglang.srt.hardware_backend.npu.cmo import prepare_weight_cache
     from sglang.srt.runtime_context import SpawnRanks, publish
 
@@ -26,10 +26,10 @@ def _run_prefill(rank, server_args, port_args):
     publish(
         server_args, role="scheduler", ranks=SpawnRanks(world_rank=rank, gpu_id=rank)
     )
-    one_batch._init_process_global_configs()
-    runner, _ = one_batch.load_model(server_args, port_args, rank, rank)
+    model_batch._init_process_global_configs()
+    runner, _ = model_batch.load_model(server_args, port_args, rank, rank)
     runner.clear()
-    reqs = one_batch.prepare_synthetic_inputs_for_latency_test(
+    reqs = model_batch.prepare_synthetic_inputs_for_latency_test(
         1, 8, custom_inputs=[list(range(1, 9))], output_len=1
     )
     ffn = runner.torch_runner.model.model.layers[0].mlp

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
 )
@@ -77,6 +79,15 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if config.host_uva and (
+        cfg.load_format == "remote_instance"
+        or cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+    ):
+        raise ValueError("Engram host_uva cannot use --load-format remote_instance.")
+    if config.pool is not None and not is_npu():
+        raise ValueError("--engram-config: pool requires an NPU server")
+    if config.replication == EngramReplication.PER_NODE and is_npu():
+        config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
@@ -93,8 +104,13 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
                 f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
-    # One mapping per TP group, which its ranks open through /proc.
-    if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
+    # CUDA host tables open one mapping through /proc within a TP group.
+    # NPU pools instead derive node-local members from the distributed TP ranks.
+    if (
+        config.replication == EngramReplication.PER_NODE
+        and cfg.nnodes > 1
+        and not is_npu()
+    ):
         raise ValueError(
             "--engram-config: replication 'per_node' needs the TP group on one node."
         )
@@ -468,8 +484,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
 
     enabled = (
         (get_platform().is_cuda or get_platform().is_hip)
-        # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
-        and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
+        # Both PD roles run it on CUDA; ROCm PD decode has not been validated with it.
+        and (cfg.disaggregation_mode != "decode" or get_platform().is_cuda)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states

@@ -155,3 +155,35 @@ test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {
   assert.equal(config.dockerRunCommand, undefined);
   assert.equal(config.dockerMounts, undefined);
 });
+
+test("Vera Rubin recipe uses the Hugging Face checkpoint and model context default", () => {
+  const selection = { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" };
+  const source = readFileSync(new URL("src/snippets/_deployment.jsx", root), "utf8");
+  const start = source.indexOf("// ==== COMMAND ENGINE ====");
+  const end = source.indexOf("// ==== end COMMAND ENGINE ====");
+  assert.ok(start >= 0 && end > start);
+  const { findCell, renderCommand } = new Function(
+    "config",
+    source.slice(start, end) + "\nreturn { findCell, renderCommand };",
+  )(config);
+  const cell = findCell(config.cells, selection);
+  assert.deepEqual(cell?.match, selection);
+  const values = Object.fromEntries(
+    Object.entries(config.placeholders).map(([key, placeholder]) => [key, placeholder.default]),
+  );
+  const command = renderCommand(cell, selection, values, "docker");
+  for (const part of [
+    "docker run --gpus all",
+    "--network host",
+    "nvcr.io/nvidia/sglang:26.11-py3",
+    "-v ~/.cache/huggingface:/root/.cache/huggingface",
+    "--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "--tp 4",
+    "--ep-size 4",
+  ]) assert.ok(command.includes(part), part);
+  for (const mode of ["docker", "python"]) {
+    const rendered = renderCommand(cell, selection, values, mode);
+    assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+    assert.ok(!rendered.includes("--context-length"));
+  }
+});

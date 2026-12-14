@@ -88,7 +88,9 @@ def _limits_worker(rank, path):
     runner.forward_stream = None
     worker = NS(
         model_runner=runner,
-        model_config=NS(context_len=1 << 14),
+        model_config=NS(
+            context_len=1 << 14, hf_config=NS(architectures=["LlamaForCausalLM"])
+        ),
         random_seed=0,
         device="cpu",
         dllm_algorithm=None,

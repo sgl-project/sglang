@@ -5,7 +5,8 @@
 //! `mpsc`/`mpmc`, no shared memory, no serialization beyond the msgpack bytes
 //! the payload already is.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,6 +21,85 @@ use crate::message::request::SchedulerRequest;
 pub struct ToSchedulerTx {
     tx: flume::Sender<SchedulerRequest>,
     priority_tx: flume::Sender<SchedulerRequest>,
+    pushed: Arc<PushedCounters>,
+}
+
+/// Cumulative generation requests, and their input tokens, pushed onto the
+/// request ring, plus the requests the frontend accepted and has not pushed
+/// yet with the input ids each had at acceptance ([`Unpushed`]). The
+/// scheduler counts the ones it takes in and publishes that count in each
+/// load snapshot (`total_received_*`), so accepted minus received is what a
+/// snapshot does not show yet, however old it is.
+///
+/// A token-in request counts its input ids from acceptance, before its media
+/// is fetched and expanded; a text request counts none until it is
+/// tokenized. Its push counts the final ids and ends the acceptance count, so
+/// the total moves by the difference (negative after a truncation), and what
+/// was pushed is exactly what the scheduler counts as received.
+#[derive(Debug, Default)]
+pub struct PushedCounters {
+    reqs: AtomicU64,
+    tokens: AtomicU64,
+    /// The requests accepted and not pushed yet, also counted in `reqs`.
+    unpushed_reqs: AtomicU64,
+}
+
+impl PushedCounters {
+    /// `(requests, input tokens)` pushed so far plus those accepted and not
+    /// pushed yet.
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.reqs.load(Ordering::SeqCst),
+            self.tokens.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The generation requests the frontend accepted and has not pushed yet.
+    pub fn unpushed_requests(&self) -> u64 {
+        self.unpushed_reqs.load(Ordering::SeqCst)
+    }
+
+    /// Count a generation request the frontend accepted, with the
+    /// `input_tokens` it has so far, until the returned [`Unpushed`] is
+    /// dropped.
+    pub fn accept(self: &Arc<Self>, input_tokens: u64) -> Unpushed {
+        self.unpushed_reqs.fetch_add(1, Ordering::SeqCst);
+        self.add(1, input_tokens);
+        Unpushed {
+            counters: self.clone(),
+            tokens: input_tokens,
+        }
+    }
+
+    fn add(&self, reqs: u64, tokens: u64) {
+        self.reqs.fetch_add(reqs, Ordering::SeqCst);
+        self.tokens.fetch_add(tokens, Ordering::SeqCst);
+    }
+
+    fn sub(&self, reqs: u64, tokens: u64) {
+        self.reqs.fetch_sub(reqs, Ordering::SeqCst);
+        self.tokens.fetch_sub(tokens, Ordering::SeqCst);
+    }
+}
+
+/// A generation request the frontend accepted and has not pushed to the
+/// scheduler yet, counted in [`PushedCounters`] with the input tokens it was
+/// accepted with while it lives: it travels with the request through media
+/// fetch, preprocessing and tokenization, and takes back exactly what its
+/// acceptance counted when the request is dropped (refused, aborted, its
+/// client gone) or at its push, which counts the final ids instead
+/// ([`ToSchedulerTx::try_push_generation`]).
+#[derive(Debug)]
+pub struct Unpushed {
+    counters: Arc<PushedCounters>,
+    tokens: u64,
+}
+
+impl Drop for Unpushed {
+    fn drop(&mut self) {
+        self.counters.sub(1, self.tokens);
+        self.counters.unpushed_reqs.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct ToSchedulerRx {
@@ -46,6 +126,38 @@ impl ToSchedulerTx {
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
         self.tx.try_send(msg).is_ok()
+    }
+
+    /// [`try_push`](Self::try_push) for a generation request of
+    /// `input_tokens`, counted in [`PushedCounters`]. Counted before the push
+    /// and taken back if it fails, so a count read after a snapshot is never
+    /// behind what that snapshot received. The request's `unpushed` count, if
+    /// it has one, ends after that, so the request is counted throughout and
+    /// its tokens move from those it was accepted with to `input_tokens`.
+    pub fn try_push_generation(
+        &self,
+        msg: SchedulerRequest,
+        input_tokens: u64,
+        unpushed: Option<Unpushed>,
+    ) -> bool {
+        debug_assert!(
+            unpushed
+                .as_ref()
+                .is_none_or(|unpushed| Arc::ptr_eq(&unpushed.counters, &self.pushed)),
+            "an accepted request is counted where it is pushed"
+        );
+        self.pushed.add(1, input_tokens);
+        let pushed = self.try_push(msg);
+        if !pushed {
+            self.pushed.sub(1, input_tokens);
+        }
+        drop(unpushed);
+        pushed
+    }
+
+    /// The counters [`try_push_generation`](Self::try_push_generation) adds to.
+    pub fn pushed(&self) -> Arc<PushedCounters> {
+        self.pushed.clone()
     }
 
     /// Reserved, unbounded lane for scheduler cancellation and the one-way
@@ -170,7 +282,11 @@ pub fn to_scheduler(cap: usize) -> (ToSchedulerTx, ToSchedulerRx) {
     let (priority_tx, priority_rx) = flume::unbounded();
     let (wake_tx, wake_rx) = flume::unbounded();
     (
-        ToSchedulerTx { tx, priority_tx },
+        ToSchedulerTx {
+            tx,
+            priority_tx,
+            pushed: Arc::default(),
+        },
         ToSchedulerRx {
             rx,
             priority_rx,
@@ -226,6 +342,27 @@ mod tests {
         // push lands.
         assert!(rx.wait(Duration::from_secs(5)));
         assert_eq!(rx.drain(16).len(), 1);
+    }
+
+    /// A generation push counts its request and tokens; one the full ring
+    /// refuses is not counted, and neither is a plain push. An accepted
+    /// request counts from its acceptance with the ids it had then; its push
+    /// leaves exactly its final ids counted, fewer (truncated) or more
+    /// (expanded), and a refused one leaves nothing.
+    #[test]
+    fn generation_push_counts_only_what_the_ring_takes() {
+        let (tx, rx) = to_scheduler(2);
+        let pushed = tx.pushed();
+        let (a, b, c) = (pushed.accept(4), pushed.accept(9), pushed.accept(3));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(tx.try_push_generation(msg(b"a"), 7, Some(a)));
+        assert!(tx.try_push_generation(msg(b"b"), 6, Some(b)));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(!tx.try_push_generation(msg(b"c"), 5, Some(c)));
+        assert_eq!(pushed.get(), (2, 13));
+        rx.drain(2);
+        assert!(tx.try_push(msg(b"control")));
+        assert_eq!(pushed.get(), (2, 13));
     }
 
     #[test]

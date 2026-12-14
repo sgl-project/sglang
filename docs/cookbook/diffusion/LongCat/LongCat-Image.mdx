@@ -4,6 +4,7 @@ description: "Deploy LongCat-Image with SGLang Diffusion and its native in-proce
 metatags:
     description: "Deploy LongCat-Image with SGLang Diffusion and its native in-process Qwen2.5-VL prompt rewriter."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

@@ -59,6 +59,7 @@ sgl-kv-indexer = { path = "sgl-kv-indexer" }
 # Native SglangService gRPC types, shared with the engine (proto/sglang/api/v1).
 sglang-api-types = { path = "../rust/sglang-api-types" }
 tonic = { version = "0.14.6", features = ["transport"] }
+tonic-types = "0.14.6"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

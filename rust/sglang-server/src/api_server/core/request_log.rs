@@ -197,7 +197,8 @@ impl RequestLog {
     }
 
     /// `raw` is what a crash dump keeps of a body that came over HTTP instead
-    /// of serializing `body`; `None` for a body built in process.
+    /// of serializing `body`; `None` for a body built in process, or one a
+    /// body hook had recorded as served.
     pub(crate) fn snapshot_body(
         &self,
         body: &Value,

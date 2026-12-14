@@ -1,11 +1,11 @@
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 if TYPE_CHECKING:
@@ -656,10 +656,175 @@ class NPUW4A4Int4MoEMethod(_NPUMoEMethodBase):
         )
 
 
+class _NPUInt8MoEMethod(_NPUMoEMethodBase):
+    def apply_fused_int8_gmm1_swiglu(
+        self,
+        quant_info: "AscendQuantInfo",
+        hidden_states: torch.Tensor,
+        expert_tokens: Optional[torch.Tensor],
+        pertoken_scale: Optional[torch.Tensor],
+        group_list_type: int,
+        swiglu_limit: float,
+        fused_op: Callable,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Return requantized activations and scales, or None for an empty rank."""
+        w4a8 = isinstance(self, NPUW4A8Int8MoEMethod)
+        device = hidden_states.device
+        if hidden_states.ndim != 2:
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires a 2D activation "
+                f"tensor, got shape {tuple(hidden_states.shape)}"
+            )
+        if (
+            expert_tokens is None
+            or expert_tokens.ndim != 1
+            or expert_tokens.device != device
+            or expert_tokens.dtype != torch.int64
+            or group_list_type not in (0, 1)
+        ):
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires a 1D INT64 expert group list "
+                f"on {device} and group_list_type 0 or 1, got {group_list_type=}"
+            )
+
+        weight = quant_info.w13_weight
+        weight_scale = quant_info.w13_weight_scale
+        if (
+            weight.dtype != (torch.int32 if w4a8 else torch.int8)
+            or weight.ndim != 3
+            or weight.device != device
+            or weight.storage_offset() != 0
+            or not weight.is_contiguous()
+            or weight_scale is None
+            or weight_scale.device != device
+        ):
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires contiguous 3D weights with "
+                f"zero storage offset and matching scales on {device}. Expected "
+                f"{'packed INT32' if w4a8 else 'INT8'} weights, got "
+                f"{weight.dtype} {tuple(weight.shape)} on {weight.device}, "
+                f"offset={weight.storage_offset()}, contiguous={weight.is_contiguous()}, "
+                f"scale device={weight_scale.device if weight_scale is not None else None}"
+            )
+
+        experts, k, n = weight.shape
+        if w4a8:
+            n *= 8  # Eight INT4 weights per INT32.
+        if (
+            k != hidden_states.shape[1]
+            or not 0 < k < (20000 if w4a8 else 65536)
+            or k % (64 if w4a8 else 16) != 0
+            or not 0 < n <= 10240
+            or n % (64 if w4a8 else 32) != 0
+            or not 0 < expert_tokens.numel() <= experts
+        ):
+            raise RuntimeError(
+                "Unsupported grouped_matmul_swiglu_quant dimensions or alignment: "
+                f"{k=}, {n=}, input width={hidden_states.shape[1]}, {experts=}, "
+                f"group list length={expert_tokens.numel()}"
+            )
+
+        weight_format = torch.ops.npu.get_npu_format(weight)
+        if weight_format != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant requires FRACTAL_NZ weights, "
+                f"got NPU format {weight_format}"
+            )
+
+        if quant_info.w13_weight_bias is not None:
+            raise RuntimeError(
+                "grouped_matmul_swiglu_quant does not support w13_weight_bias"
+            )
+        compensation = quant_info.w13_scale_bias
+        fused_kwargs = {}
+        if w4a8:
+            if (
+                compensation is None
+                or weight_scale.dtype != torch.int64
+                or weight_scale.ndim not in (2, 3)
+                or weight_scale.shape[0] != experts
+                or weight_scale.shape[-1] != n
+            ):
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires w13_scale_bias and "
+                    f"INT64 scales shaped [{experts}, {n}] or [{experts}, groups, {n}]. "
+                    f"Got w13_scale_bias present={compensation is not None}, "
+                    f"scales={weight_scale.dtype} {tuple(weight_scale.shape)}"
+                )
+            num_scale_groups = weight_scale.shape[1] if weight_scale.ndim == 3 else 1
+            if (
+                num_scale_groups == 0
+                or k % (64 * num_scale_groups) != 0
+                or compensation.shape != (experts, n)
+                or compensation.dtype != torch.float32
+                or compensation.device != device
+            ):
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires K divisible by "
+                    "64 * scale groups and FP32 compensation shaped [experts, N] "
+                    f"on {device}. Got {k=}, groups={num_scale_groups}, "
+                    f"compensation={compensation.dtype} {tuple(compensation.shape)} "
+                    f"on {compensation.device}"
+                )
+            fused_kwargs["weight_assist_matrix"] = compensation
+        elif (
+            compensation is not None
+            or weight_scale.shape != (experts, n)
+            or weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            raise RuntimeError(
+                "W8A8 grouped_matmul_swiglu_quant requires FP16/BF16/FP32 "
+                f"per-channel scales shaped [{experts}, {n}] and no compensation. "
+                f"Got scales={weight_scale.dtype} {tuple(weight_scale.shape)}, "
+                f"w13_scale_bias present={compensation is not None}"
+            )
+
+        rows = hidden_states.shape[0]
+        if pertoken_scale is None:
+            if hidden_states.dtype not in (torch.float16, torch.bfloat16):
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires FP16/BF16 activations "
+                    f"when per-token scales are absent, got {hidden_states.dtype}"
+                )
+        else:
+            if (
+                hidden_states.dtype != torch.int8
+                or pertoken_scale.dtype != torch.float32
+                or pertoken_scale.device != device
+                or pertoken_scale.shape not in ((rows,), (rows, 1))
+            ):
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires INT8 activations with "
+                    f"FP32 per-token scales shaped [{rows}] or [{rows}, 1] on "
+                    f"{device}. Got {hidden_states.dtype} activations and "
+                    f"{pertoken_scale.dtype} {tuple(pertoken_scale.shape)} scales "
+                    f"on {pertoken_scale.device}"
+                )
+            if pertoken_scale.ndim == 2:
+                pertoken_scale = pertoken_scale.squeeze(-1)
+
+        if rows == 0:
+            return None
+
+        if pertoken_scale is None:
+            hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
+
+        group_list = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
+        return fused_op(
+            hidden_states,
+            weight,
+            weight_scale,
+            pertoken_scale,
+            group_list,
+            swiglu_limit,
+            **fused_kwargs,
+        )
+
+
 # ---------------------------------------------------------------------------
 #  NPUW8A8Int8MoEMethod
 # ---------------------------------------------------------------------------
-class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
+class NPUW8A8Int8MoEMethod(_NPUInt8MoEMethod):
     """W8A8 MoE – weights are int8, activations in int8."""
 
     def __init__(self):
@@ -765,7 +930,7 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
 # ---------------------------------------------------------------------------
 #  NPUW4A8Int8MoEMethod
 # ---------------------------------------------------------------------------
-class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
+class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
     """W4A8 MoE – weights are int4, activations quantized to int8."""
 
     def __init__(

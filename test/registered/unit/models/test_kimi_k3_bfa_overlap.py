@@ -16,7 +16,7 @@ from sglang.srt.models.kimi_k3 import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=21, stage="base-b", runner_config="4-gpu-b200")
 
 _H = 7168
 _QKVG = 6144  # q,k,v,g slices per rank at TP8
@@ -228,6 +228,10 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             def _front_shard(self):
                 return None
 
+            @property
+            def _eligible_for_fused_front(self):
+                return False
+
         def module(rows):
             return SimpleNamespace(
                 weight=torch.ones(rows, 16, device="cuda", dtype=torch.bfloat16)
@@ -239,6 +243,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             gate=module(8),
             routed_expert_down_proj=module(16),
             _front_w=None,
+            _latent_dwdp=False,
         )
 
         def update():
@@ -311,7 +316,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
 
         owner = SimpleNamespace(
             _may_fuse_kda_inproj=lambda: True,
-            _kda_dwdp=None,
+            _dense_dwdp=None,
             _qkvgbfa_layer=None,
             fused_qkvg_proj=module(8),
             f_a_proj=module(4),
@@ -395,7 +400,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                 layers=[],
                 output_attn_res_proj=proj,
                 output_attn_res_norm=norm,
-                kda_dwdp=None,
+                dense_dwdp=None,
             ),
         )
 
@@ -434,7 +439,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                 layers=[
                     SimpleNamespace(self_attn=attn, use_attn_residuals=False, mlp=None)
                 ],
-                kda_dwdp=None,
+                dense_dwdp=None,
             ),
         )
         post_load = KimiK3LinearForCausalLM.post_load_weights

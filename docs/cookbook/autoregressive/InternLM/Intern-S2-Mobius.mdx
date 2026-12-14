@@ -3,6 +3,7 @@ title: Intern-S2-Mobius
 description: "Deploy the BF16 and FP8 Intern-S2-Mobius checkpoints with SGLang on NVIDIA H200 and B200."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 ## Deployment

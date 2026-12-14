@@ -23,14 +23,14 @@ use super::super::request_headers::apply_header_overrides;
 use super::chat::ChatBody;
 use super::pd_routing::HintRoute;
 use super::template::RenderedChat;
-use super::{AppState, ChatFormatter};
+use super::{AppState, ChatFormatter, batch_n_error};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
     GenerateItem, RequestState, RequestTiming, drain_unary_frame, generate_requests,
     generation_event_stream_with,
 };
 use crate::message::config::ServerArgs;
-use crate::message::request::check_prompt_copies;
+use crate::message::request::{check_prompt_copies, max_batch_reqs_per_http_req};
 use crate::utils::error::Error;
 
 /// The server facts and tokenizer the processor's chat layer reads.
@@ -172,6 +172,10 @@ pub(super) async fn chat(
         .log_openai_request(OpenAiRequest::ChatCompletion, body, headers);
 
     let stream = generate["stream"] == true;
+    let n = generate["sampling_params"]["n"].as_u64().unwrap_or(1);
+    if let Some(message) = batch_n_error(n, max_batch_reqs_per_http_req()) {
+        return Some(error_response(StatusCode::BAD_REQUEST, &message));
+    }
     if let Err(error) = copy_prompt_per_choice(&mut generate) {
         return Some(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
     }
@@ -473,11 +477,13 @@ mod tests {
     use axum::Router;
 
     use super::super::test_utils::{
-        answering_app_state_with, answering_app_state_with_item, body_json, checkpoint_formatter,
-        chunk, oneshot, post_json, with_cached_tokens,
+        answering_app_state_built, answering_app_state_with, answering_app_state_with_item,
+        answering_app_state_with_request, body_json, checkpoint_formatter, chunk, oneshot,
+        openai_request_log, post_json, sse_frames, with_cached_tokens,
     };
     use super::*;
-    use crate::message::response::{ChunkExtras, ResponseItem};
+    use crate::message::request::RequestKind;
+    use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
 
     /// A byte-level word tokenizer's `tokenizer.json`; id 3 is `é`'s bytes.
     fn tokenizer_path() -> &'static str {
@@ -513,6 +519,14 @@ mod tests {
         args: ServerArgs,
         answer: impl Fn(&str) -> ResponseItem + Send + 'static,
     ) -> Router {
+        lowered_state_logged(args, answer, None)
+    }
+
+    fn lowered_state_logged(
+        args: ServerArgs,
+        answer: impl Fn(&str) -> ResponseItem + Send + 'static,
+        request_log: Option<Arc<crate::api_server::core::RequestLog>>,
+    ) -> Router {
         let args = ServerArgs {
             served_model_name: "model".into(),
             reasoning_parser: Some("deepseek-v41".into()),
@@ -520,29 +534,432 @@ mod tests {
         };
         let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
         let formatter = ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap();
-        let state =
-            answering_app_state_with_item(Arc::new(args), formatter, Some(tokenizer()), answer);
+        let state = answering_app_state_built(
+            Arc::new(args),
+            formatter,
+            Some(tokenizer()),
+            move |request| answer(request.rid.as_str()),
+            request_log,
+        );
         super::super::routes().with_state(state)
     }
 
-    /// An `n` past the batch cap is a 400 before the prompt is copied, not a
-    /// capacity-overflow panic.
+    /// A chat body the lowerer declines over `fields` is the typed handler's
+    /// 400 with `message`. Unary whether or not the request asked to stream,
+    /// as Python answers a failure before the first chunk.
+    async fn assert_lowered_refuses(fields: Value, message: &str) {
+        let log = openai_request_log();
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = submissions.clone();
+        let app = lowered_state_logged(
+            ServerArgs::default(),
+            move |rid| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                chunk(rid, "ok", true)
+            },
+            Some(log.clone()),
+        );
+        for stream in [false, true] {
+            let mut body = json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream,
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let response = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let value = body_json(response).await;
+            assert_eq!(
+                value,
+                super::super::error_payload(StatusCode::BAD_REQUEST, message),
+                "{body}"
+            );
+            assert!(log.logged_lines().is_empty(), "{body}");
+            assert_eq!(
+                submissions.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{body}"
+            );
+        }
+    }
+
+    /// Raw fallback keeps Python's bounds ahead of model and message checks.
     #[tokio::test]
-    async fn oversized_n_is_rejected_before_copying_the_prompt() {
+    async fn raw_n_fallback_preserves_errors_and_ordering() {
+        let log = openai_request_log();
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = submissions.clone();
+        let app = lowered_state_logged(
+            ServerArgs::default(),
+            move |rid| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                chunk(rid, "ok", true)
+            },
+            Some(log.clone()),
+        );
+        for (n, message) in [
+            ("null", "n must be an integer"),
+            ("0", "n must be at least 1"),
+            ("129", "n must be at most 128"),
+            ("256", "n must be at most 128"),
+            ("9223372036854775807", "n must be at most 128"),
+            ("200.0", "n must be at most 128"),
+            ("100000000000000000000", "n must be at most 128"),
+            ("-100000000000000000000", "n must be at least 1"),
+        ] {
+            for stream in [false, true] {
+                // Valid messages exercise lowering; invalid messages compete with `n`.
+                for (model, messages) in [
+                    ("model", json!([{"role": "user", "content": "hi"}])),
+                    ("model:adapter", json!([])),
+                ] {
+                    let body = format!(
+                        r#"{{"model":"{model}","messages":{messages},"n":{n},"stream":{stream}}}"#
+                    );
+                    let request = axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body.clone()))
+                        .unwrap();
+                    let response = oneshot(app.clone(), request).await;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+                    assert_eq!(response.headers()["content-type"], "application/json");
+                    assert_eq!(
+                        body_json(response).await,
+                        super::super::error_payload(StatusCode::BAD_REQUEST, message),
+                        "{body}"
+                    );
+                    assert!(log.logged_lines().is_empty(), "{body}");
+                    assert_eq!(
+                        submissions.load(std::sync::atomic::Ordering::Relaxed),
+                        0,
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_n_choices_use_the_lowerer() {
         let app = lowered_state(|rid| chunk(rid, "ok", true));
+        for n in [None, Some(1), Some(128)] {
+            for stream in [false, true] {
+                let mut body = json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream,
+                    "stream_options": {"include_usage": true},
+                });
+                if let Some(n) = n {
+                    body["n"] = json!(n);
+                }
+                let response = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+                assert_eq!(response.status(), StatusCode::OK, "{body}");
+                let replies = if stream {
+                    sse_frames(response).await
+                } else {
+                    vec![body_json(response).await]
+                };
+                let choices: std::collections::BTreeSet<_> = replies
+                    .iter()
+                    .filter_map(|reply| reply["choices"].as_array())
+                    .flatten()
+                    .map(|choice| choice["index"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(choices, (0..n.unwrap_or(1)).collect(), "{body}");
+                // The processor includes reasoning token usage, unlike the typed handler.
+                assert!(
+                    replies
+                        .iter()
+                        .any(|reply| reply["usage"].get("reasoning_tokens").is_some()),
+                    "{body}: {replies:?}"
+                );
+            }
+        }
+    }
+
+    /// The copies of a prompt are bounded before any is made: a long prompt
+    /// under an `n` the request models allow is a 400, not an allocation.
+    #[test]
+    fn prompt_copies_are_bounded_before_copying() {
+        let mut generate = json!({
+            "input_ids": vec![1; 100_000],
+            "sampling_params": {"n": 128},
+        });
+        let error = copy_prompt_per_choice(&mut generate)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("byte limit"), "{error}");
+        assert_eq!(generate["input_ids"].as_array().unwrap().len(), 100_000);
+        assert_eq!(generate["sampling_params"]["n"], 128);
+    }
+
+    /// `SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ` bounds `n` below `OPENAI_MAX_N` on
+    /// every OpenAI route, as Python's `validate_n` does. The cap is read once
+    /// per process, so the check runs alone in a child test process.
+    #[test]
+    fn batch_cap_bounds_n_on_every_route() {
+        for cap in [4, 0, -1] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api_server::http::openai::lowered::tests::batch_cap_child",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(BATCH_CAP_CHILD_ENV, "1")
+                .env("SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ", cap.to_string())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "cap={cap}: {log}\n{stderr}");
+            assert!(
+                log.contains("1 passed"),
+                "the child test did not run: cap={cap}: {log}"
+            );
+        }
+    }
+
+    const BATCH_CAP_CHILD_ENV: &str = "SGLANG_TEST_OPENAI_BATCH_CAP_CHILD";
+
+    #[tokio::test]
+    #[ignore = "run by batch_cap_bounds_n_on_every_route in its own process"]
+    async fn batch_cap_child() {
+        // An early return would print "1 passed" without checking anything.
+        assert!(
+            std::env::var_os(BATCH_CAP_CHILD_ENV).is_some(),
+            "run by batch_cap_bounds_n_on_every_route, which sets {BATCH_CAP_CHILD_ENV}"
+        );
+        let cap: i64 = std::env::var("SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let log = openai_request_log();
+        let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = submissions.clone();
+        let formatter = sglang_processor::load_chat_formatter(None, None, None, Some("chatml"));
+        let args = Arc::new(ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        });
+        let typed = answering_app_state_built(
+            args,
+            formatter.unwrap(),
+            None,
+            move |request| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                chunk(request.rid.as_str(), "ok", true)
+            },
+            Some(log.clone()),
+        );
+        let typed = super::super::routes().with_state(typed);
+        let count = submissions.clone();
+        let lowered = lowered_state_logged(
+            ServerArgs::default(),
+            move |rid| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                chunk(rid, "ok", true)
+            },
+            Some(log.clone()),
+        );
+        let messages = json!([{"role": "user", "content": "hi"}]);
+        for (route, app, path, body) in [
+            (
+                "chat",
+                &typed,
+                "/v1/chat/completions",
+                json!({"messages": messages}),
+            ),
+            (
+                "completions",
+                &typed,
+                "/v1/completions",
+                json!({"prompt": "hi"}),
+            ),
+            (
+                "lowered chat",
+                &lowered,
+                "/v1/chat/completions",
+                json!({"messages": messages}),
+            ),
+        ] {
+            let mut body = body;
+            body["model"] = json!("model");
+            if cap != 0 {
+                let n = if cap < 0 { 5 } else { 4 };
+                body["n"] = json!(n);
+                let before = submissions.load(std::sync::atomic::Ordering::Relaxed);
+                let response = post_json(app.clone(), path, body.clone()).await;
+                assert_eq!(response.status(), StatusCode::OK, "{route} cap={cap}");
+                assert_eq!(
+                    body_json(response).await["choices"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    n
+                );
+                assert_eq!(
+                    submissions.load(std::sync::atomic::Ordering::Relaxed),
+                    before + n
+                );
+                log.logged_lines();
+                if cap < 0 {
+                    continue;
+                }
+                body["n"] = json!(5);
+                // Copying this list for five choices would exceed the copy budget.
+                if route == "lowered chat" {
+                    body["cache_salt"] = json!(["s".repeat(1_700_000)]);
+                }
+            }
+            let n = if cap == 0 { 1 } else { 5 };
+            let message = format!("n must be an integer in [1, {cap}], got {n}.");
+            for stream in [false, true] {
+                body["stream"] = json!(stream);
+                let before = submissions.load(std::sync::atomic::Ordering::Relaxed);
+                let response = post_json(app.clone(), path, body.clone()).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{route} cap={cap}"
+                );
+                assert_eq!(response.headers()["content-type"], "application/json");
+                let nested = super::super::error_payload(StatusCode::BAD_REQUEST, &message);
+                let expected = if route == "lowered chat" {
+                    &nested["error"]
+                } else {
+                    &nested
+                };
+                assert_eq!(&body_json(response).await, expected, "{route} cap={cap}");
+                assert_eq!(
+                    submissions.load(std::sync::atomic::Ordering::Relaxed),
+                    before
+                );
+                let lines = log.logged_lines();
+                assert_eq!(lines.len(), 1, "{route} cap={cap}: {lines:?}");
+                assert!(lines[0].starts_with("Receive OpenAI: "), "{lines:?}");
+            }
+        }
+    }
+
+    /// A negative output limit or `top_logprobs`, which Python's request model
+    /// refuses, is left to the typed handler, which refuses it.
+    #[tokio::test]
+    async fn negative_limits_are_refused_by_the_typed_handler() {
+        let prefix = "Failed to deserialize the JSON body into the target type: ";
+        for (limits, error) in [
+            (
+                json!({"max_tokens": -1, "max_completion_tokens": 0}),
+                "invalid value: integer `-1`, expected u32",
+            ),
+            (
+                json!({"max_tokens": -5, "max_completion_tokens": 3}),
+                "invalid value: integer `-5`, expected u32",
+            ),
+            (
+                json!({"top_logprobs": -1}),
+                "invalid value: integer `-1`, expected u8",
+            ),
+        ] {
+            assert_lowered_refuses(limits, &format!("{prefix}{error}")).await;
+        }
+    }
+
+    /// An explicit zero output limit, which `max_completion_tokens` sets over
+    /// `max_tokens`, reaches the engine: no tokens and a `length` finish.
+    #[tokio::test]
+    async fn zero_output_limit_reaches_the_engine() {
+        let formatter = checkpoint_formatter(&json!({}), "{{ messages[0].content }}");
+        let args = ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        };
+        // Generates the limit's tokens, or 16 when unlimited.
+        let state = answering_app_state_with_request(
+            Arc::new(args),
+            formatter,
+            Some(tokenizer()),
+            |request| {
+                let RequestKind::Generate(generation) = &request.kind else {
+                    unreachable!("chat submits generations");
+                };
+                let tokens = generation.sampling_params.max_new_tokens.unwrap_or(16) as usize;
+                let length = json!({"type": "length", "length": tokens});
+                ResponseItem::Done(ChunkEvent {
+                    rid: request.rid.as_str().into(),
+                    text: "!".repeat(tokens),
+                    token_ids: vec![1; tokens],
+                    prompt_tokens: 5,
+                    completion_tokens: tokens as u64,
+                    finish_reason: Some(serde_json::from_value(length).unwrap()),
+                    ..Default::default()
+                })
+            },
+        );
+        let app = super::super::routes().with_state(state);
+        // A zero `max_completion_tokens` over a non-zero `max_tokens`, and the
+        // non-zero one the other way round: a limit that is served, not ignored.
+        let cases = [
+            json!({"max_tokens": 5, "max_completion_tokens": 0}),
+            json!({"max_tokens": 0, "max_completion_tokens": 2}),
+        ];
+        let mut replies = Vec::new();
+        for limits in &cases {
+            let mut body =
+                json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]});
+            for (key, value) in limits.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let value = body_json(post_json(app.clone(), "/v1/chat/completions", body).await).await;
+            // Served by the processor, which reports reasoning tokens.
+            assert!(value["usage"].get("reasoning_tokens").is_some(), "{value}");
+            let choice = &value["choices"][0];
+            replies.push(json!([
+                choice["message"]["content"],
+                choice["finish_reason"],
+                value["usage"]["completion_tokens"],
+            ]));
+        }
+        let expected = [json!(["", "length", 0]), json!(["!!", "length", 2])];
+        assert_eq!(replies, expected, "{cases:?}");
+
+        // Streamed: no content, one `length` finish, and no completion tokens.
         let body = json!({
             "model": "model",
             "messages": [{"role": "user", "content": "hi"}],
-            "n": i64::MAX,
+            "max_completion_tokens": 0,
             "stream": true,
+            "stream_options": {"include_usage": true},
         });
         let response = post_json(app, "/v1/chat/completions", body).await;
-        // Unary, as Python answers a failure before the first chunk.
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let value = body_json(response).await;
-        assert_eq!(value["type"], "BadRequestError");
-        let message = value["message"].as_str().unwrap();
-        assert!(message.contains("exceeds the maximum"), "{message}");
+        assert_eq!(response.status(), StatusCode::OK);
+        let chunks = sse_frames(response).await;
+        let choices: Vec<&Value> = chunks
+            .iter()
+            .flat_map(|chunk| chunk["choices"].as_array().unwrap())
+            .collect();
+        let content: String = choices
+            .iter()
+            .filter_map(|choice| choice["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, "", "{chunks:?}");
+        let finishes: Vec<&Value> = choices
+            .iter()
+            .map(|choice| &choice["finish_reason"])
+            .filter(|finish| !finish.is_null())
+            .collect();
+        assert_eq!(finishes, ["length"], "{chunks:?}");
+        let usage = chunks
+            .iter()
+            .find_map(|chunk| chunk.get("usage").filter(|usage| !usage.is_null()))
+            .unwrap_or_else(|| panic!("no usage chunk: {chunks:?}"));
+        assert_eq!(usage["completion_tokens"], 0, "{chunks:?}");
     }
 
     /// Chat lowers to the native request, so it refuses what `/generate`

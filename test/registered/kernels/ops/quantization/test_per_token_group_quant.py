@@ -640,6 +640,45 @@ def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind)
             assert (scale[expert, count:] == sentinel).all()
 
 
+@pytest.mark.parametrize("hidden", [1536, 4096])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_silu_post_quant_matches_unfused_down_input(scale_ue8m0, hidden):
+    """DeepseekV2MLP's fused silu+FP8 down path hands the down GEMM the activation
+    that SiluAndMul plus per-token-group quant would, within FP8 rounding; both scale
+    layouts the MLP picks (FP32 row-major, UE8M0 column-major) are covered."""
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    torch.manual_seed(hidden + int(scale_ue8m0))
+    num_tokens, ng = 33, hidden // G
+    x = torch.randn(num_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16) * 3
+    q = torch.empty(num_tokens, hidden, device="cuda", dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q.shape,
+        device="cuda",
+        group_size=G,
+        column_major_scales=scale_ue8m0,
+        scale_tma_aligned=scale_ue8m0,
+        scale_ue8m0=scale_ue8m0,
+    )
+    silu_and_mul_contig_post_quant(
+        x, q, s, G, scale_ue8m0=scale_ue8m0, transposed=scale_ue8m0
+    )
+    q_ref, s_ref = per_token_group_quant(
+        silu_and_mul(x), scale_ue8m0=scale_ue8m0, column_major_scales=scale_ue8m0
+    )
+
+    def dequant(codes, scale):
+        if scale_ue8m0:
+            scale = _packed_exp_to_dequant_scale(scale, ng)
+        return (codes.float().unflatten(-1, (-1, G)) * scale.unsqueeze(-1)).flatten(-2)
+
+    fused, unfused = dequant(q, s), dequant(q_ref, s_ref)
+    rel = ((fused - unfused).abs() / (unfused.abs() + 1e-6)).mean().item()
+    assert rel < 0.02, rel
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):

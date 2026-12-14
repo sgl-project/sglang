@@ -1,4 +1,4 @@
-"""Prepared-row reuse through BF16/FP8 CuTe GEMMs and graph replay."""
+"""Shared stage slab through BF16/FP8 CuTe GEMMs, eager and under graph replay."""
 
 from __future__ import annotations
 
@@ -6,7 +6,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.lora.workspace import LoraWorkspace
+from sglang.srt.lora.workspace import (
+    LoraWorkspace,
+    MoeStageGroup,
+    MoeStageSpec,
+    plan_moe_stage_layout,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -112,18 +117,45 @@ def _reference(hidden, ids, weights, w13, w2):
     return output * 0.75
 
 
-def _case(provider, workspace, n, is_prefill, *, graph_mode=True, separate_quant=False):
+def _layout(provider, n):
+    """The provider's stage buffers plus this test's gate/up, activation and down rows."""
+    lead = provider.stage_rows(n, _K)
+
+    def spec(group, name, shape):
+        return MoeStageSpec(group=group, name=name, shape=shape, dtype=torch.bfloat16)
+
+    return plan_moe_stage_layout(
+        [
+            *provider.stage_specs(lead, fused_act=False),
+            spec(MoeStageGroup.GATE_UP, "test:gateup", (*lead, 2 * _I)),
+            spec(MoeStageGroup.ACT, "test:act", (*lead, _I)),
+            spec(MoeStageGroup.ACT, "test:pairs", (n, _K, _I)),
+            spec(MoeStageGroup.DOWN, "base:down", (*lead, _H)),
+        ]
+    )
+
+
+def _case(
+    provider,
+    workspace,
+    n,
+    is_prefill,
+    *,
+    graph_mode=True,
+    separate_quant=False,
+    reserve=0,
+):
     hidden = torch.randn(n, _H, device="cuda", dtype=torch.bfloat16) * 0.2
     ids = torch.empty(n, _K, device="cuda", dtype=torch.int32)
     _traffic(ids, "skewed")
     weights = torch.tensor([0.65, 0.35], device="cuda").expand(n, _K).contiguous()
+    layout = _layout(provider, n)
 
-    def run():
-        workspace.begin_forward(graph_mode=graph_mode, is_prefill_graph=is_prefill)
+    def forward():
         state = provider.prepare(hidden, ids, _K, workspace)
 
         def buffer(name, shape):
-            return workspace.tensor(name, shape, dtype=torch.bfloat16, device="cuda")
+            return workspace.stage(name, shape, dtype=torch.bfloat16, device="cuda")
 
         gateup = buffer("test:gateup", provider.gateup_out_shape(state))
         act = buffer("test:act", provider.act_out_shape(state))
@@ -136,7 +168,12 @@ def _case(provider, workspace, n, is_prefill, *, graph_mode=True, separate_quant
         provider.down(state, act, down)
         output = torch.empty_like(hidden)
         provider.finalize(state, down, ids, weights, 0.75, output)
-        return state, down, output
+        return output
+
+    def run():
+        workspace.begin_forward(graph_mode=graph_mode, is_prefill_graph=is_prefill)
+        with workspace.stage_layer(layout, "cuda", reserve=reserve):
+            return forward()
 
     return run, hidden, ids, weights
 
@@ -167,7 +204,7 @@ def _capture(run, stream):
 
 
 @pytest.mark.parametrize("n", (0, 257))
-def test_prepared_rows_reused_in_eager(provider_case, n):
+def test_eager_forward_is_right_and_keeps_no_stage_storage(provider_case, n):
     provider, w13, w2, family, separate_quant = provider_case
     workspace = LoraWorkspace()
     run, hidden, ids, weights = _case(
@@ -176,61 +213,93 @@ def test_prepared_rows_reused_in_eager(provider_case, n):
     for pattern in ("skewed", "padded", "empty", "skewed"):
         hidden.mul_(-0.9).add_(0.01)
         _traffic(ids, pattern)
-        state, down, output = run()
-        assert down.data_ptr() == provider._input_rows(state).data_ptr()
-        assert down.data_ptr() != hidden.data_ptr()
+        output = run()
         _check(output, hidden, ids, weights, w13, w2, family)
-    assert ("base:down" in {key[0] for key in workspace._eager_buffers}) == (
-        family == "fp8"
-    )
+    assert not workspace._slabs and not workspace._graph_storage
+    assert not workspace._retired
 
 
-def test_reused_rows_old_graphs_survive_growth_and_other_phase(provider_case):
+def test_graph_replay_survives_stage_slab_reuse_and_growth(provider_case):
+    """Replay both phases before and after growing the captured stage slab."""
     provider, w13, w2, family, separate_quant = provider_case
     workspace = LoraWorkspace()
     stream = torch.cuda.Stream()
-    captured = []
-    # The non-monotonic order explicitly grows storage after capture.
-    buckets = (
-        (False, 9),
-        (True, 129),
-        (False, 7),
-        (False, 257),
-        (True, 4096),
-        (False, 8),
-        (False, 0),
-    )
+    captured, slabs = [], []
+    # The first three graphs share a slab. The last exceeds the reserve,
+    # so the first three must still replay against their original storage.
+    buckets = ((False, 9), (True, 129), (False, 7), (True, 4096))
+    reserve = max(_layout(provider, n).nbytes for _, n in buckets[:-1])
     for is_prefill, n in buckets:
         run, hidden, ids, weights = _case(
-            provider, workspace, n, is_prefill, separate_quant=separate_quant
+            provider,
+            workspace,
+            n,
+            is_prefill,
+            separate_quant=separate_quant,
+            reserve=reserve,
         )
-        graph, result = _capture(run, stream)
-        state, down, output = result
-        assert down.data_ptr() == provider._input_rows(state).data_ptr()
-        assert down.data_ptr() != hidden.data_ptr()
-        assert down.shape == provider.down_out_shape(state)
-        captured.append((graph, hidden, ids, weights, down, output))
+        graph, output = _capture(run, stream)
+        captured.append((graph, hidden, ids, weights, output))
+        slabs.append(next(iter(workspace._slabs.values())).data_ptr())
 
-    addresses = [item[4].data_ptr() for item in captured]
-    assert addresses[0] == addresses[2]
-    assert addresses[3] == addresses[5]
-    assert addresses[0] != addresses[3]
-    assert addresses[1] != addresses[4]
-    assert not {addresses[0], addresses[3]} & {addresses[1], addresses[4]}
-    retired = {tensor.data_ptr() for tensor in workspace._retired}
-    assert {addresses[0], addresses[1]} <= retired
-    assert ("base:down" in {key[0] for key in workspace._graph_storage}) == (
-        family == "fp8"
-    )
-
+    # Only the workspace keeps the outgrown slab alive.
+    assert slabs[0] == slabs[1] == slabs[2] != slabs[3]
     for pattern in ("skewed", "padded", "empty", "skewed"):
-        for graph, hidden, ids, weights, down, output in reversed(captured):
+        for graph, hidden, ids, weights, output in reversed(captured):
             hidden.mul_(-0.9).add_(0.01)
             _traffic(ids, pattern)
-            # Poison all rows; dispatch must restore every subsequently read row.
-            down.fill_(float("nan"))
+            # conftest.py poisons every stage slab before the replay.
             graph.replay()
             _check(output, hidden, ids, weights, w13, w2, family)
+
+
+def test_concurrent_streams_keep_separate_stage_slabs(provider_case):
+    """Two streams sharing one workspace inside one captured graph must get
+    distinct stage slabs and replay cleanly from poisoned storage."""
+    provider, w13, w2, family, separate_quant = provider_case
+    workspace = LoraWorkspace()
+    primary, alt = torch.cuda.Stream(), torch.cuda.Stream()
+    while alt.cuda_stream == primary.cuda_stream:
+        alt = torch.cuda.Stream()
+    ready, done = torch.cuda.Event(), torch.cuda.Event()
+    run1, hidden1, ids1, weights1 = _case(
+        provider, workspace, 129, False, separate_quant=separate_quant
+    )
+    run2, hidden2, ids2, weights2 = _case(
+        provider, workspace, 257, False, separate_quant=separate_quant
+    )
+
+    def step():
+        ready.record(primary)
+        alt.wait_event(ready)
+        with torch.cuda.stream(alt):
+            out2 = run2()
+            done.record(alt)
+        out1 = run1()
+        primary.wait_event(done)
+        return out1, out2
+
+    graph, (out1, out2) = _capture(step, primary)
+    assert {key[1] for key in workspace._slabs} == {
+        primary.cuda_stream,
+        alt.cuda_stream,
+    }
+    assert workspace._captured_slabs == set(workspace._slabs)
+    assert not workspace._retired
+    for pattern1, pattern2 in (
+        ("skewed", "padded"),
+        ("padded", "skewed"),
+        ("empty", "skewed"),
+        ("skewed", "empty"),
+    ):
+        hidden1.mul_(-0.9).add_(0.01)
+        hidden2.mul_(-0.85).add_(-0.02)
+        _traffic(ids1, pattern1)
+        _traffic(ids2, pattern2)
+        # conftest.py poisons every stage slab before the replay.
+        graph.replay()
+        _check(out1, hidden1, ids1, weights1, w13, w2, family)
+        _check(out2, hidden2, ids2, weights2, w13, w2, family)
 
 
 if __name__ == "__main__":

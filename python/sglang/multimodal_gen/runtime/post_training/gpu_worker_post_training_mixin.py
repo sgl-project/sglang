@@ -44,6 +44,7 @@ class GPUWorkerPostTrainingMixin:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
 
+        self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
         success, message = updater.update_weights_from_disk(
             model_path,
@@ -75,6 +76,7 @@ class GPUWorkerPostTrainingMixin:
         except Exception as e:
             return False, f"Failed to deserialize serialized_named_tensors: {e}"
 
+        self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
         return updater.update_weights_from_tensor(
             named_tensors=named_tensors,

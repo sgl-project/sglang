@@ -1,6 +1,6 @@
 """MI35x Nightly performance benchmark for GLM-5.1.
 
-Tests GLM-5.1-FP8 with DSA attention backend using bench_one_batch
+Tests GLM-5.1-FP8 with DSA attention backend using server_batch
 on 8 GPUs with TP=8, FP8 KV cache.
 
 Registry: nightly-perf-test-8-gpu-amd-mi35x-glm51 suite

@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from typing import NoReturn
 
 from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
 
-# Picked in this order when the user does not choose a mode.
+# The Guide launches the first of these the Cookbook has for the machine.
 MODES = ("balanced", "low-latency", "high-throughput")
 NO_MODE_MESSAGE = (
     "This model has no mode options in the Cookbook; "
@@ -47,6 +48,7 @@ _HARDWARE = (
     ("H200", ("h200",)),
     ("H100", ("h100",)),
     ("H800", ("h800",)),
+    ("A100", ("a100",)),
     ("L20", ("l20",)),
     ("MI355X", ("mi355x",)),
     ("MI350X", ("mi350x",)),
@@ -82,7 +84,7 @@ def recipes_for_this_machine(model: str) -> list[dict]:
 def run_guide(model: str, recipes: list[dict], dry_run: bool) -> None:
     """Print the Cookbook command picked from `recipes`, then exec it."""
     interactive = _is_terminal()
-    recipe = _pick_mode(recipes=recipes, interactive=interactive)
+    recipe = _default_recipe(recipes)
     _log(f"Cookbook recipe: {recipe['url']}")
     if recipe["verified"] != "verified":
         _log(
@@ -191,7 +193,7 @@ def _flag_groups(argv: list[str]) -> list[list[str]]:
     return groups
 
 
-def _pick_mode(recipes: list[dict], interactive: bool) -> dict:
+def _default_recipe(recipes: list[dict]) -> dict:
     by_mode = {}
     for recipe in recipes:
         by_mode.setdefault(recipe["mode"], recipe)
@@ -200,20 +202,8 @@ def _pick_mode(recipes: list[dict], interactive: bool) -> dict:
         return by_mode[None]
 
     modes = sorted(by_mode, key=lambda m: MODES.index(m) if m in MODES else len(MODES))
-    if len(modes) == 1 or not interactive:
-        _log(f"Mode: {modes[0]} (default; available: {', '.join(modes)})")
-        return by_mode[modes[0]]
-
-    _log("Modes:\n" + "\n".join(f"  {i}) {m}" for i, m in enumerate(modes, 1)))
-    while True:
-        answer = _ask(f"Mode [{modes[0]}]: ").strip()
-        if not answer:
-            return by_mode[modes[0]]
-        if answer in by_mode:
-            return by_mode[answer]
-        if answer.isdigit() and 1 <= int(answer) <= len(modes):
-            return by_mode[modes[int(answer) - 1]]
-        _log(f"Pick 1-{len(modes)} or a mode name.")
+    _log(f"Mode: {modes[0]} (default; available: {', '.join(modes)})")
+    return by_mode[modes[0]]
 
 
 def _ask_edits(
@@ -282,9 +272,19 @@ def _detect_gpus() -> tuple[str | None, int]:
     return (get_device_name() if count else None), count
 
 
+_A100_80GB_RE = re.compile(r"\bA100(?![0-9])\b.*\b80\s*GB\b")
+_MIG_RE = re.compile(r"\bMIG\b")
+
+
 def _hardware_ids(device_name: str | None) -> tuple[str, ...]:
+    if not device_name:
+        return ()
+    upper = device_name.upper()
     for name, hardware in _HARDWARE:
-        if device_name and name in device_name.upper():
+        if name == "A100":
+            if _A100_80GB_RE.search(upper) and not _MIG_RE.search(upper):
+                return hardware
+        elif name in upper:
             return hardware
     return ()
 
