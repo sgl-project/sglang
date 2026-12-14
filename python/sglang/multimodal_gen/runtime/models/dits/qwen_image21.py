@@ -93,7 +93,8 @@ _QKV_PACK_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 packed Q/K/V projection written into the packed QKV buffer"
 )
 _QKV_PACK_CONVROT_INT8_FUSION = BitExactFusionGate(
-    "Qwen-Image 2.1 packed convrot_int8 Q/K/V projection over one ConvRot quantisation"
+    "Qwen-Image 2.1 packed convrot_int8 Q/K/V projection over one ConvRot quantisation",
+    per_signature=True,
 )
 _MODULATION_FUSION = BitExactFusionGate("Qwen-Image 2.1 LayerNorm modulation")
 
@@ -260,19 +261,27 @@ def can_pack_convrot_int8_projection(layer):
         and layer.weight.is_cuda
         and layer.weight.dtype is torch.int8
         and layer.weight.is_contiguous()
+        and scale.dtype is torch.float32
         and scale.is_contiguous()
     )
 
 
 def can_pack_convrot_int8_qkv(layers):
-    """All three are packable convrot_int8 projections sharing one ConvRot group size.
+    """All three are equal-shaped convrot_int8 projections with one group size.
 
     A single fused call takes exactly one group size, so projections with
-    different group sizes cannot share a packed weight.
+    different group sizes cannot share a packed weight. Equal row counts are
+    required because ``share_slices`` re-homes every parameter using Q's row
+    count before the packed view can be derived again.
     """
-    return (
-        all(can_pack_convrot_int8_projection(layer) for layer in layers)
-        and len({layer.quant_method.group_size for layer in layers}) == 1
+    if not all(can_pack_convrot_int8_projection(layer) for layer in layers):
+        return False
+    first = layers[0]
+    rows, input_size = first.weight.shape
+    return len({layer.quant_method.group_size for layer in layers}) == 1 and all(
+        layer.weight.shape == (rows, input_size)
+        and layer.weight_scale.shape == (rows, 1)
+        for layer in layers
     )
 
 
@@ -820,10 +829,10 @@ class QwenImage21Attention(nn.Module):
         the single [3C, C] GEMM is bit-exact against the three [C, C] ones while
         skipping two redundant activation quantisations per block. K/V stay plain
         views here: ``_pack_kv_cuda`` allocates its prefix-padded buffers itself,
-        exactly as it does on the unfused path. The first call still compares
-        every slice against the module forwards.
+        exactly as it does on the unfused path. Every distinct GEMM signature
+        compares its outputs against the module forwards before being reused.
         """
-        # Storage-identity checks and the one-shot verification cannot be traced;
+        # Storage-identity checks and first-sight verification cannot be traced;
         # a compiled graph keeps the plain projections instead of breaking here.
         if torch.compiler.is_compiling():
             return None
@@ -833,7 +842,6 @@ class QwenImage21Attention(nn.Module):
             and x.shape[0] == 1
             and len(layouts) == 1
             and get_sp_world_size() == 1
-            and _QKV_PACK_CONVROT_INT8_FUSION.can_attempt_once()
         ):
             return None
         from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
@@ -843,25 +851,46 @@ class QwenImage21Attention(nn.Module):
         weight, scale = packed
         seq = x.shape[1]
         rows = weight.shape[0] // 3
+        group_size = self.to_q.quant_method.group_size
+        # The packed N=3C GEMM can select a different tile schedule from the
+        # separate N=C calls, so verify every distinct GEMM shape. In particular,
+        # M changes with resolution and prefix-free target token count.
+        signature = (
+            tuple(x.shape),
+            x.dtype,
+            x.device,
+            tuple(weight.shape),
+            tuple(scale.shape),
+            weight.dtype,
+            scale.dtype,
+            group_size,
+            rows,
+        )
+        if not _QKV_PACK_CONVROT_INT8_FUSION.can_attempt(signature):
+            return None
         # Judge the row split on the per-projection width, so the packed call
         # issues exactly the split the separate calls would have.
         projected = int8_linear(
             x.view(seq, x.shape[-1]),
             weight,
             scale,
-            self.to_q.quant_method.group_size,
+            group_size,
             split_out_features=rows,
         )
         q = projected[:, :rows].view(1, seq, self.heads, self.head_dim)
         k = projected[:, rows : 2 * rows].view(1, seq, self.heads, self.head_dim)
         v = projected[:, 2 * rows :].view(1, seq, self.heads, self.head_dim)
-        if not _QKV_PACK_CONVROT_INT8_FUSION.verified:
+        if not _QKV_PACK_CONVROT_INT8_FUSION.is_verified(signature):
             reference = tuple(
                 layer(x)[0].unflatten(-1, (self.heads, self.head_dim))
                 for layer in (self.to_q, self.to_k, self.to_v)
             )
             accepted = _QKV_PACK_CONVROT_INT8_FUSION.accept_or_fallback(
-                (q, k, v), reference, equal=tensors_equal, logger=logger
+                (q, k, v),
+                reference,
+                sig=signature,
+                equal=tensors_equal,
+                logger=logger,
             )
             if accepted is reference:
                 return None

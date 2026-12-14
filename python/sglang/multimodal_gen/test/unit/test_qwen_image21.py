@@ -55,6 +55,7 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
     QwenImage21TransformerBlock,
     build_layout,
     can_pack_convrot_int8_projection,
+    can_pack_convrot_int8_qkv,
     consecutive_slices_view,
     share_slices,
 )
@@ -1149,6 +1150,29 @@ def test_can_pack_convrot_int8_projection_requires_the_convrot_int8_method():
     )
 
 
+def test_convrot_int8_qkv_pack_requires_equal_shapes_without_mutating_inputs():
+    def layer(rows):
+        return SimpleNamespace(
+            weight=torch.empty(rows, 4, dtype=torch.int8),
+            weight_scale=torch.empty(rows, 1, dtype=torch.float32),
+            quant_method=SimpleNamespace(group_size=256),
+        )
+
+    q, k, v = layer(8), layer(6), layer(8)
+    originals = [
+        (layer.weight.clone(), layer.weight_scale.clone()) for layer in (q, k, v)
+    ]
+    with patch(
+        "sglang.multimodal_gen.runtime.models.dits.qwen_image21.can_pack_convrot_int8_projection",
+        return_value=True,
+    ):
+        assert not can_pack_convrot_int8_qkv((q, k, v))
+        assert can_pack_convrot_int8_qkv((q, layer(8), v))
+    for layer, (weight, scale) in zip((q, k, v), originals):
+        assert torch.equal(layer.weight, weight)
+        assert torch.equal(layer.weight_scale, scale)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_consecutive_slices_view_requires_shared_consecutive_storage():
     base = torch.arange(18.0, device="cuda").reshape(6, 3)
@@ -1165,6 +1189,60 @@ def test_packed_qkv_projection_convrot_int8_is_skipped_under_compile():
     method = QwenImage21Attention._project_qkv_packed_convrot_int8
     with patch.object(torch.compiler, "is_compiling", return_value=True):
         assert method(object(), None, [], []) is None
+
+
+def test_convrot_int8_qkv_verifies_each_gemm_signature_once():
+    from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+
+    reference_calls = 0
+
+    def projection(x):
+        nonlocal reference_calls
+        reference_calls += 1
+        return (x,)
+
+    layers = []
+    for _ in range(3):
+        layer = Mock(side_effect=projection)
+        layer.quant_method.group_size = 256
+        layers.append(layer)
+    self = SimpleNamespace(
+        heads=2,
+        head_dim=2,
+        to_q=layers[0],
+        to_k=layers[1],
+        to_v=layers[2],
+    )
+    weight = torch.empty(12, 4, dtype=torch.int8)
+    scale = torch.empty(12, 1, dtype=torch.float32)
+    self.packed_convrot_int8_qkv_weight = Mock(return_value=(weight, scale))
+    gate = BitExactFusionGate("test", per_signature=True)
+    method = QwenImage21Attention._project_qkv_packed_convrot_int8
+
+    def packed_linear(x, packed_weight, packed_scale, group_size, **kwargs):
+        return torch.cat((x, x, x), dim=-1)
+
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.qwen_image21._QKV_PACK_CONVROT_INT8_FUSION",
+            gate,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.qwen_image21.get_sp_world_size",
+            return_value=1,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen.int8_linear",
+            side_effect=packed_linear,
+        ) as packed_call,
+    ):
+        for seq in (2, 3, 2):
+            x = torch.randn(1, seq, 4)
+            assert method(self, x, [object()], None) is not None
+        assert packed_call.call_count == 3
+        # Two distinct sequence lengths are checked independently; the revisit
+        # of seq=2 reuses its verified signature and adds no reference calls.
+        assert reference_calls == 6
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
