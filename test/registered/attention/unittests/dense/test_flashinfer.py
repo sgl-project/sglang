@@ -1,12 +1,18 @@
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
+    build_dense_attention_fixture,
     make_dense_cases,
     run_dense_attention_case,
 )
@@ -26,8 +32,8 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=18, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=33, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(
@@ -280,6 +286,131 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
             prefix_lens=(4, 7),
         ),
     )
+
+    def _flashinfer_fixture(self, *, is_dllm=True, decode_graphs=True):
+        case = DenseAttentionCase(
+            name="diffusion_graph_replan",
+            backend="flashinfer",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=1,
+            prefix_lens=(0, 0, 0, 0),
+            extend_lens=(32, 32, 32, 32),
+        )
+        dllm_config = SimpleNamespace(block_size=32) if is_dllm else None
+        with patch.object(DllmConfig, "from_server_args", return_value=dllm_config):
+            return build_dense_attention_fixture(
+                self,
+                case,
+                head_dim=128,
+                hidden_size=256,
+                max_context_len=128,
+                dtype=torch.bfloat16,
+                disable_cuda_graph=not decode_graphs,
+            )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+        "Blackwell ragged prefill backend selection",
+    )
+    def test_eager_prefill_keeps_cutlass_with_diffusion_graphs(self):
+        for is_dllm, decode_graphs in ((False, True), (True, False), (True, True)):
+            with self.subTest(is_dllm=is_dllm, decode_graphs=decode_graphs):
+                fixture = self._flashinfer_fixture(
+                    is_dllm=is_dllm, decode_graphs=decode_graphs
+                )
+                self.assertEqual(
+                    fixture.backend.prefill_wrappers_ragged[0]._backend, "cutlass"
+                )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+        "Blackwell ragged prefill backend selection",
+    )
+    def test_dllm_ragged_graphs_survive_replanning_batch_sizes(self):
+        fixture = self._flashinfer_fixture()
+        backend = fixture.backend
+        backend.init_cuda_graph_state(4, 128)
+        layer = fixture.actual_module.attn
+        layer.attn_type = AttentionType.ENCODER_ONLY
+        torch.manual_seed(2026)
+        q = torch.randn(128, 4, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(128, 2, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        reference = []
+        for start in range(0, 128, 32):
+            queries = q[start : start + 32].transpose(0, 1).float()
+            keys = (
+                k[start : start + 32]
+                .transpose(0, 1)
+                .float()
+                .repeat_interleave(2, dim=0)
+            )
+            values = (
+                v[start : start + 32]
+                .transpose(0, 1)
+                .float()
+                .repeat_interleave(2, dim=0)
+            )
+            scores = queries @ keys.transpose(-1, -2) / 128**0.5
+            reference.append((scores.softmax(-1) @ values).transpose(0, 1))
+        reference = torch.cat(reference)
+        graphs, outputs = {}, {}
+
+        def plan(batch_size):
+            eager_batch = fixture.forward_batch
+            backend.init_forward_metadata(eager_batch)
+            tokens = batch_size * 32
+            batch = replace(
+                eager_batch,
+                forward_mode=ForwardMode.DLLM_EXTEND,
+                batch_size=batch_size,
+                input_ids=eager_batch.input_ids[:tokens],
+                positions=eager_batch.positions[:tokens],
+                out_cache_loc=eager_batch.out_cache_loc[:tokens],
+                req_pool_indices=eager_batch.req_pool_indices[:batch_size],
+                seq_lens=eager_batch.seq_lens[:batch_size],
+                seq_lens_cpu=eager_batch.seq_lens_cpu[:batch_size],
+                seq_lens_sum=tokens,
+                extend_prefix_lens=eager_batch.extend_prefix_lens[:batch_size],
+                extend_prefix_lens_cpu=eager_batch.extend_prefix_lens_cpu[:batch_size],
+                extend_seq_lens=eager_batch.extend_seq_lens[:batch_size],
+                extend_seq_lens_cpu=eager_batch.extend_seq_lens_cpu[:batch_size],
+                extend_num_tokens=tokens,
+            )
+            fixture.runner.runner_ids.bind_own_plan(batch)
+            backend.init_forward_metadata_out_graph(
+                batch, in_capture=batch_size not in graphs
+            )
+            return batch
+
+        def forward(batch):
+            tokens = batch.batch_size * 32
+            return backend.forward_extend(
+                q[:tokens], k[:tokens], v[:tokens], layer, batch, save_kv_cache=False
+            ).view(tokens, 4, 128)
+
+        for batch_size in (4, 2, 1):
+            batch = plan(batch_size)
+            for _ in range(3):
+                forward(batch)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs[batch_size] = forward(batch)
+            graphs[batch_size] = graph
+        for batch_size in (4, 1, 2, 4):
+            with self.subTest(batch_size=batch_size):
+                plan(batch_size)
+                graphs[batch_size].replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    outputs[batch_size].float(),
+                    reference[: batch_size * 32],
+                    atol=0.02,
+                    rtol=0.02,
+                )
 
     def test_projected_dense_attention_cases(self):
         for case in self.CASES:
