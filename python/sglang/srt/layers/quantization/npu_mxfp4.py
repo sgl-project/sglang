@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.npu_mxfp4_utils import (
@@ -50,6 +54,15 @@ class Mxfp4W4A8Config(QuantizationConfig):
         return 0  # NPU bypasses CUDA capability checks
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        return QuantizationModeCapabilities(
+            supports_offline=False,
+            supports_online=True,
+        )
+
+    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
@@ -72,6 +85,21 @@ class Mxfp4W4A8Config(QuantizationConfig):
             ignored_layers=ignored_layers,
             packed_modules_mapping=packed_modules_mapping,
         )
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> Mxfp4W4A8Config:
+        if method != "mxfp_w4a8":
+            raise ValueError(
+                f"Mxfp4W4A8Config does not support online quantization method {method!r}."
+            )
+        return cls(packed_modules_mapping=packed_modules_mapping)
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

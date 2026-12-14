@@ -26,14 +26,18 @@ this class is not a real PyTorch quantization implementation.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
 
 
 class MlxQuantizationConfig(QuantizationConfig):
@@ -51,6 +55,13 @@ class MlxQuantizationConfig(QuantizationConfig):
         "reached this error, SGLANG_USE_MLX=1 is likely not set."
     )
 
+    def __init__(self, preset: Optional[str] = None) -> None:
+        super().__init__()
+        self.preset = preset
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
     @classmethod
     def get_name(cls) -> str:
         return "mlx"
@@ -65,12 +76,39 @@ class MlxQuantizationConfig(QuantizationConfig):
         return 0
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        return QuantizationModeCapabilities(
+            supports_offline=True,
+            supports_online=True,
+        )
+
+    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> MlxQuantizationConfig:
         raise NotImplementedError(cls._ERR)
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> MlxQuantizationConfig:
+        if method not in ("mlx_q4", "mlx_q8"):
+            raise ValueError(
+                f"MlxQuantizationConfig does not support online quantization method {method!r}."
+            )
+        cfg = cls(preset=method)
+        if packed_modules_mapping:
+            cfg.update_packed_modules_mapping(packed_modules_mapping)
+        return cfg
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:

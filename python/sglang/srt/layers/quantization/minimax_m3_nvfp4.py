@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.quantization.base_config import QuantizationModeCapabilities
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsFusedMoEMethod,
 )
@@ -87,6 +88,28 @@ class MiniMaxM3Nvfp4Config(Fp8Config):
     @classmethod
     def get_name(cls) -> str:
         return "minimax_m3_nvfp4"
+
+    @classmethod
+    def get_mode_capabilities(
+        cls, method: str | None = None
+    ) -> QuantizationModeCapabilities:
+        return QuantizationModeCapabilities(
+            supports_offline=True,
+            supports_online=False,
+        )
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Any = None,
+        packed_modules_mapping: dict[str, list[str]] | None = None,
+        source_quant_config: dict[str, Any] | None = None,
+    ) -> MiniMaxM3Nvfp4Config:
+        raise NotImplementedError(
+            f"{cls.__name__} does not support online weight quantization for method {method!r}."
+        )
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> MiniMaxM3Nvfp4Config:
