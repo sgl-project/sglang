@@ -874,7 +874,7 @@ class AnthropicServing:
             # The backend has no adaptive throttle, so ``adaptive`` runs as ``enabled``.
             enabled = anthropic_request.thinking.type != "disabled"
             display = anthropic_request.thinking.display
-            if display in ("omitted", "updates"):
+            if display in ("omitted", "updates", "highlights"):
                 logger.warning(
                     "Anthropic thinking.display=%r is accepted for "
                     "SDK compatibility but reasoning text will still be "

@@ -530,9 +530,12 @@ impl Anthropic<'_> {
                     )));
                 }
             };
-            if thinking.display.as_deref() == Some("omitted") {
+            if let Some(display @ ("omitted" | "updates" | "highlights")) =
+                thinking.display.as_deref()
+            {
                 tracing::warn!(
-                    "Anthropic thinking.display='omitted' is accepted but reasoning text is still emitted"
+                    display,
+                    "Anthropic thinking.display is accepted but reasoning text is still emitted"
                 );
             }
             if self.server_args.reasoning_parser.is_none() {
