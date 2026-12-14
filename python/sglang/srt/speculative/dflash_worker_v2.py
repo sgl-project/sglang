@@ -1342,9 +1342,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
             if self._draft_sampler is None and self._draft_lm_head_dtype is not None:
-                lm_head = unwrap_lora_layer(
-                    self._target_worker.model_runner.model.lm_head
-                )
+                lm_head = self._sampling_lm_head
                 if self.selector is not None:
                     if self._fused_select is not None:
                         if self._target_tp_rank == 0:

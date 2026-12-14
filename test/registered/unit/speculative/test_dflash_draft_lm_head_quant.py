@@ -320,13 +320,14 @@ def test_worker_maybe_build_draft_sampler_wiring():
         worker.lilicorr = lilicorr
         worker.corrector = None
         worker._is_domino = False
-        worker._runtime = None
+        worker._megakernel_dflash_runtime = None
         worker._selector_sampling_enabled = False
         worker._lilicorr_sampling_enabled = False
         worker._acceptance_estimator = None
         worker._fused_select = None
         worker._draft_lm_head_dtype = dtype
         worker._lilicorr_lm_head_cache = None
+        worker._sampling_lm_head = lm_head
         worker.draft_model = SimpleNamespace(lm_head=None, draft_lm_head_cache=None)
         worker.draft_model_runner = SimpleNamespace(
             sampling_params_pool=SimpleNamespace(table=object())
@@ -426,7 +427,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
     # 2c. Selector with a bound runtime draft sampler skips preparation and warns.
     runtime_sampler = object()
     runtime_worker = make_worker(selector=object(), dtype="fp8")
-    runtime_worker._runtime = SimpleNamespace(
+    runtime_worker._megakernel_dflash_runtime = SimpleNamespace(
         draft_sampler=mock.Mock(return_value=runtime_sampler)
     )
     with (
