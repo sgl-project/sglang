@@ -17,7 +17,7 @@ from sglang.kernels.ops.diffusion import (
 )
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
-from sglang.multimodal_gen.runtime.layers.layernorm import RMSNormNoWeight
+from sglang.multimodal_gen.runtime.layers.layernorm import BoundRMSNormNoWeight
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -96,26 +96,16 @@ _ROCM_QK_RMS_NORM = BitExactFusionGate(
 def _vit_norm_input(module, hidden_states):
     if envs.MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM:
         return hidden_states.float()
-    weight = module.weight
+    weight = getattr(module, "weight", None)
     return hidden_states.to(weight.dtype if weight is not None else hidden_states.dtype)
 
 
-class _NpuQKRMSNorm(RMSNormNoWeight):
-    def __init__(self, eps):
-        super().__init__()
-        self.eps = eps
-        self.register_parameter("weight", None)
-
-
 def _apply_qk_norm(module, hidden_states):
-    if isinstance(module, _NpuQKRMSNorm):
+    if isinstance(module, BoundRMSNormNoWeight):
         value = _vit_norm_input(module, hidden_states)
-        eps = module.eps
-        if eps is None:
-            eps = torch.finfo(value.dtype).eps
         shape = value.shape
         value = value.reshape(shape[0], -1, shape[-1]).contiguous()
-        return module(value, eps=eps).reshape(shape).to(hidden_states.dtype)
+        return module(value).reshape(shape).to(hidden_states.dtype)
     if (
         envs.MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM
         and isinstance(module, (nn.LayerNorm, nn.RMSNorm))
@@ -229,8 +219,8 @@ class Attention(nn.Module):
             )
         elif qk_norm_type == "rms_norm":
             if current_platform.is_npu() and not qk_norm_affine:
-                self.norm_q = _NpuQKRMSNorm(eps)
-                self.norm_k = _NpuQKRMSNorm(eps)
+                self.norm_q = BoundRMSNormNoWeight(eps)
+                self.norm_k = BoundRMSNormNoWeight(eps)
             else:
                 self.norm_q = nn.RMSNorm(
                     dim_head, eps=eps, elementwise_affine=qk_norm_affine
