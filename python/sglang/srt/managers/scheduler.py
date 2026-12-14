@@ -6187,6 +6187,22 @@ class Scheduler(
         batch: ScheduleBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.modules import engram_ssd
+
+            if engram_ssd.has_ssd_session():
+                with engram_ssd.ssd_error_scope() as checks:
+                    result = self._run_batch(batch, pp_proxy_tensors)
+                if checks:
+                    result.ssd_error_checks = (result.ssd_error_checks or []) + checks
+                return result
+        return self._run_batch(batch, pp_proxy_tensors)
+
+    def _run_batch(
+        self,
+        batch: ScheduleBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         launch = self._on_step_launch(batch)
 
@@ -6651,6 +6667,11 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        # Validate this batch before any output is published; the next forward
+        # may already be in flight, so only wait for this batch's status event.
+        if _is_npu and result.ssd_error_checks:
+            for check in result.ssd_error_checks:
+                check.check()
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.

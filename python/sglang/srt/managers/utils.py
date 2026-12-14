@@ -228,6 +228,8 @@ class GenerationBatchResult:
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
 
+    ssd_error_checks: Optional[List[Any]] = None
+
     @property
     def has_sampled_token_ids(self) -> bool:
         """True when this iter produced next tokens (sampled, or a beam placeholder);
@@ -593,6 +595,8 @@ class EmbeddingBatchResult:
     fpm_timing: Optional[FpmTiming] = None
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
+
+    ssd_error_checks: Optional[List[Any]] = None
 
     @torch.profiler.record_function("copy_embedding_to_cpu")
     def copy_to_cpu(self):
