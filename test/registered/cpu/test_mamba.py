@@ -889,9 +889,9 @@ def test_causal_conv1d_update_cpu_verify(use_tree):
     batch, dim, seqlen, width = 2, 128, 4, 4
     num_slots = 6
     x = torch.randn(batch, seqlen, dim, dtype=torch.bfloat16).transpose(1, 2)
-    conv_states = torch.randn(num_slots, width - 1, dim, dtype=torch.bfloat16).transpose(
-        -1, -2
-    )
+    conv_states = torch.randn(
+        num_slots, width - 1, dim, dtype=torch.bfloat16
+    ).transpose(-1, -2)
     weight = torch.randn(dim, width, dtype=torch.bfloat16)
     packed_weight = torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight)
     bias = torch.randn(dim, dtype=torch.bfloat16)

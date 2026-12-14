@@ -767,9 +767,8 @@ void causal_conv1d_update_verify_kernel_impl(
                 tap = hist[state_len + cur];
               }
               if (save_intermediate && (width - 2 - j) >= 0) {
-                intermediate_conv_window
-                    [inter_idx * iw_s0 + t * iw_s1 + d * iw_s2 + (width - 2 - j) * iw_s3] =
-                        static_cast<scalar_t>(tap);
+                intermediate_conv_window[inter_idx * iw_s0 + t * iw_s1 + d * iw_s2 + (width - 2 - j) * iw_s3] =
+                    static_cast<scalar_t>(tap);
               }
               acc += tap * w_local[width - 1 - j];
               if (cur > 0) {
@@ -844,8 +843,7 @@ at::Tensor causal_conv1d_update_cpu(
   CHECK_EQ(conv_states.size(1), dim);
   CHECK_EQ(conv_states.size(2), width - 1);
 
-  const bool is_verify_or_3d =
-      x.dim() == 3 || intermediate_conv_window.has_value() || retrieve_next_token.has_value();
+  const bool is_verify_or_3d = x.dim() == 3 || intermediate_conv_window.has_value() || retrieve_next_token.has_value();
 
   if (!is_verify_or_3d) {
     CHECK_CONTIGUOUS(x);
