@@ -382,11 +382,11 @@ class Wire:
         self.q = {(a, b): queue.Queue() for a in range(n) for b in range(n)}
 
     def of(self, me):
-        def swap(peer, out, n_in):
+        def swap(peer, out, n_in, into=None):
             self.q[me, peer].put(out.clone())
             got = self.q[peer, me].get(timeout=60)
             assert got.numel() == n_in
-            return got
+            return got if into is None else into.copy_(got)
 
         return swap
 
@@ -635,8 +635,8 @@ class Reshard(unittest.TestCase):
 
     def test_one_rank_failing_stops_every_rank_at_the_same_layer_and_nobody_waits(self):
         """Rank 5 cannot gather its bytes for rank 2 in the second layer. It still takes its turns (its peers get
-        zeros), every rank learns at the end of that layer that it does not count, and all stop having moved the
-        first layer only: what an abort then moves back is the same on every rank."""
+        bytes of the size they expect), every rank learns at the end of that layer that it does not count, and all
+        stop having moved the first layer only: what an abort then moves back is the same on every rank."""
         slots, real, calls = self.slots("decode"), m2n.pack, []
 
         def pack(src, dst, me, peer, mem):
@@ -661,6 +661,50 @@ class Reshard(unittest.TestCase):
             self.go(slots, "prefill", "decode", list(reversed(done[0])))[1], {}
         )
         self.check(slots, "decode")
+
+    def test_a_rank_with_no_memory_for_what_it_takes_keeps_its_turns_too(self):
+        """Rank 5 has no memory for what rank 2 sends it in the second layer: the exchange itself fails there, before
+        anything is sent. It takes the bytes into the free slot instead (the layer does not count), so rank 2 is not
+        left waiting, and every rank stops as when the gathering fails."""
+        slots, real, calls = self.slots("decode"), Wire.of, []
+
+        def of(wire, me):
+            swap = real(wire, me)
+
+            def short(peer, out, n_in, into=None):
+                if me == 5 and peer == 2 and into is None:
+                    calls.append(1)
+                    if len(calls) == 2:
+                        raise torch.OutOfMemoryError("no room for what it takes")
+                return swap(peer, out, n_in, into)
+
+            return short
+
+        Wire.of = of
+        try:
+            done, errors = self.go(
+                slots, "decode", "prefill", list(range(LAYERS - 1, -1, -1))
+            )
+        finally:
+            Wire.of = real
+        self.assertEqual(sorted(errors), list(range(N)))
+        self.assertIn("this rank", str(errors[5]))
+        self.assertIn("another rank", str(errors[2]))
+        self.assertTrue(all(d == [LAYERS - 1] for d in done))
+        self.assertEqual(
+            self.go(slots, "prefill", "decode", list(reversed(done[0])))[1], {}
+        )
+        self.check(slots, "decode")
+
+    def test_an_exchange_that_breaks_does_not_leave_move(self):
+        """Whatever the exchange raises, this rank's part of the layer ends with an answer for the vote."""
+
+        def broken(peer, out, n_in, into=None):
+            raise RuntimeError("the link is down")
+
+        a, b = parts("decode")[0], parts("prefill")[0]
+        slots = self.slots("decode")[0]
+        self.assertFalse(m2n.move(a, b, 0, N, slots[0], slots[1], broken))
 
     def test_most_of_a_rank_changes_hands(self):
         src, dst = parts("prefill")[0], parts("decode")[0]
@@ -727,10 +771,13 @@ class State(unittest.TestCase):
     def test_checksums_live_in_files(self):
         with tempfile.TemporaryDirectory() as d:
             store = shape.make_store(f"m2n:{d}/sums")
-            self.assertTrue(store.in_place and not store.has(["w/v/decode-abc/r0/sum"]))
-            store.write_sum("w/v/decode-abc/r0/sum", "f00d", None)
+            self.assertFalse(store.has(["w/v/decode-abc/r0/sum"]))
+            store.write_sum("w/v/decode-abc/r0/sum", "f00d")
             self.assertTrue(store.has(["w/v/decode-abc/r0/sum"]))
-            self.assertEqual(store.read_sum("w/v/decode-abc/r0/sum", None), "f00d")
+            self.assertEqual(store.read_sum("w/v/decode-abc/r0/sum"), "f00d")
+            for elsewhere in ("umbp:unix:/w.sock", "m2n:", d):
+                with self.assertRaises(ValueError):  # nothing but a directory
+                    shape.make_store(elsewhere)
 
     def test_an_engine_whose_bytes_differ_from_the_known_ones_says_so_at_launch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -775,6 +822,11 @@ class Group(unittest.TestCase):
                 "out3 = torch.zeros(16 * 8 // n, dtype=torch.uint8)\n"
                 "assert t.m2n.move(ep, tp, rank, n, mine, out3, t.m2n.swap(None, list(range(n)), host_group=dist.group.WORLD, host_only=True))\n"
                 "assert torch.equal(out3, out), rank\n"
+                # a rank that cannot gather keeps its turns with no buffer of its own: nobody waits for it
+                "def no_room(*a):\n    raise MemoryError('no room to gather')\n"
+                "if rank == 1: t.m2n.pack = no_room\n"
+                "out4 = torch.zeros(16 * 8 // n, dtype=torch.uint8)\n"
+                "assert t.m2n.move(ep, tp, rank, n, mine.clone(), out4, t.m2n.swap(dist.group.WORLD, list(range(n)))) == (rank != 1)\n"
                 "said = torch.tensor([1 if rank != 2 else 0]); dist.all_reduce(said, op=dist.ReduceOp.MIN)\n"  # State.agree's vote
                 "assert said.item() == 0\n"
                 "print('ok', rank)\n"

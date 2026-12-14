@@ -8,33 +8,31 @@ A *face* is everything of one role's shape that is read at construction: the MoE
 the all-to-all backend, and each decoder layer's MoE module. Both faces are built once, before the event loop starts
 (``install``). Only one shape's bytes are resident. A rank's MoE memory is one slot per layer and one spare: the
 decode face's tensors of layer i are views of slot i, the prefill face's of slot i + 1, at addresses that never
-change (what a captured graph recorded stays true). At a switch the other shape's bytes come from one of two places:
-    m2n   the ranks of the engine reshard what they hold among themselves, in GPU memory (m2n.py): layer by layer
-          into the free slot. No copy of the weights exists anywhere else.
-    pool  the other shape's bytes are in a weight pool (a mori UMBP service that holds nothing else) and overwrite
-          the face's slots.
+change (what a captured graph recorded stays true). At a switch the ranks of the engine reshard what they hold
+among themselves, in GPU memory (m2n.py): layer by layer into the free slot. No copy of the weights exists anywhere
+else.
 
 A switch is driven by the tokenizer process over every DP rank (``drive``), in phases, so that all ranks go or none:
-    prepare  every rank: idle, both faces installed, the other shape's checksum (and with a pool its bytes) is known
+    prepare  every rank: idle, both faces installed, the other shape's checksum is known
     stage    every rank: bring the other shape's bytes into its slots, check the checksum. The role is not touched.
     commit   (all staged) every rank: tear the old role's queues and transfer down, activate the other face, build the
              new role's. As in role_switch.py, a failure here leaves the instance unhealthy.
     abort    (a stage failed) every rank that began: bring the old shape's bytes back, check them. Same role as before.
+Only some ranks of an engine answer the tokenizer, so its ranks vote when a phase starts and when a stage ends
+(``State.agree``): whichever reply is heard stands for all of them. From a stage to its commit or abort the engine
+holds the generation inputs it receives (``admit``).
 
 Environment:
     SGLANG_PD_ROLE_SWITCH_SHAPES   JSON, the launch arguments in which the two roles differ, e.g.
         {"prefill": {"ep_size": 8, "moe_a2a_backend": "megamoe", "moe_dense_tp_size": 1},
          "decode":  {"ep_size": 1, "moe_a2a_backend": "none",    "moe_dense_tp_size": null}}
-    SGLANG_PD_ROLE_SWITCH_WEIGHTS  where the other shape's bytes come from:
-        "m2n:<directory>"  resharded in place; the directory (one every engine sees) keeps each shape's checksum per
-            rank, written by an engine launched in that shape
-        "umbp:<standalone server address>"  the weight pool
-    SGLANG_PD_ROLE_SWITCH_M2N_LINK=host  with "m2n:": the ranks exchange over host memory from the start (m2n.swap
+    SGLANG_PD_ROLE_SWITCH_WEIGHTS  "m2n:<directory>": the directory (one every engine sees) keeps each shape's
+        checksum per rank, written by an engine launched in that shape
+    SGLANG_PD_ROLE_SWITCH_M2N_LINK=host  the ranks exchange over host memory from the start (m2n.swap
         falls back to it by itself when the device group cannot exchange point to point)
     SGLANG_PD_ROLE_SWITCH_WEIGHTS_UNCHECKED=1  no checksum comparison (no engine was ever launched in the other
         shape, so nobody wrote its checksum)
-    SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION  goes into the pool keys; a new content needs a new version (UMBP never
-        overwrites a key)
+    SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION  goes into the checksums' keys; a new content needs a new version
 """
 
 from __future__ import annotations
@@ -42,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -62,6 +61,7 @@ LEAVES = ("ep_size", "moe_a2a_backend", "moe_dense_tp_size")
 ALIGN = 4096
 SAME = "already in target role"
 _STATE: Dict[str, Any] = {}
+_SEQ = itertools.count(1)  # numbers the requests of ``drive``
 
 
 def enabled() -> bool:
@@ -131,12 +131,10 @@ def merge_steps(results) -> Dict[str, float]:
     return out
 
 
-# ------------------------------------------------------------------------- where the other shape's bytes come from
+# ------------------------------------------------------------------------------------ where the checksums are kept
 class SumFiles:
     """In-place resharding (m2n.py). Nothing holds a copy of the weights; what is kept is each shape's checksum per
     rank, as an engine launched in that shape computed it, one small file each in a directory every engine sees."""
-
-    in_place = True
 
     def __init__(self, directory: str):
         self.directory = directory
@@ -144,17 +142,14 @@ class SumFiles:
     def _path(self, key: str) -> str:
         return os.path.join(self.directory, key.replace("/", "_"))
 
-    def register(self, ptr: int, nbytes: int) -> None:
-        pass
-
     def has(self, keys: List[str]) -> bool:
         return all(os.path.exists(self._path(k)) for k in keys)
 
-    def read_sum(self, key: str, buf) -> str:
+    def read_sum(self, key: str) -> str:
         with open(self._path(key)) as f:
             return f.read().strip()
 
-    def write_sum(self, key: str, digest: str, buf) -> None:
+    def write_sum(self, key: str, digest: str) -> None:
         os.makedirs(self.directory, exist_ok=True)
         tmp = f"{self._path(key)}.{os.getpid()}"
         with open(tmp, "w") as f:
@@ -164,68 +159,12 @@ class SumFiles:
         )  # every engine launched in this shape writes the same text
 
 
-class UmbpStore:
-    """A standalone mori UMBP service that holds weights and nothing else, so that nothing there is ever evicted:
-    its capacity is set above both shapes' bytes and KV never enters it. Objects are whole layers of one rank (about
-    1.6 GB on V4 Pro): far below UMBP's limits, and a put that takes longer than its fixed 30 s pending time would have
-    its pages taken back. The server copies host -> GPU itself into the regions this process
-    registered (hipIpc), so there is no hop through this process's host memory."""
-
-    in_place = False
-
-    def __init__(self, address: str):
-        from mori.umbp import UMBPClient, UMBPConfig, UMBPStandaloneProcessConfig
-
-        cfg, standalone = UMBPConfig(), UMBPStandaloneProcessConfig()
-        standalone.address = address
-        cfg.standalone_process = standalone
-        self.client = UMBPClient(cfg)
-
-    def register(self, ptr: int, nbytes: int) -> None:
-        if not self.client.register_memory(ptr, nbytes):
-            raise RuntimeError(f"UMBP refused to register 0x{ptr:x} + {nbytes}")
-
-    def has(self, keys: List[str]) -> bool:
-        return all(self.client.batch_exists(keys))
-
-    def put(self, items: List[Tuple[str, int, int]]) -> None:
-        # one object a call: a put's pages are taken back 30 s after they were handed out, copied or not
-        for key, ptr, size in items:
-            if not self.client.put_from_ptr(key, ptr, size):
-                raise RuntimeError(f"UMBP put failed for {key} ({size} bytes)")
-
-    def get(self, items: List[Tuple[str, int, int]]) -> None:
-        keys, ptrs, sizes = (list(x) for x in zip(*items))
-        done = self.client.batch_get_into_ptr(keys, ptrs, sizes)
-        if not all(done):
-            # the destination may hold part of an object now: the caller must not serve from it
-            raise RuntimeError(
-                f"UMBP get failed for {[k for k, ok in zip(keys, done) if not ok][:3]}"
-            )
-
-    def read_sum(self, key: str, buf) -> str:
-        self.get([(key, int(buf.data_ptr()), 64)])
-        return bytes(buf.cpu().tolist()).decode().strip()
-
-    def write_sum(self, key: str, digest: str, buf) -> None:
-        import torch
-
-        buf.copy_(
-            torch.frombuffer(bytearray(digest.encode().ljust(64)), dtype=torch.uint8)
-        )
-        self.put([(key, int(buf.data_ptr()), 64)])
-
-
 def make_store(spec: Optional[str] = None):
     spec = spec if spec is not None else envs.SGLANG_PD_ROLE_SWITCH_WEIGHTS.get()
     kind, _, rest = spec.partition(":")
-    if kind == "umbp" and rest:
-        return UmbpStore(rest)
     if kind == "m2n" and rest:
         return SumFiles(rest)
-    raise ValueError(
-        "SGLANG_PD_ROLE_SWITCH_WEIGHTS is 'm2n:<directory>' or 'umbp:<address>'"
-    )
+    raise ValueError("SGLANG_PD_ROLE_SWITCH_WEIGHTS is 'm2n:<directory>'")
 
 
 # ------------------------------------------------------------------------------------------------------------ faces
@@ -242,8 +181,8 @@ class Face:
         default_factory=list
     )  # per layer: the bytes of this face in a slot
     # Which tensor is where in each layer's bytes, hashed. It is part of the keys: an engine that would read another
-    # engine's bytes or checksum with another layout (another sglang, another quantization path) does not find
-    # them, and refuses.
+    # engine's checksum with another layout (another sglang, another quantization path) does not find it, and
+    # refuses.
     layout: Any = field(default_factory=hashlib.sha256)
     spans: List[List[Tuple[int, int]]] = field(
         default_factory=list
@@ -271,8 +210,11 @@ class State:
     ]  # uint8 GPU tensors, one per layer and one spare: the faces' MoE tensors are views of them
     tp_rank: int
     version: str
-    sumbuf: Any = None
     dirty: bool = False  # a stage began: the slots may hold the other shape's bytes, or part of them
+    staged: bool = False  # ... and ended well on every rank: the slots hold the other shape's bytes
+    held: List[Any] = field(
+        default_factory=list
+    )  # the generation inputs received while a stage is open
     # m2n: this rank's place among the n ranks that hold the MoE between them, how they reach each other, and the
     # layers a stage has moved so far (what an abort moves back)
     me: int = 0
@@ -289,20 +231,10 @@ class State:
     def slot(self, role: str, layer: int):
         return self.slots[layer + (role == UPPER)]
 
-    def items(self, role: str) -> List[Tuple[str, int, int]]:
-        return [
-            (
-                f"w/{self.version}/{self.faces[role].tag}/r{self.tp_rank}/L{i}",
-                int(self.slot(role, i).data_ptr()),
-                n,
-            )
-            for i, n in enumerate(self.faces[role].nbytes)
-        ]
-
     def sum_key(self, role: str) -> str:
         return f"w/{self.version}/{self.faces[role].tag}/r{self.tp_rank}/sum"
 
-    def checksum(self, role: str, tick=lambda: None) -> str:
+    def checksum(self, role: str) -> str:
         """Of the bytes resident now, read as that face's: its tensors' bytes, not the gaps between them."""
         if not self.checked:
             return "unchecked"
@@ -313,35 +245,32 @@ class State:
             slot = self.slot(role, i)
             for at, n in self.faces[role].spans[i]:
                 h.update(_hash_tensor(slot[at : at + n]).encode())
-            tick()
         return h.hexdigest()
 
     def expected(self, role: str) -> str:
         if not self.checked:
             return "unchecked"
-        return self.store.read_sum(self.sum_key(role), self.sumbuf)
+        return self.store.read_sum(self.sum_key(role))
 
     def bake(self, role: str) -> None:
-        """Make the resident bytes known as that face's, unless they are: with a pool the bytes go in, and in any case
-        the checksum, last, so that a face whose checksum is there is whole."""
-        if self.store.in_place and not self.checked:
+        """Make the resident bytes known as that face's, unless they are: their checksum is written."""
+        if not self.checked:
             return
         if self.store.has([self.sum_key(role)]):
             # Two engines launched in one shape must hold the same bytes, or a switch between them could never be
             # checked. Found now, not after 100 GB have been moved.
-            if self.checked and self.checksum(role) != self.expected(role):
+            if self.checksum(role) != self.expected(role):
                 raise RuntimeError(
                     f"role shape: this rank's {role} bytes differ from those of the engine that made the shape known "
                     f"(key {self.sum_key(role)}): another checkpoint under the same SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION, or bytes the loader leaves unset"
                 )
             return
-        if not self.store.in_place:
-            self.store.put(self.items(role))
-        self.store.write_sum(self.sum_key(role), self.checksum(role), self.sumbuf)
+        self.store.write_sum(self.sum_key(role), self.checksum(role))
 
     def agree(self, ok: bool) -> bool:
-        """m2n: whether every rank of the engine can start. A rank that started alone would wait for the others
-        forever, so each says what it found and all go by the worst answer."""
+        """Whether every rank of the engine says yes. A rank that resharded alone would wait for the others forever,
+        and only some ranks' replies reach the tokenizer, so each says what it found and all go by the worst
+        answer. Every rank calls this at the same points."""
         _settle(
             self.slots[0]
         )  # what this rank says is about bytes that have landed, not about work still queued
@@ -354,8 +283,8 @@ class State:
         dist.all_reduce(said, op=dist.ReduceOp.MIN, group=self.cpu_group)
         return bool(said.item())
 
-    def reshard(self, role: str, tick=lambda: None) -> None:
-        """m2n: the slots' bytes become that face's, moved between the ranks' GPUs. Toward the face not in force:
+    def reshard(self, role: str) -> None:
+        """The slots' bytes become that face's, moved between the ranks' GPUs (m2n.py). Toward the face not in force:
         every layer. Back to the face in force (a stage that failed, or was not committed): the layers that stage
         moved, last one first. Every rank runs this at the same time."""
         from sglang.srt.disaggregation import m2n
@@ -382,7 +311,6 @@ class State:
                 self.swap,
                 [],
                 self.agree,
-                tick=tick,
             )
         else:
             m2n.shift(
@@ -396,15 +324,10 @@ class State:
                 self.swap,
                 self.moved,
                 self.agree,
-                tick=tick,
             )
 
-    def overwrite(
-        self, role: str, step: str = "overwrite", tick=lambda: None
-    ) -> Dict[str, float]:
-        """That face's bytes into its slots (resharded in place, or from the pool), then the checksum.
-        -> seconds of each. tick: called between the layers of this: the scheduler's thread is here for seconds,
-        and the output of requests it handed to other engines must go on."""
+    def overwrite(self, role: str, step: str = "overwrite") -> Dict[str, float]:
+        """That face's bytes into its slots (resharded in place), then the checksum. -> seconds of each."""
         t0 = time.perf_counter()
         self.dirty = True
         gpu = self.slots[0].device if getattr(self.slots[0], "is_cuda", False) else None
@@ -413,10 +336,7 @@ class State:
 
             held = torch.cuda.memory_allocated(gpu)
             torch.cuda.reset_peak_memory_stats(gpu)
-        if self.store.in_place:
-            self.reshard(role, tick)
-        else:
-            self.store.get(self.items(role))
+        self.reshard(role)
         _settle(
             self.slots[0]
         )  # the copies are queued on the GPU: without this their time would be booked on the checksum
@@ -429,7 +349,7 @@ class State:
                 peak / 2**30,
             )
         t1 = time.perf_counter()
-        got, want = self.checksum(role, tick), self.expected(role)
+        got, want = self.checksum(role), self.expected(role)
         if got != want:
             raise RuntimeError(
                 f"checksum of the {role} shape after the overwrite: {got}, an engine launched in it says {want}"
@@ -439,17 +359,6 @@ class State:
 
 def _resident(t) -> bool:
     return t.is_cuda
-
-
-def _tick(scheduler):
-    """What a step that keeps the scheduler's thread for seconds calls between its parts: the output of requests
-    this engine handed to other engines (migrate.py) arrives through this thread, and their clients must not see
-    the switch as a silence."""
-    try:
-        from sglang.srt.disaggregation import migrate
-    except ImportError:
-        return lambda: None
-    return (lambda: migrate.pump(scheduler)) if migrate.enabled() else (lambda: None)
 
 
 def _settle(t) -> None:
@@ -727,12 +636,31 @@ def activate(scheduler, face) -> None:
 
 
 def _draft_runners(scheduler) -> List[Any]:
-    """The model runners of the draft model, if the engine decodes speculatively with one."""
+    """The model runners of the draft models, if the engine decodes speculatively with any."""
     worker = getattr(scheduler, "draft_worker", None)
-    r = getattr(worker, "draft_model_runner", None) or getattr(
-        worker, "draft_runner", None
-    )
-    return [r] if r is not None and getattr(r, "model", None) is not None else []
+    if worker is None:
+        return []
+    return [
+        r
+        for r in worker._draft_model_runners()
+        if getattr(r, "model", None) is not None
+    ]
+
+
+def _refuse_unsupported(layers, faces) -> None:
+    """Two shapes are kept where each face is rebuilt whole and its bytes only change place: ROCm."""
+    from sglang.srt.utils import is_hip
+
+    if any(hasattr(layer, "ffn_boundary") for layer in layers):
+        raise NotImplementedError(
+            "role shape: these decoder layers declare their MoE row transport once, for the all-to-all backend "
+            "they are built under (deepseek_v4_boundary.stages), and a switch does not declare it again"
+        )
+    if not is_hip() and any(face.a2a.is_megamoe() for face in faces.values()):
+        raise NotImplementedError(
+            "role shape: megamoe outside ROCm (DeepGEMM) recomputes the weight scales after loading and keeps a "
+            "second copy of them: bytes that are not the loaded ones cannot be resharded in place"
+        )
 
 
 def install(scheduler) -> None:
@@ -825,6 +753,7 @@ def _install(scheduler) -> None:
         raise NotImplementedError(
             "role shape: this model's decoder layers do not keep their MoE arguments"
         )
+    _refuse_unsupported(layers, faces)
     for r in runners[
         1:
     ]:  # a draft MoE left in one shape would be run in the other after a switch
@@ -849,6 +778,7 @@ def _install(scheduler) -> None:
     device = next(runner.model.parameters()).device
     wide = groups[max(groups)]  # the ranks that hold the MoE between them
     st.me, st.n = par.tp_rank % wide.world_size, wide.world_size
+    st.cpu_group = wide.cpu_group  # what the ranks vote over (State.agree)
 
     @contextlib.contextmanager
     def as_built(i, role):
@@ -871,10 +801,6 @@ def _install(scheduler) -> None:
         ):  # what the layer set on its MoE after building it
             if hasattr(layer.mlp.experts, name):
                 setattr(mlp.experts, name, getattr(layer.mlp.experts, name))
-        if (
-            type(layer).__name__ == "DeepseekV4CudaDecoderLayer"
-        ):  # its __init__ sets this after building
-            mlp.reduce_results = False
         return mlp
 
     def trace(
@@ -895,7 +821,6 @@ def _install(scheduler) -> None:
 
     def slot(nbytes):
         st.slots.append(torch.empty(nbytes, dtype=torch.uint8, device=device))
-        store.register(int(st.slots[-1].data_ptr()), nbytes)
 
     def bind(role, i, lay, module):
         owned, at, total, said = lay
@@ -949,9 +874,8 @@ def _install(scheduler) -> None:
                                 ),
                             )
                     said_home[i] = lay[home][3]
-                    if store.in_place:
-                        with as_built(i, other):
-                            traced[other][i] = trace(other, layer, lay[other][3])
+                    with as_built(i, other):
+                        traced[other][i] = trace(other, layer, lay[other][3])
                 slot(max(lay[LOWER][2], waiting[0][2] if waiting else 0))
                 if waiting:
                     bind(UPPER, i - 1, *waiting)
@@ -965,28 +889,26 @@ def _install(scheduler) -> None:
             torch.cuda.empty_cache()
     finally:
         par.override_permanently(**faces[home].stamp)
-    if store.in_place:
-        from sglang.srt.disaggregation import m2n
+    from sglang.srt.disaggregation import m2n
 
-        with set_default_torch_dtype(runner.model_config.dtype), torch.device(device):
-            for i in sorted(set(like)):
-                with as_built(i, home):
-                    traced[home][i] = trace(home, layers[i], said_home[i])
-                m2n.check(traced[home][i], traced[other][i])
-                m2n.check(traced[other][i], traced[home][i])
-        for role in (home, other):
-            faces[role].parts = [traced[role][i] for i in like]
-        if wide.rank_in_group != st.me:
-            raise NotImplementedError(
-                f"role shape: rank {par.tp_rank} is number {wide.rank_in_group} of its MoE group, not {st.me}"
-            )
-        st.swap = m2n.swap(
-            wide.device_group,
-            wide.ranks,
-            host_group=wide.cpu_group,
-            host_only=envs.SGLANG_PD_ROLE_SWITCH_M2N_LINK.get() == "host",
+    with set_default_torch_dtype(runner.model_config.dtype), torch.device(device):
+        for i in sorted(set(like)):
+            with as_built(i, home):
+                traced[home][i] = trace(home, layers[i], said_home[i])
+            m2n.check(traced[home][i], traced[other][i])
+            m2n.check(traced[other][i], traced[home][i])
+    for role in (home, other):
+        faces[role].parts = [traced[role][i] for i in like]
+    if wide.rank_in_group != st.me:
+        raise NotImplementedError(
+            f"role shape: rank {par.tp_rank} is number {wide.rank_in_group} of its MoE group, not {st.me}"
         )
-        st.cpu_group = wide.cpu_group
+    st.swap = m2n.swap(
+        wide.device_group,
+        wide.ranks,
+        host_group=wide.cpu_group,
+        host_only=envs.SGLANG_PD_ROLE_SWITCH_M2N_LINK.get() == "host",
+    )
     # Outside the MoE, main's layers and models keep the backend they were built under: each face gives them their
     # model's. Under the face in force they must hold it already, or the attribute is not what it is taken for.
     moe = {
@@ -1007,9 +929,6 @@ def _install(scheduler) -> None:
         raise NotImplementedError(
             f"role shape: {sorted(set(stale))} keep another all-to-all backend than their model was built with"
         )
-    if isinstance(store, UmbpStore):
-        st.sumbuf = torch.empty(64, dtype=torch.uint8, device=device)
-        store.register(int(st.sumbuf.data_ptr()), 64)
     st.bake(home)
     _STATE["st"] = st
 
@@ -1018,13 +937,12 @@ def _install(scheduler) -> None:
         return f"{faces[role].tag}: ep {faces[role].stamp['moe_ep_size']} tp {faces[role].stamp['moe_tp_size']} a2a {faces[role].a2a.value} local experts {e.num_local_experts} x {e.intermediate_size_per_partition}, {sum(faces[role].nbytes) / 2**30:.2f} GiB"
 
     logger.info(
-        "role shape: rank %d has both faces over %d layers in %.1f s; resident %s | not resident %s; its bytes come by %s",
+        "role shape: rank %d has both faces over %d layers in %.1f s; resident %s | not resident %s",
         par.tp_rank,
         len(layers),
         time.perf_counter() - t0,
         dims(home),
         dims(other),
-        type(store).__name__,
     )
 
 
@@ -1151,15 +1069,22 @@ def handle(scheduler, req):
             shape=st.active if st else old_role,
             steps=steps,
             rolled_back=rolled_back,
+            seq=getattr(req, "seq", None),
         )
 
     if phase == "abort":
-        # Back to the bytes of the shape in force. A rank that never began its stage has nothing to do.
-        if st is None or not st.dirty:
+        # Back to the bytes of the shape in force. Ranks that never began a stage have nothing to do.
+        healthy = not scheduler._pd_role_switch_unhealthy
+        if st is None or st.agree(healthy and not st.dirty):
             return out(True, "nothing staged", safe=True, rolled_back=True)
         try:
-            took = st.overwrite(st.active, step="rollback", tick=_tick(scheduler))
-            st.dirty = False
+            # Every rank rolls back or none does: one that went alone would wait for the others in the exchange.
+            if not st.agree(healthy and st.dirty):
+                raise RuntimeError(
+                    "the ranks of this engine are not all staged and healthy"
+                )
+            took = st.overwrite(st.active, step="rollback")
+            st.dirty = st.staged = False
             return out(
                 True,
                 "rolled back",
@@ -1195,13 +1120,22 @@ def handle(scheduler, req):
         if new_role == old_role and face == st.active:
             return out(True, SAME, safe=True)
         if phase == "commit":
-            return None
-        if st.dirty:
+            if not st.dirty:
+                return out(False, "commit without a stage", safe=True)
+            if not st.staged:
+                # whoever asks takes this engine for staged: it is not what it is taken for
+                scheduler._pd_role_switch_unhealthy = True
+                return out(
+                    False,
+                    "commit after a stage that failed; instance unhealthy, restart required",
+                )
+        elif st.dirty:
             return out(
                 False,
                 "an earlier switch was staged here and neither committed nor aborted; abort it or restart",
             )
-        if not scheduler.is_fully_idle() or _linker_busy(scheduler):
+        # at a commit too: an input that came in since the stage was held (``admit``) and must run in the old role
+        if not scheduler.is_fully_idle() or st.held or _linker_busy(scheduler):
             return out(
                 False,
                 "instance is not idle; drain all requests before switching",
@@ -1217,42 +1151,36 @@ def handle(scheduler, req):
                 "a retract pause holds requests; resume generation and drain them before switching",
                 safe=True,
             )
+        if phase == "commit":
+            return None
         no_room = (
             _no_decode_room(scheduler)
+            or rs._decode_graph_capture(scheduler, req, new_role)[1]
             if new_role == "decode" and old_role != "decode"
             else None
         )
         if no_room is not None:
             return out(False, no_room, safe=True)
-        if face == st.active or (st.store.in_place and not st.checked):
+        if face == st.active or not st.checked:
             return None  # nothing to reshard, or resharded without a checksum to compare with
-        try:
-            if not st.store.has([st.sum_key(face)]):
-                return out(
-                    False,
-                    f"no engine launched in the {face} shape has made it known as this engine lays it out (key {st.sum_key(face)})",
-                    safe=True,
-                )
-        except Exception as e:
-            return out(False, f"the weight pool does not answer: {e}", safe=True)
+        if not st.store.has([st.sum_key(face)]):
+            return out(
+                False,
+                f"no engine launched in the {face} shape has made it known as this engine lays it out (key {st.sum_key(face)})",
+                safe=True,
+            )
         return None
 
     early = before()
-    if (
-        phase == "stage"
-        and st is not None
-        and st.store.in_place
-        and not st.agree(early is None)
-    ):
-        # the ranks reshard together or not at all
+    # Only the ranks that talk to the tokenizer are heard, and a rank that resharded alone would wait for the others
+    # in the exchange: every rank goes on with a phase or none does.
+    if st is not None and not st.agree(early is None):
         return early or out(
-            False, "another rank of this engine cannot start the resharding", safe=True
+            False, "another rank of this engine does not go on", safe=True
         )
     if early is not None:
         return early
     if phase == "commit":
-        if not st.dirty:
-            return out(False, "commit without a stage", safe=True)
         scheduler._pd_role_switch_in_progress = True
         try:
             # As in role_switch.py: teardown, flip and rebuild are one step, and a failure in it leaves the role half built.
@@ -1267,7 +1195,7 @@ def handle(scheduler, req):
             if flip:
                 get_context().override("role_switch.flip", disaggregation_mode=new_role)
                 tree_follows_role(scheduler)
-            st.active, st.dirty, st.moved = face, False, []
+            st.active, st.dirty, st.staged, st.moved = face, False, False, []
             t2 = time.perf_counter()
             if flip:
                 scheduler.init_disaggregation()
@@ -1321,17 +1249,51 @@ def handle(scheduler, req):
             "a dual-shape switch is driven in phases by the tokenizer process",
             safe=True,
         )
-    if (
-        face == st.active
-    ):  # the role changes, the shape stays: no byte moves, and the commit is the whole switch
-        st.dirty = True
-        return out(True, "staged", safe=True, steps={})
-    try:
+    steps, failure = {}, None
+    st.dirty, st.staged = True, False
+    if face != st.active:  # else the role changes and the shape stays: no byte moves
+        try:
+            steps = st.overwrite(face)
+        except Exception as e:
+            failure = e
+    # The stage ends alike on every rank: no rank is asked to commit beside one whose bytes are not in place.
+    st.staged = st.agree(failure is None)
+    if not st.staged:
         return out(
-            True, "staged", safe=True, steps=st.overwrite(face, tick=_tick(scheduler))
+            False,
+            f"stage failed: {failure or 'on another rank of this engine'}",
+            safe=True,
         )
-    except Exception as e:
-        return out(False, f"stage failed: {e}", safe=True)
+    return out(True, "staged", safe=True, steps=steps)
+
+
+def admit(scheduler, recv_reqs):
+    """The inputs the scheduler dispatches, in order. While a stage is open on this rank (its slots hold the other
+    shape's bytes under the face in force) generation and embedding inputs are held, and go on once the stage is
+    committed or aborted; a health check is acknowledged as on a busy engine."""
+    st: Optional[State] = _STATE.get("st")
+    return recv_reqs if st is None else _admit(scheduler, st, recv_reqs)
+
+
+def _admit(scheduler, st, recv_reqs):
+    from sglang.srt.managers.io_struct import tokenized_requests
+    from sglang.srt.managers.utils import is_health_check_generate_req
+
+    def held():
+        while st.held and not st.dirty:
+            yield st.held.pop(0)
+
+    for req in recv_reqs:
+        yield from held()
+        if not st.dirty or not tokenized_requests(req):
+            yield req  # a commit or an abort among them takes effect on the next
+        elif is_health_check_generate_req(req):
+            scheduler.return_health_check_ipcs.append(
+                getattr(req, "http_worker_ipc", None)
+            )
+        else:
+            st.held.append(req)
+    yield from held()
 
 
 # ------------------------------------------------------------------------------------------------- over all DP ranks
@@ -1339,12 +1301,15 @@ async def drive(send, obj, on_switched):
     """The whole switch, from the tokenizer process. send(request) -> one reply per DP rank."""
     from sglang.srt.managers.io_struct import PdRoleSwitchReqOutput
 
-    def ask(**kw):
+    async def ask(**kw):
         req = copy.copy(obj)
-        req.prepare_only, req.phase = False, None
+        req.prepare_only, req.phase, req.seq = False, None, next(_SEQ)
         for k, v in kw.items():
             setattr(req, k, v)
-        return req
+        got = await send(req)
+        # Replies are matched to a caller by arrival alone: those to an earlier request, whose caller was cut short
+        # while the ranks worked, do not answer this one.
+        return got if all(r.seq == req.seq for r in got) else []
 
     def reply(results, success, message, steps=None, rolled_back=False, safe=None):
         first = results[0] if results else None
@@ -1362,12 +1327,15 @@ async def drive(send, obj, on_switched):
         )
 
     def said(results):
-        return "; ".join(r.message for r in results if not r.success) or "no reply"
+        return (
+            "; ".join(r.message for r in results if not r.success)
+            or "no reply to this request"
+        )
 
     if obj.phase == "abort":
         # asked for from outside: a switch that was cut short after its stage left the ranks holding the other
         # shape's bytes under the role in force, and nothing else brings them back
-        back = await send(ask(phase="abort"))
+        back = await ask(phase="abort")
         ok = bool(back) and all(r.success for r in back)
         return reply(
             back,
@@ -1377,26 +1345,28 @@ async def drive(send, obj, on_switched):
             rolled_back=ok,
             safe=ok,
         )
-    ready = await send(ask(prepare_only=True))
+    ready = await ask(prepare_only=True)
     if not ready or not all(r.success for r in ready):
         return reply(ready, False, said(ready))
     if obj.prepare_only or all(r.message == SAME for r in ready):
         return reply(ready, True, SAME if ready[0].message == SAME else "ready")
     try:
-        staged = await send(ask(phase="stage"))
+        staged = await ask(phase="stage")
         steps = merge_steps(staged)
         if staged and all(r.success for r in staged):
-            done = await send(ask(phase="commit"))
+            done = await ask(phase="commit")
             steps.update(merge_steps(done))
             if done and all(r.success for r in done):
                 on_switched()
                 return reply(done, True, "ok", steps)
-            return reply(done, False, said(done), steps, safe=False)
+            if not done or not all(r.safe_to_restore for r in done):
+                return reply(done, False, said(done), steps, safe=False)
+            staged = done  # every rank refused before it began: the stage is undone like one that failed
     except BaseException:
         # cancelled or broken between the phases: do not leave the ranks staged
-        await send(ask(phase="abort"))
+        await ask(phase="abort")
         raise
-    back = await send(ask(phase="abort"))
+    back = await ask(phase="abort")
     steps.update(merge_steps(back))
     ok = bool(back) and all(r.success for r in back)
     return reply(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import os
 from typing import TYPE_CHECKING, Any
@@ -240,6 +241,24 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     + ", ".join(unsupported)
                     + ". Remove these options or drop --enable-pd-role-switch."
                 )
+            if dual_shape:
+                # A launch check that asks for the all-to-all backend sees the launch's: megamoe's is asked about
+                # the other role's shape here.
+                from sglang.srt.arg_groups.mega_moe_hook import check_mega_moe_compat
+
+                other = copy.copy(server_args)
+                other._resolved_overrides = [
+                    *(getattr(server_args, "_resolved_overrides", None) or ()),
+                    (
+                        "handle_pd_disaggregation",
+                        role_shape.shapes()[
+                            "decode"
+                            if cfg.disaggregation_mode == "prefill"
+                            else "prefill"
+                        ],
+                    ),
+                ]
+                check_mega_moe_compat(other)
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:

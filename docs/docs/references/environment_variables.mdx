@@ -1658,12 +1658,12 @@ These switches extend `--enable-pd-role-switch`. See [PD Disaggregation](../adva
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_ROLE_SWITCH_SHAPES</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON with the launch arguments in which the two roles' MoE shapes differ (<code>ep_size</code>, <code>moe_a2a_backend</code>, <code>moe_dense_tp_size</code> under <code>prefill</code> and <code>decode</code>). When the two entries differ, the MoE weights are resharded at a role switch.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON with the launch arguments in which the two roles' MoE shapes differ (<code>ep_size</code>, <code>moe_a2a_backend</code>, <code>moe_dense_tp_size</code> under <code>prefill</code> and <code>decode</code>). When the two entries differ, the MoE weights are resharded at a role switch. DeepSeek V4 on ROCm, EP-N on one role and TP-N on the other.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_ROLE_SWITCH_WEIGHTS</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where the other shape's weight bytes come from: <code>m2n:&lt;directory&gt;</code> (resharded in place between the engine's GPUs; the shared directory keeps each shape's checksums) or <code>umbp:&lt;address&gt;</code> (a standalone weight pool). Required with two shapes.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>m2n:&lt;directory&gt;</code>: the other shape's weight bytes are resharded in place between the engine's GPUs, and the directory, shared by every engine, keeps each shape's checksums. Required with two shapes.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
@@ -1678,7 +1678,7 @@ These switches extend `--enable-pd-role-switch`. See [PD Disaggregation](../adva
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Goes into the weight and checksum keys; new weights need a new version.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Goes into the checksum keys; new weights need a new version.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set (the served model name)</td>
     </tr>
   </tbody>

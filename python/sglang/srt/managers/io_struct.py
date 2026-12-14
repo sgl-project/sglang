@@ -2718,6 +2718,8 @@ class PdRoleSwitchReqInput(BaseReq, kw_only=True):
     # The shape to take with the role ("prefill" or "decode": that role's); none: the new role's own. A prefill
     # engine may take either, a decode engine only its own.
     target_shape: Optional[str] = None
+    # Dual-shape switch: the number the tokenizer process gives each of its requests; the reply carries it back.
+    seq: Optional[int] = None
 
 
 class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
@@ -2731,6 +2733,7 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     shape: str = ""
     steps: Optional[Dict[str, float]] = None
     rolled_back: bool = False
+    seq: Optional[int] = None
 
 
 class AbortReq(BaseReq, kw_only=True):

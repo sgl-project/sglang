@@ -4,6 +4,7 @@ and KV on its way to the pool as a reason not to switch."""
 import json
 import unittest
 from types import SimpleNamespace as NS
+from unittest import mock
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.arg_groups.overrides import resolved_view
@@ -48,6 +49,27 @@ class TwoShapesLaunch(unittest.TestCase):
                 self.launch(**moe)  # one shape
             with envs.SGLANG_PD_ROLE_SWITCH_SHAPES.override(TWO_SHAPES):
                 self.launch(**moe)  # two shapes: the MoE shape changes with the role
+
+    def test_the_other_shape_goes_through_its_backends_launch_check(self):
+        """Launched as decode without an all-to-all backend, the engine is a megamoe prefill engine later: what
+        megamoe refuses at launch is refused now, not at the first forward after a switch."""
+        megamoe = TWO_SHAPES.replace("mori", "megamoe")
+        with (
+            envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True),
+            envs.SGLANG_PD_ROLE_SWITCH_SHAPES.override(megamoe),
+            mock.patch(
+                "sglang.srt.arg_groups.mega_moe_hook.get_platform",
+                return_value=NS(is_cuda=False, is_hip=True),
+            ),
+        ):
+            self.launch()
+            with self.assertRaisesRegex(ValueError, "megamoe has no two-batch"):
+                self.launch(enable_two_batch_overlap=True)
+        with (
+            envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True),
+            envs.SGLANG_PD_ROLE_SWITCH_SHAPES.override(TWO_SHAPES),
+        ):
+            self.launch(enable_two_batch_overlap=True)  # not megamoe: not its check
 
 
 class LinkerBusy(unittest.TestCase):

@@ -915,16 +915,15 @@ class Envs:
     # {"prefill": {"ep_size": ..., "moe_a2a_backend": ..., "moe_dense_tp_size": ...},
     # "decode": {...}}. Two different entries: the shape changes with the role.
     SGLANG_PD_ROLE_SWITCH_SHAPES = EnvStr("")
-    # Where the other shape's bytes come from: "m2n:<directory>" (resharded in
-    # place; the directory keeps each shape's checksums) or "umbp:<address>" (a
-    # weight pool).
+    # "m2n:<directory>": the other shape's bytes are resharded in place, and the
+    # directory keeps each shape's checksums.
     SGLANG_PD_ROLE_SWITCH_WEIGHTS = EnvStr("")
-    # "host": with "m2n:", the ranks exchange over host memory from the start.
+    # "host": the ranks exchange over host memory from the start.
     SGLANG_PD_ROLE_SWITCH_M2N_LINK = EnvStr("")
     # No checksum comparison after a reshard (no engine was launched in the other
     # shape, so nothing wrote its checksum).
     SGLANG_PD_ROLE_SWITCH_WEIGHTS_UNCHECKED = EnvBool(False)
-    # Goes into the weight keys; unset: the served model name.
+    # Goes into the checksum keys; unset: the served model name.
     SGLANG_PD_ROLE_SWITCH_WEIGHTS_VERSION = EnvStr("")
 
     # ===================================================================
