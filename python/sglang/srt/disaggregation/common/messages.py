@@ -204,6 +204,7 @@ class WireRegister(_Message):
     needs_full_draft_kv: bool = True
     staging_total_size: int = 0
     staging_slot_layer_ids: List[int] = []
+    dsa_index_k_replicated: bool = False
 
 
 class WireTransfer(_Message):

@@ -2540,6 +2540,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            dsa_index_k_replicated=False,
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -2560,6 +2561,17 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+        self.assertFalse(info.dst_dsa_index_k_replicated)
+
+    def test_registration_carries_replicated_index_k(self):
+        manager = self._manager(0)
+        manager.kv_args.dsa_index_k_replicated = True
+
+        info = mooncake_legacy.parse_register(
+            manager.build_receiver_registration_message()
+        )
+
+        self.assertTrue(info.dst_dsa_index_k_replicated)
 
 
 class TestMooncakeWireHv1Tv1(CustomTestCase):
@@ -2582,6 +2594,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=0,
             draft_rows_dcp_collapsed=False,
+            dsa_index_k_replicated=False,
         )
         manager.attn_tp_size = 2
         manager.dcp_size = 1
@@ -2628,6 +2641,16 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 self.assertEqual(info.dst_state_data_ptrs, [[0x4000, 0x5000]])
                 self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
                 self.assertEqual(info.staging is not None, staging)
+
+    def test_replicated_index_k_registers_in_both_versions(self):
+        manager = self._manager()
+        manager.kv_args.dsa_index_k_replicated = True
+        for version in (LEGACY_WIRE, self.HV1_TV1):
+            with self.subTest(version=version):
+                info = manager._parse_prefill_inbound(
+                    manager.build_registration_frames(version=version)
+                )
+                self.assertTrue(info.dst_dsa_index_k_replicated)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()
@@ -2705,9 +2728,9 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         expected = {
             "REGISTER": [
                 "ff 01 01 01 0001 0000"
-                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " dc0017 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
                 " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 00 c3"
-                " 00 920001",
+                " 00 920001 c2",
                 "92 ae31302e302e302e323a3136303030"
                 " 95 cd1000 cd2000 cd3000 cd4000 cd5000",
             ],
@@ -2817,6 +2840,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     "needs_full_draft_kv: bool = True",
                     "staging_total_size: int = 0",
                     "staging_slot_layer_ids: List[int] = []",
+                    "dsa_index_k_replicated: bool = False",
                 ],
                 "TRANSFER": [
                     "room: int",

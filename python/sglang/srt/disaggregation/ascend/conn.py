@@ -402,6 +402,7 @@ class AscendKVManager(MooncakeKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        dsa_index_k_replicated: bool = False,
     ) -> int:
         if not self._uses_page_interleaved_dcp():
             return super().send_kvcache_dcp(
@@ -423,6 +424,7 @@ class AscendKVManager(MooncakeKVManager):
                 dst_attn_tp_size=dst_attn_tp_size,
                 draft_rows_collapsed=draft_rows_collapsed,
                 dsa_index_k=dsa_index_k,
+                dsa_index_k_replicated=dsa_index_k_replicated,
             )
 
         src_kv_ptrs = self.kv_args.kv_data_ptrs

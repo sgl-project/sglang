@@ -178,6 +178,7 @@ class TestReceiverControlMessages(CustomTestCase):
             gpu_id=0,
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
@@ -245,6 +246,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"",
                 struct.pack("Q", 16),
                 b"1",
+                b"0",
                 b"0",
                 b"0",
             ],
@@ -332,12 +334,17 @@ class TestReceiverControlMessages(CustomTestCase):
                 self.assertTrue(info.dst_draft_rows_dcp_collapsed)
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
+                    self.assertFalse(info.dst_dsa_index_k_replicated)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = parse_register(frames[:-2])
+                    legacy_info = parse_register(frames[:-3])
                     self.assertIsNone(legacy_info.num_draft_entries)
                     self.assertEqual(legacy_info.dst_kv_item_lens, [16])
-                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    with_draft = parse_register(frames[:-3] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
+                    # A peer that predates the index-K field token-shards it.
+                    self.assertFalse(
+                        parse_register(frames[:-1]).dst_dsa_index_k_replicated
+                    )
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
 
