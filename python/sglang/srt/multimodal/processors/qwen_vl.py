@@ -215,6 +215,10 @@ async def preprocess_video(
     )
 
 
+def preprocess_videos_sync(videos, video_config: dict):
+    return [preprocess_video_sync(video, video_config=video_config) for video in videos]
+
+
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
@@ -1057,15 +1061,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
     async def _preprocess_videos(self, videos):
-        """Sample and resize each video on the video thread, one after another."""
-        loop = asyncio.get_running_loop()
-        return [
-            await loop.run_in_executor(
-                self.video_preprocess_executor,
-                partial(preprocess_video_sync, video, video_config=self.video_config),
-            )
-            for video in videos
-        ]
+        """Sample and resize a request's videos in one job, so none waits holding frames."""
+        return await asyncio.get_running_loop().run_in_executor(
+            self.video_preprocess_executor,
+            partial(preprocess_videos_sync, videos, self.video_config),
+        )
 
     async def _process_mm_data_uncached(
         self,

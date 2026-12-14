@@ -29,8 +29,8 @@ One row per test: what it pins, then the test.
             -> test_omni_audio_mask_and_cnn_chunk_lengths
     video   the Qwen2 decoder keeps the legacy resize
             -> test_qwen2_video_reader_keeps_legacy_resize
-            the legacy processor samples videos one at a time, off the event loop
-            -> test_legacy_videos_preprocess_one_at_a_time_off_the_event_loop
+            the legacy processor samples a request's videos in one job, off the event loop
+            -> test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop
             Omni seconds per grid follow each video's own fps
             -> test_omni_seconds_per_grid_follow_the_item_fps
     audio   use_audio_in_video is rejected
@@ -638,7 +638,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
         self.assertEqual(got, ([ids], ids[:3], False, 3))
 
-    def test_legacy_videos_preprocess_one_at_a_time_off_the_event_loop(self):
+    def test_legacy_videos_preprocess_one_request_at_a_time_off_the_event_loop(self):
         hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         server_args = ServerArgs(
             model_path="dummy",
@@ -655,13 +655,14 @@ class TestQwenTokenizedMedia(CustomTestCase):
             _qwen3_vl_config(), server_args, hf_processor, None
         )
         self.addCleanup(processor.shutdown)
-        lock, running, peak, threads = threading.Lock(), [0], [0], []
+        lock, running, peak, threads, order = threading.Lock(), [0], [0], [], []
 
         def preprocess_video_sync(video, video_config):
             with lock:
                 running[0] += 1
                 peak[0] = max(peak[0], running[0])
             threads.append(threading.current_thread())
+            order.append(video)
             time.sleep(0.05)
             with lock:
                 running[0] -= 1
@@ -682,6 +683,8 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(first, [("a", {"source": "a"}), ("b", {"source": "b"})])
         self.assertEqual(second, [("c", {"source": "c"})])
         self.assertEqual(peak[0], 1)
+        # a request's videos are not interleaved with another request's
+        self.assertIn(order, (["a", "b", "c"], ["c", "a", "b"]))
         self.assertEqual(len(set(threads)), 1)
         self.assertIsNot(threads[0], threading.main_thread())
         self.assertTrue(threads[0].name.startswith("sglang-mm-video"))
