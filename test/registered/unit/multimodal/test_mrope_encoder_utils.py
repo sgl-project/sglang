@@ -67,7 +67,6 @@ class _SimulatedAttnTpGroup:
 
 def run_on_every_rank(group, run):
     """``run()`` once per rank of ``group``, twice over; the replay's results."""
-    results = []
     for replay in (False, True):
         group.replay = replay
         results = []

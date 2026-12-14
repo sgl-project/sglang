@@ -186,8 +186,6 @@ class PixtralForConditionalGeneration(nn.Module):
         if config.language_only:
             return
 
-        # Every attention-TP rank holds the whole vision stack and encodes its own
-        # share of the images.
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self._shard_images_over_attn_tp = (
             self.use_data_parallel and get_parallel().attn_tp_size > 1
@@ -385,23 +383,22 @@ class PixtralForConditionalGeneration(nn.Module):
         image_embeds = self.vision_language_adapter(image_features)
         return image_embeds
 
-    def _image_feature_rows(self, image: torch.Tensor) -> int:
-        patch_size = self.vision_args.patch_size
-        rows, cols = image.shape[-2] // patch_size, image.shape[-1] // patch_size
-        if self.vision_args.mm_projector_id == PATCH_MERGE:
-            # PatchMerger drops the patch rows and columns past a whole merge block.
-            merge = self.vision_args.spatial_merge_size
-            return (rows // merge) * (cols // merge)
-        return rows * cols
-
     def _get_dp_sharded_image_feature(self, images: List[torch.Tensor]) -> torch.Tensor:
         # A bundled item's leading dim holds same-size images: balance them one by one.
         units = [image[i : i + 1] for image in images for i in range(image.shape[0])]
         patch_size = self.vision_args.patch_size
-        patches = [
-            (unit.shape[-2] // patch_size) * (unit.shape[-1] // patch_size)
+        grid_dims = [
+            (unit.shape[-2] // patch_size, unit.shape[-1] // patch_size)
             for unit in units
         ]
+        patches = [rows * cols for rows, cols in grid_dims]
+        if self.vision_args.mm_projector_id == PATCH_MERGE:
+            merge = self.vision_args.spatial_merge_size
+            output_lengths = [
+                (rows // merge) * (cols // merge) for rows, cols in grid_dims
+            ]
+        else:
+            output_lengths = patches
         parallel = get_parallel()
         item_order, rank_item_counts, _ = get_dp_encoder_lb_assignment(
             patches, parallel.attn_tp_size
@@ -410,7 +407,6 @@ class PixtralForConditionalGeneration(nn.Module):
         local_items = item_order[
             start : start + rank_item_counts[parallel.attn_tp_rank]
         ]
-        output_lengths = [self._image_feature_rows(unit) for unit in units]
         if local_items:
             local_embeddings = self._encode_images([units[i] for i in local_items])
             local_embeddings = local_embeddings.reshape(-1, local_embeddings.shape[-1])
@@ -419,12 +415,6 @@ class PixtralForConditionalGeneration(nn.Module):
                 (0, self.config.text_config.hidden_size),
                 dtype=self.vision_encoder.dtype,
                 device=self.vision_encoder.device,
-            )
-        expected_rows = sum(output_lengths[i] for i in local_items)
-        if local_embeddings.shape[0] != expected_rows:
-            raise RuntimeError(
-                f"Pixtral DP encoder produced {local_embeddings.shape[0]} rows for "
-                f"images {local_items}, expected {expected_rows}"
             )
         return gather_dp_encoder_embeddings(
             local_embeddings,

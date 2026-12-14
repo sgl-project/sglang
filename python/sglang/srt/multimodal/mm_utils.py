@@ -597,12 +597,6 @@ def gather_dp_encoder_embeddings(
     parallel = get_parallel()
     tp_size = parallel.attn_tp_size
     tp_rank_local = parallel.attn_tp_rank
-    grouped_output_lengths = []
-    assignment_offset = 0
-    for sample_count in rank_item_counts:
-        rank_images = item_order[assignment_offset : assignment_offset + sample_count]
-        grouped_output_lengths.append(sum(output_lengths[i] for i in rank_images))
-        assignment_offset += sample_count
 
     # Single-image fast path. Bit-identical to the all-gather below, which for
     # one image just pads the owner's rows and slices them back out.
@@ -620,8 +614,14 @@ def gather_dp_encoder_embeddings(
         parallel.attn_tp_group.broadcast(out_embeddings, src=owner_local)
         return out_embeddings
 
+    grouped_output_lengths = []
+    assignment_offset = 0
+    for sample_count in rank_item_counts:
+        rank_images = item_order[assignment_offset : assignment_offset + sample_count]
+        grouped_output_lengths.append(sum(output_lengths[i] for i in rank_images))
+        assignment_offset += sample_count
+
     max_len_per_rank = max(grouped_output_lengths)
-    # Allocate the padded gather shape directly instead of catting a padding slice.
     image_embeds_local_padded = _pad_mrope_vision_embeddings_for_tp_gather(
         local_embeddings, max_len_per_rank
     )

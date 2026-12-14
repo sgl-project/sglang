@@ -7,10 +7,8 @@ them would, in image order.
 
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import torch
-from torch import nn
 
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.models import pixtral
@@ -24,7 +22,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 TP = 4
 TEXT_HIDDEN = 48
-# ML4's projector layout: pre-projector RMSNorm, then a 2 x 2 patch merger.
 VISION_CONFIG = dict(
     hidden_size=64,
     num_channels=3,
@@ -65,11 +62,6 @@ class _SimulatedAttnTpGroup:
         return tensor
 
 
-class _TextModelStub(nn.Module):
-    def __init__(self, config, quant_config=None):
-        super().__init__()
-
-
 def _as_rank(group, rank):
     group.rank_in_group = rank
     return get_parallel().override(
@@ -80,7 +72,6 @@ def _as_rank(group, rank):
         attn_tp_group=group,
         tp_group=group,
         moe_tp_size=TP,
-        moe_tp_rank=rank,
     )
 
 
@@ -100,19 +91,15 @@ class TestPixtralDpEncoder(CustomTestCase):
         )
         self.group = _SimulatedAttnTpGroup(TP)
         config = SimpleNamespace(
-            encoder_only=False,
+            encoder_only=True,
             language_only=False,
             vision_config=SimpleNamespace(to_dict=lambda: dict(VISION_CONFIG)),
-            text_config=SimpleNamespace(model_type="mistral", hidden_size=TEXT_HIDDEN),
+            text_config=SimpleNamespace(hidden_size=TEXT_HIDDEN),
         )
         torch.manual_seed(0)
         with (
             _as_rank(self.group, 1),
-            # With a fusion backend set, a TP vision stack fuses its all-reduces.
             get_exec().comm.override(flashinfer_allreduce_fusion_backend="cutedsl"),
-            mock.patch.object(
-                pixtral, "MistralForCausalLMMistralFormat", _TextModelStub
-            ),
         ):
             self.model = pixtral.PixtralForConditionalGeneration(config=config)
         with torch.no_grad():
@@ -159,7 +146,6 @@ class TestPixtralDpEncoder(CustomTestCase):
                     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
 
     def _on_every_rank(self, items):
-        results = []
         for replay in (False, True):
             self.group.replay = replay
             results = []

@@ -392,8 +392,9 @@ def handle_encoder_disaggregation(server_args: Any):
         model_arch == "PixtralForConditionalGeneration"
         and is_mistral_large_4(hf_config)
     )
-    needs_arch_check = (cfg.encoder_only or cfg.language_only) and not ml4_pixtral
-    if needs_arch_check and model_arch not in [
+    if (
+        (cfg.encoder_only or cfg.language_only) and not ml4_pixtral
+    ) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",
