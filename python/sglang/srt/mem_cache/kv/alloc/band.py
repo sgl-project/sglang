@@ -397,6 +397,7 @@ class Band:
         need_sort: bool = False,
         forward_stream: Optional[torch.Stream] = None,
         lazy_compaction: bool = True,
+        pads_inside_sink: bool = False,
     ):
         band = arena.band(sub_pool_name)
         max_slots = arena.num_entries(sub_pool_name)
@@ -469,6 +470,9 @@ class Band:
             unit_tokens=self.pool_page_size,
             shards_under_dcp=shards_under_dcp,
             device=device,
+            # A request band's padded rows use its last unit inside the sink,
+            # past the other bands' units 0 (`KVStoragePlan.sink_bytes`).
+            padding_unit=self.min_page_index - 1 if pads_inside_sink else 0,
         )
 
         # Chain neighbours: `low_peer` toward byte 0, `high_peer` toward

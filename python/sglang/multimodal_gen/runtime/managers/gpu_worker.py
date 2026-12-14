@@ -515,12 +515,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # apply layerwise offload after lora is applied while building LoRAPipeline
         # otherwise empty offloaded weights could fail lora converting
         if self.server_args.has_layerwise_offload_components():
+            residency_manager = get_global_component_residency_manager(
+                self.pipeline, self.server_args
+            )
             configure_layerwise_offload_modules(
                 self.pipeline.modules,
                 self.server_args,
-                pin_budget=get_global_component_residency_manager(
-                    self.pipeline, self.server_args
-                ).host_pin_budget,
+                pin_budget=residency_manager.host_pin_budget,
+                use_dtypes=residency_manager.declared_use_dtypes(),
                 component_names=(
                     None
                     if self.server_args.component_residency is not None

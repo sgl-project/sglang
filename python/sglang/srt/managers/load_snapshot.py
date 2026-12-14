@@ -268,6 +268,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # sglang:hicache_backup_dropped_tokens_total). None without storage metrics.
     total_backuped_tokens: Optional[int] = None
     total_backup_dropped_tokens: Optional[int] = None
+    # Seconds since the most recently evicted GPU KV page was last accessed;
+    # None before any GPU KV eviction has occurred.
+    gpu_cache_eviction_age_s: Optional[float] = None
     total_prefill_steps: int = 0
     # L3 prefetch queue & cumulative transfer counters
     num_waiting_prefetch_tokens: int = 0
