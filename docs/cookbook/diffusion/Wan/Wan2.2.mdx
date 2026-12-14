@@ -5,11 +5,11 @@ metatags:
     description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
 modalities: [video]
 use_cases: [video-generation]
+capabilities: [t2v, i2v, avatar, moe]
+highlights: ["TI2V / S2V", "720p @ 24 fps", "cinematic motion"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "T2V / I2V / TI2V / S2V", "MoE", "720p @ 24 fps", "cinematic motion"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=avatar">Avatar</a><span>TI2V / S2V</span><span>720p @ 24 fps</span><span>cinematic motion</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan22.jsx';
