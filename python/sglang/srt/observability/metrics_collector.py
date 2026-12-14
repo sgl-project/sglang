@@ -170,6 +170,7 @@ class SchedulerStats:
 
     # Utilization
     utilization: float = 0.0
+    max_running_requests: int = 0
     fwd_occupancy: float = float("nan")
 
     # Scheduler policy
@@ -1827,6 +1828,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
+        self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
         self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy
@@ -1889,7 +1891,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         weight_memory_usage_gb: float,
         kv_cache_memory_usage_gb: float,
         graph_memory_usage_gb: Mapping[str, float],
-        max_running_requests_under_SLO: Optional[int],
         page_size: int,
         num_pages: int,
         context_len: int,
@@ -1908,10 +1909,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 **self.labels,
                 phase=phase,
             ).set(memory_usage_gb)
-        if max_running_requests_under_SLO is not None:
-            self._log_gauge(
-                self.max_running_requests_under_SLO, max_running_requests_under_SLO
-            )
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)

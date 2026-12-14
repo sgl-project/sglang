@@ -609,6 +609,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "max_running_requests_cap",
     "goodput_slo",
 )
 # fmt: on
