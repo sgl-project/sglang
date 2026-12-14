@@ -59,9 +59,12 @@ def _nvfp4_quantize_torch(
     gs = global_scale.float().reshape(())
     blocks = tensor_2d.float().view(rows, dim // 16, 16)
     amax = blocks.abs().amax(-1)
-    # Saturate at E4M3's max like the hardware conversion; torch's cast gives NaN.
+    # Saturate at E4M3's max like the hardware conversion.
     scale = (amax / (E2M1_MAX * gs)).clamp(max=FLOAT8_E4M3_MAX).to(torch.float8_e4m3fn)
-    inv = torch.where(amax != 0, 1.0 / (scale.float() * gs), 0.0)
+    # Guard on the decoded scale, as the native kernel does: a nonzero block whose
+    # scale underflows to E4M3 zero stores an all-zero payload.
+    denom = scale.float() * gs
+    inv = torch.where(denom != 0, 1.0 / denom, 0.0)
     scaled = blocks * inv.unsqueeze(-1)
     mag = scaled.abs()
     codes = sum((mag > t).to(torch.uint8) for t in _E2M1_UP_ABOVE) + sum(

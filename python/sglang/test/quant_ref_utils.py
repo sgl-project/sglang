@@ -89,13 +89,16 @@ def nvfp4_kv_quantize(
     gs = global_scale.float().reshape(())
     blocks = x.float().view(rows, dim // 16, 16)
     amax = blocks.abs().amax(-1)
-    # Saturate at E4M3's max like the hardware conversion; torch's cast overflows to NaN.
+    # Saturate at E4M3's max like the hardware conversion.
     scale = (
         (amax / (FLOAT4_E2M1_MAX * gs))
         .clamp(max=FLOAT8_E4M3_MAX)
         .to(torch.float8_e4m3fn)
     )
-    inv = torch.where(amax != 0, 1.0 / (scale.float() * gs), 0.0)
+    # Guard on the decoded scale like the native kernel: a nonzero block whose
+    # scale underflows to E4M3 zero stores an all-zero payload.
+    denom = scale.float() * gs
+    inv = torch.where(denom != 0, 1.0 / denom, 0.0)
     v = blocks * inv[..., None]
     a = v.abs()
     mag = sum((a > t).int() for t in _E2M1_ABOVE) + sum(
