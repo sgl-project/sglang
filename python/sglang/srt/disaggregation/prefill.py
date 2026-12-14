@@ -948,13 +948,9 @@ class SchedulerDisaggregationPrefillMixin:
         req.pending_bootstrap = False
 
     def _wait_sends_drained(self: Scheduler, sender) -> None:
-        """SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN: before a failed or
-        aborted request's rows are freed, wait until this rank's transfer worker
-        holds no chunk of its room. Once the room is failed or cleared the worker
-        drops the chunks it dequeues, so none follows the one in flight. A send
-        the backend could not settle is not waited for."""
-        if not envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.get():
-            return
+        """Before freeing failed or aborted rows, wait for this rank's transfer
+        worker to drop the room's chunks, within the pass's shared timeout.
+        A send the backend could not settle is not waited for."""
         # A fake sender queues nothing, also when it is paired with a real manager.
         if not isinstance(sender, CommonKVSender):
             return
@@ -1817,8 +1813,6 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                if not envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.get():
-                    self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
                 )
@@ -1877,8 +1871,8 @@ class SchedulerDisaggregationPrefillMixin:
         req.disagg_kv_sender.clear()
 
     def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
-        # Recording the failure cleared the room. With the wait on, the held
-        # frees are still pending: an early-sent last chunk may read those pages.
+        # Recording the failure cleared the room. Hold deferred frees until the
+        # early-sent last chunk no longer reads those pages, or the wait expires.
         self._wait_sends_drained(req.disagg_kv_sender)
         self._apply_deferred_frees(req)
         self.request_retirer.release(req, checkpoint=False)
