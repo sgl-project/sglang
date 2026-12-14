@@ -255,6 +255,16 @@ class ErgoPersistentExpertsRuntime:
         }
         self.fast_flags = _fast_flags()
         self.pdl = _pdl()
+        # SGLANG_OPT_ERGO_PE_RAW_TAIL: the tokens' picks for the push boundary's prologue
+        self.raw_tail = bool(
+            envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
+            and envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get()
+        )
+        if self.raw_tail:
+            self.workspace["meta"] = torch.zeros(_MAX_ROWS * 8 * 4, **i32)
+            logger.info(
+                "Persistent experts raw tail: the weighted sum runs in the push MoE boundary"
+            )
         # Lamport receive area: [3 copies][2 planes][8 sources][8 rows][4096 words], every word empty (all ones).
         num_words = 3 * 2 * _RANKS * _MAX_ROWS * (_HIDDEN // 2)
         self._ar = symm_mem.empty((num_words,), dtype=torch.int32, device=dev)
@@ -395,3 +405,54 @@ def forward_ergo_persistent_experts_partial(
         pdl=rt.pdl,
     )
     return out
+
+
+def forward_ergo_persistent_experts_raw(
+    *,
+    weights: ErgoPersistentExpertsWeights,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    router_bias: torch.Tensor,
+    routed_scaling_factor: float,
+    eps: float,
+) -> dict:
+    """`forward_ergo_persistent_experts_partial` without the weighted sum (SGLANG_OPT_ERGO_PE_RAW_TAIL): runs the
+    experts and returns what the push MoE boundary's raw-tail prologue reads ({y, ssq, gain, meta, eps, rows}); valid
+    until the next persistent experts launch."""
+    from sglang.kernels.ops.communication.ergo_persistent_experts import (
+        ergo_persistent_experts_local_raw,
+    )
+
+    rt = _RUNTIME
+    x = hidden_states.contiguous()
+    ergo_persistent_experts_local_raw(
+        wimg_ptrs=weights.wimg_ptrs,
+        sm_dom=rt.sm_dom,
+        num_sms_per_domain=rt.num_sms_per_domain,
+        logits=router_logits.contiguous(),
+        bias=router_bias,
+        x=x,
+        gain=weights.gain,
+        workspace=rt.workspace,
+        ar_peers=rt.ar_peers,
+        rank=rt.rank,
+        windows=weights.windows,
+        routed_scaling_factor=routed_scaling_factor,
+        eps=eps,
+        l2_ahead=rt.fast_flags,
+        pdl=rt.pdl,
+    )
+    w = rt.workspace
+    return {
+        "y": w["y"],
+        "ssq": w["ssq"],
+        "gain": weights.gain,
+        "meta": w["meta"],
+        "eps": eps,
+        "rows": x.shape[0],
+    }
+
+
+def persistent_experts_raw_tail() -> bool:
+    """SGLANG_OPT_ERGO_PE_RAW_TAIL is active on this process's runtime (push boundary)."""
+    return _RUNTIME is not None and _RUNTIME.raw_tail

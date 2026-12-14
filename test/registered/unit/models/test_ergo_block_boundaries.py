@@ -31,6 +31,7 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertFalse(envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get())
 
 
 class TestDFlashArNormComm(CustomTestCase):
@@ -170,6 +171,54 @@ class TestErgoPersistentPartials(CustomTestCase):
         self.assertIsNone(self._partials(4, push_boundary=False))
         self.assertEqual(self._partials(4, push_boundary=True), ("shared", "routed"))
         self.assertIsNone(self._partials(0, push_boundary=True))
+
+
+class TestErgoArNormMoeBoundaryRawTail(CustomTestCase):
+    """`_ar_norm_moe_boundary`: a routed partial goes to the MoE push boundary, the
+    persistent experts' raw outputs (SGLANG_OPT_ERGO_PE_RAW_TAIL) to its raw-tail
+    variant, both 1-shot with the same norms."""
+
+    def _boundary(self, routed):
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+        from sglang.srt.models import ergo
+
+        w = lambda: torch.ones(8192)
+        norm = SimpleNamespace(weight=w(), eps=1e-5)
+        blend = SimpleNamespace(branch_coefficient=w(), residual_coefficient=w())
+        ff = SimpleNamespace(shared_expert_output_norm=SimpleNamespace(scale=w()))
+        block = SimpleNamespace(
+            post_ffn_norm=norm, post_ffn_residual=blend, feed_forward=ff
+        )
+        shared, res = torch.zeros(2, 8192, dtype=torch.bfloat16), torch.zeros(2, 8192)
+        calls = []
+        fake = lambda name: lambda *a, **k: calls.append((name, a, k)) or name
+        with (
+            mock.patch.object(
+                push, "ergo_moe_out_all_reduce_norm_residual_norm", fake("partial")
+            ),
+            mock.patch.object(
+                push, "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm", fake("raw")
+            ),
+            mock.patch.object(ergo, "_ar_norm_cluster", lambda h: 8),
+        ):
+            out = ergo.ErgoBlock._ar_norm_moe_boundary(
+                block, "comm", shared, routed, res, norm
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2]["cluster_size"], 8)
+        passed = calls[0][1][2]
+        if isinstance(routed, dict):
+            self.assertIs(passed, routed)
+        else:
+            self.assertTrue(passed.is_contiguous())
+            self.assertTrue(torch.equal(passed, routed))
+        return out
+
+    def test_partial_and_raw_outputs(self):
+        # a non-contiguous partial: the boundary passes a contiguous copy
+        routed = torch.zeros(8192, 2, dtype=torch.bfloat16).t()
+        self.assertEqual(self._boundary(routed), "partial")
+        self.assertEqual(self._boundary({"y": None, "meta": None}), "raw")
 
 
 @unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")

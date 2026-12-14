@@ -659,6 +659,60 @@ def ergo_moe_out_all_reduce_norm_residual_norm(
     return residual_out, next_input
 
 
+def ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
+    comm: Communicator,
+    shared: torch.Tensor,
+    pe_raw: dict[str, Any],
+    residual: torch.Tensor,
+    *,
+    shared_norm_weight: torch.Tensor,
+    branch_norm_weight: torch.Tensor,
+    branch_coefficient: torch.Tensor,
+    residual_coefficient: torch.Tensor,
+    next_norm_weight: torch.Tensor,
+    eps: float,
+    cluster_size: int,
+    trigger_after_push: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`ergo_moe_out_all_reduce_norm_residual_norm` with the routed partial formed in the prologue from a
+    raw-tail persistent experts launch (SGLANG_OPT_ERGO_PE_RAW_TAIL): ``pe_raw`` holds its ``y`` (bf16
+    [64 * 8 * H]), ``ssq`` (fp32 [64 * 8 * 64]), ``gain`` (fp32 [windows * 32, H]), ``meta`` (int32 [256]) and
+    ``eps``. Same bits as the routed partial the experts kernel's own final units form. At most 8 rows.
+
+    :returns: ``(residual_out, next_input)``, fp32 and bf16 ``[T, H]``.
+    """
+    residual_out = torch.empty_like(residual)
+    next_input = torch.empty_like(shared)
+    if shared.shape[0] == 0:
+        return residual_out, next_input
+    _module(
+        "ergo_norm",
+        "ergo_pe_raw_moe_out_all_reduce_norm_residual_norm",
+        comm.world_size,
+        shared.shape[1],
+        cluster_size,
+        trigger_after_push,
+    ).run(
+        comm,
+        shared,
+        pe_raw["y"],
+        pe_raw["ssq"],
+        pe_raw["gain"],
+        pe_raw["meta"],
+        float(pe_raw["eps"]),
+        residual,
+        shared_norm_weight,
+        branch_norm_weight,
+        branch_coefficient,
+        residual_coefficient,
+        next_norm_weight,
+        residual_out,
+        next_input,
+        float(eps),
+    )
+    return residual_out, next_input
+
+
 # Ergo split-phase shared all-reduce (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE)
 
 

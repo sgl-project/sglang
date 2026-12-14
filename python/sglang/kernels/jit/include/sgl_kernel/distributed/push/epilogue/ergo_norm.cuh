@@ -224,6 +224,135 @@ struct ErgoPackLoad {
   uint32_t m_idx;
 };
 
+/// The persistent experts' tensors the raw-tail prologue reads (SGLANG_OPT_ERGO_PE_RAW_TAIL; layouts of
+/// csrc/moe/ergo_persistent_experts.cuh).
+struct ErgoPeRawParams {
+  const bf16_t* shared;  // [num_tokens, hidden_size]
+  const bf16_t* y;       // [64 slots][8 tokens][hidden_size]: the experts' outputs before their norm
+  const float* ssq;      // [64 slots][8 tokens][64 tiles]: their per-tile sums of squares
+  const float* gain;     // [window experts][hidden_size]: the experts' output norm weights
+  const int4* meta;      // [8 tokens][8 picks]: {slot or -1, window, weight bits, 0}, the picks in k order
+  float eps;             // the experts' output norm eps
+};
+
+/**
+ * \brief `ErgoPackLoad` with the routed half computed from the persistent experts' raw outputs (ERGO_PE_RAW_TAIL):
+ *        `bf16(sum_j w_j * bf16(y_j * rstd_j * g_j))` over the token's picks in k order, each `rstd_j` from the 64
+ *        tile sums of squares as the kernel's final unit forms it (lane + lane 32, xor tree, `rsqrtf(v / H + eps)`),
+ *        so the partial has the final unit's bits. Runs after the experts' grid completes (the kernel's
+ *        `griddepcontrol.wait`, or plain stream order). Every thread of the CTA must call `load()` (one barrier).
+ */
+template <uint32_t kHiddenSize, uint32_t kClusterSize>
+struct ErgoPeRawPackLoad {
+ public:
+  using Vec = VecStorage<bf16_t>;
+  using Layout = ErgoPackLayout<kHiddenSize, kClusterSize>;
+  using Params = ErgoPeRawParams;
+  static constexpr uint32_t kPicks = 8;
+  static constexpr uint32_t kTiles = 64;  // FC2 tiles of 128 rows: the sums of squares of one (slot, token)
+  static constexpr uint32_t kTokens = 8;
+  static_assert(kHiddenSize == kTiles * 128, "the persistent experts' geometry");
+
+  SGL_DEVICE ErgoPeRawPackLoad(const Params& p, uint32_t row, uint32_t col, uint32_t /*vid*/)
+      : m_params(p),
+        m_row(row),
+        m_routed(Layout::half(col) != 0),
+        m_col(Layout::real_col(col)),
+        m_idx(row * Layout::kRowVecs + Layout::real_col(col)) {}
+
+  SGL_DEVICE Vec load() const {
+    __shared__ float s_rstd[kPicks];
+    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, warps = blockDim.x / 32;
+    int4 m[kPicks];
+#pragma unroll
+    for (uint32_t j = 0; j < kPicks; ++j) {
+      m[j] = __ldcg(m_params.meta + m_row * kPicks + j);
+    }
+    Vec v;
+    uint4 yv[kPicks];
+    float4 g0[kPicks], g1[kPicks];
+    if (m_routed) {
+#pragma unroll
+      for (uint32_t j = 0; j < kPicks; ++j) {
+        if (m[j].x >= 0) {
+          const size_t yo = (static_cast<size_t>(m[j].x) * kTokens + m_row) * kHiddenSize + 8 * m_col;
+          yv[j] = __ldcg(reinterpret_cast<const uint4*>(m_params.y + yo));
+          const auto* g =
+              reinterpret_cast<const float4*>(m_params.gain + static_cast<size_t>(m[j].y) * kHiddenSize + 8 * m_col);
+          g0[j] = __ldg(g);
+          g1[j] = __ldg(g + 1);
+        }
+      }
+    } else {
+      v.load(assume_global(m_params.shared), m_idx);
+    }
+    for (uint32_t j = warp; j < kPicks; j += warps) {
+      if (m[j].x >= 0) {
+        const float* sq = m_params.ssq + (static_cast<size_t>(m[j].x) * kTokens + m_row) * kTiles;
+        float s = __ldcg(sq + lane) + __ldcg(sq + 32 + lane);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          s += __shfl_xor_sync(0xffffffffu, s, o);
+        }
+        if (lane == 0) {
+          s_rstd[j] = rsqrtf(s / static_cast<float>(kHiddenSize) + m_params.eps);
+        }
+      }
+    }
+    __syncthreads();
+    if (m_routed) {
+      float acc[8];
+#pragma unroll
+      for (uint32_t i = 0; i < 8; ++i) {
+        acc[i] = 0.0f;
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < kPicks; ++j) {
+        if (m[j].x >= 0) {
+          const float rstd = s_rstd[j];
+          const float w = __int_as_float(m[j].z);
+          const uint32_t yw[4] = {yv[j].x, yv[j].y, yv[j].z, yv[j].w};
+          const float g[8] = {g0[j].x, g0[j].y, g0[j].z, g0[j].w, g1[j].x, g1[j].y, g1[j].z, g1[j].w};
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) {
+            const float y0 = __uint_as_float(yw[i] << 16);
+            const float y1 = __uint_as_float(yw[i] & 0xffff0000u);
+            const float n0 = __bfloat162float(__float2bfloat16_rn(y0 * rstd * g[2 * i]));
+            const float n1 = __bfloat162float(__float2bfloat16_rn(y1 * rstd * g[2 * i + 1]));
+            acc[2 * i] += n0 * w;
+            acc[2 * i + 1] += n1 * w;
+          }
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        v[i] = __floats2bfloat162_rn(acc[2 * i], acc[2 * i + 1]);
+      }
+    }
+    return v;
+  }
+
+  static Params make_params(
+      CallShape& shape, TensorView shared, TensorView y, TensorView ssq, TensorView gain, TensorView meta, float eps) {
+    shape.verify_tensor(shared, kHiddenSize);
+    return {
+        .shared = get_pointer<const bf16_t>(shared),
+        .y = get_pointer<const bf16_t>(y),
+        .ssq = get_pointer<const float>(ssq),
+        .gain = get_pointer<const float>(gain),
+        .meta = get_pointer<const int4>(meta),
+        .eps = eps,
+    };
+  }
+
+ private:
+  const Params& m_params;
+  uint32_t m_row;
+  bool m_routed;
+  uint32_t m_col;
+  uint32_t m_idx;
+};
+
 /**
  * \brief Ergo's MoE boundary (`ergo_moe_out_norm_residual_norm`) on the all-reduced shared and routed partials:
  *        `branch = bf16(routed + bf16(shared / rms(shared) * sw))`, then `ErgoNormResidualNorm` of the branch. Runs

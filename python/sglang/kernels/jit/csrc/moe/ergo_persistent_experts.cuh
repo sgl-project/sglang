@@ -51,13 +51,30 @@
 #ifndef ERGO_PE_LOCAL
 #define ERGO_PE_LOCAL 0
 #endif
+// ERGO_PE_RAW_TAIL (SGLANG_OPT_ERGO_PE_RAW_TAIL, with ERGO_PE_LOCAL): the local build without its weighted sum,
+// `run_local_raw` only: CTA 0 writes each token's picks in k order ({slot, window, weight}) to Params::rawMeta after
+// the placement, and the final units only empty their slices of the Lamport copy (no y-flag waits, no y / sums of
+// squares / gain loads, no partial store). The push MoE boundary's prologue (`ErgoPeRawPackLoad`) forms the routed
+// partial from y, the sums of squares, the gains and the picks with the final unit's arithmetic and order.
+#ifndef ERGO_PE_RAW_TAIL
+#define ERGO_PE_RAW_TAIL 0
+#endif
+#if ERGO_PE_RAW_TAIL && !ERGO_PE_LOCAL
+#error "ERGO_PE_RAW_TAIL is an option of the ERGO_PE_LOCAL build"
+#endif
 // Each build has its own names (the host code's inline statics and the kernel symbol are not shared between builds).
-#if ERGO_PE_PDL && ERGO_PE_LOCAL
+#if ERGO_PE_PDL && ERGO_PE_RAW_TAIL
+#define ergo_persistent ergo_persistent_fast_raw_pdl
+#define ErgoPersistentExperts ErgoPersistentExpertsFastRawPdl
+#elif ERGO_PE_PDL && ERGO_PE_LOCAL
 #define ergo_persistent ergo_persistent_fast_local_pdl
 #define ErgoPersistentExperts ErgoPersistentExpertsFastLocalPdl
 #elif ERGO_PE_PDL
 #define ergo_persistent ergo_persistent_fast_pdl
 #define ErgoPersistentExperts ErgoPersistentExpertsFastPdl
+#elif ERGO_PE_RAW_TAIL
+#define ergo_persistent ergo_persistent_fast_raw
+#define ErgoPersistentExperts ErgoPersistentExpertsFastRaw
 #elif ERGO_PE_LOCAL
 #define ergo_persistent ergo_persistent_fast_local
 #define ErgoPersistentExperts ErgoPersistentExpertsFastLocal
@@ -215,6 +232,9 @@ struct Params
     float scaling;
     float eps;
     int flags;
+#if ERGO_PE_RAW_TAIL
+    int4* rawMeta; // [8 tokens][8 picks]: {slot or -1, window, weight bits, 0}, the picks in k order
+#endif
 };
 
 
@@ -2086,6 +2106,32 @@ __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant
         __syncthreads();
     }
     int const E = *reinterpret_cast<int const*>(ms + kMsE);
+#if ERGO_PE_RAW_TAIL
+    // each token's picks in k order for the push prologue (the placement ends with a block barrier)
+    if (blockIdx.x == 0 && tid < kTok * kTopK)
+    {
+        int const t = tid / kTopK;
+        int const j = tid % kTopK;
+        int8_t const* tokSlot = reinterpret_cast<int8_t const*>(ms + kMsTokSlot) + t * kTopK;
+        float const* wS = reinterpret_cast<float const*>(ms + kMsW) + t * kTopK;
+        int4 m = make_int4(-1, 0, 0, 0);
+        int seen = 0;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k)
+        {
+            int const s = t < p.T ? tokSlot[k] : -1;
+            if (s >= 0)
+            {
+                if (seen == j)
+                {
+                    m = make_int4(s, reinterpret_cast<int const*>(ms + kMsSlotWin)[s], __float_as_int(wS[k]), 0);
+                }
+                ++seen;
+            }
+        }
+        p.rawMeta[tid] = m;
+    }
+#endif
     int const sd = sdEarly;
     if (sd < 0 || (sd >> 8) >= kDoms || (sd & 0xff) >= p.nDom[(sd >> 8) & 1])
     {
@@ -2150,6 +2196,13 @@ __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant
     }
     // final units on CTAs 0 .. 16 T - 1; CTAs 16 T .. 127 empty the all-reduce rows past T
     int const fu = static_cast<int>(blockIdx.x);
+#if ERGO_PE_RAW_TAIL
+    // the weighted sum runs in the push prologue: only the Lamport slices (rows < T included)
+    if (fu < kTok * kFinalPerTok)
+    {
+        arClearSlice(p, fu, epoch);
+    }
+#else
     if (fu < p.T * kFinalPerTok)
     {
         finalUnit(p, ms, fu, epoch);
@@ -2158,6 +2211,7 @@ __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant
     {
         arClearSlice(p, fu, epoch);
     }
+#endif
     // the last CTA to finish advances the epoch
     if (tid == 0)
     {
@@ -2194,7 +2248,7 @@ struct ErgoPersistentExperts
         impl(wimg_ptrs, sm_dom, n_dom0, n_dom1, logits, bias, x, gain, part, part_flag, h, hsf, h_flag, y, ssq, y_flag,
             out, epoch, ar_peers, shared, shared_out, rank, windows, scaling, eps, l2_ahead);
     }
-#else
+#elif !ERGO_PE_RAW_TAIL
     /// `run` without the exchange (ERGO_PE_LOCAL): `out` gets this rank's routed partial (bf16), for a caller that
     /// all-reduces it itself; `ar_peers` must still be the receive area, whose copy the kernel keeps emptying.
     static void run_local(tvm::ffi::TensorView wimg_ptrs, tvm::ffi::TensorView sm_dom, int64_t n_dom0, int64_t n_dom1,
@@ -2212,6 +2266,30 @@ struct ErgoPersistentExperts
             out, epoch, ar_peers, tvm::ffi::Optional<tvm::ffi::TensorView>(),
             tvm::ffi::Optional<tvm::ffi::TensorView>(), rank, windows, scaling, eps, l2_ahead);
     }
+#else
+    /// `run_local` without the weighted sum (ERGO_PE_RAW_TAIL): `out` (shape only) is not written; `meta` (int32
+    /// [8 * 8 * 4]) gets the tokens' picks, and y / ssq keep the experts' outputs, for the push prologue that sums
+    /// them (`ErgoPeRawPackLoad`). Valid until the next launch on the workspace.
+    static void run_local_raw(tvm::ffi::TensorView wimg_ptrs, tvm::ffi::TensorView sm_dom, int64_t n_dom0,
+        int64_t n_dom1, tvm::ffi::TensorView logits, tvm::ffi::TensorView bias, tvm::ffi::TensorView x,
+        tvm::ffi::TensorView gain, tvm::ffi::TensorView part, tvm::ffi::TensorView part_flag, tvm::ffi::TensorView h,
+        tvm::ffi::TensorView hsf, tvm::ffi::TensorView h_flag, tvm::ffi::TensorView y, tvm::ffi::TensorView ssq,
+        tvm::ffi::TensorView y_flag, tvm::ffi::TensorView out, tvm::ffi::TensorView epoch,
+        tvm::ffi::TensorView ar_peers, int64_t rank, int64_t windows, double scaling, double eps, int64_t l2_ahead,
+        tvm::ffi::TensorView meta)
+    {
+        using namespace host;
+        namespace em = ergo_persistent;
+        TensorMatcher({em::kTok * em::kTopK * 4}).with_dtype<int32_t>().with_device<kDLCUDA>().verify(meta);
+        CHECK_HOST(reinterpret_cast<uintptr_t>(meta.data_ptr()) % 16 == 0) << "ergo_persistent_experts: meta alignment";
+        TensorMatcher({em::kRanks}).with_dtype<int64_t>().with_device<kDLCPU>().verify(ar_peers);
+        CHECK_HOST(static_cast<int64_t const*>(ar_peers.data_ptr())[0] != 0)
+            << "ergo_persistent_experts: run_local_raw needs the receive area";
+        impl(wimg_ptrs, sm_dom, n_dom0, n_dom1, logits, bias, x, gain, part, part_flag, h, hsf, h_flag, y, ssq, y_flag,
+            out, epoch, ar_peers, tvm::ffi::Optional<tvm::ffi::TensorView>(),
+            tvm::ffi::Optional<tvm::ffi::TensorView>(), rank, windows, scaling, eps, l2_ahead,
+            static_cast<int4*>(meta.data_ptr()));
+    }
 #endif
 
 private:
@@ -2221,7 +2299,8 @@ private:
         tvm::ffi::TensorView h_flag, tvm::ffi::TensorView y, tvm::ffi::TensorView ssq, tvm::ffi::TensorView y_flag,
         tvm::ffi::TensorView out, tvm::ffi::TensorView epoch, tvm::ffi::TensorView ar_peers,
         tvm::ffi::Optional<tvm::ffi::TensorView> shared, tvm::ffi::Optional<tvm::ffi::TensorView> shared_out,
-        int64_t rank, int64_t windows, double scaling, double eps, int64_t l2_ahead)
+        int64_t rank, int64_t windows, double scaling, double eps, int64_t l2_ahead,
+        [[maybe_unused]] int4* raw_meta = nullptr)
     {
         using namespace host;
         namespace em = ergo_persistent;
@@ -2314,6 +2393,10 @@ private:
         CHECK_HOST(l2_ahead >= 0 && (l2_ahead & 255) + em::kStages <= em::kThreads && l2_ahead < (1 << 24))
             << "ergo_persistent_experts: l2_ahead " << l2_ahead;
         p.flags = static_cast<int>(l2_ahead);
+#if ERGO_PE_RAW_TAIL
+        CHECK_HOST(raw_meta != nullptr) << "ergo_persistent_experts: the raw-tail build runs run_local_raw only";
+        p.rawMeta = raw_meta;
+#endif
         host::init_once([] {
             CHECK_CUDA(cudaFuncSetAttribute(
                 em::ergoExpertsKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, em::kSmAlloc));

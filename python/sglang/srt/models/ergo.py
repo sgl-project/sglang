@@ -54,7 +54,9 @@ from sglang.srt.layers.moe.ergo_persistent_experts import (
     ergo_persistent_experts_supported,
     forward_ergo_persistent_experts,
     forward_ergo_persistent_experts_partial,
+    forward_ergo_persistent_experts_raw,
     init_ergo_persistent_experts_runtime,
+    persistent_experts_raw_tail,
 )
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher import base as _td
@@ -139,6 +141,9 @@ _AR_NORM_TWO_SHOT_TRIGGER = (
 # partial goes into the AR_NORM_FUSION push MoE boundary with the shared one
 # (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY).
 _PE_PUSH_BOUNDARY = envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get()
+# With it: the routed partial's weighted sum in the push MoE boundary's prologue
+# (SGLANG_OPT_ERGO_PE_RAW_TAIL).
+_PE_RAW_TAIL = _PE_PUSH_BOUNDARY and envs.SGLANG_OPT_ERGO_PE_RAW_TAIL.get()
 # MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
 # kernel beside it and the reduce + MoE boundary norms after it, in decode and target
 # verify of at most _SHARED_AR_SPLIT_MAX_ROWS rows
@@ -724,14 +729,22 @@ class ErgoBlock(nn.Module):
 
     def _ar_norm_moe_boundary(self, comm, shared, routed, res, next_norm):
         """`ergo_moe_out_norm_residual_norm` of the all-reduced shared and routed
-        partials as one push kernel (no pack kernel), 1-shot."""
+        partials as one push kernel (no pack kernel), 1-shot. `routed`: this rank's
+        partial, or (SGLANG_OPT_ERGO_PE_RAW_TAIL) a dict of the persistent experts'
+        raw outputs, which the push kernel's prologue sums into the same partial."""
         from sglang.kernels.ops.communication.fused_all_reduce import push
 
         fn, fr, ff = self.post_ffn_norm, self.post_ffn_residual, self.feed_forward
-        return push.ergo_moe_out_all_reduce_norm_residual_norm(
+        raw = isinstance(routed, dict)
+        op = (
+            push.ergo_pe_raw_moe_out_all_reduce_norm_residual_norm
+            if raw
+            else push.ergo_moe_out_all_reduce_norm_residual_norm
+        )
+        return op(
             comm,
             shared.contiguous(),
-            routed.contiguous(),
+            routed if raw else routed.contiguous(),
             res.contiguous(),
             shared_norm_weight=ff.shared_expert_output_norm.scale,
             branch_norm_weight=fn.weight,
@@ -1468,12 +1481,20 @@ class ErgoMoEFeedForward(nn.Module):
     def _persistent_experts_partials(self, x: torch.Tensor):
         # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the kernel without its exchange; this
         # rank's shared and routed partials for the caller's push MoE boundary.
+        # With SGLANG_OPT_ERGO_PE_RAW_TAIL the routed "partial" is a dict of the
+        # experts' raw outputs, summed in the push boundary's prologue.
         side = None
         if _ROUTER_SIDE_STREAM and x.is_cuda:
             side = _SideRouterLogits(x, self.gate_kernel)
         sh = _up_relu2(self.shared_up_proj, x)
         sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
-        routed = forward_ergo_persistent_experts_partial(
+        raw = _PE_RAW_TAIL and persistent_experts_raw_tail()
+        fwd = (
+            forward_ergo_persistent_experts_raw
+            if raw
+            else forward_ergo_persistent_experts_partial
+        )
+        routed = fwd(
             weights=self.persistent_experts,
             hidden_states=x,
             router_logits=self.compute_router_logits(x) if side is None else side.get(),

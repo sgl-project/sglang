@@ -9,7 +9,8 @@ blocks, streams the touched experts' weights as contiguous unit images split eve
 ReLU^2 and Ergo's per-expert output RMSNorm, and sums the routes into ``out`` across all 8 ranks; ``shared`` (a
 partial of the sharded shared expert) is reduced into ``shared_out`` in the same exchange.
 ``ergo_persistent_experts_local`` (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY, the kernel's ``ERGO_PE_LOCAL`` build) skips the
-exchange and returns this rank's routed partial.
+exchange and returns this rank's routed partial; ``ergo_persistent_experts_local_raw`` (SGLANG_OPT_ERGO_PE_RAW_TAIL,
+``ERGO_PE_RAW_TAIL``) also leaves the weighted sum to the push MoE boundary's prologue.
 """
 
 from __future__ import annotations
@@ -45,19 +46,22 @@ def _jit_module_fast(pdl: int = 0) -> Module:
 
 
 @cache_once
-def _jit_module_local(pdl: int = 0) -> Module:
+def _jit_module_local(pdl: int = 0, raw: bool = False) -> Module:
     # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the build without the exchange (ERGO_PE_LOCAL, own names); pdl as in
-    # _jit_module_fast
+    # _jit_module_fast; raw (SGLANG_OPT_ERGO_PE_RAW_TAIL): its ERGO_PE_RAW_TAIL build (own names, run_local_raw only)
+    kind, fn = ("raw", "run_local_raw") if raw else ("local", "run_local")
     return load_jit(
-        "ergo_persistent_experts_fast_local" + ("_pdl" if pdl else ""),
+        "ergo_persistent_experts_fast_" + kind + ("_pdl" if pdl else ""),
         cuda_files=["moe/ergo_persistent_experts.cuh"],
         cuda_wrappers=[
             (
-                "run_local",
-                "ErgoPersistentExpertsFastLocal%s::run_local" % ("Pdl" if pdl else ""),
+                fn,
+                "ErgoPersistentExpertsFast%s%s::%s"
+                % (kind.title(), "Pdl" if pdl else "", fn),
             )
         ],
-        extra_cuda_cflags=["-DERGO_PE_LOCAL=1", "-DERGO_PE_PDL=%d" % (1 if pdl else 0)],
+        extra_cuda_cflags=["-DERGO_PE_LOCAL=1", "-DERGO_PE_PDL=%d" % (1 if pdl else 0)]
+        + (["-DERGO_PE_RAW_TAIL=1"] if raw else []),
         cuda_arch_policy="specific",
     )
 
@@ -174,4 +178,56 @@ def ergo_persistent_experts_local(
         routed_scaling_factor,
         eps,
         l2_ahead,
+    )
+
+
+@debug_kernel_api
+def ergo_persistent_experts_local_raw(
+    *,
+    wimg_ptrs: torch.Tensor,
+    sm_dom: torch.Tensor,
+    num_sms_per_domain: tuple[int, int],
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    x: torch.Tensor,
+    gain: torch.Tensor,
+    workspace: dict[str, torch.Tensor],
+    ar_peers: torch.Tensor,
+    rank: int,
+    windows: int,
+    routed_scaling_factor: float,
+    eps: float,
+    l2_ahead: int = 0,
+    pdl: int = 0,
+) -> None:
+    """`ergo_persistent_experts_local` without its weighted sum (SGLANG_OPT_ERGO_PE_RAW_TAIL): the experts' outputs
+    stay in ``workspace["y"]`` / ``["ssq"]`` and the tokens' picks go to ``workspace["meta"]`` (int32 [256]), for the
+    push MoE boundary's `ErgoPeRawPackLoad` prologue, which forms the same routed partial."""
+    w = workspace
+    _jit_module_local(pdl, raw=True).run_local_raw(
+        wimg_ptrs,
+        sm_dom,
+        num_sms_per_domain[0],
+        num_sms_per_domain[1],
+        logits,
+        bias,
+        x,
+        gain,
+        w["part"],
+        w["part_flag"],
+        w["h"],
+        w["hsf"],
+        w["h_flag"],
+        w["y"],
+        w["ssq"],
+        w["y_flag"],
+        x,  # out: shape only, not written
+        w["epoch"],
+        ar_peers,
+        rank,
+        windows,
+        routed_scaling_factor,
+        eps,
+        l2_ahead,
+        w["meta"],
     )

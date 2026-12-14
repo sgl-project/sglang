@@ -3180,6 +3180,11 @@ class Envs:
     # all-reduces it with the shared expert's partial and runs the norms (one push kernel instead of the kernel's
     # Lamport exchange + the separate norm kernel). Same sums; the norms as the AR_NORM_FUSION MoE boundary.
     SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY = EnvBool(False)
+    # with ..._PE_PUSH_BOUNDARY and ..._PERSISTENT_EXPERTS_FAST: the experts kernel ends after its experts (no final
+    # units: no y-flag waits, no weighted-sum loads, no routed partial store) and the push MoE boundary's prologue
+    # forms the routed partial from the experts' outputs after the experts' grid completes. Same arithmetic and order
+    # as the kernel's final units: bit-identical outputs.
+    SGLANG_OPT_ERGO_PE_RAW_TAIL = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

@@ -147,4 +147,59 @@ void ergo_moe_out_all_reduce_norm_residual_norm(
   Launcher::template launch_multicast_if_available<kFlags, Pro, Epi>(comm, shape, pro, epi);
 }
 
+// MoE boundary with the persistent experts' weighted sum in its prologue (SGLANG_OPT_ERGO_PE_RAW_TAIL): as
+// `ergo_moe_out_all_reduce_norm_residual_norm`, the routed partial formed from the raw-tail launch's `y [64 * 8 * H]`
+// bf16, `ssq [64 * 8 * 64]` fp32, `gain [win, H]` fp32 and `meta [8 * 8 * 4]` int32 (`ErgoPeRawPackLoad`).
+template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTriggerAfterPush>
+void ergo_pe_raw_moe_out_all_reduce_norm_residual_norm(
+    CommunicatorRef comm,
+    TensorView shared,
+    TensorView y,
+    TensorView ssq,
+    TensorView gain,
+    TensorView meta,
+    double pe_eps,
+    TensorView residual,
+    TensorView shared_norm_weight,
+    TensorView branch_norm_weight,
+    TensorView branch_coefficient,
+    TensorView residual_coefficient,
+    TensorView next_norm_weight,
+    TensorView residual_out,
+    TensorView next_input,
+    float eps) {
+  using Launcher = PushLauncher<kWorldSize, 2 * kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
+  using Pro = ErgoPeRawPackLoad<kHiddenSize, kClusterSize>;
+  using Epi = ErgoMoeOutNormResidualNorm<kHiddenSize, kClusterSize>;
+  constexpr uint32_t kFlags = ONE_WAVE | (kTriggerAfterPush ? TRIGGER_AFTER_PUSH : EMPTY_FLAG);
+  CallShape shape;
+  const auto pro = Pro::make_params(shape, shared, y, ssq, gain, meta, static_cast<float>(pe_eps));
+  TensorMatcher({64 * 8 * static_cast<int64_t>(kHiddenSize)})
+      .with_dtype<bf16_t>()
+      .with_device(shape.m_device)
+      .ensure_alignment(16)
+      .verify(y);
+  TensorMatcher({64 * 8 * 64}).with_dtype<float>().with_device(shape.m_device).ensure_alignment(16).verify(ssq);
+  TensorMatcher({-1, static_cast<int64_t>(kHiddenSize)})
+      .with_dtype<float>()
+      .with_device(shape.m_device)
+      .ensure_alignment(16)
+      .verify(gain);
+  TensorMatcher({8 * 8 * 4}).with_dtype<int32_t>().with_device(shape.m_device).ensure_alignment(16).verify(meta);
+  RuntimeCheck(shape.get_num_tokens() <= 8, "ergo_pe_raw: at most 8 rows");
+  ergo_detail::verify_f32_weight(shape, shared_norm_weight, kHiddenSize);
+  const auto epi = ergo_detail::make_params<kHiddenSize>(
+      shape,
+      residual_out,
+      next_input,
+      residual,
+      get_pointer<const float>(shared_norm_weight),
+      branch_norm_weight,
+      branch_coefficient,
+      residual_coefficient,
+      next_norm_weight,
+      eps);
+  Launcher::template launch_multicast_if_available<kFlags, Pro, Epi>(comm, shape, pro, epi);
+}
+
 }  // namespace sglang::host::distributed::push
