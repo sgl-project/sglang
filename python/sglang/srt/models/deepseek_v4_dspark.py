@@ -717,6 +717,9 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
+            # Only enabled SM90 MegaMHC carries the shifted boundary across
+            # draft stages; other platforms retain their materialized seam.
+            allow_cross_layer_fusion=self.mega_mhc_enabled_phases[1],
         )
 
 

@@ -51,7 +51,6 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_pair_takes_flashinfer,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
@@ -268,7 +267,6 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
-    is_decode: Optional[bool] = None
     mega_mhc_enabled: Optional[bool] = None
 
 
@@ -309,7 +307,6 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
-    is_decode: Optional[bool] = None,
     mega_mhc_enabled: Optional[bool] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
@@ -329,7 +326,6 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
-        is_decode=is_decode,
         mega_mhc_enabled=mega_mhc_enabled,
     )
 
@@ -785,23 +781,7 @@ def _compute_triplet(
     return coefficients
 
 
-def mega_mhc_is_decode(forward_batch: Optional[ForwardBatch]) -> Optional[bool]:
-    """Classify the semantic phase before MLP-sync relabeling and row padding."""
-    if forward_batch is None:
-        return None
-    mode = forward_batch.forward_mode
-    if mode == ForwardMode.EXTEND:
-        # MAX_LEN MLP sync presents decode/verify (and idle) ranks as EXTEND.
-        # Only unwrap that label; a reused IDLE batch may retain a saved mode.
-        mode = getattr(forward_batch, "_original_forward_mode", None) or mode
-    if mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2():
-        return True
-    if mode.is_extend():
-        return False
-    return None
-
-
-def _can_use_mega_mhc(cfg: HcConfig, is_decode: Optional[bool]) -> bool:
+def _can_use_mega_mhc(cfg: HcConfig, is_decode: bool = False) -> bool:
     platform = get_platform()
     if _is_hip:
         return (
@@ -815,19 +795,10 @@ def _can_use_mega_mhc(cfg: HcConfig, is_decode: Optional[bool]) -> bool:
     if platform.is_sm100 and is_decode is False:
         return envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() and not cfg.cp_prefill
     if not (
-        platform.is_sm90
-        and cfg.pre_from_prev
-        and cfg.hidden == 5120
-        and cfg.mult == 4
-        and is_decode is not None
+        platform.is_sm90 and cfg.pre_from_prev and cfg.hidden == 5120 and cfg.mult == 4
     ):
         return False
-    enabled = (
-        envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_DECODE.get()
-        if is_decode
-        else envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90_PREFILL.get()
-    )
-    if not enabled:
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_SM90.get():
         return False
     # The SM90 split-K heuristic changes reduction order with the row count.
     if is_batch_invariant_mode_enabled():
@@ -919,12 +890,7 @@ def _post_fusion(
         and (
             next.mega_mhc_enabled
             if next.mega_mhc_enabled is not None
-            else _can_use_mega_mhc(
-                cfg,
-                next.is_decode
-                if next.is_decode is not None
-                else (False if next.extend else None),
-            )
+            else _can_use_mega_mhc(cfg, is_decode=not next.extend)
         )
     ):
         if _is_hip:
