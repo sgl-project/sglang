@@ -474,11 +474,23 @@ def _build_online_quant_config(
     packed_modules_mapping: Dict[str, List[str]],
     source_quant_config: Optional[Dict[str, Any]] = None,
 ) -> QuantizationConfig:
-    if source_quant_config is None and caps.requantization_sources:
+    has_checkpoint_quant = hasattr(model_config, "checkpoint_quantization")
+    checkpoint_quantization = getattr(model_config, "checkpoint_quantization", None)
+    if (
+        source_quant_config is None
+        and caps.requantization_sources
+        and (not has_checkpoint_quant or checkpoint_quantization is not None)
+    ):
         hf_folder = _resolve_hf_folder(
             model_config.model_path, model_config, load_config
         )
         source_quant_config = _load_sidecar_source_quant_config(hf_folder, caps)
+    if (
+        source_quant_config is None
+        and checkpoint_quantization is not None
+        and caps.supports_requantization_from(checkpoint_quantization)
+    ):
+        source_quant_config = {"quant_method": checkpoint_quantization}
     quant_config = quant_cls.from_online_config(
         quant_method,
         model_config=model_config,
@@ -508,15 +520,23 @@ def _get_quant_config(
         checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
     )
 
-    if not caps.supports_offline:
+    online_quantization = getattr(model_config, "online_quantization", None)
+    if online_quantization is not None or not caps.supports_offline:
+        has_checkpoint_quant = hasattr(model_config, "checkpoint_quantization")
+        checkpoint_quantization = getattr(model_config, "checkpoint_quantization", None)
+        effective_source_quant_config = (
+            None
+            if (has_checkpoint_quant and checkpoint_quantization is None)
+            else hf_quant_config
+        )
         return _build_online_quant_config(
             quant_cls,
-            quant_method,
+            online_quantization or quant_method,
             caps,
             model_config,
             load_config,
             packed_modules_mapping,
-            source_quant_config=hf_quant_config,
+            source_quant_config=effective_source_quant_config,
         )
 
     if hf_quant_config is not None:

@@ -140,6 +140,14 @@ from sglang.srt.arg_groups.choices import (  # noqa: F401
     add_radix_supported_deterministic_attention_backend_choices,
     add_rl_on_policy_target_choices,
 )
+
+# isort: split
+from sglang.srt.arg_groups.choices import (
+    ONLINE_QUANTIZATION_CHOICES as ONLINE_QUANTIZATION_CHOICES,
+)
+from sglang.srt.arg_groups.choices import (
+    add_online_quantization_method_choices as add_online_quantization_method_choices,
+)
 from sglang.srt.arg_groups.fields import collect_input_fields
 from sglang.srt.arg_groups.fields.device import (
     Device,

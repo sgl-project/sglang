@@ -10,6 +10,7 @@ import random
 import socket
 from typing import Any
 
+from sglang.srt.arg_groups.choices import normalize_online_quantization
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -617,10 +618,25 @@ def handle_missing_default_values(server_args: Any):
             speculative_draft_model_quantization=cfg.quantization,
         )
 
+    # Normalize --online-quantization aliases (e.g. nvfp4_online -> nvfp4) and
+    # validate explicit --quantization / --online-quantization combinations.
+    online_quantization = normalize_online_quantization(cfg.online_quantization)
+    if online_quantization != cfg.online_quantization:
+        declare_resolution(
+            server_args,
+            "_handle_missing_default_values",
+            online_quantization=online_quantization,
+        )
+
     # Resolve --quantization unquant before model config validation. Record
     # the explicit opt-out so later auto-detection does not re-enable
     # quantization.
     if cfg.quantization == "unquant":
+        if online_quantization is not None:
+            raise ValueError(
+                "Cannot specify both `--quantization unquant` and "
+                f"`--online-quantization {online_quantization}`."
+            )
         declare_resolution(
             server_args,
             "_handle_missing_default_values",
@@ -629,6 +645,23 @@ def handle_missing_default_values(server_args: Any):
         server_args._quantization_explicitly_unset = True
     else:
         server_args._quantization_explicitly_unset = False
+        if cfg.quantization is not None and online_quantization is not None:
+            from sglang.srt.layers.quantization import get_quantization_capabilities
+
+            caps = get_quantization_capabilities(online_quantization)
+            if not caps.supports_online:
+                raise ValueError(
+                    f"Quantization method '{online_quantization}' does not support "
+                    f"online quantization. Use `--quantization {online_quantization}` "
+                    "for pre-quantized checkpoints."
+                )
+            if not caps.supports_requantization_from(cfg.quantization):
+                raise ValueError(
+                    f"Cannot combine `--quantization {cfg.quantization}` with "
+                    f"`--online-quantization {online_quantization}`: online "
+                    f"requantization from '{cfg.quantization}' to "
+                    f"'{online_quantization}' is not supported."
+                )
     if cfg.speculative_draft_model_quantization == "unquant":
         declare_resolution(
             server_args,

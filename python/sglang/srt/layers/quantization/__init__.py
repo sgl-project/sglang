@@ -179,6 +179,13 @@ QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 def _resolve_quantization_config(
     quantization: str, *, enforce_cpu_amx: bool = True
 ) -> Type[QuantizationConfig]:
+    if current_platform.is_out_of_tree():
+        config = current_platform.get_quantization_config(quantization)
+
+        # If the platform has a quantization config, use it else fall back to built-ins
+        if config is not None:
+            return config
+
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "
@@ -195,18 +202,20 @@ def _resolve_quantization_config(
         else:
             return CPU_QUANTIZATION_METHODS[quantization]
 
-    if current_platform.is_out_of_tree():
-        config = current_platform.get_quantization_config(quantization)
-
-        # If the platform has a quantization config, use it else use the default
-        if config is not None:
-            return config
-
     return QUANTIZATION_METHODS[quantization]
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
     return _resolve_quantization_config(quantization, enforce_cpu_amx=True)
+
+
+def is_quantization_method_supported(quantization: str) -> bool:
+    quantization = quantization.lower()
+    try:
+        _resolve_quantization_config(quantization, enforce_cpu_amx=False)
+        return True
+    except ValueError:
+        return False
 
 
 def get_quantization_capabilities(quantization: str) -> QuantizationModeCapabilities:
@@ -216,19 +225,19 @@ def get_quantization_capabilities(quantization: str) -> QuantizationModeCapabili
 
 
 def is_online_quantization_supported(quantization: str) -> bool:
-    quantization = quantization.lower()
-    if quantization not in QUANTIZATION_METHODS:
+    try:
+        return get_quantization_capabilities(quantization).supports_online
+    except ValueError:
         return False
-    return get_quantization_capabilities(quantization).supports_online
 
 
 def is_requantization_supported(
     target_method: str, source_format: str | None = None
 ) -> bool:
-    target_method = target_method.lower()
-    if target_method not in QUANTIZATION_METHODS:
+    try:
+        caps = get_quantization_capabilities(target_method)
+    except ValueError:
         return False
-    caps = get_quantization_capabilities(target_method)
     if source_format is None:
         return bool(caps.requantization_sources)
     return caps.supports_requantization_from(source_format)

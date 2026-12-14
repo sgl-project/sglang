@@ -98,14 +98,15 @@ def handle_moe_kernel_config(server_args: Any):
     run_post_process_pass(server_args, _moe_runner_backend_quant_constraints)
 
     view = resolved_view(server_args)
+    quantization = getattr(view, "online_quantization", None) or view.quantization
     if view.moe_runner_backend == "flashinfer_cutlass":
-        assert view.quantization in [
+        assert quantization in [
             "modelopt_fp4",
             "modelopt_fp8",
             "modelopt_mixed",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
+            f"Invalid quantization '{quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
         )
         assert view.ep_size in [
             1,
@@ -115,17 +116,18 @@ def handle_moe_kernel_config(server_args: Any):
     if view.moe_runner_backend == "flashinfer_cutedsl":
         # modelopt_mixed with non-NVFP4 MoE layers is rejected at load time.
         assert (
-            view.quantization
+            quantization
             in [
                 "modelopt_fp4",
                 "modelopt_mixed",
+                "nvfp4",
                 "nvfp4_online",
                 "mxfp8",
                 "minimax_m3_nvfp4",
             ]
             or model_config_of(server_args).nvfp4_moe_meta is not None
         ), (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
+            f"Invalid quantization '{quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4', 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
         )
         if view.moe_a2a_backend == "none":
             # The standard runner uses both the local expert range and the
@@ -148,14 +150,14 @@ def handle_moe_kernel_config(server_args: Any):
             f"got '{view.moe_a2a_backend}'."
         )
         if view.moe_a2a_backend == "deepep" and (
-            view.quantization == "nvfp4_online"
+            quantization in ("nvfp4", "nvfp4_online")
             or envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get()
         ):
             raise ValueError(
                 "flashinfer_cutedsl per-token NVFP4 activation requires "
                 "moe_a2a_backend='none' or 'flashinfer_nvlink_one_sided'."
             )
-        if view.quantization == "minimax_m3_nvfp4":
+        if quantization == "minimax_m3_nvfp4":
             if view.moe_a2a_backend != "deepep":
                 raise ValueError(
                     "MiniMax-M3 NVFP4 on flashinfer_cutedsl requires "
@@ -169,8 +171,9 @@ def handle_moe_kernel_config(server_args: Any):
                 )
 
     if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
-        assert view.quantization in [
+        assert quantization in [
             "modelopt_fp4",
+            "nvfp4",
             "nvfp4_online",
             "fp8",
             "mxfp8",
@@ -179,20 +182,21 @@ def handle_moe_kernel_config(server_args: Any):
             "compressed-tensors",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM MOE supports only: 'modelopt_fp4', 'nvfp4_online', 'fp8', 'modelopt_fp8', 'modelopt_mixed', 'compressed-tensors', or bfloat16 (None)."
+            f"Invalid quantization '{quantization}'. \nFlashInfer TRTLLM MOE supports only: 'modelopt_fp4', 'nvfp4', 'nvfp4_online', 'fp8', 'modelopt_fp8', 'modelopt_mixed', 'compressed-tensors', or bfloat16 (None)."
         )
 
     if view.moe_runner_backend == "flashinfer_trtllm_routed":
-        assert view.quantization in [
+        assert quantization in [
             "fp8",
             "mxfp8",
             "modelopt_fp4",
             "modelopt_mixed",
+            "nvfp4",
             "nvfp4_online",
             "minimax_m3_nvfp4",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
+            f"Invalid quantization '{quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
 
     # The runner-driven shared-experts fusion disables moved to the
@@ -200,13 +204,15 @@ def handle_moe_kernel_config(server_args: Any):
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _moe_runner_fusion_disable)
 
-    if resolved_view(server_args).moe_runner_backend == "cutlass" and resolved_view(
-        server_args
-    ).quantization in [
+    final_view = resolved_view(server_args)
+    final_quantization = (
+        getattr(final_view, "online_quantization", None) or final_view.quantization
+    )
+    if final_view.moe_runner_backend == "cutlass" and final_quantization in [
         "fp8",
         "mxfp8",
     ]:
-        assert resolved_view(server_args).ep_size == 1, (
+        assert final_view.ep_size == 1, (
             "FP8/MXFP8 Cutlass MoE is only supported with ep_size == 1"
         )
 
@@ -223,13 +229,14 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
         )
 
     dispatch_type = cli_dispatch_type or "auto"
+    quantization = getattr(cfg, "online_quantization", None) or cfg.quantization
 
     supports_nvfp4_dispatch = (
-        cfg.quantization == "modelopt_fp4"
+        quantization == "modelopt_fp4"
         or model_config_of(server_args).nvfp4_moe_meta is not None
     )
     if dispatch_type == "auto":
-        if cfg.quantization == "mxfp8":
+        if quantization == "mxfp8":
             dispatch_type = "mxfp8"
         elif supports_nvfp4_dispatch:
             dispatch_type = "nvfp4"
@@ -237,9 +244,10 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
             dispatch_type = "bf16"
 
     if dispatch_type == "mxfp8":
-        if cfg.quantization != "mxfp8":
+        if quantization != "mxfp8":
             raise ValueError(
-                "--flashinfer-a2a-dispatch-type mxfp8 requires --quantization mxfp8."
+                "--flashinfer-a2a-dispatch-type mxfp8 requires --quantization mxfp8 "
+                "or --online-quantization mxfp8."
             )
         if cfg.moe_runner_backend != "flashinfer_trtllm_routed":
             raise ValueError(
@@ -324,11 +332,12 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
             f"{sorted(validated_architectures)}."
         )
 
-    quantization = resolved_view(server_args).quantization
+    view = resolved_view(server_args)
+    quantization = getattr(view, "online_quantization", None) or view.quantization
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
         or (
-            quantization == "nvfp4_online"
+            quantization in ("nvfp4", "nvfp4_online")
             and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
         )
         or model_config.is_fp4_experts
@@ -337,7 +346,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     if not supports_megamoe_quantization:
         raise ValueError(
             "FlashInfer MegaMOE currently supports only MXFP8, ModelOpt "
-            "NVFP4, FP4-expert, hybrid NVFP4 MoE checkpoints, or nvfp4_online "
+            "NVFP4, FP4-expert, hybrid NVFP4 MoE checkpoints, or nvfp4 "
             "with SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1; got "
             f"quantization={quantization!r}. Standard FP8 MoE checkpoints "
             "are not supported."
@@ -345,7 +354,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     # These are the configs whose MoE layers build ModelOptNvFp4FusedMoEMethod
     # or its nvfp4_online subclass, the only path with a decode workspace.
     uses_modelopt_nvfp4_moe = (
-        quantization in ("modelopt_fp4", "nvfp4_online")
+        quantization in ("modelopt_fp4", "nvfp4", "nvfp4_online")
         or model_config.nvfp4_moe_meta is not None
     )
     if (

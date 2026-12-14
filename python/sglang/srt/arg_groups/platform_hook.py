@@ -101,7 +101,10 @@ def handle_mlu_backends(server_args: Any):
         declare_resolution(
             server_args, "handle_mlu_backends", cuda_graph_config=graph_config
         )
-    if cfg.quantization is not None:
+    if (
+        cfg.quantization is not None
+        or getattr(cfg, "online_quantization", None) is not None
+    ):
         raise NotImplementedError(
             "MLU inference currently requires unquantized weights."
         )

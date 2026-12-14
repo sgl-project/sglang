@@ -71,6 +71,42 @@ QUANTIZATION_CHOICES = [
     "humming",
 ]
 
+ONLINE_QUANTIZATION_CHOICES = [
+    # Dual-mode formats (valid for both --quantization and --online-quantization)
+    "fp8",
+    "mxfp8",
+    "mxfp4",
+    "bitsandbytes",
+    "mlx_q4",
+    "mlx_q8",
+    # Pure runtime quantization targets
+    "nvfp4",
+    "nvfp4_online",  # Deprecated alias for "nvfp4"
+    "mxfp_w4a8",
+    "quark_mxfp4",
+]
+
+ONLINE_QUANTIZATION_ALIASES = {
+    "nvfp4_online": "nvfp4",
+}
+
+
+def normalize_online_quantization(method: Optional[str]) -> Optional[str]:
+    """Normalize an --online-quantization value and warn once on deprecated aliases."""
+    if method is None:
+        return None
+    lowered = method.lower()
+    canonical = ONLINE_QUANTIZATION_ALIASES.get(lowered, lowered)
+    if canonical != lowered:
+        from sglang.srt.utils.log_utils import print_warning_once
+
+        print_warning_once(
+            f"`--online-quantization {method}` is deprecated and will be removed "
+            f"in a future release. Use `--online-quantization {canonical}` instead."
+        )
+    return canonical
+
+
 BUILT_IN_KV_CACHE_DTYPES = (
     "auto",
     "fp8_e5m2",
@@ -308,6 +344,7 @@ add_load_format_choices = LOAD_FORMAT_CHOICES.extend
 # choice let users create contradictory combos (see _handle_load_format).
 
 add_quantization_method_choices = QUANTIZATION_CHOICES.extend
+add_online_quantization_method_choices = ONLINE_QUANTIZATION_CHOICES.extend
 
 # Use register_kv_cache_dtype, which also records the value's storage dtype.
 add_kv_cache_dtype_choices = KV_CACHE_DTYPE_CHOICES.extend

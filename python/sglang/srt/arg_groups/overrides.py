@@ -1905,14 +1905,15 @@ def _dp_lm_head_validation(view: Any) -> dict:
 def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     """Resolve MoE runner backends from quantization."""
     moe_runner_backend = view.moe_runner_backend
-    if view.quantization == "nvfp4_online":
+    quantization = getattr(view, "online_quantization", None) or view.quantization
+    if quantization in ("nvfp4", "nvfp4_online"):
         use_megamoe_w4a16 = (
             view.moe_a2a_backend == "flashinfer_megamoe"
             and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
         )
         if not get_platform().is_sm100:
             raise ValueError(
-                "--quantization nvfp4_online is supported only on "
+                "--online-quantization nvfp4 is supported only on "
                 "NVIDIA Blackwell SM100/SM103 GPUs."
             )
         if moe_runner_backend == "auto":
@@ -1925,7 +1926,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
             "flashinfer_cutedsl",
         ] and not (moe_runner_backend == "flashinfer_megamoe" and use_megamoe_w4a16):
             raise ValueError(
-                "--quantization nvfp4_online supports only "
+                "--online-quantization nvfp4 supports only "
                 "--moe-runner-backend flashinfer_trtllm or "
                 "flashinfer_trtllm_routed, or flashinfer_cutedsl; "
                 "flashinfer_megamoe requires --moe-a2a-backend flashinfer_megamoe "
@@ -1936,9 +1937,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     # wrong runner: FusedMoE keys its w1/w3 shard swap ("flashinfer assumes w31")
     # and its 128-alignment round-up off flashinfer_trtllm, so the experts would
     # silently load with gate and up exchanged.
-    if view.quantization == "mxfp8" and not (
-        get_platform().is_npu or get_platform().is_xpu
-    ):
+    if quantization == "mxfp8" and not (get_platform().is_npu or get_platform().is_xpu):
         from sglang.srt.arg_groups.choices import MXFP8_MOE_RUNNER_BACKEND_CHOICES
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()
@@ -1972,7 +1971,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
             moe_runner_backend = mxfp8_default
     if (
         moe_runner_backend == "auto"
-        and view.quantization == "modelopt_fp4"
+        and quantization == "modelopt_fp4"
         and (get_platform().is_sm120 or get_platform().is_sm110)
     ):
         moe_runner_backend = "flashinfer_cutlass"
