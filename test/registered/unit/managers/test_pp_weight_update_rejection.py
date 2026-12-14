@@ -375,9 +375,9 @@ def _run_begin(rank, world_size, init_method, outdir, reasons):
 def test_tp_peers_of_one_stage_refuse_together_on_gloo(tmp_path):
     """One rank's reason must reach its TP peer before a write or the barrier.
 
-    The pipeline group holds one TP position (parallel_state.py:3209-3215), so
-    sharing the stage's own reason over it alone leaves the other TP peer of
-    that stage free to open the update and wait there for a rank that refused.
+    A pipeline group holds one TP position, so sharing the stage's own reason
+    over it alone leaves the other TP peer free to open the update and wait
+    there for a rank that refused.
     """
     reasons = (REASON, None, None, None)
     _spawn_bounded(

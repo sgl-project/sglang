@@ -140,11 +140,8 @@ def gather_pp_weight_update_rejection(
     constraint, while every stage answers an update itself. Only markers
     published by loading are covered, which is what the predicate promises.
 
-    The TP peers of one stage answer the same request, so they agree first:
-    the pipeline group holds one TP position per group
-    (parallel_state.py:3209-3215), so a stage's own reason would otherwise
-    reach only that position and one rank would return while its TP peer
-    waits at the barrier.
+    The TP peers of one stage answer the same request, so they agree first: a
+    pipeline group holds one TP position, so its peer would wait at the barrier.
     """
     if tp_group is not None and tp_group.world_size > 1:
         reasons = tp_group.all_gather_object(local_reason)
