@@ -56,7 +56,7 @@ export const config = {
 
   supportedHardware: ["h200", "b300", "gb300", "xeon"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   runModes: (base) => base.hw === "xeon" ? ["python"] : ["python", "docker"],
 
@@ -106,7 +106,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -158,8 +158,6 @@ sgl-eval run aime25 \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
-
     // Hybrid-SWA GQA model (48 Q / 8 KV heads) — TP shards cleanly at 1/2/4/8.
     // Accuracy verified TP-independent on the trtllm_mha backend (tp1 == tp4 on GB300).
     // No DP-Attention / CP knobs: unvalidated on this model family — not exposed.

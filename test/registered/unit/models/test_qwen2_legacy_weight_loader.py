@@ -103,7 +103,7 @@ class TestQwen2Checkpoint(CustomTestCase):
             self.weights[f"{prefix}.bias"] = torch.tensor([-float(value)])
         self.loader = DefaultModelLoader(LoadConfig())
 
-    def load_checkpoint(self, weights):
+    def load_checkpoint(self, weights, *, already_constructed=False):
         with (
             patch.object(self.loader, "model_quant_config", return_value=None),
             patch(
@@ -112,10 +112,32 @@ class TestQwen2Checkpoint(CustomTestCase):
             ),
             patch.object(self.loader, "_get_all_weights", return_value=weights.items()),
         ):
-            self.loader.load_model(
-                model_config=SimpleNamespace(dtype=torch.float32),
-                device_config=SimpleNamespace(device="cpu", device_type="cpu"),
+            model_config = SimpleNamespace(dtype=torch.float32)
+            device_config = SimpleNamespace(device="cpu", device_type="cpu")
+            if already_constructed:
+                return self.loader.load_weights(
+                    model=self.model,
+                    model_config=model_config,
+                    device_config=device_config,
+                )
+            return self.loader.load_model(
+                model_config=model_config, device_config=device_config
             )
+
+    def test_already_constructed_model_validates_checkpoint(self):
+        # SnapshotLoader constructs the model before calling load_weights.
+        missing_name = "model.layers.0.self_attn.o_proj.weight"
+        partial = {
+            name: value for name, value in self.weights.items() if name != missing_name
+        }
+        with self.assertRaises(ValueError) as error:
+            self.load_checkpoint(partial, already_constructed=True)
+        self.assertEqual(
+            str(error.exception), f"Missing checkpoint weights: {missing_name}"
+        )
+        self.assertIs(
+            self.load_checkpoint(self.weights, already_constructed=True), self.model
+        )
 
     def test_complete_and_missing_tensors(self):
         for v2 in (False, True):
