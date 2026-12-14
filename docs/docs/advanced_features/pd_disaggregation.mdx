@@ -79,6 +79,12 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Request Migration between Decode Engines
+
+Off by default; on with `SGLANG_PD_REQUEST_MIGRATION=1` (see [PD Request Migration](../references/environment_variables#pd-request-migration)). `POST /migrate_requests` with `{"targets": [<decode engine urls>]}` hands a decode engine's running requests to other decode engines, so that it is idle without waiting for its streams to end. The clients' connections stay on the first engine, which relays the output. The target asks a prefill engine to recompute the KV of the prompt and the tokens generated so far. With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1` the requests that still wait for their KV are handed over as well. Targets must be allowed with `SGLANG_PD_REQUEST_MIGRATION_TARGETS`.
+
+**Limitations.** Supported with the Python front end only: the Rust front end (`SGLANG_RUST_SERVER=1`) has no `/migrate_requests` route and drops the output ids a handed-over request comes with. Requests with logprobs, `n > 1`, beam search, constrained output, a session, a LoRA adapter or multimodal input are not migrated and finish on the engine they run on.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

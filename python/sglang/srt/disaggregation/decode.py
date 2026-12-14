@@ -48,6 +48,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.disaggregation import migrate
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
@@ -1635,9 +1636,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
         if _is_fake_transfer(decode_req.req):
             return
-        self.kv_manager.submit_prefill_recompute(
-            decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
-        )
+        payload = decode_req.req.build_rebootstrap_payload()
+        if migrate.enabled():
+            migrate.first_token_params(decode_req.req, payload)
+        self.kv_manager.submit_prefill_recompute(decode_req.kv_receiver, payload)
 
     def _update_handshake_waiters(
         self,
@@ -3631,8 +3633,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
-        # prefill's sampled token is dropped.
-        resumes_output = decode_req.is_rebootstrap
+        # prefill's sampled token is dropped. A request another decode engine
+        # handed over before its first token (disaggregation/migrate.py) has
+        # none: the prefill's token is its first, as for a new request.
+        resumes_output = decode_req.is_rebootstrap and not (
+            migrate.enabled() and migrate.takes_first_token(decode_req.req)
+        )
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
@@ -3684,6 +3690,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 sampling_mask_logprobs=sampling_mask_logprobs,
             )
         decode_req.req.cached_tokens = cached_tokens[0].item()
+        if migrate.enabled():
+            migrate.clamp_cached_tokens(decode_req.req)
         # The prefill node already reported its prefix-cache hit in
         # cached_tokens[0]. Seed already_computed with it so that
         # prepare_for_prebuilt's `cached_tokens += pre_len - already_computed`

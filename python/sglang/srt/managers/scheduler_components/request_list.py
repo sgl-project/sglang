@@ -43,6 +43,10 @@ class ListKind(enum.Enum):
     UOCR_PARKED = enum.auto()
     UOCR_RELEASED = enum.auto()
     DEFERRED = enum.auto()
+    # Handed to another decode engine, which runs them; this engine holds only the
+    # output side of the client's stream (disaggregation/migrate.py). Not a PD
+    # queue: they hold no KV and outlive a role switch's teardown.
+    RELAYED = enum.auto()
 
 
 PD_KINDS = frozenset(
@@ -227,6 +231,17 @@ class IndexedReqList(ReqList):
     def __getitem__(self, index):
         self._compact()
         return self._items[index]
+
+
+def unlisted_copy(req: Req) -> Req:
+    """A shallow copy of a request that is in no list; the request stays where
+    it is. For the output side of a request whose rows another engine takes over
+    (disaggregation/migrate.py)."""
+    import copy
+
+    twin = copy.copy(req)
+    twin.owner_list = None
+    return twin
 
 
 def move(items: Iterable, dst: ReqList, *, at: Optional[int] = None) -> None:

@@ -102,7 +102,7 @@ from sglang.srt.configs.model_execution import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
-from sglang.srt.disaggregation import role_switch
+from sglang.srt.disaggregation import migrate, role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -210,6 +210,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
+    MigrateRequestsReqInput,
     MMInputsProcessError,
     OpenSessionReqInput,
     OpenSessionReqOutput,
@@ -591,6 +592,9 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # The requests this rank handed to another decode engine and still relays
+    # the output of (disaggregation/migrate.py); None until the first one.
+    _pd_migrate_relays: Optional[Any] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -2393,6 +2397,7 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
+                (MigrateRequestsReqInput, partial(migrate.migrate_out, self)),
                 (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
@@ -2778,6 +2783,9 @@ class Scheduler(
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
+        if migrate.enabled():
+            # Output of requests handed to other engines arrives from their relays, not from a batch.
+            migrate.pump(self)
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -4048,6 +4056,10 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if recv_req.pd_migrate_resume_ids is not None:
+                # Taken where the request is queued (migrate.resume_in). An empty
+                # list too: a request handed over before its first token.
+                req.pd_migrate_resume_ids = recv_req.pd_migrate_resume_ids
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4718,6 +4730,8 @@ class Scheduler(
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
+        # A request another decode engine handed over continues through the rebootstrap path.
+        is_rebootstrap = migrate.enabled() and migrate.resume_in(self, req)
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
@@ -4737,7 +4751,9 @@ class Scheduler(
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
-            self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
+            self.disagg_decode_prealloc_queue.add(
+                req, is_retracted=is_retracted, is_rebootstrap=is_rebootstrap
+            )
             if not is_retracted:
                 req.time_stats.set_decode_prealloc_queue_entry_time()
             else:
@@ -6058,6 +6074,7 @@ class Scheduler(
             self.uocr_runtime,
             self.deferred_responses,
             self.decode_offload_manager,
+            self._pd_migrate_relays,
         )
         for component in components:
             if component is None:
@@ -7217,8 +7234,11 @@ class Scheduler(
             self.load_inquirer.get_loads, force=True, snapshot=snapshot
         )
 
-        if self.deferred_responses.has_pending():
-            # Held responses are released by polling, not by a socket event:
+        if self.deferred_responses.has_pending() or (
+            migrate.enabled() and migrate.relaying(self)
+        ):
+            # Held responses (and the output of requests relayed from another
+            # engine) are released by polling, not by a socket event:
             # keep polling, and yield the GIL to the completion's worker.
             time.sleep(0)
         else:
@@ -7291,6 +7311,9 @@ class Scheduler(
                 ListKind.UOCR_RELEASED,
                 # Finished, and held only on the output rank; all ranks must agree.
                 ListKind.DEFERRED,
+                # Run by another decode engine; only the output rank holds their
+                # output side, and they hold nothing a flush or a role switch frees.
+                ListKind.RELAYED,
             }
         if ignore_waiting:
             # Transferred PD-decode KV and retained dLLM blocks can outlive

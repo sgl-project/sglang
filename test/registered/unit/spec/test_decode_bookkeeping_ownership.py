@@ -101,6 +101,9 @@ _OWNER_SITES = {
         "_record_spec_verify",
         "spec_verify_ct",
     ): 1,
+    # A request handed to another decode engine: the verify steps that engine
+    # ran are added once, when the relayed request ends.
+    ("disaggregation/migrate.py", "pump", "spec_verify_ct"): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (

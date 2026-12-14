@@ -82,6 +82,11 @@ class DetokenizeHeader(
     spaces_between_special_tokens: bool
     no_stop_trim: bool
     http_worker_ipc: Optional[str]
+    # Output ids of the request that came before this stream and that its
+    # completion_tokens count: the ones another decode engine generated before
+    # it handed the request over (disaggregation/migrate.py). The continuity
+    # check starts from them.
+    num_prior_output_ids: int = 0
 
 
 def build_detokenize_header(
@@ -102,6 +107,8 @@ def build_detokenize_header(
         spaces_between_special_tokens=sampling_params.spaces_between_special_tokens,
         no_stop_trim=sampling_params.no_stop_trim,
         http_worker_ipc=req.http_worker_ipc,
+        # getattr: test doubles of Req come through here as well
+        num_prior_output_ids=getattr(req, "pd_migrate_resumed_len", None) or 0,
     )
 
 
@@ -152,6 +159,7 @@ class DetokenizeState(msgspec.Struct):
             surr_offset=0,
             read_offset=len(header.prompt_tail_ids),
             header=header,
+            num_received_ids=header.num_prior_output_ids,
         )
 
     def append_row(

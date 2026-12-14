@@ -522,6 +522,11 @@ class Req(ReqDllmMixin):
         # Set by exit_ledger (CI only).
         self.exit_via: Optional[str] = None
         self.send_via: Optional[str] = None
+        # A request another decode engine handed over (disaggregation/migrate.py):
+        # the output ids it came with, until it is queued; then how many they
+        # were (0: handed over before its first token). None on any other request.
+        self.pd_migrate_resume_ids: Optional[List[int]] = None
+        self.pd_migrate_resumed_len: Optional[int] = None
         # Owned by Scheduler.defer_response until its completion is retired.
         self.defer_output = False
         # If we want to abort the request in the middle of the event loop,
