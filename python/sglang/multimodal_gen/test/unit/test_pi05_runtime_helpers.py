@@ -1051,3 +1051,104 @@ def test_pi05_int8_components_reject_action_heads_and_unknown_names():
         "paligemma",
         "vision",
     ]
+
+
+def test_bench_pi05_python_pipeline_publishes_srt_parallel_context(monkeypatch):
+    import sglang.multimodal_gen.benchmarks.bench_pi05_openpi as bench_mod
+    import sglang.multimodal_gen.runtime.distributed.parallel_state as parallel_state_mod
+    import sglang.multimodal_gen.runtime.pipelines.pi05 as pi05_pipeline_mod
+    import sglang.multimodal_gen.runtime.server_args as server_args_mod
+    from sglang.srt.runtime_context import (
+        get_parallel,
+        publish,
+        reset_context,
+        restore_context,
+        snapshot_context,
+    )
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
+
+    fake_server_args = SimpleNamespace(
+        model_path="/tmp/fake-pi05",
+        tp_size=1,
+        sp_degree=1,
+        cfg_parallel_degree=1,
+        ulysses_degree=1,
+        ring_degree=1,
+        dp_size=1,
+        pp_size=1,
+        dist_timeout=60,
+        disable_conditioning_cache=True,
+        conditioning_cache_max_size_mb=0,
+    )
+    init_calls: list[dict] = []
+    built_models: list[nn.Module] = []
+
+    def _fake_init_mp(**kwargs):
+        init_calls.append(kwargs)
+
+    class _FakePi05Pipeline:
+        def __init__(self, model_path, server_args, executor=None):
+            assert model_path == "/tmp/fake-pi05"
+            assert server_args is fake_server_args
+            assert executor is not None
+            assert get_context().is_config_namespace_published("parallel")
+            assert get_parallel().tp_size == 1
+            siglip_cfg = SimpleNamespace(
+                hidden_size=8,
+                intermediate_size=16,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                layer_norm_eps=1e-6,
+                image_size=4,
+                patch_size=2,
+                num_channels=3,
+                hidden_act="gelu_pytorch_tanh",
+            )
+            built_models.append(
+                Pi05SiglipVisionModel(
+                    siglip_cfg,
+                    act_layer=lambda: nn.GELU(approximate="tanh"),
+                    qkv_backend="sdpa",
+                    flatten_batch=False,
+                    use_data_parallel=True,
+                )
+            )
+
+    monkeypatch.setattr(
+        server_args_mod.ServerArgs,
+        "from_kwargs",
+        classmethod(lambda cls, **_kw: fake_server_args),
+    )
+    monkeypatch.setattr(
+        parallel_state_mod,
+        "maybe_init_distributed_environment_and_model_parallel",
+        _fake_init_mp,
+    )
+    monkeypatch.setattr(pi05_pipeline_mod, "Pi05Pipeline", _FakePi05Pipeline)
+
+    saved_context = snapshot_context()
+    try:
+        reset_context()
+        assert not get_context().is_config_namespace_published("parallel")
+        pipeline, server_args = bench_mod.create_sglang_python_pipeline(
+            "/tmp/fake-pi05",
+            pipeline_config_path=None,
+        )
+        assert isinstance(pipeline, _FakePi05Pipeline)
+        assert server_args is fake_server_args
+        assert len(built_models) == 1
+        assert len(init_calls) == 1
+        assert init_calls[0]["tp_size"] == 1
+        assert init_calls[0]["distributed_init_method"] is None
+
+        # Existing published SRT context must not be clobbered.
+        reset_context()
+        existing = SrtServerArgs(model_path="dummy", tp_size=1)
+        publish(existing, role="diffusion_gpu_worker")
+        bench_mod.create_sglang_python_pipeline(
+            "/tmp/fake-pi05",
+            pipeline_config_path=None,
+        )
+        assert get_context()._server_args is existing
+    finally:
+        restore_context(saved_context)
