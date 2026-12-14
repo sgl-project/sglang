@@ -645,6 +645,10 @@ class MambaPool:
     # Upstream states use (dim, K-1); subclasses may preserve another layout.
     conv_window_axis = -1
 
+    # Unsharded conv defaults for pools that skip MambaPool.__init__.
+    conv_shard_groups: Optional[List[int]] = None
+    conv_slice_axis: int = 0
+
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
