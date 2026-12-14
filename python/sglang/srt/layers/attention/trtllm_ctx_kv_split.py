@@ -1,5 +1,5 @@
 """Few-Q-tile test for running a warm extend of the global layers on trtllm-gen's
-generation kernels (BF16-Q prefill over FP8 K/V; SGLANG_OPT_PF_ATTN_KV_SPLIT).
+generation kernels (BF16-Q prefill over FP8 K/V).
 
 FlashInfer 0.7.4 launches the trtllm-gen context kernel with ``mMultiCtasKvMode = false``
 (csrc/trtllm_fmha_kernel_launcher.cu) and ships no multi-CTA-KV sm_107a context cubins
@@ -9,8 +9,9 @@ FlashInfer 0.7.4 launches the trtllm-gen context kernel with ``mMultiCtasKvMode 
 (16-104 on Ergo TP8, 212 SMs on VR) and is latency-bound: about 4.9 us per 1K cached
 tokens per global layer, whatever q is.
 
-When ``few_q_tiles`` holds (BF16 Q over FP8 K/V, or SGLANG_OPT_PF_ATTN_KV_SPLIT), trtllm_mha
-runs such a batch on the stock
+When ``few_q_tiles`` holds (BF16 Q over FP8 K/V; no knob: the measured builds'
+SGLANG_OPT_PF_ATTN_KV_SPLIT only added an FP8-Q route, which the BF16-Q policy
+forbids), trtllm_mha runs such a batch on the stock
 trtllm-gen GENERATION kernels instead (``trtllm_batch_decode_with_kv_cache`` with
 ``max_q_len`` / ``cum_seq_lens_q``: ragged causal Q, tokens x heads grouped, multi-CTA
 KV), the call its ragged-verify path already makes. Rhea L0 (jobs 233454, 233500):
