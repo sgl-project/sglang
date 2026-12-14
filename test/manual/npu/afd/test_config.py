@@ -139,6 +139,65 @@ class TestAFD(unittest.TestCase):
             self.assertEqual([worker.receive() for _ in expected], expected)
         self.assertFalse(any(queues.values()))
 
+    def test_v41_static_experts(self):
+        v41 = SimpleNamespace(
+            **(
+                vars(self.model)
+                | dict(
+                    model_type="deepseek_v41",
+                    n_routed_experts=384,
+                    scoring_func="sqrtsoftplus",
+                    topk_method="noaux_tc",
+                    norm_topk_prob=True,
+                )
+            )
+        )
+        cfg = replace(self.cfg, expert_quant="w4a8", executor="layered", graph=True)
+        async_shape = Shape.from_model(v41, cfg)
+        self.assertEqual(async_shape.experts, 384)
+        self.assertFalse(async_shape.route_on_ffn)
+        sync = replace(cfg, transport="camp2p", graph=False, ffn=6, attention=4)
+        self.assertTrue(Shape.from_model(v41, sync).route_on_ffn)
+        args = dict(
+            afd_config=json.dumps(asdict(sync)),
+            device="npu",
+            quantization="modelslim",
+            language_model_only=True,
+            speculative_algorithm=None,
+            enable_two_batch_overlap=False,
+            disable_prefill_cuda_graph=True,
+            disable_decode_cuda_graph=True,
+            moe_a2a_backend="none",
+            disable_shared_experts_fusion=True,
+            enable_eplb=False,
+            pp_size=1,
+            attn_cp_size=1,
+            tp_size=4,
+        )
+        validate_attention(SimpleNamespace(**args), v41)
+        for bad in (
+            {"language_model_only": False},
+            {"enable_two_batch_overlap": True},
+            {"disable_decode_cuda_graph": False},
+            {"speculative_algorithm": "DSPARK"},
+        ):
+            with self.assertRaisesRegex(ValueError, "V4.1"):
+                validate_attention(SimpleNamespace(**(args | bad)), v41)
+        for bad in (
+            {"num_hash_layers": 1},
+            {"router_fp32": True},
+            {"norm_topk_prob": False},
+        ):
+            with self.assertRaisesRegex(ValueError, "V4.1"):
+                Shape.from_model(SimpleNamespace(**(vars(v41) | bad)), sync)
+        for bad in (
+            {"expert_quant": "w8a8"},
+            {"draft_layers": 3},
+            {"executor": "mega"},
+        ):
+            with self.assertRaisesRegex(ValueError, "V4.1"):
+                Shape.from_model(v41, replace(cfg, **bad))
+
     def test_v2_tbo_replay(self):
         from sglang.srt.hardware_backend.npu.afd.packets import v2_tbo_lengths
 

@@ -2,7 +2,8 @@
 
 The SGLang worker runs attention and shared experts. A standalone FFN
 pool owns routed experts. V4 computes hash or learned routing on attention.
-The BF16 V2 path computes greedy routing on the FFN workers.
+The BF16 V2 path computes greedy routing on the FFN workers. Text-only
+V4.1 uses attention-side routing for Async CAM and FFN-side routing for CAMP2P.
 
 For the default V4 Async CAM layout, one CAM source is
 assigned to each attention rank, with a disjoint offset per SGLang process
@@ -101,6 +102,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
+| `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
 | `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM and BF16 V2 also support decode graphs. |
 
 With overlap enabled, SGLang partitions the attention batch and splits the
@@ -190,6 +192,53 @@ lengths. Replay updates the full lengths for each dense attention op
 and the two halves of the padded lengths for every sparse layer. This
 assumes one update per MLA attention op. A single request stays eager.
 Use the Ascend attention backend shown in the launcher.
+
+### DeepSeek-V4.1 Flash W4A8 on A3
+
+This experimental text-only path uses all 40 target layers and leaves
+Engram in device memory. Set the following in both shells. Choose four
+attention devices with sufficient free HBM. On the test host, the most
+constrained rank had 60.68 GiB available before loading and 4.82 GiB after.
+The same budget failed on devices with less free memory. Adjust the static
+fraction and token budget to the host. There is no host-pool dependency
+for this layout.
+
+```bash
+export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export AFD_V41=1 AFD_TP=4 AFD_FFN=6 AFD_CHUNK_SIZE=512
+export AFD_CAM_TOKENS=128 AFD_HCCL_BUFFSIZE=128
+export AFD_FFN_GRAPH=1 AFD_SUBMIT_BATCH_SIZE=4
+# FFN shell
+ASCEND_RT_VISIBLE_DEVICES=6,7,8,9,10,11 bash examples/runtime/npu/afd/launch.sh f-mixed
+# Attention shell
+ASCEND_RT_VISIBLE_DEVICES=12,13,14,15 bash examples/runtime/npu/afd/launch.sh mixed \
+  --max-running-requests 16 --max-total-tokens 24576 --mem-fraction-static 0.965 \
+  --disable-radix-cache --watchdog-timeout 900
+```
+
+The launcher selects the language model and `--kv-cache-dtype auto`.
+Each FFN rank holds 64 of the 384 experts at every layer. This path needs
+per-channel W4A8 with a BF16 text gate, bias-corrected sqrtsoftplus top-k
+selection and normalized weights. Use static layered execution, PP=1
+and eager attention without speculation or two-batch overlap. The A3
+implementation is separate from the A5 Async Mega backend.
+
+Async CAM computes the gate on attention. For synchronous CAMP2P, set
+`AFD_TRANSPORT=camp2p AFD_FFN_GRAPH=0 AFD_SUBMIT_BATCH_SIZE=1` in both
+shells before launching. Each FFN shard computes the gate from the BF16
+input. The selected set uses the text correction bias. Only unbiased
+scores enter the mixture weights. Expert inputs are quantized after routing.
+The attention worker retains its router parameters but skips gate execution
+and applies the routed scale once. In TP4 each source waits for its local
+activation before submitting a CAMP2P header. This prevents a later layer
+from blocking the serial FFN while a peer still needs the previous layer.
+This stream synchronization adds latency. To test two real routers and their
+expert projections on a free device, use the following command.
+
+```bash
+python test/manual/npu/afd/test_experts.py --model-path "$MODEL_PATH" \
+  --expert-quant w4a8 --experts-per-shard 8 --check-ffn-router
+```
 
 ### Multiple hosts
 
@@ -317,6 +366,9 @@ together. Do not mix the HTTP and manual controllers. The controller does
 not discover free devices or scale attention workers.
 
 ## Standalone checks
+
+The short generation check sets `ignore_eos` to compare eight token IDs per
+prompt. Use normal EOS handling for model accuracy measurements.
 
 ```bash
 source examples/runtime/npu/afd/env.sh

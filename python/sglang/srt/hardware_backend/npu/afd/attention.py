@@ -1,4 +1,4 @@
-"""Attention owns shared experts and scaling. V2 routes remotely, V4 locally."""
+"""Attention owns shared experts and scaling, and routing for Async CAM."""
 
 from functools import lru_cache
 
@@ -41,6 +41,7 @@ class RemoteExperts(torch.nn.Module):
         self.runner_backend = moe.moe_runner_backend
         self.routing_method_type = routing_method_type
         self.cfg = cfg
+        self.sync_before_dispatch = cfg.transport == "camp2p" and p.tp_size > 1
         self.shape = Shape.from_model(moe.config, cfg)
         self.rank = cfg.source_rank(
             p.tp_rank, p.tp_size, p.dp_rank if p.dp_size > 1 else 0, p.dp_size
@@ -63,7 +64,13 @@ class RemoteExperts(torch.nn.Module):
         if not len(x):
             return [x], None, None
         link = self.link
-        if self.cfg.expert_quant != "bf16":
+        if self.sync_before_dispatch:
+            # The CPU can enqueue layer L+1 while the device is still in
+            # layer L. A header must never get ahead of a TP collective
+            # whose peers still need the serial FFN to finish layer L.
+            # All slices below belong to this same ready activation.
+            torch.npu.current_stream().synchronize()
+        if not self.shape.route_on_ffn:
             logits = moe.gate(x, forward_batch=batch)
             kwargs = {"input_ids": input_ids} if moe.is_hash else {}
             topk = moe.topk(x, logits, **kwargs)
@@ -75,7 +82,7 @@ class RemoteExperts(torch.nn.Module):
             if pending is not None:
                 parts.append(link.combine(pending))
             rows = slice(start, start + self.cfg.max_tokens)
-            if self.cfg.expert_quant == "bf16":
+            if self.shape.route_on_ffn:
                 pending = link.dispatch(self.layer, x[rows], None, None)
             else:
                 pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])

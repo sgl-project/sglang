@@ -1,1 +1,1 @@
-"""Ascend attention/FFN disaggregation for DeepSeek-V4."""
+"""Ascend attention/FFN disaggregation for DeepSeek models."""

@@ -131,6 +131,7 @@ class Shape:
     limit: float
     dense: int = 0
     renormalize: bool = False
+    route_on_ffn: bool = False
 
     @classmethod
     def from_model(cls, model, cfg):
@@ -150,8 +151,24 @@ class Shape:
                     "BF16 requires DeepSeek-V2 with greedy softmax routing and scale 1"
                 )
             dense = model.first_k_dense_replace
+        elif model.model_type == "deepseek_v41":
+            if (
+                cfg.expert_quant != "w4a8"
+                or cfg.executor != "layered"
+                or cfg.elastic_dir
+                or cfg.draft_layers
+                or getattr(model, "num_hash_layers", 0)
+                or getattr(model, "router_fp32", False)
+                or model.scoring_func != "sqrtsoftplus"
+                or model.topk_method != "noaux_tc"
+                or not model.norm_topk_prob
+            ):
+                raise ValueError(
+                    "V4.1 requires static W4A8 layered experts and normalized "
+                    "sqrtsoftplus routing with BF16 gate weights"
+                )
         elif model.model_type != "deepseek_v4":
-            raise ValueError("ModelSlim AFD requires DeepSeek-V4")
+            raise ValueError("ModelSlim AFD requires DeepSeek-V4 or V4.1")
         if model.n_routed_experts <= 0 or model.n_routed_experts % cfg.ffn:
             raise ValueError("static EP must divide n_routed_experts")
         if not 0 < model.num_experts_per_tok <= model.n_routed_experts:
@@ -175,6 +192,8 @@ class Shape:
             float(getattr(model, "swiglu_limit", 0) or 0),
             dense,
             cfg.expert_quant == "bf16" and model.norm_topk_prob,
+            cfg.transport == "camp2p"
+            and model.model_type in ("deepseek_v2", "deepseek_v41"),
         )
 
     def layer_key(self, index):
@@ -187,10 +206,21 @@ def validate_attention(args, model):
     cfg = AFDConfig.parse(args.afd_config)
     bf16 = cfg.expert_quant == "bf16"
     if args.device != "npu" or args.quantization != (None if bf16 else "modelslim"):
-        raise ValueError("AFD needs NPU with unquantized BF16 V2 or ModelSlim V4")
+        raise ValueError("AFD needs NPU with unquantized BF16 V2 or ModelSlim V4/V4.1")
     if bf16 and args.speculative_algorithm is not None:
         raise ValueError("V2 CAMP2P requires non-speculative attention")
     shape = Shape.from_model(model, cfg)
+    if model.model_type == "deepseek_v41" and (
+        not args.language_model_only
+        or args.speculative_algorithm is not None
+        or args.enable_two_batch_overlap
+        or not args.disable_prefill_cuda_graph
+        or not args.disable_decode_cuda_graph
+    ):
+        raise ValueError(
+            "V4.1 AFD requires --language-model-only and eager attention "
+            "without DBO or speculation"
+        )
     if (
         (not bf16 and shape.limit <= 0)
         or args.moe_a2a_backend != "none"
@@ -212,11 +242,12 @@ def validate_attention(args, model):
     ):
         raise ValueError("Online resize and Mega require eager attention")
     if cfg.transport == "camp2p" and (
-        args.tp_size != 1 or not args.disable_prefill_cuda_graph
+        (args.tp_size != 1 and model.model_type != "deepseek_v41")
+        or not args.disable_prefill_cuda_graph
     ):
         # A graph is served atomically. A collective across two such graphs
         # would wait for another A source that cannot enter the FFN yet.
-        raise ValueError("CAMP2P requires independent TP1 sources and eager prefill")
+        raise ValueError("CAMP2P requires eager prefill and TP1 outside eager V4.1")
     if getattr(args, "enable_two_batch_overlap", False) and (
         args.tp_size != 1
         or args.speculative_algorithm is not None

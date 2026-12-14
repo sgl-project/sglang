@@ -13,7 +13,12 @@ from .config import Shape
 
 
 def checkpoint_shape(path, cfg):
-    model = SimpleNamespace(**json.loads((Path(path) / "config.json").read_text()))
+    data = json.loads((Path(path) / "config.json").read_text())
+    if data.get("model_type") == "deepseek_v41":
+        from sglang.srt.configs.deepseek_v41 import normalize_deepseek_v41_config
+
+        data = normalize_deepseek_v41_config(data)
+    model = SimpleNamespace(**data)
     shape = Shape.from_model(model, cfg)
     if cfg.expert_quant != "bf16" and shape.limit <= 0:
         raise ValueError("Expected a positive DeepSeek-V4 swiglu_limit")
@@ -87,6 +92,7 @@ class ExpertBank:
         self.int4 = cfg.expert_quant == "w4a8"
         self.up = Projection()
         self.down = Projection()
+        self.gates = []
         path = Path(path)
         index = json.loads(
             (path / "quant_model_weights.safetensors.index.json").read_text()
@@ -141,6 +147,17 @@ class ExpertBank:
 
             for layer in range(shape.layers + cfg.draft_layers):
                 prefix = shape.layer_key(layer)
+                if shape.route_on_ffn:
+                    gate = tensor(f"{prefix}.ffn.gate.weight")
+                    bias = tensor(f"{prefix}.ffn.gate.bias")
+                    if (
+                        gate.dtype != torch.bfloat16
+                        or gate.shape != (shape.experts, shape.hidden)
+                        or bias.shape != (shape.experts,)
+                        or bias.dtype not in (torch.float32, torch.bfloat16)
+                    ):
+                        raise ValueError(f"Invalid V4.1 text router at {prefix}")
+                    self.gates.append((gate.npu(), bias.float().npu()))
                 w13, s13, w2, s2 = [], [], [], []
                 b13, b2 = [], []
                 for expert in range(n * shard, n * (shard + 1)):
@@ -168,6 +185,21 @@ class ExpertBank:
 
     def __len__(self):
         return len(self.up.weights)
+
+    def route(self, x, layer):
+        from sgl_kernel_npu.operators.moe import moe_gating_top_k
+
+        # Same text gate as fused_topk_npu. Only the expert projections
+        # take INT8 inputs. A applies the routed scaling factor after E2A.
+        gate, bias = self.gates[layer]
+        weights, ids, _ = moe_gating_top_k(
+            x=torch.nn.functional.linear(x, gate).float(),
+            k=self.shape.topk,
+            bias=bias,
+            norm_type=2,
+            routed_scaling_factor=1.0,
+        )
+        return ids.int(), weights.float()
 
     def __call__(self, x, scale, counts, info):
         layer = info[2:3].clone() if self.layered else int(info[2].item())

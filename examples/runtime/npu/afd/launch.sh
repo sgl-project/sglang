@@ -14,7 +14,11 @@ a=$((tp * replicas))
 offset=0
 args=()
 model_args=(--quantization modelslim --kv-cache-dtype bfloat16 --attention-backend dsv4)
-if [[ ${AFD_EXPERT_QUANT:-w8a8} == bf16 ]]; then
+if [[ ${AFD_V41:-0} == 1 ]]; then
+    export AFD_EXPERT_QUANT=${AFD_EXPERT_QUANT:-w4a8}
+    model_args=(--quantization modelslim --kv-cache-dtype auto --attention-backend dsv4
+                --language-model-only --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}')
+elif [[ ${AFD_EXPERT_QUANT:-w8a8} == bf16 ]]; then
     export AFD_TRANSPORT=${AFD_TRANSPORT:-camp2p} AFD_EXECUTOR=${AFD_EXECUTOR:-grouped}
     export AFD_FFN_GRAPH=${AFD_FFN_GRAPH:-0}
     model_args=(--dtype bfloat16 --attention-backend ascend)

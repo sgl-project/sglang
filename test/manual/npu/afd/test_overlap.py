@@ -2,9 +2,11 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.hardware_backend.npu.afd.attention import RemoteExperts
 from sglang.srt.hardware_backend.npu.afd.overlap import _split_cache, bind_decode_slots
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -17,6 +19,38 @@ def child(lens, span, prefixes=None):
         extend_prefix_lens_cpu=prefixes,
         tbo_parent_token_range=span,
     )
+
+
+class TestDispatchOrder(unittest.TestCase):
+    def test_sync_before_header(self):
+        events = []
+
+        def dispatch(layer, x, ids, weights):
+            self.assertIsNone(ids)
+            self.assertIsNone(weights)
+            events.append((layer, len(x)))
+            return x
+
+        remote = SimpleNamespace(
+            link=SimpleNamespace(dispatch=dispatch, combine=lambda x: x),
+            shape=SimpleNamespace(route_on_ffn=True),
+            cfg=SimpleNamespace(max_tokens=2),
+            layer=2,
+        )
+        moe = SimpleNamespace(_forward_shared_experts=lambda x: x)
+        x = torch.ones(3, 4)
+        with patch.object(torch, "npu", create=True) as npu:
+            npu.current_stream.return_value.synchronize.side_effect = lambda: (
+                events.append("ready")
+            )
+            for wait in (True, False):
+                events.clear()
+                remote.sync_before_dispatch = wait
+                work = RemoteExperts.start(remote, moe, x, None, None)
+                out, shared = RemoteExperts.finish(remote, work)
+                self.assertEqual(events, (["ready"] if wait else []) + [(2, 2), (2, 1)])
+                torch.testing.assert_close(out, x)
+                self.assertIs(shared, x)
 
 
 class TestSlotPartition(unittest.TestCase):

@@ -36,7 +36,13 @@ def main():
     def run(prompt):
         payload = {
             "text": prompt,
-            "sampling_params": {"temperature": 0, "max_new_tokens": 8},
+            # This compares fixed-length token sequences. Some checkpoints
+            # emit EOS after a short factual answer such as " Paris.".
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": 8,
+                "ignore_eos": True,
+            },
         }
         if args.prefill:
             payload.update(

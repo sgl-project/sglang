@@ -1,4 +1,4 @@
-"""Eager CAMP2P with an attention-local V4 router or an FFN-side V2 router.
+"""CAMP2P with an attention-local V4 router or an FFN-side V2/V4.1 router.
 
 The two-rank A2E/E2A channel uses the native F-first numbering. Its F
 endpoint owns expert shard zero. On the separate FFN group the endpoint
@@ -26,7 +26,7 @@ class SyncCAM(CAM):
         sources = self.cfg.attention
         self.shard = self.rank - sources
         self.packets = Packets(self.store, self.rank, sources, self.cfg.ffn)
-        self.route_on_ffn = self.cfg.expert_quant == "bf16"
+        self.route_on_ffn = self.shape.route_on_ffn
         for source in range(sources):
             if self.rank not in (source, sources):
                 continue
@@ -88,7 +88,7 @@ class SyncCAM(CAM):
             raise ValueError("CAMP2P needs 1..max_tokens BF16 rows")
         if self.route_on_ffn:
             if ids is not None or weights is not None:
-                raise ValueError("BF16 CAMP2P computes routing on FFN")
+                raise ValueError("The FFN computes routing for this model")
         elif ids.shape != weights.shape or ids.shape != (len(x), self.shape.topk):
             raise ValueError("Invalid CAMP2P routing")
         self.packets.send(len(x), layer, torch.npu.is_current_stream_capturing())
@@ -141,6 +141,7 @@ class SyncCAM(CAM):
         else:
             if self.route_on_ffn:
                 ids, weights = executor.route(x, layer)
+            bf16 = self.cfg.expert_quant == "bf16"
             width = shape.experts // self.cfg.ffn
             lo = self.shard * width
             local = (ids >= lo) & (ids < lo + width)
@@ -148,10 +149,10 @@ class SyncCAM(CAM):
                 x,
                 ids,
                 shape.experts,
-                quant_mode=-1 if self.route_on_ffn else INT8_QUANT_MODE,
+                quant_mode=-1 if bf16 else INT8_QUANT_MODE,
                 active_expert_range=[lo, lo + width],
             )
-            if self.route_on_ffn:
+            if bf16:
                 values = executor(routed.hidden_states, routed.expert_tokens, layer)
             else:
                 values = executor(

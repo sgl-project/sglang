@@ -21,6 +21,9 @@ def main():
     parser.add_argument("--expert-quant", choices=("w4a8", "w8a8"), default="w8a8")
     parser.add_argument("--experts-per-shard", type=int, default=32)
     parser.add_argument("--fused-activation", action="store_true")
+    parser.add_argument(
+        "--check-ffn-router", action="store_true", help="V4.1 W4A8 CAMP2P"
+    )
     args = parser.parse_args()
     root = args.model_path
     torch.npu.set_device(0)
@@ -30,12 +33,19 @@ def main():
         8,
         "127.0.0.1:29480",
         executor="layered",
+        transport="camp2p" if args.check_ffn_router else "async",
         expert_quant=args.expert_quant,
         fused_activation=args.fused_activation,
     )
     n = args.experts_per_shard
     assert n >= 4
-    shape = replace(checkpoint_shape(root, cfg), layers=2, experts=cfg.ffn * n)
+    shape = checkpoint_shape(root, cfg)
+    if args.check_ffn_router and not shape.route_on_ffn:
+        parser.error("--check-ffn-router needs a V4.1 text checkpoint")
+    if shape.experts % n:
+        parser.error("--experts-per-shard must divide the expert count")
+    cfg = replace(cfg, ffn=shape.experts // n)
+    shape = replace(shape, layers=2)
     load_ops()
     bank = ExpertBank(root, cfg, shape, 0)
     index = json.loads(
@@ -62,6 +72,26 @@ def main():
         return (accum * wscale * scale[:, None]).bfloat16().float()
 
     for layer in (0, 1):
+        if args.check_ffn_router:
+            x = torch.randn(64, shape.hidden, dtype=torch.bfloat16).npu()
+            ids, weights = bank.route(x, layer)
+            ids = ids.long().cpu()
+            # Compare after the BF16 router projection. Bias affects the
+            # selected set, but must not contribute to the mixture weights.
+            gate = tensor(f"layers.{layer}.ffn.gate.weight").npu()
+            logits = F.linear(x, gate).float().cpu()
+            bias = tensor(f"layers.{layer}.ffn.gate.bias").float()
+            scores = F.softplus(logits).sqrt()
+            chosen = scores.gather(1, ids)
+            ranked = scores + bias
+            selected = ranked.gather(1, ids).sort(descending=True).values
+            torch.testing.assert_close(
+                selected, ranked.topk(shape.topk).values, atol=1e-5, rtol=1e-5
+            )
+            assert (ids.sort().values.diff(dim=1) > 0).all()
+            expected = chosen / chosen.sum(-1, keepdim=True)
+            torch.testing.assert_close(weights.cpu(), expected, atol=1e-5, rtol=1e-5)
+            print("PASS text router", layer, tuple(ids.shape))
         counts = torch.tensor([4, 0, 3, 1] + [0] * (n - 4), dtype=torch.int64)
         x = torch.randint(-127, 128, (128, shape.hidden), dtype=torch.int8)
         scale = torch.tensor([0.015, 0.05, 0.1, 0.45] * 32)
