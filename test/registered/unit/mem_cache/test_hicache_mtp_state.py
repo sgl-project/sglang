@@ -10,7 +10,7 @@ from sglang.srt.speculative import base_spec_worker as spec
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _kv_pool(state_pool):
@@ -54,6 +54,90 @@ def test_shared_target_state_is_not_packed_twice(monkeypatch, has_state):
     plan = spec.BaseSpecWorker._build_hicache_draft_plan(worker)
     assert plan.mode == spec.HiCacheDraftMode.PACKED
     assert target.mtp_draft_mamba_pools == ()
+
+
+def _dsv4_pool_stub(swa_row_bytes):
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+    pool.swa_kv_pool = SimpleNamespace(
+        paged_buffer_info=lambda: SimpleNamespace(page_bytes=swa_row_bytes)
+    )
+    pool.layer_router = SimpleNamespace(part_view=lambda part: None)
+    return pool
+
+
+def _dspark_algorithm():
+    return SimpleNamespace(
+        is_eagle=lambda: False,
+        is_eagle3=lambda: False,
+        is_dspark=lambda: True,
+    )
+
+
+def _dspark_runner(draft_pool):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            num_nextn_predict_layers=0,
+            hf_config=object(),
+        ),
+        token_to_kv_pool=draft_pool,
+        runner_ids=SimpleNamespace(is_fused_draft=False),
+    )
+
+
+@pytest.mark.parametrize(
+    "draft_row_bytes, expected",
+    [
+        (544 * 128, True),
+        # A V4 DSpark draft under a V4.1 target keeps 608 B rows.
+        (608 * 128, False),
+    ],
+)
+def test_dspark_draft_swa_rows_decide_pack_eligibility(
+    monkeypatch, draft_row_bytes, expected
+):
+    monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
+    monkeypatch.setattr(
+        spec,
+        "get_memory",
+        lambda: SimpleNamespace(
+            enable_hierarchical_cache=True,
+            enable_unified_cache_external_linker=False,
+        ),
+    )
+    target_pool = _dsv4_pool_stub(544 * 128)
+    draft_pool = _dsv4_pool_stub(draft_row_bytes)
+
+    eligible = spec._can_pack_hicache_mtp(
+        _dspark_algorithm(),
+        (_dspark_runner(draft_pool),),
+        target_pool=target_pool,
+    )
+
+    assert eligible is expected
+
+
+def test_linker_only_keeps_packed_for_differing_draft_rows(monkeypatch):
+    monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
+    monkeypatch.setattr(
+        spec,
+        "get_memory",
+        lambda: SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_unified_cache_external_linker=True,
+        ),
+    )
+    target_pool = _dsv4_pool_stub(544 * 128)
+    draft_pool = _dsv4_pool_stub(608 * 128)
+
+    eligible = spec._can_pack_hicache_mtp(
+        _dspark_algorithm(),
+        (_dspark_runner(draft_pool),),
+        target_pool=target_pool,
+    )
+
+    assert eligible is True
 
 
 @pytest.mark.parametrize("missing_target", [False, True])

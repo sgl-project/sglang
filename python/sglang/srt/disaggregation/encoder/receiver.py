@@ -22,7 +22,7 @@ import zmq
 import zmq.asyncio
 from aiohttp import ClientSession, ClientTimeout
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 from transformers import PretrainedConfig
 
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -669,6 +670,8 @@ class MultiModalEmbeddingData(EmbeddingData):
             val = getattr(embedding_data, attr, None)
             if val is not None:
                 extra[attr] = val
+        if embedding_data.dtype is not None:
+            extra["dtype"] = embedding_data.dtype
         mm_data = cls(
             part_idx=embedding_data.part_idx,
             num_parts=embedding_data.num_parts,
@@ -1597,9 +1600,10 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         return True
 
     def _view_dtype(self):
-        # Parts carry no payload (aggregate dtype is None); use the model
-        # dtype the receiver was constructed with.
-        return self.dtype
+        # The encoder wrote its own dtype into the buffer; the model dtype is
+        # only a fallback for parts that carry none.
+        wire_dtype = self.recv_embedding_data.dtype
+        return self.dtype if wire_dtype is None else wire_dtype
 
     def _cleanup_gpu_buffer(self):
         """Latch _terminal and release the GPU buffer. While the receive
@@ -2534,12 +2538,12 @@ class MMReceiverBase(ABC):
             on_dispatch_error(dispatch_error)
 
     def create_req(self, recv_req: TokenizedGenerateReqInput):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
 
         req = Req(
             recv_req.rid,
             recv_req.input_text,
-            recv_req.input_ids,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
             recv_req.sampling_params,
             return_logprob=recv_req.return_logprob,
             top_logprobs_num=recv_req.top_logprobs_num,

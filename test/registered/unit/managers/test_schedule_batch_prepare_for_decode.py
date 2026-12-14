@@ -20,7 +20,7 @@ from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_req():
@@ -35,7 +35,6 @@ def _make_decode_batch():
     batch = ScheduleBatch(reqs=[_make_req(), _make_req()])
     batch.device = "cpu"
     batch.model_config = types.SimpleNamespace(is_encoder_decoder=False)
-    batch.enable_overlap = False
     batch.spec_algorithm = types.SimpleNamespace(is_none=lambda: True)
     batch.hisparse_coordinator = None
     batch.seq_lens = torch.tensor([3, 5], dtype=torch.int64)
