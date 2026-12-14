@@ -2568,6 +2568,30 @@ def _set_mha_kv_buffer_prefix_valid(
 class MHATokenToKVPool(KVCache, MHAKVView):
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
 
+    @classmethod
+    def kv_bytes_per_token(
+        cls,
+        *,
+        head_num: int,
+        head_dim: int,
+        v_head_dim: int,
+        element_size: int,
+        kv_cache_dtype_str: str,
+        is_swa: bool,
+    ) -> int:
+        """Bytes of K and V one token takes in one layer of this pool.
+
+        The hybrid SWA configurator sizes the pools with it, once for the
+        full-attention layers and once for the sliding-window layers
+        (``is_swa``). A pool that stores K and V in another layout than
+        ``head_dim + v_head_dim`` elements of ``element_size`` bytes per head
+        overrides it together with ``_create_buffers``, so the token budget
+        matches what the pool allocates. The configurator adds the bytes it
+        prices itself (e.g. mxfp8 scales) on top.
+        """
+        del kv_cache_dtype_str, is_swa
+        return head_num * (head_dim + v_head_dim) * element_size
+
     def __init__(
         self,
         size: int,

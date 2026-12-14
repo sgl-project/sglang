@@ -64,9 +64,12 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    MHATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
     get_minimax_sparse_index_dtype,
 )
 from sglang.srt.mem_cache.page_interleave import compute_page_shard_scratch_bytes
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -260,6 +263,17 @@ def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
     if profile is None:
         return 0
     return profile.index_head_dim // profile.region_size
+
+
+def _hybrid_swa_mha_pool_class(kv_cache_dtype_str: str) -> type:
+    """The MHA pool class the hybrid SWA builder constructs both sub-pools from
+    (``KVCacheConfigurator._build_hybrid_swa_kv_pool``), or an in-tree class
+    priced the same (``PageMajorMHATokenToKVPool`` inherits the default price),
+    so that the pools are priced by the class that allocates them. It resolves
+    the platform pool through ``current_platform``, as the builder does."""
+    if kv_cache_dtype_str == "mxfp8":
+        return MHATokenToKVPoolMXFP8
+    return current_platform.get_kv_pool_cls(kind="mha") or MHATokenToKVPool
 
 
 def _step5_request_slot_bytes_per_layer(model_config: ModelConfig) -> int:
@@ -1056,18 +1070,25 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
             ) * kv_size
         else:
+            pool_class = _hybrid_swa_mha_pool_class(self.kv_cache_dtype_str)
             # Full layer per-token memory (bytes)
-            self._full_per_token = (
-                model_config.get_num_kv_heads(tp_size)
-                * (model_config.head_dim + model_config.v_head_dim)
-                * kv_size
+            self._full_per_token = pool_class.kv_bytes_per_token(
+                head_num=model_config.get_num_kv_heads(tp_size),
+                head_dim=model_config.head_dim,
+                v_head_dim=model_config.v_head_dim,
+                element_size=kv_size,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
+                is_swa=False,
             )
 
             # SWA layer per-token memory (bytes)
-            self._swa_per_token = (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * kv_size
+            self._swa_per_token = pool_class.kv_bytes_per_token(
+                head_num=model_config.get_swa_num_kv_heads(tp_size),
+                head_dim=model_config.swa_head_dim,
+                v_head_dim=model_config.swa_v_head_dim,
+                element_size=kv_size,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
+                is_swa=True,
             )
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 
