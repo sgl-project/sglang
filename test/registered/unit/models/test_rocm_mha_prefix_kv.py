@@ -15,10 +15,50 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu", nightly=False, disabled=None)
 
 
+def _lora_wrapped_serialized_fp8(project, rank):
+    """kv_b_proj as LoRA wraps it: a ColumnParallelLinearWithLoRA with an adapter
+    over a serialized block-FP8 layer. Its LoRA kernels take a tensor."""
+    from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
+
+    base = torch.nn.Module()
+    base.weight = torch.nn.Parameter(
+        torch.empty(6, rank, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    base.weight_scale_inv = torch.nn.Parameter(
+        torch.ones(1, rank // 128), requires_grad=False
+    )
+    base.quant_method = SimpleNamespace(
+        weight_block_size=[128, 128], apply=lambda layer, x, bias: project(x)[0]
+    )
+    base.bias, base.skip_bias_add, base.gather_output = None, False, False
+    base.output_partition_sizes = [6]
+
+    def lora_kernel(layer, x, base_fn, *args):
+        assert isinstance(x, torch.Tensor), type(x)
+        return base_fn()
+
+    backend = SimpleNamespace(
+        get_batch_info=lambda: object(),
+        skip_inactive_lora_batches=False,
+        skip_inactive_dense_lora=False,
+        supports_lora_a_overlap=False,
+        forward_with_base=lora_kernel,
+    )
+    tensor = torch.tensor
+    # Pinned host memory needs an accelerator; this test never reads it.
+    with mock.patch.object(
+        torch, "tensor", lambda *a, pin_memory=False, **kw: tensor(*a, **kw)
+    ):
+        wrapper = ColumnParallelLinearWithLoRA(base, backend)
+    wrapper.set_lora_info(torch.zeros(1, 4, rank), torch.zeros(1, 6, 4))
+    return wrapper
+
+
 @pytest.mark.parametrize("prefix_lens", [(0, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("cache_path", ["bf16", "fp8", "dcp"])
 @pytest.mark.parametrize(
-    "weight_layout", ["block_scale", "serialized_fp8", "mxfp8", "bf16"]
+    "weight_layout",
+    ["block_scale", "serialized_fp8", "serialized_fp8_lora", "mxfp8", "bf16"],
 )
 def test_mha_projects_full_prefix_kv(prefix_lens, cache_path, weight_layout):
     # Two requests, with distinct cached prefixes and newly appended suffixes.
@@ -69,6 +109,8 @@ def test_mha_projects_full_prefix_kv(prefix_lens, cache_path, weight_layout):
         # MXFP8 scales cover 32-wide blocks, which the group-128 fused kernel
         # cannot consume, so the layer keeps its normal input quantization.
         kv_b_proj.weight_scale_inv = torch.ones(1, rank // 32)
+    elif weight_layout == "serialized_fp8_lora":
+        kv_b_proj = _lora_wrapped_serialized_fp8(project, rank)
     fused_layout = weight_layout in ("block_scale", "serialized_fp8")
     norm = mock.Mock(side_effect=lambda x: F.rms_norm(x, (rank,), norm_weight, 1e-5))
     norm.weight = norm_weight
