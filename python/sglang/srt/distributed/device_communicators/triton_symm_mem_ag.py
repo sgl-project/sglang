@@ -571,6 +571,21 @@ class MultimemAllGatherer:
             tp_group = get_tp_group()
             if tp_group.world_size <= 1:
                 return None
+            # Ask before the rendezvous: on a host without CUDA multicast
+            # (e.g. WSL2) the rendezvous itself can kill the process (SIGFPE),
+            # so the multicast_ptr check below is never reached.
+            from sglang.srt.distributed.device_communicators.symm_workspace import (
+                _device_has_multicast,
+            )
+
+            if not _device_has_multicast(
+                torch.device("cuda", torch.cuda.current_device())
+            ):
+                logger.warning(
+                    "multimem all-gather disabled (CUDA multicast not supported "
+                    "on this device)"
+                )
+                return None
             state = create_state(
                 group=tp_group.device_group,
                 rank_in_group=tp_group.rank_in_group,
