@@ -4,11 +4,12 @@ description: "Deploy LongCat-Image with SGLang Diffusion and its native in-proce
 metatags:
     description: "Deploy LongCat-Image with SGLang Diffusion and its native in-process Qwen2.5-VL prompt rewriter."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["prompt rewriting", "Qwen2.5-VL"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "prompt rewriting", "Qwen2.5-VL"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>prompt rewriting</span><span>Qwen2.5-VL</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/LongCat/longcat-image.jsx';

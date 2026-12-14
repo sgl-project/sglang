@@ -104,7 +104,8 @@ fn is_set<T: OneOrManyItem>(
 /// with `enabled: false`, or a list of only those, as a batch sends one per
 /// prompt). `test_parity.py` classifies every field outside the schema,
 /// including the ones dropped by design.
-pub(crate) const REFUSED_BODY_FIELDS: [&str; 3] = [
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+    "decision_layout",
     "token_ids_logprob_rows",
     "token_indices_to_pool",
     "watermark",
@@ -607,7 +608,7 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
                 // Native `/generate` sets it from its header.
                 prefill_received_ts: None,
@@ -857,7 +858,7 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
     /// When this P/D decode's prefill received the request, in epoch
