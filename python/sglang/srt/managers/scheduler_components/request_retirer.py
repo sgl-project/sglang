@@ -141,7 +141,7 @@ class RequestRetirer:
         record_exit(req, "hand_off")
         # The rank that takes it over sends its final output; none is owed here.
         record_send(req, "hand_off")
-        self.penalty_status_pool.free(req)
+        self.sampling_params_pool.release(req)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Release the row, make room for pending decode steps and report resumability."""
