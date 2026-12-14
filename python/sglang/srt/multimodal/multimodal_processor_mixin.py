@@ -117,6 +117,15 @@ class MultimodalProcessorMixin:
                 self.mm_io_worker_num,
                 io_worker_source,
             )
+        # frame sampling and resizing for one video at a time, off the event loop: a
+        # video already decodes on many decoders in parallel, and a second video
+        # decoding at the same time slows both down
+        self.video_preprocess_executor = MediaThreadPool(
+            max_workers=1,
+            thread_name_prefix="sglang-mm-video",
+            initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
+        )
         requested_mm_processor_worker_num = processor_config.mm_processor_worker_num
         self.mm_processor_worker_num = (
             requested_mm_processor_worker_num
@@ -162,6 +171,7 @@ class MultimodalProcessorMixin:
     def shutdown(self) -> None:
         """Stop every processor-side executor."""
         self.io_executor.shutdown(wait=False, cancel_futures=True)
+        self.video_preprocess_executor.shutdown(wait=False, cancel_futures=True)
         if self.mm_processor_executor is not None:
             self.mm_processor_executor.shutdown()
 

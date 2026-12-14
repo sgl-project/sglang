@@ -4,6 +4,7 @@ import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, List, Optional, Union
 
 import numpy as np
@@ -1055,6 +1056,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
+    async def _preprocess_videos(self, videos):
+        """Sample and resize each video on the video thread, one after another."""
+        loop = asyncio.get_running_loop()
+        return [
+            await loop.run_in_executor(
+                self.video_preprocess_executor,
+                partial(preprocess_video_sync, video, video_config=self.video_config),
+            )
+            for video in videos
+        ]
+
     async def _process_mm_data_uncached(
         self,
         image_data: List[Union[str, bytes]],
@@ -1076,10 +1088,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
-            videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
-                for video in base_output.videos
-            ]
+            videos_processed = await self._preprocess_videos(base_output.videos)
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()
