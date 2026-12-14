@@ -373,8 +373,8 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                         patch.object(spec_utils, "mamba_track_grid", return_value=8),
                         patch.object(
                             spec_utils,
-                            "get_schedule",
-                            return_value=SimpleNamespace(enable_mixed_chunk=False),
+                            "_gdn_ring_folds_every_commit",
+                            return_value=False,
                         ),
                         patch(kernel) as commit,
                         patch(

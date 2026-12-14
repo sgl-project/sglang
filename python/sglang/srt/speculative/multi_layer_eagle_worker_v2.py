@@ -85,6 +85,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
+    fold_pending_replayssm_before_extend,
     get_plan_stream,
     sample_draft_proposal,
     select_top_k_tokens,
@@ -1157,6 +1158,8 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
     ):
         self.draft_worker.last_draft_extend_staged = False
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            # Mixed decode tails read `temporal`, which a lazy ring commit leaves behind.
+            fold_pending_replayssm_before_extend(self.target_worker, batch)
             # Target prefill
             target_capture_mode = (
                 CaptureHiddenMode.NULL

@@ -111,6 +111,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
+    fold_pending_replayssm_before_extend,
     get_plan_stream,
     load_token_map,
     renorm_draft_probs,
@@ -1861,6 +1862,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def _forward_prefill_batch(
         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
     ):
+        # Mixed decode tails read `temporal`, which a lazy ring commit leaves behind.
+        fold_pending_replayssm_before_extend(self.target_worker, batch)
         # Target prefill
         target_capture_mode = (
             CaptureHiddenMode.NULL

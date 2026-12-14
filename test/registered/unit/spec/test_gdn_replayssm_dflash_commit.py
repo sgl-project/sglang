@@ -208,51 +208,154 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
 
 
-class TestGDNReplaySSMGenericCommitFold(CustomTestCase):
-    def test_fp32_ring_folds_every_commit_under_mixed_chunk(self):
-        """With mixed chunk on, an fp32 ring must fold every commit: a mixed step
-        reads `temporal` directly, so an unfolded ring hands it a stale state."""
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
+class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
+    @staticmethod
+    def _target_worker(pool):
+        target_worker = MagicMock()
+        router = target_worker.model_runner.token_to_kv_pool.layer_router
+        router.part_view.return_value = pool
+        req_pool = target_worker.model_runner.req_to_token_pool
+        req_pool.get_mamba_indices.side_effect = lambda rows: rows + 100
+        runner_ids = target_worker.model_runner.runner_ids
+        runner_ids.state_ids.return_value.ids.side_effect = lambda ids: ids + 1000
+        runner_ids.request_ids.return_value.ids.side_effect = lambda rows: rows + 10
+        return target_worker
 
-        def fold_flag(temporal_dtype, enable_mixed_chunk):
-            target_worker = MagicMock()
-            pool = _gdn_pool()
-            state = _spec_state(temporal_dtype=temporal_dtype)
-            pool.get_speculative_mamba2_params_all_layers = lambda: state
-            router = target_worker.model_runner.token_to_kv_pool.layer_router
-            router.part_view.return_value = pool
-            batch = MagicMock()
-            batch.forward_mode.is_idle.return_value = False
-            batch.req_pool_indices = torch.tensor([17])
-            batch.mamba_track_indices = None
+    @staticmethod
+    def _batch(mixed=True):
+        # Two prefill rows, then the two running requests mix_with_running appended.
+        batch = MagicMock()
+        batch.forward_mode.is_mixed.return_value = mixed
+        batch.req_pool_indices = torch.tensor([2, 5, 3, 7])
+        batch.decoding_reqs = ["tail0", "tail1"] if mixed else None
+        return batch
+
+    def _fold(self, pool, batch=None, folds_every_commit=False):
+        from sglang.srt.speculative.spec_utils import (
+            fold_pending_replayssm_before_extend,
+        )
+
+        state = SimpleNamespace(temporal=torch.zeros(1, dtype=torch.float32))
+        pool.get_speculative_mamba2_params_all_layers = lambda: state
+        with (
+            patch(
+                "sglang.srt.speculative.spec_utils.mambaish_config",
+                return_value={"some": "config"},
+            ),
+            patch(
+                "sglang.srt.speculative.spec_utils._gdn_ring_folds_every_commit",
+                side_effect=lambda dtype: folds_every_commit,
+            ),
+            patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
+        ):
+            fold_pending_replayssm_before_extend(
+                self._target_worker(pool), batch or self._batch()
+            )
+        return fold
+
+    def test_folds_only_the_decode_tails_at_their_slots_and_ring_rows(self):
+        pool = _gdn_pool()
+        fold = self._fold(pool)
+        fold.assert_called_once()
+        kwargs = fold.call_args.kwargs
+        self.assertEqual(kwargs["state_batch_indices"].tolist(), [1103, 1107])
+        self.assertEqual(kwargs["replay_indices"].tolist(), [13, 17])
+        self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
+
+    def test_rings_without_a_lazy_checkpoint_are_left_alone(self):
+        # A ring that folds every commit has nothing pending.
+        self._fold(_gdn_pool(), folds_every_commit=True).assert_not_called()
+        # A pure prefill has no decode tails with ring history.
+        self._fold(_gdn_pool(), self._batch(mixed=False)).assert_not_called()
+        not_mixed = self._batch()
+        not_mixed.forward_mode.is_mixed.return_value = False
+        self._fold(_gdn_pool(), not_mixed).assert_not_called()
+        # Fold-every-commit rings, KDA rings and pools without a compact ring
+        # keep `temporal` current already.
+        for name, value in (
+            ("replayssm_spec_fold", True),
+            ("replayssm_is_kda", True),
+            ("replayssm_cache_base", None),
+        ):
+            with self.subTest(name=name):
+                pool = _gdn_pool()
+                setattr(pool, name, value)
+                self._fold(pool).assert_not_called()
+
+    def test_prefill_batch_folds_before_the_target_forward(self):
+        from sglang.srt.speculative import eagle_worker_v2
+
+        worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
+        worker.speculative_algorithm = MagicMock()
+        worker._draft_worker = None
+        worker._target_worker = MagicMock()
+        calls = []
+        worker._target_worker.forward_batch_generation.side_effect = (
+            lambda *args, **kwargs: calls.append("target") or MagicMock()
+        )
+        with patch.object(
+            eagle_worker_v2,
+            "fold_pending_replayssm_before_extend",
+            side_effect=lambda *args: calls.append("fold"),
+        ):
+            worker._forward_prefill_batch(self._batch())
+        self.assertEqual(calls, ["fold", "target"])
+
+    def test_multi_layer_prefill_folds_before_the_target_forward(self):
+        from sglang.srt.speculative import multi_layer_eagle_worker_v2 as ml
+
+        worker = ml.MultiLayerEagleWorkerV2.__new__(ml.MultiLayerEagleWorkerV2)
+        worker.speculative_algorithm = MagicMock()
+        worker._draft_worker = MagicMock()
+        worker._target_worker = MagicMock()
+        calls = []
+
+        def target_forward(*args, **kwargs):
+            calls.append("target")
+            raise StopIteration  # The draft extend after it is out of scope.
+
+        worker._target_worker.forward_batch_generation.side_effect = target_forward
+        batch = self._batch()
+        batch.forward_mode.is_extend.return_value = True
+        with (
+            patch.object(
+                ml,
+                "fold_pending_replayssm_before_extend",
+                side_effect=lambda *args: calls.append("fold"),
+            ),
+            self.assertRaises(StopIteration),
+        ):
+            worker.forward_batch_generation(batch)
+        self.assertEqual(calls, ["fold", "target"])
+
+
+class TestGDNReplaySSMCommitFoldPolicy(CustomTestCase):
+    def test_lazy_fp32_ring_only_where_nothing_reads_temporal_unfolded(self):
+        """Mixed steps fold their tails first, but no_buffer radix donates
+        `temporal` at finish, so it must fold every commit."""
+        from sglang.srt.speculative import spec_utils
+
+        def folds(dtype, *, radix_off=False, extra_buffer=False):
             with (
-                patch(
-                    "sglang.srt.speculative.spec_utils.mambaish_config",
-                    return_value={"some": "config"},
+                patch.object(
+                    spec_utils,
+                    "get_memory",
+                    return_value=SimpleNamespace(disable_radix_cache=radix_off),
                 ),
-                patch(
-                    "sglang.srt.speculative.spec_utils.get_schedule",
-                    return_value=SimpleNamespace(enable_mixed_chunk=enable_mixed_chunk),
-                ),
-                patch(_GDN_COMMIT) as commit,
-                patch(f"{_BACKEND}.commit_ple_states_after_verify"),
-            ):
-                commit_mamba_states_after_verify(
-                    target_worker,
-                    batch,
-                    torch.tensor([2], dtype=torch.int32),
-                    torch.tensor([[0, 1, -1]], dtype=torch.int32),
-                    draft_token_num=3,
-                    state_slots=ForwardStateSlots(
-                        torch.tensor([5]), request_units=batch.req_pool_indices
+                patch.object(
+                    spec_utils,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        mamba=SimpleNamespace(enable_mamba_extra_buffer=extra_buffer)
                     ),
-                )
-            commit.assert_called_once()
-            return commit.call_args.kwargs["fold_every_commit"]
+                ),
+            ):
+                return spec_utils._gdn_ring_folds_every_commit(dtype)
 
-        self.assertTrue(fold_flag(torch.float32, enable_mixed_chunk=True))
-        self.assertFalse(fold_flag(torch.float32, enable_mixed_chunk=False))
-        self.assertTrue(fold_flag(torch.bfloat16, enable_mixed_chunk=False))
+        self.assertTrue(folds(torch.bfloat16, extra_buffer=True))
+        self.assertFalse(folds(torch.float32, extra_buffer=True))
+        self.assertFalse(folds(torch.float32, radix_off=True))
+        self.assertTrue(folds(torch.float32))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
