@@ -1,14 +1,17 @@
 """An engine that changes role and keeps what it needs for the other role (SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE=1),
 without a GPU: the prefix tree a decode engine keeps for a later prefill stint, and the launch checks."""
 
+import itertools
 import unittest
 from types import SimpleNamespace as NS
+from unittest import mock
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.arg_groups.overrides import resolved_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation import role_shape
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache import registry
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -107,6 +110,58 @@ class KeptTree(unittest.TestCase):
         self.enterContext(envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True))
         self.publish("decode", disaggregation_decode_enable_radix_cache=True)
         self.assertFalse(self.cache().disable)
+
+    def built(self, is_pure_swa):
+        """What the default chain builds for an enabled cache: the unified radix tree or another cache."""
+        ctx = NS(
+            params=NS(),
+            disable_radix_cache=False,
+            is_hybrid_swa=is_pure_swa,
+            full_tokens_per_layer=0 if is_pure_swa else 8,
+        )
+        with (
+            mock.patch.object(
+                registry, "create_unified_radix_cache", lambda ctx: "unified"
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.pure_swa_radix_cache.PureSWARadixCache",
+                lambda params: "another",
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.storage.flexkv._flexkv_factory",
+                lambda ctx: "another",
+            ),
+        ):
+            return registry.default_radix_cache_factory(ctx)
+
+    def test_only_the_unified_tree_is_kept_for_the_prefill_role(self):
+        self.enterContext(envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True))
+        for linker, flexkv, is_pure_swa in itertools.product((False, True), repeat=3):
+            with self.subTest(linker=linker, flexkv=flexkv, is_pure_swa=is_pure_swa):
+                self.publish(
+                    "decode",
+                    enable_unified_cache_external_linker=linker,
+                    enable_flexkv=flexkv,
+                )
+                # with another cache the decode engine has no tree, as without the switch
+                self.assertEqual(
+                    registry.decode_keeps_no_tree(is_pure_swa),
+                    self.built(is_pure_swa) != "unified",
+                )
+        self.publish("decode", enable_flexkv=True, enable_lmcache=True)
+        self.assertFalse(registry.decode_keeps_no_tree(True))
+        self.publish("decode", radix_cache_backend="its own")
+        self.assertTrue(registry.decode_keeps_no_tree(False))
+
+    def test_another_cache_is_left_alone_where_no_tree_is_kept(self):
+        for mode, more in (
+            ("prefill", {}),
+            ("decode", dict(disaggregation_decode_enable_radix_cache=True)),
+        ):
+            with envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True):
+                self.publish(mode, enable_flexkv=True, **more)
+                self.assertFalse(registry.decode_keeps_no_tree(True))
+        self.assertFalse(registry.decode_keeps_no_tree(True))  # without the switch
 
 
 if __name__ == "__main__":
