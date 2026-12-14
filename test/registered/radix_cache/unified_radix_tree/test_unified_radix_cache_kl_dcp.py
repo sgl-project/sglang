@@ -128,6 +128,7 @@ class TestGqaDcpHiCache(CustomTestCase):
                     f"--dtype {dtype} --kv-cache-dtype {kv_dtype} --page-size 64 "
                     "--max-total-tokens 4096 --max-running-requests 4 "
                     "--chunked-prefill-size 1024 --enable-hierarchical-cache "
+                    "--max-mamba-cache-size 64 "
                     "--hicache-size 2 --hicache-write-policy write_through "
                     "--hicache-mem-layout page_first_direct --hicache-io-backend direct "
                     "--enable-cache-report --cuda-graph-backend-prefill disabled "

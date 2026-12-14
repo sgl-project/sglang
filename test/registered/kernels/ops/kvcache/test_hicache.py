@@ -667,6 +667,7 @@ def test_gqa_dcp_kv_roundtrip(dtype, layout, io, dcp_size, dcp_rank):
         device_capacity_tokens=pool.size,
         start_layer=0,
         end_layer=2,
+        io_backend=io,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
     )
@@ -681,7 +682,8 @@ def test_gqa_dcp_kv_roundtrip(dtype, layout, io, dcp_size, dcp_rank):
         buffers = [*pool.k_buffer, *pool.v_buffer]
         for i, buffer in enumerate(buffers):
             values = torch.arange(buffer.numel(), device="cuda").reshape_as(buffer)
-            buffer.copy_((values + i * 37) % 256)
+            # A period coprime to the page size makes swapped pages observable.
+            buffer.copy_((values + i * 37) % 251)
         source, target = [7, 1, 3], [4, 5, 6]
         host_pages = [host.page_num - 1, 2, 0]
         expected = [buffer[indices(source)].clone() for buffer in buffers]
