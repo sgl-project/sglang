@@ -228,10 +228,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         _validate_dp_deepep_draft(draft_spec)
         self._draft_requires_dp_sync = _draft_requires_dp_sync(draft_spec)
         self.draft_parallel_layout = resolve_draft_parallel_layout(draft_spec)
+        from sglang.srt.disaggregation import role_shape
+
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
         self._decode_graph_allowed = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
-            and not self._is_pd_prefill
+            # a dual-shape engine becomes a decode engine later: its draft keeps the decode graph path open
+            and (not self._is_pd_prefill or role_shape.enabled())
         )
         if (
             get_parallel().attn_dp_enabled
