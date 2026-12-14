@@ -288,6 +288,24 @@ class ModuleLevel:
         return id(value) in self.ids
 
 
+def is_module_level_object(value: Any, module_level: ModuleLevel, module_ids) -> bool:
+    """Whether writing into ``value`` changes process-global state: it is bound
+    in a Python module's namespace (``module_level``) and is not immutable,
+    data, a tensor or a module of the model (``module_ids``), as walk_model
+    tells them. An opaque object there (a function, say) counts: walk_model
+    never enters one, so no load writes into it."""
+    kind = type(value)
+    if issubclass(kind, _ATOMS + (tuple, frozenset)) or value not in module_level:
+        return False
+    if kind is set:
+        return True
+    return not (
+        is_data_leaf(value)
+        or issubclass(kind, torch.Tensor)
+        or (issubclass(kind, nn.Module) and id(value) in module_ids)
+    )
+
+
 def is_data_leaf(value: Any) -> bool:
     kind = type(value)
     if kind in _ATOMS or kind in (torch.dtype, torch.device, torch.Size):
@@ -1145,7 +1163,11 @@ def validate_manifest(m: Manifest) -> None:
         modules.add(registry.module)
         for entry in registry.entries:
             name = (registry.module, entry.name)
-            if name in names or (entry.tid is not None and entry.tid >= n):
+            if (
+                name in names
+                or entry.name in MODULE_FIELDS
+                or (entry.tid is not None and entry.tid >= n)
+            ):
                 problems.append(f"registered[{i}]: {entry.name!r}")
             names.add(name)
             owned.add((repr([registry.module, [["p", entry.name]]]), entry.tid))
