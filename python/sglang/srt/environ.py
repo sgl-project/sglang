@@ -2089,11 +2089,20 @@ class Envs:
     # (dg-0.2.9 patch 0004: the weight TMA warp L2-prefetches its first routed
     # task's next weight k-blocks while the rows are still being dispatched; loads
     # and MMAs unchanged, bitwise the same output). 64 / 256 reserved for the
-    # green-context split, 128 for gcmoe.
+    # green-context split; 128 = gc_light_output_fence (below).
     SGLANG_OPT_ERGO_GCMOE = EnvInt(0)
     # Per-CTA L2 prefetch budget of bit 32 in 8 KiB units (1-255; 0 = DeepGEMM's
     # default 40 = 320 KiB). Sets DG_MEGA_MOE_GC_PREFETCH_UNITS.
     SGLANG_OPT_ERGO_GCMOE_PREFETCH_UNITS = EnvInt(0)
+    # Bit 128 = gc_light_output_fence (patch 0004): the broadcast-y output tail.
+    # SGLANG_OPT_ERGO_GCMOE_FENCE_MODE (DG_MEGA_MOE_GC_FENCE_MODE): 1 = one
+    # fence.acq_rel.sys per SM before its output-ready arrival instead of
+    # fence.sc.sys in every epilogue thread; 2 = LL broadcast: peers get their rows
+    # as epoch-tagged LL lines in a 4 MiB region of the MegaMoE buffer and copy them
+    # into y themselves (no output fence or output-ready signal; needs bits 1 and 16,
+    # else it runs as mode 1); 0 = per-thread fence.acq_rel.sys. Mode 3 (no fence)
+    # is a timing diagnosis only and refused here.
+    SGLANG_OPT_ERGO_GCMOE_FENCE_MODE = EnvInt(1)
     # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
     # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
     # quant into the symmetric buffer) on a side stream forked at the MoE input,

@@ -47,7 +47,10 @@ logger = logging.getLogger(__name__)
 _SYMM_BUFFERS: dict = {}
 _GCMOE_FLAGS = envs.SGLANG_OPT_ERGO_GCMOE.get()
 _GCMOE_PREFETCH_UNITS = envs.SGLANG_OPT_ERGO_GCMOE_PREFETCH_UNITS.get()
+_GCMOE_FENCE_MODE = envs.SGLANG_OPT_ERGO_GCMOE_FENCE_MODE.get()
 _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get() | _GCMOE_FLAGS
+# Bit 128 mode 2 (LL broadcast) needs the LL region in the symmetric buffer
+_GCMOE_LL = bool(_SMALL_M_FLAGS & 128) and _GCMOE_FENCE_MODE == 2
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
 _small_m_configured = False
 # DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
@@ -88,11 +91,17 @@ def _configure_small_m(deep_gemm) -> bool:
         raise ValueError(
             f"SGLANG_OPT_ERGO_GCMOE_PREFETCH_UNITS={_GCMOE_PREFETCH_UNITS} is outside 0-255."
         )
+    if _GCMOE_FENCE_MODE not in (0, 1, 2):
+        raise ValueError(
+            f"SGLANG_OPT_ERGO_GCMOE_FENCE_MODE={_GCMOE_FENCE_MODE} is not 0, 1 or 2."
+        )
     if not _small_m_configured:
         os.environ["DG_MEGA_MOE_SMALL_M"] = str(_SMALL_M_FLAGS)
         os.environ["DG_MEGA_MOE_SMALL_M_MAX_TOKENS"] = str(_SMALL_M_MAX_ROWS)
         if _GCMOE_PREFETCH_UNITS:
             os.environ["DG_MEGA_MOE_GC_PREFETCH_UNITS"] = str(_GCMOE_PREFETCH_UNITS)
+        if _SMALL_M_FLAGS & 128:
+            os.environ["DG_MEGA_MOE_GC_FENCE_MODE"] = str(_GCMOE_FENCE_MODE)
         names = [k for k, v in features.items() if _SMALL_M_FLAGS & v]
         logger.info(
             f"Ergo MegaMoE small-M features {names} for launches of at most "
@@ -165,6 +174,8 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
                 mma_type=mma_type,
                 activation="relu2",
                 gather_output=True,
+                # Only passed when set: DeepGEMM without patch 0004 has no `gc_ll`
+                **({"gc_ll": True} if _GCMOE_LL else {}),
             )
             _SYMM_BUFFERS[key] = buf
             logger.info(

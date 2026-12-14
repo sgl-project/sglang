@@ -1,0 +1,642 @@
+From e41632be78f107603536ab6620c9bed590191fa4 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sun, 13 Dec 2026 23:50:44 -0500
+Subject: [PATCH 1/3] 0004 GC weight prefetch (small-M bit 5): L2-prefetch the
+ first routed task's weights during dispatch
+
+GC-MoE-style dispatch/compute overlap inside MegaMoE (route b of the gcmoe lane). With small-M bit 5
+(DG_MEGA_MOE_SMALL_M |= 32), the weight TMA warp, once it has issued its CTA's first routed task's
+pipeline stages, issues cp.async.bulk.prefetch.tensor L2 prefetches of that task's next weight and SFB
+k-blocks (budget DG_MEGA_MOE_GC_PREFETCH_UNITS x 8 KiB per CTA, default 40 = 320 KiB; flag bits 16-23),
+so HBM streams expert weights while the rows are still being dispatched. DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1
+(bit 24) applies it to every routed task. Loads, MMAs and their order are unchanged: output is bitwise the
+same as without the bit. Shuffled/interleaved weights and the shared expert are untouched. Bits 6-8 are
+reserved for the green-context lanes. Adds tma::prefetch_nd (mirror of copy_nd's atom loop).
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      | 15 +++++-
+ .../include/deep_gemm/common/tma_copy.cuh     | 18 +++++++
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 53 ++++++++++++++++++-
+ deep_gemm/mega/__init__.py                    |  7 ++-
+ 4 files changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 3e68066..5044f86 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -328,7 +328,8 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
+ }
+ 
+ // Small-M decode features of the FP8 x FP4 kernel (`kSmallMFlags`): `DG_MEGA_MOE_SMALL_M` bits 0 (concurrent
+-// combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger) and 4 (mailbox dispatch) for launches of
++// combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger), 4 (mailbox dispatch) and 5 (patch 0004:
++// GC weight prefetch; bits 6-8 reserved for the GC lanes) for launches of
+ // at most `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both
+ // variables are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do
+ // not fit). Bit 4 (a different cross-rank dispatch protocol: every rank must launch the same `num_tokens`) needs at
+@@ -372,7 +373,17 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                            const int& num_sms = 0) {
+     uint32_t flags = 0;
+     if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
+-        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & 23u;
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u);
++    // Patch 0004 bit 5 (GC weight prefetch): per-CTA L2 prefetch budget in 8 KiB units in flag bits 16-23
++    // (`DG_MEGA_MOE_GC_PREFETCH_UNITS`, 0 = the kernel default of 40 = 320 KiB) and every routed task instead of the
++    // first one (`DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1`, bit 24); read per call like the flags
++    if (flags & 32u) {
++        const int units = deep_jit::get_env<int>("DG_MEGA_MOE_GC_PREFETCH_UNITS", 0);
++        DG_HOST_ASSERT(units >= 0 and units <= 255);
++        flags |= static_cast<uint32_t>(units) << 16;
++        if (deep_jit::get_env<int>("DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS", 0))
++            flags |= 1u << 24;
++    }
+     if ((flags & 16u) and not is_mega_moe_mailbox_supported(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                                             num_tokens, hidden, num_topk, num_shared_experts,
+                                                             use_x_scales, num_sms, config))
+diff --git a/deep_gemm/include/deep_gemm/common/tma_copy.cuh b/deep_gemm/include/deep_gemm/common/tma_copy.cuh
+index 286bf64..97a1441 100644
+--- a/deep_gemm/include/deep_gemm/common/tma_copy.cuh
++++ b/deep_gemm/include/deep_gemm/common/tma_copy.cuh
+@@ -88,6 +88,24 @@ copy_nd(void const* desc_ptr, cutlass::arch::ClusterTransactionBarrier* barrier_
+     }
+ }
+ 
++// L2 prefetch (`cp.async.bulk.prefetch.tensor.<N>d.L2.global`) of the same atoms `copy_nd` would load at
++// `(inner_idx, outer_coords...)`; no shared memory, no barrier, no transaction bytes (patch 0004, GC weight prefetch)
++template <uint32_t BLOCK_INNER, uint32_t kSwizzleMode, typename dtype_t, uint32_t kNumDimensions, typename... coord_ts>
++CUTLASS_DEVICE void
++prefetch_nd(void const* desc_ptr, const uint32_t& inner_idx, const coord_ts&... outer_coords) {
++    DG_STATIC_ASSERT(sizeof...(coord_ts) + 1 == kNumDimensions, "Invalid coordinates");
++    using Ops = LoadOps<kNumDimensions>;
++    constexpr uint32_t kPackFactor = get_smem_pack_factor<dtype_t>();
++    constexpr uint32_t BLOCK_INNER_ATOM_STORAGE = get_inner_block_atom_size<BLOCK_INNER, kSwizzleMode, kPackFactor, dtype_t>();
++    constexpr uint32_t BLOCK_INNER_ATOM_LOGICAL = BLOCK_INNER_ATOM_STORAGE * kPackFactor;
++    DG_STATIC_ASSERT(BLOCK_INNER % BLOCK_INNER_ATOM_LOGICAL == 0, "TMA inner block must contain whole atoms");
++    #pragma unroll
++    for (uint32_t i = 0; i < BLOCK_INNER / BLOCK_INNER_ATOM_LOGICAL; ++ i) {
++        Ops::Load::PREFETCH::copy(desc_ptr, static_cast<int32_t>(inner_idx + i * BLOCK_INNER_ATOM_LOGICAL),
++                                  static_cast<int32_t>(outer_coords)...);
++    }
++}
++
+ template <uint32_t BLOCK_INNER, uint32_t BLOCK_OUTER,
+           uint32_t kSwizzleMode,
+           typename dtype_t, bool kIs3DTMA = false,
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 7e544b4..6f5602e 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -250,7 +250,20 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kEarlyPDLTrigger = (kSmallMFlags & 4u) != 0;
+     constexpr bool kPhaseTimers = (kSmallMFlags & 8u) != 0;
+     constexpr bool kMailboxDispatch = (kSmallMFlags & 16u) != 0;
+-    DG_STATIC_ASSERT(kSmallMFlags < 32, "Unknown small-M flags");
++    //  - bit 5 `kGCWeightPrefetch` (patch 0004, GC-MoE-style dispatch/compute overlap): as soon as the weight TMA warp
++    //    holds its CTA's first routed task (the expert counts are known, the rows may still be in flight), it issues
++    //    L2 prefetches (`cp.async.bulk.prefetch.tensor`) of that task's weight and SF k-blocks past the pipeline
++    //    stages, so HBM streams expert weights while the dispatch pushes and pulls the rows. Bits 16-23 of the flags
++    //    hold the per-CTA budget in 8 KiB units (0 = `kGCDefaultPrefetchUnits`); bit 24 applies it to every routed
++    //    task instead of the first one only. Loads, MMAs and their order are unchanged: the output is bitwise the same
++    //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit), bit 7 for gcmoe
++    constexpr bool kGCWeightPrefetch = (kSmallMFlags & 32u) != 0;
++    constexpr uint32_t kGCDefaultPrefetchUnits = 40;
++    constexpr uint32_t kGCPrefetchUnits = ((kSmallMFlags >> 16) & 0xffu) != 0 ? ((kSmallMFlags >> 16) & 0xffu) : kGCDefaultPrefetchUnits;
++    constexpr bool kGCPrefetchAllTasks = (kSmallMFlags & (1u << 24)) != 0;
++    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512 and (kSmallMFlags >> 25) == 0, "Unknown small-M flags");
++    DG_STATIC_ASSERT(kGCWeightPrefetch or (kSmallMFlags >> 16) == 0, "GC prefetch options without bit 5");
++    DG_STATIC_ASSERT((kSmallMFlags & (64u | 128u | 256u)) == 0, "Reserved small-M bits");
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+     constexpr uint32_t kCombineReadyArrivalIndex = 2;
+     constexpr uint32_t kOutputReadyArrivalIndex = 3;
+@@ -1468,6 +1481,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+         // GEMM TMA load warp for weights with SF
+         task_info_t task_info;
++        bool gc_is_first_routed_task = true;
+         while (scheduler.get_next_task(task_info)) {
+             const auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
+                                           task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights :
+@@ -1488,6 +1502,39 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
+             const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
+ 
++            // GC weight prefetch (bit 5): the k-blocks past the stages that this task's loop below cannot hold yet.
++            // Only the default routed layout (the Ergo / MegaMoE one); shuffled or interleaved weights and the shared
++            // expert are left alone
++            uint32_t gc_prefetch_end = 0;
++            if constexpr (kGCWeightPrefetch and not kUseShuffledWeights and not kUseInterleavedWeights) {
++                if (not task_info.is_shared() and (kGCPrefetchAllTasks or gc_is_first_routed_task)) {
++                    constexpr uint32_t kBytesPerKBlock = LOAD_BLOCK_N * WEIGHT_BLOCK_K_BYTES + BLOCK_N * 4;
++                    constexpr uint32_t kBudgetKBlocks = kGCPrefetchUnits * 8192u / kBytesPerKBlock > 0 ?
++                                                        kGCPrefetchUnits * 8192u / kBytesPerKBlock : 1u;
++                    gc_prefetch_end = num_k_blocks < kNumStages + kBudgetKBlocks ? num_k_blocks : kNumStages + kBudgetKBlocks;
++                    gc_is_first_routed_task = false;
++                }
++            }
++            const auto gc_prefetch = [&]() {
++                if constexpr (kGCWeightPrefetch and not kUseShuffledWeights and not kUseInterleavedWeights) {
++                    if (cute::elect_one_sync()) {
++                        for (uint32_t k = kNumStages; k < gc_prefetch_end; ++ k) {
++                            const uint32_t pk_idx = k * BLOCK_K_BYTES;
++                            const uint32_t psfb_k_idx = task_info.local_expert_idx * shape_sfb_k + k * (BLOCK_K / kSFChunkK);
++                            if constexpr (kPackedFP4Weights) {
++                                tma::prefetch_nd<BLOCK_K, kSwizzleK64Mode, cutlass::float_e2m1_t, 4>(
++                                    tensor_map_b_ptr, pk_idx, half_n_idx, half_idx, expert_idx);
++                            } else {
++                                tma::prefetch_nd<BLOCK_K_BYTES, kSwizzleBMode, b_dtype_t, 4>(
++                                    tensor_map_b_ptr, pk_idx, half_n_idx, half_idx, expert_idx);
++                            }
++                            tma::prefetch_nd<BLOCK_N, 0, uint32_t, 2>(tensor_map_sfb_ptr, n_block_idx * BLOCK_N, psfb_k_idx);
++                        }
++                    }
++                    __syncwarp();
++                }
++            };
++
+             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                 // Wait consumer release
+                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
+@@ -1633,6 +1680,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     }
+                 }
+                 __syncwarp();
++
++                // GC weight prefetch: once this task's first stages are issued, stream the rest of its budget to L2
++                if (k_block_idx + 1 == kNumStages and gc_prefetch_end > kNumStages)
++                    gc_prefetch();
+             }
+         }
+     } else if (warp_idx == kNumDispatchWarps + 2) {
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index e1753b8..9f07331 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -26,7 +26,12 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #   mailbox_dispatch: at most 16 tokens per rank; each rank pushes its tokens into the destinations' mailboxes and the
+ #     routes are turned into lists locally (no count barrier, no remote pull). A different cross-rank protocol: every
+ #     rank must launch with the same number of tokens. Dropped where unsupported (see `is_mega_moe_mailbox_supported`)
+-SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16}
++#   gc_weight_prefetch (patch 0004, GC-MoE-style dispatch/compute overlap): the weight TMA warp L2-prefetches its first
++#     routed task's weight and SF k-blocks past the pipeline stages as soon as the task is known, while the rows are
++#     still being dispatched (bitwise the same output). `DG_MEGA_MOE_GC_PREFETCH_UNITS` (per-CTA budget in 8 KiB
++#     units, 0 = 40) and `DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1` (every routed task) tune it
++SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16,
++                    'gc_weight_prefetch': 32}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+ # `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
+ MEGA_MOE_PHASE_TIMER_SLOTS = (
+-- 
+2.34.1
+
+
+From 1f5faec2479e6014d055b3b9b21dd2cf5fda765d Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Mon, 14 Dec 2026 00:06:23 -0500
+Subject: [PATCH 2/3] 0004 small-M bit 7: GC light output fence
+ (fence.acq_rel.sys instead of fence.sc.sys before output-ready)
+
+The broadcast-y output-ready tail fenced every epilogue thread's NVLink row stores with __threadfence_system()
+(fence.sc.sys); Rhea L0 phase timers put ~7.9 us (median SM) between combine-done and the output-ready
+arrival at every R. Bit 7 (DG_MEGA_MOE_SMALL_M |= 128) uses fence.acq_rel.sys instead, which is enough for
+the release pattern. DG_MEGA_MOE_GC_FENCE_MODE (flag bits 25-26): 0 = per-thread fence.acq_rel.sys,
+1 = one fence.acq_rel.sys per SM by the arriving lane after the epilogue barrier (last-arriver path),
+3 = no fence (UNSAFE, timing diagnosis only). Default off.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  9 ++++++-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 25 +++++++++++++++----
+ deep_gemm/mega/__init__.py                    |  5 +++-
+ 3 files changed, 32 insertions(+), 7 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 5044f86..0902fd2 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -373,7 +373,7 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                            const int& num_sms = 0) {
+     uint32_t flags = 0;
+     if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
+-        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u);
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u | 128u);
+     // Patch 0004 bit 5 (GC weight prefetch): per-CTA L2 prefetch budget in 8 KiB units in flag bits 16-23
+     // (`DG_MEGA_MOE_GC_PREFETCH_UNITS`, 0 = the kernel default of 40 = 320 KiB) and every routed task instead of the
+     // first one (`DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1`, bit 24); read per call like the flags
+@@ -384,6 +384,13 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+         if (deep_jit::get_env<int>("DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS", 0))
+             flags |= 1u << 24;
+     }
++    // Patch 0004 bit 7 (GC light output fence): variant in flag bits 25-26 (`DG_MEGA_MOE_GC_FENCE_MODE`: 0 per-thread
++    // fence.acq_rel.sys, 1 one fence per SM after the epilogue barrier, 3 no fence = UNSAFE timing diagnosis)
++    if (flags & 128u) {
++        const int mode = deep_jit::get_env<int>("DG_MEGA_MOE_GC_FENCE_MODE", 0);
++        DG_HOST_ASSERT(mode == 0 or mode == 1 or mode == 3);
++        flags |= static_cast<uint32_t>(mode) << 25;
++    }
+     if ((flags & 16u) and not is_mega_moe_mailbox_supported(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                                             num_tokens, hidden, num_topk, num_shared_experts,
+                                                             use_x_scales, num_sms, config))
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 6f5602e..c391c6d 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -256,14 +256,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     //    stages, so HBM streams expert weights while the dispatch pushes and pulls the rows. Bits 16-23 of the flags
+     //    hold the per-CTA budget in 8 KiB units (0 = `kGCDefaultPrefetchUnits`); bit 24 applies it to every routed
+     //    task instead of the first one only. Loads, MMAs and their order are unchanged: the output is bitwise the same
+-    //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit), bit 7 for gcmoe
++    //  - bit 7 `kGCLightOutputFence` (patch 0004, gcmoe): the broadcast-y output-ready tail orders this rank's NVLink
++    //    row stores with `fence.acq_rel.sys` instead of `__threadfence_system()` (`fence.sc.sys`) in every epilogue
++    //    thread. Flag bits 25-26 pick the variant (`DG_MEGA_MOE_GC_FENCE_MODE`): 0 = per-thread `fence.acq_rel.sys`;
++    //    1 = epilogue barrier, then one `fence.acq_rel.sys` per SM before its arrival (release cumulativity through
++    //    the CTA barrier); 3 = no fence at all (UNSAFE, timing diagnosis only, never served)
++    //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit)
+     constexpr bool kGCWeightPrefetch = (kSmallMFlags & 32u) != 0;
++    constexpr bool kGCLightOutputFence = (kSmallMFlags & 128u) != 0;
++    constexpr uint32_t kGCFenceMode = (kSmallMFlags >> 25) & 3u;
++    DG_STATIC_ASSERT(kGCLightOutputFence or kGCFenceMode == 0, "GC fence mode without bit 7");
++    DG_STATIC_ASSERT(kGCFenceMode != 2, "Unknown GC fence mode");
+     constexpr uint32_t kGCDefaultPrefetchUnits = 40;
+     constexpr uint32_t kGCPrefetchUnits = ((kSmallMFlags >> 16) & 0xffu) != 0 ? ((kSmallMFlags >> 16) & 0xffu) : kGCDefaultPrefetchUnits;
+     constexpr bool kGCPrefetchAllTasks = (kSmallMFlags & (1u << 24)) != 0;
+-    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512 and (kSmallMFlags >> 25) == 0, "Unknown small-M flags");
+-    DG_STATIC_ASSERT(kGCWeightPrefetch or (kSmallMFlags >> 16) == 0, "GC prefetch options without bit 5");
+-    DG_STATIC_ASSERT((kSmallMFlags & (64u | 128u | 256u)) == 0, "Reserved small-M bits");
++    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512 and (kSmallMFlags >> 27) == 0, "Unknown small-M flags");
++    DG_STATIC_ASSERT(kGCWeightPrefetch or ((kSmallMFlags >> 16) & 0x1ffu) == 0, "GC prefetch options without bit 5");
++    DG_STATIC_ASSERT((kSmallMFlags & (64u | 256u)) == 0, "Reserved small-M bits");
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+     constexpr uint32_t kCombineReadyArrivalIndex = 2;
+     constexpr uint32_t kOutputReadyArrivalIndex = 3;
+@@ -2719,6 +2728,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 constexpr uint32_t kFinishSumTag = 0x80000000u;
+                 uint32_t is_last = 0;
+                 if (lane_idx == 0) {
++                    if constexpr (kGCLightOutputFence and kGCFenceMode == 1 and kArrivalIndex == kOutputReadyArrivalIndex)
++                        ptx::fence_acq_rel_sys();
+                     const uint32_t value = sm_idx == 0 ? kFinishSumTag - (kNumSMs - 1) : 1u;
+                     const uint32_t old_value = ptx::atomic_add_acq_rel(
+                         workspace.template get_grid_sync_count_ptr<kArrivalIndex>(), value);
+@@ -3260,7 +3271,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         if constexpr (kBroadcastY) {
+             // All this rank's broadcast rows are written after the fence and grid sync; then tag every peer
+             // and wait until every peer has tagged this rank, so `y` is complete when the kernel finishes
+-            __threadfence_system();
++            if constexpr (not kGCLightOutputFence) {
++                __threadfence_system();
++            } else if constexpr (kGCFenceMode == 0 or not kSmallMLastArriver) {
++                ptx::fence_acq_rel_sys();
++            }
+             const auto signal_and_wait = [&](const uint32_t& rank) {
+                 ptx::st_rel_sys(sym_buffer.map(workspace.get_output_ready_grid_idx_ptr(sym_buffer.rank_idx), rank), peer_grid_idx);
+                 const auto ready_ptr = workspace.get_output_ready_grid_idx_ptr(rank);
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 9f07331..21dd29c 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -30,8 +30,11 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #     routed task's weight and SF k-blocks past the pipeline stages as soon as the task is known, while the rows are
+ #     still being dispatched (bitwise the same output). `DG_MEGA_MOE_GC_PREFETCH_UNITS` (per-CTA budget in 8 KiB
+ #     units, 0 = 40) and `DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1` (every routed task) tune it
++#   - 128 `gc_light_output_fence` (patch 0004, gcmoe): the broadcast-y output-ready tail orders the NVLink row stores
++#     with `fence.acq_rel.sys` instead of `fence.sc.sys` per epilogue thread (`DG_MEGA_MOE_GC_FENCE_MODE`: 0 per
++#     thread, 1 one fence per SM after the epilogue barrier; 3 = no fence, UNSAFE timing diagnosis only)
+ SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16,
+-                    'gc_weight_prefetch': 32}
++                    'gc_weight_prefetch': 32, 'gc_light_output_fence': 128}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+ # `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
+ MEGA_MOE_PHASE_TIMER_SLOTS = (
+-- 
+2.34.1
+
+
+From 83e355429e0dfe3d2a3bc60c8816047bb0073c1e Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Mon, 14 Dec 2026 00:30:16 -0500
+Subject: [PATCH 3/3] 0004 small-M bit 7 mode 2: GC LL broadcast of y
+
+DG_MEGA_MOE_GC_FENCE_MODE=2 (with concurrent_combine, mailbox_dispatch and
+broadcast_y): the small-M combine sends each peer its rows as NCCL-style LL
+lines ({data, tag, data, tag}, tag = the mailbox epoch) into an LL region
+right before gathered_y (SymmBuffer(gc_ll=True)); every rank polls its LL
+region for the peer rows, copies them into its local y and zeroes the lines.
+No output fence, output-ready arrival, signal or wait. Without its
+prerequisites mode 2 runs as mode 1. Test-only knobs:
+DG_MEGA_MOE_GC_LL_EPOCH_BITS (narrow tag, epoch-wrap test, bits 27-30) and
+DG_MEGA_MOE_GC_LL_NO_RESET (UNSAFE negative control, bit 31).
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  17 ++-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 107 ++++++++++++++++--
+ deep_gemm/include/deep_gemm/ptx/ld_st.cuh     |  13 +++
+ deep_gemm/mega/__init__.py                    |  37 +++++-
+ 4 files changed, 161 insertions(+), 13 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 0902fd2..7cbe160 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -385,11 +385,21 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+             flags |= 1u << 24;
+     }
+     // Patch 0004 bit 7 (GC light output fence): variant in flag bits 25-26 (`DG_MEGA_MOE_GC_FENCE_MODE`: 0 per-thread
+-    // fence.acq_rel.sys, 1 one fence per SM after the epilogue barrier, 3 no fence = UNSAFE timing diagnosis)
++    // fence.acq_rel.sys, 1 one fence per SM after the epilogue barrier, 2 LL broadcast (needs a `gc_ll` buffer, checked
++    // by the Python wrapper), 3 no fence = UNSAFE timing diagnosis). Mode 2 test knobs: `DG_MEGA_MOE_GC_LL_EPOCH_BITS`
++    // (1-15: the LL tag keeps that many epoch bits, to exercise the wrap) in bits 27-30 and `DG_MEGA_MOE_GC_LL_NO_RESET=1`
++    // (UNSAFE negative control: lines are not zeroed after use) in bit 31
+     if (flags & 128u) {
+         const int mode = deep_jit::get_env<int>("DG_MEGA_MOE_GC_FENCE_MODE", 0);
+-        DG_HOST_ASSERT(mode == 0 or mode == 1 or mode == 3);
++        DG_HOST_ASSERT(mode >= 0 and mode <= 3);
+         flags |= static_cast<uint32_t>(mode) << 25;
++        if (mode == 2) {
++            const int epoch_bits = deep_jit::get_env<int>("DG_MEGA_MOE_GC_LL_EPOCH_BITS", 0);
++            DG_HOST_ASSERT(epoch_bits >= 0 and epoch_bits <= 15);
++            flags |= static_cast<uint32_t>(epoch_bits) << 27;
++            if (deep_jit::get_env<int>("DG_MEGA_MOE_GC_LL_NO_RESET", 0))
++                flags |= 1u << 31;
++        }
+     }
+     if ((flags & 16u) and not is_mega_moe_mailbox_supported(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                                             num_tokens, hidden, num_topk, num_shared_experts,
+@@ -401,6 +411,9 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                 (config.num_epilogue_threads / 32) * chunk_bytes;
+     if (use_fp8_combine or chunk_bytes % 512 != 0 or num_stage_bytes > config.smem_size - kNumBarrierBytes)
+         flags &= ~1u;
++    // The LL broadcast needs the small-M combine and the mailbox epoch; without them mode 2 is mode 1
++    if (((flags >> 25) & 3u) == 2u and ((flags & 17u) != 17u))
++        flags = (flags & ~(3u << 25) & ~(31u << 27)) | (1u << 25);
+     if (is_mega_moe_phase_timers())
+         flags |= 8u;
+     return flags;
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index c391c6d..e9bb043 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -260,17 +260,32 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     //    row stores with `fence.acq_rel.sys` instead of `__threadfence_system()` (`fence.sc.sys`) in every epilogue
+     //    thread. Flag bits 25-26 pick the variant (`DG_MEGA_MOE_GC_FENCE_MODE`): 0 = per-thread `fence.acq_rel.sys`;
+     //    1 = epilogue barrier, then one `fence.acq_rel.sys` per SM before its arrival (release cumulativity through
+-    //    the CTA barrier); 3 = no fence at all (UNSAFE, timing diagnosis only, never served)
++    //    the CTA barrier); 2 = LL broadcast (below); 3 = no fence at all (UNSAFE, timing diagnosis only, never served)
++    //  - mode 2 of bit 7 `kGCLLBroadcast` (patch 0004, gcmoe; with bits 0, 4 and `broadcast_y`, else it runs as mode 1):
++    //    the small-M combine sends each peer its rows as NCCL-style LL lines (`{data, tag, data, tag}`, 16 bytes per 8
++    //    data bytes, tag = the mailbox epoch) into the peer's LL region (`kGCLLBytes` right before `gathered_y`), and
++    //    each rank polls its LL region for every peer row, copies it into its local `y` and zeroes the line: no output
++    //    fence, no output-ready arrival, signal or wait. The mailbox epoch orders launches (a rank's next launch writes
++    //    a peer's lines only after every rank pushed that launch's routes, i.e. after the peer finished this launch), and
++    //    reset-after-consume keeps every line 0 between launches, so a line never matches a stale tag. Flag bits 27-30
++    //    (`DG_MEGA_MOE_GC_LL_EPOCH_BITS`, test only) narrow the tag to that many epoch bits to exercise the wrap; bit 31
++    //    (`DG_MEGA_MOE_GC_LL_NO_RESET`, UNSAFE negative control) skips the reset
+     //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit)
+     constexpr bool kGCWeightPrefetch = (kSmallMFlags & 32u) != 0;
+     constexpr bool kGCLightOutputFence = (kSmallMFlags & 128u) != 0;
+     constexpr uint32_t kGCFenceMode = (kSmallMFlags >> 25) & 3u;
+     DG_STATIC_ASSERT(kGCLightOutputFence or kGCFenceMode == 0, "GC fence mode without bit 7");
+-    DG_STATIC_ASSERT(kGCFenceMode != 2, "Unknown GC fence mode");
++    constexpr bool kGCLLBroadcast = kGCLightOutputFence and kGCFenceMode == 2 and kSmallMCombine and kMailboxDispatch and kBroadcastY;
++    // Mode 2 without its prerequisites orders the output like mode 1
++    constexpr bool kGCFenceOnePerSM = kGCLightOutputFence and (kGCFenceMode == 1 or (kGCFenceMode == 2 and not kGCLLBroadcast));
++    constexpr uint32_t kGCLLEpochBits = (kSmallMFlags >> 27) & 15u;
++    constexpr bool kGCLLNoReset = (kSmallMFlags >> 31) != 0;
++    DG_STATIC_ASSERT(kGCFenceMode == 2 or (kSmallMFlags >> 27) == 0, "GC LL options without fence mode 2");
++    constexpr uint32_t kGCLLMaxTokens = 16;
+     constexpr uint32_t kGCDefaultPrefetchUnits = 40;
+     constexpr uint32_t kGCPrefetchUnits = ((kSmallMFlags >> 16) & 0xffu) != 0 ? ((kSmallMFlags >> 16) & 0xffu) : kGCDefaultPrefetchUnits;
+     constexpr bool kGCPrefetchAllTasks = (kSmallMFlags & (1u << 24)) != 0;
+-    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512 and (kSmallMFlags >> 27) == 0, "Unknown small-M flags");
++    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512, "Unknown small-M flags");
+     DG_STATIC_ASSERT(kGCWeightPrefetch or ((kSmallMFlags >> 16) & 0x1ffu) == 0, "GC prefetch options without bit 5");
+     DG_STATIC_ASSERT((kSmallMFlags & (64u | 256u)) == 0, "Reserved small-M bits");
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+@@ -2728,7 +2743,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 constexpr uint32_t kFinishSumTag = 0x80000000u;
+                 uint32_t is_last = 0;
+                 if (lane_idx == 0) {
+-                    if constexpr (kGCLightOutputFence and kGCFenceMode == 1 and kArrivalIndex == kOutputReadyArrivalIndex)
++                    if constexpr (kGCFenceOnePerSM and kArrivalIndex == kOutputReadyArrivalIndex)
+                         ptx::fence_acq_rel_sys();
+                     const uint32_t value = sm_idx == 0 ? kFinishSumTag - (kNumSMs - 1) : 1u;
+                     const uint32_t old_value = ptx::atomic_add_acq_rel(
+@@ -2770,6 +2785,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+         const auto grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, ptx::get_grid_idx() + 1) :
+                                                  ptx::get_grid_idx() + 1;
++
++        // Patch 0004 LL broadcast (bit 7 mode 2): the LL region is `[src rank][token][2 * hidden / 8 lines]` right before
++        // `gathered_y` (allocated by `SymmBuffer(gc_ll=True)`). 16-byte unit `u` of a row is lines `l` and `l + 32` with
++        // `l = (u / 32) * 64 + u % 32`, so a warp's 32 lanes store and poll 512 contiguous bytes per instruction
++        constexpr uint32_t kNumHiddenUint4 = kNumHiddenBytes / sizeof(uint4);
++        constexpr uint64_t kGCLLBytes = static_cast<uint64_t>(kNumRanks) * kGCLLMaxTokens * kNumHiddenBytes * 2;
++        DG_STATIC_ASSERT(kNumHiddenUint4 % 32 == 0, "Invalid hidden for the LL broadcast");
++        [[maybe_unused]] const uint32_t ll_tag = kGCLLEpochBits == 0 ? mailbox_tag :
++            (0x80000000u | (mailbox_tag & ((1u << kGCLLEpochBits) - 1u)));
++        [[maybe_unused]] const auto ll_line = [&](const uint32_t& src_rank_idx, const uint32_t& token_idx, const uint32_t& u) {
++            return reinterpret_cast<uint4*>(static_cast<uint8_t*>(y) - kGCLLBytes) +
++                   (static_cast<uint64_t>(src_rank_idx) * num_tokens + token_idx) * (kNumHiddenUint4 * 2) +
++                   (u / 32) * 64 + u % 32;
++        };
++
+         if constexpr (kSmallMCombine) {
+             // Small-M combine: `kSmallMCombineChunks` chunks per token, so a few tokens per rank still spread over many
+             // warps, and each warp loads every slot of its chunk at once into its own stages (one per slot, then a
+@@ -2929,9 +2959,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     #pragma unroll
+                     for (uint32_t j = lane_idx; j < kSMChunkUint4; j += 32) {
+                         const auto value = ptx::ld_shared(sm_store_buffer + j);
+-                        #pragma unroll
+-                        for (uint32_t r = 0; r < kNumRanks; ++ r)
+-                            *sym_buffer.map(dst_ptr + j, (sym_buffer.rank_idx + r) % kNumRanks) = value;
++                        if constexpr (kGCLLBroadcast) {
++                            // LL: this rank's own row directly, every peer's copy as tagged lines in the peer's LL region
++                            *sym_buffer.map(dst_ptr + j, sym_buffer.rank_idx) = value;
++                            const auto line = ll_line(sym_buffer.rank_idx, token_idx, chunk_idx * kSMChunkUint4 + j);
++                            #pragma unroll
++                            for (uint32_t r = 1; r < kNumRanks; ++ r) {
++                                const uint32_t peer_rank_idx = (sym_buffer.rank_idx + r) % kNumRanks;
++                                ptx::st_volatile_v4(sym_buffer.map(line, peer_rank_idx), value.x, ll_tag, value.y, ll_tag);
++                                ptx::st_volatile_v4(sym_buffer.map(line + 32, peer_rank_idx), value.z, ll_tag, value.w, ll_tag);
++                            }
++                        } else {
++                            #pragma unroll
++                            for (uint32_t r = 0; r < kNumRanks; ++ r)
++                                *sym_buffer.map(dst_ptr + j, (sym_buffer.rank_idx + r) % kNumRanks) = value;
++                        }
+                     }
+                     __syncwarp();
+                 } else if (cute::elect_one_sync()) {
+@@ -3268,7 +3310,56 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         if (epilogue_thread_idx == 0)
+             stamp(13);
+ 
+-        if constexpr (kBroadcastY) {
++        if constexpr (kGCLLBroadcast) {
++            // LL receive: every peer's rows arrive as tagged lines in this rank's LL region; each warp polls its items'
++            // lines, copies the data into the local `y` and zeroes the lines (no fence, no arrival, no signal)
++            DG_DEVICE_ASSERT(num_tokens <= kGCLLMaxTokens);
++            constexpr uint32_t kLLItemsPerRow = 8;
++            constexpr uint32_t kLLItemUint4 = kNumHiddenUint4 / kLLItemsPerRow;
++            constexpr uint32_t kLLItemBlocks = kLLItemUint4 / 32;
++            DG_STATIC_ASSERT(kNumHiddenUint4 % kLLItemsPerRow == 0 and kLLItemUint4 % 32 == 0, "Invalid LL item");
++            for (uint32_t item_idx = epilogue_warp_idx * kNumSMs + sm_idx;
++                 item_idx < (kNumRanks - 1) * num_tokens * kLLItemsPerRow;
++                 item_idx += kNumSMs * kNumEpilogueWarps) {
++                const uint32_t row_idx = item_idx / kLLItemsPerRow, part_idx = item_idx % kLLItemsPerRow;
++                const uint32_t src_rank_idx = (sym_buffer.rank_idx + 1 + row_idx / num_tokens) % kNumRanks;
++                const uint32_t token_idx = row_idx % num_tokens;
++                const auto first_line = ll_line(src_rank_idx, token_idx, part_idx * kLLItemUint4 + lane_idx);
++                uint4 lines[kLLItemBlocks * 2];
++                #pragma unroll
++                for (uint32_t i = 0; i < kLLItemBlocks * 2; ++ i)
++                    lines[i] = make_uint4(0, 0, 0, 0);
++                const auto is_line_ready = [&](const uint4& line) { return line.y == ll_tag and line.w == ll_tag; };
++                comm::wait_until([&]() {
++                    // Issue every pending line's load first, then check them all
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kLLItemBlocks * 2; ++ i) {
++                        if (not is_line_ready(lines[i]))
++                            lines[i] = ptx::ld_volatile_v4(first_line + (i / 2) * 64 + (i % 2) * 32);
++                    }
++                    bool ok = true;
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kLLItemBlocks * 2; ++ i)
++                        ok &= is_line_ready(lines[i]);
++                    return ok;
++                }, [&]() { printf("DeepGEMM LL broadcast timeout: rank=%u, src=%u, token=%u, part=%u, tag=%x\n",
++                                  sym_buffer.rank_idx, src_rank_idx, token_idx, part_idx, ll_tag); });
++                const auto dst_ptr = math::advance_ptr<uint4>(
++                    y, (static_cast<uint64_t>(src_rank_idx) * num_tokens + token_idx) * kNumHiddenBytes) + part_idx * kLLItemUint4;
++                #pragma unroll
++                for (uint32_t b = 0; b < kLLItemBlocks; ++ b) {
++                    // Line pair `{x, tag, y, tag}`, `{z, tag, w, tag}` back to `{x, y, z, w}`
++                    dst_ptr[b * 32 + lane_idx] = make_uint4(lines[b * 2].x, lines[b * 2].z, lines[b * 2 + 1].x, lines[b * 2 + 1].z);
++                }
++                // Reset after consume: the sender's next write to these lines follows this launch (see the flags)
++                if constexpr (not kGCLLNoReset) {
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kLLItemBlocks * 2; ++ i)
++                        ptx::st_volatile_v4(first_line + (i / 2) * 64 + (i % 2) * 32, 0, 0, 0, 0);
++                }
++                __syncwarp();
++            }
++        } else if constexpr (kBroadcastY) {
+             // All this rank's broadcast rows are written after the fence and grid sync; then tag every peer
+             // and wait until every peer has tagged this rank, so `y` is complete when the kernel finishes
+             if constexpr (not kGCLightOutputFence) {
+diff --git a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+index 1e351cf..b6f3c71 100644
+--- a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
++++ b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+@@ -329,6 +329,19 @@ CUTLASS_DEVICE uint32_t ld_global_cg(const uint32_t* ptr) {
+     return ret;
+ }
+ 
++// LL (low-latency) lines: 16 bytes `{data, flag, data, flag}`, each 8-byte half stored and observed whole (NCCL LL)
++CUTLASS_DEVICE uint4 ld_volatile_v4(const uint4* ptr) {
++    uint4 ret;
++    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(ptr) : "memory");
++    return ret;
++}
++
++CUTLASS_DEVICE void st_volatile_v4(const uint4* ptr, const uint32_t& x, const uint32_t& y,
++                                   const uint32_t& z, const uint32_t& w) {
++    asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(ptr), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
++}
++
+ CUTLASS_DEVICE uint64_t ld_volatile(const uint64_t* ptr) {
+     uint64_t ret;
+     asm volatile("ld.volatile.global.b64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 21dd29c..33cee6b 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -32,7 +32,11 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #     units, 0 = 40) and `DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1` (every routed task) tune it
+ #   - 128 `gc_light_output_fence` (patch 0004, gcmoe): the broadcast-y output-ready tail orders the NVLink row stores
+ #     with `fence.acq_rel.sys` instead of `fence.sc.sys` per epilogue thread (`DG_MEGA_MOE_GC_FENCE_MODE`: 0 per
+-#     thread, 1 one fence per SM after the epilogue barrier; 3 = no fence, UNSAFE timing diagnosis only)
++#     thread, 1 one fence per SM after the epilogue barrier; 2 = LL broadcast: with concurrent_combine, mailbox_dispatch
++#     and `broadcast_y`, peers get their rows as tagged LL lines in an LL region of the buffer (allocate it with
++#     `SymmBuffer(..., gather_output=True, gc_ll=True)`) and no output fence or output-ready signal is needed, else
++#     mode 1; 3 = no fence, UNSAFE timing diagnosis only). Mode 2 test knobs: `DG_MEGA_MOE_GC_LL_EPOCH_BITS` (1-15,
++#     narrows the LL tag to exercise the epoch wrap) and `DG_MEGA_MOE_GC_LL_NO_RESET=1` (UNSAFE negative control)
+ SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16,
+                     'gc_weight_prefetch': 32, 'gc_light_output_fence': 128}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+@@ -67,6 +71,19 @@ def _check_legacy_fp4_acts_env() -> None:
+             )
+ 
+ 
++_GC_LL_MAX_TOKENS = 16
++
++
++def _gc_ll_bytes(num_ranks: int, hidden: int) -> int:
++    # Must match `kGCLLBytes` of the kernel: `[rank][16 tokens][hidden * 2 bytes as LL lines, 2x]`
++    return num_ranks * _GC_LL_MAX_TOKENS * hidden * 2 * 2
++
++
++def _gc_ll_requested() -> bool:
++    flags = int(os.environ.get('DG_MEGA_MOE_SMALL_M', '0'))
++    return (flags & 128) != 0 and int(os.environ.get('DG_MEGA_MOE_GC_FENCE_MODE', '0')) == 2
++
++
+ class SymmBuffer:
+     def __init__(self, group: dist.ProcessGroup,
+                  num_experts: int,
+@@ -76,7 +93,8 @@ class SymmBuffer:
+                  mma_type: str = 'fp8xfp4',
+                  activation: str = 'swiglu',
+                  base: Optional['SymmBuffer'] = None,
+-                 gather_output: bool = False):
++                 gather_output: bool = False,
++                 gc_ll: Optional[bool] = None):
+         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
+         assert activation in _ACTIVATIONS, f'Unsupported activation `{activation}`'
+         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
+@@ -103,7 +121,14 @@ class SymmBuffer:
+         num_bytes = _C.get_symm_buffer_size_for_mega_moe(*layout_args)
+         # `gather_output` appends every rank's output rows at the end of the buffer for `broadcast_y`
+         num_gathered_bytes = group.size() * num_max_tokens_per_rank * hidden * 2 if gather_output else 0
+-        num_bytes = align(num_bytes, 128) + num_gathered_bytes
++        # `gc_ll` (patch 0004 LL broadcast, small-M bit 7 mode 2): a zeroed LL region right before the gathered output,
++        # 2 bytes per output byte of at most `_GC_LL_MAX_TOKENS` tokens per rank (None: `DG_MEGA_MOE_GC_FENCE_MODE=2`)
++        if gc_ll is None:
++            gc_ll = gather_output and int(os.environ.get('DG_MEGA_MOE_GC_FENCE_MODE', '0')) == 2
++        assert not gc_ll or gather_output, '`gc_ll` needs `gather_output`'
++        self.gc_ll_bytes = _gc_ll_bytes(group.size(), hidden) if gc_ll else 0
++        self.num_gathered_bytes = num_gathered_bytes
++        num_bytes = align(num_bytes, 128) + self.gc_ll_bytes + num_gathered_bytes
+         if base is None:
+             allocator = torch if group.size() == 1 else symm_mem
+             self.buffer = allocator.empty(num_bytes, dtype=torch.int8, device='cuda')
+@@ -122,6 +147,10 @@ class SymmBuffer:
+                 (f'The reused Mega MoE config requires {num_bytes} bytes, '
+                  f'but the symmetric buffer only has {base.buffer.nbytes} bytes')
+             assert num_gathered_bytes == 0 or base.gathered_y is not None, 'The reused buffer has no gathered output'
++            # The LL region must be the base's own (zeroed, written by LL launches only), right before the same output
++            assert self.gc_ll_bytes == 0 or (getattr(base, 'gc_ll_bytes', 0) >= self.gc_ll_bytes and
++                                             base.num_gathered_bytes == num_gathered_bytes), \
++                'The reused buffer has no LL region before an output of this size'
+             self.buffer = base.buffer
+             self.handle = base.handle
+         self.gathered_y = (self.buffer[self.buffer.nbytes - num_gathered_bytes:].view(torch.bfloat16).view(-1, hidden)
+@@ -345,6 +374,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+             y.untyped_storage().data_ptr() == gathered_y.untyped_storage().data_ptr() and \
+             y.storage_offset() == gathered_y.storage_offset(), \
+             '`broadcast_y` needs `y` to be a leading slice of `sym_buffer.gathered_y`'
++        if _gc_ll_requested() and getattr(sym_buffer, 'gc_ll_bytes', 0) < _gc_ll_bytes(sym_buffer.group.size(), sym_buffer.hidden):
++            raise ValueError('`DG_MEGA_MOE_GC_FENCE_MODE=2` (LL broadcast) needs a buffer allocated with `gc_ll=True`')
+     _validate_global_num_tokens(global_num_tokens, sym_buffer.group.size(), sym_buffer.num_max_tokens_per_rank)
+     if weight_layout == 'row_shuffled' and sym_buffer.mma_type != 'nvfp4xnvfp4':
+         raise ValueError('Row-shuffled (TRT-LLM) weights require NVFP4 MMA')
+-- 
+2.34.1
+
