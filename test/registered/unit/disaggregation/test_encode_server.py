@@ -32,7 +32,9 @@ from sglang.srt.disaggregation.encoder.server import (
     meta_registry,
 )
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
+from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -453,12 +455,17 @@ class TestEncoderCacheIdentity(CustomTestCase):
         finally:
             override.restore()
 
-    def test_grid_content_and_namespace_identify_each_embedding(self):
+    @staticmethod
+    def _make_encoder():
         encoder = MMEncoder.__new__(MMEncoder)
         encoder.model_type = "qwen3_vl"
         encoder.cache_namespace = "sha256:" + "12" * 32
         encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
         encoder.preprocessor.model_type = encoder.model_type
+        return encoder
+
+    def test_grid_content_and_namespace_identify_each_embedding(self):
+        encoder = self._make_encoder()
         features = torch.zeros(16, 2)
         grids = torch.tensor([[1, 2, 4], [1, 4, 2]])
         result = EncoderPreprocessResult(
@@ -482,6 +489,75 @@ class TestEncoderCacheIdentity(CustomTestCase):
         self.assertNotEqual(original[1], changed[1])
         encoder.cache_namespace = "sha256:" + "34" * 32
         self.assertTrue(all(a != b for a, b in zip(changed, keys())))
+
+    def test_grid_hashes_and_cache_misses_share_patch_offsets(self):
+        encoder = self._make_encoder()
+        features = torch.arange(56, dtype=torch.float32).reshape(28, 2)
+        grids = torch.tensor([[1, 2, 4], [1, 2, 2], [1, 4, 4]])
+
+        def batch(values, grid, counts):
+            return EncoderPreprocessResult(
+                mm_inputs={"pixel_values": values, "image_grid_thw": grid},
+                grid_thw=grid,
+                token_counts=counts,
+            )
+
+        result = batch(features, grids, [2, 1, 4])
+        with patch.object(
+            encoder.preprocessor,
+            "get_num_patches",
+            wraps=encoder.preprocessor.get_num_patches,
+        ) as count_patches:
+            hashes = encoder._calculate_hashes_from_features(
+                features, result, Modality.IMAGE
+            )
+            # Only the first and last images missed the global cache.
+            (item,) = encoder._build_model_mm_items(
+                features, result, [0, 2], Modality.IMAGE
+            )
+        self.assertEqual(count_patches.call_count, len(grids))
+        torch.testing.assert_close(
+            item.feature, torch.cat([features[:8], features[12:]])
+        )
+
+        for index, (start, end) in enumerate([(0, 8), (8, 12), (12, 28)]):
+            image = features[start:end]
+            single = batch(
+                image, grids[index : index + 1], [result.token_counts[index]]
+            )
+            self.assertEqual(
+                encoder._calculate_hashes_from_features(image, single, Modality.IMAGE),
+                [hashes[index]],
+            )
+
+    def test_audio_and_preprocessed_items_skip_patch_offsets(self):
+        encoder = self._make_encoder()
+        audio = torch.zeros(1, 4, 2)
+        lengths = torch.tensor([4])
+        audio_batch = EncoderPreprocessResult(
+            mm_inputs={"input_features": audio, "audio_feature_lens_raw": lengths},
+            grid_thw=lengths,
+            token_counts=[1],
+        )
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4, 2))
+        image_batch = EncoderPreprocessResult(
+            mm_inputs=EncoderPreprocessOutput(mm_items=[item]),
+            grid_thw=torch.tensor([[1, 2, 2]]),
+            token_counts=[1],
+        )
+        with patch.object(
+            encoder.preprocessor,
+            "get_num_patches",
+            side_effect=AssertionError("unexpected packed feature scan"),
+        ):
+            for feature, batch, modality in (
+                (audio, audio_batch, Modality.AUDIO),
+                (None, image_batch, Modality.IMAGE),
+            ):
+                hashes = encoder._calculate_hashes_from_features(
+                    feature, batch, modality
+                )
+                self.assertEqual(len(hashes), 1)
 
 
 class TestEncoderMetaRegistry(CustomTestCase):
