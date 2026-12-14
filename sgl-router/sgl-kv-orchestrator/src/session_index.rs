@@ -54,19 +54,18 @@ pub struct RequestIdentity {
 #[derive(Clone, PartialEq, Eq)]
 struct Material {
     branch: String,
-    compatibility: Compatibility,
-    tokens: Arc<Vec<u32>>,
+    prefix: Arc<PrefixTarget>,
     original_end: u64,
 }
 
 impl Material {
     fn bytes(&self) -> usize {
-        self.tokens.len() * size_of::<u32>()
+        self.prefix.bytes()
     }
 
     fn freed_bytes(self) -> usize {
         // A branch and its request can share the same token allocation.
-        if Arc::strong_count(&self.tokens) == 1 {
+        if Arc::strong_count(&self.prefix) == 1 {
             self.bytes()
         } else {
             0
@@ -116,6 +115,28 @@ pub struct SessionIndex {
     limits: SessionLimits,
     sessions: BTreeMap<SessionIdentity, Session>,
     usage: IndexUsage,
+}
+
+/// Mirror storage_namespace_seed(None, salt) and get_storage_hash_str.
+/// Each page inherits all 32 digest bytes, never the truncated KV event ID.
+fn storage_pages(tokens: &[u32], page: usize, salt: &str) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let mut prior = Sha256::new()
+        .chain_update(b"sglang-cache-namespace-v1\x00\x01")
+        .chain_update((salt.len() as u64).to_le_bytes())
+        .chain_update(salt.as_bytes())
+        .finalize();
+    tokens
+        .chunks_exact(page)
+        .map(|chunk| {
+            let mut h = Sha256::new().chain_update(prior);
+            for token in chunk {
+                h.update(token.to_le_bytes());
+            }
+            prior = h.finalize();
+            format!("{prior:x}")
+        })
+        .collect()
 }
 
 impl SessionIndex {
@@ -227,7 +248,15 @@ impl SessionIndex {
         Ok(())
     }
 
-    pub fn associate(&mut self, mut a: Association) -> Result<(), IndexError> {
+    pub fn associate(&mut self, a: Association) -> Result<(), IndexError> {
+        self.associate_for_worker(a, None)
+    }
+
+    pub(crate) fn associate_for_worker(
+        &mut self,
+        mut a: Association,
+        namespace: Option<&str>,
+    ) -> Result<(), IndexError> {
         self.check_id(&a.branch_id)?;
         if let Some(request) = &a.request {
             self.check_id(&request.request_id)?;
@@ -249,10 +278,27 @@ impl SessionIndex {
             .ok_or(IndexError::UnknownSession)?;
         let branch = session.branches.get(&a.branch_id);
         let request = a.request.as_ref().and_then(|id| session.requests.get(id));
+        let mut prefix = PrefixTarget {
+            kind: "prefix".into(),
+            compatibility: a.compatibility,
+            start_token: 0,
+            end_token: end as u64,
+            token_ids: None,
+            page_hashes: None,
+            key_namespace: None,
+        };
+        // Very small pages can make a digest list larger than the original input.
+        if let Some(ns) = namespace.filter(|_| page >= 16) {
+            let salt = crate::client::encode_salt(ns, prefix.compatibility.cache_salt.as_deref());
+            prefix.compatibility.hash_scheme = crate::protocol::PAGE_HASH_SCHEME.into();
+            prefix.page_hashes = Some(storage_pages(&a.tokens, page, &salt));
+            prefix.key_namespace = Some(ns.to_string());
+        } else {
+            prefix.token_ids = Some(a.tokens.into_boxed_slice().into_vec());
+        }
         let material = Material {
             branch: a.branch_id.clone(),
-            compatibility: a.compatibility,
-            tokens: Arc::new(a.tokens.into_boxed_slice().into_vec()),
+            prefix: Arc::new(prefix),
             original_end: a.original_end,
         };
         if a.session_revision == session.revision
@@ -278,8 +324,8 @@ impl SessionIndex {
         }
         let branch_material = branch.map(|b| &b.material);
         let reclaimed = match (branch_material, request) {
-            (Some(b), Some(r)) if Arc::ptr_eq(&b.tokens, &r.tokens) => {
-                if Arc::strong_count(&b.tokens) == 2 {
+            (Some(b), Some(r)) if Arc::ptr_eq(&b.prefix, &r.prefix) => {
+                if Arc::strong_count(&b.prefix) == 2 {
                     b.bytes()
                 } else {
                     0
@@ -288,7 +334,7 @@ impl SessionIndex {
             (b, r) => b
                 .into_iter()
                 .chain(r)
-                .filter(|m| Arc::strong_count(&m.tokens) == 1)
+                .filter(|m| Arc::strong_count(&m.prefix) == 1)
                 .map(Material::bytes)
                 .sum(),
         };
@@ -387,13 +433,7 @@ impl SessionIndex {
     ) -> Result<Vec<ResolvedPrefix>, IndexError> {
         let s = self.sessions.get(task).ok_or(IndexError::UnknownSession)?;
         let scope = |material: &Material, branch| ResolvedPrefix {
-            target: PrefixTarget {
-                kind: "prefix".into(),
-                compatibility: material.compatibility.clone(),
-                start_token: 0,
-                end_token: material.tokens.len() as u64,
-                token_ids: Some((*material.tokens).clone()),
-            },
+            target: material.prefix.as_ref().clone(),
             branch,
             original_end: material.original_end,
         };

@@ -383,7 +383,7 @@ impl Actor {
                 let branch = context.branch_id.clone();
                 let request = context.request();
                 let associated = tokens.is_some_and(|tokens| {
-                    self.record(context, original_end, tokens, salt, &worker)
+                    self.record(*context, original_end, tokens, salt, &worker)
                         .is_ok()
                 });
                 if !associated {
@@ -635,23 +635,28 @@ impl Actor {
         salt: Option<String>,
         worker: &str,
     ) -> Result<(), String> {
-        let mut compatibility = self
-            .caps(worker)
-            .ok_or("worker capabilities unknown")?
-            .compatibility
-            .clone();
+        let caps = self
+            .owners
+            .get(worker)
+            .filter(|owner| owner.available)
+            .and_then(|owner| owner.caps.as_ref())
+            .ok_or("worker capabilities unknown")?;
+        let mut compatibility = caps.compatibility.clone();
         compatibility.cache_salt = salt;
         self.index
-            .associate(Association {
-                session: context.task(&self.config.caller_id),
-                session_revision: context.revision,
-                branch_revision: context.branch_revision,
-                request: Some(context.request()),
-                branch_id: context.branch_id,
-                compatibility,
-                tokens,
-                original_end: original_end as u64,
-            })
+            .associate_for_worker(
+                Association {
+                    session: context.task(&self.config.caller_id),
+                    session_revision: context.revision,
+                    branch_revision: context.branch_revision,
+                    request: Some(context.request()),
+                    branch_id: context.branch_id,
+                    compatibility,
+                    tokens,
+                    original_end: original_end as u64,
+                },
+                caps.hash_namespace(),
+            )
             .map_err(|e| e.to_string())
     }
 
@@ -1012,11 +1017,19 @@ impl Actor {
                 if let Some(tokens) = &mut prefix.token_ids {
                     tokens.truncate(prefix.end_token as usize);
                 }
+                if let Some(hashes) = &mut prefix.page_hashes {
+                    hashes.truncate((prefix.end_token / page) as usize);
+                }
             }
             intent
                 .known_scope
                 .push(json!({"branch":scope.branch,"end_token":prefix.end_token,
                 "controlled_end":prefix.end_token,"original_end":scope.original_end}));
+            if pin {
+                if let Some(hashes) = &mut prefix.page_hashes {
+                    hashes.drain(..hashes.len() - 1);
+                }
+            }
             if !seen.insert(digest(&prefix)) {
                 continue;
             }
@@ -1063,10 +1076,9 @@ impl Actor {
             };
             let url = url.clone();
             let caps = caps.clone();
-            intent.token_bytes += prefix
-                .token_ids
-                .as_ref()
-                .map_or(0, |tokens| tokens.len() * size_of::<u32>());
+            if !payload["target"].is_null() {
+                intent.token_bytes += prefix.bytes();
+            }
             validate_action_payload(action, &payload).map_err(|e| format!("{e:?}"))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
@@ -1113,8 +1125,11 @@ impl Actor {
                     value["required_protection"].as_str(),
                 ],
             )?;
-            let mut payload = json!({"target":prefix,"location":location("location",tier)?,
+            let mut payload = json!({"location":location("location",tier)?,
                 "mode":value["mode"],"claim_id":claim_id,"revision":value["revision"],"ttl_seconds":value["ttl_seconds"]});
+            if value["mode"] == "acquire" || caps.hash_namespace().is_none() {
+                payload["target"] = json!(prefix);
+            }
             for field in ["priority", "required_protection"] {
                 if !value[field].is_null() {
                     payload[field] = value[field].clone();

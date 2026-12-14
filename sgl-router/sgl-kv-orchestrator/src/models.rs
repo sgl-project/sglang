@@ -19,7 +19,12 @@ pub struct PrefixTarget {
     pub compatibility: Compatibility,
     pub start_token: u64,
     pub end_token: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_hashes: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(crate) key_namespace: Option<String>,
 }
 
 /// Identity survives worker changes; a worker epoch is deliberately absent.
@@ -28,4 +33,13 @@ pub struct SessionIdentity {
     pub caller_id: String,
     pub session_id: String,
     pub incarnation: String,
+}
+
+impl PrefixTarget {
+    pub(crate) fn bytes(&self) -> usize {
+        self.token_ids
+            .as_ref()
+            .map_or(0, |t| t.len() * size_of::<u32>())
+            + self.page_hashes.as_ref().map_or(0, |h| h.len() * 64)
+    }
 }

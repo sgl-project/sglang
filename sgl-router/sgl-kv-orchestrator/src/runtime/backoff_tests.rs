@@ -103,3 +103,48 @@ fn route_change_requests_release_of_previous_workers_pin() {
     a.changed_route(&id.task, "main".into(), "b", Instant::now());
     assert!(a.intents[&id].jobs[0].cancel_requested);
 }
+
+#[test]
+fn hashed_targets_are_scoped_and_compact() {
+    let mut a = actor();
+    let caps = a.owners.get_mut("a").unwrap().caps.as_mut().unwrap();
+    caps.key_namespace = Some("DeepSeek-V4-Flash:tp4:p256:torch.float8_e4m3fn".into());
+    caps.compatibility.page_size = 256;
+    let public = Arc::make_mut(&mut caps.public);
+    public["hash_only_execution"] = json!(true);
+    public["page_hash_scheme"] = json!(crate::protocol::PAGE_HASH_SCHEME);
+    let mut input = json!({"session_id":"s","incarnation":"i","kind":"session_event","event":"request_observed",
+        "event_id":"obs","revision":2,"branch_revision":2,"branch_id":"main","request_id":"r",
+        "request_incarnation":"i","worker_url":"a","input_ids":(0..512).collect::<Vec<_>>()});
+    a.apply(&input).unwrap();
+    let mut pin = json!({"session_id":"s","incarnation":"i","kind":"submit","message_id":"p",
+        "action":"sglang.pin","mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":2});
+    let read =
+        json!({"session_id":"s","incarnation":"i","kind":"submit","message_id":"r","action":READ});
+    a.apply(&read).unwrap();
+    a.apply(&pin).unwrap();
+    let payload = |a: &Actor, id: &str| {
+        a.intents.iter().find(|(k, _)| k.id == id).unwrap().1.jobs[0]
+            .payload
+            .clone()
+    };
+    let full = payload(&a, "r");
+    let hashes = full["target"]["page_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 2);
+    // Python storage_namespace_seed followed by two get_storage_hash_str pages.
+    assert_eq!(
+        hashes[0],
+        "f7f3516789274029bab24f9ce8cad69959d8edca7c903869fa1f87e89c6755b6"
+    );
+    let acquired = payload(&a, "p");
+    assert!(acquired["target"].get("token_ids").is_none());
+    assert_eq!(acquired["target"]["page_hashes"], json!([hashes[1]]));
+    pin["message_id"] = json!("renew");
+    pin["mode"] = json!("renew");
+    pin["revision"] = json!(2);
+    a.apply(&pin).unwrap();
+    assert!(payload(&a, "renew").get("target").is_none());
+    input["event_id"] = json!("late");
+    input["revision"] = json!(1);
+    assert!(a.apply(&input).is_err());
+}

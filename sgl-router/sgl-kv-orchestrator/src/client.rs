@@ -87,8 +87,23 @@ impl Capabilities {
         command
     }
 
+    pub fn hash_namespace(&self) -> Option<&str> {
+        (self.public["hash_only_execution"] == true
+            && self.public["page_hash_scheme"] == crate::protocol::PAGE_HASH_SCHEME)
+            .then_some(self.key_namespace.as_deref())
+            .flatten()
+    }
+
     pub fn compatible(&self, prefix: &PrefixTarget) -> bool {
         let mut expected = self.compatibility.clone();
+        if prefix.page_hashes.is_some() {
+            if self.hash_namespace().is_none()
+                || self.hash_namespace() != prefix.key_namespace.as_deref()
+            {
+                return false;
+            }
+            expected.hash_scheme = crate::protocol::PAGE_HASH_SCHEME.into();
+        }
         expected.cache_salt = prefix.compatibility.cache_salt.clone();
         let mut actual = prefix.compatibility.clone();
         actual.components.sort();

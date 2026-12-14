@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 pub const PROTOCOL_VERSION: &str = "0.1";
 pub const ACTION_VERSION: &str = "1.0";
+pub const PAGE_HASH_SCHEME: &str = "sglang.storage.sha256.u32le.v1";
 pub const HASH_SCHEME: &str = "sglang.sha256.u32le.i64.v1";
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
 pub(crate) const MAX_SCOPE_TOKENS: usize = 65_536;
@@ -33,6 +34,7 @@ struct Transfer {
 #[serde(deny_unknown_fields)]
 struct Pin {
     pub mode: String,
+    #[serde(default)]
     pub target: Value,
     pub location: Location,
     pub claim_id: String,
@@ -55,7 +57,12 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
     let decode_error = |_| InvalidPayload;
     if kind == "sglang.pin" {
         let pin = Pin::deserialize(payload).map_err(decode_error)?;
-        validate_prefix(&pin.target)?;
+        if pin.mode == "acquire" || !pin.target.is_null() {
+            let prefix = validate_prefix(&pin.target)?;
+            if prefix.page_hashes.is_some_and(|h| h.len() != 1) {
+                return Err(InvalidPayload);
+            }
+        }
         validate_location(&pin.location)?;
         if !matches!(pin.mode.as_str(), "acquire" | "renew" | "release")
             || !valid_text(&pin.claim_id)
@@ -76,7 +83,13 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
         return Ok(());
     }
     let transfer = Transfer::deserialize(payload).map_err(decode_error)?;
-    validate_prefix(&transfer.target)?;
+    let prefix = validate_prefix(&transfer.target)?;
+    if prefix
+        .page_hashes
+        .is_some_and(|h| h.len() as u64 != prefix.end_token / prefix.compatibility.page_size)
+    {
+        return Err(InvalidPayload);
+    }
     validate_location(&transfer.source)?;
     validate_location(&transfer.destination)?;
     if transfer
@@ -127,7 +140,7 @@ pub(crate) fn validate_compatibility(c: &Compatibility) -> Result<(), Error> {
     if ![&c.namespace, &c.layout_id]
         .into_iter()
         .all(|s| valid_text(s))
-        || c.hash_scheme != HASH_SCHEME
+        || !matches!(c.hash_scheme.as_str(), HASH_SCHEME | PAGE_HASH_SCHEME)
         || c.cache_salt
             .as_ref()
             .is_some_and(|s| s.chars().count() > 256)
@@ -147,6 +160,17 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
     let page = prefix.compatibility.page_size;
     if prefix.kind != "prefix"
         || target["compatibility"].get("cache_salt").is_none()
+        || prefix.page_hashes.is_some() != (prefix.compatibility.hash_scheme == PAGE_HASH_SCHEME)
+        || prefix.page_hashes.as_ref().is_some_and(|h| {
+            prefix.token_ids.is_some()
+                || h.is_empty()
+                || h.iter().any(|v| {
+                    v.len() != 64
+                        || !v
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
+        })
         || prefix.start_token >= prefix.end_token
         || prefix.end_token > MAX_SCOPE_TOKENS as u64
         || prefix.start_token % page != 0

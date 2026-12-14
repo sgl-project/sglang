@@ -49,7 +49,7 @@ impl KvContext {
 pub(crate) enum Message {
     Api(Value, oneshot::Sender<Value>),
     Routed {
-        context: KvContext,
+        context: Box<KvContext>,
         tokens: Option<Vec<u32>>,
         original_end: usize,
         salt: Option<String>,
@@ -199,7 +199,7 @@ impl Runtime {
             return;
         };
         permit.send(Message::Routed {
-            context: context.clone(),
+            context: Box::new(context.clone()),
             worker: worker.into(),
             // Inference keeps the full input. Only the reusable control prefix
             // needs to fit the Engine's scope limit.

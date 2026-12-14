@@ -4,9 +4,9 @@ The optional Router orchestrator lets an application prepare KV for a later
 request in the same task or branch. The Router uses the requested worker when
 provided. Otherwise it prefers the task's last routed worker and checks
 available workers for prefix compatibility and support for the action. The
-Engine executes the action through HiCache.
+Engine executes supported actions through its radix cache and external linker.
 
-Enable Engine KV control with `--kv-control-config` and hierarchical caching.
+Enable Engine KV control with `--kv-control-config`. Enable the external linker for storage hints.
 Use a shared Mooncake namespace for storage transfers. Configure the Router
 with `--kv-orchestration-config <FILE>` pointing to a protected JSON file such
 as:
@@ -40,8 +40,8 @@ on Router KV control and lifecycle requests.
 
 | Action | Use |
 | --- | --- |
-| `sglang.pin` | Acquire, renew, or release eviction protection for a host prefix. |
-| `sglang.prefetch` | Prepare a storage prefix in host memory. |
+| `sglang.pin` | Acquire, renew, or release eviction protection for a resident GPU prefix. |
+| `sglang.prefetch` | Hint SSD-to-DRAM promotion through Mooncake. |
 
 Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
 `task` with `session_id` and `incarnation`, an `event_id`, and a monotonic
@@ -78,7 +78,7 @@ input length and the controlled page-aligned length, up to 65,536 tokens.
   "action": "sglang.pin",
   "target": {"kind": "branch", "branch_id": "main"},
   "worker_url": "http://worker-a:30000",
-  "location": {"tier": "host"},
+  "location": {"tier": "gpu"},
   "mode": "acquire",
   "claim_id": "keep",
   "revision": 1,
@@ -118,3 +118,9 @@ sends version `1.0` actions in a version `0.1` envelope to
 `POST /v1/kv/control`. See the
 [Engine control README](../../python/sglang/srt/managers/kv_control/README.md)
 for Engine setup and command envelopes.
+
+For workers advertising full storage page hashes, the Router keeps aligned
+digests for pages of at least 16 tokens. It sends the final digest for PIN
+and the page sequence for PREFETCH. Legacy workers retain token targets.
+Routing converts the original salt using the discovered worker namespace.
+Only the Engine applies this encoding to the forwarded inference request.
