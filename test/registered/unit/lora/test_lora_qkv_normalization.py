@@ -204,6 +204,52 @@ class TestGemma4LoRADimensions(CustomTestCase):
         self.assertEqual(model.get_hidden_dim("gate_up_proj", 0), (5376, 43008))
         self.assertEqual(model.get_hidden_dim("down_proj", 5), (21504, 5376))
 
+    def test_tp_qkv_lora_b_per_rank_dim_respects_per_layer_swa(self):
+        e2b_model = self._e2b_model()
+        e2b_pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        e2b_pool.base_hf_config = e2b_model.config
+        e2b_pool.max_loras_per_batch = 1
+        e2b_pool._effective_tp_size = lambda _name: 2
+        e2b_pool._dense_local_dim = lambda *_args: None
+        e2b_pool.is_moe_module = lambda _name: False
+        self.assertEqual(
+            e2b_pool.get_lora_B_shape("qkv_proj", e2b_model, 16, 0),
+            (1, 1536, 16),
+        )
+        self.assertEqual(
+            e2b_pool.get_lora_B_shape("qkv_proj", e2b_model, 16, 1),
+            (1, 3072, 16),
+        )
+
+        model_31b = self._make_model(
+            SimpleNamespace(
+                hidden_size=5376,
+                intermediate_size=21504,
+                num_hidden_layers=6,
+                num_attention_heads=32,
+                head_dim=512,
+                num_key_value_heads=4,
+                swa_head_dim=256,
+                swa_num_key_value_heads=16,
+                num_kv_shared_layers=0,
+                layer_types=["sliding_attention"] * 5 + ["full_attention"],
+            )
+        )
+        pool_31b = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool_31b.base_hf_config = model_31b.config
+        pool_31b.max_loras_per_batch = 1
+        pool_31b._effective_tp_size = lambda _name: 8
+        pool_31b._dense_local_dim = lambda *_args: None
+        pool_31b.is_moe_module = lambda _name: False
+        self.assertEqual(
+            pool_31b.get_lora_B_shape("qkv_proj", model_31b, 16, 0),
+            (1, 2048, 16),
+        )
+        self.assertEqual(
+            pool_31b.get_lora_B_shape("qkv_proj", model_31b, 16, 5),
+            (1, 3072, 16),
+        )
+
 
 class TestGemma4ShouldApplyLoRAAndTowerCollision(CustomTestCase):
     def test_vision_and_audio_tower_modules_are_excluded(self):

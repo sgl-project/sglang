@@ -503,6 +503,7 @@ class LoRAMemoryPool:
         module_name: str,
         total_output_dim: int,
         effective_tp_size: int,
+        layer_idx: Optional[int] = None,
     ) -> int:
         """Per-rank LoRA B output dim for column-parallel modules.
 
@@ -519,14 +520,31 @@ class LoRAMemoryPool:
             return divide(total_output_dim, effective_tp_size)
 
         cfg = self.base_hf_config
-        if hasattr(cfg, "get_text_config"):
-            cfg = cfg.get_text_config()
-        num_kv_heads = getattr(cfg, "num_key_value_heads", None)
+        cfg = (
+            cfg.get_text_config()
+            if hasattr(cfg, "get_text_config")
+            else (getattr(cfg, "text_config", None) or cfg)
+        )
+        layer_types = getattr(cfg, "layer_types", None)
+        is_sliding = (
+            layer_idx is not None
+            and layer_types is not None
+            and 0 <= layer_idx < len(layer_types)
+            and layer_types[layer_idx] == "sliding_attention"
+        )
+        num_kv_heads = (
+            getattr(cfg, "swa_num_key_value_heads", None) if is_sliding else None
+        ) or getattr(cfg, "num_key_value_heads", None)
         if num_kv_heads is None or num_kv_heads >= effective_tp_size:
             return divide(total_output_dim, effective_tp_size)
 
-        head_dim = getattr(cfg, "head_dim", None) or (
-            cfg.hidden_size // cfg.num_attention_heads
+        num_heads = (
+            getattr(cfg, "swa_num_attention_heads", None) if is_sliding else None
+        ) or cfg.num_attention_heads
+        head_dim = (
+            (getattr(cfg, "swa_head_dim", None) if is_sliding else None)
+            or getattr(cfg, "head_dim", None)
+            or (cfg.hidden_size // num_heads)
         )
         kv_dim_total = 2 * num_kv_heads * head_dim
         q_dim_total = total_output_dim - kv_dim_total
@@ -563,7 +581,7 @@ class LoRAMemoryPool:
                 output_dim = local_dim
             elif effective_tp_size > 1:
                 output_dim = self._column_parallel_lora_b_per_rank_dim(
-                    module_name, output_dim, effective_tp_size
+                    module_name, output_dim, effective_tp_size, layer_idx=layer_idx
                 )
 
         # Check if MoE module and return appropriate shape
