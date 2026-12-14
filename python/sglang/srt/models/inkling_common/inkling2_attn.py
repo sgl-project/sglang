@@ -65,9 +65,9 @@ PADDED_DECODE_MIN_TOKENS = 8
 PAIRED_PARTIALS_MAX_TOKENS = 2048
 VERIFY_REL_BIAS_MAX_TOKENS = 32
 # Use the static query bucket, never a host read of replay-time KV lengths.
-# 2816 is a common partial chunk with 8K prefill. Shorter queries can lose
-# more to the extra FA4 launch and merge than they save on the far segment.
-SPLIT_PREFILL_MIN_TOKENS = 2816
+# Even a 128-token append can attend to a long cached prefix. Keep smaller
+# buckets on the single-call path to avoid the extra FA4 launch and merge.
+SPLIT_PREFILL_MIN_TOKENS = 128
 QKVR_SHARD_K = 0
 QKVR_SHARD_V = 1
 QKVR_SHARD_Q = 2

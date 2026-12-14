@@ -18,6 +18,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "queries,lengths",
     [
+        ([128], [128]),
+        ([128], [262144]),
+        ([512], [262656]),
         ([1025], [1025]),
         ([4096], [4096]),
         ([8192], [16385]),
@@ -75,7 +78,20 @@ def test_split_rel_prefill(queries, lengths):
         rel_l2 = torch.linalg.vector_norm(actual - ref) / torch.linalg.vector_norm(ref)
         assert rel_l2 < 0.005
 
-    check(*split_rel_prefill(**common))
+    out, lse = split_rel_prefill(**common)
+    check(out, lse)
+    if lengths == [262144]:
+        # Independently reconstruct the final row of head 0 in logical KV order.
+        # This also checks the bias orientation and the GQA mapping for head 0.
+        order = common["page_table"][0].long()
+        keys = k[:, :, 0].index_select(0, order).flatten(0, 1).float()
+        values = v[:, :, 0].index_select(0, order).flatten(0, 1).float()
+        logits = (keys @ q[-1, 0].float()) * common["softmax_scale"]
+        logits[-1024:] += bias[-1, 0].flip(0).float()
+        expected = logits.softmax(0) @ values
+        torch.testing.assert_close(lse[-1, 0], logits.logsumexp(0), rtol=0, atol=2e-5)
+        assert (out[-1, 0] - expected).norm() < 0.005 * expected.norm()
+
     if len(queries) > 1:
         # Replay with new device-side lengths and physical pages. The third
         # sequence loses its entire far segment, the first two acquire one.
