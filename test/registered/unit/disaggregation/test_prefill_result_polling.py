@@ -1281,6 +1281,19 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertFalse(positional(3 * 8))  # an extra pointer per layer
         self.assertFalse(positional(2 * 8 + 2))  # draft entries appended
 
+    def test_stage_asks_about_the_models_last_stage(self):
+        # Layers 5 and 7 read layer 3's KV, so the model's last stage holds 3-7.
+        self.enterContext(published_topology(pp_size=2))
+        asked = []
+        req = _early_req("done", 1)
+        req.disagg_kv_sender.kv_mgr.decode_pulls_last_pp_stage = (
+            lambda bootstrap_room, layers: asked.append(layers)
+        )
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        stage._pp_kv_source_layers = [0, 1, 2, 3, 4, 3, 6, 3]
+        stage._pp_pd_early_send_last_chunks(_launched([req], 1), None, _ForwardEvent())
+        self.assertEqual(asked, [range(3, 8)])
+
     def test_stage_layout_must_show_which_layers_a_decode_pulls(self):
         # A stage's own registration, read as decode's is above: the first of
         # four stages over 8 layers holds layers 0 and 1.

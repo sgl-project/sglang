@@ -260,6 +260,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         get_context().override("test", disaggregation_mode="prefill")
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
+        sched.model_config = SimpleNamespace(hf_config=SimpleNamespace())
         sched.pp_loop_size = 1
         sched.launch_event = None
         sched.pause_state = PauseState()
@@ -313,7 +314,9 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                 with self.subTest(votes=votes, local_vote=local_vote):
                     sched = Scheduler.__new__(Scheduler)
                     sched.init_pp_loop_state = Mock()
-                    sched.model_config = SimpleNamespace(num_hidden_layers=8)
+                    sched.model_config = SimpleNamespace(
+                        num_hidden_layers=8, hf_config=SimpleNamespace()
+                    )
                     kv_manager = SimpleNamespace(pp_local_result_last_stage_layers=None)
                     sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
                         kv_manager=kv_manager

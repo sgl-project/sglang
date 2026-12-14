@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
+from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
@@ -213,6 +214,9 @@ class SchedulerPPMixin:
     ] = ()
     # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
     _pp_pd_local_result_on: bool = False
+    # The KV-sharing sources the model splits its PP stages along; set by the PD
+    # prefill loop.
+    _pp_kv_source_layers: Optional[List[int]] = None
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -394,7 +398,9 @@ class SchedulerPPMixin:
             return
         if not self.pp_group.is_last_rank:
             last_stage_layers = get_last_pp_stage_layers(
-                self.model_config.num_hidden_layers, get_parallel().pp_size
+                self.model_config.num_hidden_layers,
+                get_parallel().pp_size,
+                self._pp_kv_source_layers,
             )
             for _, req in reqs:
                 # A decode rank that never pulls the last stage (decode runs PP)
@@ -482,7 +488,10 @@ class SchedulerPPMixin:
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
         stage_layers = range(
             *get_pp_indices(
-                self.model_config.num_hidden_layers, parallel.pp_rank, parallel.pp_size
+                self.model_config.num_hidden_layers,
+                parallel.pp_rank,
+                parallel.pp_size,
+                self._pp_kv_source_layers,
             )
         )
         return (
@@ -566,6 +575,12 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        # Split stages as the model does (deepseek_v2.py): a KV-sharing DSA model
+        # keeps each KV provider with its consumers.
+        hf_config = self.model_config.hf_config
+        self._pp_kv_source_layers = (
+            dsa_kv_source_layers(hf_config) if is_deepseek_dsa(hf_config) else None
+        )
 
         # All stages or none: results hold their checkpoint frees alike, even
         # when stages have different settings or unsupported layouts. Likewise a
@@ -580,7 +595,9 @@ class SchedulerPPMixin:
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
             self.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
-                self.model_config.num_hidden_layers, get_parallel().pp_size
+                self.model_config.num_hidden_layers,
+                get_parallel().pp_size,
+                self._pp_kv_source_layers,
             )
             logger.info(
                 "PP PD prefill: a micro-batch's result stays on each stage, and "

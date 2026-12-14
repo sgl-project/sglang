@@ -20,6 +20,7 @@ from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import pp_local_result_key
+from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
@@ -268,14 +269,16 @@ for _step in (
     setattr(_LoopStage, _step, getattr(SchedulerPPMixin, _step))
 
 
-def _run_loop(is_last_rank, kv_writes):
+def _run_loop(is_last_rank, kv_writes, hf_config=None):
     """One micro-batch off the output ring through a PP2 stage's loop: launched in
     slot 0, processed an iteration later. Its forward queues ``kv_writes`` on the
     stream it runs on. Returns the stage, that stream, and what the host did, in
     order: the event it synchronized, "result", then "release" once the transfer
-    queue holds a request to release."""
+    queue holds a request to release. The model has 8 layers and ``hf_config``
+    (by default no KV sharing)."""
     stage = _LoopStage()
     stage.model_config.num_hidden_layers = 8
+    stage.model_config.hf_config = hf_config or SimpleNamespace()
     device = stage.device_module = _Device()
     forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
     copy_stream.wait_stream = lambda stream: None
@@ -460,6 +463,39 @@ class TestLocalResult(CustomTestCase):
         self.assertIs(forward_done.stream, forward_stream)
         self.assertEqual(forward_done.after, ["the forward's work"])
 
+    def test_last_stage_layers_follow_the_kv_sharing_split(self):
+        # Mistral Large 4: layers 39, 43, ..., 71 read layer 35's KV, so layers
+        # 35-71 share the last stage; the even split starts it later.
+        sources = [
+            35 if layer >= 39 and layer % 4 == 3 else layer for layer in range(72)
+        ]
+        for pp_size, even_start in ((2, 36), (4, 54)):
+            with self.subTest(pp_size=pp_size):
+                self.assertEqual(
+                    get_last_pp_stage_layers(72, pp_size, sources), range(35, 72)
+                )
+                self.assertEqual(
+                    get_last_pp_stage_layers(72, pp_size, None), range(even_start, 72)
+                )
+
+    def test_loop_takes_the_last_stage_from_the_models_split(self):
+        """The model splits along KV sharing only as a DSA model (deepseek_v2.py)."""
+        # Layers 5 and 7 read layer 3's KV: the last of two stages holds 3-7.
+        kv_sharing = {"kv_sharing_config": {"source_layers_str": "0,1,2,3,4,3,6,3"}}
+        dsa = {"architectures": ["MistralLarge4ForCausalLM"], "index_topk": 4}
+        for name, hf_config, last_stage in (
+            ("KV-sharing DSA", SimpleNamespace(**dsa, **kv_sharing), range(3, 8)),
+            ("DSA", SimpleNamespace(**dsa), range(4, 8)),
+            ("not DSA", SimpleNamespace(**kv_sharing), range(4, 8)),
+        ):
+            for is_last_rank in (False, True):
+                with self.subTest(name, is_last_rank=is_last_rank):
+                    stage, _, _ = _run_loop(is_last_rank, [], hf_config)
+                    self.assertEqual(
+                        stage.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers,
+                        last_stage,
+                    )
+
     def test_stage_votes_against_it_where_an_earlier_stage_needs_the_ring(self):
         defaults = dict(
             env=True,
@@ -476,6 +512,7 @@ class TestLocalResult(CustomTestCase):
             kv_entries=2 * 2,
             layer_ids=[],
             npu=False,
+            kv_sources=None,
         )
 
         def vote(**overrides):
@@ -484,6 +521,7 @@ class TestLocalResult(CustomTestCase):
             stage.kv_checksum_computer = case["checksum"]
             stage._pp_spec_relay = case["spec_relay"]
             stage.model_config = SimpleNamespace(num_hidden_layers=5)
+            stage._pp_kv_source_layers = case["kv_sources"]
             kv_manager = SimpleNamespace(
                 is_mla_backend=case["mla"],
                 kv_args=SimpleNamespace(
@@ -538,6 +576,8 @@ class TestLocalResult(CustomTestCase):
         self.assertTrue(vote(mla=True, kv_entries=2))
         # Entries paired by layer id show which stages decode pulls, draft or not.
         self.assertTrue(vote(kv_entries=2 * 2 + 2, layer_ids=[0, 1, 0, 1, 5, 5]))
+        # Layer 2 reads layer 1's KV: the model's first stage holds layers 0-2.
+        self.assertTrue(vote(kv_sources=[0, 1, 1, 3, 4], kv_entries=2 * 3))
         for override in (
             dict(env=False),
             dict(pp_size=1),
@@ -547,6 +587,8 @@ class TestLocalResult(CustomTestCase):
             # and so does one with compressed MLA's buffer groups or a page envelope.
             dict(mla=True, kv_entries=2 * 2),
             dict(kv_entries=1),
+            # The model's first stage holds three layers, not the even split's two.
+            dict(kv_sources=[0, 1, 1, 3, 4]),
             # Only the Mooncake sender can leave the aux to another stage.
             dict(backend="nixl"),
             dict(checksum=object()),
