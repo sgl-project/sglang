@@ -32,6 +32,7 @@ class TestKVControl(CustomTestCase):
         super().setUp()
         self.clock = Mock(return_value=100)
         self.cache = Mock()
+        self.cache._kv_control_owner_thread = threading.get_ident()
         events = Mock(state_epoch="e", state_generation=1, state_version=0)
         self.cache.tree_core.kv_events = events
         self.backend = self.cache.create_kv_control_executor.return_value
@@ -76,7 +77,8 @@ class TestKVControl(CustomTestCase):
         )
         command = rpc._prepare_command(body, control.limits)
         body["envelope"]["actions"][0]["payload"]["target"]["token_ids"][0] = 9
-        assert rpc.dispatch(self.service, command)["success"]
+        reply = rpc.dispatch(self.service, command)
+        assert reply["success"], reply
         assert self.backend.start.call_args.args[0].target.content.token_ids == (1, 2)
         assert rpc.dispatch(self.service, body)["error"]["code"] == "conflict"
 

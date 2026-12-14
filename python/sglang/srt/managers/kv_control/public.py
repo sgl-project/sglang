@@ -5,6 +5,7 @@ import msgspec
 from sglang.srt.managers.kv_control.contracts import (
     ACTION_VERSION,
     HASH_SCHEME,
+    PAGE_HASH_SCHEME,
     PROTOCOL_VERSION,
     PUBLIC_ACTIONS,
     STORAGE_TIERS,
@@ -34,7 +35,8 @@ def public_capabilities(caps):
         pin_protections=pins,
         pin_query="claim" if pins else None,
         pin_submission=("independent",) if pins else (),
-        hash_only_execution=False,
+        hash_only_execution=bool(caps.get("page_hashes")),
+        page_hash_scheme=PAGE_HASH_SCHEME if caps.get("page_hashes") else None,
         prefix=dict(
             namespace=caps.get("namespace"),
             layout_id=caps.get("layout_id"),
@@ -118,11 +120,19 @@ def normalize_public(payload, caps):
             c.layout_id != expected["layout_id"]
             or c.page_size != expected["page_size"]
             or set(c.components) != set(expected["components"])
-            or c.hash_scheme != HASH_SCHEME
+            or c.hash_scheme
+            != (PAGE_HASH_SCHEME if target.page_hashes else HASH_SCHEME)
         ):
             raise ControlError(
                 "unsupported", "Prefix layout/page/components/hash scheme differs"
             )
+        if target.page_hashes:
+            if not capability["hash_only_execution"]:
+                raise ControlError("unsupported", "Hash control is unavailable")
+            count = 1 if isinstance(payload, Pin) else target.end_token // c.page_size
+            if target.start_token or len(target.page_hashes) != count:
+                raise ControlError("invalid_payload", "Invalid page hash coverage")
+            return payload
         if target.start_token != 0 or target.token_ids is None:
             raise ControlError(
                 "unsupported", "Execution requires complete token material from zero"

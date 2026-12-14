@@ -102,7 +102,7 @@ class TokensTarget(CacheCompatibility, tag="tokens", tag_field="kind", kw_only=T
 
 class ResolvedTarget(Value):
     engine_epoch: str
-    content: TokensTarget
+    content: TokensTarget | PrefixTarget
     requested: TokenRange
 
     @property
@@ -115,12 +115,17 @@ class ResolvedTarget(Value):
 
 
 def resolve_prefix(target, context, limits):
-    if not isinstance(target, TokensTarget):
-        raise ControlError(
-            "unsupported", "Engine control requires a concrete token prefix"
-        )
+
     if target.namespace != context.namespace:
         raise ControlError("incompatible_namespace", "Target namespace differs")
+    if isinstance(target, PrefixTarget):
+        if target.end_token > limits.max_scope_tokens:
+            raise ControlError("capacity", "Hash prefix exceeds the token budget")
+        return ResolvedTarget(
+            engine_epoch=context.engine_epoch,
+            content=target,
+            requested=TokenRange(start_token=0, end_token=target.end_token),
+        )
     if len(target.token_ids) > limits.max_scope_tokens:
         raise ControlError("capacity", "Resolved prefix exceeds the token budget")
     end = len(target.token_ids) if target.end_token is None else target.end_token
@@ -146,6 +151,8 @@ class Location(Value, omit_defaults=True):
 
 # Event hashes are signed i64 decimal strings, never JSON numbers or storage keys.
 HASH_SCHEME = "sglang.sha256.u32le.i64.v1"
+PAGE_HASH_SCHEME = "sglang.storage.sha256.u32le.v1"
+PageHash: TypeAlias = Annotated[str, msgspec.Meta(pattern="^[0-9a-f]{64}$")]
 RESULT_VERSION = "1.0"
 
 
@@ -164,6 +171,14 @@ class PrefixTarget(Value, tag="prefix", tag_field="kind"):
     compatibility: PrefixCompatibility
     start_token: Position
     end_token: Position
+    # PIN needs the final page, PREFETCH needs all pages in prefix order.
+    page_hashes: (
+        Annotated[
+            tuple[PageHash, ...],
+            msgspec.Meta(min_length=1, max_length=MAX_SCOPE_TOKENS),
+        ]
+        | None
+    ) = None
     # Material always begins at token zero, including all ancestor dependencies.
     token_ids: (
         Annotated[
@@ -379,6 +394,10 @@ def validate_prefix(target: PrefixTarget) -> None:
         raise ControlError(
             "invalid_payload", "Prefix boundaries must be nonempty and page aligned"
         )
+    if target.page_hashes is not None and (
+        target.token_ids is not None or c.hash_scheme != PAGE_HASH_SCHEME
+    ):
+        raise ControlError("invalid_payload", "Expected only full storage page hashes")
     if target.token_ids is not None and len(target.token_ids) != target.end_token:
         raise ControlError(
             "invalid_payload", "Token material must cover exactly [0, end_token)"

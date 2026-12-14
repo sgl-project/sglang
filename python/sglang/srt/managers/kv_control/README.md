@@ -52,3 +52,10 @@ a current claim view. Replaying an identical message returns its recorded
 result. Reusing the same message ID with a changed payload returns a
 conflict. Cache flushes and weight-version changes rotate the Engine epoch,
 so callers must rediscover it before submitting new work.
+
+When the worker advertises `hash_only_execution`, a `prefix` can use
+`page_hashes` with the advertised `page_hash_scheme` instead of `token_ids`.
+Use the complete lowercase SHA-256 storage digests for the discovered worker
+namespace, layout and salt. PIN takes the last page digest. PREFETCH takes
+one per page, in order from zero. A truncated KV event ID is insufficient.
+After epoch changes, rediscover the owner before reusing any digest.
