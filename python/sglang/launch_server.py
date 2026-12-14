@@ -19,6 +19,7 @@ suppress_noisy_warnings()
 
 def run_server(server_args):
     """Start the server server_args selects: encoder (HTTP or gRPC), Ray, or HTTP."""
+    load_plugins()
     # `prepare_server_args` returns raw input. Resolve it before any server
     # starts, so that its checks, among them that `--grpc-mode` requires
     # `--encoder-only`, run first.
