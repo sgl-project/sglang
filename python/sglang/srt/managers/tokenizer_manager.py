@@ -1341,7 +1341,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if isinstance(obj, GenerateReqInput) and isinstance(
             obj.pd_migrate_resume_ids, list
         ):
-            migrate.check_request(obj, self.model_config.vocab_size)
+            migrate.check_request(obj, self.model_config.token_id_vocab_size)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)

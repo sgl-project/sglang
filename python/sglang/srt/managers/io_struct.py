@@ -484,7 +484,7 @@ class GenerateReqInput:
     # The output tokens another decode engine generated for this request before it handed it over
     # (disaggregation/migrate.py; needs SGLANG_PD_REQUEST_MIGRATION=1). Generation goes on after them and only
     # later tokens are reported. One request, not a batch.
-    pd_migrate_resume_ids: Optional[List[int]] = None
+    pd_migrate_resume_ids: Optional[List[int]] = field(default=None, kw_only=True)
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""

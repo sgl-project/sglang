@@ -62,10 +62,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ENV = "SGLANG_PD_REQUEST_MIGRATION"
-# The engines this one may hand requests to, given at launch: a command that names any other address is refused.
-# A handed-over request carries its prompt, so without this whoever reaches the engine's port could have the prompts
-# of its running requests sent to an address of their choosing. Entries, separated by commas: a host, host:port, or
-# a network (10.1.0.0/16).
+# The engines this one may hand requests to, and the prefill engines a command may name for them, given at launch: a
+# command that names any other address is refused. A handed-over request carries its prompt, so without this whoever
+# may send the command could have the prompts of the running requests sent to an address of their choosing. Entries,
+# separated by commas: a host (every port of it), host:port, or a network (10.1.0.0/16).
 TARGETS_ENV = "SGLANG_PD_REQUEST_MIGRATION_TARGETS"
 # For a test with one decode engine: it may hand requests to itself. The request leaves the batch, its KV is freed,
 # and it comes back in through /generate as it would on another engine.
@@ -73,11 +73,14 @@ SELF_ENV = "SGLANG_PD_REQUEST_MIGRATION_ALLOW_SELF"
 # =1: a hand-over also takes the requests that wait for their KV (_waiting_out). On the engine that gives such a
 # request away and on the one that takes it: one without it refuses a request that comes with no token.
 PENDING_ENV = "SGLANG_PD_REQUEST_MIGRATION_PENDING"
-# A waiting request leaves engine A only once B has answered for it, and A's loop waits for those answers: this
-# long for all of a command's together (a target answers at once; the requests of one that has not stay), then a
-# moment more, because a target that refuses a request says so in the stream, right after its HTTP status.
-# TODO: two fixed waits on the loop thread; give B an answer of its own to wait for when they show as pauses
-# in the streams A relays.
+# A waiting request leaves engine A only once B's front end has answered for it, and A's loop waits for those
+# answers: this long for all of a command's together (a target answers at once; the requests of one that has not
+# stay), then a moment more, because a front end that refuses a request says so in the stream, right after its HTTP
+# status. So a command that offers a waiting request holds A's loop, and every stream of A, for the slowest
+# target's answer and at most ANSWER_TIMEOUT_S + REFUSAL_GRACE_S; one that offers none does not wait.
+# TODO: two fixed waits on the loop thread, and an answer that is not yet B's scheduler's (what that one refuses
+# has left A, and goes to the next target); give B an answer of its own to wait for when the waits show as
+# pauses in the streams A relays.
 ANSWER_TIMEOUT_S, REFUSAL_GRACE_S = 5, 0.05
 CONNECT_TIMEOUT_S = 10
 # B is silent while the request waits for its KV or for a batch slot, and between two stream intervals.
@@ -127,15 +130,13 @@ def unsupported(req: Req) -> Optional[str]:
             ),
             "per-token outputs other than the token ids",
         ),
-        # TODO: a penalizer counts the tokens its own engine sampled (sampling/penaltylib), from zero on the
-        # target; seed it from the resumed tokens when such requests need to migrate.
-        (
-            sp.frequency_penalty != 0.0
-            or sp.presence_penalty != 0.0
-            or sp.repetition_penalty != 1.0,
-            "frequency, presence or repetition penalty: its counts stay on this engine",
-        ),
         (sp.watermark is not None, "watermark"),
+        # TODO: where such a stop matched reaches the detokenizer in the finish reason's private keys (_trim_str,
+        # _trim_suffix_len), which engine B's reply does not have: hand them back to migrate these as well.
+        (
+            bool(sp.stop_regex_strs or (sp.ignore_stop_in_reasoning and sp.stop_strs)),
+            "a stop regex, or stop strings ignored inside the reasoning: where the stop matched is not handed back",
+        ),
     )
     return next((why for hit, why in kinds if hit), None)
 
@@ -205,18 +206,19 @@ class Relays:
 
 class Relay:
     """A handed-over request: its ``Req`` (now only the output side of the client's stream) and the reader of
-    engine B's stream for it."""
+    engine B's stream for it. ``targets``: the engines to ask, each only if the ones before gave no token back."""
 
     def __init__(
         self,
         req: Req,
-        target: str,
+        targets: Sequence[str],
         payload: Dict[str, Any],
         events,
         keys=({}, {}),
         offer: bool = False,
     ):
-        self.req, self.target, self.payload, self.events = req, target, payload, events
+        self.req, self.payload, self.events = req, payload, events
+        self.target, *self.others = targets
         self.keys = (
             keys  # the headers B wants: for /generate, for /abort_request (_keys)
         )
@@ -242,25 +244,32 @@ class Relay:
         )
 
     def run(self) -> None:
-        try:
-            failure = None if self.cancelled else self._read()
-        except Exception as e:
-            failure = f"{type(e).__name__}: {e}"
-        self.failure = failure
-        self.answered.set()
-        if failure is not None and not self.cancelled:
-            # TODO: a relay that fails ends the request with an error; hand it to the next target (the Req has
-            # every token so far) when failures of single targets show up in practice.
-            self.events.put(
-                (self, (), f"migration relay to {self.target} failed: {failure}", None)
-            )
+        failures = []
+        while True:
+            try:
+                failure = None if self.cancelled else self._read()
+            except Exception as e:
+                failure = f"{type(e).__name__}: {e}"
+            self.failure = failure
+            self.answered.set()
+            if failure is None or self.cancelled:
+                return
+            failures.append(f"{self.target} failed: {failure}")
+            # TODO: a target that fails after its first token ends the request with an error; the body for the
+            # next one would have to be built again, with the tokens so far, on the scheduler's thread.
+            if self.payload is None or not self.taken or not self.others:
+                break
+            self._drop_remote()  # it may have queued the request before it failed
+            self.target = self.others.pop(0)
+            # a room of its own again: the target that failed may still hold the old one at the prefill engine
+            self.payload["bootstrap_room"] = _room()
+        self.events.put((self, (), f"migration relay to {'; '.join(failures)}", None))
 
     def _read(self) -> Optional[str]:
         """Posts what B streams; -> why the stream ended without a finish reason (None: it had one)."""
         with _stream(
             f"{self.target}/generate", self.payload, self.keys[0], self.idle
         ) as lines:
-            self.payload = None  # sent: a long prompt as a list is not kept for the minutes the stream lasts
             self.answered.set()
             for line in lines:
                 if self.cancelled:
@@ -285,14 +294,19 @@ class Relay:
                 self.have = done
                 finish = meta.get("finish_reason")
                 if new or finish:
+                    self.payload = None  # B has gone on with it: no other target is asked, the prompt is not kept
                     self.events.put((self, ids[len(ids) - new :], finish, meta))
                 if finish:
                     return None
         return "its stream ended without a finish reason"
 
     def cancel(self) -> None:
-        """The client is gone: stop reading, and stop the generation on B (off the scheduler's loop thread)."""
+        """The client is gone: stop reading, and stop the generation on B."""
         self.cancelled = True
+        self._drop_remote()
+
+    def _drop_remote(self) -> None:
+        """Stop the generation on the target, off the caller's thread."""
         threading.Thread(
             target=_abort_remote,
             args=(self.target, self.remote_rid, self.keys[1]),
@@ -306,6 +320,8 @@ def _keys() -> Tuple[Dict[str, str], Dict[str, str]]:
     (``HttpServerEngineAdapter._make_request``): /generate takes the API key, an admin endpoint the admin key when
     there is one, else the API key. No key configured, no header. Read on the scheduler's thread, at the hand-over.
     The targets are the ones the launch named (``check_command``), so a key goes nowhere a prompt does not.
+    The target's own call to the prefill engine for the KV carries no key (``CommonKVManager``'s prefill
+    recompute), so a prefill engine launched with an API key refuses it.
     TODO: engines that hand requests to each other are launched with the same keys; let the command carry a
     target's keys when a fleet's engines differ."""
     from sglang.srt.runtime_context import get_serving
@@ -316,6 +332,16 @@ def _keys() -> Tuple[Dict[str, str], Dict[str, str]]:
     return api, admin_auth_headers(serving.admin_api_key) or api
 
 
+def _session():
+    """A ``requests`` session for a call to another engine. The call goes to the address the launch allowed and
+    nowhere else: no proxy from the environment here, and no redirect followed by the callers."""
+    import requests
+
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 @contextlib.contextmanager
 def _stream(
     url: str,
@@ -324,30 +350,32 @@ def _stream(
     idle: float = IDLE_TIMEOUT_S,
 ) -> Iterator[Iterator[bytes]]:
     """A streaming POST -> its lines, with plain ``requests``. ``idle``: how long the target may be silent."""
-    import requests
-
-    with requests.post(
-        url,
-        json=payload,
-        headers=headers,
-        stream=True,
-        timeout=(CONNECT_TIMEOUT_S, idle),
-    ) as response:
-        if response.status_code >= 400:
+    with (
+        _session() as session,
+        session.post(
+            url,
+            json=payload,
+            headers=headers,
+            stream=True,
+            allow_redirects=False,
+            timeout=(CONNECT_TIMEOUT_S, idle),
+        ) as response,
+    ):
+        if response.status_code != 200:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text[:300]}")
         yield response.iter_lines()
 
 
 def _abort_remote(target: str, rid: str, headers: Dict[str, str]) -> None:
-    import requests
-
     try:
-        requests.post(
-            f"{target}/abort_request",
-            json={"rid": rid},
-            headers=headers,
-            timeout=CONNECT_TIMEOUT_S,
-        )
+        with _session() as session:
+            session.post(
+                f"{target}/abort_request",
+                json={"rid": rid},
+                headers=headers,
+                allow_redirects=False,
+                timeout=CONNECT_TIMEOUT_S,
+            )
     except Exception as e:
         # B also aborts the request when the relay's connection closes, at its next chunk.
         logger.warning("Could not abort migrated request %s on %s: %s", rid, target, e)
@@ -370,12 +398,18 @@ def _is_self(url: str, server_args) -> bool:
 
 
 def _allowed(host: str, port: int) -> bool:
-    """Whether the launch named this address as an engine requests may be handed to."""
+    """Whether the launch named this address as an engine requests may be handed to. Host names compare without
+    case, and an IPv6 address may be named in brackets ([::1]:30000)."""
+    host = host.lower().strip("[]")
+    literal = f"[{host}]" if ":" in host else host
     for entry in filter(
         None,
-        (e.strip() for e in envs.SGLANG_PD_REQUEST_MIGRATION_TARGETS.get().split(",")),
+        (
+            e.strip().lower()
+            for e in envs.SGLANG_PD_REQUEST_MIGRATION_TARGETS.get().split(",")
+        ),
     ):
-        if entry in (host, f"{host}:{port}"):
+        if entry in (host, literal, f"{literal}:{port}"):
             return True
         try:
             if "/" in entry and ipaddress.ip_address(host) in ipaddress.ip_network(
@@ -397,6 +431,9 @@ def check_command(obj: MigrateRequestsReqInput, server_args) -> None:
             target.scheme not in ("http", "https")
             or not target.hostname
             or not target.port
+            # nothing else: a path, a query or a user would change where the /generate appended to it leads
+            or target.path not in ("", "/")
+            or any(c in url for c in "?#@")
         ):
             raise ValueError(f"target {url!r} is not an http://host:port url")
         if not _allowed(target.hostname, target.port):
@@ -406,6 +443,10 @@ def check_command(obj: MigrateRequestsReqInput, server_args) -> None:
     for peer in obj.prefill or ():
         if not isinstance(peer.get("host"), str) or type(peer.get("port")) is not int:
             raise ValueError(f"prefill {peer!r} is not {{'host': str, 'port': int}}")
+        if not _allowed(peer["host"], peer["port"]):
+            raise ValueError(
+                f"prefill {peer!r} is not among the engines {TARGETS_ENV} names (set at launch)"
+            )
     itself = envs.SGLANG_PD_REQUEST_MIGRATION_ALLOW_SELF.get()
     obj.targets = [
         url.rstrip("/")
@@ -443,20 +484,38 @@ def _prefill_peer(
     return peer["host"], peer["port"], None
 
 
+def _room() -> int:
+    """A bootstrap room of the hand-over's own; 0 reads as "metadata not ready" at the transfer commit. Not from the
+    random module: the engine seeds it alike in every rank's process, so two ranks handing over at once drew the
+    same room, and the prefill engine, which tells transfers apart by room, raised on the second ("Unexpected poll
+    state 3 ... in pop_bootstrapped")."""
+    return secrets.randbelow((1 << 63) - 1) + 1
+
+
+def _in_turn(scheduler: Scheduler, targets: Sequence[str], n: int) -> List[str]:
+    """The engines a request is handed to (``Relay``): the targets from the n-th on, round, and last this engine,
+    which takes a request no target took back in through its own /generate rather than fail it."""
+    n %= len(targets)
+    own = scheduler.server_args.url()
+    return [*targets[n:], *targets[:n], *([] if own in targets else [own])]
+
+
 def _payload(
     scheduler: Scheduler, req: Req, fallback: Optional[Sequence[Dict[str, Any]]], n: int
 ) -> Dict[str, Any]:
     """The ``/generate`` body with which engine B continues the request."""
+    from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
+
     host, port, prefill_dp_rank = _prefill_peer(scheduler, req, fallback, n)
     sp = req.sampling_params
     sampling = {
-        # B counts the resumed tokens too, so the total is passed on and B stops where this engine would have.
+        # B counts the resumed tokens too (it replays them into its penalty state), so the totals are passed on.
         "max_new_tokens": sp.max_new_tokens,
-        # The min-new-tokens penalizer counts decode steps of its own engine, from zero on B, and this engine has
-        # done one for each output token but the last (BatchedMinNewTokensPenalizer); none for a request without one.
-        "min_new_tokens": max(0, sp.min_new_tokens - max(0, len(req.output_ids) - 1)),
+        "min_new_tokens": sp.min_new_tokens,
+        "frequency_penalty": sp.frequency_penalty,
+        "presence_penalty": sp.presence_penalty,
+        "repetition_penalty": sp.repetition_penalty,
         "stop": sp.stop_strs or None,
-        "stop_regex": sp.stop_regex_strs or None,
         "stop_token_ids": sorted(sp.stop_token_ids) if sp.stop_token_ids else None,
         "temperature": sp.temperature,
         "top_p": sp.top_p,
@@ -479,17 +538,15 @@ def _payload(
         "stream": True,
         "bootstrap_host": host,
         "bootstrap_port": port,
-        # A room of its own; 0 reads as "metadata not ready" at the transfer commit.
-        # not the random module: the engine seeds it alike in every rank's process, so two ranks handing over at once
-        # drew the same room, and the prefill engine, which tells transfers apart by room, raised on the second
-        # ("Unexpected poll state 3 ... in pop_bootstrapped")
-        "bootstrap_room": secrets.randbelow((1 << 63) - 1) + 1,
+        "bootstrap_room": _room(),
         "disagg_prefill_dp_rank": prefill_dp_rank,
         "priority": req.priority,
-        "extra_key": req.extra_key,
+        # as the client gave it: B escapes it again
+        "extra_key": _unescape_causal_extra_key(req.extra_key),
         "cache_salt": req.cache_salt,
         "routing_key": req.routing_key,
         "require_reasoning": req.require_reasoning,
+        "initial_reasoning_state": req.initial_reasoning_state,
     }
 
 
@@ -578,7 +635,9 @@ def _waiting_out(
     place needs a message the prefill engine does not have (replace a room's destination before its first chunk
     is sent).
 
-    A request leaves only once its target has answered for it; otherwise it stays as it is, place and all."""
+    A request leaves only once its target's front end has answered for it (ANSWER_TIMEOUT_S); otherwise it stays
+    as it is, place and all. One that a target takes and then fails before its first token (its scheduler refuses
+    it, the engine dies) has left: it goes to the next target, as a running request does (``Relay.run``)."""
     from sglang.srt.managers.scheduler_components.exit_ledger import record_send
     from sglang.srt.managers.scheduler_components.request_list import move
     from sglang.srt.runtime_context import get_parallel
@@ -617,7 +676,7 @@ def _waiting_out(
             n, relays.started = relays.started, relays.started + 1
             relay = Relay(
                 req,
-                recv_req.targets[n % len(recv_req.targets)],
+                _in_turn(scheduler, recv_req.targets, n),
                 _payload(scheduler, req, recv_req.prefill, n),
                 relays.events,
                 keys,
@@ -718,9 +777,9 @@ def migrate_out(
     if scheduler.decode_offload_manager is not None:
         scheduler.decode_offload_manager.drain_before_retraction()
 
-    # The running batch here; with PENDING_ENV the requests that wait for their KV follow (_waiting_out).
-    # TODO: a request whose KV has arrived and that waits for a slot in the batch is left alone: it is in the
-    # batch a turn of the loop later, where the next command finds it.
+    # The running batch here; with PENDING_ENV the requests that wait for their KV follow (_waiting_out). A
+    # request whose KV has arrived and that waits for a slot in the batch is left alone: it is in the batch a turn
+    # of the loop later, where the next command finds it.
     batch = scheduler.running_batch
     wanted = None if recv_req.rids is None else set(recv_req.rids)
     keep, leaving, skipped = [], [], {}
@@ -761,7 +820,7 @@ def migrate_out(
         n, relays.started = relays.started, relays.started + 1
         relay = Relay(
             req,
-            targets[n % len(targets)],
+            _in_turn(scheduler, targets, n),
             _payload(scheduler, req, recv_req.prefill, n),
             relays.events,
             keys,
@@ -825,6 +884,7 @@ def pump(scheduler: Scheduler) -> None:
             # B's share of the speculative-decoding counts, which the tokenizer manager divides by at the end.
             relay.req.spec_verify_ct += meta.get("spec_verify_ct", 0)
             relay.req.spec_num_correct_drafts += meta.get("spec_num_correct_drafts", 0)
+            relay.req.spec_target_only_ct += meta.get("spec_target_only_ct", 0)
             if not relay.resumed:
                 # Handed over before its KV came: the prefill engine's cache hits are in B's report alone.
                 relay.req.cached_tokens = meta.get("cached_tokens", 0)
@@ -926,10 +986,10 @@ def clamp_cached_tokens(req: Req) -> None:
 
 
 def takes_first_token(req: Req) -> bool:
-    """Engine B: whether a rebootstrapped request is one handed over before its first token (``resume_in``). It has
-    no output id to resume from, so the transfer commit takes the token the prefill engine sampled, as it does
-    for a new request."""
-    return req.pd_migrate_resumed_len == 0
+    """Engine B: whether a rebootstrapped request is one handed over before its first token (``resume_in``) that
+    still has none. It has no output id to resume from, so the transfer commit takes the token the prefill engine
+    sampled, as it does for a new request; a later rebootstrap of it (a retraction) resumes like any other."""
+    return req.pd_migrate_resumed_len == 0 and not req.output_ids
 
 
 def first_token_params(req: Req, payload: Dict[str, Any]) -> None:

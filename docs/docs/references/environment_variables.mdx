@@ -391,7 +391,7 @@ These switches control `POST /migrate_requests`. See [PD Disaggregation](../adva
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_REQUEST_MIGRATION_TARGETS</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The engines this one may hand requests to: hosts, <code>host:port</code> entries or networks (<code>10.1.0.0/16</code>), separated by commas. A command that names any other address is refused.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The engines this one may hand requests to, and the prefill engines a command may name for them: hosts (every port), <code>host:port</code> entries or networks (<code>10.1.0.0/16</code>), separated by commas. Host names compare without case; an IPv6 address with a port is written <code>[::1]:30000</code>. A command that names any other address is refused.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set (no target allowed)</td>
     </tr>
     <tr>

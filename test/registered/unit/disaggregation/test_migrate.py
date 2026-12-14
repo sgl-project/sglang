@@ -188,7 +188,9 @@ class Engine:
         ENGINES[self.url] = self
         s = self.s = object.__new__(Scheduler)
         empty_request_lists(s)
-        s.server_args = NS(host="0.0.0.0", port=port, enable_pd_role_switch=True)
+        s.server_args = NS(
+            host="0.0.0.0", port=port, enable_pd_role_switch=True, url=lambda: self.url
+        )
         s.running_batch, s.last_batch, s.inflight_steps, s.decode_offload_manager = (
             Batch(),
             None,
@@ -410,7 +412,7 @@ class Engine:
 
     def ingest(self):
         """The hook after Scheduler.process_input_requests: once per loop iteration, in either role."""
-        if migrate.enabled():
+        if self.s._pd_migrate_relays is not None:
             migrate.pump(self.s)
 
     def run(self, req, until=None):
@@ -729,6 +731,7 @@ class HandOver(Case):
                     )
                     a.run(request("r"), until=at)
                     breaks(b)
+                    a.error = "busy"  # nor does this engine take it back
                     migrate.migrate_out(a.s, command(b))
                     finish(a, a.relays[0])
                     c = a.clients["r"]
@@ -739,6 +742,47 @@ class HandOver(Case):
                     self.assertIn(b.url, c.finish["message"])
                     self.assertIn(text, c.finish["message"])
                     self.assertFalse(migrate.relaying(a.s))
+                    # a target that gave no token back is passed over, and this engine itself is asked last
+                    self.assertEqual(POSTS[-1][0], b.url if breaks is cut else a.url)
+                    self.assertEqual("busy" in c.finish["message"], breaks is not cut)
+
+    def test_a_request_goes_to_the_next_target_when_one_does_not_take_it(self):
+        def down(b):
+            DOWN.add(b.url)
+
+        def says_no(b):
+            b.error = "pd_migrate_resume_ids needs SGLANG_PD_REQUEST_MIGRATION=1 on this engine"
+
+        def restarts(b):
+            b.patched = False  # an engine that ignores the resumed tokens
+
+        want = view(alone(sampling()))
+        for breaks in (down, says_no, restarts):
+            with (
+                self.subTest(breaks=breaks.__name__),
+                mock.patch.object(migrate, "_room", iter(range(1001, 1010)).__next__),
+            ):
+                ENGINES.clear(), DOWN.clear(), POSTS.clear()
+                a, b, c = (
+                    Engine(30000, SCRIPT),
+                    Engine(30001, SCRIPT),
+                    Engine(30002, SCRIPT),
+                )
+                a.run(request("r"), until=3)
+                breaks(b)
+                reply = migrate.migrate_out(a.s, command(b, c))
+                self.assertEqual(reply.migrated, ["r"])
+                finish(a, a.relays[0])
+                self.assertEqual(view(a), want)  # the client sees nothing of it
+                self.assertEqual(c.clients["m1-r"].ids, want[0][3:])
+                # the same request under a room of its own, and the target that failed is told to drop it
+                target, body = POSTS[-1]
+                self.assertEqual(
+                    (target, body["pd_migrate_resume_ids"], body["bootstrap_room"]),
+                    (c.url, SCRIPT[:3], 1002),
+                )
+                wait(lambda: b.aborted == ["m1-r"])
+                self.assertFalse(migrate.relaying(a.s))
 
     def test_calls_to_the_target_carry_this_engines_keys(self):
         """/generate on the target takes the API key; /abort_request, an admin endpoint, the admin key when the
@@ -765,29 +809,65 @@ class HandOver(Case):
                 b.open()
                 finish(a, relay)
 
-    def test_the_keys_reach_the_http_calls(self):
-        import requests
+    def test_the_http_calls_carry_the_keys_and_go_only_where_they_are_sent(self):
+        """The engine's own calls, to a server on the loopback: the keys and the body arrive, a redirect is not
+        followed (it would carry the prompt to an address the launch did not name) and a proxy the environment
+        names is not used."""
+        import http.server
 
-        key, replies = {"Authorization": "Bearer k"}, mock.MagicMock()
-        replies.__enter__.return_value = NS(
-            status_code=200, iter_lines=lambda: iter([b"data: [DONE]"])
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(
+                    (self.path, self.headers["Authorization"], json.loads(body))
+                )
+                moved = self.path.startswith("/moved")
+                self.send_response(307 if moved else 200)
+                if moved:
+                    self.send_header("Location", "/generate")
+                self.end_headers()
+                self.wfile.write(b"" if moved else b"data: [DONE]\n")
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url, key = (
+            f"http://127.0.0.1:{server.server_port}",
+            {"Authorization": "Bearer k"},
         )
-        with mock.patch.object(requests, "post", return_value=replies) as post:
-            with migrate._stream.__wrapped__(
-                "http://d2:1/generate", {"rid": "m1-r"}, key
-            ) as lines:
-                self.assertEqual(list(lines), [b"data: [DONE]"])
-            migrate._abort_remote.__wrapped__("http://d2:1", "m1-r", key)
-        (generate, sent), (abort, cancelled) = (
-            call.args + (call.kwargs,) for call in post.call_args_list
+        nowhere = {
+            name: "http://127.0.0.1:9"
+            for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")
+        }
+        enter_scope(
+            self,
+            mock.patch.dict(os.environ, {**nowhere, "no_proxy": "", "NO_PROXY": ""}),
         )
+        with migrate._stream.__wrapped__(
+            f"{url}/generate", {"rid": "m1-r"}, key
+        ) as lines:
+            self.assertEqual(list(lines), [b"data: [DONE]"])
+        migrate._abort_remote.__wrapped__(url, "m1-r", key)
         self.assertEqual(
-            (generate, sent["headers"], sent["json"], sent["stream"]),
-            ("http://d2:1/generate", key, {"rid": "m1-r"}, True),
+            seen,
+            [
+                ("/generate", "Bearer k", {"rid": "m1-r"}),
+                ("/abort_request", "Bearer k", {"rid": "m1-r"}),
+            ],
         )
+        with self.assertRaisesRegex(RuntimeError, "HTTP 307"):
+            with migrate._stream.__wrapped__(f"{url}/moved/generate", {}, key):
+                pass
+        migrate._abort_remote.__wrapped__(f"{url}/moved", "m1-r", key)
         self.assertEqual(
-            (abort, cancelled["headers"], cancelled["json"]),
-            ("http://d2:1/abort_request", key, {"rid": "m1-r"}),
+            [path for path, _, _ in seen[2:]],
+            ["/moved/generate", "/moved/abort_request"],
         )
 
     def test_relays_outlive_a_role_switch_and_idle_does_not_see_them(self):
@@ -889,8 +969,10 @@ class EngineA(Case):
             "processor": dict(custom_logit_processor="x"),
             "hidden": dict(return_hidden_states=True),
             "mask": dict(return_sampling_mask=True),
-            "frequency": dict(params=sampling(frequency_penalty=0.5)),
-            "repetition": dict(params=sampling(repetition_penalty=1.1)),
+            "regex": dict(params=sampling(stop_regex=["x+"])),
+            "stop in reasoning": dict(
+                params=sampling(stop=["w7 w8"], ignore_stop_in_reasoning=True)
+            ),
             "warmup": dict(bootstrap_host="2.2.2.2"),
             "aborting": dict(to_finish=FINISH_ABORT()),
         }
@@ -1060,19 +1142,27 @@ class EngineA(Case):
             max_new_tokens=40,
             min_new_tokens=10,
             stop=["w1 w2"],
-            stop_regex=["x+"],
             stop_token_ids=[9, 5],
             temperature=0.7,
             top_k=20,
+            frequency_penalty=0.5,
             sampling_seed=42,
             stream_interval=4,
             custom_params={"k": 1},
         )
-        self.running(a, "r", params=params, priority=2, extra_key="e", cache_salt="s")
+        self.running(
+            a,
+            "r",
+            params=params,
+            priority=2,
+            extra_key="e",
+            cache_salt="s",
+            initial_reasoning_state="open",
+        )
         self.running(
             a, "moved", bootstrap_host="p9"
         )  # this engine no longer has p9 as a prefill engine
-        self.running(a, "third")
+        self.running(a, "third", extra_key="\x1fsglang_bidir of the client's own")
         migrate.migrate_out(a.s, command(b, c, prefill=[{"host": "p2", "port": 9002}]))
         relays = a.relays
         self.assertEqual(
@@ -1088,9 +1178,11 @@ class EngineA(Case):
             body["sampling_params"],
             dict(
                 max_new_tokens=40,
-                min_new_tokens=8,
+                min_new_tokens=10,
+                frequency_penalty=0.5,
+                presence_penalty=0.0,
+                repetition_penalty=1.0,
                 stop=["w1 w2"],
-                stop_regex=["x+"],
                 stop_token_ids=[5, 9],
                 temperature=0.7,
                 top_p=1.0,
@@ -1111,6 +1203,10 @@ class EngineA(Case):
         self.assertEqual(
             (body["priority"], body["extra_key"], body["cache_salt"]), (2, "e", "s")
         )
+        self.assertEqual(body["initial_reasoning_state"], "open")
+        self.assertEqual(
+            posted["m1-third"]["extra_key"], "\x1fsglang_bidir of the client's own"
+        )  # not as this engine escaped it
         # the request's own prefill engine and the DP rank its room led to; a room of its own
         self.assertEqual(
             (
@@ -1144,7 +1240,8 @@ class EngineA(Case):
             mock.patch.dict(
                 os.environ,
                 {
-                    migrate.TARGETS_ENV: "127.0.0.1, d2:30000, d2:1, localhost, 10.1.0.0/16"
+                    migrate.TARGETS_ENV: "127.0.0.1, d2:30000, d2:1, localhost, 10.1.0.0/16, "
+                    "D3.Example:30000, [fd00::3]:30000, p2:9002"
                 },
             ),
         )
@@ -1154,13 +1251,21 @@ class EngineA(Case):
                 "http://d2:30000/",
                 "http://localhost:30001",
                 "http://10.1.2.3:8000",
+                "http://d3.EXAMPLE:30000",  # a host name, in whatever case
+                "http://[FD00::3]:30000",
             ],
-            prefill=None,
+            prefill=[{"host": "p2", "port": 9002}, {"host": "10.1.9.9", "port": 9002}],
         )
         migrate.check_command(cmd, own)
         self.assertEqual(
             cmd.targets,
-            ["http://d2:30000", "http://localhost:30001", "http://10.1.2.3:8000"],
+            [
+                "http://d2:30000",
+                "http://localhost:30001",
+                "http://10.1.2.3:8000",
+                "http://d3.EXAMPLE:30000",
+                "http://[FD00::3]:30000",
+            ],
         )
         # A request carries its prompt: it goes only to engines the launch named. Not to another port of a named
         # host:port, not to an address outside a named network, and to nobody when the launch named none.
@@ -1168,11 +1273,27 @@ class EngineA(Case):
             "http://d2:30001",
             "http://10.2.0.1:8000",
             "http://attacker.example:80",
+            "http://[fd00::4]:30000",
         ):
             with self.assertRaises(ValueError, msg=elsewhere):
                 migrate.check_command(
                     NS(targets=["http://d2:30000", elsewhere], prefill=None), own
                 )
+        # nor through a prefill engine the launch did not name: the target would send the prompt there
+        for elsewhere in ({"host": "p2", "port": 9003}, {"host": "p3", "port": 9002}):
+            with self.assertRaisesRegex(ValueError, "prefill", msg=elsewhere):
+                migrate.check_command(
+                    NS(targets=["http://d2:30000"], prefill=[elsewhere]), own
+                )
+        # a target is scheme://host:port and nothing more: /generate is appended to it as it stands
+        for more in ("/x", "/x?y=", "?y=", "?", "#", "/#x", "//", "/../x"):
+            with self.assertRaises(ValueError, msg=more):
+                migrate.check_command(
+                    NS(targets=["http://d2:30000" + more], prefill=None), own
+                )
+        for user in ("http://d2:30000@d2:1", "http://u:p@d2:30000", "http://@d2:1"):
+            with self.assertRaises(ValueError, msg=user):
+                migrate.check_command(NS(targets=[user], prefill=None), own)
         with (
             mock.patch.dict(os.environ, {migrate.TARGETS_ENV: ""}),
             self.assertRaises(ValueError),
@@ -1294,15 +1415,61 @@ class EngineB(Case):
             (c.finish["type"], c.finish["matched"], c.ids), ("stop", "w7 w8", [8])
         )
 
+    def test_penalties_and_min_new_tokens_count_the_tokens_of_both_engines(self):
+        """The engine's own penalty state (PenaltyStatePool), filled as a decode engine fills it: a request's output
+        ids are replayed when it is admitted, then every sampled token is counted. A request handed over with k
+        tokens is penalized on B as on one engine alone, and a stop token stays barred below min_new_tokens."""
+        import torch
+
+        from sglang.srt.sampling.penalties import PenaltyStatePool
+        from sglang.test.sampling_test_utils import build_penalty_rows
+
+        def admit(req):  # SamplingParamsPool.admit
+            pool = PenaltyStatePool(VOCAB, "cpu")
+            pool.alloc([req])
+            pool.reset_history([req])
+            return pool
+
+        params = dict(
+            max_new_tokens=40,
+            min_new_tokens=8,
+            frequency_penalty=0.5,
+            presence_penalty=0.25,
+            repetition_penalty=1.3,
+        )
+        script = [1, 2, 1, 3, 1, 2, 4, 5]
+        for at in (1, 4, 7, 8):
+            with self.subTest(at=at):
+                req = request("r", sampling(**params))
+                req.output_ids.append(script[0])  # the prefill engine's token
+                pool = admit(req)
+                for token in script[1:at]:
+                    build_penalty_rows([req], pool).commit(torch.tensor([token]))
+                    req.output_ids.append(token)
+                want = build_penalty_rows([req], pool).logit_penalties()
+
+                a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+                body = migrate._payload(a.s, req, None, 0)
+                sp = SamplingParams(**body["sampling_params"])
+                sp.normalize(Tok())
+                resumed = request(
+                    "m1-r", sp, pd_migrate_resume_ids=body["pd_migrate_resume_ids"]
+                )
+                self.assertTrue(migrate.resume_in(b.s, resumed))
+                got = build_penalty_rows([resumed], admit(resumed)).logit_penalties()
+                for ours, theirs in zip(got, want):
+                    torch.testing.assert_close(ours, theirs)
+                self.assertEqual(bool(torch.isneginf(got[0][0, EOS])), at < 8)
+
     def test_what_cannot_continue_is_refused_at_intake(self):
         for more, text in (
             (dict(grammar=object()), "grammar"),
             (dict(return_logprob=True), "logprobs"),
             (dict(lora_id="x"), "LoRA"),
-            (dict(params=sampling(presence_penalty=1.0)), "penalty"),
             (dict(params=sampling(max_new_tokens=3)), "max_new_tokens"),
             (dict(input_embeds=[[0.0]]), "only token ids"),
             (dict(bidir_prefix_len=4), "only token ids"),
+            (dict(params=sampling(stop_regex=["x+"])), "stop regex"),
         ):
             with self.subTest(more=more):
                 b = Engine(30001, SCRIPT)
@@ -1356,6 +1523,5 @@ class EngineB(Case):
         self.assertEqual(req.cached_tokens, len(PROMPT))
 
 
-# What breaks, the text of migrate.py that is replaced, its replacement, and a test that has to notice.
 if __name__ == "__main__":
     unittest.main()

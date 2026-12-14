@@ -959,8 +959,9 @@ class Envs:
     # A decode engine hands its running requests to other decode engines on
     # POST /migrate_requests and takes such requests in. See disaggregation/migrate.py.
     SGLANG_PD_REQUEST_MIGRATION = EnvBool(False)
-    # The engines this one may hand requests to: hosts, host:port or networks
-    # (10.1.0.0/16), separated by commas. A command naming any other is refused.
+    # The engines this one may hand requests to, and the prefill engines a command
+    # may name for them: hosts, host:port or networks (10.1.0.0/16), separated by
+    # commas. A command naming any other is refused.
     SGLANG_PD_REQUEST_MIGRATION_TARGETS = EnvStr("")
     # The engine may hand requests to itself (a test with one decode engine).
     SGLANG_PD_REQUEST_MIGRATION_ALLOW_SELF = EnvBool(False)

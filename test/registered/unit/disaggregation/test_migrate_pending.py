@@ -363,7 +363,6 @@ class EngineA(Case):
             "unpublished": dict(entry=dict(awaiting_publish=True)),
             "held": dict(entry=dict(pending_metadata=(None, (), {}))),
             "grammar": dict(grammar=object()),
-            "penalty": dict(sp=dict(presence_penalty=1.0)),
             "early": dict(published=False, entry=dict(waiting_for_input=False)),
         }
         entries = [waiting(a, rid, **more) for rid, more in stays.items()]
@@ -570,6 +569,36 @@ class EngineA(Case):
             (queues(a), entry.kv_receiver.calls[:2]), (([], []), ["abort", "failure"])
         )  # it had left: as any relay that fails
 
+    def test_a_target_that_fails_before_its_first_token_is_passed_over(self):
+        """The request has left this engine by then (the target had answered for it), so the next target is asked,
+        as for a running request."""
+        want = tm.view(tm.alone(tm.sampling()))
+        a, b, c = Engine(30000, SCRIPT), Engine(30001, SCRIPT), Engine(30002, SCRIPT)
+        waiting(a, "r")
+
+        @contextlib.contextmanager
+        def answers_and_fails(url, payload, headers, idle):
+            target = url[: -len("/generate")]
+            tm.POSTS.append((target, payload))
+            if target != b.url:
+                yield tm.ENGINES[target].generate(payload)
+                return
+
+            def lines():
+                tm.wait(lambda: a.relays)  # the request has left A
+                raise ConnectionError("reset")
+                yield
+
+            yield lines()
+
+        enter_scope(self, mock.patch.object(migrate, "_stream", answers_and_fails))
+        self.assertEqual(
+            migrate.migrate_out(a.s, tm.command(b, c)).pending_migrated, ["r"]
+        )
+        finish_all(a)
+        self.assertEqual([target for target, _ in tm.POSTS], [b.url, c.url])
+        self.assertEqual(tm.view(a), want)
+
     def test_an_abort_reaches_a_request_that_was_handed_over_while_it_waited(self):
         for published in (True, False):
             with self.subTest(published=published):
@@ -701,6 +730,10 @@ class EngineB(Case):
             migrate.resume_in(b.s, handed_early) and migrate.resume_in(b.s, resumed)
         )
         self.assertEqual(commit(handed_early), [41])  # its first token
+        handed_early.output_ids.extend(SCRIPT[1:3])  # it decodes here, and is retracted
+        self.assertEqual(
+            commit(handed_early), [41, *SCRIPT[1:3]]
+        )  # as any rebootstrap: its ids are kept, the prefill engine's token dropped
         self.assertEqual(
             commit(resumed), SCRIPT[:3]
         )  # the last resumed token is replayed, the prefill engine's dropped
@@ -743,6 +776,10 @@ class EngineB(Case):
                 dict(min_new_tokens=4, sampling_seed=42, logit_bias={"7": 2.0}),
             ),
             (tm.request("m1-r", pd_migrate_resumed_len=0), dict(min_new_tokens=0)),
+            (
+                tm.request("m1-r", sp, pd_migrate_resumed_len=0, output_ids=[41, 2]),
+                {},
+            ),  # it has its first token by now: a retraction of it
             (
                 tm.request("m1-r", sp, pd_migrate_resumed_len=5),
                 {},
