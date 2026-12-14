@@ -30,6 +30,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -115,8 +116,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         """A control can drain the send slots before a prefill joins decode."""
         scheduler = self._new_scheduler()
         del scheduler._pp_microbatches_drained
-        req = _make_req(is_retracted=False, holds_kv=True)
-        req.owner_list = None
+        req = FakeReq(rid="prefill", is_retracted=False, kv=MagicMock(holds_kv=True))
         move([req], scheduler.prefill_launched_reqs)
         scheduler.mbs = [None, None]
         scheduler.running_mbs = [scheduler.running_batch, scheduler.running_batch]
