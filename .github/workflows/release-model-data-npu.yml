@@ -37,7 +37,7 @@ on:
         description: 'NPU image used by the enabled case. Defaults to the Ascend a3 image the multi-node PD case below needs.'
         required: false
         type: string
-        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B066'
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B068'
       use_image_sglang:
         description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out source."
         required: false
@@ -79,17 +79,15 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          # Temporarily run only the GLM-5.3-Flash-W8A8 1P1D 16p L2/L3 hit-rate
-          # case; re-enable the cases below afterwards. The pod overlays the
-          # checkout's sglang/benchmark (see run_npu_testcase.sh) because B066's
-          # bundled snapshot predates the server_traffic split and its
-          # meteorjson dependency.
+          # The pod overlays the checkout's sglang/benchmark (see
+          # run_npu_testcase.sh) because the image's bundled snapshot predates
+          # the server_traffic split and its meteorjson dependency.
           - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
             test_type: perf
             test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
-          # - name: test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake
-          #   test_type: perf
-          #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake.py
+          - name: test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake
+            test_type: perf
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_16p_mooncake.py
           # - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake
           #   test_type: perf
           #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake.py
@@ -99,12 +97,12 @@ jobs:
           # - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
           #   test_type: perf
           #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
-          # - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
-          #   test_type: perf
-          #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
-          # - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
-          #   test_type: perf
-          #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
+          - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
+            test_type: perf
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
+          - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
+            test_type: perf
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
@@ -117,7 +115,7 @@ jobs:
       # Release data is collected from the case's dumped metrics.
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
-      image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B066' }}
+      image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B068' }}
       # prefill_decode_deployment is intentionally omitted: each case declares
       # its 1P1D topology (1 prefill + 1 decode for the DSV4-Flash,
       # GLM-5.3-Flash, Kimi-K3 and Qwen3.5 cases, 2 prefill + 2 decode for the
