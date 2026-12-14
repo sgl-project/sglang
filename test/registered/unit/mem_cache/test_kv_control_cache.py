@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import test_mooncake_tenant_config as mooncake
 import torch
+from sglang.srt.managers.kv_control.contracts import PAGE_HASH_SCHEME
 from sglang.srt.managers.kv_control.service import KVControlService, ServiceConfig
 from sglang.srt.managers.kv_hints import KvHintAction, KvHintsEnvelope
 from sglang.srt.managers.scheduler_components import request_receiver
@@ -77,12 +78,53 @@ class TestKVControlCache(CustomTestCase):
     def submit(self, kind, tokens=TOKENS, *, caller="router", message=None, **changes):
         payload = {"pin": PIN, "prefetch": PREFETCH}[kind] | changes
         ids = list(tokens)
-        payload["target"] = {"kind": "tokens", "namespace": "ns", "token_ids": ids}
+        payload.setdefault(
+            "target", {"kind": "tokens", "namespace": "ns", "token_ids": ids}
+        )
         fields = {"action_id": "a", "action_version": "1.0", "payload": payload}
         actions = [KvHintAction(action_type=f"sglang.{kind}", **fields)]
         mid = message or str(next(self.ids))
         env = KvHintsEnvelope(protocol_version="0.1", message_id=mid, actions=actions)
         return self.control.submit(env, self.control.context(caller)).results[0]
+
+    def test_page_control_across_split_and_eviction(self):
+        store = self.link()
+        leaf = self.insert()
+        first, last = leaf.hash_value
+        caps = self.service.capabilities()["public_protocol"]
+        assert caps["page_hash_scheme"] == PAGE_HASH_SCHEME
+        compat = {k: v for k, v in caps["prefix"].items() if k != "token_material"}
+        compat.update(hash_scheme=PAGE_HASH_SCHEME, cache_salt=None)
+        target = {
+            "kind": "prefix",
+            "compatibility": compat,
+            "page_hashes": [first],
+            "start_token": 0,
+            "end_token": 2,
+        }
+        assert self.submit("pin", target=target).status == "completed"
+        assert self.control.executor.protected_tokens == 2
+        assert (
+            self.submit(
+                "pin", target=target | {"page_hashes": [last]}, claim_id="wrong"
+            ).status
+            == "missing"
+        )
+        assert self.cache.evict(EvictParams(num_tokens=64)).num_tokens_evicted == 2
+        assert last not in self.cache.tree_core.control_state.pages
+        target.update(page_hashes=[first, last], end_token=4)
+        ref = self.submit("prefetch", target=target, allow_partial=True).ref
+        self.control.executor._jobs[ref.operation_id].future.result(timeout=5)
+        self.service.progress()
+        assert store.prefetch_to_storage_memory.call_args.args[0][0].keys == [last]
+        assert (
+            self.control.registry.get(ref)
+            .public_result.hinted_scope[0]
+            .coverage.start_token
+            == 2
+        )
+        self.cache.reset()
+        assert not self.cache.tree_core.control_state.pages
 
     def test_reset_and_lease_deadline(self):
         assert UnifiedRadixCache(self.params).tree_core.control_state is None

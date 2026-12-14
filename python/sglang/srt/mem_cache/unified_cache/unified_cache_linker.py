@@ -1142,6 +1142,24 @@ class UnifiedCacheLinkerWrapper:
             page_size,
         )
 
+    def prefetch_pages(self, hashes, salt, salt_transform):
+        page = self.cache.page_size
+        state = self.cache.tree_core.control_state
+        salt = salt or None
+        if salt_transform is not None:
+            salt = salt_transform(salt)
+        pages = len(hashes)
+        while (
+            pages and state.match(hashes[pages - 1], pages * page, salt, page) is None
+        ):
+            pages -= 1
+        if pages == len(hashes):
+            return pages * page, None
+        tail = hashes[pages:]
+        return pages * page, self._submit_storage_hint(
+            ("hit", tail), self._run_storage_hit_hint, tail
+        )
+
     def prefetch_hit_to_storage_memory(
         self, rid: str, *, max_pages: int | None = None
     ) -> Future[list[int] | None] | None:

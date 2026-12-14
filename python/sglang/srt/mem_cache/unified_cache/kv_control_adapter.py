@@ -16,6 +16,7 @@ from sglang.srt.managers.kv_control.contracts import (
     ControlError,
     ExecutionUpdate,
     Location,
+    PrefixTarget,
     Status,
     TargetOutcome,
     TokenRange,
@@ -114,6 +115,7 @@ class UnifiedCacheExecutor:
         )
         return {
             "namespace": self.config.namespace,
+            "page_hashes": not reason,
             "pin_protections": (
                 ({"tier": "gpu", "condition": "eviction_exclusion"},)
                 if not reason and self.protection is not None
@@ -168,6 +170,19 @@ class UnifiedCacheExecutor:
             array("q", target.content.token_ids[:end]), cache_salt=compat.cache_salt
         )
 
+    def _match_hash(self, target):
+        self._check(target)
+        content = target.content
+        salt = content.compatibility.cache_salt or None
+        if self.cache_salt_transform is not None:
+            salt = self.cache_salt_transform(salt)
+        return self.control_state.match(
+            content.page_hashes[-1],
+            target.requested.end_token,
+            salt,
+            self.core.page_size,
+        )
+
     def _gpu_kv_capacity_tokens(self) -> int:
         allocator = self.cache.token_to_kv_pool_allocator
         return getattr(allocator, "size_full", allocator.size)
@@ -187,13 +202,22 @@ class UnifiedCacheExecutor:
             )
 
         def prepare():
-            key = self._prefix_key(scope)
-            matched, leaf, physical_end = self.core.match_full_device_prefix(key)
-            if matched != len(key):
-                raise ControlError("missing", "PIN prefix is not resident on the GPU")
+            matched = scope.requested.end_token
+            if isinstance(scope.content, PrefixTarget):
+                hit = self._match_hash(scope)
+                if hit is None:
+                    raise ControlError("missing", "PIN page is not resident on the GPU")
+                leaf, trim = hit
+            else:
+                key = self._prefix_key(scope)
+                found, leaf, physical_end = self.core.match_full_device_prefix(key)
+                if found != matched:
+                    raise ControlError(
+                        "missing", "PIN prefix is not resident on the GPU"
+                    )
+                trim = physical_end - matched
             additional = 0
             node = self.core.node_by_id(leaf)
-            trim = physical_end - matched
             while node is not self.core.root_node:
                 cd = node.component_data[BASE_COMPONENT_TYPE]
                 if not cd.pin_ref:
@@ -291,12 +315,17 @@ class UnifiedCacheExecutor:
 
     def start(self, work: ExecutionRequest) -> ExecutionUpdate:
         try:
-            key = self.prepare_shards(
-                lambda: self._prefix_key(
+
+            def prepare():
+                if isinstance(work.target.content, PrefixTarget):
+                    self._check(work.target)
+                    return work.target.content.page_hashes
+                return self._prefix_key(
                     work.target,
                     clip=work.target.allow_clip and work.payload.allow_partial,
                 )
-            )
+
+            key = self.prepare_shards(prepare)
         except ControlError as error:
             return ExecutionUpdate(
                 status=(
@@ -320,7 +349,14 @@ class UnifiedCacheExecutor:
                 status=Status.DEFERRED, quiescent=True, code="capacity"
             )
         try:
-            start, future = linker.prefetch_to_storage_memory(key)
+            if isinstance(key, tuple):
+                start, future = linker.prefetch_pages(
+                    key,
+                    work.target.content.compatibility.cache_salt,
+                    self.cache_salt_transform,
+                )
+            else:
+                start, future = linker.prefetch_to_storage_memory(key)
         except Exception as exc:
             start, future = 0, Future()
             future.set_exception(exc)

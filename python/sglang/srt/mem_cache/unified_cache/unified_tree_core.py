@@ -837,6 +837,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _unregister_node(self, node: UnifiedTreeNode) -> None:
         """Drop a tree node from the arena."""
+        if self.control_state is not None:
+            self.control_state.discard(node)
         self._node_arena.pop(node.id, None)
         if self.joint_lru is not None:
             self.joint_lru.drop_swa(node)
@@ -1693,6 +1695,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.hash_value, child.hash_value = split_node_hash_value(
             child.hash_value, split_len, self.page_size
         )
+        if self.control_state is not None:
+            self.control_state.index(new_node)
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
@@ -1760,8 +1764,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += self.components_by_type[
             BASE_COMPONENT_TYPE
         ].reclaimable_value_len(new_node)
-        if self.enable_storage or self.enable_external_cache_linker:
+        if (
+            self.enable_storage
+            or self.enable_external_cache_linker
+            or self.control_state is not None
+        ):
             new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
+        if self.control_state is not None:
+            self.control_state.index(new_node)
 
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(parent)
@@ -2877,6 +2887,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
+        if self.control_state is not None:
+            self.control_state.index(new_node)
         new_node.component_data[BASE_COMPONENT_TYPE].host_value = host_value.clone()
         node.children[child_key] = new_node
         self._update_evictable_leaf_sets(new_node)

@@ -20,6 +20,7 @@ class CacheControlState:
     def __init__(self, config: CacheControlConfig):
         self.config = config
         self.generation = 0
+        self.pages = {}
         self._binding: tuple[str, str] | None = None
         self._binding_generation = -1
 
@@ -39,6 +40,36 @@ class CacheControlState:
 
     def reset(self):
         self.generation += 1
+        self.pages.clear()
+
+    def index(self, node):
+        # A split moves only the prefix. Distances from the end of the
+        # remaining suffix stay valid, including for compressed radix nodes.
+        for offset, digest in enumerate(reversed(node.hash_value or ())):
+            self.pages[digest] = (node, offset)
+
+    def discard(self, node):
+        for digest in node.hash_value or ():
+            self.pages.pop(digest, None)
+
+    def match(self, digest, length, salt, page_size):
+        entry = self.pages.get(digest)
+        if entry is None:
+            return None
+        leaf, offset = entry
+        if leaf.key.cache_salt != salt or leaf.key.extra_key is not None:
+            return None
+        trim = offset * page_size
+        node = leaf
+        total = -trim
+        while node.parent is not None:
+            if node.evicted:
+                return None
+            total += len(node.key)
+            node = node.parent
+        if total == length:
+            return leaf.id, trim
+        return None
 
 
 def control_owner(params):
