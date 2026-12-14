@@ -40,6 +40,8 @@ import torch
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_candidates_v2,
+    topk_transform_kpool_ragged_v2,
+    topk_transform_kpool_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
@@ -990,6 +992,54 @@ def test_topk_v2_ties_by_index(path: str, seq: int, num_ties: int) -> None:
         expected = torch.sort(-scores[row], stable=True).indices[:k].sort().values
         actual = out[row].long().sort().values
         assert torch.equal(actual, expected), f"row {row}: tie order not stable"
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize(
+    "width,k", [(4096, 160), (16384, 512), (32768, 1025), (65536, 2048)]
+)
+@torch.inference_mode()
+def test_kpool_deterministic_order(ragged: bool, width: int, k: int) -> None:
+    """Resolve ties by logical group id, then expand in group order, not slot order."""
+    pool = 4
+    lengths = torch.tensor(
+        [0, k - 1, k + 1, width - 3, width - 7], device="cuda", dtype=torch.int32
+    )
+    starts = torch.zeros_like(lengths)
+    if ragged:
+        starts[2:] = torch.tensor([1, 2, 3], device="cuda", dtype=torch.int32)
+    tails = torch.arange(len(lengths), device="cuda", dtype=torch.int32) % pool
+    tokens = lengths * pool + tails
+    # Many ties at the cutoff, including an all-zero row beyond the tie buffer.
+    scores = (
+        torch.arange(width, device="cuda").remainder(7).float().repeat(len(lengths), 1)
+    )
+    scores[-1].zero_()
+    table = torch.arange(width * pool, device="cuda", dtype=torch.int32).flip(0)
+    pages = table.repeat(len(lengths), 1)
+    expected = torch.full(
+        (len(lengths), k * pool + pool - 1), -1, device="cuda", dtype=torch.int32
+    )
+    for i, (start, length, tail) in enumerate(
+        zip(starts.tolist(), lengths.tolist(), tails.tolist())
+    ):
+        row = scores[i, start : start + length]
+        groups = row.argsort(descending=True, stable=True)[:k].sort().values
+        ids = (groups[:, None] * pool + torch.arange(pool, device="cuda")).flatten()
+        ids = torch.cat([ids, length * pool + torch.arange(tail, device="cuda")])
+        expected[i, : len(ids)] = table[ids]
+
+    out = torch.empty_like(expected)
+    plan = _plan(lengths) if not ragged else None
+    for _ in range(2):
+        kwargs = dict(token_seq_lens=tokens, page_table=pages, deterministic=True)
+        if ragged:
+            topk_transform_kpool_ragged_v2(
+                scores.clone(), lengths, out, pool, row_starts=starts, **kwargs
+            )
+        else:
+            topk_transform_kpool_v2(scores.clone(), lengths, out, pool, plan, **kwargs)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
