@@ -147,8 +147,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights(self):
         model_path = self.config.path
-        # PEFT LoRA checkpoints store standard adapter_model.safetensors / .bin
-        # files, not Mistral's consolidated*.safetensors layout.
+        # PEFT adapters use standard adapter_model.* files, not Mistral consolidated*.safetensors.
         lora_load_config = self.load_config
         if lora_load_config.load_format == LoadFormat.MISTRAL:
             lora_load_config = dataclasses.replace(
@@ -294,8 +293,7 @@ class LoRAAdapter(nn.Module):
                 target_module.add("qkv_proj")
         if len(target_module) == 0:
             return
-        # Standalone q_proj models (e.g. Mistral Large 4 MLA without q_lora_rank)
-        # have no k_proj/v_proj to fuse into qkv_proj.
+        # Standalone q_proj models (e.g. Mistral Large 4 MLA) have no k_proj/v_proj to fuse.
         if target_module == {"q_proj"}:
             return
 
