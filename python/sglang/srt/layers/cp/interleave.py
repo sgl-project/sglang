@@ -132,6 +132,56 @@ def _use_interleave_rows(x) -> bool:
     return x.device.type != "cpu" and x.is_contiguous()
 
 
+def warmup_interleave_rows(model_config: Any, device: Any, cp_size: int) -> None:
+    """Pre-compile the distinct (WIDTH, dtype, to_rank_major) Triton specializations
+    of ``interleave_rows`` using tiny dummy tensors during model initialization.
+    """
+    if cp_size <= 1 or torch.device(device).type == "cpu":
+        return
+    strategy = get_cp_strategy()
+    if getattr(strategy, "kind", None) != ContextParallelStrategyKind.INTERLEAVE:
+        return
+
+    from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        get_dsa_mtp_topk_width,
+        is_deepseek_dsa,
+    )
+
+    hf_cfg = getattr(model_config, "hf_config", None)
+    text_cfg = getattr(model_config, "hf_text_config", None) or hf_cfg
+    dsa_cfg = hf_cfg if hf_cfg is not None else text_cfg
+    dtype = getattr(model_config, "dtype", torch.bfloat16)
+    specs: list[tuple[int, torch.dtype, bool]] = []
+
+    hidden_size = getattr(model_config, "hidden_size", None)
+    if hidden_size:
+        specs.append((int(hidden_size), dtype, False))
+        specs.append((int(hidden_size), dtype, True))
+
+    if text_cfg is not None:
+        kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
+        qk_rope_head_dim = getattr(text_cfg, "qk_rope_head_dim", 0) or 0
+        if kv_lora_rank:
+            specs.append((int(kv_lora_rank) + int(qk_rope_head_dim), dtype, False))
+        if dsa_cfg is not None and is_deepseek_dsa(dsa_cfg):
+            index_head_dim = getattr(text_cfg, "index_head_dim", None)
+            if index_head_dim and get_dsa_index_kpool(dsa_cfg) > 1:
+                specs.append((2 * int(index_head_dim), dtype, False))
+            if getattr(text_cfg, "index_topk", None):
+                specs.append((int(get_dsa_mtp_topk_width(dsa_cfg)), torch.int32, False))
+
+    seen = set()
+    for width, spec_dtype, to_rank_major in specs:
+        key = (width, spec_dtype, to_rank_major)
+        if width <= 0 or key in seen:
+            continue
+        seen.add(key)
+        dummy = torch.empty((cp_size, width), dtype=spec_dtype, device=device)
+        interleave_rows(dummy, cp_size, cp_size, to_rank_major=to_rank_major)
+
+
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
     """Restore interleave order after linear attention and before CP attention.
 

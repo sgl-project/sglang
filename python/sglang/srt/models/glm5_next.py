@@ -602,6 +602,7 @@ class Glm5NextLinearAttention(nn.Module):
             return True
         if quant_config.get_name() not in {
             "fp8",
+            "modelslim",
             "mxfp8",
             "modelopt_fp8",
             "modelopt_fp4",
@@ -1108,17 +1109,26 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_dim = hc_mult * config.hidden_size
 
             # Keep mHC params directly on the decoder layer so their names match
-            # the checkpoint verbatim.
-            self.hc_attn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
-            self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+            # the checkpoint verbatim. Mark inference-only so CANN mHC adapters do
+            # not take their autograd path (which saves extra intermediate outputs).
+            self.hc_attn_base = nn.Parameter(
+                torch.empty(mix_hc, dtype=torch.float32), requires_grad=False
+            )
+            self.hc_attn_scale = nn.Parameter(
+                torch.empty(3, dtype=torch.float32), requires_grad=False
+            )
             self.hc_attn_fn = nn.Parameter(
-                torch.empty(mix_hc, hc_dim, dtype=torch.float32)
+                torch.empty(mix_hc, hc_dim, dtype=torch.float32), requires_grad=False
             )
 
-            self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
-            self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+            self.hc_ffn_base = nn.Parameter(
+                torch.empty(mix_hc, dtype=torch.float32), requires_grad=False
+            )
+            self.hc_ffn_scale = nn.Parameter(
+                torch.empty(3, dtype=torch.float32), requires_grad=False
+            )
             self.hc_ffn_fn = nn.Parameter(
-                torch.empty(mix_hc, hc_dim, dtype=torch.float32)
+                torch.empty(mix_hc, hc_dim, dtype=torch.float32), requires_grad=False
             )
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1

@@ -423,6 +423,105 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                         "fp8", {"weight_block_size": [128, 128]}, where=where
                     )
 
+    @torch.no_grad()
+    def test_modelslim_fuses_unquantized_kda_projections(self):
+        from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+
+        desc = {
+            f"model.language_model.layers.0.self_attn.{name}.weight": "FLOAT"
+            for name in (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "b_proj",
+                "forget_gate.f_a_proj",
+                "forget_gate.f_b_proj",
+                "g_a_proj",
+                "g_b_proj",
+                "o_proj",
+            )
+        }
+        quant = ModelSlimConfig(desc)
+        mapper = glm5_next.Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        # Mirror NPU mapping variant where .forget_gate. is stripped.
+        with patch("sglang.srt.models.glm5_next.is_npu", return_value=True):
+            from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+            npu_mapper = WeightsMapper(
+                orig_to_new_substr={
+                    "model.visual": "visual",
+                    ".forget_gate.": ".",
+                    ".attn_hc.": ".hc_attn_",
+                    ".ffn_hc.": ".hc_ffn_",
+                },
+                orig_to_new_prefix={"model.language_model.": "model."},
+                orig_to_new_suffix={".attn.qkv": ".attn.qkv_proj"},
+            )
+            quant.apply_weight_name_mapper(npu_mapper)
+            quant.update_packed_modules_mapping(
+                glm5_next.Glm5NextForConditionalGeneration.packed_modules_mapping
+            )
+        del mapper
+
+        with get_parallel().override(
+            tp_size=1,
+            tp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            moe_tp_size=1,
+        ):
+            attention = glm5_next.Glm5NextLinearAttention(
+                layer_idx=0,
+                hidden_size=16,
+                config=SimpleNamespace(
+                    linear_attn_config={
+                        "head_dim": 8,
+                        "num_heads": 4,
+                        "short_conv_kernel_size": 4,
+                    }
+                ),
+                quant_config=quant,
+                prefix=PREFIX,
+            )
+        self.assertTrue(attention.do_fuse_qkvbfg)
+        self.assertFalse(attention.fuse_bfg)
+
+        # Quantized q/k/v disables do_fuse_qkvbfg but still allows fuse_bfg.
+        desc_qkv_quant = dict(desc)
+        for name in ("q_proj", "k_proj", "v_proj"):
+            desc_qkv_quant[f"model.language_model.layers.0.self_attn.{name}.weight"] = (
+                "W8A8_DYNAMIC"
+            )
+        quant2 = ModelSlimConfig(desc_qkv_quant)
+        quant2.apply_weight_name_mapper(npu_mapper)
+        quant2.update_packed_modules_mapping(
+            glm5_next.Glm5NextForConditionalGeneration.packed_modules_mapping
+        )
+        with patch.object(
+            quant2,
+            "is_linear_unquantized",
+            side_effect=lambda p: (
+                not any(
+                    p.endswith(s)
+                    for s in (".q_proj", ".k_proj", ".v_proj", ".qkv_proj")
+                )
+            ),
+        ):
+            self.assertFalse(
+                glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                    quant2, PREFIX, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+                )
+            )
+            self.assertTrue(
+                glm5_next.Glm5NextLinearAttention._can_fuse_proj(
+                    quant2, PREFIX, "fused_bfg_a_proj", "fused_fg_b_proj"
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

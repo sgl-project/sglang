@@ -501,6 +501,60 @@ class TestMegaMoEStateContract(CustomTestCase):
         )
         self.assertFalse(out.forward_state.valid_topk_ids)
 
+    def test_fused_op_dp_rows_sliced_by_attn_tp(self):
+        d = _dispatcher(
+            ep_size=16,
+            _fused_prefill_capacity=2560,
+            _fused_buffer_capacity=2560,
+        )
+        d.moe_ascend_ops_config = AscendOpsConfig(prefill="fused_op")
+        hs = torch.zeros(2162, _HIDDEN)
+        ids = torch.zeros(2162, 2, dtype=torch.int32)
+        weights = torch.ones(2162, 2)
+        with (
+            patch.object(disp, "is_dp_attention_enabled", return_value=True),
+            patch.object(
+                disp,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=8),
+            ),
+            get_forward().scoped(moe_input_attn_tp_sliced=True),
+        ):
+            with patch.object(
+                disp, "get_dp_global_num_tokens", return_value=[17296, 1]
+            ):
+                out = d._dispatch_fused_op(hs, weights, ids, is_prefill=True)
+            self.assertEqual(out.hidden_states.shape[0], 2162)
+
+            with (
+                patch.object(disp, "get_dp_global_num_tokens", return_value=[20481, 1]),
+                self.assertRaisesRegex(ValueError, "2561"),
+            ):
+                d._dispatch_fused_op(hs, weights, ids, is_prefill=True)
+
+    def test_fused_op_dp_rows_not_sliced_checks_full_dp_count(self):
+        d = _dispatcher(
+            ep_size=16,
+            _fused_prefill_capacity=2560,
+            _fused_buffer_capacity=2560,
+        )
+        d.moe_ascend_ops_config = AscendOpsConfig(prefill="fused_op")
+        hs = torch.zeros(2560, _HIDDEN)
+        ids = torch.zeros(2560, 2, dtype=torch.int32)
+        weights = torch.ones(2560, 2)
+        with (
+            patch.object(disp, "is_dp_attention_enabled", return_value=True),
+            patch.object(disp, "get_dp_global_num_tokens", return_value=[2561, 1]),
+            patch.object(
+                disp,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=8),
+            ),
+            get_forward().scoped(moe_input_attn_tp_sliced=False),
+            self.assertRaisesRegex(ValueError, "2561"),
+        ):
+            d._dispatch_fused_op(hs, weights, ids, is_prefill=True)
+
 
 class _OpRecorder(TorchDispatchMode):
     def __init__(self):

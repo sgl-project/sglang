@@ -309,16 +309,21 @@ class AscendOpsDispatcher(BaseDispatcher):
         capacity = (
             self._fused_prefill_capacity if is_prefill else self._fused_decode_capacity
         )
+        forward = get_forward()
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
-        max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        max_dp_rows = max(dp_rows or (), default=0)
+        if max_dp_rows and forward.moe_input_attn_tp_sliced:
+            attn_tp_size = get_parallel().attn_tp_size
+            if attn_tp_size > 1:
+                max_dp_rows = (max_dp_rows + attn_tp_size - 1) // attn_tp_size
+        max_rows = max(num_tokens, max_dp_rows)
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
-        forward = get_forward()
         valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
         if valid_topk_ids:
             forward.set("npu_moe_valid_topk_ids", False)

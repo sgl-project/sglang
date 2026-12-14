@@ -399,6 +399,65 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         )
         self.assertTrue(torch.equal(self.batch.input_ids, self.original))
 
+    def test_warmup_interleave_rows_skips_cpu_and_warms_cp_specs(self):
+        from sglang.srt.layers.cp.interleave import warmup_interleave_rows
+
+        hf_cfg = NS(
+            model_type="glm5_next_text",
+            kv_lora_rank=512,
+            qk_rope_head_dim=0,
+            index_head_dim=128,
+            index_n_heads=32,
+            index_topk=2048,
+            index_kpool=4,
+            q_lora_rank=1536,
+        )
+        model_cfg = NS(
+            hidden_size=4096,
+            dtype=torch.bfloat16,
+            hf_config=NS(
+                architectures=["Glm5NextForConditionalGeneration"],
+                text_config=hf_cfg,
+            ),
+            hf_text_config=hf_cfg,
+        )
+        with patch(
+            "sglang.kernels.ops.memory.interleave_rows.interleave_rows"
+        ) as mock_fn:
+            warmup_interleave_rows(model_cfg, torch.device("cpu"), 16)
+            warmup_interleave_rows(model_cfg, torch.device("cuda", 0), 1)
+            mock_fn.assert_not_called()
+
+            with (
+                cp_context(16, 0) as (strategy, _),
+                patch(CP + ".interleave.get_cp_strategy", return_value=strategy),
+                patch(
+                    "torch.empty", side_effect=lambda shape, **kw: NS(shape=shape, **kw)
+                ),
+            ):
+                warmup_interleave_rows(model_cfg, torch.device("cuda", 0), 16)
+
+        calls = [
+            (
+                call.args[0].shape,
+                call.args[0].dtype,
+                call.args[1],
+                call.args[2],
+                call.kwargs.get("to_rank_major", False),
+            )
+            for call in mock_fn.call_args_list
+        ]
+        self.assertEqual(
+            calls,
+            [
+                ((16, 4096), torch.bfloat16, 16, 16, False),
+                ((16, 4096), torch.bfloat16, 16, 16, True),
+                ((16, 512), torch.bfloat16, 16, 16, False),
+                ((16, 256), torch.bfloat16, 16, 16, False),
+                ((16, 2051), torch.int32, 16, 16, False),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

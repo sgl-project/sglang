@@ -869,6 +869,7 @@ class ModelRunner:
             )
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
+        self.maybe_warmup_cp_interleave()
 
         self.maybe_init_dwdp()
 
@@ -1566,6 +1567,15 @@ class ModelRunner:
         from sglang.srt.layers.quantization.unquant import warmup_bf16_gemms
 
         warmup_bf16_gemms(self.model, max_m)
+
+    def maybe_warmup_cp_interleave(self):
+        """Pre-compile CP interleave Triton kernels during startup instead of first prefill."""
+        cp_size = get_parallel().attn_cp_size
+        if cp_size <= 1:
+            return
+        from sglang.srt.layers.cp.interleave import warmup_interleave_rows
+
+        warmup_interleave_rows(self.model_config, self.device, cp_size)
 
     def load_model(self):
         tic_total = time.perf_counter()
