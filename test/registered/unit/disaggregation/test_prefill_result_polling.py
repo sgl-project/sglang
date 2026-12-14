@@ -1635,6 +1635,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             move_bootstrapped=lambda dst, polls=None: [],
             finalize_bootstrap=self.finalize_bootstrap,
             kv_manager=self.kv_manager,
+            readiness_pacer=None,
         )
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None

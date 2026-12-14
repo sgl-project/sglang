@@ -2218,6 +2218,7 @@ class TestDecodeReadinessWiring(CustomTestCase):
         s.running_mbs = [SimpleNamespace(batch_is_full=False)]
         s.last_mbs = [None]
         s.mbs = [None]
+        s.launch_event = None
         s._pp_ingest_requests = Mock(return_value=[])
         s.process_bootstrapped_queue = Mock()
         s.process_pending_chunked_abort = Mock()
