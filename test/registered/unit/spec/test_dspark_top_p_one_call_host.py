@@ -1,0 +1,153 @@
+"""Host side of the DSpark one-call top-p accept: the kernel's scratch buffer, the
+NVIDIA gate and the switches read once. No kernel runs: the JIT module is a stub."""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.kernels.ops.speculative.dspark import dspark_accept, top_p_probs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+BYTES_PER_ROW = 1000
+
+
+class _StubModule:
+    def __init__(self):
+        self.workspaces = []
+
+    @staticmethod
+    def workspace_bytes(rows, vocab):
+        return rows * BYTES_PER_ROW
+
+    def run(self, logits, temperatures, top_ps, probs, workspace, *args):
+        self.workspaces.append(workspace)
+
+
+class TestWorkspace(CustomTestCase):
+    def setUp(self):
+        top_p_probs._WORKSPACES.clear()
+        self.addCleanup(top_p_probs._WORKSPACES.clear)
+        self.module = _StubModule()
+        patcher = mock.patch.object(
+            top_p_probs, "_jit_module", return_value=self.module
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _call(self, rows):
+        top_p_probs.top_p_probs(
+            logits=torch.zeros(rows, 4),
+            temperatures=torch.ones(1, 1),
+            top_ps=torch.full((1,), 0.9),
+            rows_per_request=rows,
+        )
+        self.assertEqual(len(top_p_probs._WORKSPACES), 1)
+        workspace = self.module.workspaces[-1]
+        self.assertIs(top_p_probs._WORKSPACES[torch.device("cpu")], workspace)
+        self.assertGreaterEqual(workspace.numel(), rows * BYTES_PER_ROW)
+        return workspace
+
+    def test_one_buffer_per_device_grows_and_is_reused(self):
+        first = self._call(1)
+        self.assertEqual(first.numel(), BYTES_PER_ROW)
+        grown = self._call(48)
+        self.assertEqual(grown.numel(), 48 * BYTES_PER_ROW)
+        # A smaller batch reuses the grown buffer as it is.
+        self.assertIs(self._call(8), grown)
+        self.assertIs(self._call(48), grown)
+
+    def test_growth_at_least_doubles(self):
+        self._call(10)
+        # 11 rows would fit in 11 000 bytes; the buffer doubles to 20 000 instead.
+        self.assertEqual(self._call(11).numel(), 20 * BYTES_PER_ROW)
+        # Rows 12..20 fit without another allocation.
+        grown = self.module.workspaces[-1]
+        for rows in range(12, 21):
+            self.assertIs(self._call(rows), grown)
+
+
+class TestCanTopPProbs(CustomTestCase):
+    @staticmethod
+    def _logits(**overrides):
+        fields = dict(is_cuda=True, dtype=torch.float32, ndim=2, stride=lambda d: 1)
+        fields.update(overrides)
+        return SimpleNamespace(**fields)
+
+    def test_needs_the_nvidia_platform(self):
+        with mock.patch.object(top_p_probs, "is_cuda", return_value=True):
+            self.assertTrue(top_p_probs.can_top_p_probs(self._logits()))
+        # ROCm: the tensor reports is_cuda, the platform is not NVIDIA.
+        with mock.patch.object(top_p_probs, "is_cuda", return_value=False):
+            self.assertFalse(top_p_probs.can_top_p_probs(self._logits()))
+
+    def test_other_logits(self):
+        with mock.patch.object(top_p_probs, "is_cuda", return_value=True):
+            for bad in (
+                dict(is_cuda=False),
+                dict(dtype=torch.bfloat16),
+                dict(ndim=3),
+                dict(stride=lambda d: 2),
+            ):
+                self.assertFalse(top_p_probs.can_top_p_probs(self._logits(**bad)), bad)
+
+
+class TestSwitchesReadOnce(CustomTestCase):
+    def setUp(self):
+        for helper in (
+            dspark_accept._top_p_fused_softmax,
+            dspark_accept._top_p_one_call,
+        ):
+            helper.cache_clear()
+            self.addCleanup(helper.cache_clear)
+
+    def _envs(self, *, fused, one_call):
+        return SimpleNamespace(
+            SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX=SimpleNamespace(
+                get=mock.Mock(return_value=fused)
+            ),
+            SGLANG_DSPARK_TOP_P_ONE_CALL=SimpleNamespace(
+                get=mock.Mock(return_value=one_call)
+            ),
+        )
+
+    def test_each_switch_is_read_once(self):
+        envs = self._envs(fused=True, one_call=True)
+        with (
+            mock.patch.object(dspark_accept, "envs", envs),
+            mock.patch.object(dspark_accept, "is_cuda", return_value=True),
+        ):
+            for _ in range(5):
+                self.assertTrue(dspark_accept._top_p_fused_softmax())
+                self.assertTrue(dspark_accept._top_p_one_call())
+        envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get.assert_called_once_with()
+        envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get.assert_called_once_with()
+
+    def test_off_is_read_once(self):
+        envs = self._envs(fused=False, one_call=False)
+        with mock.patch.object(dspark_accept, "envs", envs):
+            for _ in range(5):
+                self.assertFalse(dspark_accept._top_p_fused_softmax())
+                self.assertFalse(dspark_accept._top_p_one_call())
+        envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get.assert_called_once_with()
+        envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get.assert_called_once_with()
+
+    def test_one_call_is_off_away_from_nvidia(self):
+        envs = self._envs(fused=False, one_call=True)
+        with (
+            mock.patch.object(dspark_accept, "envs", envs),
+            mock.patch.object(dspark_accept, "is_cuda", return_value=False) as nv,
+            self.assertLogs(dspark_accept.logger, "WARNING") as logs,
+        ):
+            for _ in range(3):
+                self.assertFalse(dspark_accept._top_p_one_call())
+        nv.assert_called_once_with()
+        self.assertEqual(len(logs.records), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

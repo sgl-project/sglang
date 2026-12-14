@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from functools import partial
+import logging
+import time
+from functools import cache, partial
 from typing import Optional
 
 import msgspec
@@ -20,6 +22,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils.device import is_cuda
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -112,6 +115,59 @@ class AcceptSampling:
         )
 
 
+logger = logging.getLogger(__name__)
+
+
+# Both switches are read once per process (the first truncating verify step) and the
+# answer kept: the verify path does not look them up again.
+@cache
+def _top_p_fused_softmax() -> bool:
+    """SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX: the top-p accept's temperature softmax on
+    the tie-preserving row kernel instead of torch's softmax."""
+    if not envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get():
+        return False
+    logger.info(
+        "DSpark top-p accept: temperature softmax on the tie-preserving row "
+        "kernel (SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX=1)."
+    )
+    return True
+
+
+@cache
+def _top_p_one_call() -> bool:
+    """SGLANG_DSPARK_TOP_P_ONE_CALL: the top-p accept's softmax, threshold and renorm
+    as one kernel call. NVIDIA only: elsewhere the switch reads as off."""
+    if not envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get():
+        return False
+    if not is_cuda():
+        logger.warning(
+            "DSpark top-p accept: SGLANG_DSPARK_TOP_P_ONE_CALL=1 needs an NVIDIA GPU; "
+            "using the separate softmax and renorm."
+        )
+        return False
+    logger.info(
+        "DSpark top-p accept: softmax, threshold and renorm in one kernel call "
+        "(SGLANG_DSPARK_TOP_P_ONE_CALL=1)."
+    )
+    return True
+
+
+def prewarm_top_p_accept() -> None:
+    """At startup: build or load the kernel module the top-p accept would otherwise
+    build at its first step. Nothing to do unless the one-call accept is on (the
+    SGLANG_DSPARK_TOP_P_ONE_CALL switch, on NVIDIA)."""
+    if not _top_p_one_call():
+        return
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
+
+    tic = time.perf_counter()
+    prewarm_top_p_probs()
+    logger.info(
+        "DSpark top-p accept: one-call kernel module ready in %.1f s.",
+        time.perf_counter() - tic,
+    )
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -188,6 +244,8 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            fused_softmax=_top_p_fused_softmax(),
+            one_call_top_p=_top_p_one_call(),
         )
     (
         retrieve_index,
