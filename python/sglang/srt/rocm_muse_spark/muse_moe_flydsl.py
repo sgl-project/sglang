@@ -112,6 +112,8 @@ def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
         cfg["BLOCK_M"] = 32 if mxfp4 and M <= 1024 else (128 if use_wide_bf16_m else 64)
         cfg["FLYDSL_K_UNROLL"] = (2 if M >= 4096 else 4) if mxfp4 else 1
         if use_wide_bf16_m:
+            # Prefill widths: the wider N tile halves the workgroups that re-read each row block; same output bits.
+            cfg["BLOCK_N"] = 256
             # Halves the intermediate re-reads of the down projection: 9-11% at 4k-16k prefill rows on MI355X EP4,
             # bitwise equal. With the 64-row tile (640..2047 rows) it measured 1-10% slower.
             cfg["GEMM2_BLOCK_N"] = 256
@@ -141,6 +143,16 @@ def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
             # climbs. Halving the re-reads is worth 5-9% from M=256 up; below
             # M=64 the narrower weight stream matters more and this loses.
             cfg["GEMM2_BLOCK_N"] = 256
+    if not mxfp4 and E == 64 and 128 < M <= 512:
+        # Verify batches of 17..64 requests at EP4 (64 local experts): an expert draws a handful of rows, so the
+        # launch is weight streaming like the 33..64-row one, not the prefill tile M * topk > 1024 selects. K is
+        # summed in the same order, so the output is bit-identical.
+        cfg.update(
+            BLOCK_M=32,
+            BLOCK_N=64,
+            GEMM1_FLYDSL_K_UNROLL=2,
+            GEMM2_FLYDSL_K_UNROLL=4,
+        )
     return cfg
 
 
