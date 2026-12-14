@@ -1490,7 +1490,7 @@ export const config = {
         "--tp-size 16",
         "--ep-size 16",
         "--pp-size 4",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--mem-fraction-static 0.72",
         "--chunked-prefill-size 8192",
