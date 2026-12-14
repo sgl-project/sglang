@@ -706,7 +706,7 @@ class TestDSparkWritesItsRing(CustomTestCase):
             raise _DraftForwardReached
 
         proposer = DraftBlockProposer.__new__(DraftBlockProposer)
-        proposer.draft_model = SimpleNamespace(owns_block_embedding=False)
+        proposer.draft_model = SimpleNamespace()
         proposer.draft_model_runner = SimpleNamespace(
             device=torch.device("cpu"),
             attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),

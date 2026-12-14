@@ -81,7 +81,6 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     idle_ragged_layout,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AsyncContextProjOverlap,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
@@ -530,20 +529,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
-            async_ctx_proj = None
-            if (
-                self._enable_ring_static_epilogue
-                and hasattr(self.model_runner.model, "logits_processor")
-            ):
-                async_ctx_proj = AsyncContextProjOverlap(
-                    max_bs=max_bs,
-                    stride=self.verify_num_draft_tokens,
-                    device=self.device,
-                    draft_model=self.draft_model,
-                )
-                self.model_runner.model.logits_processor.register_forward_pre_hook(
-                    async_ctx_proj.logits_pre_hook, with_kwargs=True
-                )
             self._verify_epilogue = DsparkVerifyEpilogue(
                 max_bs=max_bs,
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -551,7 +536,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
-                async_ctx_proj=async_ctx_proj,
                 post_fold=(
                     static_epilogue_supported
                     and (
@@ -1415,7 +1399,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     commit_lens=accept.accept_lens,
                     bs=bs,
                     run_compact=run_compact,
-                    can_run_cuda_graph=can_run_cuda_graph,
                 )
         logits_output.hidden_states = None
 

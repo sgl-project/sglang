@@ -55,7 +55,6 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 # Quantized weight copies per owning module: (key, q, scale).
-_fp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _mxfp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -65,18 +64,15 @@ def _weight_cache_key(weight: torch.Tensor) -> tuple:
     return weight.data_ptr(), weight.shape, weight._version
 
 
-def _fp8_weight_matmul(
-    hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
-) -> torch.Tensor:
+def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
-    key = _weight_cache_key(weight)
-    cache = _fp8_weight_cache.get(owner)
-    if cache is None or cache[0] != key:
+    weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+    w_fp8 = getattr(lm_head, "_fp8_weight_cache", None)
+    w_scale = getattr(lm_head, "_fp8_wscale_cache", None)
+    if w_fp8 is None or w_fp8.shape != weight.shape:
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
-        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
-            _fp8_weight_cache[owner] = (key, w_fp8, w_scale)
-    else:
-        _, w_fp8, w_scale = cache
+        lm_head._fp8_weight_cache = w_fp8
+        lm_head._fp8_wscale_cache = w_scale
     h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
     # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
     # scale_b per-col [1,N]. Output cast back to hidden dtype.
@@ -87,10 +83,6 @@ def _fp8_weight_matmul(
         scale_b=w_scale.t(),
         out_dtype=hidden.dtype,
     )
-
-
-def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    return _fp8_weight_matmul(hidden, lm_head.weight, lm_head)
 
 
 def _mxfp8_weight_matmul(
@@ -267,7 +259,7 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
-    # "fp8" / "mxfp8" quantizes the markov_w2 bias projection; None keeps it as is.
+    # "mxfp8" quantizes the markov_w2 bias projection; None keeps it as is.
     bias_quant_dtype: Optional[str] = None
 
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
@@ -329,24 +321,15 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         )
         dtype = self.bias_quant_dtype
         if (
-            dtype is not None
+            dtype == "mxfp8"
             and latent_states.is_cuda
             and weight.is_floating_point()
             and latent_states.ndim == 2
             and latent_states.shape[0] > 0
+            and weight.shape[-1] % 32 == 0
+            and weight.shape[0] % 128 == 0
         ):
-            if (
-                dtype == "fp8"
-                and weight.shape[-1] % 16 == 0
-                and weight.shape[0] % 16 == 0
-            ):
-                return _fp8_weight_matmul(latent_states, weight, self.markov_w2)
-            if (
-                dtype == "mxfp8"
-                and weight.shape[-1] % 32 == 0
-                and weight.shape[0] % 128 == 0
-            ):
-                return _mxfp8_weight_matmul(latent_states, weight, self.markov_w2)
+            return _mxfp8_weight_matmul(latent_states, weight, self.markov_w2)
         if self._w2_rows is None:
             return self.markov_w2(latent_states)
         return F.linear(latent_states, weight)
@@ -633,8 +616,6 @@ class DSparkDraftMixin:
     # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
     quantize_markov_bias = False
     rnn_head_cls: type[RNNHead] = RNNHead
-    # forward embeds the draft block itself, so the proposer passes no input embeds.
-    owns_block_embedding = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

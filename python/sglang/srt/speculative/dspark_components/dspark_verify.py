@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import logging
 from typing import Optional
 
@@ -385,7 +384,6 @@ class TargetVerifyExecutor:
         commit_lens: torch.Tensor,
         bs: int,
         run_compact: bool,
-        can_run_cuda_graph: bool = False,
     ) -> None:
         assert self.kv_injector is not None, "commit_hidden needs a kv_injector"
         if run_compact:
@@ -416,15 +414,6 @@ class TargetVerifyExecutor:
         cache_loc = verify_window.draft_ring_locs
         if cache_loc is None:
             cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
-        precomputed_latent_pe = None
-        if (
-            can_run_cuda_graph
-            and self.verify_epilogue is not None
-            and self.verify_epilogue.async_ctx_proj is not None
-        ):
-            precomputed_latent_pe = self.verify_epilogue.async_ctx_proj.read_buf(
-                bs * self.verify_num_draft_tokens
-            )
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -434,7 +423,6 @@ class TargetVerifyExecutor:
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
             batch=batch,
-            precomputed_latent_pe=precomputed_latent_pe,
         )
 
     def _run_ragged(
@@ -578,87 +566,6 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
-class AsyncContextProjOverlap:
-    """Overlaps MLA draft context projection (project_target_hidden + stacked kv_a)
-    with the target LM head inside static verify CUDA graphs."""
-
-    def __init__(
-        self,
-        *,
-        max_bs: int,
-        stride: int,
-        device,
-        draft_model,
-    ) -> None:
-        from sglang.srt.layers.logits_processor import LogitsProcessor
-
-        self._max_rows = max_bs * stride
-        self._device = device
-        self._draft_model = draft_model
-        # Allocated before any capture, whatever the warmup forwards carried.
-        stacked_w = draft_model._stacked_kv_a_weight
-        self._buf: Optional[torch.Tensor] = (
-            None
-            if stacked_w is None
-            else stacked_w.new_zeros((self._max_rows, stacked_w.shape[0]))
-        )
-        # Set once a captured projection writes _buf; until then readers get None.
-        self._buf_written = False
-        self._proj_stream: Optional[torch.cuda.Stream] = None
-        self._proj_done: Optional[torch.cuda.Event] = None
-        self._unjoined = False
-        # Positions of LogitsProcessor.forward's args, read from its signature.
-        params = list(inspect.signature(LogitsProcessor.forward).parameters)[1:]
-        self._metadata_pos = params.index("logits_metadata")
-        self._aux_pos = params.index("aux_hidden_states")
-
-    def logits_pre_hook(self, module, args, kwargs) -> None:
-        from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-
-        metadata = (
-            args[self._metadata_pos]
-            if len(args) > self._metadata_pos
-            else kwargs.get("logits_metadata")
-        )
-        aux = (
-            args[self._aux_pos]
-            if len(args) > self._aux_pos
-            else kwargs.get("aux_hidden_states")
-        )
-        # No stacked kv_a weight (no _buf): nothing to project, so do not fork.
-        if (
-            aux is None
-            or self._buf is None
-            or not metadata.forward_mode.is_target_verify()
-            or not get_is_capture_mode()
-        ):
-            return
-        if self._proj_stream is None:
-            self._proj_stream = torch.cuda.Stream(device=self._device)
-            self._proj_done = torch.cuda.Event()
-        self._proj_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._proj_stream), torch.inference_mode():
-            latent_pe = self._draft_model.project_context_latent_pe(
-                pack_aux_hidden_states(aux)
-            )
-            n = latent_pe.shape[0]
-            self._buf[:n].copy_(latent_pe)
-            self._proj_done.record()
-        self._buf_written = True
-        self._unjoined = True
-
-    def join(self, n: int) -> Optional[torch.Tensor]:
-        if not self._unjoined:
-            return None
-        torch.cuda.current_stream().wait_event(self._proj_done)
-        self._unjoined = False
-        return self.read_buf(n)
-
-    def read_buf(self, n: int) -> Optional[torch.Tensor]:
-        return self._buf[:n] if self._buf_written else None
-
-
 class DsparkVerifyEpilogue:
     def __init__(
         self,
@@ -670,7 +577,6 @@ class DsparkVerifyEpilogue:
         commit_ctx: Optional[CommitInjectCtx] = None,
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
-        async_ctx_proj: Optional[AsyncContextProjOverlap] = None,
         post_fold: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
@@ -678,7 +584,6 @@ class DsparkVerifyEpilogue:
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
         self.future_relay: Optional[FutureRelayBuffers] = None
-        self.async_ctx_proj = async_ctx_proj
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
         # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
@@ -809,9 +714,6 @@ class DsparkVerifyEpilogue:
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
-        precomputed_latent_pe = None
-        if self.async_ctx_proj is not None:
-            precomputed_latent_pe = self.async_ctx_proj.join(bs * self.stride)
         if not self.folds_static_commit:
             return
         gated_commit_lens = (
@@ -849,7 +751,6 @@ class DsparkVerifyEpilogue:
             positions=forward_batch.positions,
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
-            precomputed_latent_pe=precomputed_latent_pe,
         )
 
     def engram_history(self) -> Optional[torch.Tensor]:

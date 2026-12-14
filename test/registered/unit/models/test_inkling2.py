@@ -451,35 +451,6 @@ def test_mtp_masks_padding_after_softcap(softcap):
     assert torch.isfinite(logits[:, :6]).all()
 
 
-def test_mtp_verify_commit_hidden_forwards_can_run_cuda_graph(monkeypatch):
-    """DSparkWorkerV2 passes can_run_cuda_graph to every verify executor's commit_hidden;
-    the MTP override must accept it and hand it to the base commit."""
-    from unittest.mock import Mock
-
-    from sglang.srt.speculative.dspark_components.dspark_verify import (
-        TargetVerifyExecutor,
-    )
-    from sglang.srt.speculative.inkling2_mtp_worker import Inkling2MTPVerifyExecutor
-
-    base_commit = Mock()
-    monkeypatch.setattr(TargetVerifyExecutor, "commit_hidden", base_commit)
-    executor = object.__new__(Inkling2MTPVerifyExecutor)
-    executor.draft_model = Mock()
-    executor.commit_hidden(
-        batch=SimpleNamespace(req_pool_indices=torch.zeros(1, dtype=torch.int64)),
-        layout=None,
-        hidden_strided=torch.zeros(2, 4),
-        verify_window=None,
-        logits_output=None,
-        commit_lens=torch.ones(1, dtype=torch.int32),
-        bs=0,
-        run_compact=True,
-        can_run_cuda_graph=True,
-    )
-    assert base_commit.call_args.kwargs["can_run_cuda_graph"] is True
-    executor.draft_model.store_verify_commit.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "token_id,expected", [(5, 5), (6, None), (7, None), (1000, None)]
 )

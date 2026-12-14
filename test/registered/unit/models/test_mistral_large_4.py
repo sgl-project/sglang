@@ -39,7 +39,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
-from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2Model, DeepseekV2MoE
+from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.dspark import RNNHead
 from sglang.srt.models.dspark_mla import (
     MistralDSparkMLAAttention,
@@ -48,9 +48,7 @@ from sglang.srt.models.dspark_mla import (
     MLADSparkModel,
 )
 from sglang.srt.models.mistral_large_4 import (
-    IdentityRotaryEmbedding,
     MistralLarge4AttentionMLA,
-    MistralLarge4Model,
 )
 from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci

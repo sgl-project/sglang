@@ -570,25 +570,6 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
-    def project_context_latent_pe(
-        self,
-        target_hidden: torch.Tensor,
-        *,
-        target_hidden_is_projected: bool = False,
-    ) -> Optional[torch.Tensor]:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
-        if self._stacked_kv_a_weight is None:
-            return None
-        return _fp8_linear(
-            ctx_hidden,
-            self._stacked_kv_a_fp8,
-            lambda x: F.linear(x, self._stacked_kv_a_weight),
-        )
-
     def write_target_hidden_kv(
         self,
         *,
@@ -600,27 +581,23 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
-        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
-        if precomputed_latent_pe is not None:
-            latent_pe_all = precomputed_latent_pe
-            ctx_hidden = None
-        else:
-            ctx_hidden = (
-                target_hidden
-                if target_hidden_is_projected
-                else self.project_target_hidden(target_hidden)
+        ctx_hidden = (
+            target_hidden
+            if target_hidden_is_projected
+            else self.project_target_hidden(target_hidden)
+        )
+        stacked_kv_a_weight = getattr(self, "_stacked_kv_a_weight", None)
+        latent_pe_all = (
+            None
+            if stacked_kv_a_weight is None
+            else _fp8_linear(
+                ctx_hidden,
+                self._stacked_kv_a_fp8,
+                lambda x: F.linear(x, stacked_kv_a_weight),
             )
-            latent_pe_all = (
-                None
-                if self._stacked_kv_a_weight is None
-                else _fp8_linear(
-                    ctx_hidden,
-                    self._stacked_kv_a_fp8,
-                    lambda x: F.linear(x, self._stacked_kv_a_weight),
-                )
-            )
-        kv_a_width = self._stacked_kv_a_width
+        )
+        kv_a_width = getattr(self, "_stacked_kv_a_width", 0)
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if latent_pe_all is not None:
@@ -689,9 +666,6 @@ _MTP_DSPARK_NAMES = (
 )
 # fmt: on
 _MTP_DSPARK_PREFIX = "mtp_dspark."
-_COMPILED_MTP_DSPARK_NAMES = tuple(
-    (re.compile(pattern), target) for pattern, target in _MTP_DSPARK_NAMES
-)
 
 
 def mistral_large_4_dspark_weight_name(name: str) -> Optional[str]:
@@ -700,10 +674,9 @@ def mistral_large_4_dspark_weight_name(name: str) -> Optional[str]:
     if not name.startswith(_MTP_DSPARK_PREFIX):
         return None
     name = name.removeprefix(_MTP_DSPARK_PREFIX)
-    for regex, target in _COMPILED_MTP_DSPARK_NAMES:
-        match = regex.fullmatch(name)
-        if match is not None:
-            return match.expand(target)
+    for pattern, target in _MTP_DSPARK_NAMES:
+        if re.fullmatch(pattern, name):
+            return re.sub(pattern, target, name)
     raise ValueError(f"Unrecognized Mistral Large 4 DSpark weight: mtp_dspark.{name}")
 
 
@@ -905,7 +878,6 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     quantize_markov_bias = True
     rnn_head_cls = MistralLarge4RNNHead
     supports_pre_gather_target_hidden_projection = False
-    owns_block_embedding = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)

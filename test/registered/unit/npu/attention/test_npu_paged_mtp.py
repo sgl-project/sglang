@@ -272,7 +272,7 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         sample_from_anchor=True,
         _draft_block_ids_buf=None,
         _mask_token_id=0,
-        draft_model=SimpleNamespace(owns_block_embedding=False),
+        draft_model=object(),
         draft_model_runner=runner,
         _draft_block_spec_info=object(),
         _fill_dp_moe_sync_metadata=Mock(),
@@ -292,7 +292,6 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         positions_2d=torch.arange(7).reshape(1, 7),
         verify_cache_loc_2d=torch.arange(7).reshape(1, 7),
         iteration_ids=SimpleNamespace(bind=Mock()),
-        draft_ring_locs=None,
     )
     kwargs = dict(
         batch=fb,

@@ -1,4 +1,3 @@
-from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -206,7 +205,6 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         batch: Optional[ScheduleBatch] = None,
-        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
         if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
             positions = compute_spec_mrope_positions(
@@ -225,7 +223,6 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
-            precomputed_latent_pe=precomputed_latent_pe,
         )
 
     @in_draft_model_scope
@@ -242,7 +239,6 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
-        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -298,13 +294,7 @@ class TargetHiddenKvInjector:
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         with torch.inference_mode():
-            write_kv = self.draft_model.write_target_hidden_kv
-            if precomputed_latent_pe is not None:
-                # Only the MLA DSpark draft (models/dspark_mla.py) takes this argument.
-                write_kv = partial(
-                    write_kv, precomputed_latent_pe=precomputed_latent_pe
-                )
-            write_kv(
+            self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
                 pool=pool,
                 positions=positions,
