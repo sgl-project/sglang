@@ -73,8 +73,8 @@ class _Ranks:
         return [LoRAUpdateOutput(success=True, loaded_adapters=dict(self.adapters))]
 
 
-def _manager(ranks):
-    manager = TokenizerControlMixin()
+def _manager(ranks, *, cls=TokenizerControlMixin):
+    manager = cls.__new__(cls)
     manager.auto_create_handle_loop = Mock()
     manager.lora_update_lock = asyncio.Lock()
     manager.lora_registry = LoRARegistry([])
@@ -85,14 +85,7 @@ def _manager(ranks):
 
 
 def _tokenizer_manager(ranks):
-    manager = TokenizerManager.__new__(TokenizerManager)
-    manager.auto_create_handle_loop = Mock()
-    manager.lora_update_lock = asyncio.Lock()
-    manager.lora_registry = LoRARegistry([])
-    manager.pending_lora_unloads = {}
-    manager.lora_ref_cache = {}
-    manager.update_lora_adapter_communicator = ranks
-    return manager
+    return _manager(ranks, cls=TokenizerManager)
 
 
 async def _load(manager, name, from_tensors, pinned=False):
