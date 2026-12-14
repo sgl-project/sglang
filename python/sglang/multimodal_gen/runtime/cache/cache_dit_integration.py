@@ -70,13 +70,13 @@ def _mount_cache_adapter(
     # drop once the pinned cache-dit marks the pipe instance instead
     pipe_cls = type(adapter.pipe)
     adapter.pipe.__class__ = type(pipe_cls.__name__, (pipe_cls,), {})
-    cache_dit.enable_cache(
+    mounted = cache_dit.enable_cache(
         adapter,
         cache_config=cache_config,
         calibrator_config=calibrator_config,
         parallelism_config=None,
     )
-    transformer._sglang_cache_dit_adapter = adapter
+    transformer._sglang_cache_dit_adapter = adapter if mounted is None else mounted
 
 
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
@@ -612,6 +612,7 @@ def enable_cache_on_transformer(
 
     # Build cache config (including SCM fields if provided)
     cache_config = DBCacheConfig(
+        enable_separate_cfg=has_separate_cfg,
         num_inference_steps=config.num_inference_steps,
         Fn_compute_blocks=config.Fn_compute_blocks,
         Bn_compute_blocks=config.Bn_compute_blocks,
