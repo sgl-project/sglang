@@ -1152,7 +1152,15 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
     """
 
     # Bytes plus single-token GLM markers, so a spelled tag is byte tokens.
-    MARKERS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+    MARKERS = (
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<eop>",
+        "<|user|>",
+        "<|endoftext|>",
+    )
 
     def setUp(self):
         scheduler = _make_scheduler()
@@ -1166,7 +1174,11 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
         self.vocab = [bytes([i]) for i in range(256)] + [
             marker.encode() for marker in self.MARKERS
         ]
-        info = TokenizerInfo(self.vocab, vocab_type=VocabType.RAW)
+        info = TokenizerInfo(
+            self.vocab,
+            vocab_type=VocabType.RAW,
+            stop_token_ids=[self.ids["<|endoftext|>"]],
+        )
         self.tokenizer = SimpleNamespace(
             encode=lambda text, add_special_tokens=False: (
                 [self.ids[text]] if text in self.ids else list(text.encode())
@@ -1174,7 +1186,7 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
             init_xgrammar=lambda: (info, None),
         )
 
-    def _sampling_params(self):
+    def _sampling_params(self, *, gated=True, custom_params=None):
         # The serving layer's own steps: build the constraint, then the params.
         tool = {
             "type": "function",
@@ -1197,13 +1209,19 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
         params = request.to_sampling_params(
             stop=[], model_generation_config={}, tool_call_constraint=constraint
         )
-        set_request_reasoning_gated_ebnf(params, build_gated)
+        if custom_params:
+            params["custom_params"] = {
+                **(params.get("custom_params") or {}),
+                **custom_params,
+            }
+        if gated:
+            set_request_reasoning_gated_ebnf(params, build_gated)
         return params
 
-    def _grammar(self, backend):
+    def _grammar(self, backend, **params_kwargs):
         self.mgr.grammar_backend = backend
         req = _make_req()
-        params = self._sampling_params()
+        params = self._sampling_params(**params_kwargs)
         req.sampling_params = SamplingParams(**params)
         req.require_reasoning = True
         req.origin_input_ids = [1, 2, 3]
@@ -1235,12 +1253,54 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
         )
         return think_end, call
 
-    def test_reasoner_backend_ends_reasoning_at_the_token(self):
-        reasoner = ReasonerGrammarBackend(
+    def _reasoner(self, enable_strict_thinking=False):
+        return ReasonerGrammarBackend(
             XGrammarGrammarBackend(self.tokenizer, len(self.vocab)),
             ReasoningParser("glm45", stream_reasoning=False),
             self.tokenizer,
+            enable_strict_thinking=enable_strict_thinking,
         )
+
+    def test_reasoning_wrapper_applies_to_the_variant_only(self):
+        """Pins what the reasoning wrapper changes for the variant: the
+        reasoning phase follows the wrapper's rules (free, or strict thinking's
+        exclusions and budget), not the whole-turn grammar's."""
+        eos, user = self.ids["<|endoftext|>"], self.ids["<|user|>"]
+        think_end = self.ids["</think>"]
+        budget = {"thinking_budget": 2}
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                # Whole-turn grammar, unwrapped: it alone constrains the
+                # reasoning; strict thinking and the budget do not apply.
+                whole = self._grammar(
+                    self._reasoner(strict), gated=False, custom_params=budget
+                )
+                self.assertNotIsInstance(whole, ReasonerGrammarObject)
+                self._walk(whole, list(b"abc"))
+                self.assertFalse(self._allowed(whole, eos))
+                self.assertTrue(self._allowed(whole, ord("d")))
+
+                variant = self._grammar(self._reasoner(strict), custom_params=budget)
+                self.assertIsInstance(variant, ReasonerGrammarObject)
+                if not strict:
+                    # Unconstrained reasoning: EOS and <|user|> are allowed, and
+                    # the budget is not enforced without strict thinking.
+                    self._walk(variant, list(b"abc"))
+                    self.assertTrue(self._allowed(variant, eos))
+                    self.assertTrue(self._allowed(variant, user))
+                    self.assertTrue(self._allowed(variant, ord("d")))
+                    continue
+                # Strict thinking: the glm45 exclusions apply, then the budget
+                # leaves only the think end.
+                self.assertEqual(variant.max_think_tokens, 2)
+                self.assertFalse(self._allowed(variant, eos))
+                self.assertFalse(self._allowed(variant, user))
+                self._walk(variant, list(b"ab"))
+                self.assertFalse(self._allowed(variant, ord("c")))
+                self.assertTrue(self._allowed(variant, think_end))
+
+    def test_reasoner_backend_ends_reasoning_at_the_token(self):
+        reasoner = self._reasoner()
         think_end, call = self._cases()
         for name, tokens, closed in (
             ("real tag", list(b"plan") + [think_end] + call, True),
