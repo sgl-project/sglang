@@ -141,11 +141,6 @@ from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs, freeze_env_reads
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
-from sglang.srt.hf_transformers import (
-    get_processor,
-    get_tokenizer,
-    get_tokenizer_from_processor,
-)
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
@@ -251,7 +246,6 @@ from sglang.srt.managers.mm_schedule import (
     release_held_video_tail,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     decide_needs_confidence_relay,
@@ -371,6 +365,13 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
+from sglang.srt.managers.scheduler_components.startup_preload import (
+    SchedulerPreload,
+    prebuilt_grammar_backend,
+    preload_and_stop_for_checkpoint,
+    scheduler_model_config,
+    scheduler_tokenizer,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -419,9 +420,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
 from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    register_token_space_models,
-)
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
@@ -439,7 +437,6 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import (
@@ -592,6 +589,7 @@ class Scheduler(
         self,
         server_args: ServerArgs,
         port_args: PortArgs,
+        preloaded: Optional[SchedulerPreload] = None,
     ):
         # NOTE: KEEP THE FOLLOWING CODE STYLE for this function:
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
@@ -652,7 +650,7 @@ class Scheduler(
         self.enable_unified_memory = get_memory().enable_unified_memory
 
         # Init model configs
-        self.init_model_config()
+        self.init_model_config(preloaded)
 
         # Init ZBAL, switch allocator should before any torch alloc action
         self.init_zbal_on_npu()
@@ -672,7 +670,7 @@ class Scheduler(
         self.init_idle_sleeper()
 
         # Init tokenizer
-        self.init_tokenizer()
+        self.init_tokenizer(preloaded)
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -855,7 +853,7 @@ class Scheduler(
         self.init_lora_overlap_loader()
 
         # Init the grammar backend for constrained generation
-        self.init_grammar_manager()
+        self.init_grammar_manager(preloaded)
 
         self.maybe_init_scripted_scheduler_hook()
 
@@ -953,8 +951,10 @@ class Scheduler(
                 get_parallel().tp_size, get_device().gpu_id, get_parallel().tp_rank
             )  # only switch allocator if is mix mode
 
-    def init_model_config(self):
-        self.model_config = ModelConfig.from_server_args(self.server_args)
+    def init_model_config(self, preloaded: Optional[SchedulerPreload] = None):
+        self.model_config = scheduler_model_config(
+            preloaded, server_args=self.server_args
+        )
 
     def init_metrics_collector(self) -> None:
         self.metrics_collector_context = SchedulerMetricsCollector.init_new(
@@ -1034,106 +1034,17 @@ class Scheduler(
             logger.warning("load snapshot publish failed: %s", e)
             return None
 
-    def init_tokenizer(self):
-        server_args = self.server_args
+    def init_tokenizer(self, preloaded: Optional[SchedulerPreload] = None):
         self.is_generation = self.model_config.is_generation
-
-        if self.skip_tokenizer_init:
-            self.tokenizer = self.processor = None
-        else:
-            if self.model_config.is_multimodal:
-                self.processor = get_processor(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    image_processor_backend=get_mm().image_processor_backend,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                    model_name=get_model().model_path,
-                )
-                self.tokenizer = get_tokenizer_from_processor(self.processor)
-            else:
-                self.tokenizer = get_tokenizer(
-                    get_serving().tokenizer_path,
-                    tokenizer_mode=get_serving().tokenizer_mode,
-                    trust_remote_code=get_model().trust_remote_code,
-                    revision=get_model().revision,
-                    tokenizer_backend=get_serving().tokenizer_backend,
-                )
-
-        # Load multimodal processor for M-RoPE fallback computation.
-        self._mm_processor = None
-        if (
-            self.model_config.is_multimodal
-            and self.processor is not None
-            and not get_disagg().language_model_only
-        ):
-            try:
-                import_processors("sglang.srt.multimodal.processors")
-                register_token_space_models()
-                self._mm_processor = get_mm_processor(
-                    self.model_config.hf_config,
-                    server_args,
-                    self.processor,
-                    "default",
-                    skip_mm_pool=True,
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to load multimodal processor in scheduler; "
-                    "M-RoPE fallback will not be available."
-                )
-
-        if get_serving().reasoning_parser and self.tokenizer:
-            reasoning_parser = ReasoningParser(
-                model_type=get_serving().reasoning_parser,
-                stream_reasoning=False,
-                tokenizer=self.tokenizer,
-            )
-            think_end_ids = reasoning_parser.detector.get_think_end_token_ids(
-                self.tokenizer
-            )
-            if think_end_ids:
-                self.model_config.think_end_ids = think_end_ids
-                self.model_config.think_end_lookahead_id = (
-                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
-                )
-                self.model_config.self_opened_think_start_ids = (
-                    reasoning_parser.detector.get_self_opened_think_start_token_ids(
-                        self.tokenizer
-                    )
-                )
-            else:
-                logger.warning(
-                    "Reasoning parser think_end_token %r (tool_start_token %r) has "
-                    "no usable token ids; grammar-gated reasoning is disabled.",
-                    reasoning_parser.detector.think_end_token,
-                    reasoning_parser.detector.tool_start_token,
-                )
-
-            selectable_tokens = getattr(
-                reasoning_parser.detector,
-                "request_selectable_think_end_tokens",
-                (),
-            )
-            if selectable_tokens:
-                selectable_sequences = []
-                for end_token in selectable_tokens:
-                    token_ids = self.tokenizer.encode(
-                        end_token, add_special_tokens=False
-                    )
-                    if not token_ids:
-                        raise ValueError(
-                            f"Request-selectable reasoning terminator {end_token!r} "
-                            "could not be encoded"
-                        )
-                    selectable_sequences.append(token_ids)
-                self.model_config.request_selectable_think_end_id_sequences = [
-                    list(sequence)
-                    for sequence in dict.fromkeys(
-                        tuple(sequence) for sequence in selectable_sequences
-                    )
-                ]
+        loaded = scheduler_tokenizer(
+            preloaded,
+            server_args=self.server_args,
+            model_config=self.model_config,
+            skip_tokenizer_init=self.skip_tokenizer_init,
+        )
+        self.tokenizer = loaded.tokenizer
+        self.processor = loaded.processor
+        self._mm_processor = loaded.mm_processor
 
         self._embedding_preserve_last_token_id = get_preserve_last_token_id(
             tokenizer=self.tokenizer, is_generation=self.is_generation
@@ -3005,8 +2916,15 @@ class Scheduler(
                 self.tp_worker.model_runner.lora_manager
             )
 
-    def init_grammar_manager(self) -> None:
-        self.grammar_manager = GrammarManager(self)
+    def init_grammar_manager(
+        self, preloaded: Optional[SchedulerPreload] = None
+    ) -> None:
+        self.grammar_manager = GrammarManager(
+            self,
+            prebuilt_backend=prebuilt_grammar_backend(
+                preloaded, tokenizer=self.tokenizer
+            ),
+        )
 
     def maybe_init_mm_feature_receive_budget(self) -> None:
         self.mm_feature_receive_budget = None
@@ -8168,7 +8086,9 @@ def configure_scheduler_process(
     configure_logger(server_args, prefix=f"{prefix} PID%(process)d")
     suppress_other_loggers()
 
-    # Set cpu affinity to this gpu process
+
+def bind_scheduler_process(server_args: ServerArgs, gpu_id: int) -> None:
+    """Bind the scheduler process to the CPUs and NUMA node of its GPU."""
     if envs.SGLANG_SET_CPU_AFFINITY.get():
         set_gpu_proc_affinity(gpu_id)
     if envs.SGLANG_DISABLE_THP.get():
@@ -8214,6 +8134,9 @@ def run_scheduler_process(
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
     )
+    # No-op unless this process stops for a checkpoint; GPU binding follows the restore.
+    preloaded = preload_and_stop_for_checkpoint(server_args)
+    bind_scheduler_process(server_args, gpu_id)
     parent_process = psutil.Process().parent()
 
     # Set up tracing
@@ -8234,7 +8157,7 @@ def run_scheduler_process(
     scheduler = None
     hit_exception = False
     try:
-        scheduler = Scheduler(server_args, port_args)
+        scheduler = Scheduler(server_args, port_args, preloaded=preloaded)
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process

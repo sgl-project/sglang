@@ -1,18 +1,17 @@
 """Stop point for an external process checkpointer (e.g. CRIU).
 
 With SGLANG_CHECKPOINT_STOP_DIR set, no process of the server holds GPU state when
-the launcher writes `launcher.<pid>.stopped`. A scheduler or detokenizer process
-imports the modules that open no GPU device, writes `<role>.<pid>.stopped` there and
-waits for `resume`; the imports that open the driver run after the restore. `resume`
-may carry KEY=VALUE lines, applied to the environment before those imports: a variable
-read later (e.g. CUDA_VISIBLE_DEVICES) takes the new value, one a preloaded module read
-at import time keeps the launch value. The launcher resolves the server arguments and
-starts these processes without opening the driver: a short-lived child answers its
-CUDA device queries.
+it reaches its stop point; until then it answers its CUDA device queries without the
+driver, from one snapshot that a short-lived child of the launcher takes. A scheduler
+or detokenizer process imports its modules, receives its arguments and loads what needs
+no GPU, then writes `<role>.<pid>.stopped` there and waits for `resume`; what binds it
+to a GPU runs after the restore. `resume` may carry KEY=VALUE lines, applied to the
+environment then: a variable read later (e.g. CUDA_VISIBLE_DEVICES) takes the new
+value, one read before the stop keeps the launch value. The launcher writes
+`launcher.<pid>.stopped` once it has started every process that stops.
 """
 
 import functools
-import importlib
 import json
 import logging
 import multiprocessing
@@ -31,56 +30,14 @@ from sglang.srt.environ import EnvField, Envs, envs
 logger = logging.getLogger(__name__)
 
 RESUME_FILE = "resume"
+# The launcher's device snapshot, read by the processes that stop.
+_SNAPSHOT_FILE = "cuda_devices.json"
 # NVIDIA device nodes, and AMD's KFD and DRM render nodes.
 _GPU_DEVICE_PREFIXES = ("/dev/nvidia", "/dev/kfd", "/dev/dri/")
 # Arbitrary; a restored process notices the resume file within one period.
 _POLL_INTERVAL_S = 0.01
 
-# Imported before the stop point. Each opens no GPU device on import (measured on
-# an NVIDIA host); sglang.srt.utils, flashinfer, tvm_ffi, sgl_kernel and deep_ep do.
-_DEFAULT_PRELOAD_MODULES = (
-    "numpy",
-    "scipy",
-    "sympy",
-    "networkx",
-    "torch",
-    "torch.distributed",
-    "torch.nn.functional",
-    "torchvision",
-    "triton",
-    "tokenizers",
-    "safetensors",
-    "huggingface_hub",
-    "transformers",
-    "transformers.configuration_utils",
-    "transformers.tokenization_utils_base",
-    "transformers.models.auto",
-    "transformers.image_utils",
-    "compressed_tensors",
-    "deep_gemm",
-    "pydantic",
-    "msgspec",
-    "orjson",
-    "fastapi",
-    "starlette",
-    "uvicorn",
-    "uvloop",
-    "aiohttp",
-    "requests",
-    "httpx",
-    "openai",
-    "zmq",
-    "psutil",
-    "PIL",
-    "einops",
-    "sentencepiece",
-    "tiktoken",
-    "jinja2",
-    "yaml",
-)
-
-# torch.cuda queries the launcher answers from a child process,
-# until CUDA is initialized in the launcher.
+# torch.cuda queries answered from the snapshot until CUDA is initialized.
 _ANSWERED_CUDA_QUERIES = (
     "is_available",
     "device_count",
@@ -108,16 +65,62 @@ if torch.cuda.is_available():
 print(json.dumps({"available": torch.cuda.is_available(), "devices": devices}))
 """
 
+# Role (scheduler, detokenizer) of a process that stops; None in the launcher.
+_role = None
+_start_time = time.perf_counter()
 # Started inside `mark_stopping_subprocess`; listed in the launcher's marker.
 _stopping_pids: list[int] = []
-# Import trace of the launcher until its marker: names where a GPU device appeared.
+# Import trace until the stop point: names where a GPU device appeared.
 _tracing_imports = False
 _last_import = None
 _first_gpu_open = None
-# Puts the original torch.cuda queries back; set while the launcher answers them.
+# Puts the original torch.cuda queries back; set while they are answered.
 _restore_cuda_queries = None
-# Variables set in the launcher only; the processes it starts detect these themselves.
-_launcher_only_env: dict[str, str] = {}
+# Variables set until the stop point; the processes it starts detect these themselves.
+_driver_free_env: dict[str, str] = {}
+
+
+def start_without_driver() -> None:
+    """No-op unless SGLANG_CHECKPOINT_STOP_DIR is set: then, until its stop point,
+    this process answers CUDA device queries without the driver."""
+    global _role, _tracing_imports, _restore_cuda_queries
+    if envs.SGLANG_CHECKPOINT_STOP_DIR.get() is None:
+        return
+    _role = envs.SGLANG_CHECKPOINT_STOP_PENDING.get()
+    # The processes this one starts must not stop.
+    envs.SGLANG_CHECKPOINT_STOP_PENDING.clear()
+    _restore_cuda_queries = _answer_cuda_queries_from_snapshot()
+    # CuTe DSL reads its target arch from here instead of calling cuInit.
+    if "CUTE_DSL_ARCH" not in os.environ and (arch := _cute_dsl_arch()) is not None:
+        _driver_free_env["CUTE_DSL_ARCH"] = arch
+        os.environ.update(_driver_free_env)
+    _tracing_imports = True
+    sys.addaudithook(_trace_gpu_device_open)
+
+
+def stops_at_checkpoint() -> bool:
+    """Whether this process is a scheduler or detokenizer that has yet to stop."""
+    return _role is not None and envs.SGLANG_CHECKPOINT_STOP_DIR.get() is not None
+
+
+def stop_at_checkpoint() -> None:
+    """Stop point of a scheduler or detokenizer process (no-op elsewhere): fail if it
+    or a child holds a GPU device, else write its marker and wait for `resume`."""
+    if not stops_at_checkpoint():
+        return
+    stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
+    _end_driver_free_start()
+    _fail_if_gpu_devices_held(f"the {_role}")
+    _write_marker(
+        stop_dir=stop_dir,
+        role=_role,
+        state="stopped",
+        detail=f"seconds={time.perf_counter() - _start_time:.2f}",
+    )
+    _wait_for_resume(os.path.join(stop_dir, RESUME_FILE))
+    _write_marker(stop_dir=stop_dir, role=_role, state="resumed")
+    # What this process starts from now on is not part of the image.
+    envs.SGLANG_CHECKPOINT_STOP_DIR.clear()
 
 
 @contextmanager
@@ -127,16 +130,18 @@ def mark_stopping_subprocess(role: str):
     The mark is an environment variable, so a process another thread starts inside
     the block stops as well; SGLang starts these processes from one thread.
     """
-    if envs.SGLANG_CHECKPOINT_STOP_DIR.get() is None:
+    stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
+    if stop_dir is None:
         yield
         return
+    _write_snapshot_file(stop_dir)
     started_before = {proc.pid for proc in multiprocessing.active_children()}
     # Binding under numactl needs the launcher's NVML query; a stopped
     # scheduler binds itself after the restore, on the GPU it then has.
     with (
         envs.SGLANG_CHECKPOINT_STOP_PENDING.override(role),
         envs.SGLANG_NUMA_BIND_V2.override(False),
-        _without_launcher_only_env(),
+        _without_driver_free_env(),
     ):
         yield
     _stopping_pids.extend(
@@ -149,14 +154,14 @@ def mark_stopping_subprocess(role: str):
 def start_stopping_subprocess(
     *, role: str, target: Callable, args: tuple, kwargs: dict | None = None
 ) -> multiprocessing.Process:
-    """Start `target(*args, **kwargs)` in a process that stops at its stop point."""
+    """Start `target(*args, **kwargs)` in a process that stops before calling it."""
     if envs.SGLANG_CHECKPOINT_STOP_DIR.get() is None:
         proc = multiprocessing.Process(target=target, args=args, kwargs=kwargs or {})
         proc.start()
         return proc
-    # The child stops while it imports sglang, before it reads the rest of its process
-    # object; one larger than a pipe buffer would block start() until the restore.
-    # So the arguments follow from a thread, which the child drains after the restore.
+    # The child reads the rest of its process object after its imports; one larger
+    # than a pipe buffer would block start() until then.
+    # So the arguments follow from a thread.
     reader, writer = multiprocessing.Pipe(duplex=True)
     proc = multiprocessing.Process(
         target=run_with_args_from_pipe, args=(target, reader)
@@ -180,6 +185,7 @@ def _send_and_close(pipe, payload: bytes) -> None:
 def run_with_args_from_pipe(target: Callable, pipe) -> None:
     args, kwargs = pipe.recv()
     pipe.close()
+    stop_at_checkpoint()
     target(*args, **kwargs)
 
 
@@ -220,48 +226,18 @@ def decline_unsupported_model(server_args) -> None:
     envs.SGLANG_CHECKPOINT_STOP_DIR.clear()
 
 
-def stop_before_driver_imports() -> None:
-    stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
-    if stop_dir is None:
-        return
-    role = envs.SGLANG_CHECKPOINT_STOP_PENDING.get()
-    if role is None:
-        _run_on_without_driver()
-        return
-    # The processes this one starts must not stop.
-    envs.SGLANG_CHECKPOINT_STOP_PENDING.clear()
-
-    start = time.perf_counter()
-    num_imported = _preload_without_gpu_devices(_preload_module_names())
-    # Logging is not configured yet in this process, so the summary goes to the marker.
-    _write_marker(
-        stop_dir=stop_dir,
-        role=role,
-        state="stopped",
-        detail=f"imported={num_imported} seconds={time.perf_counter() - start:.2f}",
-    )
-    _wait_for_resume(os.path.join(stop_dir, RESUME_FILE))
-    _write_marker(stop_dir=stop_dir, role=role, state="resumed")
-    # What this process starts from now on is not part of the image.
-    envs.SGLANG_CHECKPOINT_STOP_DIR.clear()
-
-
 def finish_launcher_stop() -> None:
     """Fail if the launcher or a child holds a GPU device, else write its marker.
 
     Called once the launcher has started every process of the image and only waits
-    for the schedulers; a checkpointer may dump the tree after the marker appears.
+    for the schedulers; a checkpointer may dump the tree once the processes the
+    marker lists have written theirs.
     """
     stop_dir = envs.SGLANG_CHECKPOINT_STOP_DIR.get()
     if stop_dir is None:
         return
     _end_driver_free_start()
-    held = _gpu_devices_of_launcher_tree()
-    if held:
-        raise RuntimeError(
-            "SGLANG_CHECKPOINT_STOP_DIR is set, but at the checkpoint stop point "
-            + "; ".join(held)
-        )
+    _fail_if_gpu_devices_held("the launcher")
     _write_marker(
         stop_dir=stop_dir,
         role="launcher",
@@ -283,23 +259,12 @@ def _end_driver_free_start() -> None:
     if _restore_cuda_queries is not None:
         _restore_cuda_queries()
         _restore_cuda_queries = None
-    for key in _launcher_only_env:
+    for key in _driver_free_env:
         os.environ.pop(key, None)
-    _launcher_only_env.clear()
+    _driver_free_env.clear()
 
 
-def _run_on_without_driver() -> None:
-    global _tracing_imports, _restore_cuda_queries
-    _restore_cuda_queries = _answer_cuda_queries_from_child()
-    # CuTe DSL reads its target arch from here instead of calling cuInit.
-    if "CUTE_DSL_ARCH" not in os.environ and (arch := _cute_dsl_arch()) is not None:
-        _launcher_only_env["CUTE_DSL_ARCH"] = arch
-        os.environ.update(_launcher_only_env)
-    _tracing_imports = True
-    sys.addaudithook(_trace_gpu_device_open)
-
-
-def _answer_cuda_queries_from_child() -> Callable[[], None]:
+def _answer_cuda_queries_from_snapshot() -> Callable[[], None]:
     import torch
 
     cuda = torch.cuda
@@ -346,13 +311,13 @@ def _cute_dsl_arch() -> str | None:
 
 
 @contextmanager
-def _without_launcher_only_env():
-    for key in _launcher_only_env:
+def _without_driver_free_env():
+    for key in _driver_free_env:
         os.environ.pop(key, None)
     try:
         yield
     finally:
-        os.environ.update(_launcher_only_env)
+        os.environ.update(_driver_free_env)
 
 
 def _device_properties(device=None) -> types.SimpleNamespace:
@@ -367,6 +332,13 @@ def _device_properties(device=None) -> types.SimpleNamespace:
 
 @functools.lru_cache(maxsize=1)
 def _cuda_snapshot() -> dict:
+    if _role is not None:
+        # The launcher's; written before it started this process.
+        snapshot_path = os.path.join(
+            envs.SGLANG_CHECKPOINT_STOP_DIR.get(), _SNAPSHOT_FILE
+        )
+        with open(snapshot_path) as f:
+            return json.load(f)
     result = subprocess.run(
         [sys.executable, "-c", _CUDA_QUERY_SCRIPT],
         capture_output=True,
@@ -381,8 +353,15 @@ def _cuda_snapshot() -> dict:
     return json.loads(result.stdout.splitlines()[-1])
 
 
+def _write_snapshot_file(stop_dir: str) -> None:
+    path = os.path.join(stop_dir, _SNAPSHOT_FILE)
+    with open(f"{path}.tmp", "w") as f:
+        json.dump(_cuda_snapshot(), f)
+    os.replace(f"{path}.tmp", path)
+
+
 def _trace_gpu_device_open(event: str, args: tuple) -> None:
-    # Audit hooks cannot be removed; the trace ends at the launcher's marker.
+    # Audit hooks cannot be removed; the trace ends at the stop point.
     global _last_import, _first_gpu_open
     if event != "import" or not _tracing_imports:
         return
@@ -394,7 +373,7 @@ def _trace_gpu_device_open(event: str, args: tuple) -> None:
     _last_import = args[0]
 
 
-def _gpu_devices_of_launcher_tree() -> list[str]:
+def _fail_if_gpu_devices_held(subject: str) -> None:
     import psutil
 
     held = []
@@ -402,7 +381,7 @@ def _gpu_devices_of_launcher_tree() -> list[str]:
         where = _first_gpu_open or (
             f"{', '.join(open_devices)} (opened after importing {_last_import!r})"
         )
-        held.append(f"the launcher holds the GPU device {where}")
+        held.append(f"{subject} holds the GPU device {where}")
     for child in psutil.Process().children(recursive=True):
         try:
             child_devices = _open_gpu_devices(pid=child.pid)
@@ -413,41 +392,11 @@ def _gpu_devices_of_launcher_tree() -> list[str]:
             held.append(
                 f"process {child.pid} ({name}) holds {', '.join(child_devices)}"
             )
-    return held
-
-
-def _preload_module_names() -> tuple[str, ...]:
-    path = envs.SGLANG_CHECKPOINT_STOP_PRELOAD.get()
-    if path is None:
-        return _DEFAULT_PRELOAD_MODULES
-    with open(path) as f:
-        lines = (line.strip() for line in f)
-        return tuple(line for line in lines if line and not line.startswith("#"))
-
-
-def _preload_without_gpu_devices(module_names: tuple[str, ...]) -> int:
-    open_devices = _open_gpu_devices()
-    if open_devices:
+    if held:
         raise RuntimeError(
-            f"A GPU device ({', '.join(open_devices)}) is open before the checkpoint "
-            "stop point imports its preload list."
+            "SGLANG_CHECKPOINT_STOP_DIR is set, but at the checkpoint stop point "
+            + "; ".join(held)
         )
-    num_imported = 0
-    for name in module_names:
-        newly_imported = name not in sys.modules
-        try:
-            importlib.import_module(name)
-        except ImportError:
-            # Optional dependency, or a module another version does not have.
-            continue
-        num_imported += 1
-        if newly_imported and (open_devices := _open_gpu_devices()):
-            raise RuntimeError(
-                f"Importing {name!r} before the checkpoint stop point opened a GPU "
-                f"device ({', '.join(open_devices)}); list the modules to preload "
-                "without it in SGLANG_CHECKPOINT_STOP_PRELOAD."
-            )
-    return num_imported
 
 
 def _open_gpu_devices(pid: int | str = "self") -> list[str]:
@@ -469,8 +418,7 @@ def _gpu_device_paths(paths: Iterable[str]) -> list[str]:
 
 
 def _wait_for_resume(resume_path: str) -> None:
-    # Before the scheduler sets its parent-death signal: a parked process whose
-    # launcher is gone would otherwise wait forever.
+    # A stopped process whose launcher is gone would otherwise wait forever.
     parent_pid = os.getppid()
     while not os.path.exists(resume_path):
         if os.getppid() != parent_pid:
