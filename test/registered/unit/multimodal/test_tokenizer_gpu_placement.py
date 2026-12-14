@@ -42,6 +42,7 @@ class VideoWorkerGPUPlacementTests(unittest.TestCase):
         cuda = Mock()
         cuda.device_count.return_value = 4
 
+        previous_lease_dir = os.environ.get(placement._LEASE_DIR_ENV)
         with placement.video_worker_gpu_lease_scope([0, 1]):
             directory = os.environ[placement._LEASE_DIR_ENV]
             held = os.open(str(Path(directory) / "slot-0.lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -59,7 +60,9 @@ class VideoWorkerGPUPlacementTests(unittest.TestCase):
             # Restart after only slot 0 becomes free.
             self.assertEqual(placement.assign_video_worker_device([0, 1], cuda), 0)
             self.assertEqual(cuda.set_device.call_args_list[-1].args, (0,))
-        self.assertNotIn(placement._LEASE_DIR_ENV, os.environ)
+        self.assertEqual(
+            os.environ.get(placement._LEASE_DIR_ENV), previous_lease_dir
+        )
 
     @unittest.skipIf(placement.fcntl is None, "POSIX file locks required")
     def test_invalid_visible_gpu_fails_before_acquiring_slot(self):
