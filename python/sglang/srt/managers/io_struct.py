@@ -3024,8 +3024,7 @@ class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
-# The lora_path recorded for an adapter loaded from tensors; there is no path
-# to reload it from.
+# Placeholder lora_path of a tensor-loaded adapter: it has no path to reload from.
 TENSOR_LORA_PATH = "__tensor__"
 
 

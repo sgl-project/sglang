@@ -160,8 +160,6 @@ class SchedulerInternalStateController:
                 state["dflash_sparse_verify_ct"] = sparse_verify_ct
 
     def _add_lora(self, state: Dict[str, Any]) -> None:
-        # What this rank holds, to check against the tokenizer's registry
-        # after a load or unload that failed partway.
         if not get_lora().enable_lora:
             return
         lora_manager = self.scheduler.tp_worker.model_runner.lora_manager

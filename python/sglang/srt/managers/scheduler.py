@@ -7868,7 +7868,6 @@ class Scheduler(
         return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
 
     def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
-        # A worker error fails this one request instead of the event loop.
         try:
             return update(recv_req)
         except Exception as e:
