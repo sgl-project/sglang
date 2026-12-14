@@ -525,7 +525,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     group=self.pp_group,
                     tag=tag,
                 )
-            self.work_rounds[-1].append(P2PWork(send_work, copy_of_data))
+                self.work_rounds[-1].append(P2PWork(send_work, copy_of_data))
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""

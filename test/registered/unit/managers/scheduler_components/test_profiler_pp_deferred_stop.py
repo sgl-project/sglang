@@ -3,6 +3,7 @@ profiled gloo send waited after the session stopped writes into the session's
 freed event buffer."""
 
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -21,6 +22,7 @@ from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -115,6 +117,18 @@ class TestP2PWorkPendingSends(_PendingSendsTestCase):
         self.assertEqual(
             self.enable_record_function.call_args_list, [call(False), call(True)]
         )
+
+    def test_hicache_pp_sync_issues_its_send_unrecorded(self):
+        cache = object.__new__(UnifiedRadixCache)
+        cache.pp_rank, cache.pp_size = 0, 2
+        cache.pp_group = MagicMock()
+        cache.work_rounds = deque([[]])
+
+        with patch.object(torch.distributed, "isend", return_value=MagicMock()):
+            UnifiedRadixCache._pp_sync(cache, torch.zeros(1))
+
+        self.assertEqual(len(cache.work_rounds[-1]), 1)
+        self.assertFalse(recorded_cpu_sends_pending())
 
 
 class TestDeferredProfilerStop(_PendingSendsTestCase):
