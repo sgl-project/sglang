@@ -65,7 +65,6 @@ export const Llama31Deployment = () => {
       next.quantization = 'bf16';
       next.optimization = 'basic';
     }
-    if (next.hardware === 'xeon') next.modelsize = '8b';
     if (next.hardware === 'arc_b' && next.modelsize === '405b') {
       next.modelsize = '70b';
     }
@@ -80,7 +79,7 @@ export const Llama31Deployment = () => {
         ...options.modelsize,
         items: options.modelsize.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' && item.id !== '8b') || (isArcB && item.id === '405b')
+          disabled: isArcB && item.id === '405b'
         }))
       },
       category: {
@@ -147,7 +146,7 @@ export const Llama31Deployment = () => {
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
     const isXeon = hardware === 'xeon';
-    const effectiveModelSize = isXeon ? '8b' : modelsize;
+    const effectiveModelSize = modelsize;
 
     // Model size mapping
     const sizeMap = {
@@ -200,7 +199,7 @@ export const Llama31Deployment = () => {
         : amdTpConfig[hardware][effectiveModelSize].bf16;
     } else if (isXeon) {
       // Intel Xeon CPU TP configuration
-      tpSize = 3;
+      tpSize = effectiveModelSize === '8b' ? 3 : 6;
     } else if (hardware === 'arc_b') {
       tpSize = effectiveModelSize === '70b' ? 8 : 1;
     } else {

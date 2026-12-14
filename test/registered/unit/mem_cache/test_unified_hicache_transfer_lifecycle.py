@@ -33,7 +33,10 @@ import torch
 
 from sglang.srt.managers import cache_controller
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -719,6 +722,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         match = self._match(tokens)
         req = mock.MagicMock(spec=Req)
         req.rid = rid
+        req.session = None
         req.bidir_prefix_len = -1
         req.extra_key = None
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
