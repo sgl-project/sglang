@@ -5604,14 +5604,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     @cached_property
     def _fused_front_kv_capture(self):
         """The gfx950 fused DSA verify front's record of a Kimi-K3.1 fp8_ds_mla write
-        (dsa_fused_front_hip.capture_kv_write) when the front is enabled, else None;
-        resolved on the first write, so with the switch off nothing is imported."""
-        if not (
-            _is_hip
-            and self.use_dsa
-            and self.kv_scale_ue8m0
-            and envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.get()
-        ):
+        (dsa_fused_front_hip.capture_kv_write), else None; resolved on the first write,
+        so other pools import nothing."""
+        if not (_is_hip and self.use_dsa and self.kv_scale_ue8m0):
             return None
         from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
 

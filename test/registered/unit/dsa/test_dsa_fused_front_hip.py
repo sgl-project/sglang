@@ -22,7 +22,6 @@ from sglang.kernels.ops.attention.dsa.dsa_fused_front import KvRowsStore, dsa_fr
 from sglang.kernels.ops.attention.dsa.index_k_norm_store import index_k_norm_store
 from sglang.kernels.ops.kvcache.mla_buffer import _set_mla_kv_buffer_impl
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_fused_front_hip as front_hip
 from sglang.srt.layers.attention.dsa import dsa_prologue_hip as glue
 from sglang.srt.layers.attention.dsa import indexer_prologue_hip as prologue_hip
@@ -293,27 +292,25 @@ class TestArm(CustomTestCase):
         attn, batch = _verify_attn(**attn_kwargs)
         latent = torch.zeros(4, 576, dtype=torch.bfloat16)
         with (
-            mock.patch.object(front_hip, "_is_gfx95", True),
-            envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.override(enabled),
+            mock.patch.object(front_hip, "_is_gfx95", enabled),
             mock.patch.object(glue, "index_layer", return_value=layer) as resolve,
         ):
             front_hip.front_enabled.cache_clear()
             front = front_hip.arm_front(attn, batch, latent, latent[:, :512, None])
         return attn, front, resolve
 
-    def test_switch_and_gfx950(self):
-        for gfx95, enabled in ((True, True), (True, False), (False, True)):
+    def test_on_by_structure_on_gfx950(self):
+        for gfx95 in (True, False):
             with (
-                self.subTest(gfx95=gfx95, enabled=enabled),
+                self.subTest(gfx95=gfx95),
                 mock.patch.object(front_hip, "_is_gfx95", gfx95),
-                envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.override(enabled),
             ):
                 front_hip.front_enabled.cache_clear()
-                self.assertEqual(front_hip.front_enabled(), gfx95 and enabled)
+                self.assertEqual(front_hip.front_enabled(), gfx95)
 
     def test_declines(self):
         for kwargs in (
-            dict(enabled=False),
+            dict(enabled=False),  # not gfx950
             dict(target_verify=False),
             dict(fp4=True),
             dict(rotary=object()),  # RoPE: the core's fused rope-cache branch saves
@@ -337,7 +334,6 @@ class TestArm(CustomTestCase):
         # the static plan is resolved once per layer
         with (
             mock.patch.object(front_hip, "_is_gfx95", True),
-            envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.override(True),
             mock.patch.object(glue, "index_layer") as again,
         ):
             front_hip.front_enabled.cache_clear()
@@ -401,28 +397,26 @@ def _pool(**kw):
 
 
 class TestPoolHook(CustomTestCase):
-    def _resolve(self, pool, switch, hip=True, gfx95=True):
+    def _resolve(self, pool, hip=True, gfx95=True):
         from sglang.srt.mem_cache import memory_pool
 
         self.addCleanup(front_hip.front_enabled.cache_clear)
         with (
             mock.patch.object(memory_pool, "_is_hip", hip),
             mock.patch.object(front_hip, "_is_gfx95", gfx95),
-            envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.override(switch),
         ):
             front_hip.front_enabled.cache_clear()
             return pool._fused_front_kv_capture
 
-    def test_kimi_rows_with_the_switch_on(self):
-        self.assertIs(self._resolve(_pool(), switch=True), front_hip.capture_kv_write)
+    def test_kimi_rows_on_gfx950(self):
+        self.assertIs(self._resolve(_pool()), front_hip.capture_kv_write)
 
     def test_declines(self):
         for pool, kw in (
-            (_pool(), dict(switch=False)),
-            (_pool(), dict(switch=True, hip=False)),
-            (_pool(), dict(switch=True, gfx95=False)),
-            (_pool(kv_scale_ue8m0=False), dict(switch=True)),
-            (_pool(use_dsa=False), dict(switch=True)),
+            (_pool(), dict(hip=False)),
+            (_pool(), dict(gfx95=False)),
+            (_pool(kv_scale_ue8m0=False), dict()),
+            (_pool(use_dsa=False), dict()),
         ):
             with self.subTest(**kw):
                 self.assertIsNone(self._resolve(pool, **kw))

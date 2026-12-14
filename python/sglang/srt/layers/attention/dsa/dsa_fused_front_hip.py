@@ -1,5 +1,5 @@
-"""Kimi-K3.1 gfx950 DSA verify front fusion behind SGLANG_OPT_K3_DSA_FUSED_FRONT
-(default off), after TokenSpeed #3755. Applies to target-verify forwards of a DSA layer
+"""Kimi-K3.1 gfx950 DSA verify front fusion, after TokenSpeed #3755, on gfx950 wherever
+its checks pass. Applies to target-verify forwards of a DSA layer
 whose projection front ran in the monokernel (``_mono_pre``), with NoPE MLA, an FP8
 index-K cache and no DCP.
 
@@ -27,9 +27,8 @@ the forward thread (one process drives one device).
 
 Every decision depends on module setup, shapes and the current stream only (fixed
 while a graph is captured), so a captured graph and its replays agree, and every
-decline leaves the stock path to run. The switch is independent
-of SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE: the front makes its own index plan
-(``dsa_prologue_hip.index_qk_prep_plan``, the ``index`` part's) even with that off.
+decline leaves the stock path to run. The front makes its own index plan
+(``dsa_prologue_hip.index_qk_prep_plan``, the ``index`` part's).
 """
 
 from __future__ import annotations
@@ -40,7 +39,6 @@ from typing import Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
 _is_gfx95 = is_gfx95_supported()
@@ -48,7 +46,7 @@ _is_gfx95 = is_gfx95_supported()
 
 @functools.lru_cache(maxsize=1)
 def front_enabled() -> bool:
-    return _is_gfx95 and envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.get()
+    return _is_gfx95
 
 
 def _current_stream() -> Optional[torch.cuda.Stream]:
