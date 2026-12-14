@@ -1,5 +1,25 @@
 # NVIDIA megakernel versions in Docker images
 
+## Branch `muse-spark-agentx/consolidated`
+
+On this branch, `docker/Dockerfile` always builds Mega from
+`https://github.com/sgl-project/sgl-nvidia-mega.git` (branch
+`muse-spark-agentx/consolidated`) at `MUSE_SPARK_AGENTX_MEGA_COMMIT`, which equals
+`docker/mega-release-ref.txt`. It ignores the `SGL_NVIDIA_MEGA_REF` /
+`SGL_NVIDIA_MEGA_COMMIT` arguments that CI passes (Mega `main`), so CI and local
+builds of this branch contain the same Mega commit. To move the pin, update both.
+
+`lmsysorg/sglang:dev-muse-spark-agentx` (alias `dev-cu13-muse-spark-agentx`,
+`linux/amd64` and `linux/arm64`) is built from this branch by
+`release-docker-dev.yml`:
+
+```bash
+gh workflow run release-docker-dev.yml -R sgl-project/sglang \
+  --ref muse-spark-agentx/consolidated -f tag=muse-spark-agentx
+```
+
+The rest of this file describes Mega selection on SGLang `main`.
+
 Nightly/development image builds resolve the current Mega `main` commit at build
 time. Official release builds read the full Mega SHA in
 `docker/mega-release-ref.txt` from the corresponding SGLang release tag. Both
