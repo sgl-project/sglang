@@ -248,6 +248,9 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_HICACHE_HIT_RATE(
 
     # L2 host and L3 storage traffic must both be non-zero in the hit-rate test.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # Observed accept length ~4.54-4.63 over draft tokens=5 (~0.91-0.93), so 0.85
+    # leaves margin for sampling noise while catching spec-decode regressions.
+    accept_rate = 0.85
     # 3 groups x 32 prompts share a 28800-token system prompt plus a 3200-token
     # question; every request must succeed because a dropped one would make the
     # hit-rate accounting meaningless.

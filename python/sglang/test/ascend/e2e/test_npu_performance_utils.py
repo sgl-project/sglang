@@ -246,6 +246,22 @@ def _get_spec_num_draft_tokens(other_args):
     return int(args[idx + 1])
 
 
+def _get_spec_num_draft_tokens_from_model_config(model_config):
+    """Read --speculative-num-draft-tokens from a multi-node ``model_config``.
+
+    Multi-node PD-separation cases describe their servers with per-node arg
+    lists (``prefill_args`` / ``decode_args``) instead of a flat ``other_args``;
+    speculative decoding runs on the decode side, with prefill as a fallback.
+    """
+    if not isinstance(model_config, dict):
+        return None
+    for key in ("decode_args", "prefill_args"):
+        value = _get_spec_num_draft_tokens(model_config.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 # Package filtering keywords
 PACKAGE_FILTER_KEYWORDS = [
     "sglang",
@@ -1047,6 +1063,10 @@ def assert_metrics(self, metrics):
     spec_num_draft_tokens = _get_spec_num_draft_tokens(
         getattr(self, "other_args", None)
     )
+    if spec_num_draft_tokens is None:
+        spec_num_draft_tokens = _get_spec_num_draft_tokens_from_model_config(
+            getattr(self, "model_config", None)
+        )
     # accept_rate = accept_length / --speculative-num-draft-tokens.
     # Dump only when all inputs are present; the mandatory checks below
     # decide pass/fail when the baseline is set.
