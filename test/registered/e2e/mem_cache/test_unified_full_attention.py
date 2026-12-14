@@ -38,7 +38,25 @@ class TestUnifiedFullAttention(CustomTestCase):
         response.raise_for_status()
         return response.json()
 
+    def _wait_for_reclaimed(self, since):
+        """Wait for a fresh snapshot with no live requests or non-evictable KV."""
+        deadline = time.monotonic() + 30
+        while True:
+            response = requests.get(DEFAULT_URL_FOR_TEST + "/v1/loads", timeout=30)
+            response.raise_for_status()
+            load = response.json()["loads"][0]
+            if load["timestamp"] >= since and all(
+                load[field] == 0
+                for field in ("num_running_reqs", "num_waiting_reqs", "num_used_tokens")
+            ):
+                return
+            self.assertLess(
+                time.monotonic(), deadline, f"KV retirement pending: {load}"
+            )
+            time.sleep(0.05)
+
     def _flush_and_check_reclaimed(self):
+        since = time.time()
         deadline = time.monotonic() + 30
         while True:
             response = requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache", timeout=30)
@@ -46,12 +64,7 @@ class TestUnifiedFullAttention(CustomTestCase):
                 break
             self.assertLess(time.monotonic(), deadline, response.text)
             time.sleep(0.05)
-        response = requests.get(DEFAULT_URL_FOR_TEST + "/v1/loads", timeout=30)
-        response.raise_for_status()
-        load = response.json()["loads"][0]
-        self.assertEqual(load["num_running_reqs"], 0)
-        self.assertEqual(load["num_waiting_reqs"], 0)
-        self.assertEqual(load["num_used_tokens"], 0)
+        self._wait_for_reclaimed(since)
 
     def _pressure_and_reuse(self):
         """Evicted and cancelled KV must remain reusable across repeated cycles."""
@@ -98,6 +111,7 @@ class TestUnifiedFullAttention(CustomTestCase):
                         break
                 else:
                     self.fail("No active generation event before cancellation")
+                cancelled_since = time.time()
                 aborted = requests.post(
                     DEFAULT_URL_FOR_TEST + "/abort_request",
                     json={"rid": rid},
@@ -112,8 +126,9 @@ class TestUnifiedFullAttention(CustomTestCase):
                             break
                 else:
                     self.fail("Cancellation did not produce an abort result")
-            self._flush_and_check_reclaimed()
+            self._wait_for_reclaimed(cancelled_since)
             recovered = self._generate()
+            self.assertGreater(recovered["meta_info"]["cached_tokens"], 0)
             self.assertEqual(cold["output_ids"], recovered["output_ids"])
             outputs.append(recovered)
         self._flush_and_check_reclaimed()
