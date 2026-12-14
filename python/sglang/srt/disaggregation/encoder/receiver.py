@@ -22,7 +22,7 @@ import zmq
 import zmq.asyncio
 from aiohttp import ClientSession, ClientTimeout
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 from transformers import PretrainedConfig
 
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
