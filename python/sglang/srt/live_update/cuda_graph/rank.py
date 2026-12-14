@@ -38,7 +38,6 @@ import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.cost import GraphCosts
 from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
@@ -159,9 +158,8 @@ class GraphStep:
         region_swaps: Sequence[RegionSwap] = (),
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
-        costs: Optional[GraphCosts] = None,
     ) -> GraphPlan:
-        """Apply any local cost veto before agree(), never after the ranks have voted."""
+        """This rank's graph action for ``plan``, before anything changes."""
         self.graph_plan = self.updater.plan(
             plan=plan,
             swaps=swaps,
@@ -169,7 +167,6 @@ class GraphStep:
             region_swaps=region_swaps,
             edits=edits,
             compact=compact,
-            costs=costs,
         )
         return self.graph_plan
 

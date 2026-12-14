@@ -17,7 +17,6 @@ Modules:
 
     spec.py      the types exchanged: GraphAction, KernelRef, Launch, KernelSwap, OpSwap, RegionSwap, GraphPlan
     planner.py   plan_graph_update(): the rule from a live-update Plan and the rank's inventory to a GraphPlan
-    cost.py      GraphCosts: optional rank-local paired timings for choosing recapture over a safe update
     registry.py  GraphRegistry: template copies made at capture end, executable installs, the capture decorator
     driver.py    the CUDA driver calls on templates and executables
     updater.py   CudaGraphUpdater: apply, verify, compact and undo a GraphPlan on the registered graphs
@@ -37,20 +36,6 @@ Where it meets SGLang:
 - A ``KernelAdapter`` that also implements ``graph_swaps`` (rank.GraphAwareKernelAdapter) lets kernel builds be
   patched into graphs; without it a kernel edit recaptures.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
-
-Optional cost policy (off by default):
-
-- Use one ``costs = GraphCosts()`` per engine and rank. Pass it only when the caller can release and
-  recapture the same change from the new code. Start a new profile after changing the model, engine
-  configuration or hardware. ``gp = step.decide(plan=plan, swaps=swaps, costs=costs)`` sets
-  ``key = costs.current`` (None if ineligible). As usual, agree on all ranks' votes before teardown.
-- In calibration runs only, time both successful alternatives on equivalent pools. For a non-None key,
-  call ``costs.record(key, apply_ms=hot_ms, recapture_ms=cold_ms)``. Measure the entire synchronized
-  ``step.rebuild`` vs release, warmup and recapture with recording enabled. Exclude shared work,
-  canary and decide; do not use just the receipt's apply_ms. No calibration runs on live requests.
-- With at least three pairs for this graph layout and target mix, recapture if the median of the
-  last seven cold/hot ratios is below 0.9. Otherwise keep the safety planner's action. The policy
-  never enables a swap, changes a mandatory recapture, or discards a graph-only topology edit.
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):
 

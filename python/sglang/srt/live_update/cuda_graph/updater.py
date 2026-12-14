@@ -21,7 +21,6 @@ from typing import Callable, Mapping, Optional, Sequence
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, native
-from sglang.srt.live_update.cuda_graph.cost import GraphCosts
 from sglang.srt.live_update.cuda_graph.planner import (
     launch_coverage_error,
     plan_graph_update,
@@ -265,7 +264,6 @@ class CudaGraphUpdater:
         region_swaps: Sequence[RegionSwap] = (),
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
-        costs: Optional[GraphCosts] = None,
     ) -> GraphPlan:
         inventory = self.inventory(swaps or (), op_swaps, edits, region_swaps)
         gp = plan_graph_update(
@@ -282,16 +280,7 @@ class CudaGraphUpdater:
                 _check_source_coverage(self.registry.entries(), gp)
             except GraphUpdateRefused as exc:
                 gp = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
-        if costs is None:
-            return gp
-        return costs.choose(
-            plan,
-            gp,
-            inventory,
-            lambda: tuple(
-                (e.tag, driver.node_count(e.template)) for e in self.registry.entries()
-            ),
-        )
+        return gp
 
     @staticmethod
     def _bind_scratch(pairs, swap: RegionSwap, workspaces) -> list[OpSite]:

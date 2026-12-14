@@ -15,7 +15,6 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
-from sglang.srt.live_update.cuda_graph.cost import GraphCosts  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     probe,
@@ -23,7 +22,6 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_op_swap,
     verify_swap,
 )
-from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     EditKind,
@@ -113,33 +111,6 @@ class TestCudaGraphUpdater(unittest.TestCase):
 
     def _entry(self):
         return next(e for e in self.reg.entries() if e.graph() is self.g)
-
-    def test_cost_veto_before_rank_agreement(self):
-        costs = GraphCosts()
-        local, peer = GraphStep(self.upd), GraphStep(self.upd)
-        args = dict(plan=PLAN, swaps=[self.gelu])
-        fixed = peer.decide(**args)
-        self.assertIs(fixed.action, GraphAction.PATCH)
-        self.assertEqual(local.decide(costs=costs, **args), fixed)
-        self.assertEqual(
-            costs.current.pool, (("decode", len(driver.nodes(self._entry().template))),)
-        )
-        for _ in range(3):
-            costs.record(costs.current, apply_ms=5, recapture_ms=1)
-        veto = local.decide(costs=costs, **args)
-        self.assertTrue(veto.release_graphs)
-        for step in (local, peer):
-            self.assertTrue(step.agree([veto, fixed]).release_graphs)
-            self.assertEqual(step.stage_rerun(PLAN), (Stage.GRAPHS,))
-        self.assertTrue(torch.equal(self._run(), self.base))
-        self.assertEqual(local.decide(**args), fixed)
-        self.assertEqual(local.stage_rerun(PLAN), ())
-        local.rebuild()
-        try:
-            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
-        finally:
-            local.undo()
-        self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_patch_swaps_kernel_and_undo_restores(self):
         self.assertTrue(self.gelu.launcher_unchanged)

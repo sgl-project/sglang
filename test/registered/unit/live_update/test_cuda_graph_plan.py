@@ -2,14 +2,12 @@
 
 import ctypes
 import unittest
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import msgspec
 
 from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.cost import GraphCosts
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
@@ -267,118 +265,6 @@ class TestGraphSplice(CustomTestCase):
                 pdl_safe=False,
                 serialize_outputs=True,
             )
-
-
-class TestGraphCosts(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        self.costs = GraphCosts()
-        self.plan = _kernel_plan()
-        self.patch = plan_graph_update(
-            plan=self.plan, inventory=INVENTORY, swaps=[_swap()], compact=True
-        )
-        self.pool = (("decode", 120),) * 4
-        self.assertIs(self.choose(), self.patch)
-        self.key = self.costs.current
-        self.assertEqual(self.key.targets, (("kernel", SILU.name, 112),))
-
-    def choose(self, gp=None, inv=INVENTORY):
-        return self.costs.choose(self.plan, gp or self.patch, inv, lambda: self.pool)
-
-    def record(self, *times):
-        for hot, cold in times:
-            self.costs.record(self.key, apply_ms=hot, recapture_ms=cold)
-
-    def test_paired_median_and_clean_veto(self):
-        self.record((10, 5), (100, 60))
-        self.assertIs(self.choose(), self.patch)
-        self.record((1, 1000))
-        gp = self.choose()
-        self.assertTrue(gp.release_graphs)
-        self.assertIn("0.600", gp.reasons[0])
-        self.assertEqual(
-            gp, GraphPlan(action=GraphAction.RECAPTURE, reasons=gp.reasons)
-        )
-        self.assertEqual(self.costs.current, self.key)
-
-    def test_margin_and_sliding_window(self):
-        self.record(*[(10, 9)] * 7)
-        self.assertIs(self.choose(), self.patch)
-        self.record(*[(10, 8)] * 4)
-        self.assertTrue(self.choose().release_graphs)
-        self.record(*[(10, 11)] * 4)
-        self.assertIs(self.choose(), self.patch)
-
-    def test_only_comparable_samples_match(self):
-        self.record(*[(10, 1)] * 3)
-        self.assertTrue(self.choose().release_graphs)
-        for change in (
-            dict(compact=False),
-            dict(action=GraphAction.REINSTANTIATE),
-            dict(swaps=[msgspec.structs.replace(_swap(), new=SILU)]),
-        ):
-            gp = msgspec.structs.replace(self.patch, **change)
-            self.assertIs(self.choose(gp), gp)
-        inv = msgspec.structs.replace(INVENTORY, kernel_nodes={SILU.name: 111})
-        self.assertIs(self.choose(inv=inv), self.patch)
-        for pool in [(("decode", 121),) * 4, (("prefill", 120),) * 4, ()]:
-            self.pool = pool
-            self.assertIs(self.choose(), self.patch)
-        self.assertIsNone(self.costs.current)
-
-    def test_skip_ineligible_without_querying_graphs(self):
-        self.record(*[(10, 1)] * 3)
-        for gp in (
-            plan_graph_update(
-                plan=self.plan, inventory=GraphInventory(), swaps=[_swap()]
-            ),
-            plan_graph_update(plan=self.plan, inventory=INVENTORY, swaps=None),
-            plan_graph_update(
-                plan=self.plan,
-                inventory=INVENTORY,
-                swaps=[_swap()],
-                edits=[TopologyEdit(kind=EditKind.DUPLICATE, kernel=SILU)],
-            ),
-        ):
-            self.assertIs(self.costs.choose(self.plan, gp, INVENTORY, self.fail), gp)
-            self.assertIsNone(self.costs.current)
-        no_graphs = msgspec.structs.replace(self.plan, rerun=())
-        self.assertIs(
-            self.costs.choose(no_graphs, self.patch, INVENTORY, self.fail), self.patch
-        )
-
-    def test_region_and_op_site_counts(self):
-        inv = GraphInventory(
-            graphs=4, op_sites={"a": 9}, region_signatures={"a": ("x", "x", "z")}
-        )
-        region = RegionSwap(
-            region="a",
-            verified={"x": "1", "z": "2"},
-            covered_kernel_paths=self.plan.kernel_paths,
-        )
-        gp = plan_graph_update(plan=self.plan, inventory=inv, region_swaps=[region])
-        self.assertIs(self.choose(gp, inv), gp)
-        self.key = self.costs.current
-        self.assertEqual(self.key.targets[0][2], 3)
-        self.record(*[(10, 1)] * 3)
-        self.assertTrue(self.choose(gp, inv).release_graphs)
-        op = plan_graph_update(plan=self.plan, inventory=inv, op_swaps=[OpSwap(op="a")])
-        self.assertIs(self.choose(op, inv), op)
-        self.assertEqual(self.costs.current.targets, (("op", "a", 9),))
-
-    def test_invalid_and_evicted_samples(self):
-        for bad in (0, -1, float("inf"), float("nan")):
-            with self.assertRaises(ValueError):
-                self.record((1, bad))
-            with self.assertRaises(ValueError):
-                self.record((bad, 1))
-        with self.assertRaises(TypeError):
-            self.costs.record(None, apply_ms=1, recapture_ms=1)
-        self.record(*[(10, 1)] * 3)
-        for i in range(128):
-            other = replace(self.key, paths=(str(i),))
-            self.costs.record(other, apply_ms=10, recapture_ms=1)
-        self.assertIs(self.choose(), self.patch)
 
 
 class TestCudaGraphPlan(CustomTestCase):
