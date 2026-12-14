@@ -64,6 +64,28 @@ Breakable prefill graphs run the paged MoE layers as eager breaks.
   available at startup (within the container's memory limit) go to the disk tier, which then
   keeps 10 GiB of that free. Requires `--enable-paged-experts`.
 
+## Ascend eager expert transfers
+
+The experimental Ascend path targets one A3 device and unquantized BF16 experts in ND layout. Start with a local `Qwen/Qwen3-30B-A3B` checkpoint, an Ascend-enabled SGLang environment on Linux and enough lockable host RAM for all expert weights. This model needs 54 GiB for the routed expert rows alone. Allow additional memory for loading and the rest of the server.
+
+```bash
+MODEL_PATH=/path/to/Qwen3-30B-A3B
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 python -m sglang.launch_server \
+  --model-path "$MODEL_PATH" --device npu --dtype bfloat16 --tp-size 1 \
+  --moe-runner-backend auto --moe-a2a-backend none \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph \
+  --enable-paged-experts --paged-experts-num-resident 32 \
+  --paged-experts-staging-slots 2 --paged-experts-prefetch-mode on-demand
+```
+
+Choose `on-demand` to load pages only after routing. To compare prediction, restart with `--paged-experts-prefetch-mode next-layer` and the same slot count. On eligible consecutive MoE layers, decode uses the current layer input and the next router's weights to predict candidates. A successful prediction supplies the page from a staging slot via D2D. The real router still selects every expert for compute. Prefill uses demand loading. The disk tier must be off. The default policy `auto` retains the backend's existing behavior.
+
+Both explicit modes split each layer's `K` slots into `S` staging slots (`--paged-experts-staging-slots`, default 2) and `K - S` compute slots. Set `K` explicitly, reserve at least one staging slot, and keep at least `top_k` compute slots. In the example, 30 slots serve the GEMM and two hold predictions. Across 48 layers, the expert tables occupy 13.5 GiB including 0.84375 GiB for staging. These are weight payload sizes. The KV cache, activations and allocator overhead require additional device memory.
+
+Read `internal_states[0].paged_experts` from `/server_info` before and after your workload. Each layer reports cumulative page requests, ready hits, demand misses, H2D bytes by source of request, and D2D bytes. `prefetch_pending` counts staged predictions that may still be used. When computing a waste rate for a finite run, report pending pages separately. In-flight and occupied staging bytes are subsets of the fixed table allocation. The worker also reports allocator and RSS peaks over its process lifetime, major faults and storage read bytes when available. Use differences in the storage and paging counters after warmup. Measure exposed compute waits on a separate NPU profiler run, since a wait-event count has no time unit.
+
+For an offline budget plan across independent devices, call `plan_device_budgets(devices, total_bytes)` from `sglang.srt.layers.moe.paged_experts.budget`. For each device, pass the expert page size, available cache bytes after other reservations, minimum slots including staging, a comparable load estimate, and access counts per expert over the same window. The result maps each device to a whole-slot count under its local cap and the shared byte budget. A caller can use the result when configuring executors. Changing live table sizes requires a separate scheduler and safe migration of outstanding copies.
+
 ## Supported Configurations and Limitations
 
 - **Quantization:**

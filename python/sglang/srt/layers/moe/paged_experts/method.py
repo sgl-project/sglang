@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 from types import SimpleNamespace
 from typing import Optional
@@ -60,11 +61,15 @@ from sglang.srt.runtime_context import (
 
 logger = logging.getLogger(__name__)
 
+# Profile-marker ids for layers without ``layer_id`` (non-serving contexts).
+_UNNUMBERED_LAYERS = itertools.count()
+
 
 class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     """Wraps a fused-MoE method so it runs over a K-slot GPU table paged from host memory.
 
-    An ``nn.Module`` like the methods it wraps, so it can replace one as a layer's child."""
+    An ``nn.Module`` like the methods it wraps, so it can replace one as a layer's child.
+    """
 
     def __init__(
         self,
@@ -74,12 +79,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         num_resident: int,
         graphs: bool = False,
         auto_size: bool = False,
+        staging_slots: int = 0,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
         self.format = expert_format
         self.num_experts = num_experts
         self.num_resident = num_resident
+        self.staging_slots = staging_slots
         self.host_rows = (
             num_experts  # experts in pinned host rows: fewer on the disk tier
         )
@@ -193,12 +200,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
         self.contract = None
         self._create_runner(layer)
+        backend = getattr(getattr(self.runner, "runner_backend", None), "value", None)
+        if backend == "ascend":
+            # Import backend registration only for a paged Ascend layer.
+            from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
+        elif self.staging_slots:
+            raise RuntimeError(
+                "Explicit expert transfer modes require the Ascend MoE runner"
+            )
         self.contract = contract_for(self.runner)
         self.contract.check_layer(layer, self.format)
         check_runs_its_runner(self.base_method)
         self.contract.validate(get_exec())
         if (
-            self.contract.runner_config(moe_runner_config, self.num_resident)
+            self.contract.runner_config(moe_runner_config, self.active_slots)
             is not None
         ):
             self._create_runner(layer)
@@ -320,15 +335,19 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         layer.num_local_experts = num_slots
         layer._num_local_routed = layer._num_global_routed = num_slots
 
+    @property
+    def active_slots(self) -> int:
+        return self.num_resident - self.staging_slots
+
     def _create_runner(self, layer) -> None:
         """The base runner for the current K, configured by the contract once it is known."""
         config = None
         if self.contract is not None:
             config = self.contract.runner_config(
-                self.moe_runner_config, self.num_resident
+                self.moe_runner_config, self.active_slots
             )
         if config is None:
-            config = runner_config(self.moe_runner_config, self.num_resident)
+            config = runner_config(self.moe_runner_config, self.active_slots)
         self.base_method.create_moe_runner(layer=layer, moe_runner_config=config)
         self.runner = runner_of(self.base_method, layer)
 
@@ -349,7 +368,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def _build(self, layer):
         """The executors and, with CUDA graphs, the device residency, for the final K."""
-        self.policy = LRUPolicy(self.num_resident)
+        self.policy = LRUPolicy(self.active_slots)
         self.store.bind(layer, device_planned=self.graphs)
         residency = None
         if self.graphs:
@@ -365,8 +384,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 contract=self.contract,
                 routed_scaling_factor=self.routed_scaling_factor,
             )
+        base_method = self.format.runner_method(self.base_method)
+        if self.staging_slots:
+            from sglang.srt.hardware_backend.npu.moe.paged_experts import (
+                AscendComputeSlots,
+            )
+
+            base_method = AscendComputeSlots(self.runner, layer, self.active_slots)
         self.executor = EagerExecutor(
-            base_method=self.format.runner_method(self.base_method),
+            base_method=base_method,
             store=self.store,
             policy=self.policy,
             contract=self.contract,
@@ -374,6 +400,16 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             device_residency=residency,
         )
+        if self.staging_slots:
+            self.executor.enable_async(layer, staging_slots=self.staging_slots)
+            # Profile markers name every copy "<mode>/<layer>/<seq>/<kind>/<slot>";
+            # without a layer_id, number the transfers in construction order.
+            layer_id = getattr(layer, "layer_id", None)
+            if layer_id is None:
+                layer_id = next(_UNNUMBERED_LAYERS)
+            self.executor.transfer.marker_base = (
+                f"{get_exec().moe.paged_experts_prefetch_mode}/{layer_id}"
+            )
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -400,9 +436,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 TopKOutputChecker.format_is_standard(topk_output)
                 and dispatch_output.hidden_states_scale is None
                 and dispatch_output.hidden_states_pre_quant is None
-            ), (
-                "Paged experts: breakable CUDA graphs need standard, unquantized MoE inputs"
-            )
+            ), "Paged experts: breakable CUDA graphs need standard, unquantized MoE inputs"
             out = torch.empty_like(dispatch_output.hidden_states)
             self._run_eager_into(
                 layer,
@@ -476,6 +510,16 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     num_resident = min(
         requested if requested is not None else _router_top_k(layer), num_experts
     )
+    moe = get_exec().moe
+    staging_slots = 0
+    if moe.paged_experts_prefetch_mode != "auto":
+        staging_slots = moe.paged_experts_staging_slots
+        top_k = _router_top_k(layer)
+        if staging_slots < 1 or num_resident - staging_slots < top_k:
+            raise ValueError(
+                f"Paged experts: effective resident count {num_resident} minus staging "
+                f"count {staging_slots} must cover router top-k {top_k}, with at least one staging slot"
+            )
     if requested is not None and check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
         # NEXTN target verify and draft extend capture a full chain per request.
         # The decision to use the device executor is based on routed entries,
@@ -497,6 +541,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+        staging_slots=staging_slots,
     )
 
 

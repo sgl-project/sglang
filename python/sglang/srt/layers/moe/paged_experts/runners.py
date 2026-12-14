@@ -37,7 +37,8 @@ COMPACT_ROWS = 4096
 
 def run_on_slots(base_method, layer, dispatch_output, slots, outside: int = 0):
     """Run the base method over the K-slot table: routed entry i goes to GPU slot ``slots[i]``;
-    entries at -1 get expert id ``outside`` and router weight 0, so they contribute nothing."""
+    entries at -1 get expert id ``outside`` and router weight 0, so they contribute nothing.
+    """
     masked = slots < 0
     topk_output = dispatch_output.topk_output
     wave_output = dispatch_output._replace(
@@ -70,7 +71,8 @@ class RunnerContract:
 
     def runner_config(self, moe_runner_config, num_slots: int):
         """The config to build the base runner with for ``num_slots`` slots, when it is not
-        the shared one (``runner_config``: per-expert outputs); None keeps the shared one."""
+        the shared one (``runner_config``: per-expert outputs); None keeps the shared one.
+        """
         return None
 
     def check_layer(self, layer, expert_format) -> None:
@@ -144,7 +146,8 @@ class CombiningContract(RunnerContract):
     A runner without a local expert range (``drops_outside = False``) computes every id it is
     given: the entries of other experts then go to slot 0 with weight 0, so they add nothing,
     but every wave computes every entry of the step. Such a runner's tables are as wide as its
-    expert count, so its contract's ``runner_config`` builds it with ``num_experts`` = K."""
+    expert count, so its contract's ``runner_config`` builds it with ``num_experts`` = K.
+    """
 
     combines = True
     #: Whether the runner drops ids outside its local experts ``[0, K)`` before its GEMMs.
@@ -391,9 +394,9 @@ class MarlinContract(RunnerContract):
         self, base_method, layer, dispatch_output, slots, merged, num_entries=None
     ):
         # Only the wave's entries, compacted: the runner sees no masked rows.
-        assert _unquantized_inputs(dispatch_output), (
-            "Paged experts: compacted waves need unquantized MoE inputs"
-        )
+        assert _unquantized_inputs(
+            dispatch_output
+        ), "Paged experts: compacted waves need unquantized MoE inputs"
         for entries in _compact_calls(slots, num_entries):
             merged = _run_compacted(
                 base_method, layer, dispatch_output, slots, entries, merged
@@ -454,7 +457,8 @@ def runner_of(base_method, layer):
 def check_runs_its_runner(base_method) -> None:
     """Raise if the base method's ``apply`` would not run its runner: on XPU some methods call
     sgl-kernel's fused MoE instead, which sums the top-k outputs over all experts (paged
-    experts cannot split it into waves yet). The other methods always run their runner."""
+    experts cannot split it into waves yet). The other methods always run their runner.
+    """
     from sglang.srt.layers.moe.paged_experts.store import accelerator_type
 
     if accelerator_type() != "xpu":
@@ -499,7 +503,7 @@ def contract_for(runner) -> RunnerContract:
     if contract is not None:
         return contract
     raise RuntimeError(
-        "Paged experts: requires the triton, Marlin or flashinfer_cutlass MoE runner, the "
+        "Paged experts: requires a triton, Marlin, flashinfer_cutlass or registered backend runner, the "
         f"layer's method uses {getattr(backend, 'value', None)}; select one with "
         "--moe-runner-backend if its quantization method supports it"
     )

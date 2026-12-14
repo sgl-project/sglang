@@ -9,6 +9,7 @@ decode up to ``K // top_k`` requests. Both finish through the same contract.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -47,6 +48,25 @@ class EagerExecutor:
         self.routed_scaling_factor = routed_scaling_factor
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
+        self.transfer = None
+        self.predict_next = None
+
+    def enable_async(self, layer, staging_slots: int):
+        """After the final slot allocation, partition the eager runner's fixed table."""
+        from sglang.srt.layers.moe.paged_experts.transfer import EagerTransfer
+
+        if self.device_residency is not None or not self.contract.combines:
+            raise ValueError(
+                "Async eager paging requires a host-planned combining runner"
+            )
+        if self.transfer is not None:
+            raise RuntimeError("Async eager paging is already enabled")
+        self.transfer = EagerTransfer.for_layer(
+            self.store, self.policy, layer, self.num_experts, staging_slots
+        )
+
+    def prefetch(self, expert_ids):
+        return self.transfer.prefetch(expert_ids) if self.transfer is not None else 0
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
@@ -58,7 +78,9 @@ class EagerExecutor:
                 "Paged experts: a captured decode batch routes more entries than the K "
                 "resident slots; capture batch sizes must stay at or below K // top_k"
             )
-        out = self._run(layer, dispatch_output)
+        demand = self.transfer.demand() if self.transfer is not None else nullcontext()
+        with demand:
+            out = self._run(layer, dispatch_output)
         if r is not None:
             r.store_from(self.policy)
         return out
@@ -75,15 +97,23 @@ class EagerExecutor:
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=ids.device)
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
-        routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
+        predicted = None
+        if self.predict_next is not None:
+            routed, predicted = self.predict_next.read_routes(
+                dispatch_output.hidden_states, counts
+            )
+        else:
+            routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
         distinct = [e for e in range(self.num_experts) if routed[e]]
         with self.store.host_planned():
             waves = plan_waves(
-                policy=self.policy,
+                policy=self.policy.fork() if self.transfer is not None else self.policy,
                 distinct=distinct,
                 in_host_rows=self.store.in_host_rows(),
             )
-            merged = self._run_waves(layer, dispatch_output, waves, routed, topk_ids)
+            merged = self._run_waves(
+                layer, dispatch_output, waves, routed, topk_ids, predicted
+            )
         return StandardCombineInput(
             hidden_states=self.contract.finish(
                 merged=merged,
@@ -92,7 +122,9 @@ class EagerExecutor:
             )
         )
 
-    def _run_waves(self, layer, dispatch_output, waves, routed, topk_ids):
+    def _run_waves(
+        self, layer, dispatch_output, waves, routed, topk_ids, predicted=None
+    ):
         """The step's merged entries, or for a runner that combines, its output: one wave's
         as the runner returns it, several waves' added in FP32."""
         merged = None
@@ -105,20 +137,35 @@ class EagerExecutor:
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
-            self.store.page_in(layer=layer, loads=wave.loads)
             slots = to_slot[w][topk_ids]
-            if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
-                # Only padding is outside the wave.
-                merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
-                break
-            out = self.contract.run_wave(
-                base_method=self.base_method,
-                layer=layer,
-                dispatch_output=dispatch_output,
-                slots=slots,
-                merged=None if self.contract.combines else merged,
-                num_entries=sum(routed[e] for e in wave.experts),
-            )
+            if self.transfer is not None:
+                with self.transfer.wave(wave):
+                    if w == 0 and predicted:
+                        self.predict_next.prefetch(predicted)
+                    # Masked entries have weight zero. Route them to a protected
+                    # slot too, since this combining runner executes every index.
+                    out = run_on_slots(
+                        self.base_method,
+                        layer,
+                        dispatch_output,
+                        slots,
+                        outside=wave.slots[0] if wave.slots else 0,
+                    )
+            else:
+                self.store.page_in(layer=layer, loads=wave.loads)
+                if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
+                    merged = run_on_slots(
+                        self.base_method, layer, dispatch_output, slots
+                    )
+                    break
+                out = self.contract.run_wave(
+                    base_method=self.base_method,
+                    layer=layer,
+                    dispatch_output=dispatch_output,
+                    slots=slots,
+                    merged=None if self.contract.combines else merged,
+                    num_entries=sum(routed[e] for e in wave.experts),
+                )
             if not self.contract.combines or merged is None:
                 merged = out
             else:

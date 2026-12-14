@@ -29,6 +29,12 @@ class LRUPolicy:
         # Logical expert -> slot for the resident experts, least recently used first.
         self.resident = OrderedDict((e, e) for e in range(num_slots))
 
+    def fork(self) -> LRUPolicy:
+        """Preview a multi-wave plan without publishing slots for unsubmitted waves."""
+        policy = LRUPolicy(self.num_slots)
+        policy.resident = self.resident.copy()
+        return policy
+
     def place(self, experts: List[int]) -> Wave:
         """Make ``experts`` (at most ``num_slots``) resident and return where they are."""
         for e in experts:
@@ -68,7 +74,8 @@ def plan_waves(
 
 class DeviceResidency:
     """The LRU residency state on the GPU, which the decide kernel updates in place, plus the
-    buffers of its page-in plan. Slots start holding experts 0..K-1, like ``LRUPolicy``."""
+    buffers of its page-in plan. Slots start holding experts 0..K-1, like ``LRUPolicy``.
+    """
 
     def __init__(self, num_experts: int, num_slots: int, device):
         i32 = dict(dtype=torch.int32, device=device)

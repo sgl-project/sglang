@@ -2369,6 +2369,14 @@ class Scheduler(
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        if get_exec().moe.enable_paged_experts:
+            runner = self.tp_worker.model_runner
+            if runner.device == "npu":
+                from sglang.srt.layers.moe.paged_experts.telemetry import (
+                    close_npu_paging,
+                )
+
+                close_npu_paging(runner.model)
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:

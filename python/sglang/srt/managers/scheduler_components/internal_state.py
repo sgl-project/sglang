@@ -50,6 +50,7 @@ class SchedulerInternalStateController:
         for contribute in (
             self._add_topology,
             self._add_memory_usage,
+            self._add_npu_paged_experts,
             self._add_disaggregation,
             self._add_elastic_ep,
             self._add_speculative,
@@ -89,6 +90,17 @@ class SchedulerInternalStateController:
                 None if draft_worker is None else draft_worker.graph_memory_usage
             ),
         )
+
+    def _add_npu_paged_experts(self, state: Dict[str, Any]) -> None:
+        if not get_exec().moe.enable_paged_experts:
+            return
+        runner = self.scheduler.tp_worker.model_runner
+        if runner.device == "npu":
+            from sglang.srt.layers.moe.paged_experts.telemetry import npu_paging_state
+
+            counters = npu_paging_state(runner.model)
+            if counters is not None:
+                state["paged_experts"] = counters
 
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph

@@ -80,6 +80,33 @@ def handle_moe_kernel_config(server_args: Any):
 
     cfg = resolving_view(server_args)
 
+    if cfg.paged_experts_prefetch_mode != "auto":
+        if not cfg.enable_paged_experts or cfg.device != "npu":
+            raise ValueError(
+                "Explicit expert transfer modes require --enable-paged-experts --device npu."
+            )
+        if (
+            cfg.moe_runner_backend not in ("ascend", "auto")
+            or cfg.moe_a2a_backend != "none"
+        ):
+            raise ValueError(
+                "Explicit expert transfer modes require the ascend runner and --moe-a2a-backend none."
+            )
+        if cfg.enable_torch_compile or cfg.speculative_algorithm:
+            raise ValueError(
+                "Explicit expert transfer modes require eager, non-speculative execution."
+            )
+        if cfg.paged_experts_enable_disk:
+            raise ValueError(
+                "Explicit expert transfer modes require the disk tier off."
+            )
+        if cfg.paged_experts_num_resident in (None, "auto"):
+            raise ValueError(
+                "Specify --paged-experts-num-resident for explicit transfer modes."
+            )
+        if cfg.paged_experts_staging_slots < 1:
+            raise ValueError("--paged-experts-staging-slots must be positive.")
+
     if cfg.paged_experts_enable_disk and not cfg.enable_paged_experts:
         raise ValueError(
             "The argument paged-experts-enable-disk requires --enable-paged-experts."

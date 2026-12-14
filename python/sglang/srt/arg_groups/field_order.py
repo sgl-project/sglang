@@ -608,5 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "paged_experts_prefetch_mode",
+    "paged_experts_staging_slots",
 )
 # fmt: on

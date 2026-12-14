@@ -68,7 +68,8 @@ def kv_floor(model_context_len: int) -> KVFloor:
 def static_budget_bytes(kv_configurator, pre_model_load_memory: float) -> int:
     """What is left of the static budget (``--mem-fraction-static``): free memory less the
     non-static slack and the multimodal reserve, as the KV configurator measures it (its other
-    terms are for multi-GPU and post-capture KV sizing, which paged experts do not run)."""
+    terms are for multi-GPU and post-capture KV sizing, which paged experts do not run).
+    """
     from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
     from sglang.srt.utils.device import get_available_gpu_memory
 

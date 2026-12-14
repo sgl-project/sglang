@@ -191,7 +191,8 @@ class ExpertLoads:
     """A layer's expert loads until the post-load step. A load waits (``defer``) as a write
     on a view of the mapped checkpoint, and ``rows`` replays a few experts' loads into K rows,
     so no table of all E experts is filled; a load that cannot wait (a stacked tensor, a
-    copy) sends the waiting loads and every later one to ``table``, as without waiting."""
+    copy) sends the waiting loads and every later one to ``table``, as without waiting.
+    """
 
     def __init__(
         self,
@@ -284,7 +285,8 @@ class ExpertLoads:
     def page_out(self, experts: Iterable[int]) -> None:
         """Give the checkpoint pages of ``experts``' waiting loads back (``MADV_PAGEOUT``), once
         replayed, so that they push no other memory to swap. The kernel reclaims them
-        synchronously, so this runs on a thread of its own, next to the next chunk's replay."""
+        synchronously, so this runs on a thread of its own, next to the next chunk's replay.
+        """
         views = [v for e in experts for _, _, v in self._writes.get(e, ())]
         if not views or _MADV_PAGEOUT is None:
             return

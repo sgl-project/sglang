@@ -1192,16 +1192,16 @@ class ExecMoe(msgspec.Struct):
     # -------------------------------------------------------------------------
     enable_paged_experts: A[
         bool,
-        "Keep only --paged-experts-num-resident (K) routed experts per MoE layer on the GPU and "
-        "page the rest from pinned host memory on demand. Single GPU; the experts must run on the "
-        "triton or Marlin MoE runner (supported quantizations: see the Paged Experts docs). "
-        "Decode CUDA graphs (full backend) are captured up to K // top_k requests; prefill "
-        "graphs must be breakable or disabled.",
+        "Keep K expert slots per MoE layer on a single device and page weights from pinned "
+        "host memory. Supported runners include Triton, Marlin, FlashInfer CUTLASS and "
+        "Ascend (eager, unquantized BF16 ND). On CUDA, full decode graphs are captured up "
+        "to K // top_k requests and prefill graphs must be breakable or disabled. See the "
+        "Paged Experts docs for supported runner and quantization combinations.",
     ] = False
     paged_experts_num_resident: A[
         Optional[int],
         Arg(
-            help="Number of routed experts per MoE layer kept resident on the GPU, at least the "
+            help="Total device slots per MoE layer (including any staging slots), at least the "
             "router's top-k; or 'auto' (the default): as many as fit in --mem-fraction-static "
             "next to a KV cache of --max-total-tokens, else of up to --max-running-requests, if "
             "you set it (else 1), requests of --context-length (default: the model's), at "
@@ -1209,6 +1209,17 @@ class ExecMoe(msgspec.Struct):
             type_parser=_paged_experts_num_resident,
         ),
     ] = None
+    paged_experts_prefetch_mode: A[
+        Literal["auto", "on-demand", "next-layer"],
+        "Expert transfer policy. 'auto' uses the existing backend policy. On eager BF16 ND "
+        "Ascend, 'on-demand' disables all predictive copies and 'next-layer' predicts "
+        "expert pages during decode. Both use the same total slot count.",
+    ] = "auto"
+    paged_experts_staging_slots: A[
+        int,
+        "Slots per layer reserved from --paged-experts-num-resident for transfers in "
+        "on-demand and next-layer modes. The remaining slots must cover the router's top-k.",
+    ] = 2
     paged_experts_enable_disk: A[
         bool,
         "Let Paged Experts write to disk under $SGLANG_CACHE_DIR/paged_experts: each MoE "

@@ -111,7 +111,8 @@ class _CacheCase(CustomTestCase):
         created=0.0,
     ):
         """A start through the cache in ``folder``: ``wait``, the loads wait (replays of the
-        unchecked experts are counted in ``self.replayed``; ``replay=False`` drops them)."""
+        unchecked experts are counted in ``self.replayed``; ``replay=False`` drops them).
+        """
         repacks = path == "repack"
         layer = _w13_layer(num_slots, created)
         self.replayed = 0
@@ -249,7 +250,8 @@ class TestExpertCache(_CacheCase):
     def test_round_trip_keeps_every_tensor(self):
         """Rows of 16 KiB, 6-byte and empty tensors survive a write and a read, also in
         batches smaller than the layer, read straight into page-aligned rows of whole pages
-        and through the bounce buffer otherwise; an entry with another key is not read."""
+        and through the bounce buffer otherwise; an entry with another key is not read.
+        """
         host = {
             "w13_qweight": torch.randint(0, 1 << 30, (E, 32, 128), dtype=torch.int32),
             "w13_scales": torch.randn(E, 3).bfloat16(),
@@ -518,7 +520,8 @@ class TestFailures(_CacheCase):
 class TestFlag(CustomTestCase):
     def test_enable_disk_requires_paged_experts(self):
         """--paged-experts-enable-disk alone is refused when the MoE arguments resolve.
-        Control: with --enable-paged-experts the check passes (to the next step, stubbed)."""
+        Control: with --enable-paged-experts the check passes (to the next step, stubbed).
+        """
         from sglang.srt.arg_groups import moe_hook
         from sglang.srt.server_args import ServerArgs
 

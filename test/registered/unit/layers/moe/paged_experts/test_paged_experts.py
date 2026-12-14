@@ -67,7 +67,8 @@ def _captured(graph, **kwargs):
     runs first, then leaves every live object alone until the capture ends). A capture without
     it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
     same stream; torch's pinned allocator then records the block's free on a capturing stream,
-    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
+    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``).
+    """
     with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
         yield
 
@@ -169,7 +170,8 @@ _EXPERT_CACHE = "sglang.srt.layers.moe.paged_experts.expert_cache."
 
 def _create(method, layer, contract):
     """Create the base method's expert tensors and runner as FusedMoE does, with
-    ``contract`` for the runner and loads that wait (a mapped safetensors checkpoint)."""
+    ``contract`` for the runner and loads that wait (a mapped safetensors checkpoint).
+    """
     with (
         patch(_METHOD + "_loads_mapped_files", return_value=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
@@ -387,7 +389,8 @@ class TestCutlassDropsIdsOutsideItsExperts(CustomTestCase):
         """What the combining contract relies on: with K experts in its tables, FlashInfer's
         CUTLASS MoE computes nothing for a route to id K, even with router weight 1, so the
         output equals the step without that route (sent to expert 0 with weight 0).
-        Negative control: the same route to expert 1 with weight 1 changes the output."""
+        Negative control: the same route to expert 1 with weight 1 changes the output.
+        """
         moe = _flashinfer_cutlass()
         torch.manual_seed(0)
         tokens, hidden, inter, k = 16, 256, 128, 4
@@ -601,6 +604,7 @@ class TestNextnCompat(CustomTestCase):
         moe = SimpleNamespace(
             enable_eplb=False,
             paged_experts_num_resident=num_resident,
+            paged_experts_prefetch_mode="auto",
             enable_fused_moe_sum_all_reduce=False,
         )
         features = SimpleNamespace(
@@ -913,9 +917,10 @@ class TestSizing(CustomTestCase):
             rest = kvc_mod.KVCacheConfigurator._handle_max_mamba_cache(
                 fake, rest_bytes / sizing._GIB
             )
-        return round(
-            (rest_bytes / sizing._GIB - rest) * sizing._GIB
-        ), sched.max_mamba_cache_size
+        return (
+            round((rest_bytes / sizing._GIB - rest) * sizing._GIB),
+            sched.max_mamba_cache_size,
+        )
 
     def test_mamba_charge_and_share_match_sglang(self):
         """Our Mamba charge and share are SGLang's own: with --max-mamba-cache-size set (as
@@ -1448,7 +1453,8 @@ class TestReplay(CustomTestCase):
         expert in after it, the step replays and the timeout is counted and warned about. The
         read keeps its row and the expert its slot held is dropped. A read that fails is
         answered at once (the step does not wait out its timeout) and raises, and the tier
-        refuses later steps; control: unanswered, the failed step waits out the timeout."""
+        refuses later steps; control: unanswered, the failed step waits out the timeout.
+        """
         import ctypes
         import time
 
@@ -1562,7 +1568,8 @@ class TestReplay(CustomTestCase):
 
     def test_a_replay_starts_from_the_saved_recurrent_state(self):
         """Each replay advances the recurrent state of the step's requests from where the step
-        started, not where the last replay left it; other slots keep what the step wrote."""
+        started, not where the last replay left it; other slots keep what the step wrote.
+        """
         from sglang.srt.model_executor.runner_backend_utils import replay_hooks
 
         conv = torch.zeros(2, 6, 3)  # [layers, slots, ...]

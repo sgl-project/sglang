@@ -41,7 +41,8 @@ MARGIN, MAX_COPIES, MAX_BLOCKS = 0.0, 3, 32
 
 def copy_blocks(core_count: int) -> int:
     """The pre-copy's grid: half the device's SMs, at most ``MAX_BLOCKS``, so the copy beside a
-    layer's compute takes no larger share of a smaller GPU than of the one it was measured on."""
+    layer's compute takes no larger share of a smaller GPU than of the one it was measured on.
+    """
     return max(1, min(MAX_BLOCKS, core_count // 2))
 
 

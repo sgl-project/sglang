@@ -819,7 +819,8 @@ def check_groups(step, store: HostExpertStore, groups, first) -> Optional[List[i
 
 def checked_groups(num_experts: int, width: int) -> List[List[int]]:
     """The experts a start that reads the cache loads and compares, in groups of at most
-    ``width``: 0..t-1, the last t, t sampled anew per start, and 1..t (the mixing check)."""
+    ``width``: 0..t-1, the last t, t sampled anew per start, and 1..t (the mixing check).
+    """
     t = min(width, num_experts)
     if num_experts <= t:
         return [list(range(num_experts))]
@@ -931,7 +932,8 @@ def _model() -> Optional[_Model]:
 
 def _identity(folder: str, files: Sequence[str]) -> str:
     """A digest of the checkpoint's weight files and its folder's ``*.json``: their real
-    paths (an HF snapshot's links resolve to their blobs), sizes and modification times."""
+    paths (an HF snapshot's links resolve to their blobs), sizes and modification times.
+    """
     paths = sorted(files) + sorted(glob.glob(os.path.join(folder, "*.json")))
     parts = []
     for path in paths:
@@ -1077,7 +1079,8 @@ _KEYED = re.compile(r"(.+)-[0-9a-f]{24}")
 @functools.lru_cache(maxsize=None)  # once per directory and process
 def _prune_other_keys(directory: str) -> None:
     """Remove the model's entries under other keys, once one is written under this key: a
-    model keeps one set. A start still reading one of them rebuilds what it has not read."""
+    model keeps one set. A start still reading one of them rebuilds what it has not read.
+    """
     mine = _KEYED.fullmatch(os.path.basename(directory))
     if mine is None:
         return

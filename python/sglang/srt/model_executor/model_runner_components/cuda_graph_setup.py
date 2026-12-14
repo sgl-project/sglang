@@ -448,6 +448,18 @@ def capture_cuda_graphs(
 
     """
 
+    moe = get_exec().moe
+    if (
+        moe.enable_paged_experts
+        and moe.paged_experts_prefetch_mode == "next-layer"
+        and not model_runner.is_draft_worker
+    ):
+        from sglang.srt.layers.moe.paged_experts.next_layer import install
+
+        # Fixed-size eager executors are final after the post-load step, even
+        # on platforms that skip capture_decode_graph entirely.
+        install(model_runner.model)
+
     model_runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(
         model_runner
     )
@@ -786,7 +798,12 @@ def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:
     """Capture device graphs."""
-    if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
+    moe = get_exec().moe
+    if (
+        moe.enable_paged_experts
+        and moe.paged_experts_prefetch_mode == "auto"
+        and not model_runner.is_draft_worker
+    ):
         from sglang.srt.layers.moe.paged_experts.precopy import install
 
         # The paged executors are final (sizing ran with the memory pool): link the

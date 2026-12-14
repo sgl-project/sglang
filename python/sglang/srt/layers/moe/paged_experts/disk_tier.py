@@ -262,9 +262,11 @@ def tier_cache(
             num_experts,
             (model.budget_bytes or 0) / _GIB,
             os.path.dirname(cache.path),
-            f"; all of them in the {model.token_routed} layers routed by token id"
-            if model.token_routed
-            else "",
+            (
+                f"; all of them in the {model.token_routed} layers routed by token id"
+                if model.token_routed
+                else ""
+            ),
         )
     return cache
 
@@ -347,7 +349,8 @@ _fine_slack = threading.local()
 
 def _fine_timer_slack() -> None:
     """Give the calling thread a 1 ns timer slack, once: the resolve's 50 us poll sleep takes
-    ~107 us under Linux's default 50 us slack (a layer's row is seen that much later)."""
+    ~107 us under Linux's default 50 us slack (a layer's row is seen that much later).
+    """
     if getattr(_fine_slack, "set", False):
         return
     _fine_slack.set = True
@@ -645,7 +648,8 @@ class TieredExpertStore(HostExpertStore):
         is published (the host starts reading the disk), then the host-row hits are copied
         while it reads, and the step waits for its reads (``await_reads``). The host never
         reads into a row these copies read: ``plan`` skips the rows stamped with the published
-        clock. Outside a capture the host pages them in after the step (``resolve_pending``)."""
+        clock. Outside a capture the host pages them in after the step (``resolve_pending``).
+        """
         from sglang.kernels.ops.moe.paged_experts import (
             paged_experts_rows_to_slots,
             paged_experts_tiered_plan,
@@ -808,7 +812,8 @@ class _DeviceState:
         """In a captured step, for the layer's plan kernel (``paged_experts_tiered_plan``),
         which writes the layer's row to the host and then its clock (never 0 after a step) as
         the flag that the row has landed: the row's and the flag's UVA addresses and the row's
-        length, or None when the layer does not publish (a layer on the CPU: unit tests only)."""
+        length, or None when the layer does not publish (a layer on the CPU: unit tests only).
+        """
         _, stores, mailbox = self.groups[
             (store.num_slots, store.num_experts, store.num_rows)
         ]
