@@ -320,10 +320,9 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True)
-        # Indexed by local physical expert slot so EPLB placement & live
-        # rebalancing stay aligned with self.experts without runtime indirection.
+        # Keep norm scales in the same local physical slots as the routed weights.
         self.expert_output_norm = ErgoNormScale((n_loc, h))
-        sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        sh_tp = (p.shared_experts_tp_size or 1) > 1
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.shared_up_proj = _lin.ColumnParallelLinear(

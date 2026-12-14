@@ -192,6 +192,39 @@ def _ergo_config(num_experts: int) -> ErgoConfig:
 
 
 class TestErgoExpertLocation(CustomTestCase):
+    def test_routed_norm_slots_independent_of_shared_expert_tp(self):
+        config = _ergo_config(num_experts=4)
+        moe = types.SimpleNamespace(ep_num_redundant_experts=2)
+        parallel = types.SimpleNamespace(
+            moe_tp_size=1, moe_ep_size=2, moe_ep_rank=1, attn_tp_size=2, attn_tp_rank=1
+        )
+        for size, group in ((None, "replicated"), (1, "replicated"), (2, "attn_tp")):
+            parallel.shared_experts_tp_size = size
+            with (
+                self.subTest(shared_tp=size),
+                patch.object(ergo_mod, "get_parallel", return_value=parallel),
+                patch.object(
+                    ergo_mod, "get_exec", return_value=types.SimpleNamespace(moe=moe)
+                ),
+                patch.object(ergo_mod, "get_moe_runner_backend"),
+                patch.object(ergo_mod, "TopK"),
+                patch.object(ergo_mod, "FusedMoE") as experts,
+                patch.object(ergo_mod._lin, "ColumnParallelLinear") as up,
+                patch.object(ergo_mod._lin, "RowParallelLinear") as down,
+            ):
+                ff = ErgoMoEFeedForward(config, lid=1, qcfg=None, prefix="ff")
+                self.assertEqual(experts.call_args.kwargs["num_experts"], 6)
+                self.assertEqual(
+                    ff.expert_output_norm.scale.shape, (3, config.hidden_size)
+                )
+                self.assertEqual(ff.first_local_expert_id, 3)
+                self.assertEqual(ff.end_local_expert_id, 6)
+                self.assertEqual(up.call_args.kwargs["parallel_group"], group)
+                self.assertEqual(down.call_args.kwargs["parallel_group"], group)
+                self.assertEqual(
+                    down.call_args.kwargs["use_dp_attention_reduce"], group == "attn_tp"
+                )
+
     def test_get_model_config_for_expert_location(self):
         moe_cfg = _ergo_config(num_experts=64)
         self.assertEqual(
