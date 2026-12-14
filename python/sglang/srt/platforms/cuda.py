@@ -123,11 +123,11 @@ class _CudaRuntimeProfiler:
     def __init__(self, first_rank_in_node: bool):
         self.first_rank_in_node = first_rank_in_node
 
-    def start(self):
+    def resume(self):
         if self.first_rank_in_node:
             torch.cuda.cudart().cudaProfilerStart()
 
-    def stop(self, *, export: bool):
+    def pause(self):
         if self.first_rank_in_node:
             torch.cuda.cudart().cudaProfilerStop()
 
@@ -146,5 +146,8 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
 
     def get_vendor_profiler(self, activity: str, context):
         if activity == "CUDA_PROFILER":
-            return _CudaRuntimeProfiler(context.first_rank_in_node)
+            from sglang.srt.observability.profiling_session import NativeProfile
+
+            profiler = _CudaRuntimeProfiler(context.first_rank_in_node)
+            return NativeProfile(profiler.resume, profiler.pause, context.cpu_group)
         return super().get_vendor_profiler(activity, context)

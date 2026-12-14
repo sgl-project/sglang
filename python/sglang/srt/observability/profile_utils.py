@@ -17,6 +17,7 @@ from sglang.srt.model_executor.step_span_utils import (
 )
 from sglang.srt.observability.profiling_session import (
     MemoryProfile,
+    NativeProfile,
     ProfilingSession,
     TorchProfile,
     VendorProfileContext,
@@ -73,6 +74,7 @@ class ProfileManager:
 
         try:
             session = self._create_session(request)
+            session.validate()
         except ValueError as error:
             return ProfileReqOutput(success=False, message=str(error))
 
@@ -178,6 +180,9 @@ class ProfileManager:
         request = self.request
         try:
             self.profiler.stop()
+        except RuntimeError as error:
+            logger.error("Failed to stop profiling: %s", error)
+            return ProfileReqOutput(success=False, message=str(error))
         finally:
             self._clear_capture()
 
@@ -262,11 +267,16 @@ def create_serving_profile(
         name for name in activities or () if name not in activity_map and name != "MEM"
     )
     vendor_profilers = []
+    native = None
     for name in vendor_activities:
         profiler = platform.get_vendor_profiler(name, context)
         if profiler is None:
             raise ValueError(f"Unsupported profiling activity: {name}")
-        vendor_profilers.append(profiler)
+        if isinstance(profiler, NativeProfile):
+            # A platform can give its native window more than one activity name.
+            native = profiler
+        else:
+            vendor_profilers.append(profiler)
 
     inners = []
     torch_activities = resolve_torch_activities(
@@ -304,7 +314,7 @@ def create_serving_profile(
         inners.append(MemoryProfile(history, memory_path))
 
     inners.extend(vendor_profilers)
-    return ProfilingSession(inners)
+    return ProfilingSession(inners, native=native)
 
 
 def build_step_span_name(

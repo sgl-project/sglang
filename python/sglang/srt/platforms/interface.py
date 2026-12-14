@@ -161,6 +161,8 @@ class SRTPlatform(DeviceMixin):
         rollback can release vendor resources without exporting a trace.
         Set `replaces_torch_profiler = True` on the returned profiler when it
         must run in place of the Torch collector.
+        Return a `NativeProfile` for a platform's external profiler window
+        when it must bracket and coordinate the other collectors.
         """
         return None
 

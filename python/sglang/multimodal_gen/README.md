@@ -11,6 +11,8 @@ SGLang Diffusion features an end-to-end unified pipeline for accelerating diffus
 
 For robot action generation, see the [action policies in the Cookbook](https://docs.sglang.io/cookbook/browse/by-modality#action) and [action API](https://docs.sglang.io/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension). Model-specific recipes define the supported observations, action layouts, and serving interfaces.
 
+For action observations, all base64 camera images in a request share the encoded media byte budget. The server also checks the RGB size of each image before conversion. Each WebSocket observation has its own budget.
+
 ## Key Features
 
 SGLang Diffusion has the following features:

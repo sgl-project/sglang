@@ -20,6 +20,7 @@ class TestProfilerEntryPoint(CustomTestCase):
             ([], None),
             (["--no-gpu"], ["CPU"]),
             (["--gpu"], ["CPU", "GPU"]),
+            (["--rocprof"], ["CPU", "GPU", "ROCPROF"]),
         ):
             with (
                 self.subTest(flags=flags),
@@ -54,6 +55,7 @@ class TestProfilerEntryPoint(CustomTestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--profile-by-stage", result.stdout)
+        self.assertIn("--rocprof", result.stdout)
 
 
 if __name__ == "__main__":

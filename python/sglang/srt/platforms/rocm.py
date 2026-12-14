@@ -34,6 +34,28 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
     def get_vendor_profiler(self, activity: str, context):
         if activity == "RPD":
             return _RpdProfiler(context)
+        if activity in ("ROCPROF", "CUDA_PROFILER"):
+            from sglang.srt.observability.profiling_session import NativeProfile
+            from sglang.srt.observability.roctx_profiler import (
+                roctx_profiler_pause,
+                roctx_profiler_resume,
+                validate_native_profiler_activities,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            def validate():
+                if get_parallel().pp_size > 1:
+                    raise ValueError(
+                        "ROCTx profiling requires pipeline parallel size 1"
+                    )
+                if error := validate_native_profiler_activities(
+                    ("ROCPROF",), context.cpu_group
+                ):
+                    raise ValueError(error)
+
+            return NativeProfile(
+                roctx_profiler_resume, roctx_profiler_pause, context.cpu_group, validate
+            )
         return super().get_vendor_profiler(activity, context)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,13 +21,43 @@ class VendorProfileContext:
     first_rank_in_node: bool
 
 
+@dataclass
+class NativeProfile:
+    """An external profiler window that brackets the other collectors."""
+
+    resume: Callable[[], None]
+    pause: Callable[[], None]
+    cpu_group: Any
+    validate: Callable[[], None] | None = None
+
+    def start(self):
+        self.resume()
+
+    def stop(self, *, export):
+        self.pause()
+
+    def group_error(self, error):
+        from sglang.srt.observability.roctx_profiler import gather_group_error
+
+        return gather_group_error(error, self.cpu_group)
+
+
 class ProfilingSession:
-    def __init__(self, inners):
+    def __init__(self, inners, *, native=None):
         self.inners = inners
+        self.native = native
         self._started = []
+
+    def validate(self):
+        if self.native is not None and self.native.validate is not None:
+            self.native.validate()
 
     def start(self):
         try:
+            if self.native is not None:
+                for inner in (self.native, *self.inners):
+                    self._start_coordinated(inner)
+                return
             for inner in self.inners:
                 inner.start()
                 self._started.append(inner)
@@ -34,12 +65,33 @@ class ProfilingSession:
             self._abort()
             raise
 
+    def _start_coordinated(self, inner):
+        error = None
+        try:
+            inner.start()
+        except Exception as exc:
+            error = exc
+        else:
+            self._started.append(inner)
+
+        message = None if error is None else str(error) or type(error).__name__
+        group_error = self.native.group_error(message)
+        if group_error is not None:
+            if error is not None and group_error == message:
+                raise error
+            raise RuntimeError(group_error)
+
     def stop(self, *, export: bool = True):
         started, self._started = self._started, []
+        if export and started and started[0] is self.native:
+            started.append(started.pop(0))
         first_error = None
         for inner in started if export else reversed(started):
             try:
-                inner.stop(export=export and first_error is None)
+                if inner is self.native and export:
+                    self._stop_native(inner)
+                else:
+                    inner.stop(export=export and first_error is None)
             except BaseException as error:
                 if first_error is None:
                     first_error = error
@@ -47,6 +99,15 @@ class ProfilingSession:
                     logger.exception("Additional error while stopping profiling")
         if first_error is not None:
             raise first_error
+
+    def _stop_native(self, native):
+        error = None
+        try:
+            native.stop(export=True)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        if group_error := native.group_error(error):
+            raise RuntimeError(group_error)
 
     def _abort(self):
         try:
