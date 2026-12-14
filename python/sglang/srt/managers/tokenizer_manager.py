@@ -111,6 +111,7 @@ from sglang.srt.managers.embedding_truncation import (
     truncate_embedding_input,
 )
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -5263,8 +5264,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"All loaded adapters: {self.lora_ref_cache.keys()}."
                 )
 
-            logger.info(f"Reloading evicted adapter: {lora_path}")
             new_lora_ref = self.lora_ref_cache[lora_path]
+            if new_lora_ref.lora_path == TENSOR_LORA_PATH:
+                raise ValueError(
+                    f"LoRA adapter {lora_path} was loaded from tensors and is no "
+                    "longer loaded; load it from tensors again before using it."
+                )
+            logger.info(f"Reloading evicted adapter: {lora_path}")
             load_result = await self.load_lora_adapter(
                 LoadLoRAAdapterReqInput(
                     lora_name=new_lora_ref.lora_name,
