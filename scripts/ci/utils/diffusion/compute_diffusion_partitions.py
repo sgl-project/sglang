@@ -153,6 +153,16 @@ def item_repo_ids(
     for repos in found.values():
         if "Comfy-Org/Ideogram-4" in repos:
             repos.add("ideogram-ai/ideogram-4-fp8")
+        # Vidu S3 loads its text encoder, Avatar's audio encoder and the video
+        # VAE teacher from other Hub repos when the snapshot has no local/ copy.
+        if "GensPI/Vidu-S3" in repos:
+            repos.update(
+                (
+                    "google/t5gemma-9b-9b-prefixlm-it",
+                    "facebook/wav2vec2-base-960h",
+                    "Wan-AI/Wan2.2-TI2V-5B",
+                )
+            )
     return found
 
 
