@@ -238,7 +238,8 @@ class DMTPWorkerV2(DFlashWorkerV2):
             or self._is_domino
             or self.use_compact_draft_cache
             or get_spec().speculative_dflash_draft_kv_ring
-            or self._runtime is not None
+            or self._megakernel_dflash_runtime is not None
+            or getattr(self.draft_model, "own_lm_head", None) is not None
             or self._verify_planner is not None
             or self._acceptance_estimator is not None
         ):
