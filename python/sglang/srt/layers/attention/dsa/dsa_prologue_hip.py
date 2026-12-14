@@ -1,7 +1,7 @@
-"""Kimi-K3.1 gfx950 DSA decode / verify prologue fusion (after vLLM #67847), behind
-SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE (default off).
+"""Kimi-K3.1 gfx950 DSA decode / verify prologue fusion (after vLLM #67847), on gfx950
+wherever a part's layout checks pass.
 
-Parts (SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS, default all):
+Parts:
 
 - ``gemm``: one BF16 GEMM over ``[fused_qkv_a | wk | weights_proj | g_proj]`` (N = 3808
   at TP8) in place of three (qkv_a, the merged [wk | weights_proj] and the output gate).
@@ -28,7 +28,6 @@ from typing import Optional, Tuple
 import msgspec
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, print_info_once
 
 logger = logging.getLogger(__name__)
@@ -39,20 +38,9 @@ PARTS = ("gemm", "index", "kv")
 
 @functools.lru_cache(maxsize=1)
 def enabled_parts() -> frozenset:
-    """The prologue parts this process runs (empty when the switch is off or not gfx950)."""
-    if not (_is_gfx95 and envs.SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE.get()):
-        return frozenset()
-    raw = envs.SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS.get() or ""
-    parts = frozenset(p.strip() for p in raw.split(",") if p.strip())
-    unknown = parts - set(PARTS)
-    if unknown or not parts:
-        raise ValueError(
-            f"SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS={raw!r}: "
-            + (f"unknown {sorted(unknown)}; " if unknown else "no part given; ")
-            + f"choose one or more of {PARTS}, or unset "
-            "SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE to run none"
-        )
-    return parts
+    """The prologue parts this process may run: all of them on gfx950, none elsewhere.
+    Each part still declines at its own call site outside the layouts it mirrors."""
+    return frozenset(PARTS) if _is_gfx95 else frozenset()
 
 
 def part_enabled(part: str) -> bool:

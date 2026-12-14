@@ -1,7 +1,7 @@
 """The gfx950 fused DSA prologue must leave the stock path's inputs unchanged: the merged
 front GEMM re-points the four projections at row views of one buffer (same values), its
 split hands each consumer the columns its own GEMM would have produced, every hand-over
-is consumed or cleared within one layer forward, and the switch is off by default."""
+is consumed or cleared within one layer forward, and only gfx950 runs any part."""
 
 import unittest
 from types import SimpleNamespace
@@ -51,49 +51,21 @@ def _attn(seed=0, gate_dtype=torch.bfloat16, merged_k_gate=True):
     )
 
 
-def _parts(value):
-    prologue.enabled_parts.cache_clear()
-    env = {"SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE": "1"}
-    if value is not None:
-        env["SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS"] = value
-    with (
-        mock.patch.object(prologue, "_is_gfx95", True),
-        mock.patch.dict("os.environ", env),
-    ):
-        try:
+class TestParts(CustomTestCase):
+    """Every part is on by structure on gfx950 and off elsewhere; each part still
+    declines at its own call site outside the layouts it mirrors."""
+
+    def _parts(self, gfx95):
+        prologue.enabled_parts.cache_clear()
+        self.addCleanup(prologue.enabled_parts.cache_clear)
+        with mock.patch.object(prologue, "_is_gfx95", gfx95):
             return prologue.enabled_parts()
-        finally:
-            prologue.enabled_parts.cache_clear()
 
+    def test_all_parts_on_gfx950(self):
+        self.assertEqual(self._parts(True), frozenset(prologue.PARTS))
 
-class TestSwitch(CustomTestCase):
-    def test_off_by_default(self):
-        prologue.enabled_parts.cache_clear()
-        with (
-            mock.patch.object(prologue, "_is_gfx95", True),
-            mock.patch.dict("os.environ", {}, clear=False) as env,
-        ):
-            env.pop("SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE", None)
-            self.assertEqual(prologue.enabled_parts(), frozenset())
-        prologue.enabled_parts.cache_clear()
-
-    def test_parts(self):
-        self.assertEqual(_parts(None), frozenset(prologue.PARTS))
-        self.assertEqual(_parts("index, kv"), frozenset({"index", "kv"}))
-        for bad in ("gemm,rope", "", " , "):
-            with self.subTest(parts=bad), self.assertRaises(ValueError):
-                _parts(bad)
-
-    def test_needs_gfx950(self):
-        prologue.enabled_parts.cache_clear()
-        with (
-            mock.patch.object(prologue, "_is_gfx95", False),
-            mock.patch.dict(
-                "os.environ", {"SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE": "1"}
-            ),
-        ):
-            self.assertEqual(prologue.enabled_parts(), frozenset())
-        prologue.enabled_parts.cache_clear()
+    def test_none_off_gfx950(self):
+        self.assertEqual(self._parts(False), frozenset())
 
 
 _NO_LORA = SimpleNamespace(enable_lora=False, lora_paths=None)
@@ -460,22 +432,20 @@ def _pool(**kw):
 
 class TestPoolKvWrite(CustomTestCase):
     """MLATokenToKVPool takes the fused fp8_ds_mla write only for Kimi-K3.1 rows
-    (kv_scale_ue8m0) on HIP with the switch and the kv part on; otherwise it keeps its
-    own write and never imports the prologue module."""
+    (kv_scale_ue8m0) on HIP with the kv part on; otherwise it keeps its own write, and
+    pools of other models never import the prologue module."""
 
-    def _resolve(self, pool, switch, kv_part=True, hip=True):
+    def _resolve(self, pool, kv_part=True, hip=True):
         from sglang.srt.mem_cache import memory_pool
 
-        env = {"SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE": "1" if switch else "0"}
         with (
             mock.patch.object(memory_pool, "_is_hip", hip),
-            mock.patch.dict("os.environ", env),
             mock.patch.object(prologue, "part_enabled", return_value=kv_part),
         ):
             return pool._fused_dsa_kv_store
 
     def test_kimi_rows_with_the_part_on(self):
-        self.assertIs(self._resolve(_pool(), switch=True), prologue.fp8_ds_mla_store)
+        self.assertIs(self._resolve(_pool()), prologue.fp8_ds_mla_store)
 
     def test_declines(self):
         for pool, kw in (
@@ -485,9 +455,9 @@ class TestPoolKvWrite(CustomTestCase):
             (_pool(), {"kv_part": False}),
         ):
             with self.subTest(kw=kw, scale_ue8m0=pool.kv_scale_ue8m0):
-                self.assertIsNone(self._resolve(pool, switch=True, **kw))
+                self.assertIsNone(self._resolve(pool, **kw))
 
-    def test_switch_off_imports_nothing(self):
+    def test_other_models_import_nothing(self):
         import builtins
 
         real_import = builtins.__import__
@@ -496,11 +466,13 @@ class TestPoolKvWrite(CustomTestCase):
             if name.endswith("dsa_prologue_hip") or "dsa_prologue_hip" in (
                 args[2] if len(args) > 2 and args[2] else ()
             ):
-                raise AssertionError("imported dsa_prologue_hip with the switch off")
+                raise AssertionError(
+                    "imported dsa_prologue_hip for another model's rows"
+                )
             return real_import(name, *args, **kwargs)
 
         with mock.patch("builtins.__import__", side_effect=guarded):
-            self.assertIsNone(self._resolve(_pool(), switch=False))
+            self.assertIsNone(self._resolve(_pool(kv_scale_ue8m0=False)))
 
     def test_write_returns_after_the_fused_store(self):
         from sglang.srt.mem_cache import memory_pool
