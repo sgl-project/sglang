@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -68,7 +69,9 @@ class TestLaunchServerShutdown(unittest.TestCase):
             scheduler_port=15000,
             disagg_dispatch_policy="round_robin",
             disagg_timeout=30,
-            for_disagg_role=lambda role, **overrides: SimpleNamespace(**overrides),
+            for_disagg_role=lambda role, **overrides: SimpleNamespace(
+                numa_node=None, **overrides
+            ),
         )
         for failure in ("later_role", "router"):
             workers = [_FakeProcess() for _ in range(3)]
@@ -98,6 +101,13 @@ class TestLaunchServerShutdown(unittest.TestCase):
 
         def timed_out(*_):
             raise TimeoutError("startup did not notice a failed peer")
+
+        numa_spawns = []
+
+        @contextmanager
+        def record_numa_spawn(numa_node, gpu_id):
+            numa_spawns.append((numa_node, gpu_id))
+            yield
 
         for outcome in (
             "ready",
@@ -129,6 +139,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 with (
                     self.subTest(outcome=outcome),
                     patch.object(ls, "bootstrap_scheduler_process", _startup_worker),
+                    patch.object(ls, "spawn_on_gpu_numa_node", record_numa_spawn),
                     patch.object(
                         ls.mp,
                         "get_context",
@@ -142,13 +153,16 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         SimpleNamespace(outcome=outcome)
                     )
                     if outcome == "ready":
+                        numa_spawns.clear()
                         self.assertEqual(
                             ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r"
+                                payload, [(3, 10), (4, 11)], "test-r", numa_node=[0, 1]
                             ),
                             processes,
                         )
                         self.assertTrue(all(p.is_alive() for p in processes))
+                        # Each rank starts on its own GPU's NUMA node.
+                        self.assertEqual(numa_spawns, [([0, 1], 3), ([0, 1], 4)])
                     else:
                         error = {
                             "spawn_error": OSError,

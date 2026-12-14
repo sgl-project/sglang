@@ -23,7 +23,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # The three window sub-pools the prefix tree keeps, in its window order,
 # each with the history it retains.
@@ -173,7 +173,6 @@ class TestWindowPoolMetrics(CustomTestCase):
             weight_memory_usage_gb=0.0,
             kv_cache_memory_usage_gb=0.0,
             graph_memory_usage_gb={},
-            max_running_requests_under_SLO=None,
             page_size=1,
             num_pages=1000,
             context_len=128,
@@ -281,7 +280,6 @@ class TestWindowPoolMetrics(CustomTestCase):
             weight_memory_usage_gb=0.0,
             kv_cache_memory_usage_gb=0.0,
             graph_memory_usage_gb={},
-            max_running_requests_under_SLO=None,
             page_size=1,
             num_pages=1000,
             context_len=128,
