@@ -865,19 +865,30 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
 
         cases = [
-            # (gfx950, dsa prefill, dsa decode, speculative algorithm, accepted)
-            (True, "tilelang", "tilelang", None, True),
-            (False, "tilelang", "tilelang", None, False),
-            (True, "flashmla_sparse", "tilelang", None, False),
-            (True, "tilelang", None, None, False),
-            (True, "tilelang", "tilelang", "EAGLE", False),
+            # (gfx950, index_kpool, dsa prefill, dsa decode, speculative, accepted)
+            (True, 4, "tilelang", "tilelang", None, True),
+            (False, 4, "tilelang", "tilelang", None, False),
+            (True, 1, "tilelang", "tilelang", None, False),  # no pooled indexer
+            (True, 4, "flashmla_sparse", "tilelang", None, False),
+            (True, 4, "tilelang", None, None, False),
+            (True, 4, "tilelang", "tilelang", "EAGLE", False),
         ]
-        for gfx950, prefill, decode, spec, accepted in cases:
+        for gfx950, kpool, prefill, decode, spec, accepted in cases:
             with (
-                self.subTest(gfx950=gfx950, prefill=prefill, decode=decode, spec=spec),
+                self.subTest(
+                    gfx950=gfx950,
+                    kpool=kpool,
+                    prefill=prefill,
+                    decode=decode,
+                    spec=spec,
+                ),
                 patch(
                     "sglang.srt.arg_groups.overrides.is_gfx95_supported",
                     return_value=gfx950,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides._dsa_index_kpool",
+                    return_value=kpool,
                 ),
             ):
                 view = ResolvedView(
