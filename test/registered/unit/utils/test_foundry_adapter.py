@@ -9,6 +9,9 @@ from contextlib import contextmanager, nullcontext, redirect_stderr
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+from torch import nn
+
 from sglang.srt.environ import envs
 from sglang.srt.utils import foundry_adapter
 from sglang.srt.utils.foundry_adapter import (
@@ -19,7 +22,7 @@ from sglang.srt.utils.foundry_adapter import (
     get_foundry_adapter,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -347,6 +350,116 @@ class TestFoundryAdapter(CustomTestCase):
                     shape_key="key", forward_fn=None, pool="pool", stream="stream"
                 )
             self.assertTrue(adapter.enabled)
+
+    def test_muse_spark_sp_workspace_is_torch_size_for_the_largest_shape(self):
+        """SAVE captures the largest prefill shape without an eager pass, so the
+        Hopper SP symmetric-memory workspace is grown first, to what torch's fused
+        ops request for that shape (two output chunks of a row linear, one input
+        shard of a column one); linears whose fused path starts above it are skipped."""
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from sglang.srt.layers import layernorm_sp
+        from sglang.srt.layers.linear import RowParallelLinear
+        from sglang.srt.models import muse_spark
+
+        layer = nn.Module()
+        with published_topology():
+            layer.o_proj = RowParallelLinear(
+                512, 6144, bias=False, params_dtype=torch.bfloat16
+            )
+        layer.o_proj._sp_fused_min_tokens = 4096
+        # A column participant: weight [out, in].
+        layer.qkv_proj = nn.Module()
+        layer.qkv_proj.weight = nn.Parameter(
+            torch.empty(1280, 6144, dtype=torch.bfloat16, device="meta"),
+            requires_grad=False,
+        )
+        layer.qkv_proj._sp_fused_min_tokens = 0
+        layers = nn.ModuleList([layer])
+        tp = SimpleNamespace(
+            world_size=8, device_group=SimpleNamespace(group_name="tp")
+        )
+        parallel = SimpleNamespace(tp_group=tp)
+        for hopper, tokens, expected in (
+            (True, 8192, 2 * 1024 * 6144 * 2),  # rows = 8192 / 8; the row linear wins
+            (True, 2048, 256 * 6144 * 2),  # below o_proj's fused minimum
+            (False, 8192, 0),
+        ):
+            with self.subTest(hopper=hopper, tokens=tokens):
+                with (
+                    mock.patch.object(
+                        layernorm_sp, "layernorm_sp_enabled", return_value=True
+                    ),
+                    mock.patch.object(layernorm_sp, "runs_sp", return_value=True),
+                    mock.patch.object(layernorm_sp, "_HAS_TORCH_SYMM_MEM_FUSED", True),
+                    mock.patch.object(
+                        layernorm_sp, "sp_fused_matmul_eligible", return_value=True
+                    ),
+                    mock.patch.object(
+                        layernorm_sp, "get_parallel", return_value=parallel
+                    ),
+                    mock.patch.object(symm_mem, "get_symm_mem_workspace") as workspace,
+                ):
+                    self.assertEqual(
+                        muse_spark.prebuild_sp_workspace(
+                            layers=layers, hopper_kernels=hopper, max_tokens=tokens
+                        ),
+                        expected,
+                    )
+                if expected:
+                    workspace.assert_called_once_with("tp", min_size=expected)
+                else:
+                    workspace.assert_not_called()
+
+    def test_muse_spark_verify_attention_is_prebuilt_only_for_dflash(self):
+        """The fused verify attention builds its module and per-theta frequency rows
+        (a device-to-host read) before capture, for DFlash only; afterwards the
+        frequency row of a sliding layer is a cache hit."""
+        from sglang.kernels.ops.attention import muse_spark_verify_sm90 as verify_sm90
+        from sglang.srt.models import muse_spark
+
+        def attention(fused, sliding, theta):
+            return SimpleNamespace(
+                _fused_attn=fused,
+                _fused_sliding=sliding,
+                _fused_cfg={"rope_theta": theta},
+            )
+
+        layers = [
+            SimpleNamespace(self_attn=attention(True, True, 10000.0)),
+            SimpleNamespace(self_attn=attention(True, False, 5e6)),
+            SimpleNamespace(self_attn=attention(True, True, 10000.0)),
+            SimpleNamespace(self_attn=attention(False, True, 1234.0)),
+        ]
+        for algorithm, expected in ((None, 0), ("EAGLE", 0), ("DFLASH", 3)):
+            with self.subTest(algorithm=algorithm):
+                with (
+                    mock.patch(
+                        "sglang.srt.runtime_context.get_spec",
+                        return_value=SimpleNamespace(speculative_algorithm=algorithm),
+                    ),
+                    mock.patch.object(torch.cuda, "current_device", return_value=0),
+                    mock.patch.object(verify_sm90, "prebuild") as prebuild,
+                ):
+                    self.assertEqual(
+                        muse_spark.prebuild_verify_attention(layers), expected
+                    )
+                if expected:
+                    prebuild.assert_called_once_with(torch.device("cuda", 0), [10000.0])
+                else:
+                    prebuild.assert_not_called()
+
+        theta = 123456.0
+        with mock.patch.object(verify_sm90, "_mod") as build_module:
+            verify_sm90.prebuild(torch.device("cpu"), [theta])
+        build_module.assert_called_once_with(torch.device("cpu"))
+        try:
+            rebuilt = AssertionError("frequency row rebuilt")
+            with mock.patch.object(torch, "arange", side_effect=rebuilt):
+                row = verify_sm90._freq(torch.device("cpu"), theta)
+            self.assertEqual(len(row), 128)
+        finally:
+            verify_sm90._FREQ.pop(theta, None)
 
 
 # (file, function, first, then): in the function's source, ``then`` follows ``first``.
