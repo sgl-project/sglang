@@ -69,10 +69,16 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 "--enable-dsa-cache-layer-split is incompatible with "
                 "sparsity-driven KV offload"
             )
-        if self._requested_indexer_quant_mode is not None:
+        # The explicit --indexer-kv-cache-dtype, or any packed main KV store
+        # (FP8/INT8 record), makes the base pool build a quantized indexer
+        # (auto-resolved when the flag is unset). Both are unsupported here.
+        if self._requested_indexer_quant_mode is not None or (
+            self.dsa_kv_cache_store_c8 and self.num_indexer_layers > 0
+        ):
             raise ValueError(
                 "--enable-dsa-cache-layer-split is incompatible with the "
-                "quantized indexer (--indexer-kv-cache-dtype): this pool "
+                "quantized indexer (--indexer-kv-cache-dtype, or a packed "
+                "FP8/INT8 main KV cache that auto-quantizes it): this pool "
                 "overrides _create_buffers and does not resolve the v2 quant "
                 "layout, so its indexer scales would silently keep the legacy "
                 "FP32 shape. Disable the layer split or use the standard NPU "
