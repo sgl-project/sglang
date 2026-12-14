@@ -149,9 +149,23 @@ def resolve_local_ref(
     value: Any = root_schema
     for part in ref[2:].split("/"):
         key = part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(value, dict) or key not in value:
+        if isinstance(value, list):
+            # JSON Pointer array indices are canonical unsigned decimal integers.
+            if (
+                not key.isascii()
+                or not key.isdecimal()
+                or (len(key) > 1 and key[0] == "0")
+                or len(key) > len(str(len(value)))
+            ):
+                return None
+            index = int(key)
+            if index >= len(value):
+                return None
+            value = value[index]
+        elif isinstance(value, dict) and key in value:
+            value = value[key]
+        else:
             return None
-        value = value[key]
     if isinstance(value, (bool, dict)):
         return value
     return None
