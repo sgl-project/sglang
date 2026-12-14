@@ -5767,6 +5767,9 @@ class Scheduler(
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
+            # is_prefill_only batch; mixing would sample them.
+            and not any(r.is_prefill_only for r in new_batch.reqs)
         ):
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)

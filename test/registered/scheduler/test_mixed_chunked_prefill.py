@@ -44,24 +44,22 @@ class TestMixedChunkedPrefill(GSM8KMixin, CustomTestCase):
     def tearDownClass(cls):
         kill_process_tree(cls.process.pid)
 
-    def _generate_with_logprobs(self, idx: int) -> dict:
-        response = requests.post(
-            self.base_url + "/generate",
-            json={
-                # Prompts longer than the chunk size prefill while earlier
-                # requests decode, so they run in mixed batches.
-                "text": f"Request {idx}: " + "I have a very good idea on this. " * idx,
-                "sampling_params": {
-                    "temperature": 0,
-                    "max_new_tokens": 32,
-                    "ignore_eos": True,
-                },
-                "return_logprob": True,
-                "logprob_start_len": 0,
-                "top_logprobs_num": 5,
+    def _generate_with_logprobs(self, idx: int, max_new_tokens: int = 32) -> dict:
+        payload = {
+            # Prompts longer than the chunk size prefill while earlier
+            # requests decode, so they run in mixed batches.
+            "text": f"Request {idx}: " + "I have a very good idea on this. " * idx,
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": max_new_tokens,
+                "ignore_eos": True,
             },
-            timeout=600,
-        )
+            "return_logprob": True,
+            "logprob_start_len": 0,
+        }
+        if max_new_tokens > 0:
+            payload["top_logprobs_num"] = 5
+        response = requests.post(self.base_url + "/generate", json=payload, timeout=600)
         response.raise_for_status()
         return response.json()
 
@@ -75,6 +73,23 @@ class TestMixedChunkedPrefill(GSM8KMixin, CustomTestCase):
             self.assertEqual(meta["completion_tokens"], 32)
             self.assertEqual(len(meta["output_token_logprobs"]), 32)
             self.assertEqual(len(meta["output_top_logprobs"]), 32)
+
+    def test_prefill_only_logprobs(self):
+        # Prefill-only (scoring) requests arriving while others decode must not
+        # join a mixed batch, which would sample them.
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            decodes = [pool.submit(self._generate_with_logprobs, i) for i in range(16)]
+            scores = [
+                pool.submit(self._generate_with_logprobs, i, 0) for i in range(16, 32)
+            ]
+            results = [f.result() for f in scores]
+            for f in decodes:
+                f.result()
+        for res in results:
+            meta = res["meta_info"]
+            self.assertEqual(len(meta["input_token_logprobs"]), meta["prompt_tokens"])
+            self.assertEqual(meta["completion_tokens"], 0)
+            self.assertEqual(len(meta["output_token_logprobs"]), 0)
 
 
 class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
