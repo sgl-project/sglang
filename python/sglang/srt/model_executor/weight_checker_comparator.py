@@ -314,7 +314,11 @@ def compare_weights(
             f"{expect_dq.shape=} {actual_dq.shape=}"
         )
         numel += expect_dq.numel()
-        abs_diff = (actual_dq.float() - expect_dq.float()).abs()
+        if expect_dq.is_floating_point():
+            abs_diff = (actual_dq.float() - expect_dq.float()).abs()
+        else:
+            # float32 cannot hold every int32, e.g. DeepGEMM-packed UE8M0 scales.
+            abs_diff = (actual_dq.long() - expect_dq.long()).abs()
         if torch.all(abs_diff == 0):
             continue
         equal = False

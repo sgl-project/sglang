@@ -485,6 +485,8 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_shared_moe",
     "wo_ud",
     "wo_b",
+    "wo",
+    "shared_down_proj",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -524,6 +526,8 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "wq_b",
         "wo_a",
         "wo_b",
+        "wqkv",
+        "wo",
     }
 )
 
@@ -561,6 +565,11 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "wkv",
         "wo_a",
         "wo_b",
+        # Ergo
+        "wqkv",
+        "wo",
+        "shared_up_proj",
+        "shared_down_proj",
     }
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES
