@@ -271,6 +271,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.json_response import RequestAbortError
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -3045,8 +3046,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
-            raise fastapi.HTTPException(
-                status_code=status_code, detail=finish_reason["message"]
+            raise RequestAbortError(
+                status_code=status_code,
+                detail=finish_reason["message"],
+                err_type=finish_reason.get("err_type"),
             )
         return out
 
