@@ -1,7 +1,8 @@
 """Numerical test of the MiniMax-M3 low-latency MXFP8 o_proj
 (``SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ``, SM100 only).
 
-A random o_proj weight [6144, 2048] (TP4) or [6144, 1024] (TP8) quantized to
+A random o_proj weight [6144, 2048] (TP4), [6144, 1024] (TP8) or [6144, 8192]
+(attention DP) quantized to
 MXFP8 the way SGLang loads it (canonical UE8M0 scales, then
 ``block_scale_interleave``), and BF16 attention outputs at every row count the
 kernel serves. The output is checked against the FP32 product of the
@@ -38,6 +39,7 @@ def _dequant(data: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
 @unittest.skipUnless(_sm100(), "needs an SM100 GPU")
 class TestLowBatchOProj(unittest.TestCase):
     K = 2048  # 16 query heads x 128, a TP4 rank
+    ROWS = (1, 2, 7, 8, 9, 16, 17, 24, 32)
 
     @classmethod
     def setUpClass(cls):
@@ -89,7 +91,7 @@ class TestLowBatchOProj(unittest.TestCase):
         torch.testing.assert_close(out.float(), stock, atol=2e-2, rtol=2e-2)
 
     def test_eager(self):
-        for rows in (1, 2, 7, 8, 9, 16, 17, 24, 32):
+        for rows in self.ROWS:
             with self.subTest(rows=rows):
                 x = torch.randn(rows, self.K, dtype=torch.bfloat16, device="cuda")
                 out = self.o_proj.run(x)
@@ -144,6 +146,11 @@ class TestLowBatchOProj(unittest.TestCase):
 
 class TestLowBatchOProjTP8(TestLowBatchOProj):
     K = 1024  # 8 query heads x 128, a TP8 rank
+
+
+class TestLowBatchOProjAttentionDP(TestLowBatchOProj):
+    K = 8192  # 64 query heads x 128, an attention DP rank
+    ROWS = (1, 2, 7, 8, 9, 16, 17, 24, 32, 33, 48, 64)
 
 
 if __name__ == "__main__":

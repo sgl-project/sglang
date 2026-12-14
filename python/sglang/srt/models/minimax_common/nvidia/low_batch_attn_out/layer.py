@@ -24,8 +24,13 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 32
+# Attention DP ranks (o_proj K = 8192) also take 33-64 rows: one 64-row tile runs
+# in about 9 us against about 26 us for a quantize plus the stock GEMM.
+WIDE_Q_SIZE = 8192
+WIDE_MAX_ROWS = 64
 HIDDEN = 6144
-Q_SIZES = (2048, 1024)  # 16 query heads x 128 per TP4 rank, 8 per TP8 rank
+# 16 query heads x 128 per TP4 rank, 8 per TP8 rank, all 64 under attention DP.
+Q_SIZES = (2048, 1024, 8192)
 _compare_calls = 0
 _announced = False
 
@@ -44,9 +49,10 @@ def enabled() -> bool:
     return not batch_invariant_or_deterministic()
 
 
-def serves(rows: int) -> bool:
-    """Whether a call of ``rows`` rows is in the low-latency o_proj's range."""
-    return 0 < rows <= MAX_ROWS
+def serves(rows: int, q_size: int = 0) -> bool:
+    """Whether a call of ``rows`` rows into an o_proj of input width ``q_size``
+    is in the low-latency o_proj's range."""
+    return 0 < rows <= (WIDE_MAX_ROWS if q_size == WIDE_Q_SIZE else MAX_ROWS)
 
 
 def dense_backend_fits() -> bool:
@@ -108,7 +114,7 @@ def _unsupported_reason(o_proj) -> Optional[str]:
     if weight.dtype != torch.float8_e4m3fn or tuple(weight.shape) not in {
         (HIDDEN, q_size) for q_size in Q_SIZES
     }:
-        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4 and TP8 only)"
+        return f"o_proj weight {tuple(weight.shape)} {weight.dtype} (TP4, TP8 or attention DP only)"
     if not weight.is_contiguous() or weight.data_ptr() % 16:
         return "o_proj weight is not contiguous and 16-byte aligned"
     if scale.numel() != HIDDEN * weight.shape[1] // 32 or scale.data_ptr() % 32:
@@ -135,7 +141,7 @@ def get_low_batch_o_proj(attn) -> Optional[LowBatchOProj]:
     from .o_proj import compile_all
 
     weight = attn.o_proj.weight.data
-    compile_all(weight.device.index)
+    compile_all(weight.device.index, weight.shape[1])
     attn._low_batch_o_proj = LowBatchOProj(
         weight, attn.o_proj.weight_scale_inv_swizzled.data.view(torch.uint8)
     )

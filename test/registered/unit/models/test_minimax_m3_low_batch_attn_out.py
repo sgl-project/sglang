@@ -133,6 +133,10 @@ class TestOProjDispatch(CustomTestCase):
         self.assertTrue(layer.serves(layer.MAX_ROWS))
         self.assertFalse(layer.serves(0))
         self.assertFalse(layer.serves(layer.MAX_ROWS + 1))
+        # An attention DP rank's o_proj (K = 8192) also takes 33-64 rows.
+        self.assertTrue(layer.serves(layer.WIDE_MAX_ROWS, layer.WIDE_Q_SIZE))
+        self.assertFalse(layer.serves(layer.WIDE_MAX_ROWS + 1, layer.WIDE_Q_SIZE))
+        self.assertFalse(layer.serves(layer.MAX_ROWS + 1, 2048))
         attn = _attention(_Linear(), on=True)
         x = torch.zeros(layer.MAX_ROWS + 1, Q_SIZE, dtype=torch.bfloat16)
         with patch.object(layer, "get_low_batch_o_proj") as build:
@@ -210,7 +214,7 @@ class TestUnsupportedReason(CustomTestCase):
         attrs.update(over)
         return SimpleNamespace(**attrs)
 
-    def test_tp4_and_tp8_rank_shapes_fit(self):
+    def test_tp4_tp8_and_attention_dp_rank_shapes_fit(self):
         with override_platform(is_sm100=True):
             for q_size in layer.Q_SIZES:
                 self.assertIsNone(layer._unsupported_reason(self._linear(q_size)))
@@ -274,17 +278,25 @@ class TestAttentionWritesMxfp8(CustomTestCase):
             self.assertFalse(self._asks(self._backend(), 8))
 
     def test_only_for_an_o_proj_width_the_low_batch_o_proj_takes(self):
-        # 16 / 8 query heads per rank at attention TP4 / TP8; at TP2 or TP1 the
-        # stock o_proj would get a dequantized copy of the MXFP8 output.
+        # 16 / 8 / 64 query heads per rank at attention TP4 / TP8 / attention
+        # DP; at TP2 the stock o_proj would get a dequantized copy of the
+        # MXFP8 output.
         with patch.object(layer, "dense_backend_fits", return_value=True):
             for num_q_heads, writes in (
                 (16, True),
                 (8, True),
+                (64, True),
                 (32, False),
-                (64, False),
             ):
                 backend = self._backend(num_q_heads=num_q_heads)
                 self.assertEqual(self._asks(backend, 8), writes)
+
+    def test_attention_dp_takes_up_to_64_rows(self):
+        with patch.object(layer, "dense_backend_fits", return_value=True):
+            backend = self._backend(num_q_heads=64)
+            self.assertTrue(self._asks(backend, 64))
+            self.assertFalse(self._asks(backend, 65))
+            self.assertFalse(self._asks(self._backend(num_q_heads=16), 33))
 
     def test_output_format_is_chosen_only_when_a_plan_is_built(self):
         mode = unittest.mock.Mock(**{"is_target_verify.return_value": False})

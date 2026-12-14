@@ -2080,9 +2080,9 @@ def _attention_o_proj(attn: "MiniMaxM3Attention", attn_output) -> torch.Tensor:
     ):
         output, _ = attn.o_proj(attn_output)
         return output
-    rows = (attn_output.data if prequantized else attn_output).shape[0]
+    rows, width = (attn_output.data if prequantized else attn_output).shape[:2]
     low_batch = None
-    if low_batch_attn_out.serves(rows):
+    if low_batch_attn_out.serves(rows, width):
         low_batch = low_batch_attn_out.get_low_batch_o_proj(attn)
     if low_batch is None:
         # The stock linear takes BF16, also when the attention wrote MXFP8

@@ -255,13 +255,14 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
 
     def _msa_v1_output_mxfp8(self, rows: int) -> bool:
         """Whether the decode attention writes o_proj's MXFP8 input itself:
-        with the low-batch o_proj on (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ), at
-        its 1-32 rows, on the Q8KV4 kernel, at an o_proj input width it takes
-        (TP4 or TP8 attention): any other o_proj would get a dequantized copy."""
+        with the low-batch o_proj on (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ), in its
+        row range (1-32, or 1-64 at attention DP), on the Q8KV4 kernel, at an
+        o_proj input width it takes (TP4, TP8 or attention DP): any other o_proj
+        would get a dequantized copy."""
         if not (
             self._msa_v1_low_batch_attn_out
             and self._msa_v1_q8kv4_decode_available
-            and low_batch_attn_out.serves(rows)
+            and low_batch_attn_out.serves(rows, self._msa_v1_num_q_heads * 128)
             and self._msa_v1_num_q_heads * 128 in low_batch_attn_out.Q_SIZES
         ):
             return False

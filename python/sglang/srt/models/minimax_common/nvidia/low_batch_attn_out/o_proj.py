@@ -19,13 +19,23 @@ from functools import cache
 
 import torch
 
-# (cta_k, ab_stages, sfb_tmem_stages, split_k) per activation tile.
+# (cta_k, ab_stages, sfb_tmem_stages, split_k) per activation tile, for K <= 2048
+# (TP4 / TP8 attention) and for K = 8192 (attention DP: 64 query heads a rank),
+# where split-K 2 keeps 96 CTAs streaming the 50 MB weight (GB300: 5.0 / 6.0 /
+# 6.9 us at 8 / 16 / 32 rows against 21-26 us for a quantize plus the stock GEMM).
 TACTICS = {8: (256, 4, 1, 2), 16: (256, 4, 1, 2), 32: (128, 10, 1, 1)}
+WIDE_K = 8192
+WIDE_TACTICS = {
+    8: (128, 6, 1, 2),
+    16: (128, 4, 1, 2),
+    32: (128, 8, 1, 2),
+    64: (128, 6, 1, 2),
+}
 MAX_ROWS = 32
 
 
 def tile_rows(rows: int) -> int:
-    return 8 if rows <= 8 else 16 if rows <= 16 else 32
+    return 8 if rows <= 8 else 16 if rows <= 16 else 32 if rows <= 32 else 64
 
 
 def _ptr(dtype, address: int, align: int):
@@ -36,7 +46,7 @@ def _ptr(dtype, address: int, align: int):
 
 
 @cache
-def _kernel(tile: int, device_index: int):
+def _kernel(tile: int, device_index: int, wide: bool = False):
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream
@@ -44,7 +54,7 @@ def _kernel(tile: int, device_index: int):
         LowLatencyBlockscaledGemmKernel,
     )
 
-    cta_k, ab_stages, sfb_stages, split_k = TACTICS[tile]
+    cta_k, ab_stages, sfb_stages, split_k = (WIDE_TACTICS if wide else TACTICS)[tile]
     gemm = LowLatencyBlockscaledGemmKernel(
         acc_dtype=cutlass.Float32,
         mma_tiler_mnk=(128, tile, cta_k),
@@ -70,9 +80,9 @@ def _kernel(tile: int, device_index: int):
         )
 
 
-def compile_all(device_index: int) -> None:
-    for tile in TACTICS:
-        _kernel(tile, device_index)
+def compile_all(device_index: int, k: int = 0) -> None:
+    for tile in WIDE_TACTICS if k == WIDE_K else TACTICS:
+        _kernel(tile, device_index, k == WIDE_K)
 
 
 def o_proj_gemm(
@@ -91,7 +101,7 @@ def o_proj_gemm(
     n, k = weight.shape
     rows = act.shape[0]
     f8, sf, bf16 = cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, cutlass.BFloat16
-    _kernel(tile_rows(rows), weight.device.index)(
+    _kernel(tile_rows(rows), weight.device.index, k == WIDE_K)(
         _ptr(f8, weight.data_ptr(), 16),
         _ptr(sf, weight_scale.data_ptr(), 32),
         _ptr(f8, act.data_ptr(), 16),
