@@ -67,6 +67,28 @@ class StageVerificationError(Exception):
     pass
 
 
+def record_default_workload_iterations(stage: "PipelineStage", batch: Req) -> None:
+    """Record a warmup stage's declared iterations, unless its loop recorded them."""
+    metrics = batch.metrics
+    # suppressed unless the warmup collects auto-residency metrics
+    if metrics is None or metrics.suppress_stage_breakdown:
+        return
+    if (
+        metrics.active_stage_name is None
+        or metrics.active_stage_name in metrics.stage_iterations
+    ):
+        return
+    measured = stage.default_workload_iterations(batch, int(batch.num_inference_steps))
+    if measured is None:
+        return
+    target = stage.default_workload_iterations(
+        batch, batch.warmup_target_num_inference_steps()
+    )
+    metrics.record_stage_iterations(
+        max(1, int(measured)), max(1, int(measured if target is None else target))
+    )
+
+
 class PipelineStage(StageDedupMixin, ABC):
     """
     Abstract base class for all pipeline stages.
@@ -199,6 +221,16 @@ class PipelineStage(StageDedupMixin, ABC):
 
     def set_profile_stage_name(self, stage_name: str) -> None:
         self._profile_stage_name = stage_name
+
+    def default_workload_iterations(
+        self, batch: Req, num_inference_steps: int
+    ) -> int | None:
+        """How often the stage's repeated unit runs at ``num_inference_steps``.
+
+        ``None`` means the stage is not repeated, or records the count inside
+        its loop with ``batch.record_stage_iterations``.
+        """
+        return None
 
     def _component_stage_name(self, stage_name: str | None = None) -> str:
         return stage_name or self._registered_stage_name or self.__class__.__name__
@@ -424,7 +456,13 @@ class PipelineStage(StageDedupMixin, ABC):
         metrics = batch.metrics
         if metrics is not None and self.role_affinity == RoleType.DENOISER:
             metrics.denoising_stages.add(stage_name)
+        warmup_metrics = metrics if batch.is_warmup else None
+        previous_active_stage = (
+            warmup_metrics.active_stage_name if warmup_metrics is not None else None
+        )
         self._current_batch_is_warmup = batch.is_warmup
+        if warmup_metrics is not None:
+            warmup_metrics.active_stage_name = self._component_stage_name()
         try:
             with StageProfiler(
                 stage_name,
@@ -442,7 +480,11 @@ class PipelineStage(StageDedupMixin, ABC):
                 ) as budget:
                     result = self.forward(batch, server_args)
                     batch.media_bytes_remaining = budget.remaining
+                if warmup_metrics is not None:
+                    record_default_workload_iterations(self, batch)
         finally:
+            if warmup_metrics is not None:
+                warmup_metrics.active_stage_name = previous_active_stage
             self._current_batch_is_warmup = previous_batch_is_warmup
             self._current_use_nvtx = False
 

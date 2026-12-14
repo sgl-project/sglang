@@ -338,6 +338,11 @@ def prepare_qwen21_mu(batch, server_args):
 
 
 class QwenImage21DenoisingStage(DenoisingStage):
+    def default_workload_iterations(self, batch, num_inference_steps):
+        # a checkpoint sigma grid sets the step count whatever steps are requested
+        sample_sigmas = self.server_args.pipeline_config.sample_sigmas
+        return num_inference_steps if sample_sigmas is None else len(sample_sigmas)
+
     def _predict_noise(
         self,
         current_model,

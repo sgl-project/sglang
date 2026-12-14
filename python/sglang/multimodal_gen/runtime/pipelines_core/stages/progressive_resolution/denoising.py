@@ -211,6 +211,14 @@ class ProgressiveDenoisingStageRouter(PipelineStage):
     def component_uses(self, server_args: ServerArgs, stage_name: str | None = None):
         return self.standard_stage.component_uses(server_args, stage_name)
 
+    def default_workload_iterations(
+        self, batch: Req, num_inference_steps: int
+    ) -> int | None:
+        # progressive modes split the same steps over resolutions
+        return self.standard_stage.default_workload_iterations(
+            batch, num_inference_steps
+        )
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         mode = getattr(batch, "progressive_mode", "fullres") or "fullres"
         if is_progressive_resolution_mode(mode):
