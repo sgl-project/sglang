@@ -867,19 +867,27 @@ class QwenImage21Attention(nn.Module):
         return out, prefix_output
 
     def _can_overlap_target_projections(self, x):
+        if (
+            not _is_cuda
+            or get_sp_world_size() != 2
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or get_ulysses_parallel_world_size() != 2
+            or get_tp_world_size() != 1
+        ):
+            return False
+
+        # Leave the head-group pipeline and peer transports in control when enabled.
+        if (
+            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS != 0
+            or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or envs.SGLANG_DIFFUSION_IPC_A2A
+            or envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is not False
+        ):
+            return False
+
         return (
-            _is_cuda
-            and get_sp_world_size() == 2
-            and not torch.compiler.is_compiling()
-            and not torch.is_grad_enabled()
-            and get_ulysses_parallel_world_size() == 2
-            and get_tp_world_size() == 1
-            # Leave the head-group pipeline and peer transports in control when enabled.
-            and envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS == 0
-            and not envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
-            and not envs.SGLANG_DIFFUSION_IPC_A2A
-            and envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is False
-            and not self.target_attn.skip_sequence_parallel
+            not self.target_attn.skip_sequence_parallel
             and self.target_attn.sp_attention_mode == "ulysses"
             and self.heads % 2 == 0
             and x.is_cuda
