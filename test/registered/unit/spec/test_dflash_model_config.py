@@ -285,6 +285,16 @@ def test_narrow_config_on_a_draft_variant_fails_clearly():
         dflash.DFlash2DraftModel(_config(**_NARROW))
 
 
+def test_narrow_draft_with_its_own_head_fails_clearly():
+    config = _config(
+        **_NARROW,
+        has_own_lm_head=True,
+        dflash_config=dict(block_size=4, target_layer_ids=[0, 2]),
+    )
+    with pytest.raises(ValueError, match="narrower than its target"):
+        dflash.DFlashDraftModel(config)
+
+
 @pytest.mark.parametrize("prefix", ["", "model."])
 def test_narrow_draft_loads_its_adapters(prefix):
     source = dflash.DFlashDraftModel(_config(**_NARROW))

@@ -1049,6 +1049,12 @@ class DFlashDraftModel(nn.Module):
                 raise ValueError(
                     "An independent DFLASH head cannot be combined with selector or Domino drafts."
                 )
+            # The head reads the forward's output, which output_adapter widens.
+            if self.target_hidden_size != hidden_size:
+                raise ValueError(
+                    "An independent DFLASH head cannot be combined with a draft "
+                    "narrower than its target."
+                )
             self.own_lm_head = ParallelLMHead(
                 config.vocab_size,
                 hidden_size,
