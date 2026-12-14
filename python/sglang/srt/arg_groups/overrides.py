@@ -1315,6 +1315,133 @@ def _deterministic_allreduce_fusion_disable(view: Any) -> dict:
     return {}
 
 
+def _lora_targets_moe_experts(view: Any) -> bool:
+    if not (view.enable_lora or (view.enable_lora is None and view.lora_paths)):
+        return False
+    from sglang.srt.arg_groups.lora_hook import _adapter_paths
+    from sglang.srt.lora.lora_config import (
+        get_normalized_target_modules,
+        load_adapter_config,
+    )
+
+    if view.lora_target_modules:
+        names = get_normalized_target_modules(view.lora_target_modules)
+    else:
+        names = set()
+        for path in _adapter_paths(view.lora_paths):
+            names |= get_normalized_target_modules(
+                load_adapter_config(path).get("target_modules") or []
+            )
+    return bool(names & {"all", "gate_up_proj", "down_proj", "w1", "w2", "w3"})
+
+
+def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
+    from sglang.srt.batch_invariant_ops.flashinfer_support import (
+        flashinfer_bi_moe_bf16_sm_supported,
+        has_flashinfer_bi_moe_bf16,
+    )
+
+    platform = get_platform()
+    if not platform.is_sm100:
+        return "requires an SM100 / SM103 / SM107 CUDA device"
+    if not platform.has_flashinfer or not has_flashinfer_bi_moe_bf16():
+        return "FlashInfer batch-invariant BF16 MoE is unavailable"
+    device_sm = platform.device_sm
+    if 100 <= device_sm < 110 and not flashinfer_bi_moe_bf16_sm_supported(device_sm):
+        return f"compute capability sm{device_sm} is not supported by BatchInvariantBf16Config"
+    return None
+
+
+def _effective_moe_quantization(view: Any) -> Optional[str]:
+    """Effective checkpoint/CLI quantization method for MoE backend gating."""
+    if view.quantization is not None:
+        return view.quantization
+    from sglang.srt.configs.quant_utils import get_quantization_config
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return None
+    try:
+        model_config = model_config_of(view)
+    except Exception:
+        return None
+    if getattr(model_config, "quantization", None) is not None:
+        return model_config.quantization
+    hf_qmethod = get_quantization_config(model_config.hf_config)
+    if hf_qmethod is not None:
+        return hf_qmethod
+    if getattr(model_config.hf_config, "quantization_config", None) is not None:
+        return "quantized"
+    return None
+
+
+def _is_unquantized_bf16_moe_model(view: Any) -> bool:
+    import torch
+
+    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if _effective_moe_quantization(view) is not None:
+        return False
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        model_config = model_config_of(view)
+    except Exception:
+        return False
+    if not _has_routed_experts(model_config):
+        return False
+    return model_config.dtype == torch.bfloat16
+
+
+@register_post_process
+def _deterministic_moe_runner_backend(view: Any) -> dict:
+    if not view.enable_deterministic_inference:
+        return {}
+
+    effective_quant = _effective_moe_quantization(view)
+
+    # FlashInfer's TRT-LLM BF16 MoE has no batch-invariance contract.
+    if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
+        if record_of(view).moe_runner_backend != "auto":
+            raise ValueError(
+                "--moe-runner-backend flashinfer_trtllm is batch-size dependent for "
+                "BF16 MoE and cannot be combined with --enable-deterministic-inference."
+            )
+
+    if record_of(view).moe_runner_backend != "auto" or view.moe_runner_backend not in (
+        "auto",
+        "flashinfer_trtllm",
+    ):
+        return {}
+
+    if (
+        envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and effective_quant is None
+        and view.moe_a2a_backend == "none"
+        and view.ep_size == 1
+        and not getattr(view, "enable_eplb", False)
+        and _flashinfer_bi_moe_platform_reason() is None
+        and not _lora_targets_moe_experts(view)
+        and _is_unquantized_bf16_moe_model(view)
+    ):
+        logger.info(
+            "Use flashinfer_batch_invariant as MoE runner backend for BF16 MoE "
+            "under deterministic inference."
+        )
+        return {"moe_runner_backend": "flashinfer_batch_invariant"}
+
+    if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
+        logger.warning(
+            "MoE runner backend is set to triton for BF16 MoE because "
+            "deterministic inference is enabled."
+        )
+        return {"moe_runner_backend": "triton"}
+    return {}
+
+
 @register_post_process
 def _deterministic_rocm_rccl_check(view: Any) -> dict:
     # Deterministic TP on ROCm relies on the one-stage custom all-reduce; above two ranks
@@ -1972,6 +2099,11 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
     if runner == "flashinfer_trtllm_routed":
         logger.warning(
             "FlashInfer TRTLLM routed MoE is enabled. --disable-shared-experts-fusion is automatically set."
+        )
+        return {"disable_shared_experts_fusion": True}
+    if runner == "flashinfer_batch_invariant":
+        logger.warning(
+            "FlashInfer batch-invariant MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
     return {}
