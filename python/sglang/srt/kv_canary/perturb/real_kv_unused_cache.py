@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.perturb.config import (
     PerturbConfig,
     require_target_group_kind,
@@ -24,6 +23,7 @@ from sglang.srt.kv_canary.perturb.utils import (
     should_run_perturbation,
 )
 from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -36,7 +36,7 @@ def run(
     *,
     maybe_inaccurate_forward_batch: Optional[ForwardBatch],
     config: PerturbConfig,
-    buffer_groups: tuple[CanaryBufferGroup, ...],
+    bands: tuple[CanaryBand, ...],
     radix_cache: Optional[BasePrefixCache],
     swa_window_size: int,
     sweep_interval: int,
@@ -56,7 +56,7 @@ def run(
         return
 
     group = pick_target_group(
-        buffer_groups=buffer_groups,
+        bands=bands,
         target_kind=require_target_group_kind(
             target_group_kind=config.target_group_kind,
             perturb_name="real_kv_unused_cache",
@@ -65,7 +65,7 @@ def run(
     if group is None:
         logger.info(
             "kv_canary perturb real_kv_unused_cache: skipped because no target group with "
-            "real_kv_sources_k matched target_group_kind=%s",
+            "real_kv_sources matched target_group_kind=%s",
             config.target_group_kind,
         )
         return
@@ -81,8 +81,8 @@ def run(
             group.kind.name,
         )
         return
-    source_pick = int(torch.randint(0, len(group.real_kv_sources_k), (1,)).item())
-    source = group.real_kv_sources_k[source_pick]
+    source_pick = int(torch.randint(0, len(group.real_kv_sources), (1,)).item())
+    source = group.real_kv_sources[source_pick]
     flip_result = flip_first_byte_in_source(
         group=group,
         source=source,
@@ -115,7 +115,7 @@ def run(
 def _pick_sweep_slot_for_group(
     *,
     radix_cache: Optional[BasePrefixCache],
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     swa_window_size: int,
 ) -> Optional[int]:
     if radix_cache is None:

@@ -11,7 +11,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
-from sglang.srt.runtime_context import get_context, get_memory
+from sglang.srt.runtime_context import get_context, get_memory, get_observability
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -95,6 +95,16 @@ def test_fenced_kv_offload_publishes(memory):
         _prepare_and_publish(runner, _batch())
     published = runner.shared_read_done_event
     assert isinstance(published, _Event) and published.recorded
+
+
+def test_kv_canary_keeps_the_coarse_barrier():
+    """The KV canary reads the request table inside the forward, after the
+    prefill's declared read end, so no early read end may be published."""
+    for kv_canary, published in (("none", True), ("log", False)):
+        runner = _model_runner()
+        with get_observability().override(kv_canary=kv_canary):
+            _prepare_and_publish(runner, _batch())
+        assert (runner.shared_read_done_event is not None) is published
 
 
 def test_lmcache_keeps_the_coarse_barrier_when_hicache_is_fenced():

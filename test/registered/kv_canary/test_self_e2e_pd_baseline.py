@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.pd_fixture import CanaryPDFixture
 
-register_cuda_ci(est_time=148, stage="extra-a", runner_config="2-gpu-large")
-register_amd_ci(est_time=180, stage="extra-a", runner_config="2-gpu-large-amd")
+register_cuda_ci(est_time=220, stage="extra-a", runner_config="2-gpu-large")
+register_amd_ci(est_time=270, stage="extra-a", runner_config="2-gpu-large-amd")
 
 
 class TestPDBaselineMha(CanaryPDFixture):
@@ -25,6 +26,34 @@ class TestPDBaselineSwa(CanaryPDFixture):
         self.send_parallel_short_requests(n=4)
         self.assert_no_violation(side="prefill")
         self.assert_no_violation(side="decode")
+
+
+# At its default memory fraction a PD decode leaves the one-layer hybrid too
+# little room beside its recurrent state, with the canary off as well.
+_HYBRID_PD_ARGS = (*CanaryPDFixture.extra_server_args, "--mem-fraction-static", "0.8")
+
+
+class TestPDRetractionMha(CanaryPDFixture):
+    model_mode = "mha"
+    extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}
+
+    def test_retracted_requests_resume_without_canary_violation(self) -> None:
+        """A PD decode retraction backs KV up and restores it into new slots; the
+        labels of those slots must follow, or the next forward reports the prefix."""
+        results = self.send_parallel_short_requests(n=4, distinct_prompts=True)
+        num_retractions = sum(
+            json.loads(result["body"])["meta_info"]["num_retractions"]
+            for result in results
+        )
+        self.assertGreater(num_retractions, 0)
+        self.assert_no_violation(side="decode")
+
+
+class TestPDRetractionHybridLinear(TestPDRetractionMha):
+    """The hybrid's backup wraps its KV sub-pool's copy, which carries the labels."""
+
+    model_mode = "hybrid_linear"
+    extra_server_args = _HYBRID_PD_ARGS
 
 
 if __name__ == "__main__":

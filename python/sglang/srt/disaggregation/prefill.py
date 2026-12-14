@@ -2484,6 +2484,8 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.REQUEST_ROW: _request_row_payload,
                 StateType.BLOCK_SCALE: _block_scale_suffix_payload,
                 StateType.BLOCK_SCALE_SWA: _swa_payload,
+                StateType.KV_CANARY: _block_scale_suffix_payload,
+                StateType.KV_CANARY_SWA: _swa_payload,
             }
             if _is_npu and isinstance(
                 self.token_to_kv_pool_allocator.get_kvcache(),

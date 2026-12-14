@@ -12,6 +12,7 @@ from sglang.kernels.ops.kv_canary.consts import (
     splitmix64,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host
 from sglang.kernels.ops.kv_canary.verify import (
     RealKvSource,
     VerifyOrWriteContext,
@@ -24,6 +25,7 @@ def launch_canary_verify_kernel_torch_reference(
     context: VerifyOrWriteContext,
     plan: VerifyPlan,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -91,7 +93,7 @@ def launch_canary_verify_kernel_torch_reference(
     expected_input_ids_list: list[int] = kept_expected_input_ids
     prev_slot_indices_list: list[int] = kept_prev_slots
 
-    buf_i64 = canary_buf.detach().to(device=work_device).contiguous().view(torch.int64)
+    buf_i64 = label_rows_on_host(canary_buf)
     slot_stride_i64 = int(buf_i64.shape[1])
     if slot_stride_i64 < 4:
         raise ValueError(
@@ -140,7 +142,7 @@ def launch_canary_verify_kernel_torch_reference(
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
-        if stored_real_kv_hash != expected_real_kv_hash:
+        if check_fingerprint and stored_real_kv_hash != expected_real_kv_hash:
             fail_reason |= consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
 
         if fail_reason != consts.FailReason(0):

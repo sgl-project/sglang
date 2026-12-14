@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_mm,
     get_model,
+    get_observability,
     get_parallel,
     get_platform,
     get_schedule,
@@ -3900,7 +3901,21 @@ class KVCacheConfigurator:
         if replayed is not None:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
-        config = self.config_from_budget(available_bytes)
+        # The KV canary allocates its labels and workspaces once the pool is
+        # sized, so the pool is sized beside them. With the canary on, sizing
+        # stays before capture (`post_capture_kv_sizing_planned`).
+        if get_observability().kv_canary != "none" and not self.post_capture_kv_active:
+            from sglang.srt.kv_canary.capacities import size_pool_beside_canary
+
+            config = size_pool_beside_canary(
+                self.config_from_budget,
+                available_bytes=available_bytes,
+                labels_draft_pool=not self.spec_algorithm.is_none(),
+                page_size=get_schedule().page_size,
+                fixed_bytes=self._canary_fixed_bytes,
+            )
+        else:
+            config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
@@ -3925,6 +3940,34 @@ class KVCacheConfigurator:
         # Foundry SAVE records the resolved config for LOAD.
         get_foundry_adapter().record_memory_pool_config(config)
         return config, sparse_kv_hbm_sizing
+
+    def _canary_fixed_bytes(self, config: MemoryPoolConfig) -> int:
+        """What the KV canary allocates beside a pool ``config`` whatever its
+        slots, at the request count that pool gives."""
+        from sglang.srt.kv_canary.capacities import fixed_canary_bytes
+        from sglang.srt.kv_canary.config import CanaryConfig
+
+        req_rows = self._req_pool_rows(
+            self.resolve_max_num_reqs(config.max_total_num_tokens)
+        )
+        return fixed_canary_bytes(
+            config=CanaryConfig.from_env(),
+            num_target_bands=1 + bool(config.swa_max_total_num_tokens),
+            labels_draft_pool=not self.spec_algorithm.is_none(),
+            req_pool_size=req_rows,
+            # The request rows, a PD decode's pre-allocated rows and the padding row.
+            req_to_token_rows=req_rows + self._req_pool_pre_alloc_size() + 1,
+            req_to_token_row_width=get_req_to_token_row_width(
+                self.model_config.context_len
+            ),
+            # Each canary manager runs one single-forward manager per draft step.
+            forward_managers_per_runner=max(
+                1, int(get_spec().speculative_num_steps or 1) - 1
+            ),
+            swa_divergence_report=(
+                envs.SGLANG_KV_CANARY_SWA_DIVERGENCE_STATS_INTERVAL.get() > 0
+            ),
+        )
 
     def config_from_budget(
         self, budget_bytes: int, *, cap_tokens: Optional[int] = None
