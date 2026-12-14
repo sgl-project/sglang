@@ -194,6 +194,7 @@ class TestCloverAcceptance(CustomTestCase):
             ({"attn_cp_size": 2, "tp_size": 2}, "attention DP/CP"),
             ({"dcp_size": 2, "tp_size": 2}, "DCP"),
             ({"moe_a2a_backend": "deepep", "tp_size": 2}, "moe-a2a-backend none"),
+            ({"enable_waterfill": True, "tp_size": 2}, "moe-a2a-backend none"),
             (
                 {
                     "ep_size": 2,

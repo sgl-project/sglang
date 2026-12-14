@@ -55,7 +55,7 @@ def _clover_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.pp_size != 1:
         raise ValueError("Clover requires pipeline parallel size 1")
     # A2A backends can expand EP during later argument resolution.
-    if cfg.moe_a2a_backend not in (None, "none"):
+    if cfg.moe_a2a_backend not in (None, "none") or cfg.enable_waterfill:
         raise ValueError("Clover requires --moe-a2a-backend none")
     if cfg.ep_size > 1 and cfg.moe_runner_backend not in ("auto", "triton"):
         raise ValueError("Clover EP requires --moe-runner-backend triton")
