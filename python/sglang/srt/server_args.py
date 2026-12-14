@@ -46,6 +46,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
     resolution_result,
 )
 from sglang.srt.arg_groups.validation_hook import (
@@ -568,6 +569,19 @@ class ServerArgs:
         # still close over the class it was written in. `object.__setattr__`
         # does not reach a Struct's fields at all.
         msgspec.Struct.__setattr__(self, name, value)
+
+    def for_isolated_media(self) -> ServerArgs:
+        """Project the resolved input onto a media worker's single visible GPU."""
+        if self.base_gpu_id == 0:
+            return self
+        fields = msgspec.structs.asdict(self)
+        fields["base_gpu_id"] = 0
+        # Preserve the resolution seal and cached decisions just as spawn does.
+        local = _rebuild_server_args(type(self), fields, self.__dict__)
+        # resolved_dict reads declarations over the original input snapshot.
+        local._resolved_overrides = list(getattr(self, "_resolved_overrides", ()))
+        declare_resolution(local, "isolated media worker", base_gpu_id=0)
+        return local
 
     def __reduce__(self):
         """Preserve resolution bookkeeping as well as Struct fields when pickling.

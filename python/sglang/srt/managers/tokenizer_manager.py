@@ -733,6 +733,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
+    # Parent-visible ordinal and UUID, set only after single-GPU isolation.
+    isolated_media_gpu: Optional[Tuple[int, str]] = None
     # The generation requests this process sends toward each DP rank's
     # scheduler (None in a tokenizer worker, whose MultiTokenizerRouter
     # counts them), and every sender's counts, from which /v1/loads reports
@@ -825,6 +827,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.init_pd_decode_mm_feature_support()
 
         # Initialize tokenizer and multimodalprocessor
+        self._media_server_args = self._get_media_server_args()
         self.init_tokenizer_and_processor()
 
         # Init inter-process communication
@@ -861,7 +864,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Construct this last so later initialization failures cannot orphan
         # the transport's recycler thread.
         self.cuda_vmm_feature_transport = CudaVmmFeatureTransport(
-            self.server_args, self.mm_processor
+            self._media_server_args, self.mm_processor
         )
 
         self.maybe_init_router_registration()
@@ -897,9 +900,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.num_reserved_tokens = compute_num_reserved_tokens()
         self.validate_total_tokens = True
 
-    def init_tokenizer_and_processor(self):
-        server_args = self.server_args
+    def _get_media_server_args(self) -> ServerArgs:
+        if self.isolated_media_gpu is None:
+            return self.server_args
+        # Token-space video processing reads this independently of base_gpu_id.
+        device = (get_mm().mm_process_config or {}).get("video_preprocessing_device")
+        if str(device).startswith("cuda:") and torch.device(device).index != 0:
+            raise ValueError(
+                "An isolated media worker can only use cuda:0 for video preprocessing"
+            )
+        local = self.server_args.for_isolated_media()
+        parent_gpu_id, gpu_uuid = self.isolated_media_gpu
+        logger.info(
+            "Media GPU mapping pid=%d base_gpu_id=%d parent_gpu_id=%d "
+            "local_gpu_id=%d gpu_uuid=%s",
+            os.getpid(),
+            self.server_args.base_gpu_id,
+            parent_gpu_id,
+            local.base_gpu_id,
+            gpu_uuid,
+        )
+        return local
 
+    def init_tokenizer_and_processor(self):
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
             import_processors("sglang.srt.multimodal.processors")
@@ -914,7 +937,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # images even with skip_tokenizer_init=False.
             self.mm_processor = get_mm_processor(
                 self.model_config.hf_config,
-                server_args,
+                self._media_server_args,
                 _processor,
                 transport_mode,
                 model_config=self.model_config,
@@ -1268,7 +1291,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_positional_embeds_transport(self):
         self.positional_embeds_transport = PositionalEmbedsTransport(
-            self.server_args.base_gpu_id, self.mm_processor
+            self._media_server_args.base_gpu_id, self.mm_processor
         )
 
     def maybe_init_router_registration(self):
