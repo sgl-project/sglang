@@ -1336,12 +1336,13 @@ class MuseSpark1xMoE(nn.Module):
             logits_rows = self._sp_logits_rows(sp, use_a4w4, quantized)
             if logits_rows is not None:
                 # Last layer (SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS): only the rows the logits read are gathered
-                # and run, the other rows reduce-scatter zeros; the load counter still sees every row.
+                # and run, the other rows reduce-scatter zeros; the load counter sees every row until the
+                # attention tail may run.
                 if self.expert_load is not None and (
                     not _SP_ATTN_TAIL or _moe_counts_load(self)
                 ):
-                    # With the attention tail the other rows' routing is garbage once the tail may run
-                    # (after the first placement); without it every row counts, as before.
+                    # With the attention tail the other rows' routing is noise once the tail may run (after
+                    # the first placement), so they stop counting then; without it every row counts, as before.
                     ids = sp_gather(topk_ids, rows).view(-1)
                     self.expert_load.index_add_(
                         0, ids, torch.ones_like(ids, dtype=torch.int32)
@@ -1768,12 +1769,16 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
-        # SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL): every token's K/V is stored, the
-        # attention runs on each request's trailing query tile
-        tail = self._sp_attn_tail(sp, forward_batch)
         # SGLANG_ROCM_MUSE_LAST_LAYER_ROWS: from the O projection on, only the logits rows (every row's KV is
         # still stored)
         sp_rows = self._sp_last_rows(sp, ffn_boundary)
+        # SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL): every token's K/V is stored, the
+        # attention runs on each request's trailing query tile
+        tail = self._sp_attn_tail(
+            sp,
+            forward_batch,
+            narrowed=sp_rows is not None or self._moe_narrows_to_logits_rows(sp),
+        )
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1942,11 +1947,30 @@ class MuseSpark1xDecoderLayer(nn.Module):
         )
         return stream, next_attn_input, None
 
-    def _sp_attn_tail(self, sp: SPShape | None, forward_batch: ForwardBatch):
+    def _moe_narrows_to_logits_rows(self, sp: SPShape | None) -> bool:
+        """Whether this layer's experts run on the logits rows alone (``MuseSpark1xMoE._sp_logits_rows``, the
+        default SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS path): the other rows are then not routed, and once the
+        attention tail may run their load is not counted either."""
+        return (
+            sp is not None
+            and not sp.verify
+            and self.is_moe_layer
+            and self.mlp._sp_logits_rows(sp, self.mlp.uses_a4w4(sp.padded, False), None)
+            is not None
+        )
+
+    def _sp_attn_tail(
+        self, sp: SPShape | None, forward_batch: ForwardBatch, narrowed: bool = False
+    ):
         """(rows, cu_seqlens_q) of the last layer's attention tail (``sp_attn_tail``), or None to attend every
         row: only when the logits are the layer's sole reader (``sp.logits_rows``), its expert-load counters no
         longer feed the first placement, and the backend's gfx1250 Triton extend serves this batch
-        (``can_attend_trailing_rows``)."""
+        (``can_attend_trailing_rows``). The rows the tail leaves out get a zero attention output; unless the
+        layer is ``narrowed`` to the logits rows from the experts on (``_moe_narrows_to_logits_rows``, where
+        those rows stop counting once the tail may run) or from the O projection on (``_sp_last_rows``, where
+        they are not routed at all), they still reach the router and its counters, so with experts that cannot
+        narrow (quantized) the tail also waits until no placement reads the load counters any more
+        (``_moe_counts_matter``)."""
         if not (
             _SP_ATTN_TAIL
             and sp is not None
@@ -1954,6 +1978,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and sp.logits_rows is not None
             and getattr(self.mlp, "_is_last_layer", False)
             and not _moe_counts_load(self.mlp)
+            and (narrowed or not _moe_counts_matter(self.mlp))
         ):
             return None
         backend = get_attn_backend()
@@ -2077,6 +2102,12 @@ def _moe_counts_load(moe) -> bool:
     (``expert_placement.ExpertPlacement``): the last layer's SP shortcuts that stop computing some rows' routing wait
     until then, so the placement sees every row."""
     return moe.expert_load is not None and not getattr(moe, "expert_load_placed", False)
+
+
+def _moe_counts_matter(moe) -> bool:
+    """Whether any expert placement still reads the load counters of ``moe`` (the second, joint placement after
+    the first): a shortcut that routes rows on an attention output it did not compute waits until then."""
+    return moe.expert_load is not None and not getattr(moe, "expert_load_done", False)
 
 
 def _bind_last_layer(model) -> None:

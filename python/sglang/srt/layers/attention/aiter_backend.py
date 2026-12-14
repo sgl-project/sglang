@@ -2127,7 +2127,7 @@ class AiterAttnBackend(AttentionBackend):
         """Whether this batch's full extend of ``layer`` goes through the FlyDSL gfx1250 kernel
         (``_muse_extend_fly``), whose values differ from the Triton kernel's at rounding level: a prefix-free
         plain extend of at least ``_MUSE_EXTEND_FP8_MIN_Q`` tokens on a full layer or the 2047-key sliding
-        layer (the static gates of ``serves_trailing_rows`` assumed)."""
+        layer (the static gates of ``_muse_extend_fly`` assumed)."""
         if not self.muse_extend_fly_gfx1250:
             return False
         window = layer.sliding_window_size

@@ -213,6 +213,10 @@ class ExpertPlacement:
                 if self.verify_rows >= MIN_VERIFY_ROWS:
                     self.done = True
                     self.rebalance(joint=True)
+                    for moe in self.moes:
+                        # No placement reads the load counters after this one: the last layer's SP attention
+                        # tail may now leave the rows it does not attend to route as they will.
+                        moe.expert_load_done = True
             return
         if (
             forward_batch.forward_mode != ForwardMode.EXTEND

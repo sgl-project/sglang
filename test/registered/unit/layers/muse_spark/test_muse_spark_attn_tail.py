@@ -5,6 +5,7 @@ kept rows' cu_seqlens_q, their alignment to the extend kernel's query blocks, an
 import unittest
 import unittest.mock
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -129,6 +130,66 @@ class TestMuseSparkAttnTailRows(CustomTestCase):
         self.assertTrue(torch.equal(out[rows], q[rows] + 1))
         other = torch.tensor([0, 1, 3, 4])
         self.assertEqual(out[other].abs().sum().item(), 0.0)
+
+
+class TestAttnTailGate(CustomTestCase):
+    """``_sp_attn_tail`` engages only after the first expert placement and, when the experts do not narrow to the
+    logits rows, only after the joint placement (the left-out rows would route as noise into the counters)."""
+
+    def _tail(self, narrowed, placed, done, counted=True):
+        try:
+            from sglang.srt.rocm_muse_spark import model as mm
+        except ImportError as e:  # the model module needs the ROCm stack
+            self.skipTest(f"rocm_muse_spark.model not importable here: {e}")
+        mlp = SimpleNamespace(
+            _is_last_layer=True,
+            expert_load=torch.zeros(4) if counted else None,
+            expert_load_placed=placed,
+            expert_load_done=done,
+        )
+        layer = SimpleNamespace(
+            mlp=mlp,
+            self_attn=SimpleNamespace(attn=None),
+            layer_idx=0,
+            _sp_attn_tail_logged=True,  # the engage log reads the tail's tensors
+        )
+        shape = SimpleNamespace(
+            verify=False, logits_rows=torch.tensor([0]), num_tokens=4096
+        )
+        backend = SimpleNamespace(
+            can_attend_trailing_rows=lambda *a, **k: True,
+            fly_serves_extend=lambda *a, **k: False,
+        )
+        sentinel = (
+            torch.zeros(3, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int32),
+        )
+        with (
+            patch.object(mm, "_SP_ATTN_TAIL", True),
+            patch.object(mm, "get_attn_backend", lambda: backend),
+            patch.object(mm, "sp_attn_tail", lambda fb: sentinel),
+        ):
+            return (
+                mm.MuseSpark1xDecoderLayer._sp_attn_tail(
+                    layer, shape, None, narrowed=narrowed
+                )
+                is sentinel
+            )
+
+    def test_gate(self):
+        for narrowed, placed, done, expected in (
+            (False, False, False, False),
+            (True, False, False, False),  # the first placement still counts every row
+            (True, True, False, True),  # narrowed: the left-out rows are not counted
+            (False, True, False, False),  # not narrowed: wait for the joint placement
+            (False, True, True, True),
+            (True, True, True, True),
+        ):
+            with self.subTest(narrowed=narrowed, placed=placed, done=done):
+                self.assertEqual(self._tail(narrowed, placed, done), expected)
+
+    def test_without_counters_only_the_placement_wait_is_void(self):
+        self.assertTrue(self._tail(False, False, False, counted=False))
 
 
 if __name__ == "__main__":

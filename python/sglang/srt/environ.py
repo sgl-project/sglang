@@ -2747,7 +2747,10 @@ class Envs:
     # the kept rows are bitwise the full extend's. Only when that Triton kernel serves the batch's full extend
     # (the FlyDSL gfx1250 extend, SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY, takes precedence), unless
     # ..._OVER_FLY=1 runs the tail on the Triton kernel anyway (its rows then differ from the FlyDSL extend's
-    # at rounding level). Both default off until validated.
+    # at rounding level). Engages after the first online expert placement; on a last layer whose experts cannot
+    # narrow to the logits rows (quantized experts) only after the joint prefill + verify placement, since the
+    # rows the tail leaves out would otherwise route as noise into the load counters. Both default off until
+    # validated.
     SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL = EnvBool(False)
     SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY = EnvBool(False)
     # SP prefill, gfx1250, Ulysses: with the LOGITS_ROWS gate, the whole last decoder layer from its O projection

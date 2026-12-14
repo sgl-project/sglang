@@ -32,6 +32,8 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
+# No CI runner has a gfx1250 GPU: on the mi35x runner this file skips (like the other gfx1250-only tests under
+# test/registered); run it by hand on a gfx1250 host (python test_muse_spark_last_layer_rows_rocm.py).
 register_amd_ci(est_time=300, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
 
 
