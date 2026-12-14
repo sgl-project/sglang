@@ -391,6 +391,8 @@ def _muse_verify_attention(
         return False
     # Splits were tuned at 2 KV heads per rank (TP8); more KV heads (TP4: 4) divide them to keep the CTA count.
     kv_scale = max(1, num_kv_heads // 2)
+    # The FlyDSL kernels read int32 lengths: the per-forward copy saves each layer its own cast.
+    seqused_fly = seqused_k if seqused_k_i32 is None else seqused_k_i32
     if num_kv_heads == 2 and _is_gfx1250_device():
         # gfx1250 (wave32): Triton configs tuned at the TP8 verify shapes (8K context) for 4 / 16 / 64 requests.
         # Above 16 requests (random pages) the KV-head-pair kernel with FP8 QK/PV runs the sliding layers, and full
@@ -457,7 +459,7 @@ def _muse_verify_attention(
         ):
             _defer_or_merged(
                 swa_verify_flydsl(
-                    q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
+                    q, k, v, out, seqused_fly, block_table, softmax_scale, k_descale, v_descale,
                     window=sliding_window, defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
                 ),
                 v_descale,
@@ -506,7 +508,7 @@ def _muse_verify_attention(
             )
         _defer_or_merged(
             (gqa_verify_flydsl_balanced if balanced else gqa_verify_flydsl)(
-                q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
+                q, k, v, out, seqused_fly, block_table, softmax_scale, k_descale, v_descale,
                 defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
             ),
             v_descale,
@@ -1168,7 +1170,7 @@ class AiterAttnBackend(AttentionBackend):
         self.muse_extend_gluon = (
             self.muse_extend_fp8_q
             and muse_extend_attention is not None
-            and _muse_gfx95_like()
+            and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
@@ -1177,14 +1179,12 @@ class AiterAttnBackend(AttentionBackend):
             bool(self.muse_extend_gluon)
             and envs.SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON.get()
         )
-        # gfx1250: Triton port of the Gluon extend for full and sliding layers
-        # (SGLANG_ROCM_MUSE_GFX1250_EXTEND=1).
+        # gfx1250: Triton port of the Gluon extend for full and sliding layers.
         self.muse_extend_gfx1250 = (
             self.muse_extend_fp8_q
             and muse_extend_attention_gfx1250 is not None
-            and os.environ.get("SGLANG_ROCM_MUSE_GFX1250_EXTEND", "0") == "1"
-            and "gfx1250"
-            in torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
+            and is_gfx1250_supported()
         )
         self.muse_extend_fly_gfx1250 = (
             self.muse_extend_gfx1250
@@ -1197,6 +1197,8 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
+        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1209,7 +1211,10 @@ class AiterAttnBackend(AttentionBackend):
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
             )
-            if self.use_muse_attention_paths and self._use_unified_verify and env.get()
+            if self.use_muse_attention_paths
+            and self._use_unified_verify
+            and env.get()
+            and (name not in gfx950_only_verify or is_gfx95_supported())
         )
         if self.use_muse_attention_paths:
             logger.info(
