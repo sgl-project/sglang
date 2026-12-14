@@ -571,9 +571,7 @@ class TestReleaseAfterSendsDrain(CustomTestCase):
                 side_effect=chunk_ends,
             ),
         ):
-            self.assertEqual(
-                scheduler.process_disagg_prefill_transfer_queue(), [req]
-            )
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
             # The failure clears the room, so no later chunk is read; the
             # held frees are pages the chunk in flight may read.
             self.assertEqual(

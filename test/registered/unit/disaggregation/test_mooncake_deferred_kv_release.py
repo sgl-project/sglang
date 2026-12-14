@@ -462,9 +462,7 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
                 ),
             ):
                 # The room is live on this rank until the handler clears it.
-                scheduler.handle_inflight_transfer_failure(
-                    req, requested_abort=True
-                )
+                scheduler.handle_inflight_transfer_failure(req, requested_abort=True)
                 self.assertNotIn(ROOM, manager.request_status)
                 scheduler._release_failed_transfer_req(req)
             # The worker's count is always zero before rows are released.
