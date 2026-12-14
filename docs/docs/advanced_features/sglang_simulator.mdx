@@ -39,14 +39,12 @@ The SDK requires Python 3.11–3.13 and NumPy `>=2.1,<3`. Prepare a compatible S
 
 ## Start a simulator server
 
-For an `OFFLINE` run, choose a fresh directory for the server to write its logical-time metrics. `SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu` is installed (it is still required for standard `sglang` installs or source checkouts).
+Set `SGLANG_USE_CPU_ENGINE=1` for CPU simulation with a standard `sglang` install or source checkout. The `sglang-cpu` package selects CPU automatically.
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
 export CUDA_VISIBLE_DEVICES=""
 export SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE
-export SGLANG_SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-quickstart
-export SGLANG_ADMIN_API_KEY=<key>
 
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path tools/sglang-simulator/test/assets/qwen3-8b \
@@ -55,16 +53,14 @@ python3 -m sglang_simulator.simulation.sglang.launch_server \
   --port 30000
 ```
 
-`OFFLINE` advances the simulator's logical clock without sleeping. `BLOCKING` waits for predicted forward and cache-load latency. Point your usual serving benchmark at this endpoint to measure latency and throughput on the client. The simulator keeps no request or iteration history in this mode.
+`OFFLINE` advances the simulator's logical clock without sleeping. `BLOCKING` waits for predicted forward and cache-load latency. Point your usual serving benchmark at this endpoint to measure latency and throughput on the client.
 
 ## Send a workload
 
-For the `OFFLINE` example, open another terminal, export the same output directory and admin key and run the simulator-aware serving benchmark from the repository root:
+For the `OFFLINE` example, open another terminal and run the simulator-aware serving benchmark from the repository root.
 
 ```bash
 export PYTHONPATH="$PWD/tools/sglang-simulator/src:$PWD/python"
-export SGLANG_SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-quickstart
-export SGLANG_ADMIN_API_KEY=<key>
 
 python3 benchmark/simulator/server_traffic.py \
   --simulator-mode offline \
@@ -76,17 +72,26 @@ python3 benchmark/simulator/server_traffic.py \
   --dataset-path tools/sglang-simulator/examples/workloads/sharegpt-example.json \
   --sharegpt-output-len 4 \
   --num-prompts 3 \
-  --output-file /tmp/sglang-simulator-quickstart/benchmark.json
+  --output-file benchmark.json
 ```
 
-The benchmark injects logical arrival metadata into each request and displays the server-side simulator metrics. For timestamped traffic, use the simulator-owned Autobench JSONL format and add `--use-trace-timestamps`.
+The benchmark injects logical arrival metadata into each request and computes workload metrics from the completed responses. For timestamped traffic, use the simulator-owned Autobench JSONL format and add `--use-trace-timestamps`.
 
 ## Read the results
 
-The `OFFLINE` server writes these files to its output directory:
+In both modes, read the request's timing and cache statistics from the final `/generate` response or Python engine result. For streaming requests, use the event with a finish reason.
 
-- `metrics.json`: aggregate latency, throughput, and cache metrics;
-- `request.jsonl`: per-request timing and cache information; and
-- `iteration.jsonl`: scheduler batch composition and predicted iteration latency.
+```python
+meta = response["meta_info"]
+stats = meta["output"][-1]
+ttft_seconds = stats["gen_token_latencies"][0]
+cached_tokens = meta["cached_tokens"]
+```
 
-Use a unique output directory for each run so metrics from separate experiments are not mixed. See the [SGLang Simulator source README](https://github.com/sgl-project/sglang/tree/main/tools/sglang-simulator) for simulator configuration fields, predictor examples, and maintained tests.
+`OFFLINE` uses the simulator's logical clock. In `BLOCKING`, the first token latency above starts when the scheduler receives the request by default. Measure from client submission to first token for client-visible TTFT.
+
+If you previously read `request.jsonl`, pass `--output-details` to the OFFLINE benchmark and read `request_outputs` in the result. The same result contains the workload metrics previously saved in `metrics.json`.
+
+Both modes measure cache transfers and batch timings on every step. They retain iteration records only while profiling is active. Set `--admin-api-key` on both the server and benchmark client. Pass `--profile --profile-output-dir DIR` to the serving benchmark to save iteration traces in a timestamped subdirectory of `DIR`. To choose an exact server-side directory, send `{"output_dir": "/tmp/run-1"}` to `POST /start_profile` and call `POST /stop_profile` after the workload. Include `Authorization: Bearer <admin-key>` on both requests.
+
+`OFFLINE` writes a single `iteration.jsonl`. In `BLOCKING`, each scheduler rank writes its own file, such as `123-TP-1-DP-0.iteration.jsonl`. The benchmark leaves these files for you to analyze. In each row, `forward_latency` records the predicted forward time and `blocking_wall_latency` records the scheduler’s actual wait, including visible cache-load time. See the [SGLang Simulator source README](https://github.com/sgl-project/sglang/tree/main/tools/sglang-simulator) for in-process usage and predictor examples.

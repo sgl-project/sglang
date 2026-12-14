@@ -1,11 +1,23 @@
 import os
+import warnings
 
-from sglang_simulator.utils.logger import get_logger
-
-logger = get_logger("sgl_simulator")
+if "SGLANG_SIMULATOR_OUTPUT_DIR" in os.environ:
+    warnings.warn(
+        "SGLANG_SIMULATOR_OUTPUT_DIR is deprecated. Pass "
+        "output_dir in the /start_profile request, or use "
+        "--profile --profile-output-dir DIR with the serving benchmark.",
+        FutureWarning,
+        stacklevel=2,
+    )
 
 
 class Envs:
+    @classmethod
+    def output_dir(cls) -> str:
+        return (
+            os.getenv("SGLANG_SIMULATOR_OUTPUT_DIR") or "/tmp/sglang_simulator/output"
+        )
+
     @classmethod
     def config_path(cls) -> str:
         SGLANG_SIMULATOR_CONFIG_PATH = os.getenv("SGLANG_SIMULATOR_CONFIG_PATH")
@@ -16,24 +28,6 @@ class Envs:
                 f"The mock configuration path is not set or does not exist({SGLANG_SIMULATOR_CONFIG_PATH}). Please set it using the system variable SGLANG_SIMULATOR_CONFIG_PATH"
             )
         return SGLANG_SIMULATOR_CONFIG_PATH
-
-    @classmethod
-    def output_dir(cls) -> str:
-        SGLANG_SIMULATOR_OUTPUT_DIR = os.getenv(
-            "SGLANG_SIMULATOR_OUTPUT_DIR", "/tmp/sglang_simulator/output/"
-        )
-        SGLANG_SIMULATOR_OUTPUT_DIR = os.path.realpath(SGLANG_SIMULATOR_OUTPUT_DIR)
-        if os.path.exists(SGLANG_SIMULATOR_OUTPUT_DIR) and os.path.isfile(
-            SGLANG_SIMULATOR_OUTPUT_DIR
-        ):
-            logger.error(
-                f"The metrics output path, {SGLANG_SIMULATOR_OUTPUT_DIR}, exists and is a file."
-            )
-            raise RuntimeError(
-                f"{SGLANG_SIMULATOR_OUTPUT_DIR} exists but is not a directory."
-            )
-        os.makedirs(SGLANG_SIMULATOR_OUTPUT_DIR, exist_ok=True)
-        return SGLANG_SIMULATOR_OUTPUT_DIR
 
     @classmethod
     def hicache_storage_keys_path(cls) -> str:

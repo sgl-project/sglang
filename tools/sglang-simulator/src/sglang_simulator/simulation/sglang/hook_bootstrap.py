@@ -42,6 +42,7 @@ def install_simulator_hooks() -> None:
         [
             scheduler.C_SchedulerHook,
             speculative.C_SpeculativeTokenizerManagerHook,
+            scheduler.C_SchedulerOutputStreamerHook,
             scheduler.C_ScheduleBatchHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,

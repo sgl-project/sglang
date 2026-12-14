@@ -2,6 +2,26 @@ import numpy as np
 from sglang_simulator.simulation.types import RequestStats
 
 
+def summarize_request_outputs(outputs: list[dict]) -> tuple[dict, list[dict]]:
+    """Aggregate one workload relative to its first logical arrival."""
+    rows = sorted(
+        (output.copy() for output in outputs), key=lambda row: row["created_time"]
+    )
+    layout = None
+    origin = rows[0]["created_time"] if rows else 0.0
+    for row in rows:
+        layout = row.pop("kv_layout", layout)
+        for key in ("created_time", "queue_start", "queue_end", "last_event_time"):
+            row[key] -= origin
+        row["kv_prefill_chunks"] = [
+            {**chunk, "t": chunk["t"] - origin} for chunk in row["kv_prefill_chunks"]
+        ]
+    metrics = calc_metrics([RequestStats(**row) for row in rows])
+    if layout is not None:
+        metrics["kv_layout"] = layout
+    return metrics, rows
+
+
 def calc_input_token_metrics(
     total_input: int,
     total_reused_tokens: int,
@@ -86,7 +106,8 @@ def calc_metrics(requests: list[RequestStats]) -> dict:
         if not req.is_complete():
             continue
         completed += 1
-        ttfts.append(req.gen_token_latencies[0])
+        if req.gen_token_latencies:
+            ttfts.append(req.gen_token_latencies[0])
         # Queue latency is the time spent in SGLang's waiting queue before
         # the request's first prefill admission.
         queue_durs.append(req.queue_end - req.queue_start)
