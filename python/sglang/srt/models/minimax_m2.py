@@ -131,7 +131,8 @@ def rmsnorm_sumsq_kernel_serial(
     BLOCK_SIZE1: tl.constexpr,
     BLOCK_SIZE2: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    # int64 so that row_id * stride cannot overflow int32 on large batches.
+    row_id = tl.program_id(0).to(tl.int64)
     x1_row = x1_ptr + row_id * stride_x1
     x2_row = x2_ptr + row_id * stride_x2
 
@@ -172,11 +173,14 @@ def rmsnorm_apply_kernel_serial(
     BLOCK_SIZE1: tl.constexpr,
     BLOCK_SIZE2: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    # int64 so that row_id * stride cannot overflow int32 on large batches.
+    row_id = tl.program_id(0).to(tl.int64)
     x1_row = x1_ptr + row_id * stride_x1
     x2_row = x2_ptr + row_id * stride_x2
-    out1_row = out1_ptr + row_id * stride_x1
-    out2_row = out2_ptr + row_id * stride_x2
+    # The outputs are allocated contiguous, so their rows are D1 and D2 apart
+    # even when the inputs are strided views.
+    out1_row = out1_ptr + row_id * D1
+    out2_row = out2_ptr + row_id * D2
 
     sum_sq1 = tl.load(sum_sq_ptr + row_id)
     sum_sq2 = tl.load(sum_sq_ptr + row_id + B)
