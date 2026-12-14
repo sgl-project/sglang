@@ -179,6 +179,7 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
                         hidden_size=self.HIDDEN_SIZE,
                     )
 
+    @torch.no_grad()
     def test_full_layer_ragged_prefill_reads_cached_prefix_only(self):
         """Full attention must ignore stale K/V in unwritten extend slots."""
         case = DenseAttentionCase(
@@ -220,10 +221,7 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
         pool.set_kv_buffer(
             full, batch.out_cache_loc, poison_k, torch.full_like(v[7:], -8)
         )
-        with (
-            torch.no_grad(),
-            forward_context(ForwardContext(attn_backend=fixture.backend)),
-        ):
+        with forward_context(ForwardContext(attn_backend=fixture.backend)):
             fixture.backend.init_forward_metadata(batch)
             actual = full(q, k[7:], v[7:], batch, save_kv_cache=False).view(7, 4, 128)
         torch.testing.assert_close(

@@ -26,6 +26,7 @@ import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -435,7 +436,6 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             HybridLinearAttnBackend,
             MambaAttnBackendBase,
         )
-        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 
         linear = MambaAttnBackendBase.__new__(MambaAttnBackendBase)
         linear.req_to_token_pool = SimpleNamespace(
@@ -485,7 +485,13 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             intermediate_conv_window=window,
         )
         mapping = torch.zeros(slots, dtype=torch.int32, device=device)
+        # request row zero names a padding unit distinct from the poisoned sink
+        request_units = torch.full_like(mapping, slots - 1)
+        request_ids = IdSpace(
+            key=("request", None), write=lambda rows: request_units[rows]
+        )
         hybrid, linear = self._backend(mapping, caches, by_request_unit)
+        linear._request_ids = request_ids
         # The verify forward's metadata: per-forward buffers it refills.
         forward_slots = torch.zeros(rows, dtype=torch.int32, device=device)
         forward_units = torch.full((rows,), -1, dtype=torch.int32, device=device)
@@ -500,6 +506,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     model_config=None,
                     model=None,
                     attn_backend=hybrid,
+                    runner_ids=SimpleNamespace(request_ids=lambda: request_ids),
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
@@ -553,6 +560,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     # resolves them, and its scratch holds this round's states.
                     mapping[request_rows] = owner.int()
                     forward_slots.copy_(owner)
+                    request_units[request_rows] = units
                     forward_units.copy_(units)
                     caches.temporal.zero_()
                     caches.intermediate_ssm.normal_()
@@ -603,6 +611,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     schedule.wait_event(read_done)
                     with torch.cuda.stream(schedule):
                         mapping[request_rows] = successor.int()
+                        request_units[request_rows] = 2
                     post.join()
                     torch.cuda.synchronize()
                     source = units.long() if by_request_unit else request_rows
