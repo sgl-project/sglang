@@ -11,6 +11,7 @@ from sglang.srt.platforms.device_mixin import (
     DeviceCapability,
     DeviceMixin,
     PlatformEnum,
+    record_allocator_history,
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
@@ -31,7 +32,7 @@ class CudaDeviceMixin(DeviceMixin):
         return torch.profiler.ProfilerActivity.CUDA
 
     def memory_history(self, *, max_entries: int | None = None):
-        return self._record_allocator_history(torch.cuda.memory, max_entries)
+        return record_allocator_history(torch.cuda.memory, max_entries)
 
     def get_graph_capture_profile_config(self):
         from sglang.srt.model_executor.runner_backend.capture_profile import (

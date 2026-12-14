@@ -127,20 +127,6 @@ class SRTPlatform(DeviceMixin):
     # Subsystem factory methods
     # ------------------------------------------------------------------
 
-    def get_torch_profiler_activities(self) -> dict[str, Any]:
-        """Map public activity names to this platform's profiler activities."""
-        import torch
-
-        activities = {"CPU": torch.profiler.ProfilerActivity.CPU}
-        try:
-            name = self.get_torch_profiler_activity_str()
-            activity = self.get_torch_profiler_activity()
-        except NotImplementedError:
-            return activities
-        activities[name] = activity
-        activities["GPU"] = activity
-        return activities
-
     def create_torch_profiler(
         self, *, activities, output_dir: str, graph_capture: bool, **options
     ):

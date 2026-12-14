@@ -6,9 +6,12 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.srt.platforms.interface import SRTPlatform
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +213,21 @@ class MemoryProfile:
                 self.dump_snapshot(str(path))
         finally:
             self.history.__exit__(None, None, None)
+
+
+def get_torch_profiler_activities(
+    platform: SRTPlatform,
+) -> dict[str, torch.profiler.ProfilerActivity]:
+    activities = {"CPU": torch.profiler.ProfilerActivity.CPU}
+    try:
+        name = platform.get_torch_profiler_activity_str()
+        activity = platform.get_torch_profiler_activity()
+    except NotImplementedError:
+        return activities
+    activities[name] = activity
+    # Clients use "GPU" to request the platform's accelerator activity.
+    activities["GPU"] = activity
+    return activities
 
 
 def resolve_torch_activities(activity_map, requested):

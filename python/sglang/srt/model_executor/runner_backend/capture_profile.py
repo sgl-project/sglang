@@ -14,6 +14,7 @@ from sglang.srt.observability.profiling_session import (
     MemoryProfile,
     ProfilingSession,
     TorchProfile,
+    get_torch_profiler_activities,
     resolve_torch_activities,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -84,7 +85,7 @@ class GraphCaptureProfile(ProfilingSession):
         )
 
         activities = resolve_torch_activities(
-            platform.get_torch_profiler_activities(), None
+            get_torch_profiler_activities(platform), None
         )
         self.torch = TorchProfile(
             platform,

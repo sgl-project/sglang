@@ -37,6 +37,21 @@ import torch
 from sglang.srt.environ import envs
 
 
+@contextmanager
+def record_allocator_history(
+    memory, max_entries: int | None
+) -> Iterator[Callable[[str], None]]:
+    """Manage history recording on a PyTorch backend's memory module."""
+    if max_entries is None:
+        memory._record_memory_history()
+    else:
+        memory._record_memory_history(max_entries=max_entries)
+    try:
+        yield memory._dump_snapshot
+    finally:
+        memory._record_memory_history(enabled=None)
+
+
 class PlatformEnum(enum.Enum):
     """Enumeration of known platform types.
 
@@ -229,20 +244,6 @@ class DeviceMixin:
         Entering starts recording, exiting stops it. Return None if unsupported.
         """
         return None
-
-    @staticmethod
-    @contextmanager
-    def _record_allocator_history(
-        memory, max_entries: int | None
-    ) -> Iterator[Callable[[str], None]]:
-        if max_entries is None:
-            memory._record_memory_history()
-        else:
-            memory._record_memory_history(max_entries=max_entries)
-        try:
-            yield memory._dump_snapshot
-        finally:
-            memory._record_memory_history(enabled=None)
 
     # ---- Distributed ----
 

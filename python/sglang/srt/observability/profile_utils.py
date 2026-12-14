@@ -21,6 +21,7 @@ from sglang.srt.observability.profiling_session import (
     ProfilingSession,
     TorchProfile,
     VendorProfileContext,
+    get_torch_profiler_activities,
     resolve_torch_activities,
 )
 from sglang.srt.runtime_context import get_device, get_parallel
@@ -245,7 +246,7 @@ def create_serving_profile(
     from sglang.srt.platforms import current_platform
 
     platform = current_platform
-    activity_map = platform.get_torch_profiler_activities()
+    activity_map = get_torch_profiler_activities(platform)
     parallel = get_parallel()
     output_dir = Path(output_dir).expanduser()
     prefix = f"{output_prefix}-" if output_prefix else ""

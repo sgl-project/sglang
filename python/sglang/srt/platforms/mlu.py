@@ -10,6 +10,7 @@ from sglang.srt.platforms.device_mixin import (
     DeviceCapability,
     DeviceMixin,
     PlatformEnum,
+    record_allocator_history,
 )
 from sglang.srt.platforms.interface import KVPoolKind, PlatformCapabilities, SRTPlatform
 from sglang.srt.runtime_context import attention_backends
@@ -23,7 +24,7 @@ class MluDeviceMixin(DeviceMixin):
     device_type: str = "mlu"
 
     def memory_history(self, *, max_entries: int | None = None):
-        return self._record_allocator_history(torch.mlu.memory, max_entries)
+        return record_allocator_history(torch.mlu.memory, max_entries)
 
     def get_device_total_memory(self, device_id: int = 0) -> int:
         return int(torch.mlu.get_device_properties(device_id).total_memory)
