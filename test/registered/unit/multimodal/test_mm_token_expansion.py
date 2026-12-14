@@ -5,6 +5,7 @@ expand_token_placeholders(IDs, spec, start_len)
   [history | P], start_len = len(history) -> only the last expansion used
   start_len < 0, > len(IDs) or not int -> ValueError before matching
   placeholder count != media count -> ValueError
+  [S P E 80 P E S P], wrapper (S, E) for P -> S and E go only where they wrap P
 
 strategy.locate_media(expanded IDs, media, spec) -> tower output spans per media
   [t I I t V V ts V V t I] -> each modality in list order; the video splits at ts
@@ -98,6 +99,32 @@ class TestMMTokenExpansion(CustomTestCase):
             history + [88, 99, 77, 72],
         )
         self.assertEqual(original, history + [99, 72])
+
+    def test_wrapper_is_replaced_only_when_it_directly_wraps_the_placeholder(self):
+        # [S P E | 80 P E | S P] -> only the first placeholder has both neighbors
+        original = [50, 99, 51, 80, 99, 51, 50, 99]
+        mm_token_expansion_spec = {99: [[1, 99], [2, 99], [3, 99]]}
+        self.assertEqual(
+            expand_token_placeholders(
+                original, mm_token_expansion_spec, mm_token_wrappers={99: (50, 51)}
+            ),
+            [1, 99, 80, 2, 99, 51, 50, 3, 99],
+        )
+        self.assertEqual(
+            expand_token_placeholders(original, mm_token_expansion_spec),
+            [50, 1, 99, 51, 80, 2, 99, 51, 50, 3, 99],
+        )
+        # A left neighbor inside the already expanded prefix is not touched.
+        history = [70, 50]
+        self.assertEqual(
+            expand_token_placeholders(
+                history + [99, 51],
+                {99: [[9, 99]]},
+                mm_token_expansion_start_len=len(history),
+                mm_token_wrappers={99: (50, 51)},
+            ),
+            history + [9, 99, 51],
+        )
 
     def test_validates_expansion_boundary_before_matching(self):
         input_ids = [10, 99]

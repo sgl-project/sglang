@@ -241,7 +241,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             ),
         )
         expanded_input_ids = expand_token_placeholders(
-            input_ids, mm_token_expansion_spec, mm_token_expansion_start_len
+            input_ids,
+            mm_token_expansion_spec,
+            mm_token_expansion_start_len,
+            self.strategy.mm_token_wrappers,
         )
         mm_spans = self.strategy.locate_media(
             expanded_input_ids, media_items, mm_token_expansion_spec

@@ -53,6 +53,9 @@ class TokenSpaceProcessStrategy:
     mm_item_fields: Mapping[str, Modality] = MappingProxyType({})
     # The fields of mm_item_fields that hold an item's primary feature tensor.
     mm_feature_fields: frozenset[str] = frozenset()
+    # Placeholder token ID -> the (left, right) IDs replaced together with it
+    # when they directly wrap it; see expand_token_placeholders.
+    mm_token_wrappers: Mapping[int, tuple[int, int]] = MappingProxyType({})
     # Media loading options; None keeps the loader's 16 kHz audio default.
     audio_sample_rate: int | None = None
     discard_alpha_channel: bool = True
@@ -156,7 +159,8 @@ class TokenSpaceProcessStrategy:
         """Return {placeholder token ID: expansions of every such media, in order}.
 
         Each media is one placeholder token, and only it is replaced; neighbors such
-        as Qwen's vision_start/end stay. `encode_expansion_text` encodes text an
+        as Qwen's vision_start/end stay unless `mm_token_wrappers` names them.
+        `encode_expansion_text` encodes text an
         expansion inserts, e.g. Qwen3-VL timestamps, on its own, and expansions are
         spliced in as IDs: text HF would tokenize together with a neighbor is not
         merged, e.g. Gemma3's blank lines around an image. A strategy's tests

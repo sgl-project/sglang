@@ -68,7 +68,7 @@ runtime_base = [
   "soundfile==0.13.1",
   "tiktoken",
   "tqdm",
-  "transformers==5.19.0",
+  "transformers>=5.19.0,<5.28.0",  # exact pin lives in each srt_* platform extra; srt_empty gets the range
   "urllib3>=2.3",
   "uvicorn",
   "uvloop",
@@ -94,7 +94,8 @@ diffusion_common = [
   "accelerate",
   "addict",
   "cloudpickle",
-  "diffusers==0.37.0",
+  "diffusers==0.42.1; python_version >= '3.11'",
+  "diffusers==0.37.0; python_version < '3.11'",  # MUSA image ships Python 3.10; diffusers>=0.42 requires 3.11
   "httpcore>=0.17.2",
   "httpx",
   "imageio==2.36.0",
@@ -137,6 +138,7 @@ srt_hip = [
   "sglang[monokernels_hip]",
   "sglang[runtime_common]",
   "torch",
+  "transformers==5.27.0",
   "petit_kernel==0.0.2",
   "wave-lang==3.8.2",
 ]
@@ -150,6 +152,7 @@ srt_hip_rocm724 = [
   "sglang[monokernels_hip]",
   "sglang[runtime_common]",
   "torch==2.11.0",
+  "transformers==5.27.0",
   "wave-lang==3.8.2",
 ]
 
@@ -160,6 +163,7 @@ srt_hip_rocm101 = [
   "petit_kernel==0.0.2",
   "sglang[runtime_common]",
   "torch==2.12.0",
+  "transformers==5.27.0",
   "wave-lang==3.8.2",
 ]
 
@@ -174,7 +178,10 @@ diffusion_hip = [
 
 # For Intel Gaudi(device : hpu) follow the installation guide
 # https://docs.vllm.ai/en/latest/getting_started/gaudi-installation.html
-srt_hpu = ["sglang[runtime_common]"]
+srt_hpu = [
+  "sglang[runtime_common]",
+  "transformers==5.27.0",
+]
 
 # https://docs.sglang.io/hardware-platforms/sail
 srt_sail = [
@@ -185,6 +192,7 @@ srt_sail = [
   "sailify==1.0.0",
   "sglang[runtime_common]",
   "torch",
+  "transformers==5.27.0",
   "triton",
 ]
 
@@ -194,6 +202,7 @@ srt_mlu = [
   "sglang[runtime_common]",
   "torch-mlu==1.35.1+torch2.14.0",
   "torch-mlu-ops==1.15.1+torch2.14.0",
+  "transformers==5.27.0",
   "triton==3.4.0+mlu2.1.4",
 ]
 
@@ -219,6 +228,7 @@ srt_musa = [
   # No torchaudio 2.13 release exists; this is the wheel paired with torch 2.13.
   "torchaudio==2.11.0.post2+musa5.2.0",
   "torchvision==0.28.0.post1+musa5.2.0",
+  "transformers==5.19.0",  # MUSA image ships Python 3.10; transformers>=5.21 requires 3.11
   "triton==3.2.0",
 ]
 
@@ -239,6 +249,7 @@ srt_mps = [
     "torchaudio==2.11.0",
     "torchcodec==0.15.0",
     "torchvision==0.28.0",
+    "transformers==5.27.0",
 ]
 
 diffusion_mps = [
