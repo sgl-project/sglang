@@ -266,7 +266,7 @@ class TestAcceptRoutesTopPRows(CustomTestCase):
         def taken(name):
             def raise_(**kwargs):
                 if name == "build":
-                    self.assertIs(kwargs["one_call_top_p"], one_call)
+                    self.assertNotIn("one_call_top_p", kwargs)
                 raise _Taken(name)
 
             return raise_
@@ -282,6 +282,9 @@ class TestAcceptRoutesTopPRows(CustomTestCase):
                 dspark_accept,
                 "build_speculative_verify_target_probs",
                 side_effect=taken("build"),
+            ),
+            mock.patch.object(
+                top_p_probs, "top_p_probs", side_effect=taken("one_call")
             ),
         ):
             with self.assertRaises(_Taken) as ctx:
@@ -307,13 +310,14 @@ class TestAcceptRoutesTopPRows(CustomTestCase):
         return str(ctx.exception)
 
     def test_one_call_takes_top_p_rows(self):
-        self.assertEqual(self._route(one_call=True), "build")
+        self.assertEqual(self._route(one_call=True), "one_call")
 
     def test_triton_softmax_without_one_call(self):
         self.assertEqual(self._route(one_call=False), "softmax")
 
     def test_top_k_rows_keep_the_stock_build(self):
-        self.assertEqual(self._route(one_call=False, top_k=True), "build")
+        for one_call in (False, True):
+            self.assertEqual(self._route(one_call=one_call, top_k=True), "build")
 
 
 if __name__ == "__main__":

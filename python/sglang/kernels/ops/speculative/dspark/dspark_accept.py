@@ -125,7 +125,7 @@ logger = logging.getLogger(__name__)
 @cache
 def top_p_one_call() -> bool:
     """Whether a top-p accept row takes softmax, threshold and renorm from the one-call
-    kernel (``build_speculative_verify_target_probs(one_call_top_p=...)``). The kernel
+    kernel (``top_p_probs``). The kernel
     is built against FlashInfer's CUDA sources, so this is the NVIDIA platform with a
     FlashInfer that ships the AIR top-p header; the per-batch checks (top-p only rows,
     FP32 contiguous logits) stay with the caller. Resolved once per process. The
@@ -292,27 +292,39 @@ def _accept_sampling_core(
         return correct_len, cap_trim_lens, accept_index, predicts
     # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
     # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
-    # Top-p rows the one-call kernel can take go there too.
     if plain or (
         not is_hip()
         and not sampling_info.facts.need_top_k
         and not sampling_info.facts.need_min_p
-        and not _one_call_takes(target_logits)
     ):
-        target_probs = SoftmaxTemp.execute(
-            logits=target_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_num_draft_tokens,
-        )
-        if sampling_info.facts.need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(
-                    sampling_info.top_ps, verify_num_draft_tokens, dim=0
-                ),
+        if not plain and _one_call_takes(target_logits):
+            # Top-p rows: softmax, threshold and renorm in one host call. The
+            # simulated-acceptance bonus reaches the same kernel through
+            # build_speculative_verify_target_probs, on the same decision.
+            from sglang.kernels.ops.speculative.dspark.top_p_probs import top_p_probs
+
+            target_probs = top_p_probs(
+                logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                top_ps=sampling_info.top_ps,
+                rows_per_request=verify_num_draft_tokens,
             )
+        else:
+            target_probs = SoftmaxTemp.execute(
+                logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_num_draft_tokens,
+            )
+            if sampling_info.facts.need_top_p:
+                target_probs = _dflash_top_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ps, verify_num_draft_tokens, dim=0
+                    ),
+                )
         target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
     else:
+        # ROCm, or top-k / min-p rows: the one-call kernel never applies here.
         target_probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits,
             sampling_info=sampling_info,
@@ -320,7 +332,6 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
-            one_call_top_p=top_p_one_call(),
         )
     (
         retrieve_index,

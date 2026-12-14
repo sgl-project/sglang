@@ -61,7 +61,7 @@ def _logits(kind: str, seed: int) -> torch.Tensor:
 
 
 def _target_probs(logits, top_p, temperature, *, one_call=False):
-    """The accept's target probabilities; ``one_call`` as the accept passes it."""
+    """The target probabilities; ``one_call`` as the simulated-acceptance bonus passes it."""
     # Every tensor of a call lives on the logits' device.
     info = SimpleNamespace(
         temperatures=torch.full((1, 1), temperature, device=logits.device),
