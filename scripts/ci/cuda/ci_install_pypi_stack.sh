@@ -6,7 +6,15 @@
 #
 # Set KERNEL_WHEELS_DIR to a directory of kernel wheels to install over PyPI's
 # (e.g. the PyPI artifacts of validation_only release runs).
+#
+# --editable installs the checkout with `pip install -e`, the way a developer
+# does; plain pip ignores [tool.uv.sources], so it also gets PyPI's torch.
 set -euxo pipefail
+
+editable=()
+if [ "${1:-}" = "--editable" ]; then
+    editable=(-e)
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "${REPO_ROOT}"
@@ -31,7 +39,7 @@ if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
 fi
 
 python3 -m pip install --upgrade pip
-python3 -m pip install "./python[test]"
+python3 -m pip install "${editable[@]}" "./python[test]"
 if [ -n "${KERNEL_WHEELS_DIR:-}" ]; then
     python3 -m pip install "${KERNEL_WHEELS_DIR}"/*.whl --force-reinstall --no-deps
 fi
