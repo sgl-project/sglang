@@ -336,7 +336,7 @@ def prepare_mega_moe_arch22_weights(
     return True
 
 
-def _arch22_expert_args(layer, prefix, int4, quantized):
+def _arch22_expert_args(layer, prefix, int4, quantized, scale_dtype=torch.uint64):
     weights = getattr(layer, f"_mega_moe_{prefix}_weights").experts
     scale = getattr(layer, f"{prefix}_weight_scale", None)
     bias = getattr(layer, f"{prefix}_scale_bias", None)
@@ -357,7 +357,7 @@ def _arch22_expert_args(layer, prefix, int4, quantized):
             scale = scale & 0xFFFFFFFF
         if int4:
             scale = scale.view(torch.int64) | (1 << 46)
-        scales = list(scale.view(torch.uint64).unbind(0))
+        scales = list(scale.view(scale_dtype).unbind(0))
     if int4 and bias is None:
         raise ValueError(f"arch22 MegaMoE W4A8 requires {prefix} compensation bias")
     if bias is not None and not int4:
@@ -765,8 +765,15 @@ def run_mega_moe(
         quantized = not isinstance(kernel, NPUUnquantMoEMethod)
         int4 = isinstance(kernel, NPUW4A8Int8MoEMethod)
         quant_mode, quant_dtype = (2, torch.int8) if quantized else (0, None)
-        w13, s13, b13 = _arch22_expert_args(layer, "w13", int4, quantized)
-        w2, s2, b2 = _arch22_expert_args(layer, "w2", int4, quantized)
+        scale_dtype = (
+            torch.int64 if _is_arch22_ascendc_active(mega_moe) else torch.uint64
+        )
+        w13, s13, b13 = _arch22_expert_args(
+            layer, "w13", int4, quantized, scale_dtype=scale_dtype
+        )
+        w2, s2, b2 = _arch22_expert_args(
+            layer, "w2", int4, quantized, scale_dtype=scale_dtype
+        )
     else:
         raise NotImplementedError(
             f"ascend_ops fused_op does not support {type(kernel).__name__} "
