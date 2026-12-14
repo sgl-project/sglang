@@ -92,7 +92,7 @@ export const Gemma4Deployment = () => {
       '26b-a4b': { tp: 1, mem: 0.80 },
     },
     arc_b: {
-      e2b: { tp: 1, mem: 0.80 },
+      e2b: { tp: 1, mem: 0.70 },
       e4b: { tp: 1, mem: 0.80 },
       '12b': { tp: 4, mem: 0.80 },
       '31b': { tp: 4, mem: 0.80 },
@@ -166,6 +166,9 @@ export const Gemma4Deployment = () => {
     }
 
     if (hardware === 'arc_b') {
+      if (modelSize === 'e2b') {
+        cmd += ` \\\n  --model-impl sglang \\\n  --language-model-only \\\n  --page-size 64 \\\n  --disable-overlap-schedule \\\n  --cuda-graph-backend-decode full`;
+      }
       cmd += ` \\\n  --device xpu`;
       cmd += ` \\\n  --attention-backend intel_xpu`;
     }
@@ -253,8 +256,13 @@ export const Gemma4Deployment = () => {
         next.checkpoint = 'standard';
         next.speculative = 'disabled';
       }
-      if (optionName === 'hardware' && value === 'xeon') {
-        next.checkpoint = 'standard';
+      if (
+        (optionName === 'hardware' && value === 'xeon') ||
+        (next.hardware === 'xeon' && optionName === 'modelSize')
+      ) {
+        if (!['e2b', 'e4b', '31b', '26b-a4b'].includes(next.modelSize)) {
+          next.checkpoint = 'standard';
+        }
       }
       return next;
     });
@@ -446,7 +454,8 @@ export const Gemma4Deployment = () => {
                   const isXeonQatLocked =
                     values.hardware === 'xeon' &&
                     option.name === 'checkpoint' &&
-                    item.id === 'qat';
+                    item.id === 'qat' &&
+                    !['e2b', 'e4b', '31b', '26b-a4b'].includes(values.modelSize);
                   const isDisabled = Boolean(
                     item.disabled || isArcBModelLocked || isArcBCheckpointLocked ||
                     isArcBSpeculativeLocked || isXeonQatLocked
