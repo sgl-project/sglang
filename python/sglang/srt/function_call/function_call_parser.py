@@ -73,6 +73,33 @@ from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 logger = logging.getLogger(__name__)
 
 
+def is_natural_stop(
+    finish_reason: Optional[dict | str],
+    stop_token_ids: Optional[Sequence[int]] = None,
+    stop_strings: Optional[str | Sequence[str]] = None,
+) -> bool:
+    """Whether ``finish_reason`` is a natural model stop (not length, abort,
+    a caller ``stop`` string, or a caller ``stop_token_ids`` match).
+
+    Pass ``stop_strings=request.stop or ()`` whenever a request is available so
+    internally appended model delimiters (such as Kimi K3's ``<|close|>tools<|sep|>``)
+    do not masquerade as caller stop strings.
+    """
+    if isinstance(finish_reason, str):
+        return finish_reason == "stop"
+    if not isinstance(finish_reason, dict) or finish_reason.get("type") != "stop":
+        return False
+    matched = finish_reason.get("matched")
+    if isinstance(matched, str):
+        if stop_strings is None:
+            return False
+        stops = (stop_strings,) if isinstance(stop_strings, str) else stop_strings
+        return matched not in stops
+    if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
+        return False
+    return True
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -245,6 +272,7 @@ class FunctionCallParser:
         finished: bool = False,
         finish_reason: Optional[dict] = None,
         stop_token_ids: Optional[Sequence[int]] = None,
+        stop_strings: Optional[str | Sequence[str]] = None,
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -258,7 +286,9 @@ class FunctionCallParser:
             results.extend(self.detector.finish_streaming_segments(self.tools))
             if finish_reason is not None:
                 self.raise_for_unparsed_call(
-                    finish_reason, stop_token_ids=stop_token_ids
+                    finish_reason,
+                    stop_token_ids=stop_token_ids,
+                    stop_strings=stop_strings,
                 )
         return [(result.normal_text, result.calls) for result in results]
 
@@ -298,6 +328,7 @@ class FunctionCallParser:
         self,
         finish_reason: Optional[dict],
         stop_token_ids: Optional[Sequence[int]] = None,
+        stop_strings: Optional[str | Sequence[str]] = None,
     ) -> None:
         """Raise the ToolCallParseError the detector recorded for a call it
         dropped, when the model ended the turn itself.
@@ -306,17 +337,12 @@ class FunctionCallParser:
         caller stop token id may end inside a call; its finish reason already
         says so.
         """
-        error = getattr(self.detector, "parse_error", None)
-        if (
-            error is None
-            or not isinstance(finish_reason, dict)
-            or finish_reason.get("type") != "stop"
+        error = self.detector.parse_error
+        if error is None or not is_natural_stop(
+            finish_reason,
+            stop_token_ids=stop_token_ids,
+            stop_strings=stop_strings,
         ):
-            return
-        matched = finish_reason.get("matched")
-        if isinstance(matched, str):
-            return
-        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
             return
         raise error
 

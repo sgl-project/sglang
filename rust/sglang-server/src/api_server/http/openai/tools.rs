@@ -77,12 +77,33 @@ pub(crate) async fn parse_chat_tool_calls(
     parser: Option<&str>,
     tools: Option<&[ToolDefinition]>,
     parallel_tool_calls: bool,
-) -> (String, Option<Vec<ChatCompletionMessageToolCall>>) {
+) -> (
+    String,
+    Option<Vec<ChatCompletionMessageToolCall>>,
+    Vec<usize>,
+) {
     let Some(parser) = parser else {
-        return (content, None);
+        return (content, None, Vec::new());
     };
     match parse_tool_calls(parser, &content, tools).await {
-        Ok((mut calls, normal)) if !calls.is_empty() => {
+        Ok((calls, normal, incomplete)) => {
+            let mut calls: Vec<_> = calls
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| !incomplete.contains(idx))
+                .map(|(_, call)| call)
+                .collect();
+            if calls.is_empty() {
+                return (
+                    if incomplete.is_empty() {
+                        content
+                    } else {
+                        normal.unwrap_or_default()
+                    },
+                    None,
+                    incomplete,
+                );
+            }
             if !parallel_tool_calls {
                 calls.truncate(1);
             }
@@ -102,9 +123,10 @@ pub(crate) async fn parse_chat_tool_calls(
                         })
                         .collect(),
                 ),
+                incomplete,
             )
         }
-        _ => (content, None),
+        Err(_) => (content, None, Vec::new()),
     }
 }
 
@@ -377,7 +399,7 @@ mod tests {
 
     #[tokio::test]
     async fn canonical_qwen_parser_name_uses_dynamo_qwen25() {
-        let (content, calls) = parse_chat_tool_calls(
+        let (content, calls, incomplete) = parse_chat_tool_calls(
             r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#.into(),
             Some("qwen"),
             None,
@@ -385,15 +407,17 @@ mod tests {
         )
         .await;
         assert!(content.is_empty());
+        assert!(incomplete.is_empty());
         assert_eq!(calls.unwrap()[0].function.name, "get_weather");
     }
 
     #[tokio::test]
     async fn unary_parse_without_a_parser_passes_content_through() {
-        let (content, calls) =
+        let (content, calls, incomplete) =
             parse_chat_tool_calls("<|python_tag|>call".into(), None, None, true).await;
         assert_eq!(content, "<|python_tag|>call");
         assert!(calls.is_none());
+        assert!(incomplete.is_empty());
     }
 
     #[test]

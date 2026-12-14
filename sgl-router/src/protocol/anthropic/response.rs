@@ -35,10 +35,18 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Result<Value, String
         .into_iter()
         .flatten()
     {
-        let raw_args = tc
-            .pointer("/function/arguments")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let raw_args = match tc.pointer("/function/arguments") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                if truncated_by_length {
+                    continue;
+                }
+                return Err(
+                    "tool_call_parse_error: tool call arguments must be a JSON string".into(),
+                );
+            }
+        };
         let input = match tool_input(raw_args) {
             Ok(input) => input,
             Err(_) if truncated_by_length => continue,
@@ -134,70 +142,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_and_non_object_tool_arguments() {
-        for bad_args in [r#"{"text": "alpha "#, "[1, 2]", r#""scalar""#] {
-            let err = chat_to_message(
-                &json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
-                        "content": null, "tool_calls": [{"id": "call_1", "type": "function",
-                        "function": {"name": "write_note", "arguments": bad_args}}]}}]}),
+    fn rejects_malformed_non_object_and_length_truncated_tool_arguments() {
+        let tc = |id: &str, args: Value| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": args}});
+        let msg = |finish: &str, calls: Value| {
+            chat_to_message(
+                &json!({"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": null, "tool_calls": calls}}]}),
                 &echo(),
             )
-            .unwrap_err();
-            assert!(
-                err.contains("tool_call_parse_error"),
-                "expected tool_call_parse_error for {bad_args}, got {err}"
-            );
+        };
+        for bad in [
+            json!(r#"{"a":"#),
+            json!("[1]"),
+            json!(r#""s""#),
+            json!([1]),
+            json!(123),
+            json!({"a": 1}),
+        ] {
+            assert!(msg("tool_calls", json!([tc("1", bad)]))
+                .unwrap_err()
+                .contains("tool_call_parse_error"));
         }
-        // Empty arguments remain valid for zero-argument tools.
-        let m = chat_to_message(
-            &json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant",
-                    "content": null, "tool_calls": [{"id": "call_1", "type": "function",
-                    "function": {"name": "ping", "arguments": ""}}]}}]}),
-            &echo(),
-        )
-        .unwrap();
-        assert_eq!(m["content"][0]["input"], json!({}));
-    }
-
-    #[test]
-    fn length_truncation_drops_unfinished_tool_block_and_maps_max_tokens() {
-        // Mixed thinking + text + complete call + cut call on finish_reason="length":
-        // omits the unfinished call, keeps earlier content and complete calls, maps max_tokens.
-        let m = chat_to_message(
-            &json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant",
-            "reasoning_content": "thinking first",
-            "content": "partial reply",
-            "tool_calls": [
-                {"id": "call_ok", "type": "function",
-                 "function": {"name": "get_weather", "arguments": "{\"city\":\"bj\"}"}},
-                {"id": "call_cut", "type": "function",
-                 "function": {"name": "write_note", "arguments": "{\"text\": \"alpha "}}
-            ]}}]}),
-            &echo(),
-        )
-        .unwrap();
-        assert_eq!(m["stop_reason"], "max_tokens");
         assert_eq!(
-            m["content"],
-            json!([
-                {"type": "thinking", "thinking": "thinking first"},
-                {"type": "text", "text": "partial reply"},
-                {"type": "tool_use", "id": "call_ok", "name": "get_weather", "input": {"city": "bj"}}
-            ])
+            msg("tool_calls", json!([tc("1", json!(""))])).unwrap()["content"][0]["input"],
+            json!({})
         );
-
-        // Unfinished tool call alone on finish_reason="length" falls back to empty text block.
-        let m = chat_to_message(
-            &json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant",
-            "content": null,
-            "tool_calls": [
-                {"id": "call_cut", "type": "function",
-                 "function": {"name": "write_note", "arguments": "{\"text\": \"alpha "}}
-            ]}}]}),
-            &echo(),
+        let m = msg(
+            "length",
+            json!([tc("ok", json!(r#"{"c":"b"}"#)), tc("x", json!(r#"{"a":"#))]),
         )
         .unwrap();
-        assert_eq!(m["stop_reason"], "max_tokens");
-        assert_eq!(m["content"], json!([{"type": "text", "text": ""}]));
+        assert_eq!(
+            (&m["stop_reason"], m["content"].as_array().unwrap().len()),
+            (&json!("max_tokens"), 1)
+        );
+        let only = msg("length", json!([tc("x", json!(r#"{"a":"#))])).unwrap();
+        assert_eq!(
+            (&only["stop_reason"], &only["content"]),
+            (&json!("max_tokens"), &json!([{"type": "text", "text": ""}]))
+        );
     }
 }

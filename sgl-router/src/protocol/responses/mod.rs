@@ -61,7 +61,7 @@ impl Finish {
         match finish_reason {
             Some("length") => Finish::Incomplete("max_output_tokens"),
             Some("content_filter") => Finish::Incomplete("content_filter"),
-            Some("abort") => Finish::Aborted,
+            Some("abort") | Some("server_interrupted") => Finish::Aborted,
             _ => Finish::Completed,
         }
     }
@@ -101,7 +101,11 @@ impl Finish {
 }
 
 pub(crate) fn failed_error(message: &str) -> Value {
-    json!({"code": "server_error", "message": message})
+    failed_error_with_code("server_error", message)
+}
+
+pub(crate) fn failed_error_with_code(code: &str, message: &str) -> Value {
+    json!({"code": code, "message": message})
 }
 
 pub(crate) fn response_object(
@@ -346,5 +350,9 @@ mod tests {
         let w: Value = serde_json::from_slice(&wrap_error_body(b"Traceback: /srv", 500)).unwrap();
         assert_eq!(w["error"]["message"], "Internal server error");
         assert_eq!(w["error"]["type"], "server_error");
+        assert_eq!(
+            Finish::from_chat(Some("server_interrupted")),
+            Finish::Aborted
+        );
     }
 }

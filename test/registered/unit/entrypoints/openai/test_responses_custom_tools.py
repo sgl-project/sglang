@@ -88,7 +88,7 @@ class CustomToolShimTestCase(CustomTestCase):
         serving.reasoning_parser = None
         serving.tool_call_parser = None
         request = _custom_request()
-        output_items = serving._make_response_output_items(
+        output_items, _ = serving._make_response_output_items_with_incomplete(
             request,
             '[{"name": "emit_command", "parameters": {"input": "pwd"}}]',
             tokenizer=Mock(),
@@ -118,7 +118,7 @@ class CustomToolShimTestCase(CustomTestCase):
                         stream=True,
                     )
                     raw = '[{"name":"emit_command","parameters":{"input":"pwd"}}]'
-                    (item,) = serving._make_response_output_items(
+                    (item,), _ = serving._make_response_output_items_with_incomplete(
                         request, raw, tokenizer=Mock(), require_reasoning=False
                     )
                     self.assertEqual(
@@ -290,7 +290,7 @@ class ReasoningEncryptedContentTestCase(CustomTestCase):
             store=False,
             include=["reasoning.encrypted_content"],
         )
-        output_items = serving._make_response_output_items(
+        output_items, _ = serving._make_response_output_items_with_incomplete(
             request,
             "because</think>answer",
             tokenizer=Mock(),

@@ -135,8 +135,9 @@ pub(crate) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
 pub(crate) const TOOL_CALL_PARSE_ERROR_MESSAGE: &str =
     "Model stopped naturally with incomplete or invalid tool call arguments.";
 
-/// Typed error payload for natural-stop incomplete tool calls, matching
-/// `ChatResponder` and Python `OpenAIServingChat`.
+/// Typed error payload for natural-stop incomplete tool calls (nested
+/// `{"error": {...}}`, matching `error_payload` here; note `wire.rs` uses a
+/// flat unary body and nested SSE frame).
 pub(crate) fn tool_call_parse_error_payload(message: impl Into<String>) -> serde_json::Value {
     serde_json::json!({
         "error": {

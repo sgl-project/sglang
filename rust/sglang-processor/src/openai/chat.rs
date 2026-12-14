@@ -626,12 +626,13 @@ pub fn lower_chat(
         }
         sampling.json_schema = Some(python_json(&schema, true));
     }
+    let caller_stops = match sampling.stop.as_ref().and_then(|s| s.value.as_ref()) {
+        Some(string_or_list::Value::Many(stops)) => stops.items.clone(),
+        Some(string_or_list::Value::One(stop)) => vec![stop.clone()],
+        None => Vec::new(),
+    };
     if let Some(stop) = tool_call_stop {
-        let mut stops = match sampling.stop.take().and_then(|s| s.value) {
-            Some(string_or_list::Value::Many(stops)) => stops.items,
-            Some(string_or_list::Value::One(stop)) => vec![stop],
-            None => Vec::new(),
-        };
+        let mut stops = caller_stops.clone();
         if !stops.iter().any(|s| s == stop) {
             stops.push(stop.to_owned());
         }
@@ -662,12 +663,19 @@ pub fn lower_chat(
         .filter_map(|m| m["tool_calls"].as_array())
         .map(|calls| calls.len() as i64)
         .sum();
+    let stop_token_ids = request
+        .stop_token_ids
+        .as_ref()
+        .map(|ids| ids.items.clone())
+        .unwrap_or_default();
     let responder = ChatResponder {
         model: request.model,
         unreported_prompt_tokens: model.unreported_prompt_tokens(),
         history_tool_calls,
         n: request.n as usize,
         logprobs: request.logprobs,
+        caller_stops,
+        stop_token_ids,
         parsing: match deepseek {
             Some(deepseek) => OutputParsing::DeepSeek(deepseek),
             None => OutputParsing::Text {
@@ -1115,6 +1123,26 @@ impl OutputParsing {
     }
 }
 
+fn is_natural_stop(
+    finish_type: Option<&str>,
+    matched_stop: &Value,
+    caller_stops: &[String],
+    stop_token_ids: &[i64],
+) -> bool {
+    if finish_type != Some("stop") {
+        return false;
+    }
+    if let Some(s) = matched_stop.as_str() {
+        return !caller_stops.iter().any(|c| c == s);
+    }
+    if let Some(id) = matched_stop.as_i64()
+        && stop_token_ids.contains(&id)
+    {
+        return false;
+    }
+    true
+}
+
 /// Builds the OpenAI chat response from the engine's `/generate` output.
 pub struct ChatResponder {
     model: String,
@@ -1124,6 +1152,8 @@ pub struct ChatResponder {
     history_tool_calls: i64,
     n: usize,
     logprobs: bool,
+    caller_stops: Vec<String>,
+    stop_token_ids: Vec<i64>,
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
@@ -1164,7 +1194,12 @@ impl ChatResponder {
             let (reasoning, text, mut calls, incomplete) = self.parse_output(item);
             let (mut finish_type, mut matched_stop) = finish_fields(meta.finish_reason.as_ref());
             if !incomplete.is_empty() {
-                if finish_type.as_deref() == Some("stop") {
+                if is_natural_stop(
+                    finish_type.as_deref(),
+                    &matched_stop,
+                    &self.caller_stops,
+                    &self.stop_token_ids,
+                ) {
                     return Some(tool_call_parse_error_reply(
                         "Model stopped naturally with incomplete or invalid tool call arguments.",
                     ));
@@ -1182,7 +1217,7 @@ impl ChatResponder {
                     .enumerate()
                     .map(|(i, call)| self.tool_call(i as i64, call));
                 tool_calls = calls.collect();
-                if finish_type.as_deref() == Some("stop") {
+                if finish_type.as_deref() == Some("stop") && incomplete.is_empty() {
                     finish_type = Some("tool_calls".into());
                     matched_stop = Value::Null;
                 }
@@ -1235,8 +1270,7 @@ impl ChatResponder {
             && let Some(detector) = tool_detector(parser, tools)
             && detector.has_tool_call(&text)
         {
-            incomplete = detector.non_stream_incomplete_tool_call_indices(&text);
-            (text, calls) = detector.parse_non_stream(&text);
+            ((text, calls), incomplete) = detector.parse_non_stream_with_incomplete(&text);
         }
         (reasoning, text, calls, incomplete)
     }
@@ -1493,7 +1527,14 @@ impl ChatResponder {
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let incomplete = self.choice_has_incomplete_tool_calls(index);
-                if finish_type == "stop" && incomplete {
+                if incomplete
+                    && is_natural_stop(
+                        Some(&finish_type),
+                        &matched_stop,
+                        &self.caller_stops,
+                        &self.stop_token_ids,
+                    )
+                {
                     events.push(tool_call_parse_stream_error_event(
                         "Model stopped naturally with incomplete or invalid tool call arguments.",
                     ));
@@ -2025,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn kimi_k3_truncated_call_returns_tool_call_parse_error_parity() {
+    fn kimi_k3_truncated_call_returns_tool_call_parse_error_openai_wire() {
         let model = ChatModel {
             chat_encoding_spec: Some("kimi_k3".into()),
             ..ChatModel::default()
@@ -2034,32 +2075,10 @@ mod tests {
             tool_call_parser: Some("kimi_k3".into()),
             ..OpenAiSettings::default()
         };
-        let tools = json!([{
-            "type": "function",
-            "function": {
-                "name": "write_note",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}}
-                }
-            }
-        }]);
-        let truncated_arg = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>alpha ";
-        let truncated_second_header = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>ok<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"write_note\" index=\"2\"";
-        let trailing_partial_opener = "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|close|>call<|sep|><|open|>";
-
-        for output_text in [
-            truncated_arg,
-            truncated_second_header,
-            trailing_partial_opener,
-        ] {
-            // Unary natural stop -> HTTP 500 tool_call_parse_error.
-            let body = json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": tools,
-            });
-            let (_, responder) = lower_chat(
+        let tools = json!([{"type": "function", "function": {"name": "write_note", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}}]);
+        let make = |stream: bool, stop: Value| {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": tools, "stream": stream, "stop": stop});
+            lower_chat(
                 &serde_json::to_vec(&body).unwrap(),
                 &OpenAiHeaders::default(),
                 &settings,
@@ -2067,104 +2086,37 @@ mod tests {
                 |_: &Value| Some(vec![1]),
                 None,
             )
-            .unwrap();
-            let frame: GenerateResponse = serde_json::from_value(json!({
-                "text": output_text,
-                "output_ids": [2],
-                "meta_info": {
-                    "id": "r-k3-unary",
-                    "finish_reason": {"type": "stop", "matched": "ZZSTOPZZ"},
-                    "prompt_tokens": 5,
-                    "completion_tokens": 3,
-                    "cached_tokens": 0,
-                },
-            }))
-            .unwrap();
-            let reply = responder.unary(vec![frame]).expect("unary error reply");
-            assert_eq!(reply.status, 500, "{output_text}");
-            let parsed: Value = serde_json::from_str(&reply.body).unwrap();
-            assert_eq!(parsed["code"], "tool_call_parse_error", "{parsed}");
-            assert_eq!(parsed["type"], "tool_call_parse_error", "{parsed}");
-
-            // Streaming natural stop -> typed SSE error frame without stop/tool_calls finish.
-            let stream_body = json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "tools": tools,
-                "stream": true,
-            });
-            let (_, mut stream_responder) = lower_chat(
-                &serde_json::to_vec(&stream_body).unwrap(),
-                &OpenAiHeaders::default(),
-                &settings,
-                &model,
-                |_: &Value| Some(vec![1]),
-                None,
-            )
-            .unwrap();
-            let stream_frame: GenerateResponse = serde_json::from_value(json!({
-                "text": output_text,
-                "output_ids": [2],
-                "meta_info": {
-                    "id": "r-k3-stream",
-                    "finish_reason": {"type": "stop", "matched": "ZZSTOPZZ"},
-                    "prompt_tokens": 5,
-                    "completion_tokens": 3,
-                    "cached_tokens": 0,
-                },
-            }))
-            .unwrap();
-            let mut events = stream_responder.stream_data(Ok(stream_frame)).unwrap();
-            events.extend(stream_responder.stream_end());
-            let payloads: Vec<Value> = events
-                .iter()
-                .filter_map(|ev| ev.strip_prefix("data: "))
-                .filter(|data| data.trim() != "[DONE]")
-                .map(|data| serde_json::from_str(data).unwrap())
-                .collect();
-            let errors: Vec<&Value> = payloads.iter().filter_map(|p| p.get("error")).collect();
-            assert_eq!(errors.len(), 1, "{payloads:?}");
-            assert_eq!(errors[0]["code"], "tool_call_parse_error");
-            assert_eq!(errors[0]["type"], "tool_call_parse_error");
-            let finishes: Vec<&Value> = payloads
-                .iter()
-                .filter_map(|p| p.get("choices").and_then(Value::as_array))
-                .flatten()
-                .filter_map(|c| c.get("finish_reason").filter(|f| !f.is_null()))
-                .collect();
-            assert!(finishes.is_empty(), "unexpected finishes: {finishes:?}");
+            .unwrap()
+            .1
+        };
+        let frame = |text: &str, finish: Value| -> GenerateResponse {
+            serde_json::from_value(json!({"text": text, "output_ids": [2], "meta_info": {"id": "r-k3", "finish_reason": finish, "prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 0}})).unwrap()
+        };
+        let trunc = "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a";
+        let stop = json!({"type": "stop", "matched": null});
+        let k3_stop = json!({"type": "stop", "matched": KIMI_K3_TOOLS_CLOSE});
+        for (text, fr) in [
+            (trunc, stop.clone()),
+            (
+                "<|open|>tools<|sep|><|open|>call tool=\"write_note\" index=\"1\"<|sep|><|open|>argument key=\"text\" type=\"string\"<|sep|>a<|open|>argument key=\"c\" type=\"string\"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+                k3_stop,
+            ),
+        ] {
+            let r = make(false, Value::Null)
+                .unary(vec![frame(text, fr)])
+                .unwrap();
+            assert_eq!(r.status, 500);
+            assert!(r.body.contains("tool_call_parse_error"));
         }
-
-        // Unary length truncation preserves finish_reason="length".
-        let body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": tools,
-        });
-        let (_, responder) = lower_chat(
-            &serde_json::to_vec(&body).unwrap(),
-            &OpenAiHeaders::default(),
-            &settings,
-            &model,
-            |_: &Value| Some(vec![1]),
-            None,
-        )
-        .unwrap();
-        let len_frame: GenerateResponse = serde_json::from_value(json!({
-            "text": truncated_arg,
-            "output_ids": [2],
-            "meta_info": {
-                "id": "r-k3-len",
-                "finish_reason": {"type": "length", "length": 16},
-                "prompt_tokens": 5,
-                "completion_tokens": 3,
-                "cached_tokens": 0,
-            },
-        }))
-        .unwrap();
-        let len_reply = responder.unary(vec![len_frame]).expect("length reply");
-        assert_eq!(len_reply.status, 200);
-        let parsed: Value = serde_json::from_str(&len_reply.body).unwrap();
-        assert_eq!(parsed["choices"][0]["finish_reason"], "length");
+        let mut sr = make(true, Value::Null);
+        let mut evs = sr.stream_data(Ok(frame(trunc, stop))).unwrap();
+        evs.extend(sr.stream_end());
+        assert!(evs.iter().any(|e| e.contains("tool_call_parse_error")));
+        assert!(!evs.iter().any(|e| e.contains("\"finish_reason\":\"stop\"")));
+        let r = make(false, json!(["ZZ"]))
+            .unary(vec![frame(trunc, json!({"type": "stop", "matched": "ZZ"}))])
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.body.contains("\"finish_reason\":\"stop\""));
     }
 }

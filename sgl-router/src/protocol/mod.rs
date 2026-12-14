@@ -44,15 +44,41 @@ pub(crate) fn openai_error_type(status: u16) -> &'static str {
     }
 }
 
+pub(crate) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
+
+pub(crate) fn is_tool_call_parse_error(err: &Value) -> bool {
+    err.get("code").and_then(Value::as_str) == Some(TOOL_CALL_PARSE_ERROR_CODE)
+        || err.get("type").and_then(Value::as_str) == Some(TOOL_CALL_PARSE_ERROR_CODE)
+}
+
+pub(crate) fn tool_call_parse_error_message(message: &str) -> String {
+    let cleaned = scrub_message(message, 400);
+    if cleaned.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
+        cleaned
+    } else {
+        format!("{TOOL_CALL_PARSE_ERROR_CODE}: {cleaned}")
+    }
+}
+
+pub(crate) fn error_payload(chunk: &Value) -> Option<&Value> {
+    chunk
+        .get("error")
+        .filter(|e| !e.is_null())
+        .or_else(|| (chunk.get("object").and_then(Value::as_str) == Some("error")).then_some(chunk))
+}
+
 /// An in-band error on a chat stream chunk: its status (500 without a
 /// `code`) and a client-safe message.
 pub(crate) fn upstream_error(chunk: &Value) -> Option<(u16, String)> {
-    let err = chunk.get("error").filter(|e| !e.is_null())?;
+    let err = error_payload(chunk)?;
     let message = err
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| err.as_str())
         .unwrap_or("upstream error");
+    if is_tool_call_parse_error(err) {
+        return Some((500, tool_call_parse_error_message(message)));
+    }
     let status = err
         .get("code")
         .and_then(Value::as_u64)
@@ -87,6 +113,12 @@ mod tests {
         assert_eq!(
             e(json!("queue full")),
             Some((500, "Internal server error".into()))
+        );
+        assert_eq!(
+            e(
+                json!({"message": "truncated args", "type": "tool_call_parse_error", "code": "tool_call_parse_error"})
+            ),
+            Some((500, "tool_call_parse_error: truncated args".into()))
         );
         assert_eq!(upstream_error(&json!({"choices": []})), None);
     }

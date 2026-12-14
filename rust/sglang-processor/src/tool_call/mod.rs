@@ -24,13 +24,14 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn parse_non_stream(&self, text: &str) -> Parsed;
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
-    /// Incomplete tool call indices observed by `parse_non_stream` on `text`.
-    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
-    fn non_stream_incomplete_tool_call_indices(&self, _text: &str) -> Vec<usize> {
-        Vec::new()
+    /// `FunctionCallParser.parse_non_stream` plus any incomplete tool call
+    /// indices observed in a single scan.
+    #[cfg_attr(not(any(feature = "openai", feature = "parser")), allow(dead_code))]
+    fn parse_non_stream_with_incomplete(&self, text: &str) -> (Parsed, Vec<usize>) {
+        (self.parse_non_stream(text), Vec::new())
     }
     /// Incomplete tool call indices observed by `parse_stream` so far.
-    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "openai", feature = "parser")), allow(dead_code))]
     fn incomplete_tool_call_indices(&self) -> &[usize] {
         &[]
     }

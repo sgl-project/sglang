@@ -31,7 +31,8 @@ pub struct MessagesStream {
     usage: Option<Value>,
     finish_reason: Option<String>,
     matched_stop: Option<Value>,
-    tool_args: Vec<(String, String)>,
+    open_tool_args: Option<(String, String)>,
+    invalid_tool_error: Option<(String, String)>,
 }
 
 impl MessagesStream {
@@ -48,7 +49,8 @@ impl MessagesStream {
             usage: None,
             finish_reason: None,
             matched_stop: None,
-            tool_args: Vec::new(),
+            open_tool_args: None,
+            invalid_tool_error: None,
         }
     }
 
@@ -157,18 +159,30 @@ impl MessagesStream {
             self.flush_held(out);
             self.open_block(Kind::Tool, Some(call), out);
         }
-        let Some(args) = call
-            .pointer("/function/arguments")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
+        let args = match call.pointer("/function/arguments") {
+            None | Some(Value::Null) => return,
+            Some(Value::String(s)) if s.is_empty() => return,
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                if matches!(self.open, Some((Kind::Tool, _))) {
+                    let name = self
+                        .open_tool_args
+                        .as_ref()
+                        .map(|(n, _)| n.clone())
+                        .unwrap_or_default();
+                    self.invalid_tool_error.get_or_insert((
+                        name,
+                        "tool_call_parse_error: tool call arguments must be a JSON string".into(),
+                    ));
+                }
+                return;
+            }
         };
         if !matches!(self.open, Some((Kind::Tool, _))) {
             tracing::warn!("messages: dropping tool call arguments with no open tool_use block");
             return;
         }
-        if let Some((_, buf)) = self.tool_args.last_mut() {
+        if let Some((_, buf)) = self.open_tool_args.as_mut() {
             buf.push_str(args);
         }
         self.delta(
@@ -199,7 +213,7 @@ impl MessagesStream {
                     .and_then(|c| c.pointer("/function/name"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                self.tool_args.push((name.to_owned(), String::new()));
+                self.open_tool_args = Some((name.to_owned(), String::new()));
                 json!({
                     "type": "tool_use",
                     "id": call.and_then(|c| c.get("id")).and_then(Value::as_str)
@@ -229,7 +243,16 @@ impl MessagesStream {
     }
 
     fn close_block(&mut self, out: &mut Vec<u8>) {
-        if let Some((_, index)) = self.open.take() {
+        if let Some((kind, index)) = self.open.take() {
+            if kind == Kind::Tool {
+                if let Some((name, raw_args)) = self.open_tool_args.take() {
+                    if self.invalid_tool_error.is_none() {
+                        if let Err(err) = tool_input(&raw_args) {
+                            self.invalid_tool_error = Some((name, err));
+                        }
+                    }
+                }
+            }
             write_event(
                 out,
                 "content_block_stop",
@@ -266,15 +289,13 @@ impl MessagesStream {
         self.ensure_started(out);
         self.close_block(out);
         if self.finish_reason.as_deref() != Some("length") {
-            for (name, raw_args) in &self.tool_args {
-                if let Err(err) = tool_input(raw_args) {
-                    tracing::warn!(
-                        tool = %name,
-                        finish_reason = ?self.finish_reason,
-                        "messages: stream ended with invalid tool_use JSON"
-                    );
-                    return self.emit_error("api_error", &err, out);
-                }
+            if let Some((name, err)) = self.invalid_tool_error.take() {
+                tracing::warn!(
+                    tool = %name,
+                    finish_reason = ?self.finish_reason,
+                    "messages: stream ended with invalid tool_use JSON"
+                );
+                return self.emit_error("api_error", &err, out);
             }
         }
         self.flush_held(out);
@@ -656,22 +677,21 @@ mod tests {
 
     #[test]
     fn truncated_tool_json_at_natural_stop_emits_error_not_tool_use() {
-        for finish in ["stop", "tool_calls"] {
-            let evs = run(&[
-                chunk(call(Some("write_note"), r#"{"text": "alpha "#), None, true),
-                chunk(json!({}), Some(finish), true),
-                "data: [DONE]\n\n".into(),
-            ]);
-            let event_names = names(&evs);
+        for (delta, finish) in [
+            (call(Some("w"), r#"{"t":"a"#), "stop"),
+            (call(Some("w"), r#"{"t":"a"#), "tool_calls"),
+            (
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "w", "arguments": [1, 2]}}]}),
+                "tool_calls",
+            ),
+        ] {
+            let evs = run(&[chunk(delta, Some(finish), true), "data: [DONE]\n\n".into()]);
+            let ns = names(&evs);
             assert!(
-                event_names.contains(&"error"),
-                "expected error event for finish={finish}, got {event_names:?}"
+                ns.contains(&"error")
+                    && !ns.contains(&"message_delta")
+                    && ns.last() == Some(&"message_stop")
             );
-            assert!(
-                !event_names.contains(&"message_delta"),
-                "must not emit message_delta on invalid tool JSON for finish={finish}"
-            );
-            assert_eq!(event_names.last(), Some(&"message_stop"));
             let err = &evs.iter().find(|(e, _)| e == "error").unwrap().1["error"];
             assert_eq!(err["type"], "api_error");
             assert!(err["message"]
@@ -679,25 +699,19 @@ mod tests {
                 .unwrap()
                 .contains("tool_call_parse_error"));
         }
-
-        // Legitimate max_tokens ("length") truncation still emits max_tokens.
-        let evs = run(&[
-            chunk(call(Some("write_note"), r#"{"text": "alpha "#), None, true),
-            chunk(json!({}), Some("length"), true),
-            "data: [DONE]\n\n".into(),
-        ]);
-        let md = &evs.iter().find(|(e, _)| e == "message_delta").unwrap().1;
-        assert_eq!(md["delta"]["stop_reason"], "max_tokens");
-        assert!(!names(&evs).contains(&"error"));
-
-        // Zero-argument tool call with empty arguments still succeeds.
-        let evs = run(&[
-            chunk(call(Some("ping"), ""), None, true),
-            chunk(json!({}), Some("tool_calls"), true),
-            "data: [DONE]\n\n".into(),
-        ]);
-        let md = &evs.iter().find(|(e, _)| e == "message_delta").unwrap().1;
-        assert_eq!(md["delta"]["stop_reason"], "tool_use");
-        assert!(!names(&evs).contains(&"error"));
+        for (args, fin, want) in [
+            (r#"{"t":"a"#, "length", "max_tokens"),
+            ("", "tool_calls", "tool_use"),
+        ] {
+            let evs = run(&[
+                chunk(call(Some("f"), args), Some(fin), true),
+                "data: [DONE]\n\n".into(),
+            ]);
+            assert!(!names(&evs).contains(&"error"));
+            assert_eq!(
+                evs.iter().find(|(e, _)| e == "message_delta").unwrap().1["delta"]["stop_reason"],
+                want
+            );
+        }
     }
 }

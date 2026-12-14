@@ -18,6 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
+    ToolCallParseError,
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
@@ -59,6 +60,8 @@ class BaseFormatDetector(ABC):
         self.bot_token = ""
         self.eot_token = ""
         self.tool_call_separator = ", "
+        self.parse_error: Optional[ToolCallParseError] = None
+        self.incomplete_tool_call_indices: set[int] = set()
 
     def _get_tool_indices(self, tools: List[Tool]) -> Dict[str, int]:
         """

@@ -33,8 +33,6 @@ TOOL_CALL_PARSE_ERROR_CODE = "tool_call_parse_error"
 class ToolCallParseError(_CoreToolCallParseError):
     """Raised when natural-stop output ends with an incomplete or invalid tool call."""
 
-    code: str = TOOL_CALL_PARSE_ERROR_CODE
-
     def __init__(self, message: str, *, error_type: str = TOOL_CALL_PARSE_ERROR_CODE):
         super().__init__(message, error_type=error_type)
 

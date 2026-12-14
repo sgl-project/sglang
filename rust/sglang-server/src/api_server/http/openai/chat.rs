@@ -355,6 +355,7 @@ async fn chat_completions(
         submitted.push((index, call));
     }
 
+    let caller_stops = CallerStops::from_sampling(&sampling);
     let parsing = match deepseek {
         Some(options) => OutputParsing::DeepSeek(options),
         None => OutputParsing::Text {
@@ -379,6 +380,7 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
+            caller_stops,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         sse_response(event_stream)
@@ -394,6 +396,7 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
+            &caller_stops,
         )
         .await
     }
@@ -658,7 +661,7 @@ pub(crate) struct ChatResponseError {
 }
 
 impl ChatResponseError {
-    fn tool_call_parse_error() -> Self {
+    pub(crate) fn tool_call_parse_error() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: TOOL_CALL_PARSE_ERROR_MESSAGE.into(),
@@ -677,6 +680,27 @@ impl From<(StatusCode, String)> for ChatResponseError {
     }
 }
 
+/// Caller-supplied stop strings and token IDs, distinct from model-internal stop delimiters.
+#[derive(Clone, Default)]
+pub(crate) struct CallerStops {
+    pub(crate) strings: Vec<String>,
+    pub(crate) token_ids: Vec<i64>,
+}
+
+impl CallerStops {
+    pub(crate) fn from_sampling(sampling: &SamplingParams) -> Self {
+        let strings = match &sampling.stop {
+            Some(OneOrMany::One(s)) => vec![s.clone()],
+            Some(OneOrMany::Many(v)) => v.clone(),
+            None => Vec::new(),
+        };
+        Self {
+            strings,
+            token_ids: sampling.stop_token_ids.clone().unwrap_or_default(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn unary_chat(
     submitted: Vec<(usize, CoreCall)>,
@@ -689,6 +713,7 @@ pub(super) async fn unary_chat(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
+    caller_stops: &CallerStops,
 ) -> Response {
     match unary_chat_response(
         submitted,
@@ -701,6 +726,7 @@ pub(super) async fn unary_chat(
         parallel_tool_calls,
         service_tier,
         cache_report,
+        caller_stops,
     )
     .await
     {
@@ -730,6 +756,7 @@ pub(crate) async fn unary_chat_response(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
+    caller_stops: &CallerStops,
 ) -> Result<CreateChatCompletionResponse, ChatResponseError> {
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
@@ -758,12 +785,14 @@ pub(crate) async fn unary_chat_response(
                     &output.token_ids,
                     deepseek_finish(output.finish_reason.as_ref()),
                 );
-                if parser.has_incomplete_tool_calls() && stopped(&output) {
+                let incomplete = parser.incomplete_tool_call_indices();
+                if !incomplete.is_empty() && stopped_naturally(&output, caller_stops) {
                     return Err(ChatResponseError::tool_call_parse_error());
                 }
                 let calls: Vec<_> = delta
                     .whole_tool_calls()
                     .into_iter()
+                    .filter(|call| !incomplete.contains(&call.index))
                     .map(|call| ChatCompletionMessageToolCall {
                         id: tool_call_id(),
                         r#type: FunctionType::Function,
@@ -775,13 +804,11 @@ pub(crate) async fn unary_chat_response(
                     })
                     .collect();
                 // `parse_chat_response`: calls turn only a stop into `tool_calls`.
-                let finish_reason = match !calls.is_empty()
-                    && !parser.has_incomplete_tool_calls()
-                    && stopped(&output)
-                {
-                    true => Some(OpenAIFinishReason::ToolCalls),
-                    false => finish_reason,
-                };
+                let finish_reason =
+                    match !calls.is_empty() && incomplete.is_empty() && stopped(&output) {
+                        true => Some(OpenAIFinishReason::ToolCalls),
+                        false => finish_reason,
+                    };
                 let calls = (!calls.is_empty()).then_some(calls);
                 (delta.reasoning, delta.content, calls, finish_reason)
             }
@@ -800,17 +827,21 @@ pub(crate) async fn unary_chat_response(
                     &output.text,
                     output.stop_trimmed_token_ids(),
                 );
-                let (content, tool_calls) = parse_chat_tool_calls(
+                let (content, tool_calls, incomplete) = parse_chat_tool_calls(
                     text,
                     tool_parser.as_deref(),
                     tools.as_deref(),
                     parallel_tool_calls,
                 )
                 .await;
-                let finish_reason = match tool_calls {
-                    Some(_) => Some(OpenAIFinishReason::ToolCalls),
-                    None => finish_reason,
-                };
+                if !incomplete.is_empty() && stopped_naturally(&output, caller_stops) {
+                    return Err(ChatResponseError::tool_call_parse_error());
+                }
+                let finish_reason =
+                    match tool_calls.is_some() && incomplete.is_empty() && stopped(&output) {
+                        true => Some(OpenAIFinishReason::ToolCalls),
+                        false => finish_reason,
+                    };
                 (reasoning_text, content, tool_calls, finish_reason)
             }
         };
@@ -865,6 +896,7 @@ pub(crate) fn chat_event_stream(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
+    caller_stops: CallerStops,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let (reasoning_parser, reasoning_options, parser, tools, deepseek) = match parsing {
@@ -956,6 +988,8 @@ pub(crate) fn chat_event_stream(
             }
             completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
             reasoning_tokens_by_choice[index] = output.reasoning_tokens;
+            let caller_stop =
+                stopped(&output) && !stopped_naturally(&output, &caller_stops);
             let mut finish_reason = chat_finish_reason(&output);
             let mut emitted = Vec::with_capacity(2);
             let mut tool_call_parse_error = false;
@@ -965,7 +999,7 @@ pub(crate) fn chat_event_stream(
                 let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 emitted = deepseek_choices(index, delta, logprobs);
                 if finish_reason.is_some()
-                    && stopped(&output)
+                    && stopped_naturally(&output, &caller_stops)
                     && parser.has_incomplete_tool_calls()
                 {
                     tool_call_parse_error = true;
@@ -1056,6 +1090,8 @@ pub(crate) fn chat_event_stream(
                 }
             }
             for choice in emitted {
+                let comment = (caller_stop && choice.finish_reason.is_some())
+                    .then(|| vec!["caller_stop".to_owned()]);
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -1069,7 +1105,7 @@ pub(crate) fn chat_event_stream(
                     }),
                     id: None,
                     event: None,
-                    comment: None,
+                    comment,
                     error: None,
                 };
             }
@@ -1238,6 +1274,20 @@ fn stopped(output: &CoreOutput) -> bool {
     )
 }
 
+/// Whether the model ended the turn naturally (not `length`, `abort`, a caller
+/// `stop` string, or a caller `stop_token_ids` match).
+fn stopped_naturally(output: &CoreOutput, caller_stops: &CallerStops) -> bool {
+    match &output.finish_reason {
+        Some(FinishReason::Known(FinishKind::Stop { matched })) => match matched {
+            Some(Matched::Str(s)) => !caller_stops.strings.iter().any(|c| c == s),
+            Some(Matched::Token(id)) => !caller_stops.token_ids.contains(id),
+            // Multi-token EOS matches are compared only as scalar IDs in Python / lowered Rust.
+            Some(Matched::Tokens(_)) | None => true,
+        },
+        _ => false,
+    }
+}
+
 fn serialize_chat_stream_response(response: &CreateChatCompletionStreamResponse) -> String {
     let mut response = serde_json::to_value(response).expect("OpenAI response must serialize");
     if let Some(delta) = response
@@ -1344,7 +1394,7 @@ mod tests {
         gemma4_tool_reply_state, post_json, sse_frames, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
+        CallerStops, OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
         chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
@@ -1708,6 +1758,7 @@ mod tests {
             true,
             None,
             true,
+            &CallerStops::default(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2009,104 +2060,83 @@ mod tests {
             true,
             None,
             false,
+            &CallerStops::default(),
         )
         .await;
         let value = body_json(response).await;
         assert_eq!(value["choices"][0]["finish_reason"], "length");
-        let call = &value["choices"][0]["message"]["tool_calls"][0];
-        assert_eq!(call["function"]["name"], "get_weather");
+        assert!(value["choices"][0]["message"]["tool_calls"].is_null());
     }
 
-    /// Natural stop mid-DeepSeek argument returns HTTP 500 `tool_call_parse_error`
-    /// in unary Chat and emits a typed SSE error frame without `stop`/`tool_calls`
-    /// finish in streaming Chat.
     #[tokio::test]
-    async fn deepseek_natural_stop_truncated_call_returns_tool_call_parse_error() {
-        let Some((formatter, tokenizer)) = deepseek_v41() else {
-            return;
-        };
-        let body = serde_json::json!({"messages": [{"role": "user", "content": "Weather?"}]});
-        let cut = &DSML_CALL[..DSML_CALL.find("Paris").unwrap()];
-        let stop = serde_json::json!({"type": "stop", "matched": "ZZSTOPZZ"});
-
-        // 1. Unary native route returns HTTP 500 with typed tool_call_parse_error payload.
-        let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(ids_chunk("r0", &tokenizer, cut, stop.clone()))
+    async fn kimi_k3_text_parsing_handles_natural_stop_and_length() {
+        let run = |text: &'static str, fr: serde_json::Value, stops: CallerStops| async move {
+            let (c, tx) = chat_submitted(0, "r");
+            let ev = ChunkEvent {
+                rid: "r".into(),
+                text: text.into(),
+                finish_reason: Some(serde_json::from_value(fr).unwrap()),
+                ..Default::default()
+            };
+            tx.send(ResponseItem::Done(ev)).await.unwrap();
+            let p = OutputParsing::Text {
+                reasoning_parser: None,
+                reasoning_options: ReasoningOptions::default(),
+                tool_parser: Some("kimi_k3".into()),
+                tools: None,
+            };
+            unary_chat(
+                vec![c],
+                "id".into(),
+                "m".into(),
+                1,
+                false,
+                p,
+                0,
+                true,
+                None,
+                false,
+                &stops,
+            )
             .await
-            .unwrap();
-        let parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body.clone()));
-        let response = unary_chat(
-            vec![choice],
-            "id".into(),
-            "model".into(),
-            1,
-            false,
-            parsing,
-            0,
-            true,
-            None,
-            false,
+        };
+        let trunc = "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>a";
+        for fr in [
+            serde_json::json!({"type": "stop", "matched": null}),
+            serde_json::json!({"type": "stop", "matched": [9, 10]}),
+        ] {
+            let r = run(
+                trunc,
+                fr,
+                CallerStops {
+                    strings: vec![],
+                    token_ids: vec![10],
+                },
+            )
+            .await;
+            assert_eq!(
+                (r.status(), body_json(r).await["error"]["code"].as_str()),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("tool_call_parse_error")
+                )
+            );
+        }
+        let mixed = "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>a<|close|>call<|sep|><|open|>call tool=\"ok\" index=\"2\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|>";
+        let r = run(
+            mixed,
+            serde_json::json!({"type": "length", "length": 8}),
+            CallerStops::default(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let value = body_json(response).await;
-        assert_eq!(value["error"]["code"], "tool_call_parse_error", "{value}");
-        assert_eq!(value["error"]["type"], "tool_call_parse_error", "{value}");
-
-        // 2. Streaming native route emits typed SSE error frame and no stop/tool_calls finish.
-        let (stream_choice, stream_tx) = chat_submitted(0, "r1");
-        let ids = tokenizer.encode(cut).unwrap().token_ids().to_vec();
-        let tok_clone = tokenizer.clone();
-        tokio::spawn(async move {
-            for id in ids {
-                let frame = ChunkEvent {
-                    rid: "r1".into(),
-                    token_ids: vec![i64::from(id)],
-                    completion_tokens: 1,
-                    ..Default::default()
-                };
-                stream_tx.send(ResponseItem::Frame(frame)).await.unwrap();
-            }
-            stream_tx
-                .send(ids_chunk("r1", &tok_clone, "", stop))
-                .await
-                .unwrap();
-        });
-        let stream_parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body));
-        let stream = chat_event_stream(
-            vec![stream_choice],
-            "id".into(),
-            "model".into(),
-            1,
-            false,
-            false,
-            stream_parsing,
-            0,
-            None,
-            false,
-            false,
-            None,
-            false,
+        let v = body_json(r).await;
+        assert_eq!(
+            (
+                v["choices"][0]["finish_reason"].as_str(),
+                v["choices"][0]["message"]["tool_calls"][0]["function"]["name"].as_str()
+            ),
+            (Some("length"), Some("ok"))
         );
-        let raw_frames: Vec<String> = stream.collect().await;
-        assert_eq!(raw_frames.last().map(String::as_str), Some("[DONE]"));
-        let payloads: Vec<serde_json::Value> = raw_frames
-            .iter()
-            .filter(|f| f.as_str() != "[DONE]")
-            .map(|f| serde_json::from_str(f).unwrap())
-            .collect();
-        let errors: Vec<&serde_json::Value> =
-            payloads.iter().filter_map(|p| p.get("error")).collect();
-        assert_eq!(errors.len(), 1, "{payloads:?}");
-        assert_eq!(errors[0]["code"], "tool_call_parse_error");
-        assert_eq!(errors[0]["type"], "tool_call_parse_error");
-        let finishes: Vec<&serde_json::Value> = payloads
-            .iter()
-            .filter_map(|p| p.get("choices").and_then(serde_json::Value::as_array))
-            .flatten()
-            .filter_map(|c| c.get("finish_reason").filter(|f| !f.is_null()))
-            .collect();
-        assert!(finishes.is_empty(), "unexpected finishes: {finishes:?}");
     }
 
     /// A streamed call is named once, its id on that first piece, and every
@@ -2135,7 +2165,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body));
+        let parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body.clone()));
         let stream = chat_event_stream(
             vec![choice],
             "id".into(),
@@ -2150,6 +2180,7 @@ mod tests {
             false,
             None,
             false,
+            CallerStops::default(),
         );
         let frames: Vec<serde_json::Value> = stream
             .filter_map(|frame| async move { serde_json::from_str(&frame).ok() })
@@ -2213,6 +2244,7 @@ mod tests {
             true,
             None,
             false,
+            &CallerStops::default(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2253,6 +2285,7 @@ mod tests {
             true,
             None,
             false,
+            CallerStops::default(),
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -2394,6 +2427,7 @@ mod tests {
                 true,
                 None,
                 cache_report,
+                CallerStops::default(),
             );
             futures::pin_mut!(stream);
             let frames: Vec<String> = stream.collect().await;

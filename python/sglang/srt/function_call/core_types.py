@@ -1,7 +1,29 @@
+import json
+import math
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from pydantic import BaseModel, Field
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {constant}")
+
+
+def loads_strict_json(raw: str) -> Any:
+    """``json.loads`` rejecting NaN, Infinity, -Infinity, and overflowing floats."""
+    return json.loads(
+        raw,
+        parse_float=_parse_finite_float,
+        parse_constant=_reject_json_constant,
+    )
 
 
 class ToolCallParseError(ValueError):

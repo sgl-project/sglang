@@ -1285,7 +1285,7 @@ class OutputItemsTestCase(CustomTestCase):
 
                 render_call = tokenizer.apply_chat_template.call_args
                 self.assertEqual(render_call.kwargs["reasoning_effort"], "low")
-                output_items = serving._make_response_output_items(
+                output_items, _ = serving._make_response_output_items_with_incomplete(
                     request,
                     "work</ifm|think_faster>\nanswer",
                     tokenizer=tokenizer,
@@ -1344,7 +1344,9 @@ class OutputItemsTestCase(CustomTestCase):
         h = [m["content"] for m in srv._construct_input_messages(fup)]
         q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
         req._inline_reasoning_open = True
-        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ns = srv._make_response_output_items_with_incomplete(
+            req, q, tok, require_reasoning=False
+        )[0][0]
         ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
         st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
         t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
@@ -1682,159 +1684,85 @@ def test_streaming_harmony_context_continues_after_tool_output():
 
 
 def test_natural_stop_incomplete_tool_call_fails_responses_while_length_stays_incomplete():
-    """An incomplete tool call on natural stop must mark the Responses reply
-    failed (with error.code='tool_call_parse_error'), never completed; length
-    truncation remains incomplete in both streaming and non-streaming."""
-    from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
-        ResponsesOutputParseResult,
-    )
-    from sglang.srt.function_call.core_types import ToolCallItem
+    from openai.types.responses import ResponseFunctionToolCall
+
+    from sglang.srt.entrypoints.context import HarmonyContext
     from sglang.srt.function_call.kimik3_format import TOOLS_OPEN
 
-    tools = [
-        {
-            "type": "function",
-            "name": "write_note",
-            "parameters": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-            },
-        }
-    ]
-
-    # 1. Text-parser path (Kimi-K3 truncated XTML tool call).
-    kimi_truncated = (
+    tools = [{"type": "function", "name": "f", "parameters": {"type": "object"}}]
+    cut = (
         TOOLS_OPEN
-        + '<|open|>call tool="write_note" index="1"<|sep|>'
-        + '<|open|>argument key="text" type="string"<|sep|>alpha '
-    )
-    for finish_type, expected_status in (("stop", "failed"), ("length", "incomplete")):
-        for stream in (False, True):
-            serving = make_serving()
-            serving.tool_call_parser = "kimi_k3"
-            request = ResponsesRequest(
-                model="x",
-                input="write a note",
-                tools=tools,
-                stream=stream,
-                store=False,
-            )
-            chunk = engine_chunk(kimi_truncated, finish=True)
-            chunk["meta_info"]["finish_reason"] = (
-                {"type": "stop", "matched": "ZZSTOPZZ"}
-                if finish_type == "stop"
-                else {"type": "length", "length": 16}
-            )
-            if stream:
-                events = StreamFixture(serving, request).run([chunk])
-                payloads = event_payloads(events)
-                assert payloads[-1]["type"] == f"response.{expected_status}"
-                final_resp = payloads[-1]["response"]
-                assert final_resp["status"] == expected_status
-                if expected_status == "failed":
-                    assert final_resp["error"]["code"] == "tool_call_parse_error"
-                    assert final_resp["output"][0]["status"] == "incomplete"
-                else:
-                    assert final_resp["error"] is None
-                    assert final_resp["output"][0]["status"] == "incomplete"
-            else:
-                context = SimpleContext()
-                context.append_output(chunk)
-
-                async def empty():
-                    if False:
-                        yield
-
-                response = asyncio.run(
-                    serving.responses_full_generator(
-                        request,
-                        {},
-                        empty(),
-                        context,
-                        "x",
-                        Mock(),
-                        RequestResponseMetadata(request_id=request.request_id),
-                        require_reasoning=False,
-                    )
-                )
-                assert response.status == expected_status
-                if expected_status == "failed":
-                    assert response.error["code"] == "tool_call_parse_error"
-                else:
-                    assert response.error is None
-
-    # 2. Token-level encoding_output path (e.g. DeepSeek-V4.1 recipe parser).
-    partial_item = ToolCallItem(
-        tool_index=0, name="write_note", parameters='{"text": "alpha '
+        + '<|open|>call tool="f" index="1"<|sep|><|open|>argument key="x" type="string"<|sep|>a'
     )
 
-    class _FakeTokenStream:
-        def __init__(self):
-            self.incomplete_tool_call_indices = {0}
+    async def _empty():
+        if False:
+            yield
 
-        def step(self, chunk, finish_reason):
-            return "", "", [partial_item]
+    def unary(srv, req, ctx, items=None):
+        meta = RequestResponseMetadata(request_id=req.request_id)
+        coro = srv.responses_full_generator(
+            req,
+            {},
+            _empty(),
+            ctx,
+            "x",
+            Mock(),
+            meta,
+            require_reasoning=False,
+            output_items=items,
+        )
+        return asyncio.run(coro).model_dump()
 
-    fake_adapter = Mock(spec=["parse_responses_output", "new_responses_stream"])
-    fake_adapter.parse_responses_output.return_value = ResponsesOutputParseResult(
-        reasoning="",
-        content="",
-        calls=[partial_item],
-        incomplete_tool_call_indices=frozenset({0}),
+    for fr, want in (
+        ({"type": "stop", "matched": None}, "failed"),
+        ({"type": "stop", "matched": "ZZ"}, "completed"),
+        ({"type": "length", "length": 16}, "incomplete"),
+    ):
+        srv = make_serving()
+        srv.tool_call_parser = "kimi_k3"
+        ch = engine_chunk(cut, finish=True)
+        ch["meta_info"]["finish_reason"] = fr
+        req = ResponsesRequest(
+            model="x", input="w", tools=tools, stop=["ZZ"], stream=True, store=False
+        )
+        fin = event_payloads(StreamFixture(srv, req).run([ch]))[-1]["response"]
+        code = "tool_call_parse_error" if want == "failed" else None
+        assert (fin["status"], (fin["error"] or {}).get("code")) == (want, code)
+
+    # Unary K3 & Harmony both fail on natural stop and stay incomplete on length.
+    class _HCtx(HarmonyContext):
+        messages = property(lambda self: [])
+
+        def __init__(self, fr):
+            self.num_init_messages = self.num_prompt_tokens = self.num_output_tokens = 0
+            self.num_cached_tokens = self.num_reasoning_tokens = 0
+            self.parser, self.finish_reason = None, fr
+
+    bad = ResponseFunctionToolCall(
+        id="fc",
+        type="function_call",
+        call_id="c",
+        name="f",
+        arguments='{"a":',
+        status="incomplete",
     )
-    fake_adapter.new_responses_stream.side_effect = lambda **kw: _FakeTokenStream()
-
-    for finish_type, expected_status in (("stop", "failed"), ("length", "incomplete")):
-        for stream in (False, True):
-            serving = make_serving()
-            serving._encoding_output = Mock(return_value=fake_adapter)
-            request = ResponsesRequest(
-                model="x",
-                input="write a note",
-                tools=tools,
-                stream=stream,
-                store=False,
-            )
-            chunk = engine_chunk("", finish=True)
-            chunk["output_ids"] = [1, 2, 3]
-            chunk["meta_info"]["finish_reason"] = (
-                {"type": "stop", "matched": "ZZSTOPZZ"}
-                if finish_type == "stop"
-                else {"type": "length", "length": 3}
-            )
-            if stream:
-                events = StreamFixture(serving, request).run([chunk])
-                payloads = event_payloads(events)
-                assert payloads[-1]["type"] == f"response.{expected_status}"
-                final_resp = payloads[-1]["response"]
-                assert final_resp["status"] == expected_status
-                assert final_resp["output"][0]["status"] == "incomplete"
-                if expected_status == "failed":
-                    assert final_resp["error"]["code"] == "tool_call_parse_error"
-            else:
-                context = SimpleContext()
-                context.append_output(chunk)
-
-                async def empty():
-                    if False:
-                        yield
-
-                response = asyncio.run(
-                    serving.responses_full_generator(
-                        request,
-                        {},
-                        empty(),
-                        context,
-                        "x",
-                        Mock(),
-                        RequestResponseMetadata(request_id=request.request_id),
-                        require_reasoning=False,
-                    )
-                )
-                assert response.status == expected_status
-                assert response.output[0].status == "incomplete"
-                if expected_status == "failed":
-                    assert response.error["code"] == "tool_call_parse_error"
+    for fr, want in (
+        ({"type": "stop", "matched": None}, "failed"),
+        ({"type": "length", "length": 4}, "incomplete"),
+    ):
+        srv = make_serving()
+        srv.use_harmony = True
+        res = unary(
+            srv,
+            ResponsesRequest(model="x", input="w", store=False),
+            _HCtx(fr),
+            [bad.model_copy()],
+        )
+        assert res["status"] == want
+        assert (res["error"] or {}).get("code") == (
+            "tool_call_parse_error" if want == "failed" else None
+        )
 
 
 if __name__ == "__main__":

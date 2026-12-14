@@ -230,7 +230,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                         }
                     ],
                 )
-                (full_item,) = serving._make_response_output_items(
+                (full_item,), _ = serving._make_response_output_items_with_incomplete(
                     request,
                     raw,
                     serving.tokenizer_manager.tokenizer,
@@ -277,7 +277,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                         }
                     ],
                 )
-                (full_item,) = serving._make_response_output_items(
+                (full_item,), _ = serving._make_response_output_items_with_incomplete(
                     request,
                     raw,
                     serving.tokenizer_manager.tokenizer,

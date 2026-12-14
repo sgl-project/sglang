@@ -7,11 +7,13 @@
 use serde_json::{json, Value};
 
 use super::{
-    call_item, custom_input, failed_error, message_item, new_id, now_secs, output_text_part,
-    reasoning_item, response_object, usage_from_chat, EchoContext, Finish,
+    call_item, custom_input, failed_error_with_code, message_item, new_id, now_secs,
+    output_text_part, reasoning_item, response_object, usage_from_chat, EchoContext, Finish,
 };
 use crate::protocol::sse::{data_payload, write_event, Data, LineBuffer, SseTransducer};
-use crate::protocol::upstream_error;
+use crate::protocol::{
+    error_payload, is_tool_call_parse_error, upstream_error, TOOL_CALL_PARSE_ERROR_CODE,
+};
 
 /// The open reasoning or message item; at most one at a time.
 enum Open {
@@ -101,7 +103,12 @@ impl ResponsesStream {
         };
         self.ensure_started(out);
         if let Some((_, message)) = upstream_error(&chunk) {
-            self.emit_failed(&message, out);
+            let code = if error_payload(&chunk).is_some_and(is_tool_call_parse_error) {
+                TOOL_CALL_PARSE_ERROR_CODE
+            } else {
+                "server_error"
+            };
+            self.emit_failed_with_code(code, &message, out);
             return;
         }
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
@@ -406,7 +413,7 @@ impl ResponsesStream {
             } else {
                 "completed"
             };
-            let item = call_item(
+            let mut item = call_item(
                 &c.id,
                 &c.call_id,
                 &c.name,
@@ -414,6 +421,9 @@ impl ResponsesStream {
                 status,
                 &self.echo.tools,
             );
+            if item["type"] == "function_call" && !complete_function_arguments(&c.args) {
+                item["status"] = json!("incomplete");
+            }
             if item["type"] == "custom_tool_call" {
                 self.emit(
                     "response.custom_tool_call_input.done",
@@ -471,12 +481,16 @@ impl ResponsesStream {
 
     /// Open items are closed as incomplete so `response.failed` keeps them.
     fn emit_failed(&mut self, message: &str, out: &mut Vec<u8>) {
+        self.emit_failed_with_code("server_error", message, out);
+    }
+
+    fn emit_failed_with_code(&mut self, code: &str, message: &str, out: &mut Vec<u8>) {
         self.ensure_started(out);
         self.held.clear();
         self.close_open(Finish::Aborted, out);
         self.close_calls(Finish::Aborted, out);
         let mut resp = self.response("failed");
-        resp["error"] = failed_error(message);
+        resp["error"] = failed_error_with_code(code, message);
         self.emit("response.failed", json!({ "response": resp }), out);
         self.terminal = true;
     }
@@ -509,6 +523,10 @@ impl ResponsesStream {
         self.seq += 1;
         write_event(out, event, &data);
     }
+}
+
+fn complete_function_arguments(args: &str) -> bool {
+    args.trim().is_empty() || matches!(serde_json::from_str::<Value>(args), Ok(Value::Object(_)))
 }
 
 impl SseTransducer for ResponsesStream {
@@ -712,6 +730,25 @@ mod tests {
         assert_eq!(last, "response.failed");
         assert_eq!(data["response"]["status"], "failed");
         assert_eq!(data["response"]["error"]["message"], "too long");
+
+        // Nested and flat tool_call_parse_error SSE frames preserve error.code,
+        // and a partial function_call item closes as incomplete even on stop.
+        for frame in [
+            b"data: {\"error\": {\"code\": \"tool_call_parse_error\", \"message\": \"cut\"}}\n\n".as_slice(),
+            b"data: {\"object\": \"error\", \"code\": \"tool_call_parse_error\", \"message\": \"cut\"}\n\n".as_slice(),
+        ] {
+            let mut st = ResponsesStream::new(echo());
+            let raw = st.feed(frame);
+            assert_eq!(events(&raw).last().unwrap().1["response"]["error"]["code"], "tool_call_parse_error");
+        }
+        let partial = run(&[chunk(
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"x\":"}}]}),
+            Some("stop"),
+        )]);
+        assert_eq!(
+            partial.last().unwrap().1["response"]["output"][0]["status"],
+            "incomplete"
+        );
     }
 
     #[test]

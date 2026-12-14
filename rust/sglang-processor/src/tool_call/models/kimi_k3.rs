@@ -40,19 +40,19 @@ pub(super) struct KimiK3Detector {
 impl KimiK3Detector {
     /// `detect_and_parse`, as `parse_non_stream` sees it once a tools channel is
     /// present: the text after the channel is dropped.
-    fn detect_and_parse(&self, text: &str, open_idx: usize) -> Parsed {
+    fn detect_and_parse(&self, text: &str, open_idx: usize) -> (Parsed, Vec<usize>) {
         let before = strip_response_wrappers(&text[..open_idx]);
-        let section = &text[open_idx + TOOLS_OPEN.len()..];
-        let section = section.find(TOOLS_CLOSE).map_or(section, |c| &section[..c]);
-        let calls = parse_calls(section)
+        let (calls, incomplete) = scan_section(text, open_idx);
+        let calls = calls
             .into_iter()
             .enumerate()
             .map(|(i, (name, parameters))| ToolCallItem {
                 tool_index: i as i64,
                 name,
                 parameters,
-            });
-        (before, calls.collect())
+            })
+            .collect();
+        ((before, calls), incomplete)
     }
 
     /// `parse_streaming_increment`: the section is not cut at `TOOLS_CLOSE`.
@@ -80,7 +80,7 @@ impl KimiK3Detector {
     /// released, minus a cut marker.
     fn finish(&mut self) -> Parsed {
         if let Some(open_idx) = self.buffer.find(TOOLS_OPEN) {
-            self.incomplete_tool_call_indices = incomplete_indices_in_tools(&self.buffer, open_idx);
+            self.incomplete_tool_call_indices = scan_section(&self.buffer, open_idx).1;
             return Default::default();
         }
         let pending = self.emit_normal_text(Some(self.buffer.len()));
@@ -114,9 +114,13 @@ impl ToolDetector for KimiK3Detector {
     /// `FunctionCallParser.parse_non_stream`: without a tools channel the text
     /// comes back untouched, wrappers included.
     fn parse_non_stream(&self, text: &str) -> Parsed {
+        self.parse_non_stream_with_incomplete(text).0
+    }
+
+    fn parse_non_stream_with_incomplete(&self, text: &str) -> (Parsed, Vec<usize>) {
         match text.find(TOOLS_OPEN) {
             Some(open_idx) => self.detect_and_parse(text, open_idx),
-            None => (text.to_owned(), Vec::new()),
+            None => ((text.to_owned(), Vec::new()), Vec::new()),
         }
     }
 
@@ -131,47 +135,77 @@ impl ToolDetector for KimiK3Detector {
         (normal, calls)
     }
 
-    fn non_stream_incomplete_tool_call_indices(&self, text: &str) -> Vec<usize> {
-        match text.find(TOOLS_OPEN) {
-            Some(open_idx) => incomplete_indices_in_tools(text, open_idx),
-            None => Vec::new(),
-        }
-    }
-
     fn incomplete_tool_call_indices(&self) -> &[usize] {
         &self.incomplete_tool_call_indices
     }
 }
 
-/// Mirror Python `KimiK3Detector._scan_section`: flag a trailing `<|open|>call`
-/// after the last complete call, or an unclosed tools section with no complete
-/// calls.
-fn incomplete_indices_in_tools(text: &str, open_idx: usize) -> Vec<usize> {
+/// Mirror Python `KimiK3Detector._scan_section`: return complete calls and any
+/// incomplete indices in one pass (including calls whose body contains an
+/// unclosed `<|open|>argument`, a trailing `<|open|>call`, or an unclosed tools
+/// section with no complete calls).
+fn scan_section(text: &str, open_idx: usize) -> (Vec<(String, String)>, Vec<usize>) {
     let rest = &text[open_idx + TOOLS_OPEN.len()..];
     let (section, has_close) = match rest.find(TOOLS_CLOSE) {
         Some(close_idx) => (&rest[..close_idx], true),
         None => (rest, false),
     };
     let (found, last_end) = blocks_with_end(section, CALL_OPEN, CALL_CLOSE);
-    let complete_calls = found
-        .into_iter()
-        .filter(|(attrs, body)| decode_call(attrs, body).is_some())
-        .count();
+    let mut calls = Vec::new();
+    let mut dropped = 0usize;
+    for (attrs, body) in found {
+        if has_unclosed_argument(body) {
+            dropped += 1;
+            continue;
+        }
+        if let Some(call) = decode_call(attrs, body) {
+            calls.push(call);
+        }
+    }
+    let mut incomplete: Vec<usize> = (calls.len()..calls.len() + dropped).collect();
     let trailing = &section[last_end..];
     if trailing.contains("<|open|>")
         || partial_suffix_len(trailing.trim_end(), &[CALL_OPEN]) > 2
-        || (!has_close && complete_calls == 0)
+        || (!has_close && calls.is_empty() && dropped == 0)
     {
-        vec![complete_calls]
-    } else {
-        Vec::new()
+        incomplete.push(calls.len() + dropped);
     }
+    (calls, incomplete)
+}
+
+fn has_unclosed_argument(body: &str) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = body[pos..].find(ARGUMENT_OPEN) {
+        let open_pos = pos + rel;
+        let start = open_pos + ARGUMENT_OPEN.len();
+        let rest = &body[start..];
+        let attrs_start = rest.len() - rest.trim_start_matches(py_space).len();
+        if attrs_start == 0 {
+            return true;
+        }
+        let Some(sep) = rest[attrs_start..].find(SEP).map(|i| attrs_start + i) else {
+            return true;
+        };
+        if rest[attrs_start..sep].contains(ARGUMENT_OPEN) {
+            return true;
+        }
+        let val = &rest[sep + SEP.len()..];
+        let Some(end) = val.find(ARGUMENT_CLOSE) else {
+            return true;
+        };
+        if val[..end].contains(ARGUMENT_OPEN) {
+            return true;
+        }
+        pos = start + sep + SEP.len() + end + ARGUMENT_CLOSE.len();
+    }
+    false
 }
 
 /// `_parse_calls`: `(name, arguments JSON)` of each complete call with a tool name.
 fn parse_calls(section: &str) -> Vec<(String, String)> {
     blocks(section, CALL_OPEN, CALL_CLOSE)
         .into_iter()
+        .filter(|(_, body)| !has_unclosed_argument(body))
         .filter_map(|(attrs, body)| decode_call(attrs, body))
         .collect()
 }

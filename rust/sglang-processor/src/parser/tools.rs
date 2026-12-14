@@ -233,6 +233,14 @@ where
         let mut called = HashSet::new();
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
+            let caller_stop = item
+                .comment
+                .as_deref()
+                .is_some_and(|c| c.iter().any(|s| s == "caller_stop"));
+            if caller_stop {
+                item.comment = None;
+            }
+            let mut parse_error = false;
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
                 let detector = detectors
                     .entry(choice.index)
@@ -262,32 +270,71 @@ where
                     });
                     choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                let has_incomplete = !detector.incomplete_tool_call_indices().is_empty();
+                if choice.finish_reason == Some(FinishReason::Stop) && has_incomplete {
+                    if !caller_stop {
+                        choice.finish_reason = None;
+                        parse_error = true;
+                    }
+                } else if choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }
-            yield item;
+            if !parse_error
+                || item.data.as_ref().is_some_and(|chunk| {
+                    chunk.choices.iter().any(|c| {
+                        c.delta.content.is_some()
+                            || c.delta.reasoning_content.is_some()
+                            || c.delta.tool_calls.is_some()
+                    })
+                })
+            {
+                yield item;
+            }
+            if parse_error {
+                yield Annotated {
+                    data: None,
+                    id: None,
+                    event: None,
+                    comment: None,
+                    error: Some(
+                        serde_json::json!({
+                            "error": {
+                                "object": "error",
+                                "message": "Model stopped naturally with incomplete or invalid tool call arguments.",
+                                "type": "tool_call_parse_error",
+                                "param": null,
+                                "code": "tool_call_parse_error",
+                            }
+                        })
+                        .to_string(),
+                    ),
+                };
+            }
         }
     })
 }
 
-/// Parse a whole output's tool calls into `(calls, normal_text)`: SGLang's
-/// port for the names `models/` lists, else Dynamo's.
+/// Parse a whole output's tool calls into `(calls, normal_text, incomplete_indices)`:
+/// SGLang's port for the names `models/` lists, else Dynamo's.
 pub async fn parse_tool_calls(
     parser: &str,
     text: &str,
     tools: Option<&[ToolDefinition]>,
-) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
+) -> Result<(Vec<ToolCallResponse>, Option<String>, Vec<usize>), String> {
     let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
         let parser = dynamo_tool_parser_name(parser);
-        return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
+        let (calls, normal) = try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        return Ok((calls, normal, Vec::new()));
     };
     if !detector.has_tool_call(text) {
-        return Ok((Vec::new(), Some(text.to_owned())));
+        return Ok((Vec::new(), Some(text.to_owned()), Vec::new()));
     }
-    let (normal, calls) = detector.parse_non_stream(text);
+    let ((normal, calls), incomplete) = detector.parse_non_stream_with_incomplete(text);
     let calls = calls.into_iter().map(|call| ToolCallResponse {
         id: tool_call_id(),
         tp: ToolCallType::Function,
@@ -296,7 +343,7 @@ pub async fn parse_tool_calls(
             arguments: call.parameters,
         },
     });
-    Ok((calls.collect(), Some(normal)))
+    Ok((calls.collect(), Some(normal), incomplete))
 }
 
 pub(super) fn tool_call_delta(call: ChatCompletionMessageToolCallChunk) -> ChatToolCallDelta {

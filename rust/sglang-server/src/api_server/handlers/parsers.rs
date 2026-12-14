@@ -47,7 +47,7 @@ pub(crate) async fn parse_function_call(
             strict: None,
         })
         .collect();
-    let (calls, normal) = parse_tool_calls(parser, text, Some(&definitions))
+    let (calls, normal, _) = parse_tool_calls(parser, text, Some(&definitions))
         .await
         .map_err(CoreError::InvalidArgument)?;
     let calls = calls

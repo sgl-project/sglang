@@ -9,7 +9,7 @@ pub mod stream;
 
 use serde_json::{json, Value};
 
-use crate::protocol::scrub_message;
+use crate::protocol::{is_tool_call_parse_error, scrub_message, tool_call_parse_error_message};
 
 pub use request::{to_chat, Converted, EchoContext};
 
@@ -92,11 +92,19 @@ pub fn wrap_error_body(body: &[u8], status: u16) -> Vec<u8> {
         .and_then(|v| v.pointer("/error/type"))
         .and_then(Value::as_str)
         .filter(|_| status < 500);
+    let err_obj = v
+        .as_ref()
+        .and_then(|v| v.get("error").filter(|e| e.is_object()).or(Some(v)));
+    let safe_message = if err_obj.is_some_and(is_tool_call_parse_error) {
+        tool_call_parse_error_message(message.as_deref().unwrap_or(""))
+    } else {
+        scrub_message(message.as_deref().unwrap_or(""), status)
+    };
     serde_json::to_vec(&json!({
         "type": "error",
         "error": {
             "type": upstream_type.unwrap_or(error_type(status)),
-            "message": scrub_message(message.as_deref().unwrap_or(""), status),
+            "message": safe_message,
         },
     }))
     .expect("serialize error")
@@ -195,5 +203,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(v["error"]["message"], "Internal server error");
+        let v: Value = serde_json::from_slice(&wrap_error_body(
+            br#"{"object":"error","message":"incomplete call","type":"tool_call_parse_error","code":"tool_call_parse_error"}"#,
+            500,
+        ))
+        .unwrap();
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(
+            v["error"]["message"],
+            "tool_call_parse_error: incomplete call"
+        );
     }
 }

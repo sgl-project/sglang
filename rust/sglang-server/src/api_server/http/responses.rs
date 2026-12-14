@@ -29,6 +29,7 @@ use tower::ServiceExt;
 
 use super::app::AppState;
 use crate::api_server::http::auth::DeclaredRoute;
+use crate::api_server::http::openai::TOOL_CALL_PARSE_ERROR_CODE;
 use crate::api_server::responses::{Responses, ResponsesFailure};
 
 /// The store-backed routes, mounted with the state router.
@@ -52,6 +53,23 @@ fn failure(failure: &ResponsesFailure) -> Response {
     (failure.status, Json(failure.envelope())).into_response()
 }
 
+fn tool_call_parse_error_message(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let err = value
+        .get("error")
+        .filter(|v| v.is_object())
+        .unwrap_or(&value);
+    let is_parse_error = err.get("code").and_then(Value::as_str)
+        == Some(TOOL_CALL_PARSE_ERROR_CODE)
+        || err.get("type").and_then(Value::as_str) == Some(TOOL_CALL_PARSE_ERROR_CODE);
+    is_parse_error.then(|| {
+        err.get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Model stopped naturally with incomplete or invalid tool call arguments.")
+            .to_owned()
+    })
+}
+
 /// The chat route's refusal, `{"error": {"message", "code", ...}}`, as a
 /// Responses failure: Python answers every failure of the chat phase as
 /// a 400 with the message.
@@ -60,11 +78,17 @@ fn chat_failure(status: StatusCode, body: &[u8]) -> ResponsesFailure {
         .ok()
         .and_then(|value| value["error"]["message"].as_str().map(str::to_owned))
         .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+    let is_server_error = status.is_server_error();
     ResponsesFailure {
-        status: if status == StatusCode::NOT_FOUND || status.is_server_error() {
+        status: if status == StatusCode::NOT_FOUND || is_server_error {
             status
         } else {
             StatusCode::BAD_REQUEST
+        },
+        kind: if is_server_error {
+            "server_error"
+        } else {
+            "invalid_request_error"
         },
         ..ResponsesFailure::invalid(message)
     }
@@ -136,6 +160,11 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap_or_else(|_| Bytes::new());
+        if status == StatusCode::INTERNAL_SERVER_ERROR
+            && let Some(message) = tool_call_parse_error_message(&body)
+        {
+            return Json(plan.shape_failed(TOOL_CALL_PARSE_ERROR_CODE, &message)).into_response();
+        }
         return failure(&chat_failure(status, &body));
     }
     if !is_sse {

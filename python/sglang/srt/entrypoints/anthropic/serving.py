@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import uuid
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 
@@ -64,6 +63,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.function_call.core_types import loads_strict_json
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -96,13 +96,6 @@ ERROR_TYPE_MAP = {
 }
 
 
-def _parse_finite_float(raw: str) -> float:
-    value = float(raw)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON number")
-    return value
-
-
 def _parse_anthropic_tool_input(
     tool_name: str, raw_args: Optional[str]
 ) -> dict[str, Any]:
@@ -115,11 +108,7 @@ def _parse_anthropic_tool_input(
         return {}
     arg_len = len(raw_args) if isinstance(raw_args, str) else 0
     try:
-        parsed = json.loads(
-            raw_args,
-            parse_float=_parse_finite_float,
-            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
-        )
+        parsed = loads_strict_json(raw_args)
     except (ValueError, TypeError) as exc:
         reason = (
             exc.msg if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
@@ -1263,7 +1252,8 @@ class AnthropicServing:
         final_usage: Optional[AnthropicUsage] = None
         message_started = False
         had_content_delta = False
-        tool_use_partial_json: list[tuple[str, list[str]]] = []
+        open_tool_use: Optional[tuple[str, list[str]]] = None
+        tool_use_parse_error: Optional[ToolCallParseError] = None
         message_id = f"msg_{uuid.uuid4().hex}"
         model = anthropic_request.model
 
@@ -1291,10 +1281,20 @@ class AnthropicServing:
         def _close_content_block_events() -> list[AnthropicStreamEvent]:
             nonlocal content_block_index, content_block_open
             nonlocal content_block_type, captured_thinking_signature
+            nonlocal open_tool_use, tool_use_parse_error
 
             events: list[AnthropicStreamEvent] = []
             if not content_block_open:
                 return events
+
+            if content_block_type == "tool_use" and open_tool_use is not None:
+                tool_name, parts = open_tool_use
+                open_tool_use = None
+                if tool_use_parse_error is None:
+                    try:
+                        _parse_anthropic_tool_input(tool_name, "".join(parts))
+                    except ToolCallParseError as e:
+                        tool_use_parse_error = e
 
             # Only emit signature_delta when a real signature is available.
             # Anthropic's spec treats absence as "unsigned thinking"; an
@@ -1396,7 +1396,10 @@ class AnthropicServing:
                 return None
             err = payload.get("error")
             if not isinstance(err, dict):
-                return None
+                if payload.get("object") == "error":
+                    err = payload
+                else:
+                    return None
             upstream_message = err.get("message") or "Upstream error"
             code = err.get("code")
             error_type = (
@@ -1404,7 +1407,18 @@ class AnthropicServing:
                 if isinstance(code, int)
                 else "api_error"
             )
-            return error_type, str(upstream_message)
+            message = str(upstream_message)
+            is_tool_parse_error = (
+                code == TOOL_CALL_PARSE_ERROR_CODE
+                or err.get("type") == TOOL_CALL_PARSE_ERROR_CODE
+            )
+            if is_tool_parse_error:
+                if not message.startswith(f"{TOOL_CALL_PARSE_ERROR_CODE}:"):
+                    message = f"{TOOL_CALL_PARSE_ERROR_CODE}: {message}"
+                return "api_error", message
+            if isinstance(code, int) and code >= 500:
+                return error_type, "Internal server error"
+            return error_type, message
 
         # Pre-first-chunk errors from the OpenAI generator (e.g. tokenization
         # failure that raises ValueError before any chunk is yielded) would
@@ -1476,19 +1490,17 @@ class AnthropicServing:
 
                 # Reject incomplete or non-object tool_use JSON unless
                 # generation stopped due to max_tokens ("length").
-                if finish_reason != "length":
-                    try:
-                        for tool_name, parts in tool_use_partial_json:
-                            _parse_anthropic_tool_input(tool_name, "".join(parts))
-                    except ToolCallParseError as e:
-                        logger.warning(
-                            "Stream ended with invalid tool_use JSON (finish_reason=%r): %s",
-                            finish_reason,
-                            e,
-                        )
-                        for frame in _flush_on_error("api_error", str(e)):
-                            yield frame
-                        return
+                if finish_reason != "length" and tool_use_parse_error is not None:
+                    logger.warning(
+                        "Stream ended with invalid tool_use JSON (finish_reason=%r): %s",
+                        finish_reason,
+                        tool_use_parse_error,
+                    )
+                    for frame in _flush_on_error(
+                        "api_error", str(tool_use_parse_error)
+                    ):
+                        yield frame
+                    return
 
                 # Emit message_delta with stop_reason and usage
                 effective_finish = finish_reason or "stop"
@@ -1631,11 +1643,9 @@ class AnthropicServing:
                         # input_json_delta; the tool_use start block itself is
                         # still meaningful content because it carries id/name.
                         had_content_delta = True
-                        tool_use_partial_json.append(
-                            (
-                                tc_func.name,
-                                [tc_func.arguments] if tc_func.arguments else [],
-                            )
+                        open_tool_use = (
+                            tc_func.name,
+                            [tc_func.arguments] if tc_func.arguments else [],
                         )
 
                         if tc_func.arguments:
@@ -1658,8 +1668,8 @@ class AnthropicServing:
                                 (tc_func.arguments or "")[:100],
                             )
                             continue
-                        if tool_use_partial_json:
-                            tool_use_partial_json[-1][1].append(tc_func.arguments)
+                        if open_tool_use is not None:
+                            open_tool_use[1].append(tc_func.arguments)
                         yield _emit(
                             ContentBlockDeltaEvent(
                                 index=content_block_index,
@@ -1807,7 +1817,11 @@ class AnthropicServing:
                     upstream_message = payload["message"]
 
         if is_tool_parse_error and upstream_message:
-            message = f"{TOOL_CALL_PARSE_ERROR_CODE}: {upstream_message}"
+            message = (
+                upstream_message
+                if upstream_message.startswith(TOOL_CALL_PARSE_ERROR_CODE)
+                else f"{TOOL_CALL_PARSE_ERROR_CODE}: {upstream_message}"
+            )
         else:
             message = _scrub_error_message(upstream_message or "", status_code)
         return self._error_response(

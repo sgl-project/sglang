@@ -23,11 +23,11 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, served_chat_model,
-    starts_in_reasoning, unary_chat_response,
+    CallerStops, OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt,
+    served_chat_model, starts_in_reasoning, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
-use super::http::openai::{ChatFormatter, unix_seconds_u32};
+use super::http::openai::{ChatFormatter, TOOL_CALL_PARSE_ERROR_CODE, unix_seconds_u32};
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, RenderedChat};
@@ -143,7 +143,7 @@ pub(crate) fn response_id() -> String {
 }
 
 /// What the request echoes back on every response and lifecycle event.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Echo {
     id: String,
     created_at: i64,
@@ -815,6 +815,7 @@ struct Submitted {
     call: CoreCall,
     plan: Plan,
     parsing: OutputParsing,
+    caller_stops: CallerStops,
 }
 
 /// The chat request's own fields, for the typed request; the body also
@@ -1194,6 +1195,7 @@ impl Responses<'_> {
         }
         .normalize(1, 1)
         .map_err(|error| ResponsesFailure::invalid(error.to_string()))?;
+        let caller_stops = CallerStops::from_sampling(&sampling);
         let native = GenerateRequest {
             rid: Rid::from_client(&plan.echo.id),
             chat_prompt: Some(Box::new(rendered)),
@@ -1236,6 +1238,7 @@ impl Responses<'_> {
                 tool_parser: parser,
                 tools,
             },
+            caller_stops,
         })
     }
 
@@ -1248,7 +1251,7 @@ impl Responses<'_> {
             call,
             plan,
             parsing,
-            ..
+            caller_stops,
         } = self.submit(request, false).await?;
         let chat = unary_chat_response(
             vec![(0, call)],
@@ -1261,11 +1264,17 @@ impl Responses<'_> {
             plan.echo.parallel_tool_calls,
             None,
             true,
+            &caller_stops,
         )
-        .await
-        // Python answers every generation failure here as a 400.
-        .map_err(|err| ResponsesFailure::invalid(err.message))?;
-        Ok(plan.shape_unary(chat))
+        .await;
+        match chat {
+            Ok(chat) => Ok(plan.shape_unary(chat)),
+            Err(err) if err.code == Some(TOOL_CALL_PARSE_ERROR_CODE) => {
+                Ok(plan.shape_failed(TOOL_CALL_PARSE_ERROR_CODE, &err.message))
+            }
+            // Python answers ordinary generation failures here as a 400.
+            Err(err) => Err(ResponsesFailure::invalid(err.message)),
+        }
     }
 }
 
@@ -1278,6 +1287,16 @@ impl Plan {
             &self.custom_tools,
             self.reasoning_summary,
             self.encrypted_reasoning,
+        )
+    }
+
+    /// A failed Responses object (e.g. natural-stop `tool_call_parse_error`).
+    pub(crate) fn shape_failed(&self, code: &str, message: &str) -> Value {
+        self.echo.response(
+            Vec::new(),
+            "failed",
+            None,
+            Some(json!({"code": code, "message": message})),
         )
     }
 
@@ -1372,6 +1391,10 @@ fn decode_custom_tool_input(arguments: &str) -> String {
         }
         _ => arguments.to_owned(),
     }
+}
+
+fn complete_function_arguments(raw: &str) -> bool {
+    raw.trim().is_empty() || serde_json::from_str::<Value>(raw).is_ok_and(|value| value.is_object())
 }
 
 fn tool_call_item(
@@ -1476,13 +1499,18 @@ fn shape_unary(
         }
         for call in calls {
             let custom = custom_tools.contains(&call.function.name);
+            let item_status = if custom || complete_function_arguments(&call.function.arguments) {
+                "completed"
+            } else {
+                "incomplete"
+            };
             output.push(tool_call_item(
                 &new_item_id(if custom { "ctc" } else { "fc" }),
                 &new_call_id(),
                 &call.function.name,
                 &call.function.arguments,
                 custom,
-                "completed",
+                item_status,
             ));
         }
     }
@@ -1547,6 +1575,7 @@ struct StreamState {
     done: Vec<Value>,
     finish_reason: Option<Value>,
     usage: Option<Value>,
+    pending_error: Option<Value>,
 }
 
 impl StreamState {
@@ -1656,7 +1685,12 @@ impl StreamState {
                         "item_id": id, "output_index": index, "arguments": arguments, "name": name
                     })));
                 }
-                let item = tool_call_item(&id, &call_id, &name, &arguments, custom, "completed");
+                let item_status = if custom || complete_function_arguments(&arguments) {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+                let item = tool_call_item(&id, &call_id, &name, &arguments, custom, item_status);
                 events.push(self.event(
                     "response.output_item.done",
                     json!({"output_index": index, "item": item}),
@@ -1888,18 +1922,17 @@ impl StreamState {
 
     fn finish(&mut self) -> Vec<ResponsesEvent> {
         let mut events = self.close_open();
+        let output = std::mem::take(&mut self.done);
+        let usage = self.usage.take();
+        if let Some(error) = self.pending_error.take() {
+            events.push(self.lifecycle("response.failed", "failed", output, usage, Some(error)));
+            return events;
+        }
         let status = status_from_finish_reason(self.finish_reason.as_ref());
         let error =
             (status == "failed").then(|| error_from_finish_reason(self.finish_reason.as_ref()));
-        let output = std::mem::take(&mut self.done);
-        let usage = self.usage.take();
         events.push(self.lifecycle(&format!("response.{status}"), status, output, usage, error));
         events
-    }
-
-    fn fail(&mut self, message: String) -> ResponsesEvent {
-        let error = json!({"code": "server_error", "message": message});
-        self.lifecycle("response.failed", "failed", Vec::new(), None, Some(error))
     }
 }
 
@@ -1923,6 +1956,7 @@ fn responses_events(
             done: Vec::new(),
             finish_reason: None,
             usage: None,
+            pending_error: None,
         };
         yield state.lifecycle("response.created", "in_progress", Vec::new(), None, None);
         yield state.lifecycle("response.in_progress", "in_progress", Vec::new(), None, None);
@@ -1942,12 +1976,16 @@ fn responses_events(
                 }
                 Err(_) => {
                     let payload: Value = serde_json::from_str(&frame).unwrap_or_default();
+                    let code = payload["error"]["code"]
+                        .as_str()
+                        .or_else(|| payload["error"]["type"].as_str())
+                        .filter(|c| *c == TOOL_CALL_PARSE_ERROR_CODE)
+                        .unwrap_or("server_error");
                     let message = payload["error"]["message"]
                         .as_str()
                         .unwrap_or("Stream processing error")
                         .to_owned();
-                    yield state.fail(message);
-                    return;
+                    state.pending_error = Some(json!({"code": code, "message": message}));
                 }
             }
         }
@@ -2116,5 +2154,31 @@ mod tests {
         assert!(encoded.starts_with(ENCRYPTED_REASONING_PREFIX));
         assert_eq!(decode_reasoning_state(&encoded).as_deref(), Some("why not"));
         assert_eq!(decode_reasoning_state("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn tool_call_parse_error_and_incomplete_arguments_surface_in_responses() {
+        assert!(!complete_function_arguments("{\"x\":") && complete_function_arguments(""));
+        let frames = vec![
+            json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\":"}}]}, "finish_reason": null}]}).to_string(),
+            json!({"error": {"object": "error", "message": "cut", "type": "tool_call_parse_error", "code": "tool_call_parse_error"}}).to_string(),
+            json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}).to_string(),
+            "[DONE]".into(),
+        ];
+        let events: Vec<ResponsesEvent> = responses_events(
+            futures::stream::iter(frames),
+            Echo::default(),
+            HashSet::new(),
+            false,
+            false,
+        )
+        .collect()
+        .await;
+        let (kind, p) = events.last().unwrap();
+        assert_eq!(kind, "response.failed");
+        assert_eq!(p["response"]["error"]["code"], "tool_call_parse_error");
+        assert_eq!(p["response"]["output"][0]["status"], "incomplete");
+        assert_eq!(p["response"]["usage"]["output_tokens"], 2);
     }
 }

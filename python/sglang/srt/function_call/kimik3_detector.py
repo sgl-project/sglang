@@ -51,6 +51,20 @@ def _parse_attrs(attrs: str) -> dict:
     return {m["k"]: _unescape_attr(m["v"]) for m in _ATTR_RE.finditer(attrs)}
 
 
+def _has_unclosed_argument(body: str) -> bool:
+    """Whether ``body`` contains an ``<|open|>argument`` without a matching close."""
+    last_end = 0
+    for arg in _ARG_RE.finditer(body):
+        if (
+            "<|open|>argument" in body[last_end : arg.start()]
+            or "<|open|>argument" in arg["attrs"]
+            or "<|open|>argument" in arg["val"]
+        ):
+            return True
+        last_end = arg.end()
+    return "<|open|>argument" in body[last_end:]
+
+
 class KimiK3Detector(BaseFormatDetector):
     """Detector for the Kimi K3 XTML tool-call format.
 
@@ -78,6 +92,7 @@ class KimiK3Detector(BaseFormatDetector):
         self._sent_normal_idx = 0
         self._tool_pos = None
         self._in_call = False
+        self._call_malformed = False
         self._argument_type = None
         self._argument_value = ""
         self._argument_count = 0
@@ -146,26 +161,24 @@ class KimiK3Detector(BaseFormatDetector):
             "arguments": json.dumps(arguments, ensure_ascii=False),
         }
 
-    def _parse_calls(self, section: str) -> List[dict]:
-        return [
-            call
-            for m in _CALL_RE.finditer(section)
-            if (call := self._decode_call(m["attrs"], m["body"])) is not None
-        ]
-
     def _scan_section(
         self, text: str, open_idx: int
-    ) -> tuple[list[ToolCallItem], bool]:
+    ) -> tuple[list[ToolCallItem], set[int]]:
         section_start = open_idx + len(self.bot_token)
         close_idx = text.find(self.eot_token, section_start)
         section = (
             text[section_start:] if close_idx == -1 else text[section_start:close_idx]
         )
         calls: list[ToolCallItem] = []
+        dropped = 0
         last_end = 0
         for m in _CALL_RE.finditer(section):
             last_end = m.end()
-            decoded = self._decode_call(m["attrs"], m["body"])
+            body = m["body"]
+            if _has_unclosed_argument(body):
+                dropped += 1
+                continue
+            decoded = self._decode_call(m["attrs"], body)
             if decoded is not None:
                 calls.append(
                     ToolCallItem(
@@ -174,13 +187,15 @@ class KimiK3Detector(BaseFormatDetector):
                         parameters=decoded["arguments"],
                     )
                 )
+        incomplete = set(range(len(calls), len(calls) + dropped))
         trailing = section[last_end:]
-        has_incomplete = (
+        if (
             "<|open|>" in trailing
             or partial_suffix_len(trailing.rstrip(), [CALL_OPEN]) > 2
-            or (close_idx == -1 and not calls)
-        )
-        return calls, has_incomplete
+            or (close_idx == -1 and not calls and dropped == 0)
+        ):
+            incomplete.add(len(calls) + dropped)
+        return calls, incomplete
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         self.incomplete_tool_call_indices.clear()
@@ -192,9 +207,8 @@ class KimiK3Detector(BaseFormatDetector):
         # the client.
         before = strip_response_wrappers(text[:open_idx])
         try:
-            calls, has_incomplete = self._scan_section(text, open_idx)
-            if has_incomplete:
-                self.incomplete_tool_call_indices.add(len(calls))
+            calls, incomplete = self._scan_section(text, open_idx)
+            self.incomplete_tool_call_indices.update(incomplete)
             return StreamingParseResult(normal_text=before, calls=calls)
         except Exception as e:
             logger.error("Error in Kimi K3 detect_and_parse: %s", e, exc_info=True)
@@ -226,6 +240,7 @@ class KimiK3Detector(BaseFormatDetector):
             self._sent_normal_idx = 0
             self._tool_pos = None
             self._in_call = False
+            self._call_malformed = False
             self._argument_type = None
             self._argument_value = ""
             self._argument_count = 0
@@ -239,7 +254,7 @@ class KimiK3Detector(BaseFormatDetector):
         call_close = "<|close|>call<|sep|>"
 
         def emit(fragment: str, source: str, name: str | None = None):
-            if fragment or name:
+            if not self._call_malformed and (fragment or name):
                 self.streamed_args_for_tool[self.current_tool_id] += fragment
                 calls.append(
                     ToolCallItem(
@@ -254,13 +269,23 @@ class KimiK3Detector(BaseFormatDetector):
             remaining = self._buffer[self._tool_pos :]
             if self._argument_type is not None:
                 end = remaining.find(argument_close)
+                call_end = remaining.find(call_close)
+                if call_end >= 0 and (end < 0 or call_end < end):
+                    self._argument_type, self._argument_value = None, ""
+                    self._in_call = self._call_malformed = False
+                    self._tool_pos += call_end + len(call_close)
+                    continue
                 count = (
                     end
                     if end >= 0
                     else len(remaining)
-                    - partial_suffix_len(remaining, [argument_close])
+                    - partial_suffix_len(
+                        remaining, [argument_close, "<|open|>argument", call_close]
+                    )
                 )
                 value = remaining[:count]
+                if "<|open|>argument" in value:
+                    self._call_malformed = True
                 self._tool_pos += count
                 if self._argument_type == "string":
                     emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
@@ -290,11 +315,12 @@ class KimiK3Detector(BaseFormatDetector):
             remaining = stripped
             if self._in_call and remaining.startswith(call_close):
                 emit("}", call_close)
-                self.prev_tool_call_arr[self.current_tool_id]["arguments"] = json.loads(
-                    self.streamed_args_for_tool[self.current_tool_id]
-                )
-                self.incomplete_tool_call_indices.discard(self.current_tool_id)
-                self._in_call = False
+                if not self._call_malformed:
+                    self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
+                        json.loads(self.streamed_args_for_tool[self.current_tool_id])
+                    )
+                    self.incomplete_tool_call_indices.discard(self.current_tool_id)
+                self._in_call = self._call_malformed = False
                 self._tool_pos += len(call_close)
                 continue
 
@@ -306,6 +332,10 @@ class KimiK3Detector(BaseFormatDetector):
             )
             if header is None:
                 break  # Incomplete header, tools close, or malformed XTML.
+            if self._in_call and call_close in header["attrs"]:
+                self._in_call = self._call_malformed = False
+                self._tool_pos += remaining.find(call_close) + len(call_close)
+                continue
             attrs = _parse_attrs(header["attrs"])
             if not self._in_call:
                 name = attrs.get("tool", "")
@@ -322,8 +352,11 @@ class KimiK3Detector(BaseFormatDetector):
                 self.incomplete_tool_call_indices.add(self.current_tool_id)
                 self._argument_count = 0
                 self._in_call = True
+                self._call_malformed = False
                 emit("{", header[0], name=name)
             else:
+                if "<|open|>argument" in header["attrs"]:
+                    self._call_malformed = True
                 prefix = ", " if self._argument_count else ""
                 prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
                 self._argument_type = attrs.get("type", "string")
@@ -335,17 +368,23 @@ class KimiK3Detector(BaseFormatDetector):
         return calls
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        open_idx = self._buffer.find(self.bot_token)
-        if open_idx != -1:
-            calls, has_incomplete = self._scan_section(self._buffer, open_idx)
-            if has_incomplete and not self.incomplete_tool_call_indices:
-                self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
-            if not calls:
-                section = self._buffer[open_idx + len(self.bot_token) :]
+        if self._tool_pos is not None:
+            if not self.incomplete_tool_call_indices:
+                rest = self._buffer[self._tool_pos :]
+                close_idx = rest.find(self.eot_token)
+                trailing = rest if close_idx == -1 else rest[:close_idx]
+                if (
+                    "<|open|>" in trailing
+                    or partial_suffix_len(trailing.rstrip(), [CALL_OPEN]) > 2
+                    or (close_idx == -1 and self.current_tool_id < 0)
+                ):
+                    self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
+            has_complete_call = self.current_tool_id >= (1 if self._in_call else 0)
+            if not has_complete_call:
                 logger.warning(
                     "Kimi K3 tools section ended with no complete tool call; "
                     "dropping %d buffered chars",
-                    len(section),
+                    len(self._buffer) - self._tool_pos,
                 )
             return StreamingParseResult()
         pending = self._emit_normal_text(limit=len(self._buffer))

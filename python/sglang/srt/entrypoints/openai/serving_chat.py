@@ -102,7 +102,10 @@ from sglang.srt.entrypoints.openai.utils import (
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.function_call.function_call_parser import (
+    FunctionCallParser,
+    is_natural_stop,
+)
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
@@ -194,6 +197,20 @@ def _incomplete_tool_call_indices(parser) -> set[int]:
     detector = getattr(parser, "detector", parser)
     indices = getattr(detector, "incomplete_tool_call_indices", None)
     return set(indices) if isinstance(indices, (set, frozenset)) else set()
+
+
+def _detector_parse_error(parser):
+    detector = getattr(parser, "detector", parser)
+    err = getattr(detector, "parse_error", None)
+    return err if isinstance(err, ToolCallParseError) else None
+
+
+def _tool_call_parse_error_code(error: ToolCallParseError) -> Optional[str]:
+    return (
+        error.error_type
+        if error.error_type == chat_encoding_adapters.TOOL_CALL_PARSE_ERROR_CODE
+        else None
+    )
 
 
 def normalize_tool_content(role: str, content):
@@ -3098,20 +3115,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason_type = finish_reason_data["type"]
                 parser = parser_dict.get(idx)
                 incomplete_indices = _incomplete_tool_call_indices(parser)
-                has_detector_parse_error = (
-                    getattr(getattr(parser, "detector", None), "parse_error", None)
-                    is not None
-                )
+                has_detector_parse_error = _detector_parse_error(parser) is not None
 
-                # On natural stop with an unclosed/invalid tool call, route the
-                # parse failure through the wire policy: wires with
-                # `errors_end_choices` (Kimi K3) terminate the failed choice
-                # with `wire.finish_reason("abort")` (`server_interrupted`) and
-                # its choice usage; ordinary OpenAI wire emits a typed
-                # `tool_call_parse_error` SSE frame instead of silently closing
-                # with finish_reason="stop" or "tool_calls".
+                # Natural stop with an incomplete call routes through wire policy
+                # (K3 ends the choice with server_interrupted; OpenAI emits an error frame).
                 if (
-                    finish_reason_type == "stop"
+                    is_natural_stop(
+                        finish_reason_data,
+                        stop_token_ids=request.stop_token_ids,
+                        stop_strings=request.stop or (),
+                    )
                     and incomplete_indices
                     and not has_detector_parse_error
                 ):
@@ -3545,7 +3558,10 @@ class OpenAIServingChat(OpenAIServingBase):
             elif isinstance(e, ToolCallParseError):
                 logger.warning("Request %s: %s", adapted_request.rid, e)
                 error = self.create_streaming_error_response(
-                    str(e), err_type=e.error_type, status_code=500, code=e.error_type
+                    str(e),
+                    err_type=e.error_type,
+                    status_code=500,
+                    code=_tool_call_parse_error_code(e),
                 )
                 yield f"data: {error}\n\n"
             else:
@@ -3716,7 +3732,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         str(e),
                         err_type=e.error_type,
                         status_code=500,
-                        code=e.error_type,
+                        code=_tool_call_parse_error_code(e),
                     )
             elif self.reasoning_parser and request.separate_reasoning:
                 force_reasoning = (
@@ -3772,6 +3788,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             request._response_parser_grammar_start,
                         ),
                         stop_token_ids=request.stop_token_ids,
+                        stop_strings=request.stop or (),
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -3779,7 +3796,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         str(e),
                         err_type=e.error_type,
                         status_code=500,
-                        code=e.error_type,
+                        code=_tool_call_parse_error_code(e),
                     )
 
             if inline_reasoning_prefix:
@@ -4001,6 +4018,7 @@ class OpenAIServingChat(OpenAIServingBase):
         response_parser_prefix: str = "",
         constrained: bool = False,
         stop_token_ids: Sequence[int] | None = None,
+        stop_strings: str | Sequence[str] | None = None,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -4023,10 +4041,17 @@ class OpenAIServingChat(OpenAIServingBase):
             if should_try_parser and parser.has_tool_call(text):
                 try:
                     text, call_info_list = parser.parse_non_stream(
-                        text, preserve_incomplete=(finish_reason["type"] == "stop")
+                        text,
+                        preserve_incomplete=is_natural_stop(
+                            finish_reason,
+                            stop_token_ids=stop_token_ids,
+                            stop_strings=stop_strings,
+                        ),
                     )
                     parser.raise_for_unparsed_call(
-                        finish_reason, stop_token_ids=stop_token_ids
+                        finish_reason,
+                        stop_token_ids=stop_token_ids,
+                        stop_strings=stop_strings,
                     )
                 except ToolCallParseError:
                     raise
@@ -4037,8 +4062,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 incomplete_indices = _incomplete_tool_call_indices(parser)
                 if (
                     incomplete_indices
-                    and finish_reason["type"] == "stop"
-                    and getattr(parser.detector, "parse_error", None) is None
+                    and is_natural_stop(
+                        finish_reason,
+                        stop_token_ids=stop_token_ids,
+                        stop_strings=stop_strings,
+                    )
+                    and _detector_parse_error(parser) is None
                 ):
                     raise chat_encoding_adapters.ToolCallParseError(
                         "Model stopped naturally with incomplete or invalid tool "
@@ -4063,8 +4092,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_id = self._process_tool_call_id(
                         call_info, history_tool_calls_cnt
                     )
-                    # Call ordinal, as in the streaming deltas;
-                    # tool_index is the tool's position in the request.
+                    # Call ordinal, as in the streaming deltas (for most
+                    # detectors tool_index is the tool's request position; for
+                    # Kimi K3 it is already the output call ordinal).
                     tool_calls.append(
                         ToolCall(
                             id=tool_id,
@@ -4075,7 +4105,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             ),
                         )
                     )
-                if finish_reason["type"] == "stop":
+                if finish_reason["type"] == "stop" and not incomplete_indices:
                     finish_reason["type"] = "tool_calls"
                     finish_reason["matched"] = None
                 return ToolCallProcessingResult(tool_calls, text, finish_reason)
@@ -4570,6 +4600,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finished=flush,
                 finish_reason=finish_reason,
                 stop_token_ids=stop_token_ids,
+                stop_strings=request.stop or (),
             )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)

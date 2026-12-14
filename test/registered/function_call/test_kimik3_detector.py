@@ -217,61 +217,49 @@ def test_nameless_call_is_skipped_like_non_streaming():
 
 
 def test_detect_and_parse_tracks_incomplete_tool_calls() -> None:
-    detector = KimiK3Detector()
-    tools = [_make_tool("write_note")]
-
-    truncated = (
+    d, tools = KimiK3Detector(), [_make_tool("write_note"), _make_tool("ping")]
+    ok = _call_block("write_note", 1, {"text": ("string", "ok")})
+    ping = _call_block("ping", 1, {})
+    arg_open = '<|open|>call tool="write_note" index="1"<|sep|><|open|>argument key="text" type="string"<|sep|>a'
+    two_open = (
         TOOLS_OPEN
-        + '<|open|>call tool="write_note" index="1"<|sep|>'
-        + '<|open|>argument key="text" type="string"<|sep|>alpha '
-    )
-    result = detector.detect_and_parse(truncated, tools)
-    assert result.calls == []
-    assert detector.incomplete_tool_call_indices == {0}
-
-    mixed = (
-        TOOLS_OPEN
-        + _call_block("write_note", 1, {"text": ("string", "ok")})
-        + '<|open|>call tool="write_note" index="2"<|sep|>'
-        + '<|open|>argument key="text" type="string"<|sep|>partial '
-    )
-    mixed_result = detector.detect_and_parse(mixed, tools)
-    assert len(mixed_result.calls) == 1
-    assert detector.incomplete_tool_call_indices == {1}
-
-    complete = (
-        TOOLS_OPEN
-        + _call_block("write_note", 1, {"text": ("string", "ok")})
+        + arg_open
+        + '<|open|>argument key="c" type="string"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|>'
         + TOOLS_CLOSE
     )
-    complete_result = detector.detect_and_parse(complete, tools)
-    assert len(complete_result.calls) == 1
-    assert detector.incomplete_tool_call_indices == set()
+    two_hdr = (
+        TOOLS_OPEN
+        + '<|open|>call tool="write_note" index="1"<|sep|><|open|>argument key="text" type="string" '
+        + '<|open|>argument key="c" type="string"<|sep|>F<|close|>argument<|sep|><|close|>call<|sep|>'
+        + TOOLS_CLOSE
+    )
+    mal_then_ping = TOOLS_OPEN + arg_open + "<|close|>call<|sep|>" + ping + TOOLS_CLOSE
+    for text, n_calls, want in (
+        (TOOLS_OPEN + arg_open, 0, {0}),
+        (TOOLS_OPEN + arg_open + "<|close|>call<|sep|>", 0, {0}),
+        (two_open, 0, {0}),
+        (two_hdr, 0, {0}),
+        (mal_then_ping, 1, {1}),
+        (TOOLS_OPEN + ok + arg_open, 1, {1}),
+        (TOOLS_OPEN + ok + TOOLS_CLOSE, 1, set()),
+        (TOOLS_OPEN + ping + TOOLS_CLOSE, 1, set()),
+    ):
+        res = d.detect_and_parse(text, tools)
+        assert len(res.calls) == n_calls and d.incomplete_tool_call_indices == want
 
-
-@pytest.mark.parametrize("size", [1, 7, 4096])
-@pytest.mark.parametrize(
-    "trailing",
-    ['<|open|>call tool="write_note" index="2"', "<|open|>", "<|open|>ca"],
-)
-def test_complete_first_call_with_truncated_second_header_parity(
-    size: int, trailing: str
-) -> None:
-    """A complete first call followed by a second call header or partial opener
-    must flag index 1 as incomplete in both streaming and unary."""
-    tools = [_make_tool("ping"), _make_tool("write_note")]
-    text = TOOLS_OPEN + _call_block("ping", 1, {}) + trailing
-
-    unary_detector = KimiK3Detector()
-    unary_result = unary_detector.detect_and_parse(text, tools)
-    assert len(unary_result.calls) == 1
-    assert unary_detector.incomplete_tool_call_indices == {1}
-
-    stream_detector = KimiK3Detector()
-    _, streamed_calls = _stream(stream_detector, _chunks(text, size), tools)
-    stream_detector.finish(tools)
-    assert [c.name for c in streamed_calls if c.name] == ["ping"]
-    assert stream_detector.incomplete_tool_call_indices == {1}
+    for text, want_names, want_inc in (
+        (two_open, ["write_note"], {0}),
+        (two_hdr, ["write_note"], {0}),
+        (mal_then_ping, ["write_note", "ping"], {0}),
+        (TOOLS_OPEN + ping + '<|open|>call tool="write_note" index="2"', ["ping"], {1}),
+        (TOOLS_OPEN + ping + "<|open|>", ["ping"], {1}),
+    ):
+        for size in (1, 7, 4096):
+            s = KimiK3Detector()
+            _, calls = _stream(s, _chunks(text, size), tools)
+            s.finish(tools)
+            assert [c.name for c in calls if c.name] == want_names
+            assert s.incomplete_tool_call_indices == want_inc
 
 
 if __name__ == "__main__":

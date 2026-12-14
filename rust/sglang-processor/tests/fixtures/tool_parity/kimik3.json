@@ -899,11 +899,11 @@
         ["", []],
         ["", []],
         ["", []],
-        ["", [[0, "get_weather", "{}"]]],
+        ["", []],
         ["", []],
         ["", []]
       ],
-      "unary": ["", [[0, "get_weather", "{}"]]]
+      "unary": ["", []]
     },
     {
       "chunks": ["<|open|>respo", "nse<|sep|>Par", "tial answer<|", "close|>"],

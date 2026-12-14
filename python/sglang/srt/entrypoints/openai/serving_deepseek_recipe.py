@@ -27,6 +27,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.function_call.function_call_parser import is_natural_stop
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.deepseek_recipe_output import (
     DeepSeekRecipeOutputParser,
@@ -275,7 +276,11 @@ class DeepSeekRecipeChatEncodingAdapter:
             output_ids, finish_reason, keep_matched_stop=request.no_stop_trim
         )
         incomplete = parser.incomplete_tool_call_indices
-        if incomplete and finish_reason.get("type") == "stop":
+        if incomplete and is_natural_stop(
+            finish_reason,
+            stop_token_ids=request.stop_token_ids,
+            stop_strings=request.stop or (),
+        ):
             raise ToolCallParseError(
                 "Model stopped naturally with incomplete or invalid tool call arguments."
             )
@@ -293,7 +298,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             )
             for call in calls
         ]
-        if finish_reason["type"] == "stop":
+        if finish_reason["type"] == "stop" and not incomplete:
             finish_reason = {**finish_reason, "type": "tool_calls", "matched": None}
         return delta.reasoning or None, delta.content, tool_calls, finish_reason
 

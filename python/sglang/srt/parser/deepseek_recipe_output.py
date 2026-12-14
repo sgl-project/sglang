@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import msgspec
 
+from sglang.srt.function_call.core_types import loads_strict_json
 from sglang.srt.parser.deepseek_recipe_renderer import (
     THINK_END_TOKEN,
     THINK_START_TOKEN,
@@ -54,8 +55,8 @@ class RecipeToolCall(msgspec.Struct, frozen=True):
 
 def _is_valid_json_object(raw: str) -> bool:
     try:
-        return isinstance(json.loads(raw), dict)
-    except (json.JSONDecodeError, TypeError):
+        return isinstance(loads_strict_json(raw), dict)
+    except (ValueError, TypeError):
         return False
 
 
@@ -136,7 +137,7 @@ class _OpenToolCallTracker:
                     self.valid = False
                     self.invalid = True
                     self.fragments = None
-                return
+                break
             else:
                 match = _STRUCT_SCAN_RE.search(fragment, pos)
                 if match is None:

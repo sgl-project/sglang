@@ -26,11 +26,14 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling, prepare_chat_prompt,
-    served_chat_model, starts_in_reasoning, unary_chat_response,
+    CallerStops, ChatResponseError, OutputParsing, SamplingDefaults, chat_event_stream,
+    chat_sampling, prepare_chat_prompt, served_chat_model, starts_in_reasoning,
+    unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
-use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
+use super::http::openai::{
+    ChatFormatter, ChatTemplateKwargs, TOOL_CALL_PARSE_ERROR_CODE, unix_seconds_u32,
+};
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, RenderedChat};
@@ -71,6 +74,27 @@ impl AnthropicFailure {
             kind: error_type(status),
             message,
         }
+    }
+
+    pub(crate) fn tool_call_parse_error(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = if message.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
+            message
+        } else {
+            format!("{TOOL_CALL_PARSE_ERROR_CODE}: {message}")
+        };
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "api_error",
+            message,
+        }
+    }
+
+    fn from_chat_error(err: ChatResponseError) -> Self {
+        if err.code == Some(TOOL_CALL_PARSE_ERROR_CODE) {
+            return Self::tool_call_parse_error(err.message);
+        }
+        Self::from_status(err.status, err.message)
     }
 
     fn from_core(error: CoreError) -> Self {
@@ -127,6 +151,7 @@ struct Submitted {
     parsing: OutputParsing,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
     uses_tool_call_structural_tag: bool,
+    caller_stops: CallerStops,
 }
 
 fn is_server_tool(tool: &api::AnthropicTool) -> bool {
@@ -693,6 +718,7 @@ impl Anthropic<'_> {
         let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
         let starts_in_reasoning =
             starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+        let caller_stops = CallerStops::from_sampling(&sampling);
         let native = GenerateRequest {
             rid: Rid::new(),
             chat_prompt: Some(Box::new(rendered)),
@@ -726,6 +752,7 @@ impl Anthropic<'_> {
             },
             tool_choice: chat_request.tool_choice,
             uses_tool_call_structural_tag,
+            caller_stops,
         })
     }
 
@@ -746,10 +773,11 @@ impl Anthropic<'_> {
             true,
             None,
             false,
+            &submitted.caller_stops,
         )
         .await
-        .map_err(|err| AnthropicFailure::from_status(err.status, err.message))?;
-        Ok(convert_response(response))
+        .map_err(AnthropicFailure::from_chat_error)?;
+        convert_response(response)
     }
 
     /// `POST /v1/messages` with `stream`: the Anthropic event sequence over
@@ -775,6 +803,7 @@ impl Anthropic<'_> {
             true,
             None,
             false,
+            submitted.caller_stops,
         );
         Ok(Box::pin(anthropic_events(chunks, model)))
     }
@@ -910,22 +939,35 @@ fn tool_use_block(id: String, name: String, input: String) -> api::AnthropicCont
     }
 }
 
-/// Tool arguments as an object; invalid JSON becomes `{}` with a warning,
-/// as Python does, so a broken call is never mistaken for a real one.
-fn tool_input(name: &str, arguments: &str) -> String {
+/// Parse tool-call arguments into the JSON object Anthropic `tool_use` requires.
+/// Empty/whitespace-only arguments represent a zero-argument call (`{}`).
+fn tool_input(name: &str, arguments: &str) -> Result<String, String> {
+    if arguments.trim().is_empty() {
+        return Ok("{}".into());
+    }
     match serde_json::from_str::<serde_json::Value>(arguments) {
-        Ok(value) if value.is_object() => value.to_string(),
-        _ => {
-            tracing::warn!(tool = %name, "tool emitted invalid JSON arguments; defaulting to empty input");
-            "{}".into()
+        Ok(value) if value.is_object() => Ok(value.to_string()),
+        Ok(_) => {
+            tracing::warn!(tool = %name, "tool emitted non-object JSON arguments");
+            Err(format!(
+                "{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' arguments must be a JSON object"
+            ))
+        }
+        Err(_) => {
+            tracing::warn!(tool = %name, "tool emitted invalid JSON arguments");
+            Err(format!(
+                "{TOOL_CALL_PARSE_ERROR_CODE}: tool '{name}' emitted invalid JSON arguments"
+            ))
         }
     }
 }
 
 /// Python's `_convert_response`.
-fn convert_response(response: CreateChatCompletionResponse) -> api::AnthropicMessagesResponse {
+fn convert_response(
+    response: CreateChatCompletionResponse,
+) -> Result<api::AnthropicMessagesResponse, AnthropicFailure> {
     let Some(choice) = response.choices.into_iter().next() else {
-        return api::AnthropicMessagesResponse {
+        return Ok(api::AnthropicMessagesResponse {
             id: message_id(),
             r#type: "message".into(),
             role: "assistant".into(),
@@ -940,8 +982,9 @@ fn convert_response(response: CreateChatCompletionResponse) -> api::AnthropicMes
                 output_tokens: Some(0),
                 ..Default::default()
             }),
-        };
+        });
     };
+    let truncated_by_length = matches!(choice.finish_reason, Some(OpenAIFinishReason::Length));
     let mut content = Vec::new();
     if let Some(reasoning) = choice.message.reasoning_content.filter(|r| !r.is_empty()) {
         content.push(thinking_block(reasoning));
@@ -957,13 +1000,19 @@ fn convert_response(response: CreateChatCompletionResponse) -> api::AnthropicMes
         _ => {}
     }
     for call in choice.message.tool_calls.into_iter().flatten() {
-        let input = tool_input(&call.function.name, &call.function.arguments);
+        let input = match tool_input(&call.function.name, &call.function.arguments) {
+            Ok(input) => input,
+            Err(_) if truncated_by_length => continue,
+            Err(message) => {
+                return Err(AnthropicFailure::tool_call_parse_error(message));
+            }
+        };
         content.push(tool_use_block(call.id, call.function.name, input));
     }
     if content.is_empty() {
         content.push(text_block(""));
     }
-    api::AnthropicMessagesResponse {
+    Ok(api::AnthropicMessagesResponse {
         id: message_id(),
         r#type: "message".into(),
         role: "assistant".into(),
@@ -977,7 +1026,7 @@ fn convert_response(response: CreateChatCompletionResponse) -> api::AnthropicMes
             true,
             false,
         )),
-    }
+    })
 }
 
 /// The SSE `event:` name of an event, which is its JSON `type`.
@@ -1017,6 +1066,8 @@ struct StreamState {
     had_content: bool,
     finish_reason: Option<OpenAIFinishReason>,
     final_usage: Option<api::AnthropicUsage>,
+    open_tool_args: Option<(String, String)>,
+    invalid_tool_error: Option<String>,
 }
 
 impl StreamState {
@@ -1047,8 +1098,15 @@ impl StreamState {
     }
 
     fn close_block(&mut self) -> Vec<api::AnthropicStreamEvent> {
-        if self.open.take().is_none() {
+        let Some(kind) = self.open.take() else {
             return Vec::new();
+        };
+        if kind == "tool_use"
+            && let Some((name, args)) = self.open_tool_args.take()
+            && self.invalid_tool_error.is_none()
+            && let Err(err) = tool_input(&name, &args)
+        {
+            self.invalid_tool_error = Some(err);
         }
         let stop = event(Event::ContentBlockStop(
             api::AnthropicContentBlockStopEvent { index: self.index },
@@ -1111,6 +1169,18 @@ impl StreamState {
             return events;
         }
         events.extend(self.close_block());
+        if self.finish_reason != Some(OpenAIFinishReason::Length)
+            && let Some(err) = self.invalid_tool_error.take()
+        {
+            events.push(event(Event::Error(api::AnthropicErrorEvent {
+                error: Some(api::AnthropicError {
+                    r#type: "api_error".into(),
+                    message: err,
+                }),
+            })));
+            events.push(event(Event::MessageStop(api::AnthropicMessageStopEvent {})));
+            return events;
+        }
         events.push(event(Event::MessageDelta(
             api::AnthropicMessageDeltaEvent {
                 delta: Some(api::AnthropicMessageEndDelta {
@@ -1188,11 +1258,15 @@ impl StreamState {
                     .unwrap_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()));
                 events.extend(self.ensure_block(
                     "tool_use",
-                    tool_use_block(id, name, "{}".into()),
+                    tool_use_block(id, name.clone(), "{}".into()),
                     true,
                 ));
+                self.open_tool_args = Some((name, String::new()));
                 self.had_content = true;
                 if let Some(arguments) = function.arguments.filter(|a| !a.is_empty()) {
+                    if let Some((_, buf)) = self.open_tool_args.as_mut() {
+                        buf.push_str(&arguments);
+                    }
                     events.push(delta_event(
                         self.index,
                         Delta::InputJsonDelta(api::AnthropicInputJsonDelta {
@@ -1204,6 +1278,9 @@ impl StreamState {
                 if self.open != Some("tool_use") {
                     tracing::warn!("dropping tool_call argument delta with no open tool_use block");
                     continue;
+                }
+                if let Some((_, buf)) = self.open_tool_args.as_mut() {
+                    buf.push_str(&arguments);
                 }
                 events.push(delta_event(
                     self.index,
@@ -1226,14 +1303,33 @@ impl StreamState {
     }
 }
 
-/// The OpenAI chat stream's error frame, `{"error": {"message", "code"}}`.
+/// The OpenAI chat stream's error frame, nested `{"error": {...}}` or flat `{"object": "error", ...}`.
 fn upstream_error(payload: &serde_json::Value) -> Option<(&'static str, String)> {
-    let error = payload.get("error")?.as_object()?;
+    let error = payload
+        .get("error")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| {
+            (payload.get("object").and_then(serde_json::Value::as_str) == Some("error"))
+                .then(|| payload.as_object())
+                .flatten()
+        })?;
     let message = error
         .get("message")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("Upstream error")
         .to_owned();
+    let is_tool_parse_error = error.get("code").and_then(serde_json::Value::as_str)
+        == Some(TOOL_CALL_PARSE_ERROR_CODE)
+        || error.get("type").and_then(serde_json::Value::as_str)
+            == Some(TOOL_CALL_PARSE_ERROR_CODE);
+    if is_tool_parse_error {
+        let prefixed = if message.starts_with(&format!("{TOOL_CALL_PARSE_ERROR_CODE}:")) {
+            message
+        } else {
+            format!("{TOOL_CALL_PARSE_ERROR_CODE}: {message}")
+        };
+        return Some(("api_error", prefixed));
+    }
     let status = error
         .get("code")
         .and_then(serde_json::Value::as_u64)
@@ -1263,6 +1359,8 @@ fn anthropic_events(
             had_content: false,
             finish_reason: None,
             final_usage: None,
+            open_tool_args: None,
+            invalid_tool_error: None,
         };
         futures::pin_mut!(chunks);
         while let Some(frame) = chunks.next().await {
@@ -1584,5 +1682,42 @@ mod tests {
         let error = serde_json::to_value(&events[4]).unwrap();
         assert_eq!(error["error"]["type"], "api_error");
         assert_eq!(error["error"]["message"], "Internal server error");
+
+        // Untyped 5xx is always scrubbed; typed ChatResponseError, flat SSE, and bad tool JSON preserve tool_call_parse_error.
+        let f500 = AnthropicFailure::from_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tool_call_parse_error_internal: /srv/test",
+        );
+        assert_eq!(f500.message, "Internal server error");
+        assert!(
+            AnthropicFailure::from_chat_error(ChatResponseError::tool_call_parse_error())
+                .message
+                .starts_with("tool_call_parse_error:")
+        );
+        let flat = serde_json::json!({"object": "error", "code": "tool_call_parse_error", "message": "cut"});
+        assert!(
+            upstream_error(&flat)
+                .unwrap()
+                .1
+                .starts_with("tool_call_parse_error:")
+        );
+        assert!(
+            tool_input("f", "{\"x\":")
+                .unwrap_err()
+                .contains("tool_call_parse_error")
+        );
+        assert_eq!(tool_input("f", "").unwrap(), "{}");
+        let bad = vec![
+            serde_json::json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "f", "arguments": "{\"x\":"}}]}, "finish_reason": "tool_calls"}]}).to_string(),
+            "[DONE]".into(),
+        ];
+        let names: Vec<_> = anthropic_events(futures::stream::iter(bad), "m".into())
+            .collect::<Vec<_>>()
+            .await
+            .iter()
+            .map(event_name)
+            .collect();
+        assert!(names.contains(&"error") && !names.contains(&"message_delta"));
     }
 }
