@@ -44,6 +44,7 @@ from sglang.srt.layers.moe.ergo_mega_moe import (
     ErgoMegaMoeSideRoute,
     check_ergo_mega_moe_parallelism,
     forward_ergo_mega_moe,
+    forward_ergo_mega_moe_rows,
     get_ergo_mega_moe_buffer,
 )
 from sglang.srt.layers.moe.ergo_persistent_experts import (
@@ -1021,6 +1022,11 @@ class ErgoMoEFeedForward(nn.Module):
     def _seq_parallel_routed(self, x, all_rows, sp) -> torch.Tensor:
         """The routed experts' sum on this rank's rows, [rows, h] (padding rows
         zero). `x`: this rank's rows; `all_rows`: every rank's (all-reduce EP)."""
+        if self.use_mega_moe:
+            # SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: this rank's rows in, this rank's
+            # rows out (the slice the replicated path routes), with no broadcast
+            # of the result.
+            return forward_ergo_mega_moe_rows(self, x, sp.num_real_rows)
         if self.allreduce_ep:
             # Every rank runs its own experts on every token; the partial sums
             # are reduce-scattered onto the rows instead of all-reduced.

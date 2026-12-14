@@ -12,9 +12,12 @@ as Ergo does.
 
 Attention TP holds every token on every rank, so each rank routes its
 ``ceil(T / tp)`` slice and ``broadcast_y`` returns every rank's rows, which
-replaces the attention TP all-gather. The shared expert stays outside. A slice
-larger than the buffer's per-rank capacity runs as several launches, so the
-capacity only sizes the symmetric buffer: there is no non-mega fallback.
+replaces the attention TP all-gather. A sequence-parallel extend
+(``SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL``) holds only that slice on each rank, and
+its launches return only the rank's own rows (``forward_ergo_mega_moe_rows``).
+The shared expert stays outside. A slice larger than the buffer's per-rank
+capacity runs as several launches, so the capacity only sizes the symmetric
+buffer: there is no non-mega fallback.
 """
 
 from __future__ import annotations
@@ -49,7 +52,8 @@ _small_m_configured = False
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
 # count barrier, no remote pull), for launches of at most 16 rows per rank. It is
 # a different cross-rank protocol, so every rank must launch the same row count:
-# forward_ergo_mega_moe launches ceil(T / ranks) rows on every rank.
+# forward_ergo_mega_moe launches ceil(T / ranks) rows on every rank, and the
+# sequence-parallel rows path the same padded count.
 _MAILBOX_DISPATCH_BIT = 16
 _MAILBOX_MAX_ROWS = 16
 
@@ -166,8 +170,16 @@ def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
     return buf
 
 
-def _launch(module: ErgoMoEFeedForward, buf: SymmBuffer, y: torch.Tensor) -> None:
-    """``y``: a leading slice of ``buf.gathered_y`` that gets every rank's rows."""
+def _launch(
+    module: ErgoMoEFeedForward,
+    buf: SymmBuffer,
+    y: torch.Tensor,
+    *,
+    broadcast_y: bool = True,
+) -> None:
+    """``broadcast_y``: ``y`` is a leading slice of ``buf.gathered_y`` that gets
+    every rank's rows; else ``y`` gets this rank's rows only (a separate JIT
+    kernel)."""
     import deep_gemm
 
     experts = module.experts
@@ -184,7 +196,7 @@ def _launch(module: ErgoMoEFeedForward, buf: SymmBuffer, y: torch.Tensor) -> Non
             post_expert_norm=True,
             post_expert_norm_weight=module.expert_output_norm.scale[lo:hi],
             post_expert_norm_eps=module.rms_norm_eps,
-            broadcast_y=True,
+            broadcast_y=broadcast_y,
         )
 
 
@@ -213,8 +225,14 @@ def _warm_up_key(deep_gemm, buf: SymmBuffer, num_tokens: int):
 def _warm_up_kernels(module: ErgoMoEFeedForward, buf: SymmBuffer) -> None:
     """JIT-compile (or load from DeepGEMM's cache) the kernel of every BLOCK_M the
     token capacity can select, so no request pays a compile. One launch per
-    BLOCK_M with no routes; every EP rank creates the buffer at the same point."""
+    BLOCK_M with no routes; every EP rank creates the buffer at the same point.
+    With sequence-parallel extends, the rank-local (``broadcast_y=False``)
+    kernels too."""
     import deep_gemm
+
+    from sglang.srt.layers.communication.ergo_seq_parallel import (
+        seq_parallel_requested,
+    )
 
     num_ranks = buf.group.size()
     num_tokens_by_key = {}
@@ -224,8 +242,16 @@ def _warm_up_kernels(module: ErgoMoEFeedForward, buf: SymmBuffer) -> None:
     start = time.perf_counter()
     buf.topk_idx.fill_(-1)
     buf.topk_weights.zero_()
+    local_y = (
+        buf.gathered_y.new_empty((buf.num_max_tokens_per_rank, buf.hidden))
+        if seq_parallel_requested()
+        else None
+    )
     for num_tokens in num_tokens_by_key.values():
         _launch(module, buf, buf.gathered_y[: num_ranks * num_tokens])
+        if local_y is not None:
+            # The sequence-parallel extend's rank-local kernels.
+            _launch(module, buf, local_y[:num_tokens], broadcast_y=False)
     torch.cuda.synchronize()
     logger.info(
         f"Ergo MegaMoE kernels for {sorted(num_tokens_by_key)} ready in "
@@ -270,6 +296,34 @@ def forward_ergo_mega_moe(
             :, chunk_start : chunk_start + chunk
         ].copy_(y.view(num_ranks, chunk, hidden))
     return out[:num_tokens]
+
+
+@torch.no_grad()
+def forward_ergo_mega_moe_rows(
+    module: ErgoMoEFeedForward, hidden_states: torch.Tensor, num_real_rows: int
+) -> torch.Tensor:
+    """Routed experts' output for this rank's rows of a sequence-parallel extend,
+    ``[rows, hidden]`` BF16.
+
+    ``hidden_states`` is this rank's ``ceil(T / tp)`` rows: the first
+    ``num_real_rows`` are tokens and the rest zero padding, which gets no routes
+    and a zero output row. Every EP rank passes the same number of rows, so all
+    make the same launches with the same token count.
+    """
+    if not getattr(module.experts, "_mega_moe_weights_built", False):
+        raise RuntimeError("Ergo MegaMoE weights are not built.")
+    rows, hidden = hidden_states.shape
+    out = hidden_states.new_empty((rows, hidden))
+    if rows == 0:
+        return out
+    buf = get_ergo_mega_moe_buffer(module)
+    capacity = buf.num_max_tokens_per_rank
+    for chunk_start in range(0, rows, capacity):
+        chunk = min(capacity, rows - chunk_start)
+        part = hidden_states[chunk_start : min(chunk_start + chunk, num_real_rows)]
+        _route_into_buffer(module, buf, part)
+        _launch(module, buf, out[chunk_start : chunk_start + chunk], broadcast_y=False)
+    return out
 
 
 _ROUTE_SIDE_STREAMS: dict = {}
