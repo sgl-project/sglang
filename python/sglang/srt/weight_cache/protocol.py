@@ -442,15 +442,31 @@ def _read_ready_pid(ready_path: str) -> Optional[int]:
     return None
 
 
-def _is_pid_alive(pid: int) -> bool:
-    """Check whether a process is still running."""
+def daemon_alive(pid: int) -> bool:
+    """Whether the daemon process ``pid`` is still running.
+
+    A zombie counts as exited. Where nothing reaps exited processes (e.g. a
+    container whose PID 1 does not), a killed daemon stays a zombie, and
+    signal 0 still succeeds on a zombie.
+    """
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return True  # exists but owned by another user
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            proc_stat = f.read()
+    except FileNotFoundError:
+        # Exited since the signal check, unless there is no procfs at all.
+        return not os.path.exists("/proc/self/stat")
+    except OSError:
+        return True  # unreadable: the signal check decides
+    # The command name is in parentheses and may contain spaces and
+    # parentheses itself, so the state is the first field after the last ")".
+    fields = proc_stat[proc_stat.rfind(b")") + 1 :].split()
+    return not fields or fields[0] not in (b"Z", b"X")
 
 
 def cleanup_stale_daemon_files(device_uuid: str, *, force: bool = False) -> None:
@@ -471,7 +487,7 @@ def cleanup_stale_daemon_files(device_uuid: str, *, force: bool = False) -> None
 
     pid = _read_ready_pid(ready_path) if os.path.exists(ready_path) else None
 
-    if pid is not None and _is_pid_alive(pid):
+    if pid is not None and daemon_alive(pid):
         if not force:
             raise RuntimeError(
                 f"Weight cache daemon for GPU {device_uuid} is already running "
