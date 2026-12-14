@@ -9,8 +9,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import triton
 
-from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_hip, is_xpu
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import get_device_name, is_hip, is_sm90_supported, is_xpu
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
@@ -265,6 +266,29 @@ def get_default_config(
     return config
 
 
+def _sm90_bf16_fallback(*, M: int, E: int, N: int, topk: int) -> Dict[str, int]:
+    # StandardDispatcher masks non-local routes; E counts only local experts.
+    global_experts = E * get_parallel().moe_ep_size
+    routes = M * topk
+    if routes <= 16 * global_experts:
+        return {
+            "BLOCK_SIZE_M": 16 if routes <= 4 * global_experts else 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    return {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128 if N >= 128 else 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 16,
+        "num_warps": 4,
+        "num_stages": 4,
+    }
+
+
 def try_get_optimal_moe_config(
     w1_shape: Tuple[int, ...],
     w2_shape: Tuple[int, ...],
@@ -275,6 +299,7 @@ def try_get_optimal_moe_config(
     block_shape: Optional[List[int]] = None,
     per_channel_quant: bool = False,
     return_down_config: bool = False,
+    activation_dtype: Optional[torch.dtype] = None,
 ):
     from sglang.srt.layers.moe.moe_runner.triton_utils import (
         get_config,
@@ -304,15 +329,6 @@ def try_get_optimal_moe_config(
             down_moe=False,
         )
 
-        if configs:
-            # If an optimal configuration map has been found, look up the
-            # optimal config
-            config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
-        else:
-            # Else use the default config
-            config = get_default_config(
-                M, E, N, w1_shape[2], top_k, dtype, is_marlin, block_shape
-            )
         if return_down_config:
             down_configs = get_moe_configs(
                 E,
@@ -331,6 +347,34 @@ def try_get_optimal_moe_config(
                 max_block_m = max(
                     [cfg["BLOCK_SIZE_M"] for cfg in down_configs.values()]
                 )
+
+        if configs:
+            config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+        elif (
+            down_config is None
+            and activation_dtype == torch.bfloat16
+            and dtype is None
+            and not is_marlin
+            and block_shape is None
+            and not per_channel_quant
+            and E > 0
+            and is_sm90_supported()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_moe_a2a_backend().is_none()
+            and get_parallel().dwdp_size <= 1
+        ):
+            config = _sm90_bf16_fallback(M=M, E=E, N=N, topk=top_k)
+        else:
+            config = get_default_config(
+                M=M,
+                E=E,
+                N=N,
+                K=w1_shape[2],
+                topk=top_k,
+                dtype=dtype,
+                is_marlin=is_marlin,
+                block_shape=block_shape,
+            )
     if return_down_config:
         if (
             down_config is not None
