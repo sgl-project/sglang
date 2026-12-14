@@ -154,9 +154,9 @@ del _mod, _fn
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(
     KernelSpec(
-        op="mamba.fused_qwen4_short_conv_state",
+        op="mamba.fused_qwen4_decode_conv",
         backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.mamba.qwen4_short_conv:fused_qwen4_short_conv_state",
+        target="sglang.kernels.ops.mamba.qwen4_short_conv:fused_qwen4_decode_conv",
         capabilities=CUDA_ONLY,
     )
 )
