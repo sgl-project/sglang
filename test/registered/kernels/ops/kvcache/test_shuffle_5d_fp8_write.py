@@ -96,6 +96,55 @@ class TestShuffle5dFp8Write(unittest.TestCase):
 
         self.assertTrue(torch.equal(k_got, self.k) and torch.equal(v_got, self.v))
 
+    def test_single_kv_head_roundtrip(self):
+        from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
+            launch_gather_shuffle_5d_to_linear,
+            launch_reshape_and_cache_shuffle_5d,
+        )
+
+        # Single KV head per rank (e.g. 8 KV heads at TP 8) causes Triton JIT
+        # to specialize num_heads == 1 as a constexpr.
+        num_heads = 1
+        k = 4 * torch.randn(
+            (NUM_TOKENS, num_heads, HEAD_SIZE), dtype=torch.bfloat16, device="cuda"
+        )
+        v = 4 * torch.randn_like(k)
+
+        x_bf16 = 16 // torch.empty((), dtype=torch.bfloat16).element_size()
+        k_cache = torch.zeros(
+            (NUM_BLOCKS, num_heads, HEAD_SIZE // x_bf16, BLOCK_SIZE, x_bf16),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        v_cache = torch.zeros(
+            (NUM_BLOCKS, num_heads, BLOCK_SIZE // x_bf16, HEAD_SIZE, x_bf16),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        launch_reshape_and_cache_shuffle_5d(k, v, k_cache, v_cache, self.loc)
+        k_got, v_got = launch_gather_shuffle_5d_to_linear(k_cache, v_cache, self.loc)
+        self.assertTrue(torch.equal(k_got, k) and torch.equal(v_got, v))
+
+        x_fp8 = 16 // torch.empty((), dtype=torch.uint8).element_size()
+        k_fp8 = torch.zeros(
+            (NUM_BLOCKS, num_heads, HEAD_SIZE // x_fp8, BLOCK_SIZE, x_fp8),
+            dtype=torch.uint8,
+            device="cuda",
+        ).view(self.fp8)
+        v_fp8 = torch.zeros(
+            (NUM_BLOCKS, num_heads, BLOCK_SIZE // x_fp8, HEAD_SIZE, x_fp8),
+            dtype=torch.uint8,
+            device="cuda",
+        ).view(self.fp8)
+        launch_reshape_and_cache_shuffle_5d(
+            k, v, k_fp8, v_fp8, self.loc, k_scale=0.05, v_scale=0.03
+        )
+        k_fp8_got, v_fp8_got = launch_gather_shuffle_5d_to_linear(
+            k_fp8, v_fp8, self.loc
+        )
+        self._assert_matches(k_fp8_got, self._expected(0.05, k))
+        self._assert_matches(v_fp8_got, self._expected(0.03, v))
+
     def test_negative_slot_mapping_with_swa_is_ignored(self):
         from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
             launch_gather_shuffle_5d_to_linear,
@@ -277,8 +326,8 @@ class TestShuffle5dFp8Write(unittest.TestCase):
             if separate_caches:
                 self.assertTrue(torch.equal(k_got, k))
             else:
-                # For slot_in_page < 16 (page_outer=0), value_cache writes only [0, 2048)
-                # per head, so d >= 32 (d_outer >= 2, offset >= 2048) is disjoint.
+                # For slot_in_page < 16 (page_outer=0), value_cache writes
+                # only [0, 2048) per head, so d >= 32 (offset >= 2048) is disjoint.
                 self.assertTrue(torch.equal(k_got[:, :, 32:], k[:, :, 32:]))
         finally:
             del key_cache, value_cache
