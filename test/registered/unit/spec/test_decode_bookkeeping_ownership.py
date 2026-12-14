@@ -20,7 +20,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"
@@ -46,6 +46,7 @@ _KV_WATERMARK_METHODS = (
     "truncate_committed",
     "truncate",
 )
+_COUNTED_NAMES = (*_TRACKED_ATTRS, _EVICT_METHOD, *_KV_WATERMARK_METHODS)
 
 # {(path relative to srt/, scope, kind): mutation count}. Kind is the mutated
 # attribute (`= 0` resets exempt), "evict" for a `maybe_evict_swa()` call, or
@@ -63,7 +64,7 @@ _UNO_DECODE = (
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",
-    "SchedulerBatchResultProcessor._resolve_spec_v2_tokens",
+    "SchedulerBatchResultProcessor._settle_spec_v2_verify",
 )
 _SS = "session/streaming_session.py"
 _OWNER_SITES = {
@@ -93,7 +94,13 @@ _OWNER_SITES = {
         "allocate_spec_decode",
     ): 1,
     (*_RESOLVE, "commit_decode"): 1,
-    (*_RESOLVE, "spec_verify_ct"): 1,
+    # One verify step is counted once: by emit_decode_output when it streams a
+    # result ahead of its retire, else by the settle path.
+    (
+        "managers/scheduler_components/batch_result_processor.py",
+        "_record_spec_verify",
+        "spec_verify_ct",
+    ): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (
@@ -206,19 +213,23 @@ def _is_kv_record(node):
     )
 
 
-def _parse(path: Path):
-    # utf-8-sig: some srt files carry a BOM that breaks plain-utf-8 ast.parse.
+def _parse(source: str):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
-        return ast.parse(path.read_text(encoding="utf-8-sig"))
+        return ast.parse(source)
 
 
 def _scan_srt():
     """Count all bookkeeping sites in srt/ as Counter[(rel, scope, kind)]."""
     found = Counter()
     for path in sorted(_SRT_DIR.rglob("*.py")):
+        # utf-8-sig: some srt files carry a BOM that breaks plain-utf-8 ast.parse.
+        source = path.read_text(encoding="utf-8-sig")
+        # Every counted site spells out one of these names; skip files with none.
+        if not any(name in source for name in _COUNTED_NAMES):
+            continue
         rel = path.relative_to(_SRT_DIR).as_posix()
-        for (scope, kind), count in _scan_tree(_parse(path)).items():
+        for (scope, kind), count in _scan_tree(_parse(source)).items():
             found[(rel, scope, kind)] += count
     return found
 

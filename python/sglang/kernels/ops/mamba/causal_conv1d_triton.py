@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Union
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -23,7 +24,7 @@ PAD_SLOT_ID = -1
 
 # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
 # (sequence, chunk) pairs in these units.
-CAUSAL_CONV1D_FWD_BLOCK_M = 8
+CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
 @triton.jit(do_not_specialize=["num_cache_lines"])
@@ -355,71 +356,145 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if KERNEL_WIDTH >= 4:
         w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
         w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
+    if KERNEL_WIDTH >= 5:
+        w_col4 = tl.load(w_base + 4 * stride_w_width, mask_w, other=0.0)
+    # x * w promotes x to fp32 when the weights are fp32: do it once per input
+    # instead of once per tap. Other dtype pairs multiply as loaded.
+    W_FP32: tl.constexpr = w_col0.dtype == tl.float32
+    if W_FP32:
+        col0 = col0.to(tl.float32)
+        if KERNEL_WIDTH >= 3:
+            col1 = col1.to(tl.float32)
+        if KERNEL_WIDTH >= 4:
+            col2 = col2.to(tl.float32)
+        if KERNEL_WIDTH >= 5:
+            col3 = col3.to(tl.float32)
     mask_x_1d = idx_feats < dim
-    for idx_token in range(segment_len):
-        acc = acc_preload
-
-        matrix_w = w_col0
-        matrix_x = col0
-        for j in tl.static_range(KERNEL_WIDTH):
+    # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
+    # turns into register renaming. The compiler cannot prove x and the output do
+    # not alias, so it does not hoist a row's load above the previous token's store.
+    r0 = tl.load(x_base_1d, mask=mask_x_1d, other=0.0)
+    r1 = tl.load(
+        x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0
+    )
+    r2 = tl.load(
+        x_base_1d + 2 * stride_x_token, mask=mask_x_1d & (2 < segment_len), other=0.0
+    )
+    r3 = tl.load(
+        x_base_1d + 3 * stride_x_token, mask=mask_x_1d & (3 < segment_len), other=0.0
+    )
+    r4 = tl.load(
+        x_base_1d + 4 * stride_x_token, mask=mask_x_1d & (4 < segment_len), other=0.0
+    )
+    r5 = tl.load(
+        x_base_1d + 5 * stride_x_token, mask=mask_x_1d & (5 < segment_len), other=0.0
+    )
+    r6 = tl.load(
+        x_base_1d + 6 * stride_x_token, mask=mask_x_1d & (6 < segment_len), other=0.0
+    )
+    r7 = tl.load(
+        x_base_1d + 7 * stride_x_token, mask=mask_x_1d & (7 < segment_len), other=0.0
+    )
+    for idx_token in tl.static_range(BLOCK_M):
+        # Uniform per program: a short segment skips the rest of the unrolled tokens.
+        if idx_token < segment_len:
+            x_new = r0
+            if W_FP32:
+                x_new = r0.to(tl.float32)
+            r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
+            if idx_token + 8 < BLOCK_M:
+                r7 = tl.load(
+                    x_base_1d + (idx_token + 8) * stride_x_token,
+                    mask=mask_x_1d & (idx_token + 8 < segment_len),
+                    other=0.0,
+                )
+            # Taps accumulate oldest first.
             if KERNEL_WIDTH == 2:
-                if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = acc_preload + col0 * w_col0 + x_new * w_col1
+                col0 = x_new
             elif KERNEL_WIDTH == 3:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = acc_preload + col0 * w_col0 + col1 * w_col1 + x_new * w_col2
+                col0, col1 = col1, x_new
             elif KERNEL_WIDTH == 4:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + x_new * w_col3
+                )
+                col0, col1, col2 = col1, col2, x_new
+            else:
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + col3 * w_col3
+                    + x_new * w_col4
+                )
+                col0, col1, col2, col3 = col1, col2, col3, x_new
 
-            acc += matrix_x * matrix_w  # [BLOCK_N]
-
-        if KERNEL_WIDTH == 2:
-            col0 = matrix_x
-        elif KERNEL_WIDTH == 3:
-            col0 = col1
-            col1 = matrix_x
-        elif KERNEL_WIDTH == 4:
-            col0 = col1
-            col1 = col2
-            col2 = matrix_x
-
-        if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
-        mask_1d = (idx_token < segment_len) & (
-            idx_feats < dim
-        )  # token-index  # feature-index
-        output_token = (sequence_start_index + token_offset + idx_token).to(tl.int64)
-        if OUTPUT_SPLIT_SIZE:
-            # Store each channel group as a contiguous [tokens, channels] plane.
-            # KDA can consume Q/K/V directly without three materialization copies.
-            o_ptrs = (
-                o_ptr
-                + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
-                * total_tokens
-                * OUTPUT_SPLIT_SIZE
-                + output_token * OUTPUT_SPLIT_SIZE
-                + idx_feats % OUTPUT_SPLIT_SIZE
+            if SILU_ACTIVATION:
+                acc = acc / (1 + tl.exp(-acc))
+            output_token = (sequence_start_index + token_offset + idx_token).to(
+                tl.int64
             )
-        else:
-            o_ptrs = o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
+            if OUTPUT_SPLIT_SIZE:
+                # Store each channel group as a contiguous [tokens, channels] plane.
+                # KDA can consume Q/K/V directly without three materialization copies.
+                o_ptrs = (
+                    o_ptr
+                    + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                    * total_tokens
+                    * OUTPUT_SPLIT_SIZE
+                    + output_token * OUTPUT_SPLIT_SIZE
+                    + idx_feats % OUTPUT_SPLIT_SIZE
+                )
+            else:
+                o_ptrs = (
+                    o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
+                )
 
-        tl.store(o_ptrs, acc, mask=mask_1d)
+            tl.store(o_ptrs, acc, mask=mask_x_1d)
+
+
+def _token_major_conv_operands(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contiguous ``(tokens, dim)`` input and output buffers for a channel-last ``x``.
+
+    A compiled graph may copy a view operand into a contiguous buffer while the kernel
+    keeps the strides read at trace time; contiguous operands keep the two in agreement.
+    """
+    x_tokens = x.t().contiguous()
+    return x_tokens, torch.empty_like(x_tokens)
+
+
+def _is_dense(t: torch.Tensor) -> bool:
+    """Whether ``t`` is provably contiguous; a layout that depends on an unbacked
+    size is not."""
+    expected_stride = 1
+    for size, stride in zip(t.shape[::-1], t.stride()[::-1]):
+        if guard_or_false(size == 1):
+            continue
+        if not guard_or_false(stride == expected_stride):
+            return False
+        expected_stride = expected_stride * size
+    return True
+
+
+def _launch_storage(t: torch.Tensor) -> torch.Tensor:
+    """The contiguous tensor that ``t``'s strides describe, or ``t`` if there is none.
+
+    A compiled graph may copy a view operand into a contiguous buffer that the strides
+    read at trace time do not describe. KDA passes conv states and conv windows, and
+    GDN and Mamba pass verify inputs, as views that swap the last two dims of a
+    contiguous tensor; the kernels launch on that tensor instead.
+    """
+    if not _is_dense(t):
+        storage = t.transpose(-1, -2)
+        if _is_dense(storage):
+            return storage
+    return t
 
 
 def _causal_conv1d_fn_triton(
@@ -488,18 +563,28 @@ def _causal_conv1d_fn_triton(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
+    compiling = torch.compiler.is_compiling()
+    o_ptr = None
+    if compiling and x.stride(0) == 1:
+        x_ptr, o_ptr = _token_major_conv_operands(x)
+        x = x_ptr.t()
+    else:
+        x_ptr = x
+
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
     if output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
-        out = torch.empty(
+        out = o_ptr = torch.empty(
             (dim // output_split_size, cu_seqlen, output_split_size),
             dtype=x.dtype,
             device=x.device,
         )
+    elif o_ptr is not None:
+        out = o_ptr.t()
     else:
-        out = torch.empty_like(x)
+        out = o_ptr = torch.empty_like(x)
     _, width = weight.shape
     state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
@@ -578,14 +663,18 @@ def _causal_conv1d_fn_triton(
 
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices
-        x,
+        x_ptr,
         weight,
         bias,
-        conv_states,
+        (
+            _launch_storage(conv_states)
+            if compiling and conv_states is not None
+            else conv_states
+        ),
         cache_indices,
         has_initial_state,
         query_start_loc,
-        out,
+        o_ptr,
         block_table,
         # Matrix dimensions
         dim,
@@ -620,6 +709,7 @@ def _causal_conv1d_fn_triton(
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
         num_stages=2,
+        num_warps=2,
     )
     return out
 
@@ -1336,6 +1426,15 @@ def causal_conv1d_update(
     if unsqueeze:
         # make it (batch, dim, seqlen) with seqlen == 1
         x = x.unsqueeze(-1)
+    compiling = torch.compiler.is_compiling()
+    x_storage = x
+    if compiling:
+        x_storage = _launch_storage(x)
+        if not _is_dense(x_storage):
+            # Token-major, like eager's output for this stride order: Mamba2
+            # verify views the output's transpose as (tokens, dim).
+            x_storage = x.transpose(-1, -2).contiguous()
+            x = x_storage.transpose(-1, -2)
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
@@ -1442,21 +1541,32 @@ def causal_conv1d_update(
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
 
+    conv_state_storage, window_storage, out_storage = (
+        conv_state,
+        intermediate_conv_window,
+        out,
+    )
+    if compiling:
+        conv_state_storage = _launch_storage(conv_state)
+        out_storage = _launch_storage(out)
+        if intermediate_conv_window is not None:
+            window_storage = _launch_storage(intermediate_conv_window)
+
     _causal_conv1d_update_kernel[grid](
         # Pointers to matrices
-        x,
+        x_storage,
         weight,
         bias,
-        conv_state,
+        conv_state_storage,
         cache_seqlens,
         conv_state_indices,
         num_accept_tokens,
-        intermediate_conv_window if intermediate_conv_window is not None else x,
+        window_storage if window_storage is not None else x_storage,
         intermediate_state_indices,
         retrieve_next_token,
         retrieve_next_sibling,
         retrieve_parent_token,
-        out,
+        out_storage,
         # Matrix dimensions
         batch,
         dim,

@@ -525,6 +525,17 @@ at::Tensor conv3d_embed_weight_pack(const at::Tensor& weight);
 
 at::Tensor conv3d_embed_cpu(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, bool is_vnni);
 
+// conv1d
+at::Tensor conv1d_weight_pack(const at::Tensor& weight);
+
+at::Tensor conv1d_cpu(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,
+    int64_t stride,
+    int64_t padding,
+    bool is_vnni);
+
 // shared memory init
 void initialize(int64_t size, int64_t rank);
 
@@ -546,6 +557,9 @@ void shm_allgather_into_tensor(at::Tensor& output_tensor, at::Tensor& data, int6
 // shared memory reduce_scatter_tensor
 void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int64_t op, int64_t handle = -1);
 
+// pack qkv
+at::Tensor pack_qkv_destination_major_cpu(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t world_size, at::Tensor& out);
 // rope
 void rotary_embedding_cpu(
     at::Tensor& positions,
@@ -616,6 +630,42 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_qkvzba_split_re
 // fused_input_proj_cpu
 std::tuple<at::Tensor, at::Tensor>
 fused_input_proj_cpu(at::Tensor& hidden_states, at::Tensor& qkvz_weight, at::Tensor& ba_weight, bool is_vnni);
+
+std::tuple<at::Tensor, at::Tensor>
+gemma4_fused_routing_cpu(const at::Tensor& gating_output, const at::Tensor& per_expert_scale, int64_t topk);
+
+std::tuple<at::Tensor, at::Tensor> gemma_routing_post_topk_cpu(
+    const at::Tensor& topk_logits, const at::Tensor& topk_ids, const at::Tensor& per_expert_scale);
+
+void gemma_qkv_rmsnorm_cpu(
+    at::Tensor q,
+    const std::optional<at::Tensor>& k,
+    const std::optional<at::Tensor>& v,
+    const at::Tensor& q_weight,
+    const std::optional<at::Tensor>& k_weight,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    double eps);
+
+at::Tensor gemma_rmsnorm_residual_scalar_cpu(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& residual,
+    const at::Tensor& scalar,
+    double eps);
+
+at::Tensor gemma_dual_rmsnorm_residual_scalar_cpu(
+    const at::Tensor& x1,
+    const at::Tensor& weight1,
+    const at::Tensor& x2,
+    const at::Tensor& weight2,
+    const at::Tensor& weight3,
+    const at::Tensor& residual,
+    const at::Tensor& scalar,
+    double eps1,
+    double eps2,
+    double eps3);
 
 // image preprocessor
 std::tuple<at::Tensor, at::Tensor> image_preprocess_cpu(
@@ -992,6 +1042,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("conv3d_embed_cpu(Tensor input, Tensor weight, Tensor bias, bool is_vnni) -> Tensor");
   m.impl("conv3d_embed_cpu", torch::kCPU, &conv3d_embed_cpu);
 
+  // conv1d
+  m.def("conv1d_weight_pack(Tensor weight) -> Tensor");
+  m.impl("conv1d_weight_pack", torch::kCPU, &conv1d_weight_pack);
+  m.def("conv1d_cpu(Tensor input, Tensor weight, Tensor? bias, int stride, int padding, bool is_vnni) -> Tensor");
+  m.impl("conv1d_cpu", torch::kCPU, &conv1d_cpu);
+
+  // all reduce
   // shared memory
   m.def("initialize(int size, int rank) -> ()");
 
@@ -1011,6 +1068,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("shm_reduce_scatter_tensor(Tensor(a!) output_tensor, Tensor data, int reduce_op, int handle=-1) -> ()");
   m.impl("shm_reduce_scatter_tensor", torch::kCPU, &shm_reduce_scatter_tensor);
 
+  // pack qkv
+  m.def("pack_qkv_destination_major_cpu(Tensor q, Tensor k, Tensor v, int world_size, Tensor(a!) out) -> Tensor(a!)");
+  m.impl("pack_qkv_destination_major_cpu", torch::kCPU, &pack_qkv_destination_major_cpu);
   // explicit group context initialization
   m.def("shm_group_initialize(str group_name, int group_size, int group_rank) -> int");
 
@@ -1069,6 +1129,28 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fused_input_proj_cpu(Tensor hidden_states, Tensor qkvz_weight, Tensor ba_weight, bool is_vnni) -> (Tensor, "
       "Tensor)");
   m.impl("fused_input_proj_cpu", torch::kCPU, &fused_input_proj_cpu);
+
+  m.def("gemma4_fused_routing_cpu(Tensor gating_output, Tensor per_expert_scale, int topk) -> (Tensor, Tensor)");
+  m.impl("gemma4_fused_routing_cpu", torch::kCPU, &gemma4_fused_routing_cpu);
+
+  m.def(
+      "gemma_routing_post_topk_cpu(Tensor topk_logits, Tensor topk_ids, Tensor per_expert_scale) -> (Tensor, Tensor)");
+  m.impl("gemma_routing_post_topk_cpu", torch::kCPU, &gemma_routing_post_topk_cpu);
+
+  m.def(
+      "gemma_qkv_rmsnorm_cpu(Tensor(a!) q, Tensor(b!)? k, Tensor(c!)? v, Tensor q_weight, Tensor? k_weight, "
+      "int num_q_heads, int num_kv_heads, int head_dim, float eps) -> ()");
+  m.impl("gemma_qkv_rmsnorm_cpu", torch::kCPU, &gemma_qkv_rmsnorm_cpu);
+
+  m.def(
+      "gemma_rmsnorm_residual_scalar_cpu(Tensor input, Tensor weight, Tensor residual, Tensor scalar, float eps) -> "
+      "Tensor");
+  m.impl("gemma_rmsnorm_residual_scalar_cpu", torch::kCPU, &gemma_rmsnorm_residual_scalar_cpu);
+
+  m.def(
+      "gemma_dual_rmsnorm_residual_scalar_cpu(Tensor x1, Tensor weight1, Tensor x2, Tensor weight2, "
+      "Tensor weight3, Tensor residual, Tensor scalar, float eps1, float eps2, float eps3) -> Tensor");
+  m.impl("gemma_dual_rmsnorm_residual_scalar_cpu", torch::kCPU, &gemma_dual_rmsnorm_residual_scalar_cpu);
 
   // image preprocessor
   m.def(

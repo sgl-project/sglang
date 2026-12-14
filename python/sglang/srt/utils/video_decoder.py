@@ -2,6 +2,7 @@
 
 import logging
 import os
+from functools import cached_property
 
 import numpy as np
 
@@ -64,9 +65,13 @@ class VideoDecoderWrapper:
         self._source_path = source if isinstance(source, str) else None
         self._tmp_path = None
         if _BACKEND == "torchcodec":
+            import torch
+
             kwargs = {"dimension_order": "NHWC"}
-            if device == "cuda" and _try_cuda_backend():
-                kwargs["device"] = "cuda"
+            if device == "cuda" and _try_cuda_backend() and torch.cuda.is_available():
+                # Readers on other threads resolve bare "cuda" to their own current GPU,
+                # so pin the GPU this thread selected.
+                kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
             self._tc_kwargs = kwargs
             try:
                 self._decoder = VideoDecoder(source, **kwargs)
@@ -99,6 +104,8 @@ class VideoDecoderWrapper:
 
     def __getitem__(self, idx):
         """Return one NHWC uint8 frame (numpy on CPU, tensor on CUDA)."""
+        count = len(range(*idx.indices(len(self)))) if isinstance(idx, slice) else 1
+        self._check_batch_size(count)
         if _BACKEND == "torchcodec":
             frame = self._decoder[idx]
             data = frame.data if hasattr(frame, "data") else frame
@@ -114,7 +121,7 @@ class VideoDecoderWrapper:
         else:
             return self._decoder.get_avg_fps()
 
-    @property
+    @cached_property
     def frame_shape(self) -> tuple[int, int]:
         if _BACKEND == "torchcodec":
             metadata = self._decoder.metadata
@@ -122,11 +129,18 @@ class VideoDecoderWrapper:
             width = getattr(metadata, "width", None)
             if height and width:
                 return int(height), int(width)
-        shape = self[0].shape
+        shape = self._decoder[0].shape
         return int(shape[-3]), int(shape[-2])
+
+    def _check_batch_size(self, count):
+        from sglang.srt.multimodal.media_budget import check_decoded_bytes
+
+        height, width = self.frame_shape
+        check_decoded_bytes(height * width * 3 * count)
 
     def get_frames_at(self, indices: list):
         """Return NHWC uint8 frames (numpy on CPU, tensor on CUDA)."""
+        self._check_batch_size(len(indices))
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
             return batch.data if batch.data.is_cuda else batch.data.numpy()
@@ -137,6 +151,7 @@ class VideoDecoderWrapper:
         """Return frames at given indices as a torch tensor (NHWC, uint8, pinned memory)."""
         import torch
 
+        self._check_batch_size(len(indices))
         if (
             _BACKEND == "torchcodec"
             and self._num_decode_threads != 1
@@ -168,15 +183,8 @@ class VideoDecoderWrapper:
         chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
         source = self._source
         kwargs = self._tc_kwargs
-        cuda_device = None
-        if kwargs.get("device") == "cuda":
-            cuda_device = torch.cuda.current_device()
 
         def _decode_chunk(chunk):
-            # CUDA's current device is thread-local.  Without this, decoder
-            # workers created by TP rank > 0 silently default to GPU 0.
-            if cuda_device is not None:
-                torch.cuda.set_device(cuda_device)
             d = VideoDecoder(source, **kwargs)
             return d.get_frames_at(chunk).data
 

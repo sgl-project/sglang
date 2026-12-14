@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
 import torch
 
-from ..batch_layout import num_prefill_rows
+from sglang.srt.utils.device import async_h2d
+
+from ..batch_layout import seed_and_commit_masks
 from ..config import (
     MAX_WATERMARK_CONTEXT_WINDOW,
+    MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
     WatermarkRequestConfig,
     parse_watermark_key,
 )
@@ -20,11 +23,12 @@ from .state import WatermarkState
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 def _as_signed_int32(value: int) -> int:
@@ -134,6 +138,89 @@ def build_rows(values: torch.Tensor, candidates_host: list[bool]) -> GumbelRows:
     )
 
 
+class GumbelPrefill(msgspec.Struct, frozen=True):
+    # Per batch row, the fill tail a row whose prefill completes seeds its context
+    # from; None for every other row.
+    prompt_tails: list[Optional[list[int]]]
+    # Per batch row, the contexts a retracted request already watermarked, for
+    # the seeded rows; None without a seeded retracted request.
+    histories: Optional[list[Optional[list[int]]]]
+    # Batch rows that commit, every row but the unfinished prefill chunks; None
+    # when every row commits.
+    commit_rows: Optional[torch.Tensor]
+
+    def __repr__(self) -> str:
+        return f"GumbelPrefill(rows={len(self.prompt_tails)!r})"
+
+
+def build_prefill(
+    rows: GumbelRows,
+    reqs: Sequence[Req],
+    num_prefill_rows: int,
+    *,
+    features: ExecFeatures,
+) -> GumbelPrefill:
+    seeds, commits = seed_and_commit_masks(reqs, num_prefill_rows)
+    context_window = features.watermark_context_window
+    histories = [
+        (
+            _retracted_context_hashes(req, features)
+            if seed and req.retracted_stain
+            else None
+        )
+        for seed, req in zip(seeds, reqs)
+    ]
+    return GumbelPrefill(
+        prompt_tails=[
+            list(req.get_fill_ids()[-context_window:]) if seed else None
+            for seed, req in zip(seeds, reqs)
+        ],
+        histories=histories if any(h is not None for h in histories) else None,
+        commit_rows=(
+            None
+            if all(commits)
+            else async_h2d(
+                [index for index, commit in enumerate(commits) if commit],
+                dtype=torch.int64,
+                device=rows.keys.device,
+            )
+        ),
+    )
+
+
+def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
+    """The distinct contexts the retracted request watermarked, in order, at most
+    ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
+    as the state holds."""
+    request_config = req.sampling_params.watermark
+    _, context_window, request_enabled = resolve_watermark_request(
+        request_config,
+        server_enabled=True,
+        default_key=features.watermark_key,
+        default_context_window=features.watermark_context_window,
+        default_enabled=features.watermark_default_enabled,
+        enforce_all=features.watermark_enforce_all,
+    )
+    if not request_enabled or req.sampling_params.top_k <= 1:
+        return []
+
+    token_ids = list(req.origin_input_ids) + list(req.output_ids)
+    seen = set()
+    history = []
+    for position in range(len(req.origin_input_ids), len(token_ids)):
+        context = token_ids[max(0, position - context_window) : position]
+        if not context:
+            continue
+        context_hash = hash_context(context)
+        if context_hash in seen:
+            continue
+        seen.add(context_hash)
+        history.append(_as_signed_int32(context_hash))
+        if len(history) == MAX_WATERMARKED_CONTEXTS_PER_REQUEST:
+            break
+    return history
+
+
 def request_enabled(sampling_params: SamplingParams, *, features: ExecFeatures) -> bool:
     _, _, enabled = resolve_watermark_request(
         sampling_params.watermark,
@@ -164,25 +251,12 @@ def make_engine(
         max_probability=features.watermark_max_probability,
         device=device,
     )
-    return GumbelEngine(state, features)
+    return GumbelEngine(state)
 
 
 class GumbelEngine:
-    def __init__(self, state: WatermarkState, features: ExecFeatures) -> None:
+    def __init__(self, state: WatermarkState) -> None:
         self.state = state
-        self._features = features
-
-    def seed_payload(
-        self, batch: ScheduleBatch
-    ) -> Optional[
-        tuple[list[Optional[list[int]]], Optional[list[Optional[list[int]]]]]
-    ]:
-        if batch.sampling_info.watermark is None:
-            return None
-        prompt_tails = self._prompt_tails(batch)
-        if prompt_tails is None:
-            return None
-        return prompt_tails, self._retracted_context_hashes(batch)
 
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[GumbelSample]:
         rows = forward_batch.sampling_info.watermark
@@ -190,75 +264,10 @@ class GumbelEngine:
             return None
         return GumbelSample(self.state, rows, forward_batch)
 
-    def bind_verify(
-        self, rows: Optional[GumbelRows], *, full_mask: bool
-    ) -> Optional[GumbelVerify]:
+    def bind_verify(self, rows: Optional[GumbelRows]) -> Optional[GumbelVerify]:
         if rows is None:
             return None
-        return GumbelVerify(self.state, rows, full_mask)
-
-    def _prompt_tails(
-        self, batch: ScheduleBatch
-    ) -> Optional[list[Optional[list[int]]]]:
-        if not batch.forward_mode.is_extend_without_speculative():
-            return None
-
-        num_prefill_reqs = num_prefill_rows(batch)
-        if num_prefill_reqs == 0:
-            return None
-
-        tails: list[Optional[list[int]]] = []
-        for index, req in enumerate(batch.reqs):
-            if index >= num_prefill_reqs:
-                tails.append(None)
-                continue
-            tails.append(list(req.get_fill_ids()[-self.state.context_window :]))
-        return tails
-
-    def _retracted_context_hashes(
-        self, batch: ScheduleBatch
-    ) -> Optional[list[Optional[list[int]]]]:
-        if not batch.forward_mode.is_extend_without_speculative():
-            return None
-
-        histories: list[Optional[list[int]]] = []
-        has_retracted_request = False
-        for req in batch.reqs:
-            if not req.retracted_stain:
-                histories.append(None)
-                continue
-
-            has_retracted_request = True
-            request_config = req.sampling_params.watermark
-            _, context_window, request_enabled = resolve_watermark_request(
-                request_config,
-                server_enabled=True,
-                default_key=self._features.watermark_key,
-                default_context_window=self.state.context_window,
-                default_enabled=self._features.watermark_default_enabled,
-                enforce_all=self._features.watermark_enforce_all,
-            )
-            if not request_enabled or req.sampling_params.top_k <= 1:
-                histories.append([])
-                continue
-
-            token_ids = list(req.origin_input_ids) + list(req.output_ids)
-            seen = set()
-            history = []
-            for position in range(len(req.origin_input_ids), len(token_ids)):
-                context = token_ids[max(0, position - context_window) : position]
-                if not context:
-                    continue
-                context_hash = hash_context(context)
-                if context_hash in seen:
-                    continue
-                seen.add(context_hash)
-                history.append(_as_signed_int32(context_hash))
-                if len(history) == self.state.watermarked_context_hashes.shape[1]:
-                    break
-            histories.append(history)
-
-        return histories if has_retracted_request else None
+        return GumbelVerify(self.state, rows)
 
 
 class GumbelSample(SampleWatermark):
@@ -275,8 +284,11 @@ class GumbelSample(SampleWatermark):
         forward_batch = self.forward_batch
         logprob_logits = logits.clone() if keep_logits else None
         req_pool_indices = forward_batch.req_pool_indices[: logits.shape[0]]
-        if forward_batch.watermark_seed is not None:
-            self.state.init_from_prompt(req_pool_indices, *forward_batch.watermark_seed)
+        prefill = forward_batch.sampling_info.watermark_prefill
+        if prefill is not None:
+            self.state.init_from_prompt(
+                req_pool_indices, prefill.prompt_tails, prefill.histories
+            )
         self.state.force(
             logits,
             req_pool_indices,
@@ -289,21 +301,23 @@ class GumbelSample(SampleWatermark):
 
     def commit(self, token_ids: torch.Tensor) -> None:
         req_pool_indices = self.forward_batch.req_pool_indices[: token_ids.shape[0]]
-        self.state.append(req_pool_indices, token_ids)
+        prefill = self.forward_batch.sampling_info.watermark_prefill
+        if prefill is None or prefill.commit_rows is None:
+            self.state.append(req_pool_indices, token_ids)
+        elif prefill.commit_rows.numel() > 0:
+            self.state.append(
+                req_pool_indices[prefill.commit_rows], token_ids[prefill.commit_rows]
+            )
 
 
 class GumbelVerify(VerifyWatermark):
-    """One verify's forcing; also the provider ABI v2 ``WatermarkStateView``."""
+    """One verify's forcing."""
 
-    def __init__(
-        self, state: WatermarkState, rows: GumbelRows, full_mask: bool
-    ) -> None:
+    def __init__(self, state: WatermarkState, rows: GumbelRows) -> None:
         self.state = state
         self.rows = rows
-        self.full_mask = full_mask
         # (req_pool_indices, context_hashes, selected) of the applied verify.
         self._forced: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
-        self._chain_width: Optional[int] = None
 
     def apply(
         self,
@@ -311,24 +325,22 @@ class GumbelVerify(VerifyWatermark):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
         if keep_logits:
             logits = logits.clone()
-        if custom_mask is None:
-            self._chain_width = draft_token_num
-            batch_size = draft_tokens.shape[0]
+        draft_token_num = verify_rows.width
+        draft_tokens = verify_rows.draft_tokens.reshape(-1)
+        positions = verify_rows.positions.reshape(-1)
+        custom_mask = verify_rows.custom_mask
+        if verify_rows.is_block:
+            batch_size = verify_rows.draft_tokens.shape[0]
             custom_mask = self.state.chain_mask(draft_token_num)[:batch_size].reshape(
                 -1
             )
-            draft_tokens = draft_tokens.reshape(-1)
-            positions = positions.reshape(-1)
         if logits.is_cuda:
-            context_hashes, selected = self.force_speculative_from_tree(
+            context_hashes, selected = self.state.force_speculative_from_tree(
                 logits=logits,
                 req_pool_indices=req_pool_indices,
                 draft_tokens=draft_tokens,
@@ -336,133 +348,46 @@ class GumbelVerify(VerifyWatermark):
                 positions=positions,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,
-                full_mask=self.full_mask,
+                full_mask=verify_rows.full_mask,
+                keys=self.rows.keys,
+                context_windows=self.rows.context_windows,
+                watermark_enabled=self.rows.enabled,
             )
         else:
-            contexts, context_lengths = self.speculative_contexts(
+            contexts, context_lengths = self.state.speculative_contexts(
                 req_pool_indices=req_pool_indices,
                 draft_tokens=draft_tokens,
                 custom_mask=custom_mask,
                 positions=positions,
                 draft_token_num=draft_token_num,
-                full_mask=self.full_mask,
-                context_windows=self.context_windows(sampling_info),
+                full_mask=verify_rows.full_mask,
+                context_windows=self.rows.context_windows,
             )
-            context_hashes, selected = self.force_speculative(
+            context_hashes, selected = self.state.force_speculative(
                 logits=logits,
                 req_pool_indices=req_pool_indices,
                 contexts=contexts,
                 context_lengths=context_lengths,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,
+                keys=self.rows.keys,
+                watermark_enabled=self.rows.enabled,
             )
         self._forced = (req_pool_indices, context_hashes, selected)
         return logits
 
     def commit(self, accept: VerifyAccept) -> None:
         req_pool_indices, context_hashes, selected = self._forced
-        accept_index = accept.accept_index
-        if accept_index is None:
-            assert self._chain_width is not None
-            accept_index = torch.arange(
-                selected.numel(), dtype=torch.int32, device=selected.device
-            ).view(-1, self._chain_width)
-        self.record_speculative(
-            req_pool_indices, context_hashes, selected, accept_index, accept.accept_lens
+        self.state.record_speculative(
+            req_pool_indices,
+            context_hashes,
+            selected,
+            accept.accept_rows(),
+            accept.accept_lens,
         )
         self.state.append_speculative(
             req_pool_indices, accept.accept_tokens(), accept.accept_lens
         )
-
-    # Provider ABI v2 WatermarkStateView: the state's operations on these rows.
-    def context_windows(self, sampling: Any) -> torch.Tensor:
-        return self.rows.context_windows
-
-    def speculative_contexts(
-        self,
-        req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        custom_mask: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        full_mask: bool,
-        context_windows: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.state.speculative_contexts(
-            req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens,
-            custom_mask=custom_mask,
-            positions=positions,
-            draft_token_num=draft_token_num,
-            full_mask=full_mask,
-            context_windows=context_windows,
-        )
-
-    def force_speculative(
-        self,
-        logits: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        contexts: torch.Tensor,
-        context_lengths: torch.Tensor,
-        sampling_info: Any,
-        draft_token_num: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.state.force_speculative(
-            logits=logits,
-            req_pool_indices=req_pool_indices,
-            contexts=contexts,
-            context_lengths=context_lengths,
-            sampling_info=sampling_info,
-            draft_token_num=draft_token_num,
-            keys=self.rows.keys,
-            watermark_enabled=self.rows.enabled,
-        )
-
-    def force_speculative_from_tree(
-        self,
-        logits: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        custom_mask: torch.Tensor,
-        positions: torch.Tensor,
-        sampling_info: Any,
-        draft_token_num: int,
-        full_mask: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.state.force_speculative_from_tree(
-            logits=logits,
-            req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens,
-            custom_mask=custom_mask,
-            positions=positions,
-            sampling_info=sampling_info,
-            draft_token_num=draft_token_num,
-            full_mask=full_mask,
-            keys=self.rows.keys,
-            context_windows=self.rows.context_windows,
-            watermark_enabled=self.rows.enabled,
-        )
-
-    def record_speculative(
-        self,
-        req_pool_indices: torch.Tensor,
-        context_hashes: torch.Tensor,
-        selected: torch.Tensor,
-        accept_index: torch.Tensor,
-        accept_lens: torch.Tensor,
-    ) -> None:
-        self.state.record_speculative(
-            req_pool_indices, context_hashes, selected, accept_index, accept_lens
-        )
-
-
-def watermark_view_fields(rows: GumbelRows) -> dict[str, Any]:
-    return {
-        "watermark_keys": rows.keys,
-        "watermark_context_windows": rows.context_windows,
-        "watermark_enabled": rows.enabled,
-        "has_watermark_candidates": True,
-    }
 
 
 def check_server_args(cfg: ResolvingConfig) -> None:

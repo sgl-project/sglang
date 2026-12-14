@@ -35,8 +35,8 @@ production code, which moves to `python/sglang/test/`; code an open PR is about 
 (#48366 left the gfx950 kernels that #46693 wired two days later); a predicate true for
 every in-tree value but not for plugin registrations (#27977 kept plugins with
 `supports_overlap=False` running, with a warning); `from sgl_kernel import X` under an XPU
-branch, which `sgl-kernel-xpu` serves (#32114, #48789). A `mock.patch` target or a test that
-sets the dead field by hand to reach its branch goes with it (#33888, #47249).
+branch, which the `sglang-kernel-xpu` wheel serves (#32114, #48789). A `mock.patch` target
+or a test that sets the dead field by hand to reach its branch goes with it (#33888, #47249).
 Traps: a deletion updates importers on rarely run paths too (#23019 deleted a module that
 `fused_moe_native.py` still imported, breaking the `torch.compile` MoE path until #24069);
 after deleting an AOT op, rebuild from a clean tree, or a stale binding object fails at
@@ -622,11 +622,12 @@ copies went later (#19241, #19379). Two single-PR moves were reverted: #16879 de
 kernel that ROCm had registered four days earlier (re-landed keeping the AOT copy, #17658);
 #19437 left callers passing a dropped argument and JIT ops outside `register_custom_op`
 (#20012 fixed both).
-Spot: one PR that deletes under `sgl-kernel/csrc` or `common_extension*.cc` and adds the JIT
-twin; `common_extension_rocm.cc`, `setup_rocm.py` or an AMD workflow step naming the kernel;
+Spot: one PR that deletes code under `python/sglang/kernels/aot/csrc/` (including
+`common_extension*.cc`) and adds the JIT twin; `common_extension_rocm.cc`, `setup_rocm.py`
+or an AMD workflow step naming the kernel;
 `try: import <jit module> except: fallback` (the JIT import never fails, compilation is lazy);
 wrapper arity changes.
-Not this pattern: the `sgl_kernel` wheel's Python API may forward to the new implementation
+Not this pattern: the `sglang-kernel` wheel's Python API may forward to the new implementation
 for a release (#19437).
 Trap: deleting the AOT copy deletes the bitwise reference too; keep a torch reference in the
 JIT test (#18067).
@@ -755,17 +756,18 @@ A cleanup must not fight these. Leave their dual paths, gates and half-moved cod
 unless the change is part of the tracked series. Several trackers were closed by the
 inactivity bot with work left (G9); treat them as stalled, with their rules still binding.
 
-- Weight loader v2: `SGLANG_ENABLE_WEIGHT_LOADER_V2` (default off) and the dual paths in
-  `llama.py` / `qwen2.py` are a migration gate. Only the first step landed (#28671); RFC
-  #24703 is open again, the revival #42069 is idle, and #47170 also redesigns loading.
+- Weight loader v2: `llama.py` and `qwen2.py` keep the legacy loader as the default and
+  opt into v2 with `SGLANG_ENABLE_WEIGHT_LOADER_V2`. Check the migration plan (#31051)
+  and its legacy/v2 equivalence criteria before consolidating either path.
 - RuntimeContext (#30696, open): new code reads `get_<namespace>()`; `ServerArgs.override` /
   `derive` must not come back (#33490, #33887, #36255). Per-role publishing is not done.
 - mem_cache: `pool/` has not started (#35647 open; RFC #25371 bot-closed, its rules stand:
   `[mem_cache][N/N]` titles, no shims, mechanical-refactor-verify).
 - Radix cache (#20415): Rust is the default TreeCore since #39627, with a central fallback to
   the Python core (keep it). Removing `RadixCache` and its subclasses is still pending.
-- PD transfer (#34510): transport steps are open (#46460, #46614); wire changes wait for a
-  version frame. Do not hand-dedup the `conn.py` files.
+- PD transfer: Mooncake, NIXL and Mori each have a backend `transport.py`. Follow the
+  shared-protocol plan (#34510) when consolidating their `conn.py` files. Changes to
+  the wire frames require a version frame and a window in which both formats can be read.
 - Quantization layout (#38004, bot-closed after step 1, #37552): no drive-by splits of the
   large method files; a split restarts the series with the RFC author.
 - MoE runners (#8715, bot-closed): backend code inside quantization `apply()` is meant to move
