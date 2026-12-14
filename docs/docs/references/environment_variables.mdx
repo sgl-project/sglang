@@ -800,6 +800,17 @@ SGLang supports various environment variables that can be used to configure its 
   </tbody>
 </table>
 
+### Experimental Qwen4 greedy LM head
+
+On NVIDIA GB10 and N1X, a single-request Qwen4 greedy decode can screen vocabulary rows before sampling. Set both variables in the worker environment before starting the server.
+
+| Variable | Effect | Default |
+| --- | --- | --- |
+| `SGLANG_QWEN4_SCREENED_GREEDY_HEAD=1` | Capture an additional batch-size-one CUDA graph for the dense BF16 Qwen4 head with 248320 vocabulary rows and hidden size 2048. The screen requires TP1 and PP1. If the score intervals overlap after verification, SGLang runs the native head and sampler. | `false` |
+| `SGLANG_ALLOW_BF16_REDUCED_PRECISION_REDUCTION=0` | Disable reduced-precision BF16 matmul reductions in the worker. The screen requires this setting. Use the same value in dense control runs to compare speed and token IDs. | PyTorch's current setting |
+
+Packing this head adds 487 MiB for INT8 weights and bounds, in addition to graph memory. The screen applies to unmodified greedy sampling. Logprobs, penalties, grammar, watermarking, speculation, and other batch sizes use the ordinary logits graph. With `SGLANG_LOG_DECODE_GRAPH_KEY=1`, eligible replays log `logits=screened_greedy`. An online weight update invalidates the packed weights and returns decoding to the dense path. The screening algorithm builds on [exact-lm-head](https://github.com/bbopen/exact-lm-head).
+
 ## Quantization
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

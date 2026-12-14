@@ -125,6 +125,7 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
 
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
 VERIFY_VOCAB_SHARDS = "vocab_shards"
+SCREENED_GREEDY = "screened_greedy"
 VERIFY_FULL_LOGITS = "full_logits"
 VERIFY_LOGITS_VARIANTS = (VERIFY_VOCAB_SHARDS, VERIFY_FULL_LOGITS)
 
@@ -310,6 +311,10 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+
+    # BS1 body-only graphs expose one final hidden row to the eager head.
+    deferred_head_input: Optional[torch.Tensor] = None
+    screened_token_ids: Optional[torch.Tensor] = None
 
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
@@ -690,6 +695,10 @@ class LogitsProcessor(nn.Module):
         multi_item_delimiter_indices = None
         token_indices_to_pool = None
         if isinstance(logits_metadata, ForwardBatch):
+            if logits_metadata.defer_logits_to_eager:
+                return LogitsProcessorOutput(
+                    next_token_logits=None, deferred_head_input=hidden_states
+                )
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             token_indices_to_pool = logits_metadata.token_indices_to_pool
             verify_vocab_shards = self._batch_vocab_shards(logits_metadata)

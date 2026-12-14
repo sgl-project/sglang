@@ -438,6 +438,39 @@ class TestAttentionVariantSizes(CustomTestCase):
                     self.assertEqual(replayed, label, bs)
 
 
+class TestScreenedHeadGraph(CustomTestCase):
+    def test_body_graph_keeps_dense_sibling_and_only_captures_bs1(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.layers.logits_processor import SCREENED_GREEDY
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_logits_variant,
+        )
+
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner._capture_screened_head = True
+        runner.capture_bs, runner.compile_bs = [1, 2], []
+        runner.captured_req_width, runner.record_nolora_graph = 1, False
+        runner.model_runner = SimpleNamespace(model=None, device="cpu", gpu_id=0)
+        runner.backend = SimpleNamespace(
+            prepare_capture_forward=lambda *a, **k: nullcontext()
+        )
+        captured = []
+        runner.capture_one_shape = lambda bs, *args: captured.append(
+            (bs, get_capture_logits_variant())
+        )
+        with mock.patch.object(
+            mod, "get_parallel", return_value=SimpleNamespace(tp_rank=1, tp_group=None)
+        ):
+            runner._capture_one_stream()
+        self.assertEqual(captured, [(2, None), (1, None), (1, SCREENED_GREEDY)])
+        with mock.patch(
+            "sglang.srt.layers.screened_greedy.can_screen_decode", return_value=True
+        ):
+            self.assertEqual(runner._resolve_logits_variant(None), SCREENED_GREEDY)
+            self.assertIsNone(runner._resolve_logits_variant(None, padded=True))
+
+
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
     """Every graph variant of a token tier must replay the staged live layout."""
 
