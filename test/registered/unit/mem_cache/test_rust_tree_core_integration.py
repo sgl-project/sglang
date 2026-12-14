@@ -1251,10 +1251,10 @@ def test_path_order_namespaces_and_detached_snapshots(backend, is_eagle):
     other = insert(tokens, "second")
     before = core.collect_path_info((other, root, leaf, other))
     assert before == (
-        (TreePathNodeInfo(other, root, 0, length, length, 0),),
+        (TreePathNodeInfo(other, root, 0, length, length, 0, 0),),
         (),
-        (TreePathNodeInfo(leaf, root, 0, length, length, 0),),
-        (TreePathNodeInfo(other, root, 0, length, length, 0),),
+        (TreePathNodeInfo(leaf, root, 0, length, length, 0, 0),),
+        (TreePathNodeInfo(other, root, 0, length, length, 0, 0),),
     )
     with pytest.raises(AttributeError):
         before[0][0].path_end = 99
@@ -1271,12 +1271,12 @@ def test_path_order_namespaces_and_detached_snapshots(backend, is_eagle):
     path = core.collect_path_info([leaf])[0]
     split = 3 - int(is_eagle)
     assert len(path) == 2
-    assert path[0] == TreePathNodeInfo(path[0].node_id, root, 0, split, split, 2)
+    assert path[0] == TreePathNodeInfo(path[0].node_id, root, 0, split, split, 2, 0)
     assert path[1] == TreePathNodeInfo(
-        leaf, path[0].node_id, split, length, length - split, 0
+        leaf, path[0].node_id, split, length, length - split, 0, 0
     )
     assert [node.num_children for node in chain] == [1, 0]
-    assert before[2] == (TreePathNodeInfo(leaf, root, 0, length, length, 0),)
+    assert before[2] == (TreePathNodeInfo(leaf, root, 0, length, length, 0, 0),)
     core.reset()
     with pytest.raises(KeyError):
         core.collect_path_info([leaf])
@@ -1288,15 +1288,15 @@ def test_path_order_namespaces_and_detached_snapshots(backend, is_eagle):
 @pytest.mark.parametrize("backend", ["python", "rust"])
 def test_full_lock_path_reports_split_edges_and_lock_counts(backend):
     core = _tree_core(backend)
-    root = core.root_node_handle()
-    assert core.full_lock_path(root) == []
     leaf = _insert(core, [1, 2, 3, 4, 5, 6], list(range(10, 16))).last_device_node
     sibling = _insert(core, [1, 2, 3, 7, 8], list(range(20, 25))).last_device_node
-    parent = core.collect_path_info([leaf])[0][0].node_id
     core.inc_lock_ref(leaf)
     core.inc_lock_ref(sibling)
-    assert core.full_lock_path(leaf) == [(leaf, 3, 1), (parent, 3, 2)]
-    assert core.full_lock_path(sibling) == [(sibling, 2, 1), (parent, 3, 2)]
+    for path, leaf_len in zip(core.collect_path_info([leaf, sibling]), (3, 2)):
+        assert [(edge.full_value_len, edge.full_lock_ref) for edge in path] == [
+            (3, 2),
+            (leaf_len, 1),
+        ]
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -1311,7 +1311,7 @@ def test_host_only_and_root_adjustments_are_noops(backend, is_eagle):
         root, key, torch.arange(100, 100 + len(key)), ["hash"] * len(key)
     ).inserted_host_node
     assert core.collect_path_info([host]) == (
-        (TreePathNodeInfo(host, root, 0, len(key), None, 0),),
+        (TreePathNodeInfo(host, root, 0, len(key), None, 0, 0),),
     )
     for node in (root, host):
         for delta in (-10, 0, 10):

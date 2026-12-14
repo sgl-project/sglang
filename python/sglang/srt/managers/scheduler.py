@@ -155,10 +155,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
-from sglang.srt.managers.decode_preemption import (
-    DecodePreemptor,
-    available_and_evictable_tokens,
-)
+from sglang.srt.managers.decode_preemption import DecodePreemptor
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -792,7 +789,18 @@ class Scheduler(
         self.init_prefill_delayer()
         self.init_priority_preemption()
         self.init_new_token_ratio_tracker()
-        self.maybe_init_decode_preemptor()
+        schedule, parallel = get_schedule(), get_parallel()
+        self.decode_preemptor = DecodePreemptor.maybe_create(
+            wait_s=schedule.uniboost_preempt_wait_s,
+            quantum_tokens=schedule.uniboost_preempt_quantum_tokens,
+            max_per_req=schedule.uniboost_preempt_max_per_req,
+            dp_rank=parallel.dp_rank or 0,
+            attn_tp_size=parallel.attn_tp_size,
+            attn_cp_size=parallel.attn_cp_size,
+            pp_size=parallel.pp_size,
+            tree_supports_mamba=self.tree_cache.supports_mamba(),
+            tree_supports_swa=self.tree_cache.supports_swa(),
+        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -3392,20 +3400,6 @@ class Scheduler(
             stream_output=self.output_streamer.stream_output,
         )
 
-    def maybe_init_decode_preemptor(self) -> None:
-        """UniBoost decode time-slicing for first-token-starved waiters; None when off."""
-        self.decode_preemptor = DecodePreemptor.maybe_create(
-            wait_s=get_schedule().uniboost_preempt_wait_s,
-            quantum_tokens=get_schedule().uniboost_preempt_quantum_tokens,
-            max_per_req=get_schedule().uniboost_preempt_max_per_req,
-            dp_rank=get_parallel().dp_rank or 0,
-            attn_tp_size=get_parallel().attn_tp_size,
-            attn_cp_size=get_parallel().attn_cp_size,
-            pp_size=get_parallel().pp_size,
-            tree_supports_mamba=self.tree_cache.supports_mamba(),
-            tree_supports_swa=self.tree_cache.supports_swa(),
-        )
-
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
         if self.schedule_planner.uniboost_gamma_ada is not None:
@@ -5949,19 +5943,18 @@ class Scheduler(
             now_s=now_s,
             waiting_queue=self.waiting_queue,
             running_reqs=batch.reqs,
-            have_tokens=available_and_evictable_tokens(
-                allocator=self.token_to_kv_pool_allocator, tree_cache=self.tree_cache
-            ),
+            have_tokens=self.token_to_kv_pool_allocator.available_size()
+            + self.tree_cache.evictable_size(),
             tree_cache=self.tree_cache,
             new_token_ratio=self.new_token_ratio_tracker.current,
             page_size=self.logical_page_size,
             chunked_req=self.chunked_req,
             num_mixed_decode_tokens=len(batch.reqs) if self.is_mixed_chunk else 0,
         )
-        if plan is None:
-            return
-        if self.max_queued_requests is not None and (
-            len(self.waiting_queue) + len(plan.victim_indices) > self.max_queued_requests
+        if plan is None or (
+            self.max_queued_requests is not None
+            and len(self.waiting_queue) + len(plan.victim_indices)
+            > self.max_queued_requests
         ):
             return
         if self.decode_offload_manager is not None:

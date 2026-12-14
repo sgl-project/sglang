@@ -427,9 +427,7 @@ def retract_decode(
 def preempt_decode(
     *, batch: ScheduleBatch, indices: Tuple[int, ...], request_retirer: RequestRetirer
 ) -> List[Req]:
-    """Release the requests at ``indices`` into the radix tree so they resume
-    from their cached KV, and drop them from the batch; returns them in index
-    order."""
+    """Checkpoint and remove selected decodes, in batch order."""
     drop = set(indices)
     preempted = [batch.reqs[i] for i in sorted(drop)]
     for req in preempted:
