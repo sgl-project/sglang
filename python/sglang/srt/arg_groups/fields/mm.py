@@ -76,7 +76,9 @@ class Mm(msgspec.Struct):
         Arg(
             help="Multimodal preprocessing config, a json config contains keys: `image`, `video`, `audio`, "
             "and `video_preprocessing_device`, the device the token-space processor decodes and preprocesses "
-            'a video request on (e.g. `{"video_preprocessing_device": "cpu"}`)',
+            'a video request on (e.g. `{"video_preprocessing_device": "cpu"}`). '
+            'For Uvicorn multi-tokenizer workers, `{"video": {"worker_gpu_ids": [0, 1]}}` '
+            'assigns logical CUDA IDs to worker slots (CPU feature transport only).',
             type_parser=json.loads,
         ),
     ] = None
