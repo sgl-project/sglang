@@ -21,7 +21,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_model, get_pa
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestNativeMoeRoutingPolicy(CustomTestCase):
@@ -180,7 +180,13 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         ):
             self.assertEqual(routing_method_type, policy)
             if not block_quant:
-                self.assertEqual(routing_logits.dtype, torch.bfloat16)
+                # DeepSeekV3 routing keeps the gate's FP32 logits; others get BF16.
+                expected_dtype = (
+                    self.logits.dtype
+                    if routing_method_type == RoutingMethodType.DeepSeekV3
+                    else torch.bfloat16
+                )
+                self.assertEqual(routing_logits.dtype, expected_dtype)
                 self.assertFalse(kwargs["use_routing_scales_on_input"])
             if routing_method_type == RoutingMethodType.DeepSeekV3:
                 scores = routing_logits.float().sigmoid()

@@ -21,7 +21,13 @@ from packaging import version
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen.runtime.utils.image_io import temporary_media_directory
 from sglang.srt.environ import envs
-from sglang.srt.multimodal.media_budget import charge_base64, charge_media_bytes
+from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    ByteBudget,
+    charge_base64,
+    charge_media_bytes,
+    check_decoded_bytes,
+)
 from sglang.srt.multimodal.media_io import get_image_bytes as srt_get_image_bytes
 from sglang.srt.multimodal.media_io import media_url_timeout, open_remote_media
 
@@ -126,13 +132,15 @@ def preprocess_image(
 
     # upload compact pixels; the lookup table preserves the CPU FP32 rounding
     pixels = torch.from_numpy(np.array(image)).to(device, non_blocking=True)
-    resize_rgb = get_kernel("mm.lanczos_resize")
+    resize_rgb = get_kernel("mm.resize_rgb")
     if crop == (0, 0, height, width):
         crop = None
     pixels = resize_rgb(
         pixels,
         height,
         width,
+        filter="lanczos",
+        reference="pillow",
         crop=crop,
         mean=(0.5, 0.5, 0.5),
         std=(0.5, 0.5, 0.5),
@@ -344,34 +352,75 @@ def _read_video_frames(
     video: str, max_frames: int | None = None
 ) -> list[PIL.Image.Image]:
     pil_images = []
+    decoded = ByteBudget(MAX_DECODED_BYTES)
     if video.endswith(".gif"):
         gif = PIL.Image.open(video)
         try:
             while max_frames is None or len(pil_images) < max_frames:
+                decoded.charge(gif.width * gif.height * len(gif.getbands()))
                 pil_images.append(gif.copy())
+                if max_frames is not None and len(pil_images) == max_frames:
+                    break
                 gif.seek(gif.tell() + 1)
         except EOFError:
             pass
+        finally:
+            gif.close()
 
     else:
-        import imageio
-
-        try:
-            imageio.plugins.ffmpeg.get_exe()
-        except AttributeError:
-            raise AttributeError(
-                "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
-            ) from None
-
-        with imageio.get_reader(video) as reader:
-            # Closing the reader early stops the ffmpeg subprocess, so a prefix
-            # costs only the frames it needs.
-            for frame in reader:
-                pil_images.append(PIL.Image.fromarray(frame))
-                if max_frames is not None and len(pil_images) >= max_frames:
-                    break
+        for frame in _iter_ffmpeg_frames(video, max_frames):
+            decoded.charge(frame.nbytes)
+            pil_images.append(PIL.Image.fromarray(frame))
 
     return pil_images
+
+
+def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarray]:
+    import imageio
+
+    try:
+        imageio.plugins.ffmpeg.get_exe()
+    except AttributeError:
+        raise AttributeError(
+            "`Unable to find an ffmpeg installation on your machine. Please install via `pip install imageio-ffmpeg"
+        ) from None
+
+    with imageio.get_reader(video) as reader:
+        size = reader.get_meta_data().get("size")
+        if size:
+            check_decoded_bytes(size[0] * size[1] * 3)
+        # Closing the reader early stops the ffmpeg subprocess, so a prefix
+        # costs only the frames it needs.
+        for count, frame in enumerate(reader, start=1):
+            yield frame
+            if max_frames is not None and count >= max_frames:
+                break
+
+
+def iter_video_frames(
+    video: str, max_frames: int | None = None
+) -> Iterator[np.ndarray | PIL.Image.Image]:
+    """Yield the frames :func:`load_video` returns, one at a time as they decode.
+
+    A local non-GIF clip yields the decoder's ``uint8 [H, W, C]`` arrays, and URLs
+    and GIFs yield :func:`load_video`'s PIL images.
+    """
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError(f"max_frames must be positive, got {max_frames}.")
+    if video.endswith(".gif") or not os.path.isfile(video):
+        yield from load_video(video, max_frames=max_frames)
+        return
+    for frame in _iter_ffmpeg_frames(video, max_frames):
+        check_decoded_bytes(frame.nbytes)
+        yield np.asarray(frame)
+
+
+def rgb_hwc_uint8(frame: np.ndarray | PIL.Image.Image) -> np.ndarray:
+    if isinstance(frame, np.ndarray):
+        if frame.dtype == np.uint8 and frame.ndim == 3 and frame.shape[2] == 3:
+            return frame
+        frame = PIL.Image.fromarray(frame)
+    return np.asarray(frame.convert("RGB"), dtype=np.uint8)
 
 
 def get_default_height_width(

@@ -1,11 +1,15 @@
-import asyncio
 import concurrent.futures
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.media_budget import (
+    MediaThreadPool,
+    cpu_only_media_tasks,
+    wait_for_all,
+    worker_result,
+)
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -17,6 +21,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils import logger
 
 
@@ -35,6 +40,8 @@ class MultimodalProcessorMixin:
     """Share media loading and preprocessing resources across training and serving."""
 
     gpu_image_decode = True  # Enable device image decoding by default
+    # False keeps images in their stored orientation, ignoring the EXIF tag.
+    apply_exif_orientation = True
     gpu_video_decode = True
     smart_rgb_conversion = False
     auto_mm_io_worker_num = 4
@@ -44,12 +51,19 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
+    # Model dtype that image and video pixel values are cast to before transport.
+    _pixel_values_dtype: Optional[torch.dtype] = None
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
 
     def _worker_thread_initializer(self):
         """Runs first on every IO and processor worker thread; None runs nothing."""
+        return None
+
+    def _worker_task_setup(self):
+        """Runs before every IO and processor worker task not submitted inside
+        `cpu_only_media_tasks()`; None runs nothing."""
         return None
 
     def _initialize_processor(self, hf_config, _processor, *, processor_config):
@@ -95,6 +109,7 @@ class MultimodalProcessorMixin:
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
             initializer=self._worker_thread_initializer(),
+            prepare_task=self._worker_task_setup(),
         )
         if self.mm_io_worker_num > 4:
             logger.info(
@@ -127,6 +142,7 @@ class MultimodalProcessorMixin:
                     lambda: self._processor,
                     self.mm_processor_worker_num,
                     initializer=self._worker_thread_initializer(),
+                    prepare_task=self._worker_task_setup(),
                 )
             except Exception:
                 logger.warning(
@@ -177,7 +193,20 @@ class MultimodalProcessorMixin:
         with torch.cuda.use_mem_pool(pool, device=device):
             yield
 
+    def _cast_pixel_values(self, value):
+        if (
+            self._pixel_values_dtype is not None
+            and isinstance(value, torch.Tensor)
+            and value.dtype == torch.float32
+        ):
+            return value.to(self._pixel_values_dtype)
+        return value
+
     def _move_processor_output_to_cpu(self, result):
+        # Cast while still on the GPU so the host copy moves half the bytes.
+        for key in ("pixel_values", "pixel_values_videos"):
+            if key in result:
+                result[key] = self._cast_pixel_values(result[key])
         # Deferred: the hash is computed on the GPU tensor first, and
         # _precompute_hashes_before_cpu_transfer moves it down afterwards.
         if (
@@ -189,7 +218,7 @@ class MultimodalProcessorMixin:
                 if feature_name in result and isinstance(
                     result[feature_name], torch.Tensor
                 ):
-                    result[feature_name] = result[feature_name].to("cpu")
+                    result[feature_name] = copy_to_host(result[feature_name])
 
     @classmethod
     def _load_single_item(
@@ -212,7 +241,11 @@ class MultimodalProcessorMixin:
             return data
         try:
             if modality == Modality.IMAGE:
-                img, _ = load_image(data, cls.gpu_image_decode)
+                img, _ = load_image(
+                    data,
+                    cls.gpu_image_decode,
+                    apply_exif_orientation=cls.apply_exif_orientation,
+                )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded to a device tensor
                 # PIL decodes lazily; do it here in the io worker so the decode
@@ -240,6 +273,11 @@ class MultimodalProcessorMixin:
         else:
             return None
         raise error from cause
+
+    @classmethod
+    def _loads_on_cpu(cls, data, modality: Modality) -> bool:
+        """Whether `_load_single_item` keeps this item off the GPU."""
+        return modality == Modality.AUDIO or cls._is_preprocessed_input(data)
 
     @staticmethod
     def _get_preprocessed_input_format(data):
@@ -304,15 +342,16 @@ class MultimodalProcessorMixin:
                 idx,
                 type(data),
             )
-            future = self.io_executor.submit(
-                self.__class__._load_single_item,
-                data,
-                modality,
-                None,  # frame_count_limit: no consider for fast path
-                audio_sample_rate,
-                discard_alpha_channel,
-                **load_kwargs,
-            )
+            with cpu_only_media_tasks(self._loads_on_cpu(data, modality)):
+                future = self.io_executor.submit(
+                    self.__class__._load_single_item,
+                    data,
+                    modality,
+                    None,  # frame_count_limit: no consider for fast path
+                    audio_sample_rate,
+                    discard_alpha_channel,
+                    **load_kwargs,
+                )
             futures.append((modality, idx, future))
 
         return futures
@@ -396,9 +435,11 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
+        group = [future for _, _, future in futures]
+        await wait_for_all(group)
         for modality, idx, future in futures:
             try:
-                result = await asyncio.wrap_future(future)
+                result = await worker_result(future, group)
             except ValueError as e:
                 logger.info(
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
