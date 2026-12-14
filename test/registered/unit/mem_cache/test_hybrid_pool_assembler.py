@@ -251,6 +251,7 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
     pool.dsa_kv_cache_store_fp8 = False
     pool.host_capacity_tokens = None
     pool.skip_topk_layers = [False] * layer_num
+    pool.skip_kv_layers = [False] * layer_num
     pool.index_key_cache = SimpleNamespace(
         buffer=[torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(layer_num)]
     )
@@ -505,6 +506,49 @@ class TestKvHostPoolRow(CustomTestCase):
                 pool, (draft,), host_cls=hybrid_pool_assembler.MLATokenToKVPoolHost
             )
         self._build(pool, (_dsa_pool_stub(layer_num=1),))
+
+    def test_kv_sharing_elision_compacts_mla_host_target_layer_num(self):
+        pool = _dsa_pool_stub(layer_num=4)
+        pool.skip_kv_layers = [False, True, False, True]
+        for i, skip in enumerate(pool.skip_kv_layers):
+            if skip:
+                pool.kv_buffer[i] = torch.zeros(
+                    (0, 1, pool.kv_cache_dim), dtype=pool.store_dtype
+                )
+        pool.data_ptrs = torch.tensor(
+            [b.data_ptr() for b in pool.kv_buffer], dtype=torch.uint64
+        )
+        seen = {}
+
+        def fake_host(buffer_info, ratio, size, page_size, layout, **kwargs):
+            seen["layer_indices"] = buffer_info.layer_indices
+            seen["target_layer_num"] = kwargs["target_layer_num"]
+            return SimpleNamespace(layer_num=kwargs["target_layer_num"])
+
+        with (
+            patch.object(hybrid_pool_assembler, "MLATokenToKVPoolHost", fake_host),
+            patch.object(
+                hybrid_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(dcp_enabled=False),
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "get_memory",
+                return_value=SimpleNamespace(
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_mem_layout="page_first",
+                    hicache_io_backend="kernel",
+                ),
+            ),
+            patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+        ):
+            hybrid_pool_assembler.build_kv_host_pool(kv_pool=pool, page_size=64)
+        self.assertEqual(seen["layer_indices"], (0, 2))
+        self.assertEqual(seen["target_layer_num"], 2)
 
 
 class TestDevicePoolPlanning(CustomTestCase):

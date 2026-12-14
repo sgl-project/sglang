@@ -223,6 +223,11 @@ def is_mistral_large_4(config) -> bool:
     )
 
 
+def uses_dsa_fp8_cast_on_write(config) -> bool:
+    """Raw-fp8 DSA KV cast on write; the trtllm fused-q path builds fp8 q to match."""
+    return is_kimi_k31(config) or is_mistral_large_4(config)
+
+
 def get_dsa_config(config):
     # Multimodal wrappers (Pixtral) keep the DSA fields on their text config.
     if _hf_attr(config, "index_topk") is None:

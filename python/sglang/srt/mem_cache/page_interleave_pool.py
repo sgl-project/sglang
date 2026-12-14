@@ -765,7 +765,8 @@ class PageInterleaveMLATokenToKVPool(PageInterleaveKVPoolMixin, MLATokenToKVPool
         return {"kv": ((rows, 1, self.kv_cache_dim), self.store_dtype)}
 
     def _gather_pairs(self, local_layer: int):
-        return [(self.kv_buffer[local_layer], "kv")]
+        kv_buf = self.kv_buffer[local_layer]
+        return [(kv_buf, "kv")] if kv_buf.shape[0] else []
 
     def _scratch_kv(self, slot: _ScratchSlot) -> torch.Tensor:
         kv = slot.tensors["kv"]

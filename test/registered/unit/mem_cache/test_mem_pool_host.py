@@ -1102,6 +1102,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool = object.__new__(DSATokenToKVPool)
         pool.__dict__.update(
             layer_num=5,
+            skip_kv_layers=[False] * 5,
             device="cpu",
             layer_shard_enabled=False,
             store_dtype=torch.bfloat16,
@@ -1255,6 +1256,181 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             torch.testing.assert_close(pool.kv_buffer[layer], expected)
         self.assertEqual(pool.kv_buffer[1].shape[0], 0)
         pool.index_key_cache.move.assert_called_once_with(tgt, src)
+
+    def test_kv_sharing_consumers_elided_in_mla_and_indexer_host_pools(self):
+        """Shared-KV consumers skip device/host latent rows while keeping live
+        indexer K rows on backup and per-layer load."""
+        from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
+            prepare_host_pool_config,
+        )
+        from sglang.srt.mem_cache.pool_host.page_unified import (
+            resolve_kv_host_geometry,
+        )
+
+        pool = self._stub()
+        # Layers 2 and 4 are KV-sharing consumers (0-row latent, live indexer K);
+        # layers 1 and 3 skip topk (live latent, 0-row indexer K).
+        pool.skip_kv_layers = [False, False, True, False, True]
+        pool.skip_topk_layers = [False, True, False, True, False]
+        for layer_id, skip in enumerate(pool.skip_kv_layers):
+            if skip:
+                pool.kv_buffer[layer_id] = torch.zeros(
+                    (0, 1, pool.kv_cache_dim), dtype=pool.store_dtype
+                )
+        pool.data_ptrs = torch.tensor(
+            [b.data_ptr() for b in pool.kv_buffer], dtype=torch.uint64
+        )
+        for layer_id, skip in enumerate(pool.skip_topk_layers):
+            if skip:
+                pool.index_key_cache.buffer[layer_id] = torch.zeros(
+                    (0, 64 * 132), dtype=torch.uint8
+                )
+
+        kv_info, index_info = pool.get_device_pool_infos()
+        self.assertEqual(kv_info.layer_ids, (0, 1, 3))
+        self.assertEqual(kv_info.buffer_info.layer_indices, (0, 1, 3))
+        self.assertEqual(kv_info.buffer_info.device_layer_num, 5)
+        self.assertEqual(len(kv_info.buffer_info.buffers), 3)
+        self.assertEqual(
+            kv_info.buffer_info.data_ptrs.tolist(),
+            [pool.kv_buffer[i].data_ptr() for i in (0, 1, 3)],
+        )
+        self.assertEqual(index_info.layer_ids, (0, 2, 4))
+
+        geom_pf = resolve_kv_host_geometry(
+            pool,
+            page_size=64,
+            layout="page_first",
+            use_mla=True,
+            buffer_info=kv_info.buffer_info,
+        )
+        self.assertEqual(geom_pf.target_layer_num, 3)
+        geom_pu = resolve_kv_host_geometry(
+            pool,
+            page_size=64,
+            layout="page_unified",
+            use_mla=True,
+            buffer_info=kv_info.buffer_info,
+        )
+        self.assertEqual(geom_pu.target_layer_num, 3)
+        self.assertEqual(geom_pu.page_unified_layout.layer_num, 3)
+
+        with self.assertRaisesRegex(ValueError, "target_layer_num=3"):
+            MLATokenToKVPoolHost(
+                kv_info.buffer_info,
+                host_to_device_ratio=2,
+                host_size=0,
+                page_size=64,
+                layout="layer_first",
+                pin_memory=False,
+                device="cpu",
+                device_capacity_tokens=pool.size,
+                start_layer=pool.start_layer,
+                end_layer=pool.end_layer,
+                target_layer_num=5,
+            )
+
+        mla_host = MLATokenToKVPoolHost(
+            kv_info.buffer_info,
+            host_to_device_ratio=2,
+            host_size=0,
+            page_size=64,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=pool.size,
+            start_layer=pool.start_layer,
+            end_layer=pool.end_layer,
+            target_layer_num=3,
+        )
+        self.addCleanup(mla_host.destroy)
+        self.assertEqual(mla_host.layer_num, 3)
+        self.assertEqual(mla_host.target_layer_num, 3)
+        self.assertEqual(mla_host.storage_format_tag, "mla-compact-L3")
+
+        config = prepare_host_pool_config(
+            root=pool,
+            full_layer_mapping={i: i for i in range(pool.layer_num)},
+            transfer_layer_id_max=pool.layer_num,
+            transfer_page_size=mla_host.page_size,
+        )
+        index_sidecar = config.sidecars[0]
+        self.assertEqual(index_sidecar.layer_mapping, {0: 0, 2: 2, 4: 4})
+        indexer_host = DSAIndexerPoolHost(
+            index_sidecar.buffer_info,
+            layer_mapping=index_sidecar.device_to_host_layer,
+            target_device_layer_num=pool.layer_num,
+            num_host_pages=mla_host.page_num,
+            transfer_page_size=mla_host.page_size,
+            layout=mla_host.layout,
+            buffer_device=pool.device,
+            dtype=pool.store_dtype,
+            layer_sharded=False,
+            pin_memory=False,
+        )
+        self.addCleanup(indexer_host.destroy)
+
+        src_tokens = torch.arange(0, 64, dtype=torch.int64)
+        dst_tokens = torch.arange(64, 128, dtype=torch.int64)
+        host_tokens = torch.arange(0, 64, dtype=torch.int64)
+        saved_kv = {}
+        for layer_id in (0, 1, 3):
+            pool.kv_buffer[layer_id].fill_(layer_id + 1)
+            saved_kv[layer_id] = pool.kv_buffer[layer_id][src_tokens].clone()
+        saved_idx = {}
+        for layer_id in (0, 2, 4):
+            pool.index_key_cache.buffer[layer_id].fill_(layer_id + 10)
+            saved_idx[layer_id] = pool.index_key_cache.buffer[layer_id][0:1].clone()
+
+        def copy_rows(src_layers, dst_layers, src_indices, dst_indices, page_size=1):
+            self.assertEqual(len(src_layers), len(dst_layers))
+            for src_layer, dst_layer in zip(src_layers, dst_layers, strict=True):
+                dst_layer[dst_indices] = src_layer[src_indices]
+
+        with (
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.pool_host.mla.transfer_kv_direct",
+                side_effect=copy_rows,
+                create=True,
+            ),
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_direct",
+                side_effect=copy_rows,
+                create=True,
+            ),
+        ):
+            mla_host.backup_from_device_all_layer(
+                pool, host_tokens, src_tokens, "direct"
+            )
+            indexer_host.backup_from_device_all_layer(
+                pool, host_tokens, src_tokens, "direct"
+            )
+            for layer_id in (0, 1, 3):
+                pool.kv_buffer[layer_id].zero_()
+            for layer_id in (0, 2, 4):
+                pool.index_key_cache.buffer[layer_id].zero_()
+            for layer_id in range(pool.layer_num):
+                mla_host.load_to_device_per_layer(
+                    pool, host_tokens, dst_tokens, layer_id, "direct"
+                )
+                mapped = index_sidecar.layer_mapping.get(layer_id)
+                if mapped is not None:
+                    indexer_host.load_to_device_per_layer(
+                        pool, host_tokens, dst_tokens, mapped, "direct"
+                    )
+
+        for layer_id in (0, 1, 3):
+            torch.testing.assert_close(
+                pool.kv_buffer[layer_id][dst_tokens], saved_kv[layer_id]
+            )
+        for layer_id in (2, 4):
+            self.assertEqual(pool.kv_buffer[layer_id].shape[0], 0)
+        for layer_id in (0, 2, 4):
+            torch.testing.assert_close(
+                pool.index_key_cache.buffer[layer_id][1:2], saved_idx[layer_id]
+            )
+        for layer_id in (1, 3):
+            self.assertEqual(pool.index_key_cache.buffer[layer_id].shape[0], 0)
 
 
 class TestHostPagePadding(CustomTestCase):

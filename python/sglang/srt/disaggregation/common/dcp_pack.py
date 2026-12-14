@@ -21,17 +21,18 @@ def dcp_pack_buffer_bytes(
         raise ValueError(f"page_size must be positive, got {page_size}")
     if dcp_size <= 0:
         raise ValueError(f"dcp_size must be positive, got {dcp_size}")
-    if any(item_len < page_size for item_len in kv_item_lens):
+    active_item_lens = [item_len for item_len in kv_item_lens if item_len != 0]
+    if any(item_len < page_size for item_len in active_item_lens):
         raise ValueError(
-            "PD DCP pack requires each kv_item_len to span at least one page, "
+            "PD DCP pack requires each non-elided kv_item_len to span at least one page, "
             f"got {list(kv_item_lens)} with page_size={page_size}"
         )
-    if any(item_len % page_size != 0 for item_len in kv_item_lens):
+    if any(item_len % page_size != 0 for item_len in active_item_lens):
         raise ValueError(
             "PD DCP pack requires page-aligned kv_item_lens, "
             f"got {list(kv_item_lens)} with page_size={page_size}"
         )
-    token_item_lens = [item_len // page_size for item_len in kv_item_lens]
+    token_item_lens = [item_len // page_size for item_len in active_item_lens]
     rank_tokens = (max_tokens + dcp_size - 1) // dcp_size
     return dcp_size * rank_tokens * sum(token_item_lens)
 
@@ -54,7 +55,11 @@ def try_pack_dcp_src(
     if n == 0:
         empty = np.empty((0,), dtype=np.int64)
         return [], empty
-    required = n * sum(int(item_len) for item_len in token_item_lens)
+    active = [i for i, item_len in enumerate(token_item_lens) if int(item_len) > 0]
+    if not active:
+        base = pack_buffer.get_ptr() + pack_offset_bytes
+        return [base] * len(token_item_lens), np.arange(n, dtype=np.int64)
+    required = n * sum(int(token_item_lens[i]) for i in active)
     required_end = pack_offset_bytes + required
     if (
         pack_capacity_bytes is not None and required > pack_capacity_bytes
@@ -74,11 +79,18 @@ def try_pack_dcp_src(
     row_indices = torch.as_tensor(
         src_token_indices, device=pack.device, dtype=torch.int64
     )
+    active_ptrs = [kv_data_ptrs[i] for i in active]
+    active_lens = [token_item_lens[i] for i in active]
+    active_src_lens = (
+        [src_token_item_lens[i] for i in active]
+        if src_token_item_lens is not None
+        else None
+    )
     gather_stream = pack_buffer.get_gather_stream()
     gather_stream.wait_stream(pack_buffer.producer_stream())
     with device_stream_context(gather_stream):
         copy_mla_rows_into_pack(
-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
+            active_ptrs, row_indices, pack, active_lens, active_src_lens
         )
     gather_stream.synchronize()
 

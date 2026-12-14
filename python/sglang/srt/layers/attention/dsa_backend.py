@@ -24,6 +24,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
@@ -510,6 +511,8 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    # Single-entry per-forward dequantized KV cache reused across shared-KV consumers.
+    shared_kv_dequant_cache: Optional[tuple[tuple[int, int], torch.Tensor]] = None
 
 
 @torch.compile
@@ -999,7 +1002,7 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
-            and kimi_k31
+            and uses_dsa_fp8_cast_on_write(hf_config)
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -2946,6 +2949,16 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _can_cache_shared_kv(self, forward_batch: ForwardBatch) -> bool:
+        # Only eager extends: a captured or compiled forward would replay a stale entry.
+        return (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and not torch.compiler.is_compiling()
+            and not (is_cuda() and torch.cuda.is_current_stream_capturing())
+            and not self._is_in_breakable_cuda_graph()
+            and not self._is_in_tc_piecewise_cuda_graph()
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3205,16 +3218,16 @@ class DeepseekSparseAttnBackend(
         ):
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 # A shared-KV consumer's provider has already written the current rows.
-                _has_prefix = any(forward_batch.extend_prefix_lens_cpu) or (
-                    not save_kv_cache and self.has_shared_kv_consumers
+                reads_shared_kv = not save_kv_cache and self.has_shared_kv_consumers
+                has_prefix = (
+                    any(forward_batch.extend_prefix_lens_cpu) or reads_shared_kv
                 )
                 page_table_1 = topk_indices
                 page_table_1_flattened = self.forward_metadata.page_table_1_flattened
-                if (
-                    not save_kv_cache
-                    and self.has_shared_kv_consumers
-                    and page_table_1_flattened is None
-                ):
+                can_cache_shared_kv = reads_shared_kv and self._can_cache_shared_kv(
+                    forward_batch
+                )
+                if reads_shared_kv and page_table_1_flattened is None:
                     metadata = self.forward_metadata
                     page_table_1_flattened = torch.cat(
                         [
@@ -3224,12 +3237,14 @@ class DeepseekSparseAttnBackend(
                             )
                         ]
                     )
+                    if can_cache_shared_kv:
+                        metadata.page_table_1_flattened = page_table_1_flattened
 
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
                 if dsa_impl == "flashmla_sparse_q8":
-                    if _has_prefix:
+                    if has_prefix:
                         assert page_table_1_flattened is not None
                         return self._forward_flashmla_sparse_q8kv8(
                             q_nope=q_nope,
@@ -3275,11 +3290,30 @@ class DeepseekSparseAttnBackend(
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
                 # same inputs (concatenated q, dequantized bf16 KV, top-k list
                 # as the slot table) and differ only in the kernel they call.
-                if _has_prefix:
+                if has_prefix:
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
-                        kv_cache, page_table_1_flattened
-                    )
+                    if can_cache_shared_kv:
+                        # One entry per forward: consumers of the same provider buffer
+                        # and page table hit; another provider's layers miss.
+                        cache_key = (
+                            kv_cache.data_ptr(),
+                            page_table_1_flattened.data_ptr(),
+                        )
+                        cached = self.forward_metadata.shared_kv_dequant_cache
+                        if cached is not None and cached[0] == cache_key:
+                            kv_cache = cached[1]
+                        else:
+                            kv_cache = dequantize_k_cache_paged_dsa(
+                                kv_cache, page_table_1_flattened
+                            )
+                            self.forward_metadata.shared_kv_dequant_cache = (
+                                cache_key,
+                                kv_cache,
+                            )
+                    else:
+                        kv_cache = dequantize_k_cache_paged_dsa(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
@@ -5023,11 +5057,17 @@ class DeepseekSparseAttnBackend(
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and cos_sin_cache is None
             and q_rope is not None
+            and q.dtype == torch.bfloat16
+            and q_rope.dtype == torch.bfloat16
         )
         if q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q,
+                q_rope,
+                layer.tp_q_head_num,
+                pad_heads=not use_prims_ts,
+                zero_q_rope=layer.is_nope_layer,
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -5108,6 +5148,13 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
+            if cp_store_cache_loc is None and dsa_use_prefill_cp(forward_batch):
+                # NoPE layers skip the fused RoPE branch above; slice off any
+                # Interleave BCG padding rows before storing MLA KV.
+                n_store = cp_live_store_rows(forward_batch, k.shape[0], "MLA KV")
+                k = k[:n_store]
+                k_rope = k_rope[:n_store]
+                cp_store_cache_loc = forward_batch.out_cache_loc[:n_store]
             write_loc = KVWriteLoc.for_layer(forward_batch, layer)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
@@ -5583,9 +5630,12 @@ class DeepseekSparseAttnBackend(
         q_rope: torch.Tensor,
         num_heads: int,
         pad_heads: bool = True,
+        zero_q_rope: bool = False,
     ) -> torch.Tensor:
         q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_rope = (
+            None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        )
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = trtllm_padded_heads(num_heads) if pad_heads else num_heads

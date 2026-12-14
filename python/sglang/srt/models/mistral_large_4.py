@@ -7,8 +7,12 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
+    is_fp8_indexer_supported,
+)
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -39,6 +43,7 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -74,6 +79,15 @@ class IdentityRotaryEmbedding(nn.Module):
         return query, key
 
 
+def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+    # A provider's consumers attend through its attn_mqa, so all of them count.
+    return all(
+        layer_flag(config, "nope_layer_flags", reader)
+        for reader, source in enumerate(kv_source_layer_ids(config))
+        if source == layer_id
+    )
+
+
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def __init__(
         self,
@@ -100,6 +114,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
+            is_nope_layer=not has_rope and _kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
@@ -123,6 +138,18 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+            # Same as Kimi-K3 (kimi_k3.py): 64 measured on MI355X, 1024 not measured.
+            self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
+            if (
+                not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+                and is_fp8_indexer_supported()
+                and self.indexer.n_heads in (32, 64)
+                and self.indexer.index_topk in (512, 1024, 2048)
+                and self.indexer.num_init_tokens == 0
+                and self.indexer.num_local_tokens == 0
+            ):
+                self.indexer.use_prefill_lite_topk = True
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
@@ -354,7 +381,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            hidden_states,
             positions,
             forward_batch,
         )
@@ -394,7 +421,9 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
-        self._skip_rope_on_nope_indexers()
+        # On SM100 the Indexer builds these layers with skip_rope instead.
+        if not get_platform().is_sm100:
+            self._skip_rope_on_nope_indexers()
         self._configure_moe_layers()
 
     def forward(

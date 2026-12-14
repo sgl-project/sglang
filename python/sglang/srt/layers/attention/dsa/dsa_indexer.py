@@ -26,6 +26,7 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     halops_fp8_indexer_topk,
     is_fp8_indexer_supported,
 )
+from sglang.kernels.ops.attention.ssmax import ssmax_scale_head_gates
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     can_use_dsa_fused_store,
@@ -33,6 +34,7 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_all_gather_rows_,
@@ -233,6 +235,7 @@ if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
         fused_k_indexer_norm_rope,
         fused_k_indexer_norm_rope_store,
+        fused_k_indexer_norm_store,
     )
     from sglang.kernels.ops.attention.dsa.indexer_q import (
         fused_q_indexer_rope_first_quant,
@@ -373,6 +376,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         index_rope_dim = getattr(config, "index_rope_dim", None)
         if index_rope_dim is not None:
             rope_head_dim = index_rope_dim
+        indexer_nope_flags = getattr(config, "indexer_nope_layer_flags", None)
+        # Off SM100, Mistral Large 4 swaps an identity rope into these layers instead.
+        if (
+            indexer_nope_flags is not None
+            and indexer_nope_flags[layer_id]
+            and get_platform().is_sm100
+        ):
+            rope_head_dim = 0
+            # Unrounded FP32 Q scale, matching the NoPE fused K store kernel.
+            scale_fmt = None
         self.skip_rope = rope_head_dim == 0
         self.apply_hadamard = getattr(config, "index_apply_hadamard", True)
         self.bf16_head_gate = getattr(config, "index_bf16_head_gate", False)
@@ -510,6 +523,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.softmax_scale = self.head_dim**-0.5
         self.ssmax_scaling_s: Optional[nn.Parameter] = None
         self.ssmax_scaling_b: Optional[nn.Parameter] = None
+        self.q_input_norm: Optional[nn.Module] = None
         if config is not None and getattr(config, "indexer_ssmax_scaling", False):
             if not self.use_dsa_indexer_fusion:
                 raise NotImplementedError(
@@ -531,6 +545,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        self._split_lite_topk_rows = get_platform().is_sm100 and is_mistral_large_4(
+            config
+        )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -719,11 +736,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
+        allow_per_layer_nope = (
+            get_platform().is_sm100
+            and not is_neox_style
+            and getattr(config, "indexer_nope_layer_flags", None) is not None
+        )
         return (
             _is_cuda
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
             and (not is_neox_style or getattr(config, "index_fused_neox_rope", False))
-            and not self.skip_rope
+            and (not self.skip_rope or allow_per_layer_nope)
         )
 
     def _init_wk_weights_proj(self, prefix: str) -> None:
@@ -853,14 +875,111 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        inplace: bool = False,
     ) -> torch.Tensor:
         # SSMax scales each query head by log(pos + 1) * s + b. The factor must be
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
         log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
+        if (
+            weights_raw.is_cuda
+            and weights_raw.stride(-1) == 1
+            and not torch.compiler.is_compiling()
+        ):
+            return ssmax_scale_head_gates(
+                weights_raw,
+                log1p_pos,
+                self.ssmax_scaling_s,
+                self.ssmax_scaling_b,
+                inplace=inplace,
+            )
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
+
+    def _norm_q_lora(self, q_lora: torch.Tensor) -> torch.Tensor:
+        return q_lora if self.q_input_norm is None else self.q_input_norm(q_lora)
+
+    def _can_fuse_q_input_norm_fp8(self, q_lora: torch.Tensor) -> bool:
+        if (
+            self.q_input_norm is None
+            or not _is_cuda
+            or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            or q_lora.ndim != 2
+            or q_lora.dtype != torch.bfloat16
+            or not q_lora.is_cuda
+            or q_lora.shape[1] % 128 != 0
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        from functools import partial
+
+        from sglang.srt.layers.layernorm import LayerNorm
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8_utils import (
+            _deepgemm_block_fp8_supported,
+            deepgemm_w8a8_block_fp8_linear_with_fallback,
+        )
+
+        if not isinstance(self.q_input_norm, LayerNorm):
+            return False
+        method = getattr(self.wq_b, "quant_method", None)
+        weight_scale = getattr(
+            self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
+        )
+        if not (
+            type(method) is Fp8LinearMethod
+            and method.weight_block_size == [128, 128]
+            and method.quant_config.activation_scheme == "dynamic"
+            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and self.wq_b.bias is None
+            and weight_scale is not None
+        ):
+            return False
+        backend = method.w8a8_block_fp8_linear
+        if isinstance(backend, partial):
+            backend = backend.func
+        return (
+            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and _deepgemm_block_fp8_supported(
+                self.wq_b.weight.shape, method.weight_block_size, torch.bfloat16
+            )
+        )
+
+    def _project_q(
+        self, q_lora: torch.Tensor, *, num_tokens: Optional[int] = None
+    ) -> torch.Tensor:
+        # num_tokens slices before the input norm when there is one, else after wq_b.
+        if num_tokens is not None and self.q_input_norm is not None:
+            return self._project_q(q_lora[:num_tokens])
+        if self._can_fuse_q_input_norm_fp8(q_lora):
+            from sglang.kernels.ops.quantization.layernorm_fp8_quant import (
+                fused_layernorm_fp8_quant_ue8m0,
+            )
+            from sglang.srt.layers.quantization.fp8_utils import (
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+
+            norm = self.q_input_norm
+            q_fp8, x_scale = fused_layernorm_fp8_quant_ue8m0(
+                q_lora,
+                norm.weight if norm.elementwise_affine else None,
+                norm.bias if norm.use_bias else None,
+                norm.variance_epsilon,
+            )
+            weight_scale = getattr(
+                self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
+            )
+            return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                q_fp8,
+                self.wq_b.weight,
+                [128, 128],
+                weight_scale,
+                input_scale=x_scale,
+            )
+        q = self.wq_b(self._norm_q_lora(q_lora))[0]
+        return q if num_tokens is None else q[:num_tokens]
 
     def _fused_k_weights(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
@@ -1190,7 +1309,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(
                 self.half_device_sm_count
             ):
-                query, _ = self.wq_b(q_lora)
+                query = self._project_q(q_lora)
                 query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
                 q_rope, _ = torch.split(
                     query,
@@ -1212,7 +1331,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             current_stream.wait_stream(self.alt_stream)
         else:
-            query, _ = self.wq_b(q_lora)
+            query = self._project_q(q_lora)
             query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
             q_rope, _ = torch.split(
                 query, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
@@ -1315,7 +1434,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> None:
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
-        if self.skip_rope:
+        if self.skip_rope and not self.use_dsa_indexer_fusion:
             self._store_index_k_cache(
                 forward_batch=forward_batch,
                 layer_id=layer_id,
@@ -1329,6 +1448,38 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
         if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+            return
+        if self.skip_rope:
+            if (
+                _is_cuda
+                and not self.fp4_index_k
+                and out_cache_loc is not None
+                and not dsa_shards_index_k()
+                and can_use_dsa_fused_store(
+                    key_raw.dtype, out_cache_loc.dtype, page_size
+                )
+            ):
+                for buf, loc, rows in _index_k_write_targets(
+                    pool, layer_id, out_cache_loc
+                ):
+                    fused_k_indexer_norm_store(
+                        key_raw if rows is None else key_raw.index_select(0, rows),
+                        buf,
+                        loc,
+                        self.k_norm.weight,
+                        self.k_norm.bias,
+                        self.k_norm.variance_epsilon,
+                        page_size,
+                        hadamard=self.apply_hadamard and self.fused_indexer_hadamard,
+                    )
+                return
+            self._store_index_k_cache(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=self.k_norm(key_raw),
+                act_quant=act_quant,
+                out_cache_loc=out_cache_loc,
+            )
             return
         if (
             not _is_fp8_fnuz
@@ -1395,14 +1546,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             positions = positions[:num_tokens]
             out_cache_loc = out_cache_loc[:num_tokens]
 
+        fuse_ssmax_in_q = (
+            self.skip_rope and self.ssmax_scaling_s is not None and not self.fp4_index_k
+        )
         if self.alt_stream is None or not enable_dual_stream:
             key, weights_raw = self._fused_k_weights(x)
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(
-                weights_raw, positions, forward_batch
-            )
+            if not fuse_ssmax_in_q:
+                weights_raw = self._apply_ssmax_to_head_gates(
+                    weights_raw, positions, forward_batch, inplace=True
+                )
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1411,10 +1566,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
                 out_cache_loc=out_cache_loc,
             )
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
-            return self._fused_q_quant(q, weights_raw, positions)
+            q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                -1, self.n_heads, self.head_dim
+            )
+            return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
@@ -1427,19 +1582,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
-        weights_raw = self._apply_ssmax_to_head_gates(
-            weights_raw, positions, forward_batch
-        )
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
+            q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                -1, self.n_heads, self.head_dim
+            )
+
+        if not fuse_ssmax_in_q:
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch, inplace=True
+            )
 
         current_stream.wait_stream(self.alt_stream)
         self.alt_stream.wait_stream(current_stream)
-        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions)
+        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions, forward_batch)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
                 key,
@@ -1454,11 +1611,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return q_fp8, weights
 
     def _fused_q_quant(
-        self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        q: torch.Tensor,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.skip_rope:
+            ssmax_log1p_pos = (
+                None
+                if self.ssmax_scaling_s is None
+                else forward_batch.get_ssmax_log1p_positions(positions)
+            )
             return indexer_q_quant_head_gate(
-                q.contiguous(), weights_raw, self.softmax_scale, self.scale_fmt
+                q.contiguous(),
+                weights_raw,
+                self.softmax_scale,
+                self.scale_fmt,
+                bf16_head_gate=self.bf16_head_gate,
+                ssmax_log1p_pos=ssmax_log1p_pos,
+                ssmax_s=self.ssmax_scaling_s,
+                ssmax_b=self.ssmax_scaling_b,
             )
         return fused_q_indexer_rope_first_quant(
             q.contiguous(),
@@ -2112,6 +2285,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             row_lo, row_hi = 0, q_offset
             shard_q_bounds = metadata.attn_metadata.shard_q_bounds
+            tp_split = None
             if shard_q_bounds is not None:
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
@@ -2137,6 +2311,44 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_lo=row_lo,
                 )
                 return topk_result
+            if shard_q_bounds is None and self._split_lite_topk_rows:
+                tp_split = self._indexer_tp_split(
+                    forward_batch=forward_batch, q_offset=q_offset
+                )
+            if tp_split is not None:
+                row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
+                dst = torch.empty(
+                    (row_hi - row_lo, self.index_topk),
+                    dtype=torch.int32,
+                    device=q_fp8.device,
+                )
+                self._prefill_lite_topk(
+                    q_fp8[row_lo:row_hi],
+                    weights[row_lo:row_hi],
+                    k_fp8,
+                    k_scale,
+                    ks[row_lo:row_hi],
+                    ke[row_lo:row_hi],
+                    metadata,
+                    dst,
+                    row_lo=row_lo,
+                )
+                tp_split.group.all_gatherv(
+                    dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
+                )
+            else:
+                self._prefill_lite_topk(
+                    q_fp8[row_lo:row_hi],
+                    weights[row_lo:row_hi],
+                    k_fp8,
+                    k_scale,
+                    ks[row_lo:row_hi],
+                    ke[row_lo:row_hi],
+                    metadata,
+                    topk_result[row_lo:row_hi],
+                    row_lo=row_lo,
+                )
+            return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1

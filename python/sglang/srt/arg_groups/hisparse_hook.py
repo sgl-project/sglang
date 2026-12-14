@@ -132,6 +132,7 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         is_deepseek_dsa,
         is_deepseek_v4,
         is_minimax_sparse,
+        is_mistral_large_4,
     )
 
     hf_config = model_config_of(server_args).hf_config
@@ -150,7 +151,16 @@ def validate_hisparse(server_args: ServerArgs) -> None:
 
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":
-        if algorithm.upper() not in HISPARSE_VALIDATED_SPEC_ALGORITHMS:
+        # The DSpark worker binds the verify slots; validated on Mistral Large 4 only.
+        ml4_dspark = (
+            algorithm.upper() == "DSPARK"
+            and get_platform().is_sm100
+            and is_mistral_large_4(hf_config)
+        )
+        if (
+            algorithm.upper() not in HISPARSE_VALIDATED_SPEC_ALGORITHMS
+            and not ml4_dspark
+        ):
             raise ValueError(
                 f"--enable-hisparse has not validated speculative algorithm "
                 f"{algorithm!r}. Algorithms whose workers never bind HiSparse "
@@ -158,7 +168,8 @@ def validate_hisparse(server_args: ServerArgs) -> None:
                 "device locations (silent corruption); only validated "
                 "combinations are accepted: "
                 f"{', '.join(HISPARSE_VALIDATED_SPEC_ALGORITHMS)} (linear "
-                "speculation only, --speculative-eagle-topk 1)."
+                "speculation only, --speculative-eagle-topk 1), and DSPARK on "
+                "Mistral Large 4 (SM100)."
             )
         if (cfg.speculative_eagle_topk or 1) != 1:
             raise ValueError(

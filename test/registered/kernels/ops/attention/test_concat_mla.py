@@ -284,5 +284,70 @@ def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
     assert not buf[:, heads:].any()
 
 
+FP8 = torch.float8_e4m3fn
+requires_fp8_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() < (8, 9),
+    reason="float8_e4m3fn concat_and_cast_q_fp8_heads requires CUDA SM89+",
+)
+
+
+@requires_fp8_cuda
+@pytest.mark.parametrize("zero_rope", [True, False])
+@pytest.mark.parametrize("tokens", [0, 1, 7, 2048])
+# (16, 16) = ML4 TP4; (64, 64) = replicated; (96, 128) = non-pow2 padded heads.
+@pytest.mark.parametrize("heads,out_heads", [(16, 16), (64, 64), (96, 128)])
+def test_concat_and_cast_q_fp8_heads(heads, out_heads, tokens, zero_rope) -> None:
+    from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
+
+    torch.manual_seed(42)
+    kv_lora, rope = A_LAST_DIM, B_LAST_DIM
+    # Mirror absorbed BMM output: [H, T, kv_lora].transpose(0, 1).
+    q_nope = (
+        (torch.randn(heads, tokens, kv_lora, device=DEVICE) * 4)
+        .to(DTYPE)
+        .transpose(0, 1)
+    )
+    q_rope = torch.randn(tokens, heads, rope, device=DEVICE, dtype=DTYPE) * 2
+    sentinel = torch.full(
+        (tokens, out_heads, kv_lora + rope), 0x11, device=DEVICE, dtype=torch.uint8
+    )
+    out = sentinel.clone().view(FP8)
+
+    res = concat_and_cast_q_fp8_heads(out, q_nope, None if zero_rope else q_rope)
+    if tokens > 0:
+        assert res.data_ptr() == out.data_ptr()
+
+    # Exact reference: torch.cat([q_nope, q_pe], -1).to(fp8) on [:H],
+    # leaving padded heads [H:out_heads] untouched at 0x11.
+    ref = sentinel.clone()
+    q_pe = torch.zeros_like(q_rope) if zero_rope else q_rope
+    ref[:, :heads, :kv_lora] = q_nope.to(FP8).view(torch.uint8)
+    ref[:, :heads, kv_lora:] = q_pe.to(FP8).view(torch.uint8)
+    assert torch.equal(res.view(torch.uint8), ref)
+
+
+@requires_fp8_cuda
+def test_concat_and_cast_q_fp8_heads_zero_rope_dim() -> None:
+    from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
+
+    torch.manual_seed(42)
+    tokens, heads, out_heads, kv_lora = 7, 16, 32, A_LAST_DIM
+    q_nope = (
+        (torch.randn(heads, tokens, kv_lora, device=DEVICE) * 4)
+        .to(DTYPE)
+        .transpose(0, 1)
+    )
+    sentinel = torch.full(
+        (tokens, out_heads, kv_lora), 0x22, device=DEVICE, dtype=torch.uint8
+    )
+    out = sentinel.clone().view(FP8)
+    res = concat_and_cast_q_fp8_heads(out, q_nope, None)
+    ref = sentinel.clone()
+    ref[:, :heads, :] = q_nope.to(FP8).view(torch.uint8)
+    assert torch.equal(res.view(torch.uint8), ref)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

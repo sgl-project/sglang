@@ -5,6 +5,7 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -398,6 +399,78 @@ def test_can_use_set_mla_kv_buffer():
     assert can_use_set_mla_kv_buffer(1024, 128)  # bf16 (512,64)
     assert can_use_set_mla_kv_buffer(528, 128)  # fp8 byte layout
     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 7, 2048])
+def test_set_mla_kv_buffer_cast_triton(tokens):
+    fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
+    torch.manual_seed(42)
+    nope, rope = 512, 64
+    width = nope + rope
+    n_slots = 130 * 64
+
+    storage = torch.full((n_slots, 1, width), 0x11, device=DEVICE, dtype=torch.uint8)
+    buf = storage.view(fp8_dtype)
+    expected = storage.clone()
+    loc = torch.randperm(n_slots, device=DEVICE)[:tokens].to(torch.int64)
+    if tokens > 1:
+        loc[1] = 0  # reserved padding slot: skipped
+    latent = torch.randn(tokens, width, device=DEVICE, dtype=torch.bfloat16) * 3
+    k_nope = torch.randn(tokens, nope, device=DEVICE, dtype=torch.bfloat16).unsqueeze(1)
+    k_rope = latent[:, nope:].unsqueeze(1)
+
+    set_mla_kv_buffer_cast_triton(
+        buf, loc, k_nope, k_rope, dcp_world_size=1, dcp_rank=0
+    )
+
+    rows = torch.cat(
+        [
+            k_nope.to(fp8_dtype).view(torch.uint8),
+            k_rope.to(fp8_dtype).view(torch.uint8),
+        ],
+        dim=-1,
+    ).view(tokens, width)
+    keep = loc != 0
+    expected.view(n_slots, width)[loc[keep]] = rows[keep]
+    assert torch.equal(storage, expected)
+
+
+@pytest.mark.parametrize("dcp_rank", range(4))
+def test_set_mla_kv_buffer_cast_triton_dcp_owner_rows(dcp_rank):
+    dcp_world_size = 4
+    fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
+    torch.manual_seed(42)
+    nope, rope = 512, 64
+    loc = torch.tensor(
+        [0, 1, 2, 3, 4, 7, 9, 14, 4 * CACHE_SIZE - 1],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    cache_k_nope = torch.randn(
+        (loc.numel(), 1, nope), dtype=torch.bfloat16, device=DEVICE
+    )
+    cache_k_rope = torch.randn(
+        (loc.numel(), 1, rope), dtype=torch.bfloat16, device=DEVICE
+    )
+    storage = torch.randint(
+        0, 256, (CACHE_SIZE, 1, nope + rope), dtype=torch.uint8, device=DEVICE
+    )
+    expected = storage.clone()
+    owned = (loc % dcp_world_size == dcp_rank) & (loc != 0)
+    rows = torch.cat((cache_k_nope[:, 0], cache_k_rope[:, 0]), dim=-1)
+    expected[loc[owned] // dcp_world_size, 0] = (
+        rows[owned].to(fp8_dtype).view(torch.uint8)
+    )
+
+    set_mla_kv_buffer_cast_triton(
+        storage.view(fp8_dtype),
+        loc,
+        cache_k_nope,
+        cache_k_rope,
+        dcp_world_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+    )
+    assert torch.equal(storage, expected)
 
 
 if __name__ == "__main__":

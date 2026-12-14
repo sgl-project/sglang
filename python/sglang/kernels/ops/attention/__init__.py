@@ -464,6 +464,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.fused_k_indexer_norm_store",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.indexer_k:fused_k_indexer_norm_store",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fused_rope_wo_a_bf16",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsv4.wo_a:fused_rope_wo_a_bf16",

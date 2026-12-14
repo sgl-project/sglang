@@ -82,6 +82,7 @@ class RadixAttention(nn.Module):
         pack_gqa: Optional[bool] = None,
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
+        is_nope_layer: bool = False,
         rotary_emb: Optional[nn.Module] = None,
         allow_fused_kv_store: bool = True,
         rope_output_dtype: Optional[torch.dtype] = None,
@@ -130,6 +131,8 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        # MLA layer without RoPE dims: its q_rope is all zeros.
+        self.is_nope_layer = is_nope_layer
 
     def set_rope(
         self,

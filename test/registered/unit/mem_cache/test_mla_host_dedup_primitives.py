@@ -138,6 +138,33 @@ class TestMLAHostDedupPrimitives(unittest.TestCase):
         self.assertIs(prepared_indices, device_indices)
         torch.testing.assert_close(page_indices, torch.tensor([2, 0]))
 
+    def test_layer_broadcast_skips_zero_row_elided_buffers(self):
+        broadcaster = MLAHostDedupBroadcaster.__new__(MLAHostDedupBroadcaster)
+        broadcaster.src_global_rank = 0
+        broadcaster.group = object()
+
+        kv_buffers = [
+            torch.arange(24, dtype=torch.float32).reshape(6, 1, 4),
+            torch.zeros((0, 1, 4), dtype=torch.float32),
+        ]
+        idx_buffers = [
+            torch.zeros((0, 16), dtype=torch.uint8),
+            torch.arange(32, dtype=torch.uint8).reshape(2, 16),
+        ]
+        target = torch.tensor([0, 2, 5], dtype=torch.int64)
+        page_target = torch.tensor([0, 1], dtype=torch.int64)
+        kv_staging = torch.empty(2 * 3 * 4, dtype=torch.float32)
+        idx_staging = torch.empty(2 * 2 * 16, dtype=torch.uint8)
+
+        for is_src in (True, False):
+            broadcaster.is_src = is_src
+            with mock.patch.object(torch.distributed, "broadcast") as broadcast:
+                broadcaster._bcast_layer(kv_buffers, kv_staging, target, 4, layer_id=1)
+                broadcaster._bcast_layer(
+                    idx_buffers, idx_staging, page_target, 16, layer_id=0
+                )
+            broadcast.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

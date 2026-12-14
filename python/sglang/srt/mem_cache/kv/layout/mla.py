@@ -706,11 +706,12 @@ class MLAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
         from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 
         info = self.buffer_info
+        target_layer_num = len(info.layer_indices)
         page_layout = None
         if options.layout == "page_unified":
             page_layout = PageUnifiedLayout(
                 page_size=options.page_size // options.dcp_size,
-                layer_num=self.device_layer_num + len(draft_buffer_infos),
+                layer_num=target_layer_num + len(draft_buffer_infos),
                 head_num=1,
                 head_group_num=1,
                 head_dim=info.kv_cache_dim,
@@ -729,7 +730,7 @@ class MLAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             device_capacity_tokens=self.capacity,
             start_layer=self.start_layer,
             end_layer=self.end_layer,
-            target_layer_num=self.device_layer_num,
+            target_layer_num=target_layer_num,
             override_kv_cache_dim=info.kv_cache_dim,
             draft_buffer_infos=draft_buffer_infos,
             write_back_staging=self.write_back_staging,

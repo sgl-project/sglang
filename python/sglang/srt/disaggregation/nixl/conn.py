@@ -86,10 +86,12 @@ from sglang.srt.disaggregation.transport.base import (
 )
 from sglang.srt.disaggregation.utils import (
     align_window_tails,
+    allows_dst_elision,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    first_kv_item_len,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -423,12 +425,13 @@ def num_kv_slots(kv_data_lens: List[int], kv_item_lens: List[int]) -> int:
 
     Prepared dlists index entry i's slot p as i * num_slots + p, so every entry
     must expose the same count. Entries can have different lengths, so use
-    the shortest.
+    the shortest; skip 0-row elided entries (shared-KV consumers).
     """
     return min(
         (
             data_len // item_len
             for data_len, item_len in zip(kv_data_lens, kv_item_lens)
+            if item_len > 0
         ),
         default=0,
     )
@@ -1051,6 +1054,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         for key, item_len, data_len, xfer_len in zip(
             keys, kv_item_lens, kv_data_lens, kv_xfer_lens
         ):
+            if xfer_len == 0:
+                continue
             if xfer_len > item_len:
                 raise ValueError(
                     "NIXL prepared dlist transfer length exceeds item stride: "
@@ -1061,6 +1066,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             runs.append(
                 StridedRun(key=key, offset=0, length=xfer_len, stride=item_len, count=n)
             )
+        if not runs:
+            return
         self.transport.prepare(remote=self._remote(peer_name), layout=layout, runs=runs)
 
     def _init_equal_tp_prep_handle(
@@ -1224,6 +1231,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ):
         prepared_segments = []
         for seg in mem_segments:
+            src_item_lens = self.kv_args.kv_item_lens[seg.start : seg.end]
+            num_entries = sum(1 for item_len in src_item_lens if item_len > 0)
+            if num_entries == 0:
+                continue
             src_layout = _kv_segment_layout(
                 start=seg.start, end=seg.end, mem_kind=seg.src_mem_kind
             )
@@ -1232,7 +1243,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     peer_name="",
                     layout=src_layout,
                     keys=self._local_keys.kv[seg.start : seg.end],
-                    kv_item_lens=self.kv_args.kv_item_lens[seg.start : seg.end],
+                    kv_item_lens=src_item_lens,
                     kv_data_lens=self.kv_args.kv_data_lens[seg.start : seg.end],
                     num_slots=self._num_slots_src,
                 )
@@ -1256,7 +1267,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 kv_item_lens=dst_kv_item_lens,
                 kv_data_lens=dst_kv_data_lens,
                 num_slots=peer_info.dst_num_slots,
-                kv_xfer_lens=self.kv_args.kv_item_lens[seg.start : seg.end],
+                kv_xfer_lens=src_item_lens,
             )
             prepared_segments.append(
                 KVXferPreparedSegment(
@@ -1265,9 +1276,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_layout=src_layout,
                     dst_layout=dst_layout,
                     dst_num_slots=dst_num_slots,
+                    num_entries=num_entries,
                 )
             )
-        peer_info.kv_xfer_segments = prepared_segments
+        peer_info.kv_xfer_segments = prepared_segments or None
 
     def _build_transfer_dst_indices(
         self, *, peer_info: KVArgsRegisterInfo, n_src: int, n_dst: int
@@ -1314,7 +1326,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         src_item_lens = list(self.kv_args.kv_item_lens)
         dst_item_lens = [peer_info.dst_kv_item_lens[j] for j in indices]
-        if src_item_lens != dst_item_lens:
+        if any(
+            not is_elided_entry(src_len, dst_item_lens, i)
+            and src_len != dst_item_lens[i]
+            for i, src_len in enumerate(src_item_lens)
+        ):
             # Disagreeing cell sizes mean the peers did not build the same KV geometry;
             # writing anyway would silently corrupt the peer's pool.
             raise RuntimeError(
@@ -1441,6 +1457,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
 
             peer_info.dst_homogeneous_mem_kind = dst_mem_kind
+            dst_indices = self._build_transfer_dst_indices(
+                peer_info=peer_info, n_src=n_src, n_dst=n_dst
+            )
+            dst_kv_item_lens = [peer_info.dst_kv_item_lens[j] for j in dst_indices]
+            has_active_src = any(item_len > 0 for item_len in self.kv_args.kv_item_lens)
+            has_dst_only_elision = any(
+                src_len > 0 and dst_len == 0
+                for src_len, dst_len in zip(self.kv_args.kv_item_lens, dst_kv_item_lens)
+            )
+            if not has_active_src or has_dst_only_elision:
+                # The shared src dlist cannot skip a peer's elided entries, so
+                # _send_kvcache_generic sends this peer.
+                return
             # Build the shared src dlist on the first equal-TP/MLA peer; later
             # peers reuse it. Skipped entirely on heterogeneous-TP-only setups.
             if not self.transport.is_prepared(remote=None, layout=_KV_LAYOUT):
@@ -1455,10 +1484,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 else self._num_slots_src
             )
 
-            dst_indices = self._build_transfer_dst_indices(
-                peer_info=peer_info, n_src=n_src, n_dst=n_dst
-            )
-            dst_kv_item_lens = [peer_info.dst_kv_item_lens[j] for j in dst_indices]
             dst_kv_data_lens = [
                 item_len * dst_num_slots for item_len in dst_kv_item_lens
             ]
@@ -2159,7 +2184,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
                         item_lens, dst_item_lens, state_type
                     )
-                    if state_type == StateType.DSA:
+                    if allows_dst_elision(
+                        state_type,
+                        is_mla_backend=self.is_mla_backend,
+                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
+                    ):
                         for i in range(layers_current_pp_stage):
                             if is_elided_entry(item_lens[i], mapped_dst_lens, i):
                                 continue
@@ -2232,7 +2261,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if info.dst_num_slots is not None
                 else self._num_slots_src
             )
-            num_layers = len(self.kv_args.kv_item_lens)
+            num_layers = sum(
+                1 for item_len in self.kv_args.kv_item_lens if item_len > 0
+            )
             src_indices = repeat_indices_over_layers(
                 prefill_kv_indices, num_layers, self._num_slots_src
             )
@@ -2250,11 +2281,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
             )
+        info = self.decode_kv_args_table[peer_name]
         return self._send_kvcache_generic(
             peer_name=peer_name,
             item_lens=self.kv_args.kv_item_lens,
             prefill_data_indices=prefill_kv_indices,
             dst_data_indices=dst_kv_indices,
+            src_layer_ids=self.kv_args.kv_layer_ids,
+            dst_layer_ids=info.dst_kv_layer_ids,
+            dst_item_lens=info.dst_kv_item_lens,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[peer_name].keys.kv,
         )
@@ -2435,12 +2470,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         remote = self._peers[peer_name].remote
         handles = []
         for seg in segments:
-            num_layers = seg.end - seg.start
             src_indices = repeat_indices_over_layers(
-                prefill_kv_indices, num_layers, self._num_slots_src
+                prefill_kv_indices, seg.num_entries, self._num_slots_src
             )
             dst_indices = repeat_indices_over_layers(
-                dst_kv_indices, num_layers, seg.dst_num_slots
+                dst_kv_indices, seg.num_entries, seg.dst_num_slots
             )
             handles.extend(
                 _require_posted(
@@ -3727,7 +3761,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         else:
             staging_base_ptr = staging_total_size = 0
         if kv_args.kv_item_lens:
-            dst_kv_item_len = kv_args.kv_item_lens[0]
+            dst_kv_item_len = first_kv_item_len(kv_args.kv_item_lens)
             dst_num_slots = num_kv_slots(kv_args.kv_data_lens, kv_args.kv_item_lens)
         else:
             dst_kv_item_len = dst_num_slots = 0

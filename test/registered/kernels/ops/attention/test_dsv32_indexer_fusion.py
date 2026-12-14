@@ -20,6 +20,7 @@ import torch
 from sglang.kernels.ops.attention.dsa.indexer_k import (
     fused_k_indexer_norm_rope,
     fused_k_indexer_norm_rope_store,
+    fused_k_indexer_norm_store,
 )
 from sglang.kernels.ops.attention.dsa.indexer_q import fused_q_indexer_rope_first_quant
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
@@ -387,6 +388,213 @@ def test_neox_hadamard_q_matches_reference():
     )
     deq = q_fp8.float() * scale
     assert ((deq - ref).abs() <= 0.0625 * ref.abs() + scale).all()
+
+
+@pytest.mark.parametrize("hadamard,neox", [(False, False), (True, True)])
+@pytest.mark.parametrize("tokens", [1, 7, 3001])
+def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
+    _skip_if_unavailable()
+    dev = "cuda"
+    g = torch.Generator(device=dev).manual_seed(17 + tokens + int(hadamard))
+    n_heads = 32
+    num_pages = 2 * ((tokens + PAGE_SIZE - 1) // PAGE_SIZE) + 2
+    cache0 = torch.full(
+        (num_pages, BYTES_PER_TOKEN * PAGE_SIZE), 0xA5, dtype=torch.uint8, device=dev
+    )
+    loc = torch.randperm(num_pages * PAGE_SIZE, device=dev, generator=g)[:tokens].to(
+        torch.int64
+    )
+    # Non-contiguous wk slice of the merged [wk | weights_proj] GEMM output.
+    kw = (
+        torch.randn(
+            tokens, HEAD_DIM + n_heads, dtype=torch.bfloat16, device=dev, generator=g
+        )
+        * 3
+    )
+    key = kw[:, :HEAD_DIM]
+    weight = 1.0 + 0.1 * torch.randn(
+        HEAD_DIM, dtype=torch.float32, device=dev, generator=g
+    )
+    bias = 0.1 * torch.randn(HEAD_DIM, dtype=torch.float32, device=dev, generator=g)
+    identity_cache = torch.cat(
+        [
+            torch.ones(MAX_POS, HALF, dtype=torch.float32, device=dev),
+            torch.zeros(MAX_POS, HALF, dtype=torch.float32, device=dev),
+        ],
+        dim=-1,
+    )
+    positions = torch.randint(
+        0, MAX_POS, (tokens,), dtype=torch.int64, device=dev, generator=g
+    )
+    positions[0] = 0
+
+    out_cache = cache0.clone()
+    ref_cache = cache0.clone()
+    fused_k_indexer_norm_store(
+        key, out_cache, loc, weight, bias, EPS, PAGE_SIZE, hadamard=hadamard
+    )
+    # Reference: the RoPE store kernel with an identity cos/sin table (no rotation).
+    fused_k_indexer_norm_rope_store(
+        key,
+        ref_cache,
+        loc,
+        weight,
+        bias,
+        EPS,
+        identity_cache,
+        positions,
+        PAGE_SIZE,
+        hadamard=hadamard,
+        neox_style=neox,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_cache, ref_cache)
+
+
+def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
+    """ML4's NoPE index-K fused store (non-neox, apply_hadamard=True) must not Hadamard-rotate K."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.layers.attention.dsa import dsa_indexer as dsa_indexer_mod
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+    from sglang.srt.layers.layernorm import LayerNorm
+
+    _skip_if_unavailable()
+    if not can_use_dsa_fused_store(torch.bfloat16, torch.int64, PAGE_SIZE):
+        pytest.skip("fused store JIT unavailable")
+
+    dev = "cuda"
+    tokens = 19
+    g = torch.Generator(device=dev).manual_seed(31)
+    num_pages = 3
+    cache0 = torch.full(
+        (num_pages, BYTES_PER_TOKEN * PAGE_SIZE), 0xA5, dtype=torch.uint8, device=dev
+    )
+    loc = torch.randperm(num_pages * PAGE_SIZE, device=dev, generator=g)[:tokens].to(
+        torch.int64
+    )
+    key = torch.randn(tokens, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=g)
+    positions = torch.arange(tokens, dtype=torch.int64, device=dev)
+
+    # ML4 shape: NoPE (skip_rope) with fusion, not neox (fused_indexer_hadamard=False).
+    indexer = object.__new__(Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.skip_rope = True
+    indexer.use_dsa_indexer_fusion = True
+    indexer.is_neox_style = False
+    indexer.apply_hadamard = True
+    indexer.fused_indexer_hadamard = False
+    indexer.fp4_index_k = False
+    indexer.k_norm = LayerNorm(HEAD_DIM, eps=EPS, dtype=torch.float32).to(dev)
+    with torch.no_grad():
+        indexer.k_norm.weight.copy_(
+            1.0 + 0.1 * torch.randn(HEAD_DIM, device=dev, generator=g)
+        )
+        indexer.k_norm.bias.copy_(0.1 * torch.randn(HEAD_DIM, device=dev, generator=g))
+
+    buf_fused = cache0.clone()
+    buf_unfused = cache0.clone()
+    buf_expected = cache0.clone()
+    active_buf = [buf_fused]
+    pool = SimpleNamespace(
+        index_page_size=PAGE_SIZE,
+        get_index_k_with_scale_buffer=lambda layer_id: active_buf[0],
+    )
+    fb = SimpleNamespace(out_cache_loc=loc)
+
+    with (
+        patch.object(dsa_indexer_mod, "get_token_to_kv_pool", return_value=pool),
+        patch.object(dsa_indexer_mod, "dsa_shards_index_k", return_value=False),
+    ):
+        indexer._fused_k_prepare_and_store(
+            key, positions, fb, layer_id=0, act_quant=None, out_cache_loc=loc
+        )
+        active_buf[0] = buf_unfused
+        indexer._store_index_k_cache(
+            forward_batch=fb,
+            layer_id=0,
+            key=indexer.k_norm(key),
+            act_quant=None,
+            out_cache_loc=loc,
+        )
+
+    fused_k_indexer_norm_store(
+        key,
+        buf_expected,
+        loc,
+        indexer.k_norm.weight,
+        indexer.k_norm.bias,
+        EPS,
+        PAGE_SIZE,
+        hadamard=False,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(buf_fused, buf_expected)
+
+    # Dequantized values at written slots must match the unrotated _store_index_k_cache path.
+    def _dequant_written(buf: torch.Tensor) -> torch.Tensor:
+        pages = loc // PAGE_SIZE
+        offs = loc % PAGE_SIZE
+        q = (
+            buf[:, : HEAD_DIM * PAGE_SIZE]
+            .reshape(num_pages, PAGE_SIZE, HEAD_DIM)
+            .view(torch.float8_e4m3fn)
+        )
+        s = buf[:, HEAD_DIM * PAGE_SIZE :].contiguous().view(torch.float32)
+        return q[pages, offs].float() * s[pages, offs].unsqueeze(-1)
+
+    deq_fused = _dequant_written(buf_fused)
+    deq_unfused = _dequant_written(buf_unfused)
+    torch.testing.assert_close(deq_fused, deq_unfused, rtol=0.1, atol=0.15)
+
+
+def test_k_nope_store_dispatch_without_fusion_uses_unfused_store():
+    """A NoPE indexer without fusion (Kimi K3.1) must store index K through
+    _store_index_k_cache, not the fused NoPE store sized for ML4's FP8 pages."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from sglang.srt.layers.attention.dsa import dsa_indexer as dsa_indexer_mod
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+    indexer = object.__new__(Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.skip_rope = True
+    indexer.use_dsa_indexer_fusion = False
+    indexer.is_neox_style = indexer.fused_indexer_hadamard = True
+    indexer.apply_hadamard = indexer.fp4_index_k = False
+    indexer.k_norm = MagicMock(side_effect=lambda k: k * 2)
+    indexer._store_index_k_cache = MagicMock()
+    key = torch.randn(3, HEAD_DIM)
+    loc = torch.arange(3)
+    fused_store = MagicMock()
+    with (
+        patch.object(dsa_indexer_mod, "_is_cuda", True),
+        patch.object(
+            dsa_indexer_mod, "fused_k_indexer_norm_store", fused_store, create=True
+        ),
+        patch.object(dsa_indexer_mod, "can_use_dsa_fused_store", return_value=True),
+        patch.object(dsa_indexer_mod, "dsa_shards_index_k", return_value=False),
+        patch.object(
+            dsa_indexer_mod,
+            "get_token_to_kv_pool",
+            return_value=SimpleNamespace(index_page_size=PAGE_SIZE),
+        ),
+        patch.object(
+            dsa_indexer_mod,
+            "_index_k_write_targets",
+            return_value=[(torch.empty(0), loc, None)],
+        ),
+    ):
+        indexer._fused_k_prepare_and_store(
+            key, loc, SimpleNamespace(out_cache_loc=loc), layer_id=0, act_quant=None
+        )
+    fused_store.assert_not_called()
+    indexer._store_index_k_cache.assert_called_once()
+    kwargs = indexer._store_index_k_cache.call_args.kwargs
+    torch.testing.assert_close(kwargs["key"], key * 2)
+    assert kwargs["out_cache_loc"] is loc
 
 
 if __name__ == "__main__":
