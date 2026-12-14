@@ -504,9 +504,15 @@ class ORJSONRequest(Request):
     instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
+    @staticmethod
+    def decode(body: bytes) -> Any:
+        """The body decoder (``FastInputIdsRequest`` decodes the rest of a
+        split body with the same one)."""
+        return meteorjson.loads(body)
+
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = self.decode(await self.body())
         return self._json
 
 
@@ -989,15 +995,18 @@ class FastInputIdsRequest(ORJSONRequest):
     """SGLANG_FAST_INPUT_IDS: a ``/generate`` request whose ``json()`` reads
     the body's ``input_ids`` straight into ``array('q')`` (one C pass over
     the ids' bytes, `fast_input_ids.parse_generate_body`) and the rest with
-    orjson. A body the fast reader does not take (text prompts, malformed
-    numbers, unusual shapes, ...) is decoded exactly as ``ORJSONRequest``
-    decodes it, so every error stays the stock one."""
+    the stock decoder (``ORJSONRequest.decode``). A body the fast reader does
+    not take (text prompts, malformed numbers, unusual shapes, another
+    spelling of the key later in the object, ...) is decoded by
+    ``ORJSONRequest.json`` itself, so every result and error stays the stock
+    one."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            body = await self.body()
-            data = parse_generate_body(body)
-            self._json = orjson.loads(body) if data is None else data
+            data = parse_generate_body(await self.body(), self.decode)
+            if data is None:
+                return await super().json()
+            self._json = data
         return self._json
 
 

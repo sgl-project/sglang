@@ -8,9 +8,9 @@ tokenizer manager copies the ids into ``array('q')`` once more; all on the
 request's TTFT path (several ms for a 131072-token prompt). Here the ids'
 byte span is cut out of the raw body, ``numpy.fromstring`` reads the decimal
 ids in C into an int64 buffer that becomes the ``array('q')`` the tokenizer
-manager would have built, and orjson parses the rest of the body with the
-ids replaced by ``null``. The ids are the same ints, so the scheduler sees
-exactly what it sees on the stock path.
+manager would have built, and the stock request's JSON decoder parses the
+rest of the body with the ids replaced by a placeholder string. The ids are
+the same ints, so the scheduler sees exactly what it sees on the stock path.
 
 Only a flat list of plain non-negative decimal int64 ids (one prompt) or a
 list of non-empty flat lists (a batch), in strict JSON, is taken. Anything
@@ -19,25 +19,34 @@ produces the stock result or error: a nested-deeper or mixed shape, an empty
 prompt, ``-``, ``+``, ``.``, exponents, leading zeros, a non-int element, a
 malformed separator, a repeated key, a key that is not on the top-level
 object, or a key more than 1 MiB into the body (behind large media fields,
-where scanning the prefix would cost more than the ids save).
+where scanning the prefix would cost more than the ids save). The decoder
+has the last word on which ``input_ids`` it keeps: when it does not keep the
+one the scanner cut (another spelling of the key, ``"input\u005fids"``,
+came later in the object), the body goes to the stock path unchanged.
 ``contract_body`` gives the API contract check a one-id stand-in per prompt,
 so the contract keeps judging the other fields without walking the ids.
 """
 
 from __future__ import annotations
 
+import secrets
 from array import array
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-import orjson
 
 InputIds = Union[array, List[array]]
 
 _KEY = b'"input_ids"'
+# Stands in for the ids in the body the decoder sees. Unique to the process,
+# so no body can carry it: ``input_ids`` decoding to it proves the decoder
+# kept the key the scanner cut and not a later spelling of the same key.
+_PLACEHOLDER_TEXT = "sglang.fast_input_ids." + secrets.token_hex(16)
+_PLACEHOLDER = b'"' + _PLACEHOLDER_TEXT.encode() + b'"'
 _WS = b" \t\r\n"
 # Ids above this cannot be token ids and a 19+ digit run may have saturated
-# ``fromstring`` (orjson rejects >64-bit ints; the stock path must say so).
+# ``fromstring``; whatever the stock decoder makes of >64-bit ints (an error
+# or a float), it must be the one to say so.
 _MAX_ID = 10**18
 # The fast path is for bodies that are mostly ids. A key this far in sits
 # behind a large field (tens of MB of base64 media): scanning that prefix
@@ -55,7 +64,8 @@ def _skip_ws(body: bytes, i: int) -> int:
 
 def _key_is_top_level(body: bytes, key: int) -> bool:
     """``body[key]`` starts a key of the top-level object: not inside a
-    string, with one unclosed ``{`` and no unclosed ``[`` before it."""
+    string, with exactly one unclosed ``{`` / ``[`` before it (the ``:``
+    and the decoder behind the scanner reject a top-level array)."""
     if key == 0 or key > _MAX_KEY_OFFSET:
         return False
     buf = np.frombuffer(body, dtype=np.uint8, count=key)
@@ -131,8 +141,8 @@ def _as_array(values: np.ndarray) -> array:
 
 
 def split_input_ids(body: bytes) -> Optional[Tuple[bytes, InputIds]]:
-    """(body with the ids replaced by ``null``, the ids as ``array('q')`` or
-    a list of them) or None to keep the stock path."""
+    """(body with the ids replaced by the placeholder string, the ids as
+    ``array('q')`` or a list of them) or None to keep the stock path."""
     key = body.find(_KEY)
     if key < 0 or body.find(_KEY, key + len(_KEY)) >= 0:
         return None
@@ -176,24 +186,29 @@ def split_input_ids(body: bytes) -> Optional[Tuple[bytes, InputIds]]:
         if values is None:
             return None
         ids = _as_array(values)
-    return body[:i] + b"null" + body[end + 1 :], ids
+    return body[:i] + _PLACEHOLDER + body[end + 1 :], ids
 
 
-def parse_generate_body(body: bytes) -> Optional[Dict[str, Any]]:
-    """The body as orjson parses it with ``input_ids`` already an
-    ``array('q')`` (or a list of them for a batch), or None to keep the
-    stock path. Raises nothing the stock decoder would not: a body whose
-    rest is not JSON returns None and the stock decode reports it."""
+def parse_generate_body(
+    body: bytes, decode: Callable[[bytes], Any]
+) -> Optional[Dict[str, Any]]:
+    """The body as ``decode`` (the stock request's JSON decoder) parses it,
+    with ``input_ids`` already an ``array('q')`` (or a list of them for a
+    batch), or None to keep the stock path. Raises nothing the stock decoder
+    would not: a body whose rest ``decode`` rejects returns None and the
+    stock decode of the whole body reports it."""
     split = split_input_ids(body)
     if split is None:
         return None
     rest, ids = split
     try:
-        data = orjson.loads(rest)
-    except orjson.JSONDecodeError:
+        data = decode(rest)
+    except Exception:
         return None
-    if not isinstance(data, dict) or data.get("input_ids") is not None:
-        return None  # the key found was not the one orjson keeps
+    if not isinstance(data, dict) or data.get("input_ids") != _PLACEHOLDER_TEXT:
+        # The decoder kept another ``input_ids`` than the one the scanner cut
+        # (a later ``"input\u005fids"``); its value, not the ids, is the request's.
+        return None
     data["input_ids"] = ids
     return data
 

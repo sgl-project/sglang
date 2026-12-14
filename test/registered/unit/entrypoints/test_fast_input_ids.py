@@ -10,13 +10,13 @@ import unittest
 from array import array
 from types import SimpleNamespace
 
-import orjson
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.api_contract import generate_contract_error
 from sglang.srt.entrypoints.fast_input_ids import (
+    _PLACEHOLDER,
     contract_body,
     parse_generate_body,
     split_input_ids,
@@ -31,6 +31,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+def _parse(body: bytes):
+    """``parse_generate_body`` with stdlib json standing in for the stock
+    request's decoder (``http_server.ORJSONRequest.decode``)."""
+    return parse_generate_body(body, json.loads)
+
+
+def _dumps(obj) -> bytes:
+    return json.dumps(obj, separators=(",", ":")).encode()
 
 
 def _ids(n, seed=0):
@@ -48,7 +58,7 @@ def _plain(ids):
 class TestParseParity(CustomTestCase):
     def _check(self, body: bytes):
         expected = json.loads(body)
-        data = parse_generate_body(body)
+        data = _parse(body)
         self.assertIsNotNone(data, body[:80])
         self.assertEqual(_plain(data["input_ids"]), expected["input_ids"])
         rest = {k: v for k, v in data.items() if k != "input_ids"}
@@ -61,7 +71,7 @@ class TestParseParity(CustomTestCase):
         self.assertEqual(data["input_ids"].typecode, "q")
 
     def test_two_by_8192(self):
-        body = orjson.dumps(
+        body = _dumps(
             {
                 "input_ids": [_ids(8192), _ids(8192, seed=3)],
                 "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
@@ -75,14 +85,12 @@ class TestParseParity(CustomTestCase):
 
     def test_131072_ids_and_print_time(self):
         ids = _ids(131072)
-        body = orjson.dumps(
-            {"input_ids": ids, "sampling_params": {"max_new_tokens": 1}}
-        )
+        body = _dumps({"input_ids": ids, "sampling_params": {"max_new_tokens": 1}})
         self._check(body)
         best_fast = best_json = float("inf")
         for _ in range(5):
             t = time.perf_counter()
-            parse_generate_body(body)
+            _parse(body)
             best_fast = min(best_fast, time.perf_counter() - t)
             t = time.perf_counter()
             json.loads(body)
@@ -133,7 +141,7 @@ class TestFallsBackToStock(CustomTestCase):
             b'{"input_ids": null}',
             b"",
         ):
-            self.assertIsNone(parse_generate_body(body), body)
+            self.assertIsNone(_parse(body), body)
 
     def test_ids_json_rejects_are_not_taken(self):
         """Anything json.loads rejects must reach the stock decoder so its
@@ -161,7 +169,7 @@ class TestFallsBackToStock(CustomTestCase):
             body = b'{"input_ids": ' + ids + b"}"
             with self.assertRaises(ValueError, msg=ids):
                 json.loads(body)
-            self.assertIsNone(parse_generate_body(body), ids)
+            self.assertIsNone(_parse(body), ids)
 
     def test_ids_the_reader_does_not_take_go_the_stock_way(self):
         """Valid JSON the reader declines; the stock path decides what it means."""
@@ -185,7 +193,7 @@ class TestFallsBackToStock(CustomTestCase):
             b"7",
         ):
             body = b'{"input_ids": ' + ids + b"}"
-            self.assertIsNone(parse_generate_body(body), ids)
+            self.assertIsNone(_parse(body), ids)
 
     def test_key_must_be_on_the_top_level_object(self):
         for body in (
@@ -196,13 +204,13 @@ class TestFallsBackToStock(CustomTestCase):
             b'{"text": "\\\\", "sampling_params": {"input_ids": [1]}}',
             b'{"text": "input_ids", "sampling_params": {"input_ids": [1]}}',
         ):
-            self.assertIsNone(parse_generate_body(body), body)
+            self.assertIsNone(_parse(body), body)
 
     def test_rest_of_body_must_parse(self):
-        self.assertIsNone(parse_generate_body(b'{"input_ids": [1], "stream": }'))
-        self.assertIsNone(parse_generate_body(b'{"input_ids": [1]'))
-        self.assertIsNone(parse_generate_body(b'{"input_ids": [[1]],[2]]}'))
-        self.assertIsNone(parse_generate_body(b'["input_ids": [1]]'))
+        self.assertIsNone(_parse(b'{"input_ids": [1], "stream": }'))
+        self.assertIsNone(_parse(b'{"input_ids": [1]'))
+        self.assertIsNone(_parse(b'{"input_ids": [[1]],[2]]}'))
+        self.assertIsNone(_parse(b'["input_ids": [1]]'))
 
     def test_key_behind_a_large_field_declines_cheaply(self):
         """A key behind tens of MB of media is not worth the prefix scan; the
@@ -210,7 +218,7 @@ class TestFallsBackToStock(CustomTestCase):
         body = b'{"image_data": "' + b"A" * (4 << 20) + b'", "input_ids": [1, 2]}'
         tracemalloc.start()
         try:
-            data = parse_generate_body(body)
+            data = _parse(body)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -219,23 +227,52 @@ class TestFallsBackToStock(CustomTestCase):
 
     def test_split_replaces_only_the_ids(self):
         rest, ids = split_input_ids(b'{"a": [1], "input_ids": [5, 6], "b": "]"}')
-        self.assertEqual(rest, b'{"a": [1], "input_ids": null, "b": "]"}')
+        self.assertEqual(
+            rest, b'{"a": [1], "input_ids": ' + _PLACEHOLDER + b', "b": "]"}'
+        )
         self.assertEqual(ids.tolist(), [5, 6])
+
+    def test_another_spelling_of_the_key_decides_like_the_decoder(self):
+        """``"input\\u005fids"`` is ``input_ids`` to the decoder, which keeps
+        the later of the two: the reader takes the ids only when the plain key
+        is the later one, and declines when the other spelling overrides it."""
+        for body in (
+            b'{"input_ids": [1, 2], "input\\u005fids": null}',
+            b'{"input_ids": [1, 2], "input\\u005fids": [9]}',
+            b'{"input_ids": [[1], [2]], "input\\u005fids": "x"}',
+        ):
+            self.assertIsNone(_parse(body), body)
+            self.assertNotEqual(json.loads(body)["input_ids"], [1, 2], body)
+        for body in (
+            b'{"input\\u005fids": null, "input_ids": [1, 2]}',
+            b'{"input\\u005fids": [9], "input_ids": [[1], [2]]}',
+        ):
+            data = _parse(body)
+            self.assertIsNotNone(data, body)
+            self.assertEqual(_plain(data["input_ids"]), json.loads(body)["input_ids"])
+            self.assertEqual(list(data), ["input_ids"])
+
+    def test_decoder_failures_fall_back(self):
+        """Whatever the decoder raises on the rest, the stock path answers."""
+
+        def boom(_):
+            raise TypeError("not a JSON error")
+
+        self.assertIsNone(parse_generate_body(b'{"input_ids": [1]}', boom))
+        self.assertIsNone(parse_generate_body(b'{"input_ids": [1]}', lambda _: 7))
 
 
 class TestDownstreamCarriers(CustomTestCase):
     def test_contract_sees_a_stand_in(self):
-        data = parse_generate_body(b'{"input_ids": [1, 2, 3], "stream": true}')
+        data = _parse(b'{"input_ids": [1, 2, 3], "stream": true}')
         checked = contract_body(data)
         self.assertEqual(checked["input_ids"], [0])
         self.assertIsNone(generate_contract_error(checked))
-        batch = parse_generate_body(b'{"input_ids": [[1], [2, 3]]}')
+        batch = _parse(b'{"input_ids": [[1], [2, 3]]}')
         self.assertEqual(contract_body(batch)["input_ids"], [[0], [0]])
         self.assertIsNone(generate_contract_error(contract_body(batch)))
         # The other fields are still judged.
-        bad = parse_generate_body(
-            b'{"input_ids": [1], "sampling_params": {"not_a_param": 1}}'
-        )
+        bad = _parse(b'{"input_ids": [1], "sampling_params": {"not_a_param": 1}}')
         self.assertIn("unknown field", generate_contract_error(contract_body(bad)))
         # Plain bodies pass through unchanged.
         plain = {"input_ids": [1, 2], "text": None}
@@ -345,6 +382,13 @@ class TestGenerateRoute(CustomTestCase):
         self.assertEqual(served[-1].text, "hi")
         self.assertIsNone(served[-1].input_ids)
 
+        # The plain key is the later spelling: the decoder keeps it, so the fast reader takes the ids.
+        body = b'{"input\\u005fids": null, "input_ids": [1, 2]}'
+        response = fast.post("/generate", content=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsInstance(served[-1].input_ids, array)
+        self.assertEqual(served[-1].input_ids.tolist(), [1, 2])
+
     def test_fast_route_errors_match_the_stock_route(self):
         served = []
         fast, stock = self._apps(served)
@@ -389,6 +433,21 @@ class TestGenerateRoute(CustomTestCase):
             self.assertEqual(via_fast, via_stock, body)
             self.assertIs(type(via_fast), type(via_stock), body)
             self.assertIsInstance(via_fast, list)
+
+    def test_overriding_spelling_is_served_as_stock(self):
+        """A later ``"input\\u005fids"`` overrides the ids for the decoder; the
+        fast route must hand the request on exactly as the stock route does
+        (here: no ids at all)."""
+        served = []
+        fast, stock = self._apps(served)
+        body = b'{"input_ids": [1, 2], "input\\u005fids": null}'
+        a = fast.post("/generate", content=body)
+        b = stock.post("/generate", content=body)
+        self.assertEqual((a.status_code, b.status_code), (200, 200), body)
+        self.assertEqual(a.json(), b.json(), body)
+        self.assertEqual(len(served), 2)
+        self.assertIsNone(served[0].input_ids)  # the fast route did not restore the ids
+        self.assertIsNone(served[1].input_ids)
 
 
 if __name__ == "__main__":
