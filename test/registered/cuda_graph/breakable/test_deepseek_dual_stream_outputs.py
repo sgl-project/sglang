@@ -23,6 +23,7 @@ class DualStreamOperand:
 
     def __init__(self, replicated):
         self.layer_id = 0
+        self.moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
         self._shared_expert_tp1 = replicated
         self.alt_stream = torch.cuda.Stream()
         self.num_fused_shared_experts = 0
@@ -73,11 +74,6 @@ class TestDualStreamOutputs(CustomTestCase):
                     patch.object(deepseek_v2, "_enable_pcg_dsv2_dual_stream", True),
                     patch.object(
                         deepseek_v2, "is_in_breakable_cuda_graph", return_value=True
-                    ),
-                    patch.object(
-                        deepseek_v2,
-                        "get_moe_runner_backend",
-                        return_value=MoeRunnerBackend.FLASHINFER_TRTLLM,
                     ),
                     patch.object(
                         deepseek_v2,

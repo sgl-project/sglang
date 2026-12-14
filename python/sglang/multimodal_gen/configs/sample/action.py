@@ -2,6 +2,7 @@
 
 import argparse
 import dataclasses
+import math
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -30,9 +31,16 @@ class ActionSamplingParams:
         default="", metadata={"batch_sig_exclude": True}
     )
     num_outputs_per_prompt: int = 1
+    allow_dynamic_batching: bool | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
     seed: int | list[int] = field(default=42, metadata={"batch_sig_exclude": True})
     generator_device: str | None = None
     num_inference_steps: int = 10
+    # Latency budget from scheduler arrival; used by segmented action scheduling.
+    deadline_ms: float | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
 
     output_path: str | None = field(default=None, metadata={"batch_sig_exclude": True})
     output_file_name: str | None = field(
@@ -73,6 +81,10 @@ class ActionSamplingParams:
         req.extra.update(self.build_request_extra())
 
     def _validate(self):
+        if self.allow_dynamic_batching is not None and not isinstance(
+            self.allow_dynamic_batching, bool
+        ):
+            raise ValueError("allow_dynamic_batching must be a boolean")
         if (
             not isinstance(self.num_outputs_per_prompt, int)
             or self.num_outputs_per_prompt <= 0
@@ -106,6 +118,16 @@ class ActionSamplingParams:
             raise ValueError(
                 "num_inference_steps must be a positive int, "
                 f"got {self.num_inference_steps!r}"
+            )
+
+        if self.deadline_ms is not None and (
+            isinstance(self.deadline_ms, bool)
+            or not isinstance(self.deadline_ms, (int, float))
+            or not math.isfinite(self.deadline_ms)
+            or self.deadline_ms <= 0
+        ):
+            raise ValueError(
+                f"deadline_ms must be a positive number, got {self.deadline_ms!r}"
             )
 
         if self.generator_device not in (None, "cuda", "musa", "cpu"):
