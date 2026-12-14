@@ -4,11 +4,15 @@ use crate::{
     protocol::{ACTION_VERSION, MAX_INTEGER, PROTOCOL_VERSION},
 };
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 pub(crate) struct Job {
     pub id: String,
+    pub branch: Option<String>,
     pub url: String,
     pub caps: Capabilities,
     pub action: String,
@@ -24,6 +28,7 @@ pub(crate) struct Job {
     attempted: bool,
     cancel_sent: bool,
     claim_observed: bool,
+    refresh_at: Option<Instant>,
     stopped: bool,
     release: Option<(String, Arc<Value>)>,
     release_attempt: u64,
@@ -40,6 +45,7 @@ impl Job {
     ) -> Self {
         Self {
             id,
+            branch: None,
             url,
             caps,
             action,
@@ -55,6 +61,7 @@ impl Job {
             attempted: false,
             cancel_sent: false,
             claim_observed: false,
+            refresh_at: None,
             stopped: false,
             release: None,
             release_attempt: 0,
@@ -110,6 +117,7 @@ impl Job {
             || self.stopped
             || self.released_revision.is_some()
             || (self.claim_id().is_none() && self.terminal())
+            || (self.claim_observed && self.claim["active"] == false)
             || (self.payload["mode"] == "release"
                 && self.terminal()
                 && self.claim_observed
@@ -117,7 +125,11 @@ impl Job {
     }
 
     pub fn needs_poll(&self) -> bool {
-        !self.done() && (self.cancel_requested || !self.terminal() || !self.claim_observed)
+        !self.done()
+            && (self.cancel_requested
+                || !self.terminal()
+                || !self.claim_observed
+                || self.refresh_at.is_some_and(|at| Instant::now() >= at))
     }
 
     pub fn request_claim_refresh(&mut self) {
@@ -147,17 +159,19 @@ impl Job {
 
     pub async fn advance(&mut self, client: &EngineClient, caller: &str) -> Result<(), String> {
         let context = self.caps.context(caller);
-        if !self.attempted
-            && (self.cancel_requested
-                || (self.claim_id().is_none() && Instant::now() >= self.deadline))
-        {
-            self.stopped = true;
-            return Ok(());
-        }
-        if !self.submitted() {
+        if !self.attempted {
+            if self.cancel_requested || Instant::now() >= self.deadline {
+                self.stopped = true;
+                return Ok(());
+            }
             return self.submit(client, &context).await;
         }
-        if self.cancel_requested && self.release.is_none() && !self.cancel_sent && !self.terminal()
+        // A lost response must not create another operation after replay expiry.
+        if self.submitted()
+            && self.cancel_requested
+            && self.release.is_none()
+            && !self.cancel_sent
+            && !self.terminal()
         {
             let command = self.caps.cancel(&context, &self.receipt["ref"]);
             let reply = client.command(&self.url, &command).await?;
@@ -172,61 +186,35 @@ impl Job {
             }
         }
 
-        let Some(claim_id) = self.claim_id().map(str::to_owned) else {
-            let command = json!({"kind":"query", "context":context, "message_id":self.message().0});
-            let reply = client.command(&self.url, &command).await?;
-            return self.update(&context, &reply);
-        };
-        let included = if self.cancel_requested && self.terminal() {
-            None
-        } else {
-            let command = json!({"kind":"query", "context":context, "message_id":self.message().0, "include_claim_id":claim_id});
-            let mut reply = client.command(&self.url, &command).await?;
-            self.update(&context, &reply)?;
-            if self.stopped {
-                return Ok(());
+        if !self.terminal() {
+            let query = json!({"kind":"query","context":context,"message_id":self.message().0});
+            let reply = client.command(&self.url, &query).await?;
+            if !reply.is_null() {
+                return self.update(&context, &reply);
             }
-            reply.as_object_mut().and_then(|r| r.remove("claim"))
-        };
-        let claim = match included {
-            Some(claim) => claim,
-            None => {
-                client
-                    .command(
-                        &self.url,
-                        &json!({"kind":"claim", "context":context, "claim_id":claim_id}),
-                    )
-                    .await?
+            if self.claim_id().is_none() {
+                self.stopped = true;
+                return Err("operation expired".into());
             }
-        };
-        if claim
-            .get("owner_epoch")
-            .is_some_and(|epoch| epoch != &self.caps.epoch)
-        {
-            return Err("claim owner epoch mismatch".into());
         }
-        self.claim_observed = true;
-        self.claim = Arc::new(claim);
-        if !self.terminal() || self.released_revision.is_some() {
+        let Some(claim_id) = self.claim_id() else {
+            return Ok(());
+        };
+        let claim = client
+            .command(
+                &self.url,
+                &json!({"kind":"claim","context":context,"claim_id":claim_id}),
+            )
+            .await?;
+        self.observe_claim(claim)?;
+        if self.done() || !self.cancel_requested {
             return Ok(());
         }
-        if (self.claim.is_null()
-            || self.claim["active"] == false
-            || matches!(
-                self.claim["state"].as_str(),
-                Some("released" | "expired" | "invalidated")
-            ))
-            && (self.cancel_requested || self.payload["mode"] == "release")
+        if self.claim["revision"]
+            .as_u64()
+            .is_some_and(|v| v > self.claim_revision())
         {
-            self.released_revision = Some(
-                self.claim["revision"]
-                    .as_u64()
-                    .unwrap_or(self.claim_revision()),
-            );
-            return Ok(());
-        }
-
-        if !self.cancel_requested {
+            self.stopped = true;
             return Ok(());
         }
 
@@ -235,7 +223,11 @@ impl Job {
             .filter(|r| *r < MAX_INTEGER)
             .ok_or("claim revision leaves no room for release")?
             + 1;
-        let mut payload = self.payload.as_ref().clone();
+        let mut payload = if self.caps.public["hash_only_execution"] == true {
+            json!({"claim_id":self.claim_id(),"location":self.payload["location"]})
+        } else {
+            self.payload.as_ref().clone()
+        };
         payload["mode"] = json!("release");
         payload["revision"] = json!(revision);
         let fields = payload.as_object_mut().expect("PIN payload");
@@ -248,6 +240,35 @@ impl Job {
             Arc::new(payload),
         ));
         self.submit(client, &context).await
+    }
+
+    fn observe_claim(&mut self, claim: Value) -> Result<(), String> {
+        if claim
+            .get("owner_epoch")
+            .is_some_and(|epoch| epoch != &self.caps.epoch)
+            || claim
+                .get("claim_id")
+                .is_some_and(|id| id.as_str() != self.claim_id())
+        {
+            return Err("claim identity mismatch".into());
+        }
+        self.claim_observed = true;
+        self.refresh_at = claim["remaining_ttl"]
+            .as_f64()
+            .and_then(|ttl| Duration::try_from_secs_f64(ttl).ok())
+            .and_then(|delay| Instant::now().checked_add(delay));
+        if claim.is_null()
+            || claim["active"] == false
+            || matches!(
+                claim["state"].as_str(),
+                Some("released" | "expired" | "invalidated")
+            )
+        {
+            self.released_revision =
+                Some(claim["revision"].as_u64().unwrap_or(self.claim_revision()));
+        }
+        self.claim = Arc::new(claim);
+        Ok(())
     }
 
     async fn submit(&mut self, client: &EngineClient, context: &Value) -> Result<(), String> {
@@ -287,35 +308,25 @@ impl Job {
         if self.submitted() && sequence < self.receipt["sequence"].as_u64().unwrap_or(0) {
             return Err("stale operation result".into());
         }
-        let release = (self.message().1["mode"] == "release")
-            .then(|| self.message().1["revision"].as_u64())
-            .flatten();
         self.receipt = Arc::new(result.clone());
-        if let Some(revision) = release.filter(|_| {
-            self.terminal()
-                && self.receipt["update"]["status"] == "completed"
-                && self.receipt["update"]["completed_steps"]
-                    .as_array()
-                    .is_some_and(|steps| steps.iter().any(|step| step == "protection_released"))
-        }) {
-            self.released_revision = Some(revision);
-            self.claim = Arc::new(self.receipt["public_result"]["claim"].clone());
-        } else if self.claim_id().is_some()
-            && self.message().1["mode"] != "release"
-            && self.claim.is_null()
-            && reply["claim"].is_null()
-            && self.terminal()
-            && matches!(
-                (
-                    self.receipt["update"]["status"].as_str(),
-                    self.receipt["update"]["code"].as_str()
-                ),
-                (Some("deferred" | "missing" | "unsupported"), _)
-                    | (Some("rejected"), Some("capacity" | "queue_pressure"))
-            )
-        {
-            self.stopped = true;
-            self.claim_observed = true;
+        if self.claim_id().is_none() || !self.terminal() {
+            return Ok(());
+        }
+        if self.receipt["update"]["status"] != "completed" {
+            // A failed renewal does not release the original lease.
+            self.stopped = self.release.is_none();
+            if !self.stopped {
+                self.release = None;
+            }
+            return Ok(());
+        }
+        let claim = &result["public_result"]["claim"];
+        if !claim.is_null() {
+            self.observe_claim(claim.clone())?;
+        } else if self.message().1["mode"] == "release" {
+            self.released_revision = self.message().1["revision"].as_u64();
+        } else if reply["claim"].is_object() {
+            self.observe_claim(reply["claim"].clone())?;
         }
         Ok(())
     }
@@ -324,6 +335,33 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expire_and_release_older_engine_receipts() {
+        let caps = crate::client::tests::caps(json!({}));
+        let ctx = caps.context("router");
+        let mut job = Job::new(
+            "pin".into(),
+            "a".into(),
+            caps,
+            "sglang.pin".into(),
+            json!({"mode":"release","revision":2,"claim_id":"c"}),
+            Instant::now(),
+        );
+        let reply = json!({"results":[{"ref":{"context":ctx,"action_id":"transfer","message_id":"pin","operation_id":"op"},"sequence":1,
+            "update":{"status":"completed","quiescent":true,"completed_steps":[]},
+            "public_result":{"claim":{"state":"released","claim_id":"c","revision":2}}}]});
+        job.update(&ctx, &reply).unwrap();
+        assert_eq!(job.released_revision, Some(2));
+        job.released_revision = None;
+        job.payload = json!({"mode":"acquire","claim_id":"c","revision":1}).into();
+        job.observe_claim(json!({"active":true,"remaining_ttl":0.0}))
+            .unwrap();
+        assert!(job.needs_poll());
+        job.observe_claim(json!({"state":"expired","revision":1}))
+            .unwrap();
+        assert!(job.done());
+    }
 
     #[test]
     fn deferred_pin_finishes_without_a_claim_lookup() {

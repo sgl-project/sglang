@@ -95,14 +95,20 @@ impl Capabilities {
         expected.components.sort();
         actual == expected
     }
-    pub fn bind_location(&self, mut location: Value) -> Value {
+    pub fn bind_location(&self, mut location: Value) -> Option<Value> {
+        let original = location.clone();
         if location["tier"].as_str().is_some_and(is_storage_tier) {
             location["backend"] = self.public["storage_backend"].clone();
             location["backend_namespace"] = self.public["backend_namespace"].clone();
         } else if location.is_object() {
             location["engine_id"] = json!(self.engine_id);
         }
-        location
+        for key in ["engine_id", "backend", "backend_namespace"] {
+            if !original[key].is_null() && original[key] != location[key] {
+                return None;
+            }
+        }
+        Some(location)
     }
     fn supports(&self, action: &str) -> bool {
         self.public["actions"][action]
@@ -201,12 +207,12 @@ impl EngineClient {
         }
         let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let claim_lookup = body.is_some_and(|command| command["kind"] == "claim");
-        if claim_lookup
+        if (claim_lookup || body.is_some_and(|command| command["kind"] == "query"))
             && status == reqwest::StatusCode::NOT_FOUND
             && value["success"] == false
             && value["error"]["code"] == "missing"
         {
-            // The owner confirmed the claim is absent in the requested epoch.
+            // The owner confirmed the requested record is absent in the requested epoch.
             return Ok(Value::Null);
         }
         if !status.is_success() || value["success"] != true {

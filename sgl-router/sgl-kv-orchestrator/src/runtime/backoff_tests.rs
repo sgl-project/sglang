@@ -81,6 +81,15 @@ fn route_change_requests_release_of_previous_workers_pin() {
     let pin = json!({"kind":"submit","session_id":"s","incarnation":"i","message_id":"pin",
         "action":"sglang.pin","mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":10,
         "target":{"kind":"request","request_id":"1","request_incarnation":"i"}});
+    let mut invalid = pin.clone();
+    invalid["target"].as_object_mut().unwrap().remove("kind");
+    assert!(a.apply(&invalid).is_err());
+    invalid = pin.clone();
+    invalid["message_id"] = json!("start");
+    assert!(a.apply(&invalid).is_err());
+    invalid["message_id"] = json!("outside");
+    invalid["location"] = json!({"tier":"gpu","engine_id":"outside"});
+    assert_eq!(a.apply(&invalid).unwrap()["operations"], json!([]));
     a.apply(&pin).unwrap();
     let id = a.intents.keys().find(|id| id.id == "pin").unwrap().clone();
     let job = &mut a.intents.get_mut(&id).unwrap().jobs[0];
@@ -89,8 +98,8 @@ fn route_change_requests_release_of_previous_workers_pin() {
         json!({"ref":{"message_id":job.id},"update":{"status":"completed","quiescent":true}})
             .into();
 
-    a.changed_route(&id.task, "a", Instant::now());
+    a.changed_route(&id.task, "side".into(), "b", Instant::now());
     assert!(!a.intents[&id].jobs[0].cancel_requested);
-    a.changed_route(&id.task, "b", Instant::now());
+    a.changed_route(&id.task, "main".into(), "b", Instant::now());
     assert!(a.intents[&id].jobs[0].cancel_requested);
 }

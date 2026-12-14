@@ -53,6 +53,7 @@ pub struct RequestIdentity {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Material {
+    branch: String,
     compatibility: Compatibility,
     tokens: Arc<Vec<u32>>,
     original_end: u64,
@@ -249,6 +250,7 @@ impl SessionIndex {
         let branch = session.branches.get(&a.branch_id);
         let request = a.request.as_ref().and_then(|id| session.requests.get(id));
         let material = Material {
+            branch: a.branch_id.clone(),
             compatibility: a.compatibility,
             tokens: Arc::new(a.tokens.into_boxed_slice().into_vec()),
             original_end: a.original_end,
@@ -397,7 +399,7 @@ impl SessionIndex {
         };
         let kind = match selector {
             Value::Null => "session",
-            Value::Object(_) if selector.get("kind").is_none() => "session",
+            Value::Object(fields) if fields.is_empty() => "session",
             _ => selector["kind"]
                 .as_str()
                 .ok_or(IndexError::UnsupportedSelector)?,
@@ -432,7 +434,7 @@ impl SessionIndex {
                         .into(),
                 };
                 let material = s.requests.get(&request).ok_or(IndexError::UnknownRequest)?;
-                Ok(vec![scope(material, None)])
+                Ok(vec![scope(material, Some(material.branch.clone()))])
             }
             "prefix" => {
                 let mut target =

@@ -187,7 +187,7 @@ pub(crate) struct Actor {
     busy: BTreeSet<String>,
     polls: FuturesUnordered<BoxFuture<'static, Poll>>,
     pending: Vec<(Vec<String>, Message)>,
-    last_route: BTreeMap<SessionIdentity, (String, Instant)>,
+    last_route: BTreeMap<SessionIdentity, BTreeMap<String, (String, Instant)>>,
     job_counter: u64,
     instance: String,
 }
@@ -375,23 +375,28 @@ impl Actor {
                     || self
                         .last_route
                         .get(&task)
+                        .and_then(|routes| routes.get(&context.branch_id))
                         .is_some_and(|(_, at)| *at > observed_at)
                 {
                     return;
                 }
+                let branch = context.branch_id.clone();
                 let request = context.request();
                 let associated = tokens.is_some_and(|tokens| {
                     self.record(context, original_end, tokens, salt, &worker)
                         .is_ok()
                 });
-                self.changed_route(&task, &worker, observed_at);
+                if !associated {
+                    return;
+                }
+                self.changed_route(&task, branch, &worker, observed_at);
                 let backed_off = self
                     .owners
                     .get(&worker)
                     .and_then(|o| o.prefetch_backoff_until)
                     .is_some_and(|until| Instant::now() < until);
-                if let Some(end) = prefetch_end
-                    .filter(|_| associated && !backed_off && observed_at.elapsed() < self.ttl())
+                if let Some(end) =
+                    prefetch_end.filter(|_| !backed_off && observed_at.elapsed() < self.ttl())
                 {
                     let id = IntentId {
                         task,
@@ -650,15 +655,19 @@ impl Actor {
             .map_err(|e| e.to_string())
     }
 
-    fn changed_route(&mut self, task: &SessionIdentity, worker: &str, at: Instant) {
-        self.last_route.insert(task.clone(), (worker.into(), at));
+    fn changed_route(&mut self, task: &SessionIdentity, branch: String, worker: &str, at: Instant) {
+        let old = self
+            .last_route
+            .entry(task.clone())
+            .or_default()
+            .insert(branch.clone(), (worker.into(), at));
+        if old.is_some_and(|(url, _)| url == worker) {
+            return;
+        }
         for (id, intent) in &mut self.intents {
             if &id.task == task {
                 for job in &mut intent.jobs {
-                    if matches!(job.action.as_str(), "sglang.prefetch" | "sglang.pin")
-                        && job.url != worker
-                        && !job.done()
-                    {
+                    if job.branch.as_ref() == Some(&branch) && job.url != worker && !job.done() {
                         job.cancel_requested = true;
                     }
                 }
@@ -781,6 +790,9 @@ impl Actor {
                     .map_or(json!({"state":"expired"}), |i| Self::intent_view(key, i))
             }));
         }
+        if self.intents.contains_key(key) {
+            return Err("event ID conflicts with an intent".into());
+        }
         let revision = value["revision"].as_u64().ok_or("revision required")?;
         let closing = matches!(event, "task_finished" | "task_cancelled");
         if event != "task_started" && self.index.session_revision(task).is_none() {
@@ -851,6 +863,7 @@ impl Actor {
                     request_incarnation: required_text(value, "request_incarnation")?.into(),
                 };
                 let worker = required_text(value, "worker_url")?;
+                let branch = context.branch_id.clone();
                 self.record(
                     context,
                     tokens.len(),
@@ -858,7 +871,7 @@ impl Actor {
                     value["cache_salt"].as_str().map(str::to_owned),
                     worker,
                 )?;
-                self.changed_route(task, worker, Instant::now());
+                self.changed_route(task, branch, worker, Instant::now());
                 json!({"state":"associated"})
             }
             "request_finished" => {
@@ -922,6 +935,9 @@ impl Actor {
                 Err("message ID payload conflict".into())
             };
         }
+        if self.events.contains_key(key) {
+            return Err("message ID conflicts with a retained event".into());
+        }
         if self.intents.len() >= self.config.max_operations {
             self.reap(true);
         }
@@ -965,9 +981,7 @@ impl Actor {
             .resolve(task, &value["target"])
             .map_err(|e| e.to_string())?;
         let mut workers = self.candidates(value["worker_url"].as_str());
-        if let Some((preferred, _)) = self.last_route.get(task) {
-            workers.sort_by_key(|url| url != preferred);
-        }
+
         let deadline = Instant::now()
             + Duration::from_millis(
                 value["ttl_ms"]
@@ -1018,6 +1032,13 @@ impl Actor {
                     .flat_map(|i| &i.jobs)
                     .find(|job| job.claim_id() == Some(claim) && !job.done())
             });
+            if let Some((preferred, _)) = scope
+                .branch
+                .as_ref()
+                .and_then(|branch| self.last_route.get(task)?.get(branch))
+            {
+                workers.sort_by_key(|url| url != preferred);
+            }
             let chosen = workers
                 .iter()
                 .filter_map(|url| self.caps(url).map(|caps| (url, caps)))
@@ -1049,9 +1070,9 @@ impl Actor {
             validate_action_payload(action, &payload).map_err(|e| format!("{e:?}"))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
-            intent
-                .jobs
-                .push(Job::new(id, url, caps, action.into(), payload, deadline));
+            let mut job = Job::new(id, url, caps, action.into(), payload, deadline);
+            job.branch = scope.branch;
+            intent.jobs.push(job);
         }
         self.check_capacity(&intent)?;
         let view = if intent.request_triggered {
@@ -1092,7 +1113,7 @@ impl Actor {
                     value["required_protection"].as_str(),
                 ],
             )?;
-            let mut payload = json!({"target":prefix,"location":location("location",tier),
+            let mut payload = json!({"target":prefix,"location":location("location",tier)?,
                 "mode":value["mode"],"claim_id":claim_id,"revision":value["revision"],"ttl_seconds":value["ttl_seconds"]});
             for field in ["priority", "required_protection"] {
                 if !value[field].is_null() {
@@ -1106,7 +1127,7 @@ impl Actor {
                 value["destination"]["tier"].as_str(),
             )?;
             Some(
-                json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
+                json!({"target":prefix,"source":location("source",source)?,"destination":location("destination",destination)?,
                 "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms}),
             )
         }
