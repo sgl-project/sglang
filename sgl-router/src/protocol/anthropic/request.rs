@@ -238,7 +238,7 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
             Some("summarized" | "omitted" | "updates" | "highlights")
         ) {
             return Err(format!(
-                "thinking.display: expected summarized, omitted, updates, or highlights, got {d}"
+                "thinking.display: expected summarized, omitted, updates or highlights, got {d}"
             ));
         }
     }

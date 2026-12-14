@@ -530,12 +530,10 @@ impl Anthropic<'_> {
                     )));
                 }
             };
-            if let Some(display @ ("omitted" | "updates" | "highlights")) =
-                thinking.display.as_deref()
-            {
+            if let Some(display) = thinking.display.as_deref().filter(|&d| d != "summarized") {
                 tracing::warn!(
                     display,
-                    "Anthropic thinking.display is accepted but reasoning text is still emitted"
+                    "Anthropic thinking.display is accepted but not enforced; full reasoning text is still emitted"
                 );
             }
             if self.server_args.reasoning_parser.is_none() {
