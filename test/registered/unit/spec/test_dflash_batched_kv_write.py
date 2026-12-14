@@ -72,6 +72,7 @@ class TestDFlashBatchedKvAllocation(CustomTestCase):
         worker = object.__new__(DFlashWorkerV2)
         worker.draft_parallel_layout = None
         worker.use_compact_draft_cache = False
+        worker.corrector = None
         worker._fused_kv_helper = object()
         worker._batched_kv_layers = ("old",)
         worker._batched_kv_buffers = ("old",)
