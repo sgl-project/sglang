@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import (
     Pi05PolicyModel,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_preprocess import (
+    Pi05Preprocessor,
     _preprocess_image,
     _resize_with_pad_image_tensor,
 )
@@ -611,6 +613,33 @@ def test_action_parallel_info_reports_single_rank_without_process_group():
         "runtime_role": "all",
         "action_sequence_parallel": False,
     }
+
+
+def test_pi05_loads_tokenizer_only_when_needed(monkeypatch):
+    tokenizer = Mock(
+        pad_token_id=7,
+        return_value={
+            "input_ids": torch.tensor([[3, 7]]),
+            "attention_mask": torch.tensor([[1, 0]]),
+        },
+    )
+    load = Mock(return_value=tokenizer)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", load)
+    config = Pi05PipelineConfig(tokenizer_name="local/tokenizer")
+    preprocess = Pi05Preprocessor(config)
+
+    observation = preprocess({"tokens": [7, 3], "token_masks": [1, 0]})
+    assert observation.tokens.tolist() == [[7, 3]]
+    assert observation.token_masks.tolist() == [[True, False]]
+    load.assert_not_called()
+
+    inferred = preprocess({"tokens": [7, 3]})
+    assert inferred.token_masks.tolist() == [[False, True]]
+    text = preprocess({"prompt": "pick up"})
+    assert text.tokens.tolist() == [[3, 7]]
+    assert text.token_masks.tolist() == [[True, False]]
+    assert tokenizer.padding_side == "right"
+    load.assert_called_once_with(config.tokenizer_name)
 
 
 def test_pi05_checkpoint_config_follows_declared_tokenizer(tmp_path):

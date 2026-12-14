@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -117,8 +118,13 @@ def _preprocess_image(value: Any, size: tuple[int, int]) -> torch.Tensor:
 class Pi05Preprocessor:
     def __init__(self, config: Pi05PipelineConfig):
         self.config = config
-        self.tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_name)
-        self.tokenizer.padding_side = "right"
+
+    @cached_property
+    def tokenizer(self):
+        # Requests with both token IDs and masks need no tokenizer access.
+        tokenizer = AutoTokenizer.from_pretrained(self.config.tokenizer_name)
+        tokenizer.padding_side = "right"
+        return tokenizer
 
     def _tokenize(self, prompt: list[str], state: torch.Tensor | None):
         if state is None:
