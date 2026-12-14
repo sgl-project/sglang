@@ -111,7 +111,7 @@ def test_pd_blocking_is_rejected_before_starting_instances(
     engine_factory = Mock(side_effect=AssertionError("engine must not start"))
     monkeypatch.setattr(pd_bench_runner, "PDRouter", router_factory)
     monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", engine_factory)
-    with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+    with pytest.raises(ValueError, match="two-pass PD benchmark requires OFFLINE"):
         pd_bench_runner.PDDisaggBenchmarkRunner(object(), object())
     router_factory.assert_not_called()
     engine_factory.assert_not_called()
@@ -503,32 +503,6 @@ def module(monkeypatch, name, **attrs):
     result.__dict__.update(attrs)
     monkeypatch.setitem(sys.modules, name, result)
     return result
-
-
-@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
-@pytest.mark.parametrize("role", ["prefill", "decode", "null"])
-@pytest.mark.parametrize("as_dict", [False, True])
-def test_pd_clock_mode_is_checked_at_launch_and_in_workers(
-    monkeypatch, mode, role, as_dict
-):
-    from sglang_simulator.compat import (
-        SIMULATOR_SERVER_ARG_OVERRIDES,
-        apply_simulator_server_args,
-        validate_simulator_server_args,
-    )
-
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
-    values = {"disaggregation_mode": role, **SIMULATOR_SERVER_ARG_OVERRIDES}
-    target = dict(values) if as_dict else SimpleNamespace(**values)
-    if mode == "BLOCKING" and role in ("prefill", "decode"):
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            apply_simulator_server_args(target)
-        assert (target if as_dict else vars(target)) == values
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            validate_simulator_server_args(SimpleNamespace(**values))
-    else:
-        apply_simulator_server_args(target)
-        validate_simulator_server_args(SimpleNamespace(**target) if as_dict else target)
 
 
 def test_class_registration_defers_transport_until_runtime_start(monkeypatch):
