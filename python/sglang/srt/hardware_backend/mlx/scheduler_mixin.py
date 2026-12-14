@@ -108,8 +108,8 @@ class SchedulerMlxOverlapMixin:
 
     def _drain_mlx_pending_jobs(self: Scheduler):
         """Finalize and process every launched job, oldest first."""
-        while self.result_queue:
-            self._finalize_mlx_pending_job(self.result_queue.popleft())
+        while self.mlx_pending_jobs:
+            self._finalize_mlx_pending_job(self.mlx_pending_jobs.popleft())
 
     @DynamicGradMode()
     def event_loop_overlap_mlx(self: Scheduler):
@@ -216,10 +216,10 @@ class SchedulerMlxOverlapMixin:
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            # In-flight jobs live in self.result_queue across iterations, so
+            # In-flight jobs live in self.mlx_pending_jobs across iterations, so
             # a retract-mode pause_generation can drain them.  At most one is
             # left here.
-            pending_curr = self.result_queue[0] if self.result_queue else None
+            pending_curr = self.mlx_pending_jobs[0] if self.mlx_pending_jobs else None
             pending_next = None
 
             # 1. If pending_curr is a pure decode AND no new prefill is waiting,
@@ -239,13 +239,13 @@ class SchedulerMlxOverlapMixin:
                 # pending_curr — this is the "no idle gap" trick.
                 # GPU now has 2 steps queued.
                 pending_next = _launch_chained(pending_curr)
-                self.result_queue.append(pending_next)
+                self.mlx_pending_jobs.append(pending_next)
 
             # 2. Finalize/process on pending_curr's tokens.  (GPU is already
             #    executing pending_next at this point.)
             if pending_curr is not None:
                 self._finalize_mlx_pending_job(pending_curr)
-                self.result_queue.popleft()
+                self.mlx_pending_jobs.popleft()
 
             # 3. Decide whether pending_next is still valid (if no reqs finished)
             #    and promote it: it stays queued as the next pending_curr.
@@ -267,7 +267,7 @@ class SchedulerMlxOverlapMixin:
             #    schedule fresh.
             if pending_next is not None:
                 self._finalize_mlx_pending_job(pending_next)
-                self.result_queue.popleft()
+                self.mlx_pending_jobs.popleft()
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
@@ -275,7 +275,7 @@ class SchedulerMlxOverlapMixin:
             next_batch = plan.batch_to_run
             self.cur_batch_for_debug = next_batch
             if next_batch:
-                self.result_queue.append(_launch_fresh(next_batch))
+                self.mlx_pending_jobs.append(_launch_fresh(next_batch))
             else:
                 self._sched_idled = True
                 self.on_idle()
