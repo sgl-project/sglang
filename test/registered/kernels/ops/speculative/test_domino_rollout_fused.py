@@ -237,7 +237,10 @@ def test_automatic_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         ) as head_correction,
     ):
         out, _, _ = _propose(bs, width, layers, emb=emb)
-    if torch.version.hip is None:
+    if (
+        torch.version.hip is None
+        or torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950"
+    ):
         norm_gemm.assert_not_called()
         head_correction.assert_not_called()
         assert torch.equal(out, ref)

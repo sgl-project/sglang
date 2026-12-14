@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import (
@@ -19,7 +20,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
 )
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -130,8 +131,9 @@ def _context_attention(
 def _fused_rollout(
     hidden_query: torch.Tensor, token_inputs: torch.Tensor, head_dim: int
 ) -> bool:
-    """Fuse the dense steps for small BF16 rollouts on ROCm."""
-    if not is_hip():
+    """Fuse the dense steps for small BF16 rollouts on gfx950."""
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch != "gfx950":
         return False
 
     from sglang.kernels.ops.speculative.domino_rollout_fused import (

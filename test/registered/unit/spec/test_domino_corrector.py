@@ -242,15 +242,18 @@ class TestRolloutKernelDispatch(unittest.TestCase):
             0,
         )
 
-    def test_non_rocm_skips_the_fused_dense_steps(self):
+    def test_only_gfx950_can_fuse_the_dense_steps(self):
         hidden = SimpleNamespace(
             device=torch.device("cuda:0"),
             is_cuda=True,
             dtype=torch.bfloat16,
             shape=(8, 4, 256),
         )
-        with patch.object(dc, "is_hip", return_value=False):
-            self.assertFalse(dc._fused_rollout(hidden, hidden, head_dim=64))
+        with patch.object(dc, "current_arch") as arch:
+            for gfx in (None, "gfx942", "gfx951", "gfx1250"):
+                with self.subTest(gfx=gfx):
+                    arch.return_value.hip = gfx and SimpleNamespace(gcn_arch=gfx)
+                    self.assertFalse(dc._fused_rollout(hidden, hidden, head_dim=64))
 
     def test_rocm_skips_the_cuda_cluster_kernel(self):
         model, *_ = _corrector_case()
