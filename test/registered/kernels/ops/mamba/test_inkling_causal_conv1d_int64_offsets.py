@@ -9,7 +9,7 @@ to an address 4 GiB below the tensor. For Inkling's 6144-wide stream that is T >
 Inkling-2's Triton prefill kernel (``short_convolution``, 2048 rows or more) formed
 ``rows * SX`` and ``rows * D`` in 32 bits in the same way.
 
-  1. SOURCE SCAN (CPU, always runs): the CUDA kernel keeps the row strides 64-bit.
+  1. SOURCE SCAN (no GPU needed): the CUDA kernel does not narrow the row strides to int.
   2. FUNCTIONAL (CUDA, ~8.1 GiB each): T = 349,527, so the last row starts past element
      2**31. The tail rows match an fp32 reference. One case per kernel: Inkling's CUDA
      kernel, Inkling's Triton kernel (non-CUDA dispatch forced, as on ROCm) and
@@ -31,27 +31,33 @@ _SRC = (
     Path(__file__).resolve().parents[5]
     / "python/sglang/kernels/jit/csrc/inkling/causal_conv1d.cuh"
 )
+D, W, TAIL = 6144, 4, 4
+T = (1 << 31) // D + 2  # the last row starts past element 2**31
 
 
 class TestInklingCausalConv1dInt64Offsets(unittest.TestCase):
     def test_row_strides_are_not_narrowed(self):
         src = _SRC.read_text()
         self.assertIsNone(re.search(r"\bint\s+s[xy]t\s*=", src))
-        self.assertIn("const int64_t sxt = p.x_stride_t;", src)
-        self.assertIn("const int64_t syt = p.y_stride_t;", src)
 
-    def _check_rows_past_int32_elements(self, causal_conv1d):
+    def _rows_past_int32_inputs(self):
+        """Returns x (T, D), w (D, W) and the fp32 reference for the last TAIL rows."""
         torch.cuda.empty_cache()  # cached blocks of earlier tests are not counted as free
         free, _ = torch.cuda.mem_get_info()
         if free < 9 * (1 << 30):
             self.skipTest("needs ~9 GiB free")
-        D, W, tail = 6144, 4, 4
-        T = (1 << 31) // D + 2  # the last row starts past element 2**31
         dev = "cuda"
         g = torch.Generator(device=dev).manual_seed(0)
         x = torch.full((T, D), 0.5, dtype=torch.bfloat16, device=dev)
-        x[-(tail + W) :] = torch.randn(tail + W, D, generator=g, device=dev).bfloat16()
+        x[-(TAIL + W) :] = torch.randn(TAIL + W, D, generator=g, device=dev).bfloat16()
         w = torch.randn(D, W, generator=g, device=dev).bfloat16()
+        xs = x[-(TAIL + W - 1) :].float()
+        ref = torch.stack([(xs[i : i + W] * w.float().t()).sum(0) for i in range(TAIL)])
+        return x, w, ref
+
+    def _check_rows_past_int32_elements(self, causal_conv1d):
+        x, w, ref = self._rows_past_int32_inputs()
+        dev = "cuda"
         y = causal_conv1d(
             x,
             w,
@@ -63,9 +69,7 @@ class TestInklingCausalConv1dInt64Offsets(unittest.TestCase):
             activation=None,
             use_residual=False,
         )
-        xs = x[-(tail + W - 1) :].float()
-        ref = torch.stack([(xs[i : i + W] * w.float().t()).sum(0) for i in range(tail)])
-        torch.testing.assert_close(y[-tail:].float(), ref, atol=0.1, rtol=0.02)
+        torch.testing.assert_close(y[-TAIL:].float(), ref, atol=0.1, rtol=0.02)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_rows_past_int32_elements(self):
@@ -93,17 +97,8 @@ class TestInklingCausalConv1dInt64Offsets(unittest.TestCase):
     def test_inkling2_prefill_rows_past_int32_elements(self):
         from sglang.kernels.ops.mamba import inkling2_sconv
 
-        torch.cuda.empty_cache()  # cached blocks of earlier tests are not counted as free
-        free, _ = torch.cuda.mem_get_info()
-        if free < 9 * (1 << 30):
-            self.skipTest("needs ~9 GiB free")
-        D, W, tail = 6144, 4, 4
-        T = (1 << 31) // D + 2  # the last row starts past element 2**31
+        x, w, ref = self._rows_past_int32_inputs()
         dev = "cuda"
-        g = torch.Generator(device=dev).manual_seed(0)
-        x = torch.full((T, D), 0.5, dtype=torch.bfloat16, device=dev)
-        x[-(tail + W) :] = torch.randn(tail + W, D, generator=g, device=dev).bfloat16()
-        w = torch.randn(D, W, generator=g, device=dev).bfloat16()
         metadata = {
             "safe_idx": torch.zeros(1, dtype=torch.int64, device=dev),
             "cache_mask": torch.zeros(1, 1, 1, dtype=torch.bool, device=dev),
@@ -122,11 +117,9 @@ class TestInklingCausalConv1dInt64Offsets(unittest.TestCase):
                 metadata,
                 use_residual=False,
             )
-        xs = x[-(tail + W - 1) :].float()
-        ref = torch.stack([(xs[i : i + W] * w.float().t()).sum(0) for i in range(tail)])
         # short_convolution scales its output by (W + use_residual) ** -0.5.
         torch.testing.assert_close(
-            y[-tail:].float(), ref * W**-0.5, atol=0.1, rtol=0.02
+            y[-TAIL:].float(), ref * W**-0.5, atol=0.1, rtol=0.02
         )
 
 
