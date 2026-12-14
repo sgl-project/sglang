@@ -18,13 +18,27 @@ set -u
 # `uv cache prune --ci` keeps downloaded wheels + sdist archives (no re-download)
 # but drops built wheels, so a later install may recompile source-built packages.
 # Best effort; runs regardless of venv mode; never fails the job.
+#
+# Concurrent jobs on other runners may be using the shared cache. uv's cache
+# lock makes the prune wait for them (bounded by UV_LOCK_TIMEOUT; on timeout we
+# skip). It does not cover the per-runner caches install_sglang keeps next to
+# the shared root, so prune only this runner's own one, which no other job uses.
 if command -v uv >/dev/null 2>&1; then
     cache_dir="$(uv cache dir 2>/dev/null || echo "${HOME:-/root}/.cache/uv")"
-    [ -d "$cache_dir" ] || cache_dir=/
-    used="$(df --output=pcent "$cache_dir" 2>/dev/null | tr -dc '0-9')"
+    df_dir="$cache_dir"
+    [ -d "$df_dir" ] || df_dir=/
+    used="$(df --output=pcent "$df_dir" 2>/dev/null | tr -dc '0-9')"
     if [ "${used:-0}" -ge 85 ]; then
         echo "uv cache filesystem at ${used}% — pruning"
-        uv cache prune --ci >/dev/null 2>&1 || true
+        prune_dirs=("$cache_dir")
+        if [ -n "${RUNNER_NAME:-}" ] && [ -d "${cache_dir}-runners/${RUNNER_NAME}" ]; then
+            prune_dirs+=("${cache_dir}-runners/${RUNNER_NAME}")
+        fi
+        for dir in "${prune_dirs[@]}"; do
+            UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-120}" UV_CACHE_DIR="$dir" \
+                uv cache prune --ci >/dev/null 2>&1 \
+                || echo "uv cache prune skipped for $dir (busy or failed)"
+        done
     fi
 fi
 
