@@ -232,6 +232,10 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Allocating stateful wrappers may have several specializations with the
     # same symbol. Only repoint handles and original launches checked together.
     verified_launches: Optional[tuple[Launch, ...]] = None
+    # Activation RPC: a grid alone does not distinguish rows in the same CTA.
+    verified_activations: Optional[tuple[tuple[int, int, Launch], ...]] = None
+    # Rank-local old CUmodules for an adapter switching entire builds, not just one op.
+    source_modules: tuple[int, ...] = ()
 
 
 class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
@@ -439,6 +443,8 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
     edits: tuple[TopologyEdit, ...] = ()
     # Instantiate patched graphs again, which removes the per-node cost of in-place updates.
     compact: bool = False
+    # Retain even on KEEP: a new graph may have appeared since the inventory.
+    source_modules: tuple[int, ...] = ()
 
     @property
     def release_graphs(self) -> bool:

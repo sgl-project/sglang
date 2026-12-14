@@ -111,9 +111,13 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
 
     def test_clean_swap_patches_and_undoes_every_rank(self):
         r = self._swap()
+        self.assertTrue(r["applied"], r["plan"]["reasons"])
         try:
-            self.assertEqual(r["plan"]["action"], "patch")
-            self.assertTrue(r["applied"])
+            self.assertEqual(r["plan"]["action"], "patch", r["plan"]["reasons"])
+            verified = r["plan"]["swaps"][0]["verified_activations"]
+            self.assertTrue(
+                any([rows, cols] not in self.shapes for rows, cols, _ in verified)
+            )
             # GELU nodes can only be live ones; SiLU stays referenced by the pending undo record.
             self.assertEqual(
                 self._per_rank(), [dict(silu=n, gelu=n) for n in self.silu_nodes]

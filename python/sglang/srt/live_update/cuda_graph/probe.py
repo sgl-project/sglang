@@ -54,6 +54,18 @@ def probe(fn: Callable[[], object]) -> list[tuple[KernelRef, Launch]]:
     return [(KernelRef(name=k.name, func=k.func), k.launch) for k in nodes]
 
 
+def activation_site(k: driver.KernelNode) -> tuple[int, int, Launch]:
+    """Only the dense activation RPC and its ABI-compatible playground build use this decoder."""
+    if not any(
+        name in k.name for name in ("act_and_mul_kernel", "newso_silu_and_mul_kernel")
+    ):
+        raise GraphUpdateRefused("no captured shape decoder for " + k.name)
+    try:
+        return (*driver.OwnedArgs(k).activation_shape(), k.launch)
+    except ValueError as exc:
+        raise GraphUpdateRefused(str(exc)) from exc
+
+
 def canary(
     old: Sequence[Callable[[], torch.Tensor]],
     new: Sequence[Callable[[], torch.Tensor]],
@@ -616,6 +628,63 @@ def region_launch(
 
 def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
+
+
+@dataclass(frozen=True)
+class ReplayCheck:
+    """An isolated deterministic forward. Reset all inputs/state in place; outputs are write-only."""
+
+    reset: Callable[[], None]
+    eager: Callable[[], tuple[torch.Tensor, ...]]
+    outputs: tuple[torch.Tensor, ...]
+
+    @torch.no_grad()
+    def verify(self, graph: torch.cuda.CUDAGraph, template) -> None:
+        # A local check must never issue collectives or advance a live RNG stream.
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            raise GraphUpdateRefused("whole-graph check requires a single rank")
+        for node in driver.nodes(template):
+            kind = driver.node_kind(node)
+            if kind in ("memset", "memcpy"):
+                continue
+            if kind != "kernel":
+                raise GraphUpdateRefused("whole-graph check requires a flat graph")
+            name = driver.kernel_node_at(node).name
+            if is_collective(name) or any(tag in name for tag in RANDOM_KERNEL_MARKERS):
+                raise GraphUpdateRefused(f"unsafe whole-graph replay: {name}")
+        if not self.outputs or any(
+            not t.is_cuda or not t.numel() for t in self.outputs
+        ):
+            raise GraphUpdateRefused("expected nonempty CUDA graph outputs")
+        try:
+            self.reset()
+            expected = tuple(t.clone() for t in self.eager())
+            if len(expected) != len(self.outputs):
+                raise GraphUpdateRefused("whole-graph output count changed")
+            self.reset()
+            for dst, ref in zip(self.outputs, expected):
+                if (dst.shape, dst.dtype, dst.device) != (
+                    ref.shape,
+                    ref.dtype,
+                    ref.device,
+                ):
+                    raise GraphUpdateRefused("whole-graph output layout changed")
+                # Even a missing store must fail when eager happens to leave the right value.
+                poison = ref.contiguous().reshape(-1).view(torch.uint8).bitwise_not()
+                dst.copy_(poison.view(ref.dtype).reshape(ref.shape))
+            graph.replay()
+            torch.cuda.synchronize()
+            for i, (dst, ref) in enumerate(zip(self.outputs, expected)):
+                if not _same_bytes(dst.contiguous(), ref.contiguous()):
+                    raise GraphUpdateRefused(
+                        f"whole-graph output {i} differs from eager"
+                    )
+        finally:
+            self.reset()
+            torch.cuda.synchronize()
 
 
 def verify_schedule_swap(

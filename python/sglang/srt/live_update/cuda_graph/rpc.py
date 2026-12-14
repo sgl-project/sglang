@@ -34,15 +34,18 @@ import torch
 
 from sglang.srt.live_update.cuda_graph import driver, registry
 from sglang.srt.live_update.cuda_graph.probe import (
+    activation_site,
+    canary,
     probe,
     swap_from_probes,
-    verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
+    GraphAction,
     GraphPlan,
     GraphUpdateRefused,
+    KernelSwap,
     LaunchOverride,
     TopologyEdit,
     is_collective,
@@ -108,6 +111,9 @@ def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
     plan, error = None, None
     try:
         plan = msgspec.to_builtins(step.decide(plan=_kernel_plan(p), **inputs()))
+    except GraphUpdateRefused as exc:
+        step.graph_plan = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
+        plan = msgspec.to_builtins(step.graph_plan)
     except Exception as exc:
         error = f"rank {_rank()}: {exc}"
     gathered = _gather((plan, error))
@@ -175,10 +181,47 @@ def _launch_override(p: dict) -> Optional[LaunchOverride]:
     return LaunchOverride(**fields) if fields else None
 
 
+def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwap:
+    """Probe unique captured shapes plus explicit samples, with one shape's scratch live at a time."""
+    sites = {
+        activation_site(k)
+        for entry in step.updater.registry.entries()
+        for k in driver.kernel_nodes(entry.template)
+        if k.func == swap.old.func
+    }
+    shapes = {tuple(shape) for shape in p.get("shapes", [[8, 6144]])}
+    shapes.update((r, c) for r, c, _ in sites)
+    widths = {c for _, c in shapes}
+    shapes.update((r, c) for r in p.get("canary_rows", ()) for c in widths)
+    checked, bad = set(), []
+    for r, c in sorted(shapes):
+        olds, news = _paired_calls(p["old"], p["new"], p, [(r, c)])
+        old, new = probe(olds[0]), probe(news[0])
+        if (
+            len(old) != 1
+            or len(new) != 1
+            or old[0][0] != swap.old
+            or new[0][0] != swap.new
+        ):
+            raise GraphUpdateRefused(f"activation specialization changed at {r}x{c}")
+        src, dst = old[0][1], new[0][1]
+        if swap.launch is None and src != dst:
+            raise GraphUpdateRefused(f"activation launch changed at {r}x{c}")
+        bad.extend(canary(olds, news, launch=swap.launch, labels=[f"{r}x{c}"]))
+        checked.add((r, c, src))
+    if not sites <= checked:
+        raise GraphUpdateRefused("captured activation launch differs from probe")
+    return msgspec.structs.replace(
+        swap,
+        mismatches=tuple(bad),
+        canary_verified=True,
+        source_modules=(driver.func_module(swap.old.func),),
+        verified_activations=tuple(sorted(sites, key=lambda site: site[:2])),
+    )
+
+
 def _swap(step: GraphStep, p: dict) -> dict:
-    """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
-    and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE. A
-    collective kernel is probed only at ``shapes`` and never canaried: the planner recaptures it."""
+    """Check the captured dense activation shapes by default. Never canary a collective locally."""
     launch = _launch_override(p)
     infer = bool(p.get("infer_launch", False))
     covered = tuple(p.get("covered_functions", ()))
@@ -186,7 +229,6 @@ def _swap(step: GraphStep, p: dict) -> dict:
     def inputs() -> dict:
         if _rank() == p.get("fail_decide_on_rank", -1):
             raise RuntimeError("forced probe failure (fail_decide_on_rank)")
-        shapes = p.get("shapes", [[8, 6144]])
         swap = swap_from_probes(
             _calls(p["old"], p),
             _calls(p["new"], p),
@@ -199,20 +241,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
             # The planner recaptures; never launch one rank's copy of a collective alone.
             return dict(swaps=[swap], compact=p.get("compact", False))
         if p.get("canary", True):
-            cols = shapes[0][1]
-            extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
-            q = dict(p, shapes=shapes + extra)
-            swap = swap_from_probes(
-                _calls(p["old"], q),
-                _calls(p["new"], q),
-                launch=launch,
-                infer_launch=infer,
-                pdl_safe=p.get("pdl_safe", False),
-                covered_functions=covered,
-            )
-            olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
-            labels = [f"{r}x{c}" for r, c in q["shapes"]]
-            swap = verify_swap(swap, olds, news, labels=labels)
+            swap = _verify_activations(step, swap, p)
             if _rank() == p.get("mismatch_on_rank", -1):
                 swap = msgspec.structs.replace(
                     swap,

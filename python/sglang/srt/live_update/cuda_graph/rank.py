@@ -34,10 +34,12 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.cost import GraphCosts
+from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
@@ -82,23 +84,47 @@ class ReleasableKernelAdapter(Protocol):
 T = TypeVar("T")
 
 
+def _owns(adapter: KernelAdapter, build: KernelBuild) -> bool:
+    # A baseline has no path, and a staged .so path is not necessarily a source path.
+    return adapter.family == build.family if build.family else adapter.owns(build.path)
+
+
 def graph_swaps(
     adapters: Sequence[KernelAdapter],
     previous: Sequence[KernelBuild],
     builds: Sequence[KernelBuild],
 ) -> Optional[list[KernelSwap]]:
-    """Swaps across all adapters; None as soon as one adapter cannot describe its builds."""
+    """Bind swaps to every old module of the affected builds. Incomplete provenance forces recapture."""
+    if any(sum(_owns(a, b) for a in adapters) != 1 for b in (*previous, *builds)):
+        return None
     swaps: list[KernelSwap] = []
     for adapter in adapters:
-        mine = [b for b in builds if adapter.owns(b.path)]
-        if not mine:
+        mine = [b for b in builds if _owns(adapter, b)]
+        old = [b for b in previous if _owns(adapter, b)]
+        if not mine and not old:
             continue
-        if not isinstance(adapter, GraphAwareKernelAdapter):
+        if not mine or not old or not isinstance(adapter, GraphAwareKernelAdapter):
             return None
-        found = adapter.graph_swaps([p for p in previous if adapter.owns(p.path)], mine)
-        if found is None:
+        if not isinstance(adapter, ReleasableKernelAdapter):
             return None
-        swaps += found
+        modules = set()
+        for build in old:
+            refs = adapter.graph_kernels([build])
+            if not refs or any(not ref.func for ref in refs):
+                return None
+            modules.update(driver.func_module(ref.func) for ref in refs)
+        found = adapter.graph_swaps(old, mine)
+        if not found or any(
+            not s.old.func
+            or not s.new.func
+            or driver.func_module(s.old.func) not in modules
+            for s in found
+        ):
+            return None
+        for swap in found:
+            swaps.append(
+                msgspec.structs.replace(swap, source_modules=tuple(sorted(modules)))
+            )
     return swaps
 
 
@@ -152,9 +178,12 @@ class GraphStep:
         *,
         scheduler: Optional[RankScheduler] = None,
         op_impls: Optional[Mapping[str, Callable]] = None,
+        replay_checks: Optional[Mapping[torch.cuda.CUDAGraph, ReplayCheck]] = None,
     ) -> GraphReceipt:
-        """Bring the graphs in line with the swapped code without capturing them again."""
-        receipt = self.updater.apply(self.graph_plan, op_impls=op_impls)
+        """Optionally compare every affected graph with eager before accepting the transaction."""
+        receipt = self.updater.apply(
+            self.graph_plan, op_impls=op_impls, replay_checks=replay_checks
+        )
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()
         self._receipts.append(receipt)
@@ -222,7 +251,7 @@ def release_builds(
     builds released. Builds of an adapter that cannot name their kernels stay loaded until a warm restart."""
     released: list[KernelBuild] = []
     for adapter in adapters:
-        mine = [b for b in builds if adapter.owns(b.path)]
+        mine = [b for b in builds if _owns(adapter, b)]
         if not mine or not isinstance(adapter, ReleasableKernelAdapter):
             continue
         try:

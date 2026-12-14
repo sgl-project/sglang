@@ -1,0 +1,83 @@
+---
+title: "Reusing CUDA graphs during live code updates"
+metatags:
+    description: "Test a kernel replacement on an idle development engine and verify or undo the resulting CUDA graph changes."
+---
+
+This experimental feature is off by default. It keeps editable copies of CUDA graphs
+captured by the engine. A compatible kernel change can reuse the original graph inputs
+and outputs instead of running the model forward again to capture every batch size.
+It does not reload installed packages or provide a production update endpoint.
+
+## Try the development example
+
+Use a CUDA build with `cuda.bindings` and the PyTorch graph capture-end hook.
+Set the flag **before** initializing the engine. Do not enable CUDA graph deduplication
+or restore graphs from a persistence archive: these graphs do not have trustworthy
+editable templates.
+
+```bash
+SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python scripts/playground/live_update_cuda_graph_demo.py \
+  --model-path Qwen/Qwen3-0.6B --out-dir /tmp/graph-demo
+```
+
+The example changes SiLU to GELU-tanh on purpose. Patched generations should change;
+undo should restore the baseline. Inspect `patch.json` for the plan and node counts
+and `summary.json` for generation comparisons. Run only on an idle development
+engine, with trusted launchers and no concurrent requests.
+
+| Decision | Meaning |
+| --- | --- |
+| `KEEP` | No affected launch was found. |
+| `PATCH` | Update compatible nodes in place. |
+| `REINSTANTIATE` | Install a replacement executable from an edited template. |
+| `RECAPTURE` | Do not apply the edit. The development RPC reports this decision; the caller must arrange recapture or restart. |
+
+The dense activation RPC checks distinct captured input sizes in addition to the
+explicit probe shapes. It reads `ActivationParams` from the old launch, not just
+the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
+specialization or an unsupported activation layout requires recapture.
+
+## Verify a complete graph
+
+For a deterministic single-rank test, supply a `ReplayCheck` for **each affected
+graph**. The eager function runs the entire updated forward, including neighboring
+operators. Return a tuple even for one output. For example, given a captured graph
+`g` computing `activation(x).neg()` into `y` and a verified replacement `swap`:
+
+```python
+from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
+from sglang.srt.live_update.cuda_graph.rank import GraphStep
+from sglang.srt.live_update.cuda_graph.spec import GraphAction
+
+step = GraphStep()
+decision = step.decide(plan=plan, swaps=[swap])
+if decision.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+    check = ReplayCheck(
+        reset=lambda: x.copy_(saved_input),
+        eager=lambda: (new_activation(x).neg(),),
+        outputs=(y,),
+    )
+    step.rebuild(replay_checks={g: check})
+    step.undo()  # restore the original executable after the test
+```
+
+Use isolated buffers. `reset` must restore every input and mutable state in place
+before eager, before replay and after verification. Outputs must be independent,
+write-only buffers: the check overwrites them before replay to detect missing
+stores. A byte mismatch or an exception rolls back the entire update. Do not use
+this check for collectives, RNG, live KV caches or other external side effects.
+It is opt-in because the updater cannot reconstruct the model's inputs or state.
+
+## Adapter responsibilities
+
+Pass the matching old and new builds to `rank.graph_swaps`. The adapter must
+identify every affected old CUDA module through `graph_kernels` and return exact
+function mappings through `graph_swaps`. Missing provenance or a launch from
+an affected module without a mapping prevents reuse. This is a module-level
+check: the adapter still owns source and header dependency discovery. Direct
+operator probes do not by themselves establish source coverage.
+
+Keep both builds loaded until rollback is no longer possible. Retire old receipts
+before calling `release_builds`; a shadowed executable may still need the previous
+library. Never unload a library while a graph or undo operation can launch it.

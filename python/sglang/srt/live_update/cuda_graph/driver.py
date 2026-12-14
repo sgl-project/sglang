@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
+import struct
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -300,6 +301,23 @@ class OwnedArgs:
     def address(self) -> int:
         return ctypes.addressof(self._ptrs)
 
+    def activation_shape(self) -> tuple[int, int]:
+        """Decode the dense ActivationParams ABI in elementwise/activation.cuh. Never dereference device pointers."""
+        if len(self._bufs) != 1 or len(self._bufs[0]) != 64:
+            raise ValueError("unknown ActivationParams layout")
+        src, dst, hidden, rows, experts, _, _, ids, padded, _ = struct.unpack(
+            "<QQIIQIfQQI4x", self._bufs[0]
+        )
+        if (
+            not (src and dst and hidden and rows)
+            or src == dst
+            or experts
+            or ids
+            or padded
+        ):
+            raise ValueError("expected a dense out-of-place activation")
+        return rows, 2 * hidden
+
     def flat_arguments(self, slots: dict[int, int]) -> tuple:
         """Normalize direct tensor pointers, keeping the exact bytes of scalar arguments."""
         result = []
@@ -506,7 +524,15 @@ def node_kind(node) -> str:
         return "memset"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
         return "memcpy"
-    return "other"
+    if t in (
+        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
+        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT,
+        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD,
+    ):
+        return "sync"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_HOST:
+        return "host"
+    return f"other ({t})"
 
 
 def is_kernel_node(node) -> bool:

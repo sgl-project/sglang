@@ -273,8 +273,9 @@ def plan_graph_update(
             votes.append(
                 (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
             )
+    modules = tuple(sorted({m for s in swaps or () for m in s.source_modules}))
     if (
-        kept_swaps or kept_op_swaps or region_swaps or kept_edits
+        modules or kept_swaps or kept_op_swaps or region_swaps or kept_edits
     ) and inventory.unpatchable:
         votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
     if not votes:
@@ -282,7 +283,7 @@ def plan_graph_update(
 
     action = max((a for a, _ in votes), key=ORDER.index)
     reasons = tuple(r for a, r in votes if a is action)
-    if action in (GraphAction.KEEP, GraphAction.RECAPTURE):
+    if action is GraphAction.RECAPTURE:
         return GraphPlan(action=action, reasons=reasons)
     return GraphPlan(
         action=action,
@@ -292,4 +293,5 @@ def plan_graph_update(
         region_swaps=tuple(region_swaps),
         edits=tuple(kept_edits),
         compact=compact and action is GraphAction.PATCH,
+        source_modules=modules,
     )

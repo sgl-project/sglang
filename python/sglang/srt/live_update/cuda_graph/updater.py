@@ -28,6 +28,8 @@ from sglang.srt.live_update.cuda_graph.planner import (
 )
 from sglang.srt.live_update.cuda_graph.probe import (
     CapturedNode,
+    ReplayCheck,
+    activation_site,
     capture_op_params,
     capture_region_templates,
     region_launch,
@@ -132,6 +134,44 @@ def _still_old(k: driver.KernelNode, swap: KernelSwap) -> bool:
     )
 
 
+def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None:
+    """Every live launch from a replaced build needs one exact mapping, even on an apparent KEEP."""
+    modules = set(gp.source_modules)
+    by_func = {}
+    shapes = {}
+    for swap in gp.swaps:
+        func = swap.old.func
+        if not func or not swap.new.func or func in by_func:
+            raise GraphUpdateRefused("missing or ambiguous source kernel handle")
+        by_func[func] = swap
+        if swap.verified_activations is not None:
+            if not swap.canary_verified or swap.mismatches:
+                raise GraphUpdateRefused("unverified activation")
+            shapes[func] = set(swap.verified_activations)
+    # Never cache module handles across unloads or rank-local transactions.
+    owners = {}
+    for entry in entries:
+        for node in driver.nodes(entry.template):
+            kind = driver.node_kind(node)
+            # Events and host callbacks have no CUfunction (CUDA forbids making
+            # CUDA calls from a host node). Never skip child or conditional graphs.
+            if kind in ("memset", "memcpy", "sync", "host"):
+                continue
+            if kind != "kernel":
+                raise GraphUpdateRefused(f"cannot check source coverage of {kind} node")
+            k = driver.kernel_node_at(node)
+            func = k.func
+            if func not in owners:
+                owners[func] = driver.func_module(func)
+            if owners[func] in modules:
+                if func not in by_func or by_func[func].old.name != k.name:
+                    raise GraphUpdateRefused(f"incomplete source coverage: {k.name}")
+            if func in shapes and activation_site(k) not in shapes[func]:
+                raise GraphUpdateRefused(
+                    "unverified captured activation shape or launch"
+                )
+
+
 def _check_private_coverage(
     entries: Sequence[GraphEntry], swaps: Sequence[RegionSwap]
 ) -> None:
@@ -220,6 +260,11 @@ class CudaGraphUpdater:
             edits=edits,
             compact=compact,
         )
+        if gp.source_modules:
+            try:
+                _check_source_coverage(self.registry.entries(), gp)
+            except GraphUpdateRefused as exc:
+                gp = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
         if costs is None:
             return gp
         return costs.choose(
@@ -421,14 +466,19 @@ class CudaGraphUpdater:
         gp: GraphPlan,
         *,
         op_impls: Optional[Mapping[str, Callable]] = None,
+        replay_checks: Optional[Mapping[torch.cuda.CUDAGraph, ReplayCheck]] = None,
     ) -> GraphReceipt:
         """Apply a KEEP, PATCH or REINSTANTIATE plan; RECAPTURE belongs to stages.rebuild."""
         receipt = GraphReceipt(action=gp.action)
         if gp.action in (GraphAction.KEEP, GraphAction.RECAPTURE):
+            if gp.source_modules and gp.action is GraphAction.KEEP:
+                _check_source_coverage(self.registry.entries(), gp)
             return receipt
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         entries = self.registry.entries()
+        if gp.source_modules:
+            _check_source_coverage(entries, gp)
         tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
         receipt.scratch_bytes = sum(
             buf.numel()
@@ -442,6 +492,10 @@ class CudaGraphUpdater:
             if (ks := self._targets(e.template, gp)) or id(e) in relaunch
         ]
         self._gate(gp, hits)
+        if replay_checks is not None and (
+            not hits or set(replay_checks) != {e.graph() for e, _ in hits}
+        ):
+            raise GraphUpdateRefused("expected one replay check per affected graph")
         receipt.scan_ms = (time.perf_counter() - t0) * 1e3
         t1 = time.perf_counter()
         try:
@@ -631,6 +685,10 @@ class CudaGraphUpdater:
             tmp_graphs.clear()
             receipt.apply_ms = (time.perf_counter() - t1) * 1e3
             self.verify(gp)
+            if replay_checks is not None:
+                for entry, _ in hits:
+                    graph = entry.graph()
+                    replay_checks[graph].verify(graph, entry.template)
         except Exception:
             tmp_graphs.clear()
             self.undo(receipt)
