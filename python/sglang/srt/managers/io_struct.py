@@ -492,6 +492,11 @@ class GenerateReqInput:
         default=None, kw_only=True
     )
 
+    # The output tokens another decode engine generated for this request before it handed it over
+    # (disaggregation/migrate.py; needs SGLANG_PD_REQUEST_MIGRATION=1). Generation goes on after them and only
+    # later tokens are reported. One request, not a batch.
+    pd_migrate_resume_ids: Optional[List[int]] = None
+
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
@@ -1435,6 +1440,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    # See GenerateReqInput.pd_migrate_resume_ids. A defaulted tail field, like the ones above.
+    pd_migrate_resume_ids: Optional[List[int]] = None
 
     def encode_ipc_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2768,6 +2775,28 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     old_role: str = ""
     new_role: str = ""
     safe_to_restore: bool = False
+
+
+class MigrateRequestsReqInput(BaseReq, kw_only=True):
+    """Hand this decode engine's running requests to other decode engines (disaggregation/migrate.py)."""
+
+    # Base urls of the decode engines that take the requests, used in turn.
+    targets: List[str] = []
+    # Prefill engines ({"host", "port"} of their bootstrap servers) for requests whose own one is gone.
+    prefill: Optional[List[Dict[str, Any]]] = None
+    # The requests to hand over; None: every running request that can be.
+    rids: Optional[List[str]] = None
+
+
+class MigrateRequestsReqOutput(BaseReq, kw_only=True):
+    success: bool = False
+    message: str = ""
+    migrated: List[str] = []
+    # rid -> why the request stays on this engine
+    skipped: Dict[str, str] = {}
+    # With SGLANG_PD_REQUEST_MIGRATION_PENDING=1: the rids in ``migrated`` that had waited for their KV (no token
+    # yet); the others were decoding.
+    pending_migrated: List[str] = []
 
 
 class AbortReq(BaseReq, kw_only=True):
