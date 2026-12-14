@@ -7,6 +7,7 @@ import copy
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.arg_utils import with_fallback
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -14,8 +15,10 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
+    caller_supplied,
     declare_resolution,
     post_capture_kv_sizing_planned,
+    record_post_capture_kv_sizing_plan,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -25,6 +28,42 @@ from sglang.srt.utils.device import get_device_memory_capacity
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
+
+
+def finalize_prefill_token_budget(server_args: Any) -> None:
+    """Raise ``max_prefill_tokens`` to the resolved chunk size when it is smaller.
+
+    Compares with the raw input rather than an earlier resolution, so a caller
+    that later changes the chunk size can run it again to refit the budget.
+    """
+    cfg = resolving_view(server_args)
+    requested = with_fallback(
+        type(server_args), "max_prefill_tokens", server_args.max_prefill_tokens
+    )
+    if server_args.max_prefill_tokens is None:
+        # Keep model defaults, without reusing this pass's earlier chunk expansion.
+        for source, values in reversed(
+            vars(server_args).get("_resolved_overrides") or ()
+        ):
+            if (
+                source != "finalize_prefill_token_budget"
+                and "max_prefill_tokens" in values
+            ):
+                requested = values["max_prefill_tokens"]
+                break
+    chunk = cfg.chunked_prefill_size
+    target = requested if chunk is None or chunk <= 0 else max(chunk, requested)
+    if target == cfg.max_prefill_tokens:
+        return
+    declare_resolution(
+        server_args, "finalize_prefill_token_budget", max_prefill_tokens=target
+    )
+    if target > requested:
+        logger.info(
+            "Raising max_prefill_tokens from %d to the chunked prefill size %d.",
+            requested,
+            target,
+        )
 
 
 def handle_offload_compatibility(server_args: Any) -> None:
@@ -68,6 +107,8 @@ def handle_gpu_memory_settings(server_args: Any):
       We use reserved_mem = chunked_prefill_size * 1.5 + max_bs * 2 to estimate the size of activations and cuda graph buffers in GB,
       and set mem_fraction_static = (GPU memory capacity - reserved_mem) / GPU memory capacity.
 
+      Model-specific estimates can replace the generic activation reserve.
+
       The coefficient 1.5 is a heuristic value, in the future, we can do better estimation by looking at the model types, hidden sizes or even do a dummy run.
     """
     from sglang.srt.arg_groups.cuda_graph_hook import (
@@ -102,7 +143,11 @@ def handle_gpu_memory_settings(server_args: Any):
                 decode_cuda_graph_config.max_bs = 8
         elif gpu_mem < 35 * 1024:
             # A10, 4090, 5090
-            # (chunked_prefill_size 4k, max_bs 48 if tp < 4 else 160)
+            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
+            # Same ceiling as the 35 to 60 GiB tier below (#46132). Measured on
+            # RTX 4090 with Qwen2.5 1.5B (LoRA) and Qwen2.5 7B (base and LoRA):
+            # raising 48 -> 128 adds ~0.14 GB of graph memory with KV capacity
+            # unchanged and removes eager decode fallback above bs=48 (#33483).
             # 32GB Blackwell (RTX 5090) can hold decode cuda graphs well past
             # bs=24; the previous cap forced eager decode at bs>=32 and
             # collapsed high-concurrency throughput vs vLLM.
@@ -114,7 +159,7 @@ def handle_gpu_memory_settings(server_args: Any):
                 )
             if decode_cuda_graph_config.max_bs is None:
                 if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 48
+                    decode_cuda_graph_config.max_bs = 128
                 else:
                     decode_cuda_graph_config.max_bs = 160
         elif gpu_mem < 60 * 1024:
@@ -242,8 +287,10 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
-        # Default to the chunked prefill size; cap MLA capture at 8192 tokens.
-        if not use_mla_backend(server_args):
+        if (
+            not use_mla_backend(server_args)
+            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+        ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
             prefill_cuda_graph_config.max_bs = min(8192, cfg.chunked_prefill_size)
@@ -286,20 +333,51 @@ def handle_gpu_memory_settings(server_args: Any):
         )
 
     # ------------------------------------------------------------------
-    # Static memory and runtime headroom
+    # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.mem_fraction_static is None:
+    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
+        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+        logger.warning(
+            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
+            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
+        )
+
+
+def handle_mem_fraction_static(server_args: Any):
+    """Runs after every hook that changes the decision's inputs (model attention
+    defaults, backend fallbacks, CUDA graph backends and buckets, prefill CP),
+    so the fraction and the runtime KV pool rely on the same decision.
+    """
+    cfg = resolving_view(server_args)
+    gpu_mem = get_device_memory_capacity(cfg.device)
+    decode_cuda_graph_config = cfg.cuda_graph_config.decode
+    use_post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
+    record_post_capture_kv_sizing_plan(server_args, use_post_capture_kv_sizing)
+
+    # A model hook's default fraction is tuned for the eager-reserve path;
+    # post-capture sizing replaces it, while a fraction the caller set is kept.
+    if cfg.mem_fraction_static is None or (
+        use_post_capture_kv_sizing
+        and not caller_supplied(server_args, "mem_fraction_static")
+    ):
         model_config = model_config_of(server_args)
+        from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
+            apply_nemotron_decision_prefill_defaults,
+            nemotron_decision_activation_reserve_mb,
+        )
+
+        apply_nemotron_decision_prefill_defaults(
+            server_args, model_config, gpu_mem=gpu_mem
+        )
         is_vlm = (
             model_config.is_multimodal
             and not cfg.language_only
             and not cfg.language_model_only
             and cfg.disaggregation_mode != "decode"
         )
-        post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
 
-        if post_capture_kv_sizing:
+        if use_post_capture_kv_sizing:
             # Post-capture sizing measures free memory after graph capture, so
             # skip the graph/activation reserve; keep only the floor + parallel slack.
             reserved_mem = 1536
@@ -313,12 +391,23 @@ def handle_gpu_memory_settings(server_args: Any):
                 draft_tokens = cfg.speculative_num_draft_tokens or 1
                 activation_tokens = max(running_requests * draft_tokens, 2048)
             elif cfg.chunked_prefill_size > 0:
-                activation_tokens = max(cfg.chunked_prefill_size, 2048)
+                # Attention schedules per-rank chunks, but the FFN sees the
+                # combined batch across attention DP ranks.
+                activation_tokens = max(
+                    cfg.chunked_prefill_size * cfg.attn_dp_size, 2048
+                )
             else:
                 activation_tokens = max(cfg.max_prefill_tokens, 2048)
             # Constant meta data (e.g., from attention backend) + activation slack.
             reserved_mem = 512
-            reserved_mem += activation_tokens * 1.5
+            decision_reserve = nemotron_decision_activation_reserve_mb(
+                model_config, activation_tokens, gpu_mem
+            )
+            reserved_mem += (
+                activation_tokens * 1.5
+                if decision_reserve is None
+                else decision_reserve
+            )
             # Some adjustments for large parallel size
             reserved_mem += cfg.tp_size * cfg.pp_size / 8 * 1024
             reserved_mem += reserve_for_graph_mb(server_args)
@@ -343,26 +432,41 @@ def handle_gpu_memory_settings(server_args: Any):
             mem_fraction_static = adjust_mem_fraction_for_vlm(
                 mem_fraction_static,
                 model_config,
-                post_capture_kv_sizing,
+                use_post_capture_kv_sizing,
                 gpu_mem,
             )
 
         declare_resolution(
             server_args,
-            "_handle_gpu_memory_settings",
+            "handle_mem_fraction_static",
             mem_fraction_static=mem_fraction_static,
         )
 
-    # ------------------------------------------------------------------
-    # Symmetric-memory preallocation
-    # ------------------------------------------------------------------
-
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
-        logger.warning(
-            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
-            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
-        )
+    # aiter with a long context keeps attention workspace outside the static pool.
+    model_config = model_config_of(server_args)
+    if (
+        resolved_view(server_args).attention_backend == "aiter"
+        and model_config.context_len > 8192
+    ):
+        if (
+            caller_supplied(server_args, "mem_fraction_static")
+            and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
+        ):
+            logger.warning(
+                "attention_backend=aiter with context_len=%d (>8192) normally "
+                "scales mem_fraction_static by 0.85 to reserve non-static "
+                "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
+                "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
+                "is left for attention workspace and CUDA graphs.",
+                model_config.context_len,
+                cfg.mem_fraction_static,
+            )
+        else:
+            declare_resolution(
+                server_args,
+                "handle_mem_fraction_static",
+                mem_fraction_static=cfg.mem_fraction_static * 0.85,
+            )
 
 
 def reserve_for_graph_mb(server_args: Any) -> float:

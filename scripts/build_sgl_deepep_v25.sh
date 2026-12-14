@@ -20,6 +20,8 @@ Usage: build_sgl_deepep_v25.sh <python-version> <cuda-version> <deepep-source> [
   architecture:       x86_64 or aarch64 (defaults to the current machine)
 
 Set SGL_DEEP_EP_V25_VERSION to override the checked-in package version.
+Set TORCH_VERSION to override the PyTorch version (default 2.15.0) the wheel is
+built against; it comes from the PyTorch index of the CUDA version (cu134).
 EOF
 }
 
@@ -105,8 +107,7 @@ docker build \
     --build-arg CUDA_TAG="${CUDA_TAG}" \
     --build-arg PYTHON_TAG="${PYTHON_TAG}" \
     --build-arg ARCHITECTURE="${ARCHITECTURE}" \
-    --build-arg TORCH_VERSION="${TORCH_VERSION:-2.14.1}" \
-    --build-arg TORCH_CUDA_TAG="${TORCH_CUDA_TAG:-cu130}" \
+    --build-arg TORCH_VERSION="${TORCH_VERSION:-2.15.0}" \
     --tag "${IMAGE_TAG}" \
     --network=host \
     "${REPOSITORY_ROOT}/docker"

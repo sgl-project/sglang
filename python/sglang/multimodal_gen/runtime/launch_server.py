@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.server_args import (
     ServerArgs,
+    configure_media_url_policy,
     prepare_server_args,
     set_global_server_args,
 )
@@ -41,6 +42,7 @@ from sglang.multimodal_gen.runtime.utils.process import (
     kill_process_tree,
 )
 from sglang.multimodal_gen.runtime.utils.trace_wrapper import init_diffusion_tracing
+from sglang.srt.utils.numa_utils import spawn_on_gpu_numa_node
 
 _SCHEDULER_SHUTDOWN_TIMEOUT_MS = 5000
 _WORKER_JOIN_TIMEOUT_S = 10
@@ -137,12 +139,32 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
+def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
+    """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
+    group whose exchanges run over CUDA IPC (else none)."""
+    if (
+        server_args.nnodes != 1
+        or local_num_gpus < 2
+        or server_args.ulysses_degree != local_num_gpus
+        or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
+    ):
+        return {}
+    devices = range(local_num_gpus)
+    return {i: tuple(d for d in devices if d != i) for i in devices}
+
+
 def _start_scheduler_processes(
     server_args: ServerArgsPayload,
     ranks: list[tuple[int, int]],
     name_prefix: str,
+    ulysses_peer_devices: dict | None = None,
+    numa_node: list[int] | None = None,
 ) -> list[mp.Process]:
-    """Spawn a worker group, owning its pipes and children until all ranks are ready."""
+    """Spawn a worker group, owning its pipes and children until all ranks are ready.
+
+    Each rank starts on its GPU's NUMA node (``numa_node``, or the node NVML
+    reports), so its CPU work runs on local cores from the first import.
+    """
     context = mp.get_context("spawn")
     processes = []
     pending = {}
@@ -153,14 +175,21 @@ def _start_scheduler_processes(
                 reader, writer = context.Pipe(duplex=False)
                 pipes.enter_context(reader)
                 pipes.enter_context(writer)
-                spec = SchedulerProcessSpec(local_rank, rank, server_args, writer)
+                spec = SchedulerProcessSpec(
+                    local_rank,
+                    rank,
+                    server_args,
+                    writer,
+                    (ulysses_peer_devices or {}).get(local_rank, ()),
+                )
                 process = context.Process(
                     target=bootstrap_scheduler_process,
                     args=(spec,),
                     name=f"{name_prefix}{rank}",
                     daemon=True,
                 )
-                process.start()
+                with spawn_on_gpu_numa_node(numa_node, local_rank):
+                    process.start()
                 processes.append(process)
                 writer.close()
                 pending[reader] = process
@@ -223,8 +252,16 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     server_args_payload = ServerArgsPayload.capture(server_args)
     processes = _start_scheduler_processes(
         server_args_payload,
-        [(i, rank_offset + i) for i in range(local_num_gpus)],
+        [
+            (
+                server_args.base_gpu_id + i if server_args.stage_role else i,
+                rank_offset + i,
+            )
+            for i in range(local_num_gpus)
+        ],
         "sglang-diffusionWorker-",
+        _ulysses_peer_devices(server_args, local_num_gpus),
+        numa_node=server_args.numa_node,
     )
 
     logger.debug("All workers are ready")
@@ -401,6 +438,7 @@ def launch_pool_disagg_server(
                         role_args_payload,
                         [(gpu_id, rank) for rank, gpu_id in enumerate(gpu_ids)],
                         f"sglang-pool-{role_type.value}-{inst_idx}-r",
+                        numa_node=role_args.numa_node,
                     )
                 )
 
@@ -470,6 +508,7 @@ def launch_http_server_only(
 
     # set for endpoints to access global_server_args
     set_global_server_args(server_args)
+    configure_media_url_policy(server_args)
     app = create_app(server_args, worker_pids=worker_pids, disagg_server=disagg_server)
     uvicorn.run(
         app,
@@ -665,6 +704,7 @@ def launch_disagg_role(server_args: ServerArgs):
         role_args_payload,
         [(server_args.base_gpu_id + rank, rank) for rank in range(num_gpus)],
         f"sglang-{role_type.value}-r",
+        numa_node=role_args.numa_node,
     )
 
     logger.info(
@@ -692,6 +732,14 @@ def dispatch_launch(server_args: ServerArgs):
 
     if "NCCL_NVLS_ENABLE" not in os.environ or server_args.enable_nccl_nvls:
         os.environ["NCCL_NVLS_ENABLE"] = str(int(server_args.enable_nccl_nvls))
+
+    if server_args.stage_deployment:
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.launch import (
+            launch_stage_deployment,
+        )
+
+        launch_stage_deployment(server_args)
+        return
 
     role = server_args.disagg_role
     if role == RoleType.MONOLITHIC:
