@@ -120,6 +120,8 @@ class TreePathNodeInfo(msgspec.Struct, frozen=True):
     # Logical FULL device indices; None when the value is absent.
     full_value_len: Optional[int]
     num_children: int
+    # Older Rust extensions return a path without this field.
+    full_lock_ref: int | None = None
 
 
 class InsertStepResult(msgspec.Struct, frozen=True):
@@ -345,11 +347,6 @@ class UnifiedTreeCoreInterface(ABC):
     @abstractmethod
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         """Return input indices in depth-first, subtree-weight order."""
-        ...
-
-    @abstractmethod
-    def full_lock_path(self, node_id: NodeId) -> list[tuple[NodeId, int, int]]:
-        """Snapshot FULL device edges and their lock counts, excluding the root."""
         ...
 
     @abstractmethod

@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from bisect import bisect_left
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -411,13 +412,13 @@ class TestPlannerMatchesAdmission(CustomTestCase):
     def test_plan_is_none_exactly_when_admission_admits(self):
         for page_size in (1, PAGE):
             for mixed in (False, True):
-                lo, hi = 0, 10**7
-                while lo < hi:  # smallest free count admission admits
-                    mid = (lo + hi) // 2
-                    if self._outcomes(mid, page_size=page_size, mixed=mixed)[1]:
-                        hi = mid
-                    else:
-                        lo = mid + 1
+                lo = bisect_left(
+                    range(10**7),
+                    True,
+                    key=lambda free: self._outcomes(
+                        free, page_size=page_size, mixed=mixed
+                    )[1],
+                )
                 for free in range(lo - 2, lo + 3):
                     with self.subTest(page_size=page_size, mixed=mixed, free=free):
                         no_plan, admitted = self._outcomes(
