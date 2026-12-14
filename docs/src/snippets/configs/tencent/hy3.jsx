@@ -57,7 +57,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -262,7 +262,7 @@ sgl-eval run aime26 \\
   cells: [
     {
       match: { hw: "a3", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verified: false,
+      verified: true,
       warn: "One Atlas 800I A3 server: 8 cards, 16 devices, 64 GB per device. Set MODEL_PATH to your local Hy3 directory. See [Ascend setup](#ascend-setup).",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
