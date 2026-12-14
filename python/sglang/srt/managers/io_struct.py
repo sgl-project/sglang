@@ -129,8 +129,10 @@ class MMInputsProcessError(msgspec.Struct, frozen=True):
 
 
 class BeamSearchOutput(BaseBatchReq, kw_only=True):
-    sequences: List[BeamSearchSequence] = msgspec.field(default_factory=list)
-    packed: Optional[PackedBeamOutput] = None
+    sequences: List[BeamSearchSequence]
+
+
+BeamSearchOutputItem = Union[BeamSearchOutput, PackedBeamOutput]
 
 
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
@@ -2003,7 +2005,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2104,7 +2106,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None

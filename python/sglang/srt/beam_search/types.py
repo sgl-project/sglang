@@ -35,12 +35,14 @@ class BeamSearchSequence(msgspec.Struct, omit_defaults=True):
     beam_score: Optional[float] = None  # length-normalized; the sort key
 
 
-class PackedBeamOutput(msgspec.Struct, omit_defaults=True):
+class PackedBeamOutput(msgspec.Struct, tag=True, array_like=True, omit_defaults=True):
     """Columnar fixed-length beam payload for device-history groups.
 
     Flat little-endian int32 tokens (num_beams, seq_len) and float64
     length-normalized scores (num_beams,) avoid allocating and serializing
-    O(beam_width) BeamSearchSequence structs across IPC.
+    O(beam_width) BeamSearchSequence structs across IPC. Tagged and array-like
+    so it participates directly in BeamSearchOutputItem unions with
+    BeamSearchOutput without an outer wrapper struct.
     """
 
     tokens_bytes: bytes

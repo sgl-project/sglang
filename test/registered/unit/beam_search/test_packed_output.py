@@ -356,6 +356,8 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                         SimpleNamespace(beam_group=legacy_group)
                     )
 
+                    self.assertIsInstance(packed_out, PackedBeamOutput)
+                    self.assertIsInstance(legacy_out, BeamSearchOutput)
                     self.assertEqual(
                         beam_completion_tokens(packed_out),
                         beam_completion_tokens(legacy_out),
@@ -425,7 +427,8 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
             disable_batch_decode=False,
             trim_matched_stop=_trim,
         )
-        self.assertIsNone(packed_out.packed.texts)
+        self.assertIsInstance(packed_out, PackedBeamOutput)
+        self.assertIsNone(packed_out.texts)
 
         recv = _batch_output(
             BatchStrOutput,
@@ -449,7 +452,7 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
         group = SimpleNamespace(packed_final=empty_packed, final_results=None)
         self.assertIsNone(pack_beam_search_output(SimpleNamespace(beam_group=group)))
 
-        carrier = BeamSearchOutput(packed=empty_packed)
+        carrier = empty_packed
         decode_beam_search_output(
             SimpleNamespace(beam_search_output=[carrier], finished_reasons=[None]),
             [_header()],
@@ -457,7 +460,7 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
             disable_batch_decode=False,
             trim_matched_stop=_trim,
         )
-        self.assertEqual(carrier.packed.texts, [])
+        self.assertEqual(carrier.texts, [])
 
         recv = _batch_output(
             BatchTokenIDOutput,
@@ -520,14 +523,12 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                     trim_matched_stop=_trim,
                 )
                 expected_packed_rows = (
-                    np.frombuffer(packed_carrier.packed.tokens_bytes, dtype="<i4")
-                    .reshape(
-                        packed_carrier.packed.num_beams, packed_carrier.packed.seq_len
-                    )
+                    np.frombuffer(packed_carrier.tokens_bytes, dtype="<i4")
+                    .reshape(packed_carrier.num_beams, packed_carrier.seq_len)
                     .tolist()
                 )
                 self.assertEqual(
-                    packed_carrier.packed.texts,
+                    packed_carrier.texts,
                     [",".join(map(str, row)) for row in expected_packed_rows],
                 )
                 self.assertEqual(legacy_carrier.sequences[0].text, "10,20")
@@ -540,14 +541,12 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
         scores = np.linspace(-0.1, -10.0, num_beams, dtype="<f8")
         fr = FINISH_LENGTH(length=seq_len).to_json()
 
-        packed_carrier = BeamSearchOutput(
-            packed=PackedBeamOutput(
-                tokens_bytes=toks.tobytes(),
-                scores_bytes=scores.tobytes(),
-                num_beams=num_beams,
-                seq_len=seq_len,
-                finish_reason=fr,
-            )
+        packed_carrier = PackedBeamOutput(
+            tokens_bytes=toks.tobytes(),
+            scores_bytes=scores.tobytes(),
+            num_beams=num_beams,
+            seq_len=seq_len,
+            finish_reason=fr,
         )
         legacy_carrier = BeamSearchOutput(
             sequences=[
@@ -581,7 +580,44 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
         # Single-hop and double-hop native msgpack round-trip (pre-decode).
         hop1 = msgpack_decode(packed_wire)
         hop2 = msgpack_decode(msgpack_encode(hop1))
+        self.assertIsInstance(hop2.beam_search_output[0], PackedBeamOutput)
         self.assertEqual(hop2.beam_search_output[0], packed_carrier)
+
+        # BeamSearchOutput only carries sequences (mutual exclusion via tagged union).
+        with self.assertRaises(TypeError):
+            BeamSearchOutput()
+
+        # Mixed tagged-union batch round-trip (None + pre-decode PackedBeamOutput + BeamSearchOutput).
+        small_legacy = BeamSearchOutput(
+            sequences=[
+                BeamSearchSequence(
+                    tokens=[1, 2, 3],
+                    cum_logprob=-0.6,
+                    beam_score=-0.2,
+                    finish_reason=fr,
+                )
+            ]
+        )
+        small_packed_pre_decode = PackedBeamOutput(
+            tokens_bytes=toks[:4].tobytes(),
+            scores_bytes=scores[:4].tobytes(),
+            num_beams=4,
+            seq_len=seq_len,
+            finish_reason=fr,
+        )
+        mixed_tok = _batch_output(
+            BatchTokenIDOutput,
+            rids=["r0", "r1", "r2"],
+            finished_reasons=[None, fr, fr],
+            beam_search_output=[None, small_packed_pre_decode, small_legacy],
+        )
+        mixed_decoded = msgpack_decode(msgpack_encode(mixed_tok))
+        self.assertIsNone(mixed_decoded.beam_search_output[0])
+        self.assertIsInstance(mixed_decoded.beam_search_output[1], PackedBeamOutput)
+        self.assertIsInstance(mixed_decoded.beam_search_output[2], BeamSearchOutput)
+        self.assertEqual(mixed_decoded.beam_search_output[1], small_packed_pre_decode)
+        self.assertIsNone(mixed_decoded.beam_search_output[1].texts)
+        self.assertEqual(mixed_decoded.beam_search_output[2], small_legacy)
 
         # Pickle round-trip.
         self.assertEqual(
@@ -590,15 +626,13 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
         )
 
         # Post-decode BatchStrOutput double-hop round-trip with texts populated.
-        small_packed = BeamSearchOutput(
-            packed=PackedBeamOutput(
-                tokens_bytes=toks[:4].tobytes(),
-                scores_bytes=scores[:4].tobytes(),
-                num_beams=4,
-                seq_len=seq_len,
-                finish_reason=fr,
-                texts=["a", "b", "c", "d"],
-            )
+        small_packed = PackedBeamOutput(
+            tokens_bytes=toks[:4].tobytes(),
+            scores_bytes=scores[:4].tobytes(),
+            num_beams=4,
+            seq_len=seq_len,
+            finish_reason=fr,
+            texts=["a", "b", "c", "d"],
         )
         batch_str = _batch_output(
             BatchStrOutput,

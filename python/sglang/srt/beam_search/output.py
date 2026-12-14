@@ -25,20 +25,21 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
-from sglang.srt.beam_search.types import BeamSearchSequence
+from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenIDOutput,
     BeamSearchOutput,
+    BeamSearchOutputItem,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
-def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
+def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutputItem]:
     """Top num_return sequences, best score first; None for a group that ended
     without results. Finish reasons are JSON: the carrier crosses IPC."""
     # Scheduler-side only; keep schedule_batch out of the module import graph.
@@ -50,7 +51,7 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
         if packed.num_beams <= 0:
             return None
         packed.finish_reason = FINISH_LENGTH(length=packed.seq_len).to_json()
-        return BeamSearchOutput(packed=packed)
+        return packed
     results = getattr(group, "final_results", None)
     if not results:
         return None
@@ -72,11 +73,11 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
     return BeamSearchOutput(sequences=sequences)
 
 
-def beam_completion_tokens(beam_output: BeamSearchOutput) -> int:
+def beam_completion_tokens(beam_output: BeamSearchOutputItem) -> int:
     """A group's completion_tokens: the total across its returned sequences
     (the leader row's output_ids is a length placeholder, not output)."""
-    if beam_output.packed is not None:
-        return beam_output.packed.num_beams * beam_output.packed.seq_len
+    if isinstance(beam_output, PackedBeamOutput):
+        return beam_output.num_beams * beam_output.seq_len
     return sum(len(seq.tokens) for seq in beam_output.sequences)
 
 
@@ -102,18 +103,17 @@ def decode_beam_search_output(
         if beam_output is None or header is None:
             # A non-beam item of a mixed batch, or a row with no detokenize state.
             continue
-        if beam_output.packed is not None:
-            packed = beam_output.packed
-            if packed.num_beams <= 0:
-                packed.texts = []
+        if isinstance(beam_output, PackedBeamOutput):
+            if beam_output.num_beams <= 0:
+                beam_output.texts = []
                 continue
             rows = (
-                np.frombuffer(packed.tokens_bytes, dtype="<i4")
-                .reshape(packed.num_beams, packed.seq_len)
+                np.frombuffer(beam_output.tokens_bytes, dtype="<i4")
+                .reshape(beam_output.num_beams, beam_output.seq_len)
                 .tolist()
             )
             if disable_batch_decode:
-                packed.texts = [
+                beam_output.texts = [
                     tokenizer.decode(
                         row,
                         skip_special_tokens=header.skip_special_tokens,
@@ -122,7 +122,7 @@ def decode_beam_search_output(
                     for row in rows
                 ]
             else:
-                packed.texts = tokenizer.batch_decode(
+                beam_output.texts = tokenizer.batch_decode(
                     rows,
                     skip_special_tokens=header.skip_special_tokens,
                     spaces_between_special_tokens=header.spaces_between_special_tokens,
@@ -191,11 +191,9 @@ def try_build_beam_search_out_dict(
         else None
     )
     has_beam_search = beam_search_output is not None and (
-        (
-            getattr(beam_search_output, "packed", None) is not None
-            and beam_search_output.packed.num_beams > 0
-        )
-        or bool(getattr(beam_search_output, "sequences", None))
+        beam_search_output.num_beams > 0
+        if isinstance(beam_search_output, PackedBeamOutput)
+        else bool(getattr(beam_search_output, "sequences", None))
     )
     if not has_beam_search or recv_obj.finished_reasons[i] is None:
         return None
@@ -204,28 +202,33 @@ def try_build_beam_search_out_dict(
 
 
 def _build_beam_search_out_dict(
-    beam_search_output: Any,
+    beam_search_output: BeamSearchOutputItem,
     meta_info: Dict[str, Any],
     recv_obj: Union[BatchStrOutput, BatchTokenIDOutput],
 ) -> dict:
     include_text = isinstance(recv_obj, BatchStrOutput)
     total_completion_tokens = beam_completion_tokens(beam_search_output)
-    packed = getattr(beam_search_output, "packed", None)
-    if packed is not None:
-        k, seq_len = packed.num_beams, packed.seq_len
+    if isinstance(beam_search_output, PackedBeamOutput):
+        k, seq_len = beam_search_output.num_beams, beam_search_output.seq_len
         if k <= 0:
             return {"beam_results": []}
         tokens = (
-            np.frombuffer(packed.tokens_bytes, dtype="<i4").reshape(k, seq_len).tolist()
+            np.frombuffer(beam_search_output.tokens_bytes, dtype="<i4")
+            .reshape(k, seq_len)
+            .tolist()
         )
-        scores = np.frombuffer(packed.scores_bytes, dtype="<f8").tolist()
-        shared_fr = packed.finish_reason
+        scores = np.frombuffer(beam_search_output.scores_bytes, dtype="<f8").tolist()
+        shared_fr = beam_search_output.finish_reason
         first_meta = meta_info.copy()
         first_meta["completion_tokens"] = total_completion_tokens
         first_meta["finish_reason"] = shared_fr
         first_meta["sequence_score"] = scores[0]
         if include_text:
-            texts = packed.texts if packed.texts is not None else [""] * k
+            texts = (
+                beam_search_output.texts
+                if beam_search_output.texts is not None
+                else [""] * k
+            )
             beam_results = [
                 {
                     "output_ids": tokens[0],
