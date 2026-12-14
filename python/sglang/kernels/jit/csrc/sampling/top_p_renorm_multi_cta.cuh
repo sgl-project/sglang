@@ -50,10 +50,6 @@ constexpr uint32_t kApplyThreads = 1024;
 // Vectors per thread the write kernel loads before its norm reduction, to overlap the two.
 constexpr uint32_t kWritePrefetch = 4;
 
-SGL_DEVICE void cp_async_wait_all() {
-  asm volatile("cp.async.wait_all;" ::: "memory");
-}
-
 template <uint32_t kVec>
 SGL_DEVICE void cp_async_floats(float* dst, const float* src) {
   const uint32_t dst_smem = device::ptx::to_shared(dst);
@@ -98,7 +94,7 @@ __global__ void __launch_bounds__(kApplyThreads / kSumCtas) apply_partial_sum_ke
     // d % kVec == 0, so a vector is either wholly inside the row or wholly past it.
     if (i < d) cp_async_floats<kVec>(stripes + stripe * kThreads + col, row_probs + i);
   }
-  cp_async_wait_all();
+  device::ptx::cp_async_wait_all();
   __syncthreads();
 
   float thread_sum = 0.0f;
