@@ -130,14 +130,25 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 
 
 def gather_pp_weight_update_rejection(
-    pp_group: Optional[Any], local_reason: Optional[str]
+    pp_group: Optional[Any],
+    local_reason: Optional[str],
+    tp_group: Optional[Any] = None,
 ) -> Optional[str]:
     """The stage-local refusal, shared with the other pipeline stages.
 
     A stage holding no expert block cannot see another stage's derived-weight
     constraint, while every stage answers an update itself. Only markers
     published by loading are covered, which is what the predicate promises.
+
+    The TP peers of one stage answer the same request, so they agree first:
+    the pipeline group holds one TP position per group
+    (parallel_state.py:3209-3215), so a stage's own reason would otherwise
+    reach only that position and one rank would return while its TP peer
+    waits at the barrier.
     """
+    if tp_group is not None and tp_group.world_size > 1:
+        reasons = tp_group.all_gather_object(local_reason)
+        local_reason = next((reason for reason in reasons if reason is not None), None)
     if pp_group is None or pp_group.world_size == 1:
         return local_reason
     reasons = pp_group.all_gather_object(local_reason)

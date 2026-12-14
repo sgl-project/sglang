@@ -2941,7 +2941,9 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
             pp_weight_update_rejection=gather_pp_weight_update_rejection(
-                get_parallel().pp_group, stage_weight_update_rejection(self.tp_worker)
+                get_parallel().pp_group,
+                stage_weight_update_rejection(self.tp_worker),
+                tp_group=get_parallel().tp_group,
             ),
         )
 

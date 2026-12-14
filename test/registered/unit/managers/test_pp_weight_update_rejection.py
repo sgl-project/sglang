@@ -1,5 +1,6 @@
 """A pipeline stage that holds no expert block must refuse with the others."""
 
+import json
 import sys
 import time
 from datetime import timedelta
@@ -110,7 +111,7 @@ class TestSchedulerWiring(CustomTestCase):
             metrics_collector=None,
         )
         with get_parallel().override(
-            tp_group=SimpleNamespace(cpu_group=None), pp_group=pp_group
+            tp_group=SimpleNamespace(cpu_group=None, world_size=1), pp_group=pp_group
         ):
             Scheduler.init_weight_updater(scheduler)
         return scheduler.weight_updater
@@ -272,6 +273,125 @@ def test_a_dense_stage_learns_another_stages_reason_on_gloo(
         ),
         nprocs=world_size,
     )
+
+
+def _run_begin(rank, world_size, init_method, outdir, reasons):
+    """One rank runs the real startup wiring and the real begin_weight_update.
+
+    The barrier is a probe: it records that the rank got there and returns, so
+    a rank that would wait for a peer fails the assertion instead of hanging.
+    """
+    from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput
+    from sglang.srt.managers.scheduler_components import weight_updater as wu
+
+    path = outdir / f"rank{rank}.json"
+    record = {"rank": rank, "writes": [], "entered_barrier": False}
+
+    def dump():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record))
+        tmp.replace(path)
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    groups = {}
+    try:
+        groups["tp"] = parallel_state.init_model_parallel_group(
+            group_ranks=[[0, 1], [2, 3]],
+            local_rank=rank,
+            backend="gloo",
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+        )
+        groups["pp"] = parallel_state.init_model_parallel_group(
+            group_ranks=[[0, 2], [1, 3]],
+            local_rank=rank,
+            backend="gloo",
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+        )
+        model = _module(marked=reasons[rank] is not None)
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=model), weight_update_runners=lambda: []
+        )
+        runner = SimpleNamespace(
+            weight_updater=SimpleNamespace(
+                load_rejection=lambda op: stage_weight_update_rejection(worker),
+                begin_weight_update=lambda: record["writes"].append("restored"),
+            )
+        )
+        worker.weight_update_runners = lambda: [("target", runner)]
+
+        real_barrier = wu.control_request_barrier
+
+        def barrier():
+            record["entered_barrier"] = True
+            dump()
+
+        wu.control_request_barrier = barrier
+        try:
+            with (
+                get_parallel().override(
+                    tp_group=groups["tp"], pp_group=groups["pp"], tp_size=2
+                ),
+                patch.object(parallel_state, "_is_cpu", True),
+                parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
+                    False
+                ),
+            ):
+                scheduler = SimpleNamespace(
+                    tp_worker=worker,
+                    draft_worker=None,
+                    memory_saver_adapter=None,
+                    flush_cache=lambda **kwargs: True,
+                    is_fully_idle=lambda **kwargs: True,
+                    metrics_collector=None,
+                    wait_for_launched_forward=lambda: None,
+                )
+                scheduler.scheduler = scheduler
+                Scheduler.init_weight_updater(scheduler)
+                manager = scheduler.weight_updater
+                record["shared"] = manager.pp_weight_update_rejection
+                output = manager.begin_weight_update(BeginWeightUpdateReqInput())
+            record.update(success=output.success, message=output.message)
+        finally:
+            wu.control_request_barrier = real_barrier
+    finally:
+        dump()
+        for group in groups.values():
+            group.destroy()
+        dist.destroy_process_group()
+
+
+def test_tp_peers_of_one_stage_refuse_together_on_gloo(tmp_path):
+    """One rank's reason must reach its TP peer before a write or the barrier.
+
+    The pipeline group holds one TP position (parallel_state.py:3209-3215), so
+    sharing the stage's own reason over it alone leaves the other TP peer of
+    that stage free to open the update and wait there for a rank that refused.
+    """
+    reasons = (REASON, None, None, None)
+    _spawn_bounded(
+        60,
+        _run_begin,
+        args=(4, (tmp_path / "rendezvous").as_uri(), tmp_path, reasons),
+        nprocs=4,
+    )
+    records = [json.loads(p.read_text()) for p in sorted(tmp_path.glob("rank*.json"))]
+    assert [r["shared"] for r in records] == [REASON] * 4, records
+    assert [r["success"] for r in records] == [False] * 4, records
+    assert [r["message"] for r in records] == [REASON] * 4, records
+    assert [r["writes"] for r in records] == [[]] * 4, records
+    assert [r["entered_barrier"] for r in records] == [False] * 4, records
 
 
 if __name__ == "__main__":
