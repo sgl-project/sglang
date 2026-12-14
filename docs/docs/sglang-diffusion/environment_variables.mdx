@@ -109,6 +109,11 @@ description: "Configure SGLang diffusion behavior with environment variables."
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Use Run:AI model streamer for model loading</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_PARALLEL_SAFETENSORS</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>false</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>With <code>--direct-gpu-weight-loading</code>, read the DiT with srt's <code>parallel_safetensors</code> reader: <code>O_DIRECT</code> when the file is not cached, and on a single-node multi-GPU server each rank reads 1/N of every file and the slabs are all-gathered. Takes precedence over the Run:AI streamer; checkpoints that need a key filter keep the default reader.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_CONVROT_INT8_BACKEND</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Kernel backend for <code>convrot_int8</code>: <code>auto</code> takes SGLang's JIT-compiled ConvRot ops where they build and run (CC 9.0, 10.0, 12.0, 12.1 with nvcc) and <code>comfy_kitchen</code> otherwise; <code>jit</code> or <code>comfy_kitchen</code> forces one.</td>
