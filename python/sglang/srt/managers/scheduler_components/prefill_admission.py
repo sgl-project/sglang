@@ -86,14 +86,8 @@ def running_request_token_reserve(req: Req, new_token_ratio: float) -> float:
     """KV tokens admission holds back for a running request's remaining decode."""
     # Fixed-length requests cannot benefit from the early-EOS estimate.
     ratio = 1.0 if req.sampling_params.ignore_eos else new_token_ratio
-    return beam_decode_budget(
-        req,
-        min(
-            (req.sampling_params.max_new_tokens - len(req.output_ids)),
-            CLIP_MAX_NEW_TOKENS,
-        )
-        * ratio,
-    )
+    remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
+    return beam_decode_budget(req, min(remaining, CLIP_MAX_NEW_TOKENS) * ratio)
 
 
 @lru_cache(maxsize=1)

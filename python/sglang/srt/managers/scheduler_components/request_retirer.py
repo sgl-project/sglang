@@ -125,11 +125,7 @@ class RequestRetirer:
         offload_kv: bool,
         checkpoint: bool = False,
     ) -> bool:
-        """Release a retracted request's KV and reset it for re-admission.
-
-        Time-slicing checkpoints KV for reuse. Under decode memory pressure,
-        evict space for the remaining requests' next decode steps.
-        """
+        """Release and reset the request, optionally checkpointing KV for reuse."""
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.

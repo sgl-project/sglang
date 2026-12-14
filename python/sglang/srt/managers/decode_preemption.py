@@ -1,14 +1,4 @@
-"""UniBoost decode time-slicing for first-token-starved waiters.
-
-Under KV-memory pressure the queue-wait tail is set by memory, not by order:
-the waiting head needs device KV that long-running decodes hold, and output
-lengths are heavy-tailed, so the request that has decoded the most is expected
-to hold its KV the longest. When a request still waiting for its first token
-has queued for wait_s and the pool cannot fit it, the scheduler releases the
-longest-attained decodes into the radix tree (the finished-request KV
-lifecycle, so each resumes from its own cached KV) and puts the waiter at the
-head of the next admission pass.
-"""
+"""UniBoost decode time-slicing for first-token-starved waiters."""
 
 from __future__ import annotations
 

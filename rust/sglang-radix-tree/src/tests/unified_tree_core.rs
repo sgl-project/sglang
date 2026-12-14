@@ -192,26 +192,6 @@ fn component_size_adjustment_ignores_valid_roots_and_device_tombstones() {
     core.sanity_check(&[], &[]);
 }
 
-#[test]
-fn full_lock_path_snapshots_device_lengths_and_lock_counts() {
-    let mut core = core();
-    let root = core.arena.root();
-    let key = vec![1, 2, 3, 4];
-    let tail = add_leaf(&mut core, root, key);
-    let (head, action) = core.split_node_(tail, 2);
-    assert!(action.is_none());
-    let head_id = core.arena.node(head).id;
-    let tail_id = core.arena.node(tail).id;
-    let root_id = core.arena.node(root).id;
-    core.inc_lock_ref(tail_id, ComponentSet::EMPTY).unwrap();
-    core.inc_lock_ref(head_id, ComponentSet::EMPTY).unwrap();
-    assert_eq!(
-        core.full_lock_path(tail_id).unwrap(),
-        vec![(tail_id, 2, 1), (head_id, 2, 2)]
-    );
-    assert!(core.full_lock_path(root_id).unwrap().is_empty());
-}
-
 fn assert_path_info<K: ChildKeyType>() {
     let mut core = UnifiedTreeCore::<K>::new(CacheInitParams::default(), vec![FULL]);
     core.set_hicache_enabled();
@@ -236,6 +216,7 @@ fn assert_path_info<K: ChildKeyType>() {
             path_end: 2,
             full_value_len: Some(2),
             num_children: 1,
+            full_lock_ref: 0,
         },
         TreePathNodeInfo {
             node_id: tail_id,
@@ -244,6 +225,7 @@ fn assert_path_info<K: ChildKeyType>() {
             path_end: total,
             full_value_len: Some(total - 2),
             num_children: 0,
+            full_lock_ref: 0,
         },
     ];
     let snapshot = core
@@ -261,11 +243,23 @@ fn assert_path_info<K: ChildKeyType>() {
                 path_end: other_len,
                 full_value_len: Some(other_len),
                 num_children: 0,
+                full_lock_ref: 0,
             }],
             full_path.clone(),
         ]
     );
     assert!(core.collect_path_info(&[]).unwrap().is_empty());
+    let tail_lock = core.inc_lock_ref(tail_id, ComponentSet::EMPTY).unwrap();
+    let head_lock = core.inc_lock_ref(head_id, ComponentSet::EMPTY).unwrap();
+    let locked = core.collect_path_info(&[tail_id]).unwrap();
+    assert_eq!(
+        (locked[0][0].full_lock_ref, locked[0][1].full_lock_ref),
+        (2, 1)
+    );
+    core.dec_lock_ref(tail_id, &tail_lock.to_dec_params(), false)
+        .unwrap();
+    core.dec_lock_ref(head_id, &head_lock.to_dec_params(), false)
+        .unwrap();
 
     let branch_key = K::key_from(std::borrow::Cow::Owned(vec![40, 41, 42])).into_owned();
     let branch = add_leaf(&mut core, head, branch_key);
