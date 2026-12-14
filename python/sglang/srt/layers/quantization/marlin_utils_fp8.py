@@ -191,6 +191,57 @@ def prepare_fp8_layer_for_marlin(
         layer.bias = torch.nn.Parameter(layer.bias.detach(), requires_grad=False)
 
 
+def _moe_fp8_marlin_scale_grid(
+    num_experts: int, scale_shape: tuple[int, ...]
+) -> tuple[int, int]:
+    """(rows, cols) of a ``[E, rows, cols]``, ``[E]`` or ``[E, S]`` scale tensor."""
+    if len(scale_shape) < 3:
+        numel = 1
+        for dim in scale_shape:
+            numel *= dim
+        return numel // num_experts, 1
+    return scale_shape[1], scale_shape[2]
+
+
+def check_moe_fp8_marlin_shapes(
+    weight_shapes: dict[str, tuple[int, ...]],
+    scale_shapes: dict[str, tuple[int, ...]],
+    weight_block_size: list[int],
+) -> int:
+    """Check w13/w2 ``[E, n, k]`` FP8 experts against the Marlin MoE kernel; return group_k.
+
+    Shapes only, so ``create_weights`` can reject a layer before any weight loads.
+    """
+    block_n, block_k = weight_block_size
+    single_k_scale = all(len(s) < 3 or s[2] == 1 for s in scale_shapes.values())
+    group_k = 128 if single_k_scale else block_k
+    if any(w[2] % group_k or w[2] < 2 * group_k for w in weight_shapes.values()):
+        group_k = 32
+    if group_k not in (32, 128):
+        raise ValueError(
+            f"FP8 Marlin MoE kernels take 32- or 128-wide K groups, got {group_k}"
+        )
+    for name, (num_experts, size_n, size_k) in weight_shapes.items():
+        rows, cols = _moe_fp8_marlin_scale_grid(num_experts, scale_shapes[name])
+        groups = size_k // group_k
+        groups_per_scale = groups if cols == 1 else block_k // group_k
+        expected_rows = -(-size_n // block_n)
+        # Kernel tiles N by 128.
+        if (
+            size_k % group_k
+            or (cols > 1 and block_k % group_k)
+            or cols * groups_per_scale != groups
+            or rows not in (1, expected_rows)
+            or size_n % 128
+        ):
+            raise ValueError(
+                f"FP8 Marlin MoE needs k % {block_k} == 0 (% 32 with one scale "
+                f"along k), n % 128 == 0, and 1 or {expected_rows} scale rows, "
+                f"got [n, k] = [{size_n}, {size_k}] with [{rows}, {cols}] scales"
+            )
+    return group_k
+
+
 def prepare_moe_fp8_layer_for_marlin(
     layer: torch.nn.Module,
     weight_block_size: list[int],
@@ -209,14 +260,11 @@ def prepare_moe_fp8_layer_for_marlin(
     scale_tensors = {
         name: getattr(layer, f"{name}_{scales}").data for name in ("w13", "w2")
     }
-    single_k_scale = all(s.dim() < 3 or s.shape[2] == 1 for s in scale_tensors.values())
-    group_k = 128 if single_k_scale else block_k
-    if any(w.shape[2] % group_k or w.shape[2] < 2 * group_k for w in weights.values()):
-        group_k = 32
-    if group_k not in (32, 128):
-        raise ValueError(
-            f"FP8 Marlin MoE kernels take 32- or 128-wide K groups, got {group_k}"
-        )
+    group_k = check_moe_fp8_marlin_shapes(
+        {name: tuple(w.shape) for name, w in weights.items()},
+        {name: tuple(s.shape) for name, s in scale_tensors.items()},
+        weight_block_size,
+    )
 
     def repack(
         weight: torch.Tensor, scale: torch.Tensor
@@ -231,20 +279,6 @@ def prepare_moe_fp8_layer_for_marlin(
         rows, cols = scale.shape[1:]
         groups = size_k // group_k
         groups_per_scale = groups if cols == 1 else block_k // group_k
-        expected_rows = -(-size_n // block_n)
-        # Kernel tiles N by 128.
-        if (
-            size_k % group_k
-            or (cols > 1 and block_k % group_k)
-            or cols * groups_per_scale != groups
-            or rows not in (1, expected_rows)
-            or size_n % 128
-        ):
-            raise ValueError(
-                f"FP8 Marlin MoE needs k % {block_k} == 0 (% 32 with one scale "
-                f"along k), n % 128 == 0, and 1 or {expected_rows} scale rows, "
-                f"got [n, k] = [{size_n}, {size_k}] with [{rows}, {cols}] scales"
-            )
         # Fold the bias in FP32 and cast on the compact checkpoint scales before
         # repeating them along K and N so tiny scales survive and work stays minimal.
         folded = fp8_fused_exponent_bias_into_scales(

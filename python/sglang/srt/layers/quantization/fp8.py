@@ -94,6 +94,7 @@ from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
+    check_moe_fp8_marlin_shapes,
     prepare_fp8_layer_for_marlin,
     prepare_moe_fp8_layer_for_marlin,
 )
@@ -1936,11 +1937,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         ):
             return False
 
-        moe_runner_backend = get_moe_runner_backend()
-        return moe_runner_backend.is_triton() or (
-            moe_runner_backend.is_auto()
-            and not self.is_deepgemm_moe_runner_backend_enabled()
-        )
+        return self._resolve_moe_runner_backend().is_triton()
 
     @staticmethod
     def create_fp8_moe_weight_(
@@ -2314,6 +2311,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
         _rocm_triton_expert_layout = False
+        if self._uses_block_fp8_marlin():
+            # Reject shapes Marlin cannot serve before any weight loads.
+            check_moe_fp8_marlin_shapes(
+                {
+                    "w13": tuple(layer.w13_weight.shape),
+                    "w2": tuple(layer.w2_weight.shape),
+                },
+                {
+                    "w13": tuple(layer.w13_weight_scale_inv.shape),
+                    "w2": tuple(layer.w2_weight_scale_inv.shape),
+                },
+                self.weight_block_size,
+            )
 
         if (
             not self.is_fp4_expert
@@ -2391,7 +2401,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             prepare_moe_fp8_layer_for_marlin(
                 layer,
                 weight_block_size=self.weight_block_size,
-                scale_dtype=torch.bfloat16,
+                scale_dtype=layer.params_dtype,
             )
             return
         if _use_aiter and self.is_fp4_expert:
@@ -3545,19 +3555,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             torch.cuda.empty_cache()
 
     def _is_block_fp8_marlin_capable(self) -> bool:
-        return (
+        # The Marlin MoE kernels start at SM80.
+        if not (
             _is_cuda
             and self.block_quant
             and not self.is_fp4_expert
             and not self.use_mxfp8
-        )
+        ):
+            return False
+        major, minor = get_device_capability()
+        return major is not None and (major, minor) >= (8, 0)
 
     def _needs_block_fp8_marlin(self) -> bool:
         # The Triton FP8 MoE kernels need fp8e4nv, which SM80-SM87 cannot compile.
-        if not self._is_block_fp8_marlin_capable():
+        # Marlin registers a fused function for the standard dispatcher only.
+        if not (
+            self._is_block_fp8_marlin_capable() and get_moe_a2a_backend().is_none()
+        ):
             return False
-        major, minor = get_device_capability()
-        return major is not None and (major, minor) < (8, 9)
+        return get_device_capability() < (8, 9)
 
     def _uses_block_fp8_marlin(self) -> bool:
         return (
@@ -3595,6 +3611,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
             elif self._needs_block_fp8_marlin():
+                print_info_once(
+                    "Block-FP8 MoE before SM89: using the Marlin W8A16 MoE runner."
+                )
                 moe_runner_backend = MoeRunnerBackend.MARLIN
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
