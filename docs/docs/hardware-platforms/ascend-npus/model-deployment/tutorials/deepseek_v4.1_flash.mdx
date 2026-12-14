@@ -446,6 +446,9 @@ in the FAQ. For multi-node deployment, use the service address reachable from th
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
+For Static/Compact accuracy comparisons, leave `SGLANG_SIMULATE_ACC_LEN` unset and keep prompts, sampling parameters,
+reasoning settings, and generation limits identical. Confirm normal completion, cancellation, and subsequent requests.
+
 ### Accuracy tests
 
 DeepSeek-V4.1-Flash accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
