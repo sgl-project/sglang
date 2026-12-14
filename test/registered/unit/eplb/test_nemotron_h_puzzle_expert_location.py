@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from transformers import LlamaConfig
 
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
@@ -728,6 +729,58 @@ class TestPuzzleExpertLocation(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"),
             ):
                 self.lora_manager(config, server_args, target_modules)
+
+    def test_a_non_puzzle_config_with_block_configs_is_left_alone(self):
+        """DeciLM carries block_configs of config objects, not Nemotron-H block dicts."""
+        deci_lm = LlamaConfig(
+            vocab_size=1000,
+            hidden_size=2048,
+            num_hidden_layers=2,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            intermediate_size=8192,
+        )
+        deci_lm.block_configs = [
+            SimpleNamespace(attention=SimpleNamespace(no_op=False))
+        ]
+        server_args = self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=True,
+            lora_paths=[
+                {"lora_name": "a", "lora_path": self.lora_adapter_dir(["down_proj"])}
+            ],
+        )
+        pool_allocated = []
+        with (
+            self.lora_launch(),
+            mock.patch.object(
+                LoRAManager,
+                "init_memory_pool",
+                lambda self: pool_allocated.append(True),
+            ),
+        ):
+            manager = self.lora_manager(deci_lm, server_args, ["down_proj"])
+        self.assertEqual(sorted(manager.target_modules), ["down_proj"])
+        self.assertTrue(pool_allocated)
+
+    def test_the_omni_wrapper_is_gated_through_its_text_config(self):
+        """The wrapper reaches the check only as the inner Puzzle config."""
+        wrapper = self.model_config_from_config_json(
+            self.bolt_wrapper_config()
+        ).hf_config
+        self.assertIsInstance(wrapper.get_text_config(), NemotronHPuzzleConfig)
+        server_args = self.server_args_for(
+            self.bolt_wrapper_config(),
+            enable_lora=True,
+            lora_paths=[
+                {"lora_name": "a", "lora_path": self.lora_adapter_dir(["down_proj"])}
+            ],
+        )
+        with (
+            self.lora_launch(),
+            self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"),
+        ):
+            self.lora_manager(wrapper, server_args, ["down_proj"])
 
     def test_lora_gate_up_aliases_are_routed_expert_targets(self):
         """gate_proj/up_proj normalize to the same routed target as gate_up_proj."""

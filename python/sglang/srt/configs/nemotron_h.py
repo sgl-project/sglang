@@ -659,9 +659,10 @@ def check_puzzle_lora_targets(hf_config: Any, target_modules: Any) -> None:
     (``lora_config.get_normalized_target_modules``), the same set the pool is
     built from. The pool reads one top-level ``moe_intermediate_size`` for every
     layer, so a layout whose MoE blocks resolve different widths can serve only
-    adapters that leave the routed experts alone.
+    adapters that leave the routed experts alone. Only this class carries that
+    per-block layout: a DeciLM ``block_configs`` holds config objects.
     """
-    if not getattr(hf_config, "block_configs", None):
+    if not isinstance(hf_config, NemotronHPuzzleConfig):
         return
     if not set(target_modules) & ROUTED_EXPERT_LORA_TARGETS:
         return
