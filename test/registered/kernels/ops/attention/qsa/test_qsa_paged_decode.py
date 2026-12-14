@@ -296,13 +296,31 @@ def test_paged_decode_sm86_shared_memory_fallback(monkeypatch):
         "_cuda_shared_memory_optin",
         lambda device_index: 101376,
     )
-    batch, kv_len = 32, 2048
+    original_launch_config = sparse_attn_module._decode_launch_config
+    launch_configs = []
+
+    def record_launch_config(*args, **kwargs):
+        config = original_launch_config(*args, **kwargs)
+        launch_configs.append((args, config))
+        return config
+
+    monkeypatch.setattr(
+        sparse_attn_module, "_decode_launch_config", record_launch_config
+    )
+    # One KV head means batch 64 gives 64 rows: the launcher first prefers
+    # BLOCK_N=128, rejects its 143360-byte estimate, then falls back to 64.
+    # Batch 32 already prefers 64 and would not exercise that transition.
+    batch, kv_len = 64, 2048
     q, k_pool, v_pool, req_to_token, req_indices, sequence_lens, indices = (
         _make_batch_invariance_inputs(batch, kv_len)
     )
     out = _run_paged_decode(
         q, k_pool, v_pool, req_to_token, req_indices, indices, sequence_lens
     )
+    assert any(
+        args and args[0] == 64 and config[1] == 64 and config[3] == 2
+        for args, config in launch_configs
+    ), launch_configs
     reference = _dense_reference(
         q,
         k_pool,
