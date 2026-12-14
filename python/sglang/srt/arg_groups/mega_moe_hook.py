@@ -117,39 +117,6 @@ def _requests_per_rank(cfg, max_running_requests: int) -> int:
     )
 
 
-# Hybrid architectures with a Mamba/linear-attention state pool, used as a
-# fallback when validate_mega_moe_token_budget is called without a ModelConfig.
-_HYBRID_STATE_CACHE_ARCHS = frozenset(
-    {
-        "InternS2PreviewForConditionalGeneration",
-        "KimiK31ForConditionalGeneration",
-        "KimiK3ForCausalLM",
-        "Qwen3NextForCausalLM",
-        "Qwen3_5MoeForCausalLM",
-        "Qwen3_5MoeForConditionalGeneration",
-    }
-)
-
-
-def _has_state_cache(
-    server_args: ServerArgs | None, model_label: str, has_state_cache: bool | None
-) -> bool:
-    if has_state_cache is not None:
-        return has_state_cache
-    model_config = getattr(server_args, "_model_config", None)
-    hf_config = getattr(model_config, "hf_config", None)
-    if (
-        model_config is not None
-        and hasattr(model_config, "linear_attn_registry_result")
-        and hasattr(hf_config, "get_text_config")
-    ):
-        from sglang.srt.configs.hybrid_arch import mambaish_config
-
-        if mambaish_config(model_config) is not None:
-            return True
-    return model_label in _HYBRID_STATE_CACHE_ARCHS
-
-
 def _mamba_slots_per_request(cfg) -> int:
     """Mirror unified StateSlotStrategy or static KVCacheConfigurator._calculate_mamba_ratio."""
     from sglang.srt.arg_groups.model_override_base import (
@@ -438,7 +405,7 @@ def validate_mega_moe_token_budget(
     server_args: ServerArgs,
     model_label: str,
     *,
-    has_state_cache: bool | None = None,
+    has_state_cache: bool,
 ) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -452,12 +419,11 @@ def validate_mega_moe_token_budget(
     if cfg.disaggregation_mode != "prefill" and not _decode_bypasses_mega_moe(
         cfg, model_label
     ):
-        state_cache = _has_state_cache(server_args, model_label, has_state_cache)
         request_cap = cfg.max_running_requests
         if request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         request_cap = _effective_request_cap(
-            cfg, request_cap, has_state_cache=state_cache
+            cfg, request_cap, has_state_cache=has_state_cache
         )
         tokens_per_request = _max_decode_tokens_per_request(server_args, cfg)
         decode_tokens = mega_moe_decode_tokens_per_rank(

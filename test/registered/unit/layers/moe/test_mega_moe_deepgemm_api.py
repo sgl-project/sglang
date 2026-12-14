@@ -357,18 +357,13 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     self.assertEqual(mega_moe._mega_moe_global_tokens_hint(buf), 4096)
 
                 # When prefill graphs force MAX_LEN bucketing, both ranks round
-                # the cross-DP max to the same bucket and emit the same hint.
+                # to the same shared bucket and emit the same hint.
                 with get_flags().dp.override(prefill_graph_has_dp_gather=True):
-                    for local_dp_tokens, expected_local in (
-                        (5000, 8192),
-                        (512, 4096),
-                    ):
+                    for local_dp_tokens in (5000, 512):
                         fb = run_prepare_mlp_sync(
                             local_dp_tokens, [5000, 512], can_run_prefill_cg=True
                         )
-                        self.assertEqual(
-                            fb.global_num_tokens_padded_cpu, [expected_local]
-                        )
+                        self.assertEqual(fb.global_num_tokens_padded_cpu, [8192])
                         self.assertEqual(get_dp_max_num_tokens(), 8192)
                         self.assertEqual(
                             mega_moe._mega_moe_global_tokens_hint(buf), 16384
@@ -376,12 +371,98 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
 
                     for local_dp_tokens in (2048, 512):
-                        run_prepare_mlp_sync(
+                        fb = run_prepare_mlp_sync(
                             local_dp_tokens, [2048, 512], can_run_prefill_cg=True
                         )
+                        self.assertEqual(fb.global_num_tokens_padded_cpu, [4096])
                         self.assertEqual(get_dp_max_num_tokens(), 4096)
                         self.assertEqual(
                             mega_moe._mega_moe_global_tokens_hint(buf), 8192
+                        )
+
+                # DSpark block alignment (lcm(attn_tp=4, width=3) = 12) must
+                # apply to dp_max_num_tokens_cpu as well (1 req -> 12 tokens ->
+                # 3 rows/rank, not ceil_align(3, 4) = 4 -> 1 row/rank).
+                from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+                dspark_runner = SimpleNamespace(
+                    attn_tp_sequence_sharded=lambda _n: True,
+                    model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            architectures=None,
+                            get_text_config=lambda: SimpleNamespace(),
+                        ),
+                        linear_attn_registry_result=None,
+                    ),
+                    is_draft_worker=False,
+                    decode_num_tokens_per_req=lambda: 3,
+                )
+                dspark_spec = SimpleNamespace(
+                    num_tokens_per_req=3,
+                    num_tokens_for_logprob_per_req=3,
+                    is_draft_input=lambda: False,
+                )
+                for local_reqs in (1, 0):
+                    dp_batch = SimpleNamespace(
+                        global_num_tokens=None,
+                        global_num_tokens_for_logprob=None,
+                        all_dp_global_num_tokens=None,
+                        draft_global_num_tokens=None,
+                        dp_spec_prefill_coordination_applied=False,
+                        is_extend_in_batch=False,
+                        tbo_split_seq_index=None,
+                        global_forward_mode=None,
+                        can_run_decode_cuda_graph=False,
+                        can_run_dp_draft_cuda_graph=False,
+                        can_run_dp_prefill_cuda_graph=False,
+                        dp_prefill_cuda_graph_max_prefix_len=0,
+                    )
+                    sync_info = SimpleNamespace(
+                        num_tokens=local_reqs,
+                        num_tokens_for_logprob=local_reqs,
+                        global_num_tokens=[1, 0],
+                        global_num_tokens_for_logprob=[1, 0],
+                        is_extend_in_batch=False,
+                        tbo_split_seq_index=None,
+                        global_forward_mode=None,
+                        can_run_decode_cuda_graph=False,
+                        can_run_draft_cuda_graph=False,
+                        can_run_prefill_cuda_graph=False,
+                        prefill_cuda_graph_max_prefix_len=0,
+                    )
+                    _update_gather_batch(
+                        dp_batch, sync_info, require_mlp_tp_gather=False
+                    )
+                    fb = ForwardBatch(
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        batch_size=local_reqs,
+                        input_ids=torch.empty(0),
+                        req_pool_indices=torch.empty(0),
+                        seq_lens=torch.empty(0),
+                        out_cache_loc=torch.empty(0),
+                        seq_lens_sum=0,
+                        is_extend_in_batch=False,
+                        spec_algorithm=SpeculativeAlgorithm.DSPARK,
+                        spec_info=dspark_spec,
+                    )
+                    fb.init_mlp_sync_metadata(dp_batch, device="cpu")
+                    with patch.object(fb, "_pad_inputs_to_size"):
+                        fb.prepare_mlp_sync_batch(dspark_runner)
+                    self.assertEqual(
+                        fb.global_num_tokens_padded_cpu, [12 if local_reqs else 0]
+                    )
+                    self.assertEqual(get_dp_max_num_tokens(), 12)
+                    self.assertEqual(mega_moe._mega_moe_global_tokens_hint(buf), 24)
+                    with cap.override(2):
+                        self.assertFalse(mega_moe.should_use_mega_moe(moe, local))
+                        with self.assertRaisesRegex(
+                            AssertionError, "3 tokens per rank"
+                        ):
+                            mega_moe.should_use_mega_moe(localized_moe, local)
+                    with cap.override(3):
+                        self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
+                        self.assertTrue(
+                            mega_moe.should_use_mega_moe(localized_moe, local)
                         )
 
                 # Singleton DP without dp_max_num_tokens must not leak a

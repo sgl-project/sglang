@@ -928,11 +928,15 @@ class TestPrepareServerArgs(CustomTestCase):
                 8192
             ):
                 with self.assertRaisesRegex(ValueError, "required_per_rank=16384"):
-                    validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                    validate_mega_moe_token_budget(
+                        args, "Qwen3MoeForCausalLM", has_state_cache=False
+                    )
             with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
                 16384
             ):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
     def test_megamoe_token_budget_uses_resolved_dp_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -957,14 +961,18 @@ class TestPrepareServerArgs(CustomTestCase):
             with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
                 per_rank_chunked_prefill_size
             ):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
                 per_rank_chunked_prefill_size // 2
             ):
                 with self.assertRaisesRegex(
                     ValueError, f"required_per_rank={per_rank_chunked_prefill_size}"
                 ):
-                    validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                    validate_mega_moe_token_budget(
+                        args, "Qwen3MoeForCausalLM", has_state_cache=False
+                    )
 
             # TP16 / DP2 shards the same DP-local chunk across eight ranks.
             cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
@@ -982,14 +990,18 @@ class TestPrepareServerArgs(CustomTestCase):
                         attn_cp_size=cp_size,
                     )
                     with cap.override(required):
-                        validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                        validate_mega_moe_token_budget(
+                            args, "Qwen3MoeForCausalLM", has_state_cache=False
+                        )
                     with (
                         cap.override(required - 1),
                         self.assertRaisesRegex(
                             ValueError, f"required_per_rank={required}"
                         ),
                     ):
-                        validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                        validate_mega_moe_token_budget(
+                            args, "Qwen3MoeForCausalLM", has_state_cache=False
+                        )
 
             for prefill_cfg, required in (
                 (PhaseConfig(backend=Backend.DISABLED, bs=[8192, 16384]), 1024),
@@ -1011,7 +1023,9 @@ class TestPrepareServerArgs(CustomTestCase):
                     )
                     with cap.override(required):
                         validate_mega_moe_token_budget(
-                            args, "KimiK31ForConditionalGeneration"
+                            args,
+                            "KimiK31ForConditionalGeneration",
+                            has_state_cache=True,
                         )
                     with (
                         cap.override(required - 1),
@@ -1020,7 +1034,9 @@ class TestPrepareServerArgs(CustomTestCase):
                         ),
                     ):
                         validate_mega_moe_token_budget(
-                            args, "KimiK31ForConditionalGeneration"
+                            args,
+                            "KimiK31ForConditionalGeneration",
+                            has_state_cache=True,
                         )
 
     def test_megamoe_qwen3_eager_decode_and_automatic_pool(self):
@@ -1052,16 +1068,22 @@ class TestPrepareServerArgs(CustomTestCase):
                     ValueError, "largest decode / verify rows on one rank = 256"
                 ),
             ):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with cap.override(256):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             declare_resolution(
                 args,
                 "test_qwen3_prefill_only",
                 disaggregation_mode="prefill",
             )
             with cap.override(128):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
             auto_pool = ServerArgs(
                 model_path="dummy",
@@ -1084,9 +1106,13 @@ class TestPrepareServerArgs(CustomTestCase):
                     r"largest decode / verify rows on one rank = 2048.*automatic",
                 ),
             ):
-                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    auto_pool, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with cap.override(2048):
-                validate_mega_moe_token_budget(auto_pool, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    auto_pool, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
     def test_megamoe_kimi_automatic_request_pool_bound(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1119,16 +1145,22 @@ class TestPrepareServerArgs(CustomTestCase):
                     r"largest decode / verify rows on one rank = 2048.*automatic",
                 ),
             ):
-                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+                validate_mega_moe_token_budget(
+                    args, "KimiK31ForConditionalGeneration", has_state_cache=True
+                )
             with cap.override(2048):
-                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+                validate_mega_moe_token_budget(
+                    args, "KimiK31ForConditionalGeneration", has_state_cache=True
+                )
             declare_resolution(
                 args,
                 "test_kimi_explicit_requests",
                 max_running_requests=256,
             )
             with cap.override(128):
-                validate_mega_moe_token_budget(args, "KimiK31ForConditionalGeneration")
+                validate_mega_moe_token_budget(
+                    args, "KimiK31ForConditionalGeneration", has_state_cache=True
+                )
 
     def test_megamoe_adaptive_speculative_max_draft_width(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1171,9 +1203,13 @@ class TestPrepareServerArgs(CustomTestCase):
                     ValueError, "largest decode / verify rows on one rank = 256"
                 ),
             ):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with cap.override(256):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
     def test_megamoe_explicit_mamba_state_cache_caps_auto_pool(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1203,7 +1239,9 @@ class TestPrepareServerArgs(CustomTestCase):
                 ),
             )
             with cap.override(128):
-                validate_mega_moe_token_budget(args, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3NextForCausalLM", has_state_cache=True
+                )
 
             # With DP2 and radix cache enabled (ratio=3), 300 slots partition to
             # 150/worker -> 50 reqs/worker -> ceil_align(50, 4) / 4 = 13 rows/rank.
@@ -1218,14 +1256,18 @@ class TestPrepareServerArgs(CustomTestCase):
                 disaggregation_mode="decode",
             )
             with cap.override(13):
-                validate_mega_moe_token_budget(dp_mamba, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    dp_mamba, "Qwen3NextForCausalLM", has_state_cache=True
+                )
             with (
                 cap.override(12),
                 self.assertRaisesRegex(
                     ValueError, "largest decode / verify rows on one rank = 13"
                 ),
             ):
-                validate_mega_moe_token_budget(dp_mamba, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    dp_mamba, "Qwen3NextForCausalLM", has_state_cache=True
+                )
 
     def test_megamoe_unified_memory_state_slot_strategy_bound(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1280,9 +1322,13 @@ class TestPrepareServerArgs(CustomTestCase):
                     ValueError, "largest decode / verify rows on one rank = 160"
                 ),
             ):
-                validate_mega_moe_token_budget(unified, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    unified, "Qwen3NextForCausalLM", has_state_cache=True
+                )
             with cap.override(160):
-                validate_mega_moe_token_budget(unified, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    unified, "Qwen3NextForCausalLM", has_state_cache=True
+                )
 
             # Static pool with the same settings uses 5 slots/req -> 384 reqs
             # -> 96 rows/rank.
@@ -1310,14 +1356,18 @@ class TestPrepareServerArgs(CustomTestCase):
                 ),
             )
             with cap.override(96):
-                validate_mega_moe_token_budget(static, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    static, "Qwen3NextForCausalLM", has_state_cache=True
+                )
             with (
                 cap.override(95),
                 self.assertRaisesRegex(
                     ValueError, "largest decode / verify rows on one rank = 96"
                 ),
             ):
-                validate_mega_moe_token_budget(static, "Qwen3NextForCausalLM")
+                validate_mega_moe_token_budget(
+                    static, "Qwen3NextForCausalLM", has_state_cache=True
+                )
 
     def test_megamoe_kv_total_tokens_caps_auto_pool(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1343,14 +1393,18 @@ class TestPrepareServerArgs(CustomTestCase):
                 ),
             )
             with cap.override(512):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with (
                 cap.override(511),
                 self.assertRaisesRegex(
                     ValueError, "largest decode / verify rows on one rank = 512"
                 ),
             ):
-                validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    args, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
     def test_megamoe_minimax_trtllm_decode_and_prefill_graph_buckets(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1371,7 +1425,7 @@ class TestPrepareServerArgs(CustomTestCase):
             )
             with cap.override(256):
                 validate_mega_moe_token_budget(
-                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                    minimax_decode, "MiniMaxM3SparseForCausalLM", has_state_cache=False
                 )
             # Explicitly enabled breakable prefill capture on a decode worker
             # still runs EXTEND through MegaMoE (2048 / 4 = 512 rows/rank).
@@ -1389,11 +1443,11 @@ class TestPrepareServerArgs(CustomTestCase):
                 ),
             ):
                 validate_mega_moe_token_budget(
-                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                    minimax_decode, "MiniMaxM3SparseForCausalLM", has_state_cache=False
                 )
             with cap.override(512):
                 validate_mega_moe_token_budget(
-                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                    minimax_decode, "MiniMaxM3SparseForCausalLM", has_state_cache=False
                 )
             declare_resolution(
                 minimax_decode,
@@ -1411,7 +1465,7 @@ class TestPrepareServerArgs(CustomTestCase):
                 ),
             ):
                 validate_mega_moe_token_budget(
-                    minimax_decode, "MiniMaxM3SparseForCausalLM"
+                    minimax_decode, "MiniMaxM3SparseForCausalLM", has_state_cache=False
                 )
 
     def test_megamoe_tp4_dp1_decode_sharding_and_unpadded_opt_out(self):
@@ -1432,14 +1486,18 @@ class TestPrepareServerArgs(CustomTestCase):
                 disaggregation_mode="decode",
             )
             with cap.override(256):
-                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    tp4_decode, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with (
                 cap.override(255),
                 self.assertRaisesRegex(
                     ValueError, "largest decode / verify rows on one rank = 256"
                 ),
             ):
-                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    tp4_decode, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             declare_resolution(
                 tp4_decode,
                 "test_tp4_unpadded_decode",
@@ -1451,9 +1509,13 @@ class TestPrepareServerArgs(CustomTestCase):
                     ValueError, "largest decode / verify rows on one rank = 1024"
                 ),
             ):
-                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    tp4_decode, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with cap.override(1024):
-                validate_mega_moe_token_budget(tp4_decode, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    tp4_decode, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
     def test_megamoe_dp_disable_attn_tp_gather_ernie_vs_sparse_ffn(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1483,22 +1545,32 @@ class TestPrepareServerArgs(CustomTestCase):
                 cap.override(1024),
                 self.assertRaisesRegex(ValueError, "required_per_rank=4096"),
             ):
-                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+                validate_mega_moe_token_budget(
+                    unsharded, ERNIE5_5_MOE_ARCH, has_state_cache=False
+                )
             with (
                 cap.override(2048),
                 self.assertRaisesRegex(ValueError, "required_per_rank=4096"),
             ):
-                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+                validate_mega_moe_token_budget(
+                    unsharded, ERNIE5_5_MOE_ARCH, has_state_cache=False
+                )
             with cap.override(4096):
-                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+                validate_mega_moe_token_budget(
+                    unsharded, ERNIE5_5_MOE_ARCH, has_state_cache=False
+                )
 
             with cap.override(1024):
-                validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    unsharded, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
             with (
                 cap.override(1023),
                 self.assertRaisesRegex(ValueError, "required_per_rank=1024"),
             ):
-                validate_mega_moe_token_budget(unsharded, "Qwen3MoeForCausalLM")
+                validate_mega_moe_token_budget(
+                    unsharded, "Qwen3MoeForCausalLM", has_state_cache=False
+                )
 
             # With gathered buffer enabled, ERNIE shards prefill rows by attn_tp_size.
             declare_resolution(
@@ -1507,7 +1579,9 @@ class TestPrepareServerArgs(CustomTestCase):
                 disable_attn_tp_gather=False,
             )
             with cap.override(1024):
-                validate_mega_moe_token_budget(unsharded, ERNIE5_5_MOE_ARCH)
+                validate_mega_moe_token_budget(
+                    unsharded, ERNIE5_5_MOE_ARCH, has_state_cache=False
+                )
 
     def test_megamoe_materialized_prefill_bs_precedence(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -1541,12 +1615,20 @@ class TestPrepareServerArgs(CustomTestCase):
             for arch in ("Qwen3MoeForCausalLM", "KimiK31ForConditionalGeneration"):
                 with self.subTest(arch=arch):
                     with cap.override(512):
-                        validate_mega_moe_token_budget(materialized, arch)
+                        validate_mega_moe_token_budget(
+                            materialized,
+                            arch,
+                            has_state_cache=arch == "KimiK31ForConditionalGeneration",
+                        )
                     with (
                         cap.override(511),
                         self.assertRaisesRegex(ValueError, "required_per_rank=512"),
                     ):
-                        validate_mega_moe_token_budget(materialized, arch)
+                        validate_mega_moe_token_budget(
+                            materialized,
+                            arch,
+                            has_state_cache=arch == "KimiK31ForConditionalGeneration",
+                        )
 
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
@@ -1641,14 +1723,18 @@ class TestPrepareServerArgs(CustomTestCase):
             with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
                 1536
             ):
-                validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", has_state_cache=False
+                )
             with (
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
                     1535
                 ),
                 self.assertRaisesRegex(ValueError, "largest decode / verify"),
             ):
-                validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", has_state_cache=False
+                )
 
     def test_w4a4_mxfp4_megamoe_disabled_preserves_deepgemm_env(self):
         deepgemm_env = {
