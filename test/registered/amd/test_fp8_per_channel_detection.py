@@ -8,9 +8,10 @@ Independent regression surfaces, guarded cheaply without a nightly run:
 - ``Fp8LinearMethod.process_weights_after_loading`` on the e4m3fnuz aiter
   per-token path: a static activation input_scale must be doubled alongside
   weight_scale (see TestFnuzAiterPerTokenInputScale).
-- LoRA on the gfx95 fused fp8 paths: an adapter on ``kv_b_proj`` or
-  ``fused_qkv_a_proj_with_mqa`` keeps bf16 activations (see
-  TestKvBLoraKeepsVOutputBf16 and TestQkvALoraTakesBf16Input).
+- LoRA on the gfx95 fused fp8 paths: a LoRA wrapper exposes no weight scale, so
+  ``_is_block_scale_fp8`` keeps it on bf16, and an adapter on ``kv_b_proj``
+  keeps the absorbed V output bf16 (see TestKvBLoraKeepsVOutputBf16 and
+  TestQkvALoraTakesBf16Input).
 """
 
 import unittest
@@ -136,53 +137,78 @@ class TestIsBlockScaleFp8(unittest.TestCase):
         proj = _make_proj(torch.float8_e4m3fn, weight_scale_shape=(64, 8))
         self.assertFalse(self.fn(proj))
 
+    def test_lora_wrapped_block_fp8_returns_false(self):
+        """A LoRA wrapper mirrors the weight but no scale, so the fused paths
+        hand its LoRA kernels bf16 instead of an (fp8, scale) tuple."""
+        from sglang.srt.lora.layers import (
+            ReplicatedLinearWithLoRA,
+            RowParallelLinearWithLoRA,
+        )
+
+        for wrapper_cls in (ReplicatedLinearWithLoRA, RowParallelLinearWithLoRA):
+            proj = _make_proj(
+                torch.float8_e4m3fn,
+                weight_scale_shape=(1, 4),
+                scale_name="weight_scale_inv",
+                weight_block_size=[128, 128],
+            )
+            proj.output_size = 64
+            with self.subTest(wrapper=wrapper_cls.__name__):
+                self.assertTrue(self.fn(proj))
+                self.assertFalse(self.fn(wrapper_cls(proj, SimpleNamespace())))
+
 
 class TestDetectGfx95QuantFormat(CustomTestCase):
-    """`_detect_gfx95_quant_format` must find the scale under either name.
-
-    It runs its own "has a scale been materialized yet?" probe before consulting
-    `_is_block_scale_fp8`, so checking only `weight_scale` reported
-    "fp8_pending" forever on a native DeepSeek/GLM fp8 checkpoint and left the
-    layer permanently on the bf16 path.
-    """
+    """Fp8LinearMethod's `weight_scale_inv` is final only after weight loading,
+    so `__init__` leaves those layers "fp8_pending" and the first forward
+    decides with `_is_block_scale_fp8`, then caches the result."""
 
     def setUp(self):
         import sglang.srt.models.deepseek_v2 as dsv2
 
-        self.dsv2 = dsv2
-        if not dsv2._is_gfx95_supported:
-            self.skipTest("requires gfx95x")
-        self.fn = dsv2.DeepseekV2DecoderLayer._detect_gfx95_quant_format
+        patcher = mock.patch.object(dsv2, "_is_gfx95_supported", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.layer_cls = dsv2.DeepseekV2DecoderLayer
 
-    def _fake_layer(self, proj):
-        return SimpleNamespace(
+    def _formats(self, proj):
+        """The format after __init__ and after the first forward."""
+        layer = SimpleNamespace(
             self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=proj)
         )
+        layer._gfx95_quant_format = self.layer_cls._detect_gfx95_quant_format(layer)
+        at_init = layer._gfx95_quant_format
+        return at_init, self.layer_cls._resolve_gfx95_quant_format(layer)
 
-    def test_native_block_fp8_weight_scale_inv_detected_as_fp8(self):
+    def test_native_block_fp8_weight_scale_inv_decided_on_first_forward(self):
         proj = _make_proj(
             torch.float8_e4m3fn,
-            weight_scale_shape=(64, 4),
+            weight_scale_shape=(1, 4),
             scale_name="weight_scale_inv",
             weight_block_size=[128, 128],
         )
-        self.assertEqual(self.fn(self._fake_layer(proj)), "fp8")
+        self.assertEqual(self._formats(proj), ("fp8_pending", "fp8"))
 
-    def test_per_channel_weight_scale_inv_detected_as_bf16(self):
+    def test_per_channel_weight_scale_inv_resolves_to_bf16(self):
         proj = _make_proj(
             torch.float8_e4m3fn,
             weight_scale_shape=(64, 1),
             scale_name="weight_scale_inv",
         )
-        self.assertEqual(self.fn(self._fake_layer(proj)), "")
+        self.assertEqual(self._formats(proj), ("fp8_pending", ""))
 
-    def test_no_scale_yet_is_pending(self):
+    def test_no_scale_resolves_to_bf16(self):
         proj = _make_proj(torch.float8_e4m3fn)
-        self.assertEqual(self.fn(self._fake_layer(proj)), "fp8_pending")
+        self.assertEqual(self._formats(proj), ("fp8_pending", ""))
 
     def test_mxfp4_uint8_weight_detected_as_mxfp4(self):
         proj = _make_proj(torch.uint8, weight_scale_shape=(64, 4))
-        self.assertEqual(self.fn(self._fake_layer(proj)), "mxfp4")
+        self.assertEqual(self._formats(proj), ("mxfp4", "mxfp4"))
+
+    def test_resolved_format_reads_no_module(self):
+        """After the first forward, a forward reads only the cached format."""
+        layer = SimpleNamespace(_gfx95_quant_format="fp8")
+        self.assertEqual(self.layer_cls._resolve_gfx95_quant_format(layer), "fp8")
 
 
 def _process_with_fnuz_aiter_per_token(activation_scheme, input_scale_value):
@@ -334,29 +360,33 @@ class TestKvBLoraKeepsVOutputBf16(CustomTestCase):
 class TestQkvALoraTakesBf16Input(CustomTestCase):
     """The QKV-A LoRA kernels assert on tensor methods of their input
     (``x.is_contiguous()``), so the norm in front of a LoRA-wrapped
-    fused_qkv_a_proj_with_mqa must emit bf16, not a (quantized, scale) tuple. The
-    format is detected in __init__, before LoRA wraps the projection."""
+    fused_qkv_a_proj_with_mqa must emit bf16, not a (quantized, scale) tuple.
+    LoRA wraps the projection after __init__ and before the first forward."""
 
     def test_wrapped_projection_resolves_to_bf16(self):
         from sglang.srt.lora.layers import ReplicatedLinearWithLoRA
         from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
 
-        for fmt in ("fp8", "mxfp4"):
-            for adapter_loaded in (False, True):
-                wrapper = ReplicatedLinearWithLoRA.__new__(ReplicatedLinearWithLoRA)
-                torch.nn.Module.__init__(wrapper)
-                wrapper.set_lora = False
-                if adapter_loaded:
-                    wrapper.set_lora_info(torch.zeros(1, 4, 8), torch.zeros(1, 8, 4))
-                layer = SimpleNamespace(
-                    _gfx95_quant_format=fmt,
-                    self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=wrapper),
+        for wrapped in (False, True):
+            proj = _make_proj(
+                torch.float8_e4m3fn,
+                weight_scale_shape=(1, 4),
+                scale_name="weight_scale_inv",
+                weight_block_size=[128, 128],
+            )
+            if wrapped:
+                proj.output_size = 64
+                proj = ReplicatedLinearWithLoRA(proj, SimpleNamespace())
+                proj.set_lora_info(torch.zeros(1, 4, 8), torch.zeros(1, 8, 4))
+            layer = SimpleNamespace(
+                _gfx95_quant_format="fp8_pending",
+                self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=proj),
+            )
+            with self.subTest(wrapped=wrapped):
+                self.assertEqual(
+                    DeepseekV2DecoderLayer._resolve_gfx95_quant_format(layer),
+                    "" if wrapped else "fp8",
                 )
-                with self.subTest(fmt=fmt, adapter_loaded=adapter_loaded):
-                    self.assertEqual(
-                        DeepseekV2DecoderLayer._resolve_gfx95_quant_format(layer),
-                        "" if adapter_loaded else fmt,
-                    )
 
 
 if __name__ == "__main__":

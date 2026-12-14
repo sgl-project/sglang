@@ -77,19 +77,6 @@ if _is_sail:
 # fused_flatten_fp8_group_quant) are called with in the ROCm forward methods.
 GFX95_FUSED_FP8_GROUP_SIZE = 128
 
-# Fp8LinearMethod registers block scales as `weight_scale_inv` and per-tensor
-# scales as `weight_scale`; other quant paths use `weight_scale` for blocks too.
-_FP8_WEIGHT_SCALE_NAMES = ("weight_scale", "weight_scale_inv")
-
-
-def _has_fp8_weight_scale(proj: torch.nn.Module) -> bool:
-    """Whether a weight scale has been materialized under either known name.
-
-    Callers use this to tell "not quantized / not loaded yet" apart from
-    "loaded, but not a layout the fused kernels accept".
-    """
-    return any(getattr(proj, n, None) is not None for n in _FP8_WEIGHT_SCALE_NAMES)
-
 
 def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Whether proj is block-scale fp8 with 128-wide K blocks, the only layout the
