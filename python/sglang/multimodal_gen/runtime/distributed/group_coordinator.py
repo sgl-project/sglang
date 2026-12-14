@@ -210,12 +210,16 @@ class GroupCoordinator:
         self.device_group = None
         self.cpu_group = None
 
+        global_world_size = torch.distributed.get_world_size()
         for ranks in group_ranks:
             device_group = new_device_group(ranks, torch_distributed_backend)
-            # a group with `gloo` backend, to allow direct coordination between
-            # processes through the CPU.
-            with suppress_stdout():
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            # In a one-rank world the device group already uses Gloo and has no
+            # concurrent peer traffic to isolate from CPU collectives.
+            if global_world_size == 1:
+                cpu_group = device_group
+            else:
+                with suppress_stdout():
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -228,7 +232,6 @@ class GroupCoordinator:
 
         self.device = get_local_torch_device()
         self.shm_handle = None
-        global_world_size = torch.distributed.get_world_size()
         local_size = int(os.environ.get("LOCAL_SIZE", "0"))
         self.is_single_node = local_size > 0 and global_world_size == local_size
         if (
@@ -880,7 +883,8 @@ class GroupCoordinator:
         secretly created GPU tensors. It is easy to mess up the current
         device. Use the CPU group instead.
         """
-        torch.distributed.barrier(group=self.cpu_group)
+        if self.world_size > 1:
+            torch.distributed.barrier(group=self.cpu_group)
 
     def send(self, tensor: torch.Tensor, dst: Optional[int] = None) -> None:
         """Send a tensor to the destination rank."""
@@ -913,10 +917,9 @@ class GroupCoordinator:
     def destroy(self) -> None:
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
-            self.device_group = None
-        if self.cpu_group is not None:
+        if self.cpu_group is not None and self.cpu_group is not self.device_group:
             torch.distributed.destroy_process_group(self.cpu_group)
-            self.cpu_group = None
+        self.device_group = self.cpu_group = None
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.srt_custom_allreduce is not None:
