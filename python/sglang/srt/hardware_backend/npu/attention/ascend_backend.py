@@ -3009,7 +3009,7 @@ class AscendAttnBackend(AttentionBackend):
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
             elif self.use_fa:
-                from flash_attn_npu_v3 import flash_attn_with_kvcache
+                from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 k = k_cache.view(
@@ -4762,7 +4762,7 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
             elif self.use_fa:
-                from flash_attn_npu_v3 import flash_attn_with_kvcache
+                from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.view(
                     forward_batch.batch_size, -1, layer.tp_q_head_num, layer.qk_head_dim

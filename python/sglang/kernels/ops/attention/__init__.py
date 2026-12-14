@@ -908,6 +908,16 @@ for _op, _module in (
     )
 del _op, _module
 
+for _fn in ("ssmax_scale_q",):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.ssmax:{_fn}",
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="attention.inkling2_rel_verify_mxfp8_partials_sm120",
