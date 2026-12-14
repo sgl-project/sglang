@@ -205,6 +205,42 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         mgr.loras = {"b": SimpleNamespace(layers=[routed_layer])}
         self.assertTrue(mgr._detect_routed_moe_loras())
 
+    def test_no_rope_layers_fallback_in_get_hidden_dim(self):
+        cfg = SimpleNamespace(
+            hidden_size=6144,
+            num_attention_heads=64,
+            qk_nope_head_dim=64,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            no_rope_layers=[1, 1, 1, 0],  # layer 3 is NoPE
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=0),
+            (6144, 576),
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_a_proj_with_mqa", cfg, base_model=None, layer_idx=3),
+            (6144, 512),
+        )
+        self.assertEqual(
+            get_hidden_dim("kv_b_proj", cfg, base_model=None, layer_idx=3),
+            (512, 16384),
+        )
+
+    def test_lora_hook_regex_targets_routed_experts(self):
+        from sglang.srt.arg_groups.lora_hook import _regex_matches_routed_experts
+
+        trl_regex = (
+            r"^model\.layers\.\d+\."
+            r"(self_attn\.(q_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj)"
+            r"|mlp\.(shared_experts\.)?(gate_proj|up_proj|down_proj))$"
+        )
+        self.assertFalse(_regex_matches_routed_experts(trl_regex))
+        self.assertTrue(
+            _regex_matches_routed_experts(r"^model\.layers\.\d+\.mlp\.experts\.\d+\.gate_proj$")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
