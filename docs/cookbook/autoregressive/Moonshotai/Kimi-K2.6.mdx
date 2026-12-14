@@ -3,6 +3,7 @@ title: Kimi-K2.6
 metatags:
     description: "Deploy Kimi-K2.6 native multimodal agentic model with SGLang - reasoning, tool calling, and multimodal capabilities."
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 ## 1. Model Introduction
