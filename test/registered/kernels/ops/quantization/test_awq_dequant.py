@@ -64,6 +64,44 @@ def awq_dequantize_torch(
 
 
 class TestAWQTriton(CustomTestCase):
+    def test_dequantize_group_boundaries_and_strides(self):
+        """Each row must use its own group's parameters, including on column slices."""
+        qweight = torch.zeros((64, 64), dtype=torch.int32, device=device)[:, 16:48]
+        zeros = torch.zeros((2, 64), dtype=torch.int32, device=device)[:, 16:48]
+        scales = torch.zeros((2, 512), dtype=torch.float16, device=device)[:, 128:384]
+        qweight.fill_(0x55555555)
+        zeros[0].fill_(0x11111111)
+        zeros[1].fill_(0x22222222)
+        scales[0].fill_(1)
+        scales[1].fill_(2)
+
+        inputs = (qweight, scales, zeros)
+        contiguous = tuple(t.contiguous() for t in inputs)
+        expected = awq_dequantize_torch(*contiguous, group_size=32)
+        for layout, block_size_y in (
+            ("contiguous", 32),
+            ("contiguous", 64),
+            ("qweight", 32),
+            ("scales", 32),
+            ("zeros", 32),
+        ):
+            with self.subTest(layout=layout, block_size_y=block_size_y):
+                actual = awq_dequantize_triton(
+                    qweight if layout == "qweight" else contiguous[0],
+                    scales if layout == "scales" else contiguous[1],
+                    zeros if layout == "zeros" else contiguous[2],
+                    block_size_y=block_size_y,
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Interleave logical columns with padding to exercise non-unit inner strides.
+        interleaved = tuple(
+            torch.stack((t, torch.zeros_like(t)), dim=-1).flatten(1)[:, ::2]
+            for t in inputs
+        )
+        actual = awq_dequantize_triton(*interleaved, block_size_y=64)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_dequantize(self):
         rows_list = [3584, 18944, 128, 256, 512, 1024]
         cols_list = [448, 576, 4736, 16, 32, 64, 128]
