@@ -53,9 +53,17 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestOutcome,
+    EvictParams,
+    EvictResult,
+    InsertParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.common import RetractionBackup
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -1183,6 +1191,190 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertFalse(decoding.dllm_initialized)
         self.assertEqual(len(decoding.dllm_incomplete_ids), 0)
         self.assertIsNone(decoding.dllm_algo_state)
+
+    def _attach_real_radix_cache(
+        self, scheduler: Scheduler, pool_size: int = 16
+    ) -> tuple[RadixCache, TokenToKVPoolAllocator]:
+        allocator = TokenToKVPoolAllocator(
+            size=pool_size,
+            dtype=torch.float16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        req_pool = MagicMock()
+        req_pool.req_to_token = torch.zeros((4, pool_size), dtype=torch.int64)
+        req_pool.free.side_effect = lambda r: setattr(r.kv, "req_pool_idx", None)
+        cache = RadixCache.create_simulated(
+            mock_allocator=allocator, enable_kv_cache_events=False
+        )
+        cache.req_to_token_pool = req_pool
+        scheduler.tree_cache = cache
+        scheduler.req_to_token_pool = req_pool
+        scheduler.token_to_kv_pool_allocator = allocator
+        scheduler.init_request_retirer()
+        return cache, allocator
+
+    def test_retract_evicts_radix_cache_prefix_and_returns_all_kv_pages(self):
+        """Regression test for #33783: retract must evict unlocked RadixCache
+        prefixes so all KV pages return to the allocator and no pre-pause
+        prefix remains matchable."""
+        scheduler = self._new_scheduler()
+        cache, allocator = self._attach_real_radix_cache(scheduler, pool_size=16)
+        requeue_log = self._spy_requeue(scheduler)
+
+        prefix_key = RadixKey(token_ids=array("q", [1, 2, 3, 4]))
+        prefix_kv = allocator.alloc(4)
+        suffix_kv = allocator.alloc(2)
+        self.assertEqual(allocator.available_size(), 10)
+
+        cache.insert(InsertParams(key=prefix_key, value=prefix_kv))
+        match = cache.match_prefix(MatchPrefixParams(key=prefix_key))
+        lock = cache.lock(match.last_device_node)
+        self.assertEqual(cache.protected_size(), 4)
+        self.assertEqual(cache.evictable_size(), 0)
+
+        scheduler.req_to_token_pool.req_to_token[0, :4] = prefix_kv
+        scheduler.req_to_token_pool.req_to_token[0, 4:6] = suffix_kv
+
+        req = Req(
+            rid="run-with-prefix",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3, 4, 5, 6]),
+            sampling_params=SamplingParams(),
+        )
+        req.kv.req_pool_idx = 0
+        req.kv.kv_committed_len = 6
+        req.kv.kv_allocated_len = 6
+        req.kv.cache_protected_len = 4
+        req.lock = lock
+        req.last_node = match.last_device_node
+
+        scheduler.running_batch = self._make_batch(
+            scheduler, reqs=[req], with_tensors=True
+        )
+        move([req], scheduler.running_reqs)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual(cache.protected_size(), 0)
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(allocator.available_size(), 16)
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=prefix_key)).device_prefix_len, 0
+        )
+        self.assertEqual([entry["req"] for entry in requeue_log], [req])
+        self.assertFalse(req.kv.holds_kv)
+
+    def test_retract_evicts_idle_radix_prefixes_when_no_request_is_running(self):
+        """Previously cached unlocked prefixes must also be evicted on retract
+        even when no request is currently running."""
+        scheduler = self._new_scheduler()
+        cache, allocator = self._attach_real_radix_cache(scheduler, pool_size=16)
+
+        prefix_key = RadixKey(token_ids=array("q", [10, 20, 30, 40]))
+        prefix_kv = allocator.alloc(4)
+        cache.insert(InsertParams(key=prefix_key, value=prefix_kv))
+        self.assertEqual(cache.evictable_size(), 4)
+        self.assertEqual(allocator.available_size(), 12)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(allocator.available_size(), 16)
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=prefix_key)).device_prefix_len, 0
+        )
+
+    def test_retract_preserves_locked_radix_prefixes_during_disagg_prefill(self):
+        """Under PD prefill, a live transfer/chunked request keeps its prefix
+        locked while unrelated unlocked prefixes are evicted."""
+        scheduler = self._new_scheduler()
+        get_context().override("test", disaggregation_mode="prefill")
+        cache, allocator = self._attach_real_radix_cache(scheduler, pool_size=16)
+
+        live_key = RadixKey(token_ids=array("q", [1, 2, 3, 4]))
+        idle_key = RadixKey(token_ids=array("q", [5, 6, 7, 8]))
+        cache.insert(InsertParams(key=live_key, value=allocator.alloc(4)))
+        cache.insert(InsertParams(key=idle_key, value=allocator.alloc(4)))
+        live_match = cache.match_prefix(MatchPrefixParams(key=live_key))
+        live_lock = cache.lock(live_match.last_device_node)
+        self.assertEqual(cache.protected_size(), 4)
+        self.assertEqual(cache.evictable_size(), 4)
+        self.assertEqual(allocator.available_size(), 8)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual(cache.protected_size(), 4)
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(allocator.available_size(), 12)
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=live_key)).device_prefix_len, 4
+        )
+        self.assertEqual(
+            cache.match_prefix(MatchPrefixParams(key=idle_key)).device_prefix_len, 0
+        )
+        cache.unlock(live_lock)
+
+    def test_pp_retract_evicts_unlocked_radix_cache_prefixes(self):
+        """PP>1 retract (_pp_retract_microbatches) must also evict unlocked
+        RadixCache prefixes."""
+        scheduler = self._new_scheduler()
+        cache, allocator = self._attach_real_radix_cache(scheduler, pool_size=16)
+        self._spy_requeue(scheduler)
+
+        prefix_key = RadixKey(token_ids=array("q", [7, 8, 9, 10]))
+        cache.insert(InsertParams(key=prefix_key, value=allocator.alloc(4)))
+        self.assertEqual(cache.evictable_size(), 4)
+
+        scheduler.pp_loop_size = 2
+        scheduler.running_mbs = [ScheduleBatch(reqs=[]), ScheduleBatch(reqs=[])]
+        scheduler.last_mbs = [None, None]
+        scheduler._pp_retract_microbatches()
+
+        self.assertEqual(cache.evictable_size(), 0)
+        self.assertEqual(allocator.available_size(), 16)
+
+    def test_unified_radix_cache_evict_all_sub_pools_and_write_back_guard(self):
+        """UnifiedRadixCache.evict_all evicts full, window, and mamba sub-pools
+        and skips eviction under HiCache write-back."""
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.cache_controller = None
+        cache.full_evictable_size = MagicMock(return_value=12)
+        cache._window_sub_pools_by_slot = MagicMock(return_value={1: "swa"})
+        cache.window_evictable_size = MagicMock(return_value=8)
+        cache.supports_mamba = MagicMock(return_value=True)
+        # First call reports 3 evictable mamba slots; after evict, 0 remain.
+        cache.mamba_evictable_size = MagicMock(side_effect=[3, 0])
+        cache.evict = MagicMock(
+            return_value=EvictResult(
+                num_tokens_evicted=12,
+                mamba_num_evicted=3,
+                window_num_tokens_evicted={"swa": 8},
+            )
+        )
+
+        res = cache.evict_all()
+
+        cache.evict.assert_called_once_with(
+            EvictParams(
+                num_tokens=12,
+                window_num_tokens={"swa": 8},
+                mamba_num=3,
+            )
+        )
+        self.assertEqual(res.num_tokens_evicted, 12)
+        self.assertEqual(res.mamba_num_evicted, 3)
+
+        # Under HiCache write-back, evict_all must be a no-op so it does not
+        # spawn new async D2H write-back transfers while paused.
+        cache.evict.reset_mock()
+        cache.cache_controller = MagicMock()
+        cache.tree_core = SimpleNamespace(is_write_back=True)
+        wb_res = cache.evict_all()
+        cache.evict.assert_not_called()
+        self.assertEqual(wb_res, EvictResult())
 
 
 if __name__ == "__main__":
