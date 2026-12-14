@@ -4,11 +4,36 @@ import triton
 import triton.language as tl
 
 
+def _pdl_kwargs() -> dict:
+    """SGLANG_OPT_ERGO_TRITON_PDL: launch with PDL (USE_PDL, PDL_EARLY_TRIGGER,
+    launch_pdl); empty when off."""
+    from sglang.kernels.ops.layernorm import fused_rmsnorm
+
+    return fused_rmsnorm._pdl_kwargs()
+
+
 # x * rsqrt(mean(x^2) + eps) * weight matches F.rms_norm rounding order.
 @triton.jit
 def _ergo_norm_residual_norm_kernel(
-    ro, no, bp, rp, bw, bc, rc, nw, eps: tl.constexpr, H: tl.constexpr, B: tl.constexpr
+    ro,
+    no,
+    bp,
+    rp,
+    bw,
+    bc,
+    rc,
+    nw,
+    eps: tl.constexpr,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
 ):
+    if USE_PDL:
+        # launch_pdl (SGLANG_OPT_ERGO_TRITON_PDL): every read after the wait
+        tl.extra.cuda.gdc_wait()
+        if PDL_EARLY_TRIGGER:
+            tl.extra.cuda.gdc_launch_dependents()
     row, o = tl.program_id(0).to(tl.int64) * H, tl.arange(0, B)
     m = o < H
     br = tl.load(bp + row + o, mask=m, other=0.0).to(tl.float32)
@@ -37,7 +62,9 @@ def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
     bh = triton.next_power_of_2(h)
     nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
     args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
-    _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
+    _ergo_norm_residual_norm_kernel[(nr,)](
+        *args, eps, h, bh, num_warps=nw_, **_pdl_kwargs()
+    )
     return r_out, n_in
 
 
@@ -61,7 +88,14 @@ def _ergo_moe_out_norm_residual_norm_kernel(
     eps: tl.constexpr,
     H: tl.constexpr,
     B: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    PDL_EARLY_TRIGGER: tl.constexpr = False,
 ):
+    if USE_PDL:
+        # launch_pdl (SGLANG_OPT_ERGO_TRITON_PDL): every read after the wait
+        tl.extra.cuda.gdc_wait()
+        if PDL_EARLY_TRIGGER:
+            tl.extra.cuda.gdc_launch_dependents()
     row, o = tl.program_id(0).to(tl.int64) * H, tl.arange(0, B)
     m = o < H
     sh_ = tl.load(shp + row + o, mask=m, other=0.0)
@@ -116,5 +150,7 @@ def ergo_moe_out_norm_residual_norm(
     )
     args = (r_out, n_in, shared.contiguous(), routed.contiguous())
     args += (residual.contiguous(), *w)
-    _ergo_moe_out_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
+    _ergo_moe_out_norm_residual_norm_kernel[(nr,)](
+        *args, eps, h, bh, num_warps=nw_, **_pdl_kwargs()
+    )
     return r_out, n_in
