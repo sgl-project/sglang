@@ -636,10 +636,17 @@ impl Server {
     }
 }
 
+/// Recover the public ID from a scheduler ID using the frontend's own rules.
+#[pyfunction]
+fn client_facing_request_id(rid: &str) -> String {
+    message::ids::Rid::from(rid).client_facing().to_owned()
+}
+
 /// Register all Python boundary types used by [`Server`]. External
 /// model-package modules call this before exposing their wrapper server.
 pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init_tracing();
+    m.add_function(wrap_pyfunction!(client_facing_request_id, m)?)?;
     m.add_class::<DisaggregationMode>()?;
     m.add_class::<DefaultSamplingParams>()?;
     m.add_class::<ModelConfig>()?;
