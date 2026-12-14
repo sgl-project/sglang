@@ -15,6 +15,9 @@ if is_cuda():
         "sglang.kernels.ops.sampling.top_p_renorm_multi_cta",
         "air_top_p_renorm_multi_cta",
     )
+    air_top_p_renorm_multi_cta_applies = LazyImport(
+        "sglang.kernels.ops.sampling.top_p_renorm_multi_cta", "applies"
+    )
 elif is_hip():
     from sglang.kernels.ops.sampling.renorm_triton import (
         top_k_renorm_probs_triton as top_k_renorm_prob,
@@ -40,5 +43,11 @@ else:
 
 if not is_cuda():
     air_top_p_renorm_multi_cta = None
+    air_top_p_renorm_multi_cta_applies = None
 
-__all__ = ["air_top_p_renorm_multi_cta", "top_k_renorm_prob", "top_p_renorm_prob"]
+__all__ = [
+    "air_top_p_renorm_multi_cta",
+    "air_top_p_renorm_multi_cta_applies",
+    "top_k_renorm_prob",
+    "top_p_renorm_prob",
+]

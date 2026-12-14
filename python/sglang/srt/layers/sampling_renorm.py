@@ -104,26 +104,22 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
-# FlashInfer's air_top_p::NUM_BUCKETS; top_p_renorm_probs runs AIR top-p only on
-# rows at least this long.
-_AIR_TOP_P_MIN_VOCAB = 2048
-
-
 def top_p_renorm_prob_multi_cta(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
     deterministic: Optional[bool] = None,
 ) -> torch.Tensor:
     """``top_p_renorm_prob``, bit for bit. Where it would run FlashInfer's deterministic
-    AIR top-p, the apply step runs on many CTAs per row instead of one."""
+    AIR top-p on a shape the split was measured faster on (see ``applies`` in
+    ``sglang.kernels.ops.sampling.top_p_renorm_multi_cta``), the apply step runs on many
+    CTAs per row instead of one."""
     if deterministic is None:
         deterministic = renorm_deterministic()
     if (
         deterministic
         and _FI_TOP_P_DETERMINISTIC
         and probs.is_cuda
-        and probs.dtype == torch.float32
-        and probs.shape[-1] >= _AIR_TOP_P_MIN_VOCAB
+        and _platform.air_top_p_renorm_multi_cta_applies(probs)
     ):
         return _platform.air_top_p_renorm_multi_cta(probs, top_p, deterministic=True)
     return _top_p_renorm_prob(probs, top_p, deterministic)

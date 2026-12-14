@@ -686,7 +686,7 @@ def _can_use_sparse_uno_tree_target_sampling(
 def _verify_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
-    if _is_cuda and get_spec().speculative_multi_cta_top_p:
+    if _is_cuda:
         return top_p_renorm_prob_multi_cta(probs, top_ps)
     return top_p_renorm_prob(probs, top_ps)
 
