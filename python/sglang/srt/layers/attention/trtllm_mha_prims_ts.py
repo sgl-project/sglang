@@ -1,0 +1,506 @@
+"""FlashInfer Prims-TS paged decode for trtllm_mha's fixed-length verify calls.
+
+trtllm_mha runs speculative verify through trtllm-gen's decode kernel. Prims-TS
+serves two of those call kinds (families):
+
+- target: the target's full-attention verify (``seq_len_q=L``, causal).
+- swa: the target's sliding-window layers, same shape with ``window_left``.
+With SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT the draft runner's backend (BF16
+KV) serves its own DECODER verify layers the same way, with BF16 Q/KV and the
+draft's split / tile / stage plan.
+
+Each family keeps one planned ``BatchDecodePagedTSWrapper`` per (batch,
+q_len). ``plan()`` takes only host integers (no sequence lengths), so it runs
+once per CUDA-graph batch before capture; ``run(validate=False)`` is
+capturable and reads the live lengths and page table from device metadata
+updated in place. All plans of one owner share one zeroed workspace: Prims-TS
+keeps its zero-at-rest control state at the buffer end and every plan and
+launch happens on the owner's forward stream.
+
+plan() has no split-count knob and its automatic choice (SMs / batch splits
+per request) is as slow as trtllm-gen's default on skewed lengths, so the KV
+split count is forced through ``make_decode_config`` while planning. That
+module is private FlashInfer API (0.7.7 layout, trtllm_mha_prims_ts_fi), and
+the whole prims_ts package is marked experimental; any failure disables the
+family (logged once) and the caller falls back to trtllm-gen, or raises under
+SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+# Prims-TS decode's compute capabilities.
+SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+
+
+@dataclass(frozen=True)
+class PrimsTSFamily:
+    """One kind of verify attention call served by Prims-TS."""
+
+    name: str
+    mask_type: str  # FlashInfer mask type ("causal" for target / swa)
+    window_left: int  # -1, or the sliding window (causal only)
+    num_qo_heads: int
+    num_kv_heads: int
+    head_dim: int
+    # Forced KV splits per (request, KV head); 0 keeps Prims-TS's own choice.
+    splits: int = 0
+    # Planner overrides: make_decode_config's split_kv_mode ("" keeps its choice;
+    # forced splits only) and FmhaDecodeConfig fields as (name, value) pairs
+    # (e.g. ("kv_stages", 6)), the latter with or without forced splits.
+    split_kv_mode: str = ""
+    config_fields: tuple = ()
+    # Q / KV dtypes of this family when they differ from the owner's (an SWA
+    # family on a BF16 window sub-pool next to an FP8 full pool:
+    # SGLANG_OPT_SWA_KV_CACHE_DTYPE); None keeps PrimsTSVerifyAttention's.
+    q_dtype: Optional[torch.dtype] = None
+    kv_dtype: Optional[torch.dtype] = None
+    # make_decode_config's min_loop_iters_per_split (0 keeps FlashInfer's floor of
+    # 2 KV loop iterations per split). A sliding window holds only a few KV tiles,
+    # so forced splits of an SWA family need 1 to take effect.
+    min_loop_iters: int = 0
+
+    def fields_for(self, batch_size: int, q_len: int = 0) -> tuple:
+        return self.config_fields
+
+    def splits_for(self, batch_size: int, q_len: int = 0) -> int:
+        return self.splits
+
+    def per_batch(self) -> bool:
+        """Whether the plan (and its scratch) depends on the batch beyond its size."""
+        return False
+
+
+@contextlib.contextmanager
+def forced_kv_splits(
+    splits: int,
+    split_kv_mode: str = "",
+    config_fields: tuple = (),
+    min_loop_iters: int = 0,
+):
+    """Make Prims-TS decode planning use ``splits`` KV splits per (request,
+    KV head): wrap the private make_decode_config the planner calls and drop
+    its memoized launch specs on entry and exit. ``split_kv_mode`` is forced with
+    ``splits``; ``config_fields`` (FmhaDecodeConfig (name, value) pairs) with or
+    without them. ``min_loop_iters`` (> 0) lowers the per-split KV loop floor
+    (forced splits only)."""
+    if splits <= 0 and not config_fields:
+        yield
+        return
+    from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
+
+    # The planner imports make_decode_config lazily from kernel.selection and
+    # memoizes resolve_decode_launch_spec (functools.cache).
+    selection = pts_fi.module("selection")
+    launch_spec = pts_fi.module("launch").resolve_decode_launch_spec
+    original = selection.make_decode_config
+    fields = dict(config_fields)
+
+    def make_decode_config(*args, **kwargs):
+        if splits > 0:
+            kwargs["splits_kv"] = splits
+            kwargs["max_splits_kv"] = splits
+            if min_loop_iters > 0:
+                kwargs["min_loop_iters_per_split"] = min_loop_iters
+            if split_kv_mode:
+                kwargs["split_kv_mode"] = split_kv_mode
+        if fields:
+            # A later config source overrides an earlier one field by field.
+            kwargs["args"] = (kwargs.get("args"), fields)
+        return original(*args, **kwargs)
+
+    launch_spec.cache_clear()
+    selection.make_decode_config = make_decode_config
+    try:
+        yield
+    finally:
+        selection.make_decode_config = original
+        launch_spec.cache_clear()
+
+
+class PrimsTSVerifyAttention:
+    """Planned Prims-TS wrappers for one attention backend instance.
+
+    ``prepare`` plans every family for a (batch, q_len) outside graph capture;
+    ``run`` launches one family's call or returns None, in which case the
+    caller runs its trtllm-gen path. A family that fails to plan or to
+    validate is disabled for the rest of the process.
+    """
+
+    def __init__(
+        self,
+        families: list[PrimsTSFamily],
+        *,
+        device: torch.device,
+        page_size: int,
+        max_kv_len: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+        strict: bool = False,
+    ) -> None:
+        from flashinfer.attention import prims_ts
+
+        self._prims_ts = prims_ts
+        self.families: dict[str, PrimsTSFamily] = {f.name: f for f in families}
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: a family that would fall back to
+        # trtllm-gen (plan / run failure, an uncovered call, a graph captured
+        # without a plan) raises instead.
+        self.strict = strict
+        self.device = torch.device(device)
+        self.page_size = page_size
+        self.max_kv_len = max_kv_len
+        self.q_dtype = q_dtype
+        self.kv_dtype = kv_dtype
+        self.out_dtype = out_dtype
+        self._wrappers: dict[tuple[str, int, int], object] = {}
+        self._workspace: Optional[torch.Tensor] = None
+        self._workspace_bound = False
+        self._validated: set[str] = set()
+        self._logged: set = set()
+
+    # ------------------------------------------------------------------ state
+    def active(self, family: str) -> bool:
+        return family in self.families
+
+    def _dtypes(self, fam: PrimsTSFamily) -> tuple[torch.dtype, torch.dtype]:
+        """(q dtype, kv dtype) of ``fam``'s calls."""
+        return (fam.q_dtype or self.q_dtype, fam.kv_dtype or self.kv_dtype)
+
+    def _fallback(self, family: str, reason: str) -> None:
+        if self.strict:
+            raise RuntimeError(
+                f"Prims-TS {family} verify attention would fall back to trtllm-gen "
+                f"(SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT): {reason}"
+            )
+
+    def disable(self, family: str, reason: str) -> None:
+        self._fallback(family, reason)
+        if self.families.pop(family, None) is not None:
+            logger.warning(
+                "Prims-TS %s verify attention disabled, falling back to trtllm-gen: %s",
+                family,
+                reason,
+            )
+
+    def _retry_plan(self, family: str, error: Exception) -> bool:
+        """Whether a failed plan of ``family`` should be retried with a reduced
+        request (False: the caller disables the family)."""
+        return False
+
+    def _log_once(self, key, msg: str, *args) -> None:
+        if key not in self._logged:
+            self._logged.add(key)
+            logger.info(msg, *args)
+
+    def _forced(self, fam: PrimsTSFamily, batch_size: int, q_len: int = 0):
+        return forced_kv_splits(
+            fam.splits_for(batch_size, q_len),
+            fam.split_kv_mode,
+            fam.fields_for(batch_size, q_len),
+            fam.min_loop_iters,
+        )
+
+    def _plan_note(self, wrapper, fam: PrimsTSFamily) -> str:
+        """Extra text for a family's first plan line."""
+        return ""
+
+    # -------------------------------------------------------------- workspace
+    def _workspace_size(self, fam: PrimsTSFamily, batch_size: int, q_len: int) -> int:
+        q_dtype, kv_dtype = self._dtypes(fam)
+        return int(
+            self._prims_ts.get_prims_ts_batch_decode_workspace_size(
+                batch_size,
+                fam.num_qo_heads,
+                fam.num_kv_heads,
+                fam.head_dim,
+                self.page_size,
+                self.max_kv_len,
+                seq_len_q=q_len,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+                out_dtype=self.out_dtype,
+                mask_type=fam.mask_type,
+                window_left=fam.window_left,
+                device=self.device,
+            )
+        )
+
+    def reserve_workspace(self, max_batch_size: int, q_len: int) -> None:
+        """Size the shared workspace for every family at batch sizes up to
+        ``max_batch_size`` (before any plan binds it)."""
+        if self._workspace_bound or max_batch_size < 1 or q_len < 1:
+            return
+        sizes = [0]
+        for name, fam in list(self.families.items()):
+            if not self._family_fits(fam, q_len):
+                continue
+            # Scratch grows with batch * splits; a per-batch plan can peak below
+            # the largest batch.
+            batches = (
+                range(1, max_batch_size + 1) if fam.per_batch() else (max_batch_size,)
+            )
+            for attempt in range(3):
+                try:
+                    for bs in batches:
+                        with self._forced(fam, bs, q_len):
+                            sizes.append(self._workspace_size(fam, bs, q_len))
+                    break
+                except Exception as e:  # noqa: BLE001 - experimental API
+                    if attempt < 2 and self._retry_plan(name, e):
+                        fam = self.families[name]
+                        continue
+                    self.disable(name, f"workspace sizing failed: {e!r}")
+                    break
+        workspace = self._ensure_workspace(max(sizes))
+        if workspace is not None:
+            self._log_once(
+                ("reserve", max_batch_size, q_len),
+                "Prims-TS verify attention: %d B shared workspace for batch <= %d, "
+                "q_len %d.",
+                workspace.numel(),
+                max_batch_size,
+                q_len,
+            )
+
+    def _ensure_workspace(self, nbytes: int) -> Optional[torch.Tensor]:
+        """The shared workspace if it holds ``nbytes``, growing it while no
+        plan is bound yet; None means "use a private workspace"."""
+        if nbytes <= 0:
+            return self._workspace
+        if self._workspace is not None and self._workspace.numel() >= nbytes:
+            return self._workspace
+        if self._workspace_bound:
+            return None
+        # Some slack keeps a smaller later plan from needing its own buffer.
+        nbytes = (nbytes * 9 // 8 + 4095) // 4096 * 4096
+        self._workspace = torch.zeros(nbytes, dtype=torch.uint8, device=self.device)
+        return self._workspace
+
+    # ------------------------------------------------------------------- plan
+    def _family_fits(self, fam: PrimsTSFamily, q_len: int) -> bool:
+        # Causal decode needs every request's KV to cover its queries, which
+        # verify guarantees (the new tokens are already in the cache).
+        return q_len >= 1 and (fam.window_left < 0 or fam.mask_type == "causal")
+
+    def prepare(self, batch_size: int, q_len: int) -> None:
+        """Plan every family for (batch_size, q_len); call outside capture."""
+        # Before the first plan binds the shared workspace, size it for every
+        # family at this batch (CUDA graphs are planned largest batch first,
+        # and init_cuda_graph_state has already reserved for them), so a family
+        # planned later in an eager-only run still fits in it.
+        self.reserve_workspace(batch_size, q_len)
+        for name in list(self.families):
+            self._plan(name, batch_size, q_len)
+
+    def _plan(self, name: str, batch_size: int, q_len: int):
+        key = (name, batch_size, q_len)
+        wrapper = self._wrappers.get(key)
+        if wrapper is not None:
+            return wrapper
+        fam = self.families.get(name)
+        if fam is None or not self._family_fits(fam, q_len):
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            self._fallback(
+                name, f"no plan for batch {batch_size}, q_len {q_len} in graph capture"
+            )
+            if ("capture", key) not in self._logged:
+                self._logged.add(("capture", key))
+                logger.warning(
+                    "Prims-TS %s verify attention has no plan for batch %d, q_len %d "
+                    "during graph capture; this graph uses trtllm-gen.",
+                    name,
+                    batch_size,
+                    q_len,
+                )
+            return None
+        splits = fam.splits_for(batch_size, q_len)
+        q_dtype, kv_dtype = self._dtypes(fam)
+        t0 = time.perf_counter()
+        try:
+            wrapper = self._prims_ts.BatchDecodePagedTSWrapper("HND")
+            with self._forced(fam, batch_size, q_len):
+                workspace = self._ensure_workspace(
+                    self._workspace_size(fam, batch_size, q_len)
+                )
+                wrapper.plan(
+                    self.device,
+                    batch_size,
+                    fam.num_qo_heads,
+                    fam.num_kv_heads,
+                    fam.head_dim,
+                    self.page_size,
+                    self.max_kv_len,
+                    max_q_len=q_len,
+                    q_dtype=q_dtype,
+                    kv_dtype=kv_dtype,
+                    out_dtype=self.out_dtype,
+                    mask_type=fam.mask_type,
+                    window_left=fam.window_left,
+                    workspace_buffer=workspace,
+                )
+            if workspace is not None:
+                self._workspace_bound = True
+        except Exception as e:  # noqa: BLE001 - experimental API
+            if self._retry_plan(name, e):
+                return self._plan(name, batch_size, q_len)
+            self.disable(name, f"plan(batch={batch_size}, q_len={q_len}) failed: {e!r}")
+            return None
+        self._wrappers[key] = wrapper
+        try:
+            policy = dict(wrapper.policy)
+            policy_str = (
+                f"splits={policy.get('splits_kv')} "
+                f"{policy.get('mma_variant')} tq{policy.get('tile_size_q')} "
+                f"tkv{policy.get('tile_size_kv')} "
+                f"separate_reduce={policy.get('use_separate_reduction_kernel')}"
+            )
+        except Exception:  # noqa: BLE001 - private field
+            policy_str = "?"
+        self._log_once(
+            (
+                "plan",
+                name,
+                q_len,
+                q_dtype,
+                kv_dtype,
+                fam.fields_for(batch_size, q_len) if fam.per_batch() else None,
+            ),
+            "Prims-TS %s verify attention: q_len %d, q %s, kv %s, mask %s, "
+            "window_left %d, forced splits %s at batch %d (%s%s); first plan %.2f s, "
+            "workspace %s B.",
+            name,
+            q_len,
+            q_dtype,
+            kv_dtype,
+            fam.mask_type,
+            fam.window_left,
+            splits or "auto",
+            batch_size,
+            policy_str,
+            self._plan_note(wrapper, fam),
+            time.perf_counter() - t0,
+            "private" if workspace is None else self._workspace.numel(),
+        )
+        return wrapper
+
+    # -------------------------------------------------------------------- run
+    def _covers_rows(self, rows: int, q_rows: int) -> bool:
+        """Whether a Q of ``q_rows`` rows serves a batch * q_len of ``rows``."""
+        return q_rows == rows
+
+    def run(
+        self,
+        name: str,
+        q: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        *,
+        q_len: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        window_left: int,
+        softmax_scale,
+        output_scale,
+    ) -> Optional[torch.Tensor]:
+        """Attention output [batch * q_len, heads, head_dim], or None when
+        this call is not served (the caller then runs trtllm-gen)."""
+        fam = self.families.get(name)
+        if fam is None:
+            return None
+        batch_size = int(seq_lens.shape[0])
+        q_dtype, kv_dtype = self._dtypes(fam)
+        rows = batch_size * q_len
+        pad_rows = int(q.shape[0]) - rows
+        if (
+            q.dtype != q_dtype
+            or kv_cache[0].dtype != kv_dtype
+            or (num_qo_heads, num_kv_heads, head_dim)
+            != (fam.num_qo_heads, fam.num_kv_heads, fam.head_dim)
+            or window_left != fam.window_left
+            or not self._covers_rows(rows, int(q.shape[0]))
+            or not isinstance(softmax_scale, (int, float))
+            or not isinstance(output_scale, (int, float))
+            or seq_lens.dtype != torch.int32
+            or page_table.dtype != torch.int32
+        ):
+            self._fallback(
+                name,
+                f"uncovered call (q {q.dtype}, kv {kv_cache[0].dtype}, family q "
+                f"{q_dtype} / kv {kv_dtype}, window_left {window_left}; q rows "
+                f"{int(q.shape[0])} vs batch {batch_size} x q_len {q_len}, "
+                f"seq_lens {seq_lens.dtype}, page_table {page_table.dtype}, scales "
+                f"{type(softmax_scale).__name__}/{type(output_scale).__name__})",
+            )
+            self._log_once(
+                ("skip", name, q.dtype, kv_cache[0].dtype, window_left, num_qo_heads),
+                "Prims-TS %s verify attention skips a call it does not cover "
+                "(q %s %s, kv %s, window_left %d, heads %d/%d, dim %d); trtllm-gen "
+                "runs it.",
+                name,
+                q.dtype,
+                tuple(q.shape),
+                kv_cache[0].dtype,
+                window_left,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+            )
+            return None
+        wrapper = self._plan(name, batch_size, q_len)
+        if wrapper is None:
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Validate the first eager launch of each family once (it reads the
+        # metadata back to the host): bindings, strides and lengths.
+        validate = not capturing and name not in self._validated
+        full_out = None
+        if pad_rows:
+            full_out = self._padded_output(
+                name, q, rows, pad_rows, batch_size, q_len, num_qo_heads, head_dim
+            )
+            q = q[:rows]
+        q = q.reshape(batch_size, q_len, num_qo_heads, head_dim)
+        if not q.is_contiguous():
+            q = q.contiguous()
+        out = (
+            torch.empty(q.shape, dtype=self.out_dtype, device=q.device)
+            if full_out is None
+            else full_out[:rows].view(q.shape)
+        )
+        try:
+            wrapper.run(
+                q,
+                kv_cache,
+                seq_lens,
+                page_table,
+                softmax_scale=float(softmax_scale),
+                output_scale=float(output_scale),
+                out=out,
+                validate=validate,
+            )
+        except Exception as e:  # noqa: BLE001 - experimental API
+            if capturing:
+                raise
+            self.disable(name, f"run(batch={batch_size}, q_len={q_len}) failed: {e!r}")
+            return None
+        if validate:
+            self._validated.add(name)
+        if full_out is not None:
+            return full_out
+        return out.view(-1, num_qo_heads, head_dim)
+
+    def _padded_output(self, name, q, rows, pad_rows, batch_size, q_len, heads, dim):
+        raise AssertionError("padded verify rows are not covered")

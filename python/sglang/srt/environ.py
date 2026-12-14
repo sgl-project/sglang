@@ -1676,6 +1676,31 @@ class Envs:
     # ignores SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS, and FlashInfer picks only
     # sm_count // (rows * kv_heads) splits. 0 keeps FlashInfer's choice.
     SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS = EnvInt(0)
+    # Run trtllm_mha's fixed-q-len verify attention on FlashInfer's experimental
+    # Prims-TS decode (FlashInfer >= 0.7.7, SM100-family) instead of trtllm-gen (the
+    # calls it cannot serve, and any plan/validation failure, fall back to trtllm-gen).
+    # TARGET: the target's full-attention verify layers (seq_len_q=L, causal). A BF16
+    # query over an FP8 global pool is not planned (trtllm-gen's BF16Q/FP8KV
+    # generation kernels run it; logged).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET = EnvBool(False)
+    # SWA: the target's sliding-window verify layers (causal).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_SWA = EnvBool(False)
+    # Forced KV splits per (request, KV head) for the TARGET calls
+    # (Prims-TS's own choice, SMs / batch, is as slow as trtllm-gen's default on
+    # skewed lengths). 0 keeps Prims-TS's choice.
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS = EnvInt(32)
+    # Run the DSpark/DFlash draft runner's DECODER verify attention (BF16 Q/KV; the
+    # Ergo draft: sliding window 32767, causal over the 7-token block, 8 q heads /
+    # 1 KV head per TP8 rank) on Prims-TS instead of trtllm-gen, whose kernel for
+    # that call stops at 65 CTAs with an in-kernel reduction: 32 forced KV splits,
+    # 16-row Q tiles, 6 KV stages, standalone reducer. Any plan/validation failure,
+    # or a call it does not cover, falls back to trtllm-gen.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT = EnvBool(False)
+    # Any Prims-TS verify family that would fall back to trtllm-gen (a plan or run
+    # failure, an uncovered call, a CUDA graph captured without a plan, a family
+    # that cannot be served here) raises instead: gates and recipes that require
+    # the Prims-TS paths set it.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

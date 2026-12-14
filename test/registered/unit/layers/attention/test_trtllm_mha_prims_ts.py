@@ -1,0 +1,216 @@
+"""trtllm_mha's Prims-TS verify attention: family selection and plan forcing (CPU,
+FlashInfer internals faked)."""
+
+import contextlib
+import logging
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.layers.attention import trtllm_mha_backend, trtllm_mha_prims_ts
+from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as pts_fi
+from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+from sglang.srt.layers.radix_attention import AttentionType
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+envs = trtllm_mha_backend.envs
+
+
+class _Attn:
+    """A RadixAttention stand-in (isinstance is patched to accept it)."""
+
+    def __init__(self, window, attn_type=AttentionType.DECODER):
+        self.sliding_window_size = window
+        self.attn_type = attn_type
+        self.tp_q_head_num, self.tp_k_head_num = 8, 1
+        self.head_dim = self.v_head_dim = 128
+
+
+class _FakeSelection:
+    def __init__(self):
+        self.calls = []
+
+        def make_decode_config(*args, **kwargs):
+            self.calls.append(kwargs)
+            return kwargs
+
+        self.make_decode_config = make_decode_config
+
+
+class _FakeCache:
+    def __init__(self):
+        self.cleared = 0
+
+    def cache_clear(self):
+        self.cleared += 1
+
+
+def _fake_fi(selection, launch_spec, extra=None):
+    modules = {
+        "selection": selection,
+        "launch": SimpleNamespace(resolve_decode_launch_spec=launch_spec),
+    }
+    modules.update(extra or {})
+    return patch.object(pts_fi, "module", side_effect=lambda role: modules[role])
+
+
+class TestForcedKVSplits(CustomTestCase):
+    def test_forces_splits_mode_and_fields_then_restores(self):
+        selection, launch_spec = _FakeSelection(), _FakeCache()
+        original = selection.make_decode_config
+        with _fake_fi(selection, launch_spec):
+            with trtllm_mha_prims_ts.forced_kv_splits(
+                32,
+                "gmem_reduction_with_separate_kernel",
+                (("tile_size_q", 16), ("kv_stages", 6)),
+                min_loop_iters=1,
+            ):
+                selection.make_decode_config(128, args="caller")
+            self.assertIs(selection.make_decode_config, original)
+        (call,) = selection.calls
+        self.assertEqual(call["splits_kv"], 32)
+        self.assertEqual(call["max_splits_kv"], 32)
+        self.assertEqual(call["min_loop_iters_per_split"], 1)
+        self.assertEqual(call["split_kv_mode"], "gmem_reduction_with_separate_kernel")
+        self.assertEqual(call["args"], ("caller", {"tile_size_q": 16, "kv_stages": 6}))
+        self.assertEqual(launch_spec.cleared, 2)
+
+    def test_nothing_forced_is_a_no_op(self):
+        selection, launch_spec = _FakeSelection(), _FakeCache()
+        with _fake_fi(selection, launch_spec):
+            with trtllm_mha_prims_ts.forced_kv_splits(0):
+                selection.make_decode_config(128)
+        self.assertEqual(selection.calls, [{}])
+        self.assertEqual(launch_spec.cleared, 0)
+
+
+def _backend(*, draft_runner, data_type, swa_data_type=None):
+    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+    backend.is_draft_runner = draft_runner
+    backend.data_type = data_type
+    backend.swa_data_type = swa_data_type
+    backend.q_data_type = torch.bfloat16
+    backend.is_xqa_impl = False
+    backend.is_nvfp4_kvcache = False
+    backend.speculative_num_draft_tokens = 8
+    backend.decode_seq_len_splits = 1
+    backend.expand_encoder_only_verify = False
+    backend.device = "cpu"
+    backend.page_size = 64
+    backend.max_num_pages = 16
+    return backend
+
+
+@contextlib.contextmanager
+def _prims_ts_env(**flags):
+    with contextlib.ExitStack() as stack:
+        for name, value in flags.items():
+            stack.enter_context(getattr(envs, name).override(value))
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend.torch.cuda,
+                "get_device_capability",
+                return_value=(10, 7),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend.trtllm_mha_prims_ts_fi,
+                "available",
+                return_value=True,
+            )
+        )
+        stack.enter_context(patch.object(trtllm_mha_backend, "RadixAttention", _Attn))
+        made = []
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "PrimsTSVerifyAttention",
+                side_effect=lambda families, **kw: (
+                    made.append((families, kw))
+                    or SimpleNamespace(families=families, **kw)
+                ),
+            )
+        )
+        yield made
+
+
+def _runner(*modules):
+    return SimpleNamespace(model=SimpleNamespace(modules=lambda: list(modules)))
+
+
+class TestPrimsTSFamilies(CustomTestCase):
+    def test_target_runner_plans_bf16_swa_and_logs_bf16q_target(self):
+        backend = _backend(
+            draft_runner=False,
+            data_type=torch.float8_e4m3fn,
+            swa_data_type=torch.bfloat16,
+        )
+        runner = _runner(_Attn(-1), _Attn(511), _Attn(-1, AttentionType.ENCODER_ONLY))
+        with (
+            _prims_ts_env(
+                SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET=True,
+                SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=True,
+                SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT=True,
+            ) as made,
+            self.assertLogs(trtllm_mha_backend.logger, logging.INFO) as logs,
+        ):
+            prims_ts = backend._init_prims_ts(runner)
+        self.assertIsNotNone(prims_ts)
+        ((families, kwargs),) = made
+        (swa,) = families
+        self.assertEqual(
+            (swa.name, swa.window_left, swa.q_dtype, swa.kv_dtype, swa.splits),
+            ("swa", 511, torch.bfloat16, torch.bfloat16, 0),
+        )
+        self.assertTrue(kwargs["strict"])
+        self.assertTrue(
+            any(
+                "Prims-TS target family not planned: BF16-Q target verify" in line
+                for line in logs.output
+            )
+        )
+
+    def test_draft_runner_plan(self):
+        backend = _backend(draft_runner=True, data_type=torch.bfloat16)
+        with _prims_ts_env(SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT=True) as made:
+            backend._init_prims_ts(_runner(_Attn(32767)))
+        ((families, _),) = made
+        (swa,) = families
+        self.assertEqual(swa.splits, 32)
+        self.assertEqual(swa.split_kv_mode, "gmem_reduction_with_separate_kernel")
+        self.assertEqual(dict(swa.config_fields), {"tile_size_q": 16, "kv_stages": 6})
+
+    def test_draft_runner_without_draft_flag_stays_on_trtllm_gen(self):
+        backend = _backend(draft_runner=True, data_type=torch.bfloat16)
+        with _prims_ts_env(
+            SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=True,
+            SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT=True,
+        ) as made:
+            self.assertIsNone(backend._init_prims_ts(_runner(_Attn(32767))))
+        self.assertEqual(made, [])
+
+    def test_strict_refuses_an_unavailable_prims_ts(self):
+        backend = _backend(draft_runner=False, data_type=torch.float8_e4m3fn)
+        with (
+            _prims_ts_env(
+                SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=True,
+                SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT=True,
+            ),
+            patch.object(
+                trtllm_mha_backend.trtllm_mha_prims_ts_fi,
+                "available",
+                return_value=False,
+            ),
+            self.assertRaisesRegex(RuntimeError, "Prims-TS verify attention"),
+        ):
+            backend._init_prims_ts(_runner(_Attn(511)))
+
+
+if __name__ == "__main__":
+    unittest.main()

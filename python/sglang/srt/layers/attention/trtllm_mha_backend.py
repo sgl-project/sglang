@@ -41,9 +41,17 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 from sglang.srt.layers.attention.trtllm_ctx_kv_split import (
     few_q_tiles as ctx_few_q_tiles,
 )
+from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
     run_planned_groups,
+)
+from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
+    SUPPORTED_COMPUTE_CAPABILITIES as _PRIMS_TS_COMPUTE_CAPABILITIES,
+)
+from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
+    PrimsTSFamily,
+    PrimsTSVerifyAttention,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
@@ -96,6 +104,9 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 # FP8 K/V (_bf16q_fp8kv_context; requests are grouped under it, a longer request gets
 # its own group).
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
+# SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: the draft runner's Prims-TS verify plan.
+_PRIMS_TS_DRAFT_SPLITS = 32
+_PRIMS_TS_DRAFT_CONFIG_FIELDS = (("tile_size_q", 16), ("kv_stages", 6))
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -260,6 +271,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _pf_sm_count: Optional[int] = None
     _encoder_verify_kv_splits: int = 0
     _full_attn_kv_splits_exact: bool = False
+    # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
+    _prims_ts: Optional[PrimsTSVerifyAttention] = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -548,6 +561,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self._xqa_spec_dec_mask = (
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
+        self._prims_ts = self._init_prims_ts(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
         """KV cache dtype of ``layer``'s sub-pool: the window sub-pool's
@@ -635,6 +649,190 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ):
             return {"bf16q_fp8kv_transform_mode": self._bf16q_fp8kv_transform}
         return {}
+
+    def _prims_ts_kv_ok(self, kv_dtype: torch.dtype) -> bool:
+        """Whether verify layers on a ``kv_dtype`` sub-pool have a Prims-TS path:
+        FP8 E4M3, or BF16 on the target runner with a BF16 model on trtllm-gen
+        (the draft runner's BF16 pool goes through SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT)."""
+        if kv_dtype == torch.float8_e4m3fn:
+            return True
+        return (
+            kv_dtype == torch.bfloat16
+            and self.q_data_type == torch.bfloat16
+            and not self.is_xqa_impl
+            and not self.is_draft_runner
+        )
+
+    def _init_prims_ts(self, model_runner: ModelRunner):
+        """Prims-TS verify attention for the families the SGLANG_TRTLLM_MHA_PRIMS_TS_*
+        flags enable and this model has layers for; None when there are none."""
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: the draft runner's own (BF16 KV)
+        # DECODER verify layers, with the draft's split / tile / stage plan.
+        draft = (
+            envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT.get()
+            and self.is_draft_runner
+            and self.data_type == torch.bfloat16
+            and self.q_data_type == torch.bfloat16
+        )
+        wanted = {
+            "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET.get() or draft,
+            "swa": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_SWA.get() or draft,
+        }
+        if not any(wanted.values()) or not self.speculative_num_draft_tokens:
+            return None
+        swa_data_type = self.swa_data_type or self.data_type
+        reason = None
+        if self.is_xqa_impl or (
+            tuple(torch.cuda.get_device_capability(self.device))
+            not in _PRIMS_TS_COMPUTE_CAPABILITIES
+        ):
+            reason = "it needs an SM100-family GPU"
+        elif not trtllm_mha_prims_ts_fi.available():
+            reason = trtllm_mha_prims_ts_fi.describe()
+        elif draft:
+            pass  # BF16 Q/KV (checked above)
+        elif self.is_nvfp4_kvcache or not any(
+            self._prims_ts_kv_ok(dtype) for dtype in (self.data_type, swa_data_type)
+        ):
+            reason = "it needs an FP8 (e4m3) or BF16 KV cache (BF16 model)"
+        elif self.decode_seq_len_splits != 1:
+            reason = "SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS is above 1"
+        elif envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None:
+            reason = "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR is set"
+        elif self.expand_encoder_only_verify:
+            # Prims-TS handles only DECODER layers and has not been validated next
+            # to the expanded ENCODER_ONLY verify metadata.
+            reason = "the ENCODER_ONLY verify rows are expanded"
+        strict = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.get()
+        # STRICT guards the families a runner was asked to run: the target runner
+        # always, the draft runner only when SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT asks
+        # for its Prims-TS draft family. Without that flag the draft runner's verify is
+        # trtllm-gen by design (the TARGET / SWA flags name the target model's
+        # layers), so its "unavailable" is not a fallback and must not raise.
+        if reason is not None:
+            if strict and (
+                not self.is_draft_runner
+                or envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT.get()
+            ):
+                raise RuntimeError(
+                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: Prims-TS verify attention "
+                    f"is unavailable ({reason})."
+                )
+            logger.warning(
+                "SGLANG_TRTLLM_MHA_PRIMS_TS_* ignored (trtllm-gen verify): %s.", reason
+            )
+            return None
+
+        splits = {
+            "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS.get(),
+            "swa": 0,  # one CTA per Q tile unless a window-split table applies
+        }
+        split_kv_mode, config_fields = "", ()
+        if draft:
+            # 32 forced splits per (request, KV head), standalone reducer, 16-row Q
+            # tiles (four Q-tile CTAs per split over the 56 grouped rows), 6 KV
+            # stages (Prims-TS's default is 4).
+            splits = {"target": _PRIMS_TS_DRAFT_SPLITS, "swa": _PRIMS_TS_DRAFT_SPLITS}
+            split_kv_mode = "gmem_reduction_with_separate_kernel"
+            config_fields = _PRIMS_TS_DRAFT_CONFIG_FIELDS
+        families: dict[str, PrimsTSFamily] = {}
+        skipped: set[str] = set()  # families not planned here (logged once)
+        for module in model_runner.model.modules():
+            if not isinstance(module, RadixAttention):
+                continue
+            if module.attn_type != AttentionType.DECODER:
+                continue
+            window = module.sliding_window_size
+            name = "swa" if window >= 0 else "target"
+            if (
+                not wanted[name]
+                or name in families
+                or name in skipped
+                or module.head_dim != module.v_head_dim
+            ):
+                continue
+            # Per-family KV dtype: the global (target) family on the full pool
+            # (--kv-cache-dtype), the SWA family on the window sub-pool
+            # (SGLANG_OPT_SWA_KV_CACHE_DTYPE). The query is always the model's
+            # BF16 (SGLANG_ATTN_Q_BF16_STRICT policy).
+            if draft:
+                family = dict(q_dtype=torch.bfloat16, kv_dtype=torch.bfloat16)
+            else:
+                kv_dtype = swa_data_type if name == "swa" else self.data_type
+                if not self._prims_ts_kv_ok(kv_dtype):
+                    if strict:
+                        raise RuntimeError(
+                            "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: no Prims-TS "
+                            f"{name} verify path for a {kv_dtype} KV cache here."
+                        )
+                    logger.warning(
+                        "Prims-TS %s verify attention off: no Prims-TS path for a "
+                        "%s KV cache here (trtllm-gen verify).",
+                        name,
+                        kv_dtype,
+                    )
+                    skipped.add(name)
+                    continue
+                if self.q_data_type != kv_dtype:
+                    # BF16 Q over FP8 K/V: trtllm-gen's BF16Q/FP8KV generation
+                    # kernels (Prims-TS's TransformKv plans measured 4.4-7.3x slower
+                    # than its FP8-Q plans and trtllm-gen 1.26-1.63x, GB300 L0 12-11).
+                    logger.info(
+                        "Prims-TS %s family not planned: BF16-Q %s verify over FP8 K/V "
+                        "runs on trtllm-gen.",
+                        name,
+                        name,
+                    )
+                    skipped.add(name)
+                    continue
+                family = dict(q_dtype=self.q_data_type, kv_dtype=kv_dtype)
+            families[name] = PrimsTSFamily(
+                name=name,
+                mask_type="causal",
+                window_left=window,
+                num_qo_heads=module.tp_q_head_num,
+                num_kv_heads=module.tp_k_head_num,
+                head_dim=module.head_dim,
+                splits=max(0, splits[name]),
+                split_kv_mode=split_kv_mode,
+                config_fields=config_fields,
+                **family,
+            )
+        if not families:
+            return None
+        try:
+            prims_ts = PrimsTSVerifyAttention(
+                list(families.values()),
+                device=torch.device(self.device),
+                page_size=self.page_size,
+                max_kv_len=self.max_num_pages * self.page_size,
+                q_dtype=self.q_data_type,
+                kv_dtype=self.data_type,
+                out_dtype=self.q_data_type,
+                strict=strict,
+            )
+        except Exception as e:  # noqa: BLE001 - experimental FlashInfer API
+            if strict:
+                raise
+            logger.warning(
+                "SGLANG_TRTLLM_MHA_PRIMS_TS_* ignored (trtllm-gen verify): %r", e
+            )
+            return None
+        print_info_once(
+            (
+                "TRTLLM MHA draft verify attention on Prims-TS (BF16, "
+                f"{split_kv_mode}, {dict(config_fields)}): "
+                if draft
+                else "TRTLLM MHA verify attention on Prims-TS: "
+            )
+            + ", ".join(
+                f"{f.name} ({f.mask_type}, window_left {f.window_left}, splits "
+                f"{f.splits or 'auto'}, Q {str(f.q_dtype).replace('torch.', '')} / KV "
+                f"{str(f.kv_dtype).replace('torch.', '')})"
+                for f in families.values()
+            )
+        )
+        return prims_ts
 
     def _init_full_attn_kv_splits(self, *, v_head_dim: int) -> None:
         self._full_attn_kv_split_min_bs = max(
@@ -806,6 +1004,36 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 self.decode_uses_native_fp4
                 and forward_batch.forward_mode.is_target_verify()
             )
+        )
+
+    def _run_prims_ts_verify(
+        self,
+        q: torch.Tensor,
+        kv_cache,
+        page_table: torch.Tensor,
+        layer: RadixAttention,
+        bmm1_scale,
+        bmm2_scale,
+    ) -> Optional[torch.Tensor]:
+        """A fixed-q-len target-verify call on Prims-TS: one causal seq_len_q=L
+        call per request for the target's layers. None: run trtllm-gen instead."""
+        metadata = self.forward_metadata
+        if metadata.is_ragged_verify or layer.attn_type != AttentionType.DECODER:
+            return None
+        family = "swa" if layer.sliding_window_size >= 0 else "target"
+        return self._prims_ts.run(
+            family,
+            q,
+            kv_cache,
+            metadata.cache_seqlens_int32,
+            page_table,
+            q_len=metadata.max_seq_len_q,
+            num_qo_heads=layer.tp_q_head_num,
+            num_kv_heads=layer.tp_k_head_num,
+            head_dim=layer.head_dim,
+            window_left=layer.sliding_window_size,
+            softmax_scale=bmm1_scale,
+            output_scale=bmm2_scale,
         )
 
     def _finalize_nvfp4_output(
@@ -1137,6 +1365,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ),
                 "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
             }
+        if self._prims_ts is not None:
+            # One zeroed scratch for every per-batch plan (they run on one
+            # stream); an eager batch above max_bs plans its own. The graph
+            # width (max_num_tokens // max_bs) is this runner's verify q_len:
+            # the DSpark block size + 1 for the target.
+            self._prims_ts.reserve_workspace(max_bs, max_num_tokens // max_bs)
         self._verify_mask = self._unread_verify_mask(max_bs)
 
     def _unread_verify_mask(self, max_bs: int) -> Optional[VerifyMask]:
@@ -1538,6 +1772,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()
+            if (
+                self._prims_ts is not None
+                and forward_mode.is_target_verify()
+                and forward_batch.ragged_verify_layout is None
+            ):
+                # Plan (and on first use JIT-compile) this graph's Prims-TS
+                # calls before it is captured; a failure falls back here.
+                self._prims_ts.prepare(bs, num_tokens // bs)
             self._build_cuda_graph_metadata(
                 bs,
                 num_tokens,
@@ -1730,6 +1972,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.is_ragged_verify = True
             else:
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
+                if self._prims_ts is not None:
+                    self._prims_ts.prepare(batch_size, tokens_per_req)
                 metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(
                     torch.int32
                 )
@@ -2416,7 +2660,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
 
-        if uses_decode_kernel:
+        # Hook point: a global-layer target-verify kernel (SGLANG_OPT_BQV_VERIFY)
+        # sets ``o`` here, ahead of Prims-TS and trtllm-gen.
+        o = None
+        if (
+            o is None
+            and uses_decode_kernel
+            and self._prims_ts is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and not uses_native_fp4
+            and attention_sink is None
+        ):
+            o = self._run_prims_ts_verify(
+                q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+
+        if o is not None:
+            pass  # Prims-TS served this verify call
+        elif uses_decode_kernel:
             if (
                 forward_batch.forward_mode.is_target_verify()
                 and layer.attn_type == AttentionType.ENCODER_ONLY
