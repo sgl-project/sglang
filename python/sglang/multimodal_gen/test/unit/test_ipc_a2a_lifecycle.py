@@ -383,17 +383,13 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
     assert nvml.nvmlInit.call_count == nvml.nvmlShutdown.call_count == 4
 
 
-@pytest.mark.parametrize(
-    "alloc_error,peer_oom",
-    [
-        (torch.AcceleratorError("CUDA error: out of memory"), False),
-        (None, True),
-        (RuntimeError("illegal memory access"), False),
-    ],
-)
-def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
+@pytest.mark.parametrize("peer_oom", [False, True])
+def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(peer_oom):
     state = TpPeerPartials()
     state.copy_stream, state.cpu_group = MagicMock(), object()
+    alloc_error = (
+        None if peer_oom else torch.AcceleratorError("CUDA error: out of memory")
+    )
 
     def all_reduce(tensor, op=None, group=None):
         assert tensor.device.type == "cpu" and group is state.cpu_group
@@ -415,10 +411,6 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
         patch(f"{_TP}._open_peer", side_effect=lambda t, g, r: torch.zeros_like(t)),
         patch(f"{_TP}.torch.empty", side_effect=fake_empty) as empty_mock,
     ):
-        if type(alloc_error) is RuntimeError:
-            with pytest.raises(RuntimeError, match="illegal memory access"):
-                state.next_slot(8, torch.bfloat16)
-            return
         # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
         assert state.next_slot(8, torch.bfloat16)[2] is None
         assert state.push_oom_bytes == 32
@@ -437,11 +429,15 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
         assert state.next_slot(12, torch.bfloat16)[2] is None
         assert state.buffers[torch.bfloat16][2] is None
         assert empty_mock.call_count == reduce_mock.call_count == 3
-    empty_cache.assert_called_once()
+
+        alloc_error = RuntimeError("illegal memory access")
+        with pytest.raises(RuntimeError, match="illegal memory access"):
+            state.next_slot(2, torch.bfloat16)
+    assert empty_cache.call_count == 1 and reduce_mock.call_count == 3
 
 
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
-    dim, push_rows, shared_rows = 4, 11, 12
+    dim = 4
     state, ops = TpPeerPartials(), []
 
     class _Stream:
@@ -478,9 +474,9 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         write=lambda s, flag, seq: ops.append(("write", s.name, flag, seq)),
         wait=lambda s, flag, seq: ops.append(("wait_flag", s.name, flag, seq)),
     )
-    recv = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    recv = torch.zeros(2, 12 * dim, dtype=torch.bfloat16)
     peer = torch.zeros_like(recv)
-    mine_buf = torch.zeros(2, push_rows * dim, dtype=torch.bfloat16)
+    mine_buf = torch.zeros(2, 11 * dim, dtype=torch.bfloat16)
     state.buffers[torch.bfloat16] = (recv, peer, mine_buf)
     state.push_oom_bytes = recv.nbytes
     layer = SimpleNamespace(
