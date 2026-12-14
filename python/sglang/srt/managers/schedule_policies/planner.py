@@ -391,20 +391,21 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = self._match_for_ranking(r)
+            prefix_ids, key_limit = self._match_for_ranking(r)
             if prefix_ids and r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
+                if key_limit is not None or is_mm_page_proof_namespace(r.cache_salt):
+                    # The temporary tree compares individual tokens, but admission
+                    # can reuse only complete pages for recompute and media.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                can_follow = key_limit is None or key_limit >= threshold
+                candidates.append((r, prefix_ids[:threshold], threshold, can_follow))
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
-        for r, key_ids, threshold in candidates:
+        for r, key_ids, threshold, can_follow in candidates:
             key = RadixKey.from_req(r, key_ids)
             match_result = self._in_batch_prefix_tree.match_prefix(
                 MatchPrefixParams(key=key)
@@ -414,7 +415,9 @@ class SchedulePlanner:
                     self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
                 )
             if match_result.device_prefix_len >= threshold:
-                temporary_deprioritized.add(r.rid)
+                # A request can populate a prefix even when it cannot reuse it.
+                if can_follow:
+                    temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy value; only the keys are matched.
                 self._in_batch_prefix_tree.insert(
@@ -425,8 +428,8 @@ class SchedulePlanner:
                 )
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req) -> array:
-        """Return the probed token IDs for in-batch prefix sharing."""
+    def _match_for_ranking(self, r: Req) -> tuple[array, Optional[int]]:
+        """Return the probed token IDs and reuse limit for in-batch prefix sharing."""
         token_ids = r.origin_input_ids + r.output_ids
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
@@ -443,14 +446,14 @@ class SchedulePlanner:
             probe_external=probe,
         )
         if not self.tree_cache.probes_external_store():
-            return token_ids
+            return token_ids, key_limit
         if probe:
             r.external_hit_end = r.num_matched_prefix_tokens
         else:
             r.num_matched_prefix_tokens = max(
                 r.num_matched_prefix_tokens, r.external_hit_end
             )
-        return token_ids
+        return token_ids, key_limit
 
     def _match_head_window(
         self,

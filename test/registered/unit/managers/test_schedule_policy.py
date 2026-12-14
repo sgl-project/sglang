@@ -303,6 +303,32 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_shared_prefix_only_defers_followers_that_can_reuse_it(self):
+        """A prompt that needs logprobs from the start can lead a shared
+        prefix, but waiting for another request cannot save it any work."""
+        self.planner.tree_cache.swa_recompute_len = 5632
+        leader = _make_req("leader", "", list(range(512)), return_logprob=True)
+        follower = _make_req("follower", "", list(range(512)), return_logprob=True)
+        miss = _make_req("miss", "", [999] * 4096)
+        for page_size, limit, deferred in (
+            (1, 0, False),
+            (1, 31, False),
+            (1, 32, True),
+            (256, 0, False),
+            (256, 255, False),
+            (256, 256, True),
+        ):
+            with self.subTest(page_size=page_size, limit=limit):
+                self.planner.tree_cache.page_size = page_size
+                follower.logprob_start_len = limit
+                expected = (
+                    ["leader", "miss", "follower"]
+                    if deferred
+                    else ["leader", "follower", "miss"]
+                )
+                order = self.planner.calc_priority([leader, follower, miss])
+                self.assertEqual([req.rid for req in order], expected)
+
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
@@ -400,8 +426,8 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             ),
         )
         planner = self._planner_with_evicted_window(scoring.origin_input_ids[:-1])
-        # A shared first 32 IDs must not defer either request as a duplicate.
-        miss = _make_req("miss", "", list(range(32)) + [12345] * (6144 - 32))
+        # A shared first page must not defer either request as a duplicate.
+        miss = _make_req("miss", "", list(range(256)) + [12345] * (6144 - 256))
         longer = _make_req("longer", "", [23456] * 16384)
         order = planner.calc_priority([scoring, miss, longer])
         self.assertEqual([req.rid for req in order], ["miss", "score", "longer"])
