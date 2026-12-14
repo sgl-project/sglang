@@ -121,4 +121,14 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         capabilities=spec.CUDA_SM100_TO_SM103,
     )
 
+register_op(
+    "speculative.chain_speculative_sampling_target_only_mlu",
+    KernelBackend.TORCH,
+    frozenset({spec.CapabilityRequirement.MLU}),
+    target=(
+        "sglang.srt.hardware_backend.mlu.speculative.sampling:"
+        "chain_speculative_sampling_target_only"
+    ),
+)
+
 __all__ = []

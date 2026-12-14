@@ -1369,7 +1369,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        if (
+            use_rejection_sampling
+            and logits_output.next_token_logits.device.type == "mlu"
+        ):
+            from sglang.srt.hardware_backend.mlu.speculative.sampling import (
+                sample_draft_proposal as mlu_sample_draft_proposal,
+            )
+
+            probs, topk_p, topk_index = mlu_sample_draft_proposal(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                batch.seq_lens,
+                fused=self.use_fused_draft_sample,
+            )
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1560,6 +1574,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
             if get_spec().speculative_use_rejection_sampling:
+                if draft_logits_output.next_token_logits.device.type == "mlu":
+                    from sglang.srt.hardware_backend.mlu.speculative.sampling import (
+                        sample_draft_proposal as mlu_sample_draft_proposal,
+                    )
+
+                    return mlu_sample_draft_proposal(
+                        draft_logits_output.next_token_logits,
+                        batch.sampling_info,
+                        batch_result.new_seq_lens,
+                        fused=self.use_fused_draft_sample,
+                    )
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
