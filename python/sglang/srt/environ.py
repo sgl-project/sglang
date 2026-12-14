@@ -1360,6 +1360,9 @@ class Envs:
     # import and Triton cga_layout prerequisites hold. Set to 0 to force the
     # zero-pad mla_decode_fwd fallback (benchmarking / emergency disable).
     SGLANG_AITER_MLA_GLUON = EnvBool(True)
+    # PD decode preallocation: when the head of the queue does not fit, keep admitting the
+    # requests behind it for up to this many passes before waiting on it (0: always wait).
+    SGLANG_DECODE_PREALLOC_HOL_PASSES = EnvInt(0)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
     # "triton" (aiter.ops.triton.attention.mla.mla_decode_fwd, not sglang's
