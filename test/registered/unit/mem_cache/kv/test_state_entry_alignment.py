@@ -3,6 +3,7 @@
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.kv.decl import (
@@ -265,15 +266,23 @@ class TestStateEntryAlignment(CustomTestCase):
         granule = ADDRESS_GRANULE_BYTES
 
         def on_granule(view, base):
-            offset = view.data_ptr() - base.data_ptr()
+            # Granules count from the storage's first byte, not from address 0.
+            self.assertEqual(view.untyped_storage().data_ptr(), base.data_ptr())
+            offset = view.storage_offset() * view.element_size()
             self.assertEqual(offset % granule, 0)
             for stride in view.stride()[:2]:
                 self.assertEqual(stride * view.element_size() % granule, 0)
 
         def backing(entry_bytes, rows):
-            raw = torch.zeros(granule + rows * entry_bytes, dtype=torch.uint8)
-            base = raw[(-raw.data_ptr()) % granule :]
-            return SimpleNamespace(raw=base, extent_entries=lambda name: rows)
+            # A storage that starts 64 bytes past a granule boundary: physically
+            # aligned for every consumer, but not to the granule.
+            n = rows * entry_bytes
+            host = np.zeros(n + 2 * granule, dtype=np.uint8)
+            start = (64 - host.ctypes.data) % granule
+            raw = torch.from_numpy(host[start : start + n])
+            self.assertEqual(raw.data_ptr() % granule, 64)
+            self.assertEqual(raw.storage_offset(), 0)
+            return SimpleNamespace(raw=raw, extent_entries=lambda name: rows)
 
         for target_dtype, draft_dtype in (
             (torch.bfloat16, torch.float32),
@@ -357,7 +366,8 @@ class TestStateEntryAlignment(CustomTestCase):
                     name="ssm", shape=(4, *state), dtype=torch.float32, layer_ids=(0, 1)
                 ),
             ),
-            row_alignments=(("ssm", granule),),
+            row_alignments=(("ssm", 32),),
+            offset_alignments=(("ssm", granule),),
         )
         self.assertEqual(spec.entry_bytes() % granule, 0)
         arena = backing(spec.entry_bytes(), 3)
@@ -365,6 +375,10 @@ class TestStateEntryAlignment(CustomTestCase):
         for layer in range(2):
             on_granule(ssm[layer], arena.raw)
         self.assertEqual(ssm.stride(0) * ssm.element_size() % granule, 0)
+        # A backing whose address breaks a physical row alignment is refused.
+        misaligned = SimpleNamespace(raw=arena.raw[16:], extent_entries=lambda name: 1)
+        with self.assertRaisesRegex(ValueError, "row alignment"):
+            spec.part_views(misaligned)
 
 
 if __name__ == "__main__":
