@@ -809,12 +809,11 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared["dsa_decode_backend"] = backend
         prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
         decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
-        if (
-            not get_platform().is_hip
-            and kv_cache_dtype == "fp8_e4m3"
-            and "tilelang" in (prefill, decode)
-        ):
-            raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
+        # Note: no tilelang+FP8 HiSparse restriction here. The previous blanket
+        # rejection predated hybrid-model HiSparse; tilelang is the only DSA
+        # backend compiled for SM120, and the HiSparse swap-in path is
+        # backend-agnostic (validated on GLM-5.3-Flash in production PD setups).
+
         # The hisparse allow-list in hisparse_hook is platform- but not
         # dtype-aware, so an explicitly requested backend still has to clear the
         # shared backend/kv-cache-dtype rules before this arm returns early.

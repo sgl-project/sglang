@@ -18,7 +18,10 @@ logger = logging.getLogger(__name__)
 
 HISPARSE_CUDA_DSA_BACKENDS_BY_DTYPE = {
     "bfloat16": {"flashmla_sparse"},
-    "fp8_e4m3": {"flashmla_kv", "flashinfer_sparse_mla"},
+    # tilelang is the only DSA backend compiled for SM120 (e.g. RTX PRO 6000),
+    # so it is required for FP8 HiSparse on that platform (hybrid models such as
+    # GLM-5.3-Flash / DSv4-Flash have no compiled alternative there).
+    "fp8_e4m3": {"flashmla_kv", "flashinfer_sparse_mla", "tilelang"},
 }
 HISPARSE_ROCM_DSA_BACKENDS = {"tilelang", "triton", "aiter"}
 HISPARSE_XPU_DSA_BACKENDS_BY_DTYPE = {"bfloat16": {"intel_xpu"}}
