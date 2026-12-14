@@ -42,6 +42,7 @@ at::Tensor fp8_scaled_mm_cpu(
     at::ScalarType out_dtype,
     bool is_vnni);
 
+#ifndef SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS
 at::Tensor fused_experts_cpu(
     at::Tensor& hidden_states,
     at::Tensor& w1,
@@ -116,6 +117,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope_fused_weight(
     int64_t q_lora_rank,
     int64_t kv_lora_rank,
     int64_t qk_rope_head_dim);
+#endif
 
 at::Tensor rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps);
 
@@ -127,9 +129,9 @@ static inline at::Tensor& to_tensor(AtenTensorHandle h) {
   return *torch::aot_inductor::tensor_handle_to_tensor_pointer(h);
 }
 
-static inline std::optional<at::Tensor> to_opt_tensor(AtenTensorHandle h) {
-  if (!h) return std::nullopt;
-  return *torch::aot_inductor::tensor_handle_to_tensor_pointer(h);
+static inline std::optional<at::Tensor> to_opt_tensor(const AtenTensorHandle* h) {
+  if (!h || !*h) return std::nullopt;
+  return *torch::aot_inductor::tensor_handle_to_tensor_pointer(*h);
 }
 
 static inline std::optional<double> to_opt_double(const double* p) {
@@ -137,9 +139,9 @@ static inline std::optional<double> to_opt_double(const double* p) {
   return *p;
 }
 
-static inline std::optional<std::string> to_opt_string(const char* s) {
-  if (!s) return std::nullopt;
-  return std::string(s);
+static inline std::optional<std::string> to_opt_string(const char* const* s) {
+  if (!s || !*s) return std::nullopt;
+  return std::string(*s);
 }
 
 static inline std::optional<std::vector<int64_t>> to_opt_int64_vec(const int64_t* const* p, int64_t len) {
@@ -179,7 +181,7 @@ int aoti_torch_cpu_fp8_scaled_mm_cpu(
     AtenTensorHandle scales2,
     const int64_t* block_size,
     int64_t block_size_len,
-    AtenTensorHandle bias,
+    const AtenTensorHandle* bias,
     int32_t out_dtype,
     bool is_vnni,
     AtenTensorHandle* out) {
@@ -196,6 +198,7 @@ int aoti_torch_cpu_fp8_scaled_mm_cpu(
   });
 }
 
+#ifndef SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS
 int aoti_torch_cpu_fused_experts_cpu(
     AtenTensorHandle hidden_states,
     AtenTensorHandle w1,
@@ -204,18 +207,18 @@ int aoti_torch_cpu_fused_experts_cpu(
     AtenTensorHandle topk_ids,
     bool inplace,
     int64_t moe_comp_method,
-    AtenTensorHandle w1_scale,
-    AtenTensorHandle w2_scale,
-    AtenTensorHandle w1_zero,
-    AtenTensorHandle w2_zero,
+    const AtenTensorHandle* w1_scale,
+    const AtenTensorHandle* w2_scale,
+    const AtenTensorHandle* w1_zero,
+    const AtenTensorHandle* w2_zero,
     const int64_t* const* block_size,
     int64_t block_size_len,
-    AtenTensorHandle w1_bias,
-    AtenTensorHandle w2_bias,
+    const AtenTensorHandle* w1_bias,
+    const AtenTensorHandle* w2_bias,
     const double* alpha,
     const double* limit,
     bool is_vnni,
-    const char* activation,
+    const char* const* activation,
     AtenTensorHandle* out) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     at::Tensor res = fused_experts_cpu(
@@ -245,13 +248,13 @@ int aoti_torch_cpu_shared_expert_cpu(
     AtenTensorHandle hidden_states,
     AtenTensorHandle w1,
     AtenTensorHandle w2,
-    AtenTensorHandle fused_experts_out,
+    const AtenTensorHandle* fused_experts_out,
     const double* routed_scaling_factor,
     bool inplace,
     bool use_int8_w8a8,
     bool use_fp8_w8a16,
-    AtenTensorHandle w1_scale,
-    AtenTensorHandle w2_scale,
+    const AtenTensorHandle* w1_scale,
+    const AtenTensorHandle* w2_scale,
     const int64_t* const* block_size,
     int64_t block_size_len,
     bool is_vnni,
@@ -287,10 +290,10 @@ int aoti_torch_cpu_qkv_proj_with_rope(
     double eps,
     bool use_int8_w8a8,
     bool use_fp8_w8a16,
-    AtenTensorHandle q_a_proj_scale,
-    AtenTensorHandle q_b_proj_scale,
-    AtenTensorHandle kv_a_proj_scale,
-    AtenTensorHandle w_scale,
+    const AtenTensorHandle* q_a_proj_scale,
+    const AtenTensorHandle* q_b_proj_scale,
+    const AtenTensorHandle* kv_a_proj_scale,
+    const AtenTensorHandle* w_scale,
     bool is_vnni,
     const int64_t* const* block_size,
     int64_t block_size_len,
@@ -335,9 +338,9 @@ int aoti_torch_cpu_qkv_proj_with_rope_fused_weight(
     double eps,
     bool use_int8_w8a8,
     bool use_fp8_w8a16,
-    AtenTensorHandle qkv_a_proj_scale,
-    AtenTensorHandle q_b_proj_scale,
-    AtenTensorHandle w_scale,
+    const AtenTensorHandle* qkv_a_proj_scale,
+    const AtenTensorHandle* q_b_proj_scale,
+    const AtenTensorHandle* w_scale,
     bool is_vnni,
     const int64_t* const* block_size,
     int64_t block_size_len,
@@ -373,6 +376,7 @@ int aoti_torch_cpu_qkv_proj_with_rope_fused_weight(
     *out2 = torch::aot_inductor::new_tensor_handle(std::move(t2));
   });
 }
+#endif
 
 int aoti_torch_cpu_rmsnorm_cpu(AtenTensorHandle input, AtenTensorHandle weight, double eps, AtenTensorHandle* out) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({

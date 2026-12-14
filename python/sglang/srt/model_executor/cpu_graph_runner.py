@@ -21,6 +21,7 @@ import bisect
 import copy
 import itertools
 import logging
+import os
 import types
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Optional, Union
@@ -513,7 +514,9 @@ def set_torch_compile_config():
     register_inductor_fallback_ops()
     monkey_patch_torch_compile()
 
-    if envs.SGLANG_CPU_CPP_WRAPPER.get() or torch._inductor.config.cpp_wrapper:
+    if torch._inductor.config.cpp_wrapper or os.environ.get(
+        "TORCHINDUCTOR_CPP_WRAPPER", "0"
+    ).strip().lower() in ("1", "true"):
         from sglang.srt.model_executor.runner_utils.cpu_c_shims import (
             enable_cpu_cpp_wrapper,
         )

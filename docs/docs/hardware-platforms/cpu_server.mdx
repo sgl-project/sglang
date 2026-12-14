@@ -136,6 +136,10 @@ uv pip install .
 ```bash Command
 export SGLANG_USE_CPU_ENGINE=1
 
+# Optional: with --enable-torch-compile, enable TorchInductor's C++ wrapper
+# (SGLang automatically loads CPU AOTI C shims to avoid Python callbacks and reduce decode latency)
+# export TORCHINDUCTOR_CPP_WRAPPER=1
+
 # Set 'LD_LIBRARY_PATH' and 'LD_PRELOAD' to ensure the libs can be loaded by sglang processes
 export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
 export LD_PRELOAD=${LD_PRELOAD}:/opt/.venv/lib/libiomp5.so:${LD_LIBRARY_PATH}/libtcmalloc.so.4:${LD_LIBRARY_PATH}/libtbbmalloc.so.2

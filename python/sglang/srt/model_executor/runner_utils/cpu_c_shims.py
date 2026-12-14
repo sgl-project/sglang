@@ -16,6 +16,7 @@
 import ctypes
 import logging
 import os
+import platform
 from typing import Dict, List
 
 import torch
@@ -38,7 +39,7 @@ _CPU_C_SHIM_SPECS = (
         "int aoti_torch_cpu_fp8_scaled_mm_cpu("
         "AtenTensorHandle mat1, AtenTensorHandle mat2, AtenTensorHandle scales2, "
         "const int64_t* block_size, int64_t block_size_len, "
-        "AtenTensorHandle bias, int32_t out_dtype, bool is_vnni, "
+        "const AtenTensorHandle* bias, int32_t out_dtype, bool is_vnni, "
         "AtenTensorHandle* out)",
     ),
     (
@@ -48,21 +49,21 @@ _CPU_C_SHIM_SPECS = (
         "AtenTensorHandle hidden_states, AtenTensorHandle w1, AtenTensorHandle w2, "
         "AtenTensorHandle topk_weights, AtenTensorHandle topk_ids, "
         "bool inplace, int64_t moe_comp_method, "
-        "AtenTensorHandle w1_scale, AtenTensorHandle w2_scale, "
-        "AtenTensorHandle w1_zero, AtenTensorHandle w2_zero, "
+        "const AtenTensorHandle* w1_scale, const AtenTensorHandle* w2_scale, "
+        "const AtenTensorHandle* w1_zero, const AtenTensorHandle* w2_zero, "
         "const int64_t* const* block_size, int64_t block_size_len, "
-        "AtenTensorHandle w1_bias, AtenTensorHandle w2_bias, "
+        "const AtenTensorHandle* w1_bias, const AtenTensorHandle* w2_bias, "
         "const double* alpha, const double* limit, bool is_vnni, "
-        "const char* activation, AtenTensorHandle* out)",
+        "const char* const* activation, AtenTensorHandle* out)",
     ),
     (
         "shared_expert_cpu",
         "aoti_torch_cpu_shared_expert_cpu",
         "int aoti_torch_cpu_shared_expert_cpu("
         "AtenTensorHandle hidden_states, AtenTensorHandle w1, AtenTensorHandle w2, "
-        "AtenTensorHandle fused_experts_out, const double* routed_scaling_factor, "
+        "const AtenTensorHandle* fused_experts_out, const double* routed_scaling_factor, "
         "bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, "
-        "AtenTensorHandle w1_scale, AtenTensorHandle w2_scale, "
+        "const AtenTensorHandle* w1_scale, const AtenTensorHandle* w2_scale, "
         "const int64_t* const* block_size, int64_t block_size_len, "
         "bool is_vnni, AtenTensorHandle* out)",
     ),
@@ -75,8 +76,8 @@ _CPU_C_SHIM_SPECS = (
         "AtenTensorHandle w_kc, AtenTensorHandle q_a_layernorm_weight, "
         "AtenTensorHandle kv_a_layernorm_weight, AtenTensorHandle positions, "
         "AtenTensorHandle cos_sin_cache, double eps, bool use_int8_w8a8, bool use_fp8_w8a16, "
-        "AtenTensorHandle q_a_proj_scale, AtenTensorHandle q_b_proj_scale, "
-        "AtenTensorHandle kv_a_proj_scale, AtenTensorHandle w_scale, "
+        "const AtenTensorHandle* q_a_proj_scale, const AtenTensorHandle* q_b_proj_scale, "
+        "const AtenTensorHandle* kv_a_proj_scale, const AtenTensorHandle* w_scale, "
         "bool is_vnni, const int64_t* const* block_size, int64_t block_size_len, "
         "AtenTensorHandle* out0, AtenTensorHandle* out1, AtenTensorHandle* out2)",
     ),
@@ -89,8 +90,8 @@ _CPU_C_SHIM_SPECS = (
         "AtenTensorHandle q_a_layernorm_weight, AtenTensorHandle kv_a_layernorm_weight, "
         "AtenTensorHandle positions, AtenTensorHandle cos_sin_cache, "
         "double eps, bool use_int8_w8a8, bool use_fp8_w8a16, "
-        "AtenTensorHandle qkv_a_proj_scale, AtenTensorHandle q_b_proj_scale, "
-        "AtenTensorHandle w_scale, bool is_vnni, "
+        "const AtenTensorHandle* qkv_a_proj_scale, const AtenTensorHandle* q_b_proj_scale, "
+        "const AtenTensorHandle* w_scale, bool is_vnni, "
         "const int64_t* const* block_size, int64_t block_size_len, "
         "int64_t q_lora_rank, int64_t kv_lora_rank, int64_t qk_rope_head_dim, "
         "AtenTensorHandle* out0, AtenTensorHandle* out1, AtenTensorHandle* out2)",
@@ -118,9 +119,37 @@ _CPU_C_SHIM_SPECS = (
 )
 
 
+def _get_available_shim_specs():
+    sgl_ops = getattr(torch.ops, "sgl_kernel", None)
+    if sgl_ops is None or not any(
+        hasattr(getattr(sgl_ops, op_name, None), "default")
+        for op_name, _, _ in _CPU_C_SHIM_SPECS
+    ):
+        try:
+            import sgl_kernel  # noqa: F401
+        except Exception:
+            pass
+        sgl_ops = getattr(torch.ops, "sgl_kernel", None)
+    if sgl_ops is None:
+        return ()
+
+    available_specs = []
+    for spec in _CPU_C_SHIM_SPECS:
+        op_obj = getattr(sgl_ops, spec[0], None)
+        if op_obj is not None and hasattr(op_obj, "default"):
+            available_specs.append(spec)
+    return tuple(available_specs)
+
+
 def _get_common_ops_path() -> str:
     try:
         import sgl_kernel
+
+        common_ops_file = getattr(
+            getattr(sgl_kernel, "common_ops", None), "__file__", ""
+        )
+        if common_ops_file and os.path.isfile(common_ops_file):
+            return common_ops_file
 
         pkg_dir = os.path.dirname(sgl_kernel.__file__)
         for f in os.listdir(pkg_dir):
@@ -133,8 +162,12 @@ def _get_common_ops_path() -> str:
 
 def ensure_cpu_c_shims_loaded() -> bool:
     """Ensure CPU C shims are loaded into the global symbol table (RTLD_GLOBAL)."""
+    expected_specs = _get_available_shim_specs()
+    if not expected_specs:
+        return True
+
     handle = ctypes.CDLL(None)
-    if all(hasattr(handle, symbol) for _, symbol, _ in _CPU_C_SHIM_SPECS):
+    if all(hasattr(handle, symbol) for _, symbol, _ in expected_specs):
         return True
 
     common_ops_so = _get_common_ops_path()
@@ -146,7 +179,7 @@ def ensure_cpu_c_shims_loaded() -> bool:
             logger.warning(f"Failed to load {common_ops_so} via RTLD_GLOBAL: {e}")
 
     handle = ctypes.CDLL(None)
-    if all(hasattr(handle, symbol) for _, symbol, _ in _CPU_C_SHIM_SPECS):
+    if all(hasattr(handle, symbol) for _, symbol, _ in expected_specs):
         return True
 
     # If not yet exported (e.g. running against older prebuilt wheel), compile inline from source
@@ -170,9 +203,13 @@ def ensure_cpu_c_shims_loaded() -> bool:
         from torch.utils.cpp_extension import load_inline
 
         extra_ldflags = [common_ops_so] if common_ops_so else []
+        extra_cflags = []
+        if platform.machine().lower() in ("aarch64", "arm64"):
+            extra_cflags.append("-DSGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS")
         shim_lib_path = load_inline(
             name="sgl_cpu_aoti_shims",
             cpp_sources=shim_source,
+            extra_cflags=extra_cflags,
             extra_ldflags=extra_ldflags,
             is_python_module=False,
             verbose=False,
@@ -180,7 +217,7 @@ def ensure_cpu_c_shims_loaded() -> bool:
         ctypes.CDLL(shim_lib_path, mode=ctypes.RTLD_GLOBAL)
         handle = ctypes.CDLL(None)
         missing_symbols = [
-            symbol for _, symbol, _ in _CPU_C_SHIM_SPECS if not hasattr(handle, symbol)
+            symbol for _, symbol, _ in expected_specs if not hasattr(handle, symbol)
         ]
         if missing_symbols:
             logger.warning(
@@ -205,7 +242,7 @@ def get_cpu_custom_ops_to_c_shims() -> Dict[object, List[str]]:
     if sgl_ops is None:
         return shims
     handle = ctypes.CDLL(None)
-    for op_name, c_symbol, c_signature in _CPU_C_SHIM_SPECS:
+    for op_name, c_symbol, c_signature in _get_available_shim_specs():
         op_obj = getattr(sgl_ops, op_name, None)
         if (
             op_obj is not None
@@ -227,5 +264,5 @@ def enable_cpu_cpp_wrapper() -> None:
     logger.info(
         "TorchInductor CPU cpp_wrapper enabled (%d/%d custom op C shims registered).",
         len(shims),
-        len(_CPU_C_SHIM_SPECS),
+        len(_get_available_shim_specs()),
     )

@@ -173,7 +173,7 @@ class TestCPUGraph(CustomTestCase):
 
         with (
             _isolated_cpu_cpp_wrapper_config(),
-            patch.dict(os.environ, {"SGLANG_CPU_CPP_WRAPPER": "1"}),
+            patch.dict(os.environ, {"TORCHINDUCTOR_CPP_WRAPPER": "1"}),
         ):
             set_torch_compile_config()
             self.assertTrue(ic.cpp_wrapper)
@@ -193,6 +193,30 @@ class TestCPUGraph(CustomTestCase):
                     "sgl_kernel::silu_and_mul_cpu",
                 },
             )
+
+        with (
+            _isolated_cpu_cpp_wrapper_config(),
+            patch.dict(
+                os.environ,
+                {"TORCHINDUCTOR_CPP_WRAPPER": "TrUe"},
+            ),
+        ):
+            set_torch_compile_config()
+            self.assertTrue(ic.cpp_wrapper)
+
+        with (
+            _isolated_cpu_cpp_wrapper_config(),
+            patch.dict(os.environ, {"TORCHINDUCTOR_CPP_WRAPPER": "0"}),
+        ):
+            set_torch_compile_config()
+            self.assertFalse(ic.cpp_wrapper)
+            self.assertEqual(ic.aot_inductor.custom_ops_to_c_shims, {})
+
+        with _isolated_cpu_cpp_wrapper_config(), patch.dict(os.environ):
+            os.environ.pop("TORCHINDUCTOR_CPP_WRAPPER", None)
+            set_torch_compile_config()
+            self.assertFalse(ic.cpp_wrapper)
+            self.assertEqual(ic.aot_inductor.custom_ops_to_c_shims, {})
 
     def test_cpu_cpp_wrapper_custom_ops_accuracy(self):
         from torch._inductor.utils import run_and_get_cpp_code
@@ -302,6 +326,259 @@ class TestCPUGraph(CustomTestCase):
 
         with patch.object(cpu_c_shims.ctypes, "CDLL", return_value=SimpleNamespace()):
             self.assertEqual(cpu_c_shims.get_cpu_custom_ops_to_c_shims(), {})
+
+    def test_cpu_cpp_wrapper_optional_args_abi(self):
+        from torch._inductor.utils import run_and_get_cpp_code
+
+        from sglang.srt.layers.amx_utils import CPUQuantMethod
+        from sglang.srt.layers.quantization.fp8_utils import input_to_float8
+        from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
+        from sglang.srt.model_executor.runner_utils.cpu_c_shims import (
+            enable_cpu_cpp_wrapper,
+        )
+        from sglang.test.cpu_test_utils import convert_weight
+
+        with _isolated_cpu_cpp_wrapper_config():
+            register_fake_ops(1)
+            enable_cpu_cpp_wrapper()
+            torch.manual_seed(0)
+
+            mat1 = torch.randn(1, 512, dtype=torch.bfloat16)
+            weight, scales, _ = convert_weight(
+                torch.randn(128, 512, dtype=torch.float32),
+                [64, 128],
+                torch.bfloat16,
+            )
+            weight = torch.ops.sgl_kernel.convert_weight_packed(weight)
+            bias = torch.randn(128, dtype=torch.float32)
+
+            def fp8_scaled_mm(x, w, scale, mm_bias):
+                return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+                    x, w, scale, [64, 128], mm_bias, torch.bfloat16, True
+                )
+
+            hidden = torch.randn(2, 32, dtype=torch.bfloat16) / 10
+            experts = 4
+            width = 32
+            w1 = torch.ops.sgl_kernel.convert_weight_packed(
+                torch.randn(experts, 2 * width, 32, dtype=torch.bfloat16) / 10
+            )
+            w2 = torch.ops.sgl_kernel.convert_weight_packed(
+                torch.randn(experts, 32, width, dtype=torch.bfloat16) / 10
+            )
+            scores = torch.softmax(
+                torch.randn(2, experts, dtype=torch.bfloat16),
+                dim=-1,
+                dtype=torch.float32,
+            )
+            topk_weights, topk_ids = torch.topk(scores, 2, dim=-1)
+            topk_ids = topk_ids.to(torch.int32)
+            w1_bias = torch.randn(experts, 2 * width, dtype=torch.float32) / 10
+            w2_bias = torch.randn(experts, 32, dtype=torch.float32) / 10
+
+            def fused_experts(
+                x, packed_w1, packed_w2, route_weights, route_ids, bias1, bias2
+            ):
+                return torch.ops.sgl_kernel.fused_experts_cpu(
+                    x,
+                    packed_w1,
+                    packed_w2,
+                    route_weights,
+                    route_ids,
+                    False,
+                    int(CPUQuantMethod.UNQUANT),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    bias1,
+                    bias2,
+                    1.702,
+                    7.0,
+                    True,
+                    "silu",
+                )
+
+            shared_w1 = torch.randn(2 * width, 32, dtype=torch.bfloat16)
+            shared_w2 = torch.randn(32, width, dtype=torch.bfloat16)
+            fused_experts_out = torch.randn_like(hidden) / width
+
+            def shared_expert(x, w1_shared, w2_shared, fused_out):
+                return torch.ops.sgl_kernel.shared_expert_cpu(
+                    x,
+                    w1_shared,
+                    w2_shared,
+                    fused_out,
+                    16.0,
+                    False,
+                    False,
+                    False,
+                    None,
+                    None,
+                    None,
+                    True,
+                )
+
+            batch, hidden_size = 1, 7168
+            kv_lora_rank, qk_head_dim = 512, 192
+            qk_nope_dim, qk_rope_dim = 128, 64
+            num_heads, q_lora_rank, eps = 22, 1536, 1e-6
+            hidden_qkv = (
+                torch.randn(batch, hidden_size, dtype=torch.bfloat16) / hidden_size
+            )
+            q_a = torch.randn(q_lora_rank, hidden_size, dtype=torch.bfloat16) * 0.1
+            q_norm = torch.randn(q_lora_rank, dtype=torch.bfloat16)
+            q_b = (
+                torch.randn(num_heads * qk_head_dim, q_lora_rank, dtype=torch.bfloat16)
+                * 0.1
+            )
+            w_kc = (
+                torch.randn(num_heads, kv_lora_rank, qk_nope_dim, dtype=torch.bfloat16)
+                * 0.1
+            )
+            kv_a = (
+                torch.randn(
+                    kv_lora_rank + qk_rope_dim, hidden_size, dtype=torch.bfloat16
+                )
+                * 0.1
+            )
+            kv_norm = torch.randn(kv_lora_rank, dtype=torch.bfloat16)
+            positions = torch.randint(10, 100, (batch,), dtype=torch.int64)
+            cos_sin_cache = torch.randn(100, qk_rope_dim, dtype=torch.bfloat16)
+            w_kc_fp8, w_kc_scale = input_to_float8(w_kc)
+            q_a_fp8, q_a_scale, _ = convert_weight(q_a, [128, 128], torch.bfloat16)
+            q_b_fp8, q_b_scale, _ = convert_weight(q_b, [128, 128], torch.bfloat16)
+            kv_a_fp8, kv_a_scale, _ = convert_weight(kv_a, [128, 128], torch.bfloat16)
+            fused_qkv_a_fp8 = torch.ops.sgl_kernel.convert_weight_packed(
+                torch.cat((q_a_fp8, kv_a_fp8), dim=0)
+            )
+            q_a_fp8 = torch.ops.sgl_kernel.convert_weight_packed(q_a_fp8)
+            q_b_fp8 = torch.ops.sgl_kernel.convert_weight_packed(q_b_fp8)
+            kv_a_fp8 = torch.ops.sgl_kernel.convert_weight_packed(kv_a_fp8)
+            w_kc_fp8 = torch.ops.sgl_kernel.convert_weight_packed(w_kc_fp8)
+            fused_qkv_a_scale = torch.cat((q_a_scale, kv_a_scale), dim=0).float()
+
+            def qkv_proj_with_rope(
+                h, qa, qb, kva, wkc, qn, kvn, pos, cache, qas, qbs, kvas, ws
+            ):
+                return torch.ops.sgl_kernel.qkv_proj_with_rope(
+                    h,
+                    qa,
+                    qb,
+                    kva,
+                    wkc,
+                    qn,
+                    kvn,
+                    pos,
+                    cache,
+                    eps,
+                    False,
+                    True,
+                    qas,
+                    qbs,
+                    kvas,
+                    ws,
+                    True,
+                    [128, 128],
+                )
+
+            def qkv_proj_with_rope_fused_weight(
+                h, qkva, qb, wkc, qn, kvn, pos, cache, qkvas, qbs, ws
+            ):
+                return torch.ops.sgl_kernel.qkv_proj_with_rope_fused_weight(
+                    h,
+                    qkva,
+                    qb,
+                    wkc,
+                    qn,
+                    kvn,
+                    pos,
+                    cache,
+                    eps,
+                    False,
+                    True,
+                    qkvas,
+                    qbs,
+                    ws,
+                    True,
+                    [128, 128],
+                    q_lora_rank,
+                    kv_lora_rank,
+                    qk_rope_dim,
+                )
+
+            cases = (
+                (
+                    "aoti_torch_cpu_fp8_scaled_mm_cpu",
+                    fp8_scaled_mm,
+                    (mat1, weight, scales, bias),
+                ),
+                (
+                    "aoti_torch_cpu_fused_experts_cpu",
+                    fused_experts,
+                    (hidden, w1, w2, topk_weights, topk_ids, w1_bias, w2_bias),
+                ),
+                (
+                    "aoti_torch_cpu_shared_expert_cpu",
+                    shared_expert,
+                    (hidden, shared_w1, shared_w2, fused_experts_out),
+                ),
+                (
+                    "aoti_torch_cpu_qkv_proj_with_rope",
+                    qkv_proj_with_rope,
+                    (
+                        hidden_qkv,
+                        q_a_fp8,
+                        q_b_fp8,
+                        kv_a_fp8,
+                        w_kc_fp8,
+                        q_norm,
+                        kv_norm,
+                        positions,
+                        cos_sin_cache,
+                        q_a_scale.float(),
+                        q_b_scale.float(),
+                        kv_a_scale.float(),
+                        w_kc_scale,
+                    ),
+                ),
+                (
+                    "aoti_torch_cpu_qkv_proj_with_rope_fused_weight",
+                    qkv_proj_with_rope_fused_weight,
+                    (
+                        hidden_qkv,
+                        fused_qkv_a_fp8,
+                        q_b_fp8,
+                        w_kc_fp8,
+                        q_norm,
+                        kv_norm,
+                        positions,
+                        cos_sin_cache,
+                        fused_qkv_a_scale,
+                        q_b_scale.float(),
+                        w_kc_scale,
+                    ),
+                ),
+            )
+            for c_symbol, fn, args in cases:
+                with torch.no_grad():
+                    eager_out = fn(*(t.clone() for t in args))
+                    compiled = torch.compile(fn, backend="inductor")
+                    compiled_out, cpp_code = run_and_get_cpp_code(
+                        compiled, *(t.clone() for t in args)
+                    )
+                eager_outs = eager_out if isinstance(eager_out, tuple) else (eager_out,)
+                comp_outs = (
+                    compiled_out if isinstance(compiled_out, tuple) else (compiled_out,)
+                )
+                self.assertEqual(len(comp_outs), len(eager_outs))
+                for comp_t, eager_t in zip(comp_outs, eager_outs):
+                    self.assertTrue(
+                        torch.allclose(comp_t, eager_t, atol=2e-2, rtol=2e-2)
+                    )
+                self.assertIn(c_symbol, cpp_code)
+                self.assertNotIn("aoti_torch_call_dispatcher", cpp_code)
 
     def _resolve_cpu_graph_args(self, **overrides):
         args = ServerArgs(model_path="dummy", device="cpu", **overrides)
