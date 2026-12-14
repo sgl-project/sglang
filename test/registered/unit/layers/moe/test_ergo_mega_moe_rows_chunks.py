@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Unit test: Ergo MegaMoE in sequence-parallel extends
 (SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL).
 

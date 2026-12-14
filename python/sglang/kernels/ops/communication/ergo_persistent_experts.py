@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo-1 routed experts of a decode step as one persistent launch with the all-reduce fused in.
 
 Coverage: sm_107a, 1-8 rows, MXFP4 x MXFP8 experts (hidden 8192, intermediate 4096, 256 experts, top-8), all-reduce

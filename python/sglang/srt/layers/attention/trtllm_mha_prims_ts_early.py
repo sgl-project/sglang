@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Early PDL release of Prims-TS verify attention on stock FlashInfer 0.7.7
 (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER).
 

@@ -1,3 +1,27 @@
+/*
+ * Copyright (c) 2026 by FlashInfer team.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+//
+// Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Adapted from FlashInfer v0.7.7 (https://github.com/flashinfer-ai/flashinfer, commit
+// 7ac8e6a88583dbb9ca027ba25e1787a8305cfd08), csrc/top_p_renorm_specialized.cu. Changed
+// by NVIDIA as described below. The FlashInfer NOTICE is reproduced in
+// THIRD_PARTY_NOTICES in this directory.
+//
 // SGLANG_OPT_SPEC_VERIFY_FAST_PROBS: FlashInfer's one-launch thread-block-cluster top-p
 // renorm (flashinfer/top_p_renorm_specialized.cuh, FlashInfer #9598, shipped from 0.7.6 on)
 // launched from SGLang, so compute capability 10.7 (VR) is served without patching
@@ -6,8 +30,8 @@
 // 64-bit fixed-point sums do not depend on a summation order, so deterministic callers can
 // take it too.
 //
-// The launch is the header's (topp::dispatch over kLaunchConfigs) with the VR plan of the
-// Ergo FlashInfer patch 0003 (docker/ergo/flashinfer/fi-0.7.7 at d5ae24a17c): on 10.7, rows
+// The launch is the header's (topp::dispatch over kLaunchConfigs) with a VR launch plan
+// (measured with FlashInfer 0.7.7): on 10.7, rows
 // of more than 20 long (> 200000) rows run as 16-CTA clusters of 256 threads (config 5),
 // 10-31% under configs 7/8 at 40..240 x 262144. Every configuration writes the same output.
 

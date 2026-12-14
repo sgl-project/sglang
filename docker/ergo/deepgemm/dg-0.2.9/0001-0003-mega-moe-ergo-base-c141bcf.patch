@@ -1830,7 +1830,7 @@ Date: Sat, 5 Dec 2026 09:04:35 -0500
 Subject: [PATCH 5/8] 0003 mailbox dispatch v2: one pusher warp per (token,
  destination) pair, builders on warp 1, single poller per SM
 
-The round-3 Rhea smoke (job 232769, R 64) timed the v1 push at 8.3 us (one warp storing a token
+A VR smoke (R 64) timed the v1 push at 8.3 us (one warp storing a token
 to up to 8 ranks, then 8 releases): slower than the protocol it replaces. Spread the push over
 num_tokens x ranks SMs (warp 0 of SM p fills slot (p / ranks, p % ranks) and releases it), so
 each warp stores at most one 8.5 KB slot. The post-norm partial [t][k] is zeroed by the pair
@@ -2032,7 +2032,7 @@ Date: Sat, 5 Dec 2026 09:14:45 -0500
 Subject: [PATCH 6/8] 0003 mailbox dispatch v3: routes as epoch-tagged words
  (no fence), rows behind a per-slot release, tagged readiness
 
-Round-3 Rhea q1 of v2 (job 232778): k19 - k3 = -2.1/-2.0/-1.7 us/layer at 1/8/16 rows/rank, and the
+A VR L0 run of v2: k19 - k3 = -2.1/-2.0/-1.7 us/layer at 1/8/16 rows/rank, and the
 push (row stores + st.release.sys) still takes 6.6-7.0 us before any destination can count. The
 expert counts gate the scheduler, and the weight stream starts from them.
 
@@ -2424,7 +2424,7 @@ Date: Sat, 5 Dec 2026 09:20:40 -0500
 Subject: [PATCH 7/8] 0003 mailbox dispatch v4: pushers and builders on the
  highest SMs
 
-Round-3 Rhea q1 of v3 (job 232811): k19 - k3 = -3.36/-2.85/-3.79 us/layer at 1/8/16 rows/rank
+A VR L0 run of v3: k19 - k3 = -3.36/-2.85/-3.79 us/layer at 1/8/16 rows/rank
 (weighted -3.05). The pushers (SMs 0..127) hold their SM's dispatch warps in the row release for
 ~7 us, and the pull hands its first (token, expert) rows to the lowest SMs' warps, so the pull
 ended at ~10 us. Pair p now runs on SM kNumSMs - 1 - p and builder s on warp 1 of

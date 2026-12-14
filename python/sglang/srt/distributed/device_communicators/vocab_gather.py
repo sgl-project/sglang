@@ -329,7 +329,7 @@ class NVLinkVocabGather(VocabGather):
 
 # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: the column gather moves chunks of 4 x 32
 # 16-byte vectors (one warp's unrolled loads), so the shard's row must be whole
-# chunks; 128 CTAs (Rhea L0: 64-212 CTAs and unroll 2-8 within noise).
+# chunks; 128 CTAs (VR L0: 64-212 CTAs and unroll 2-8 within noise).
 _COLS_UNROLL = 4
 _COLS_CHUNK_BYTES = _COLS_UNROLL * 32 * 16
 _COLS_BLOCKS = 128

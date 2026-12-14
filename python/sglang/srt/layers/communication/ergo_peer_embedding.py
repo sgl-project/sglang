@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo extend embedding without the fp32 all-reduce (SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2).
 
 `VocabParallelEmbedding` looks every token up in this rank's vocab shard (zero rows for

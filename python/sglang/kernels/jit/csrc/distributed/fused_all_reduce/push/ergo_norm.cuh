@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // Fused all-reduce + Ergo's TP boundary norms (SGLANG_OPT_ERGO_AR_NORM_FUSION): the attention boundary
 // (`ergo_norm_residual_norm` of `allreduce(partial)`) and the MoE boundary (`ergo_moe_out_norm_residual_norm` of
 // `allreduce(shared)`, `allreduce(routed)`, one AR row per token holding both). The push is multicast when the plane

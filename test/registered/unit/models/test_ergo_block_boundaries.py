@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo block-boundary fusions (models/ergo.py): knob defaults and the fused
 Triton boundary against the unfused kernels it replaces. The kernel checks run on
 CUDA, or on CPU under TRITON_INTERPRET=1."""

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """BF16 attention query in trtllm_mha (InferenceX Ergo precision policy).
 
 - SGLANG_ATTN_Q_BF16_STRICT: _check_attn_q refuses a non-model-dtype (FP8) query and

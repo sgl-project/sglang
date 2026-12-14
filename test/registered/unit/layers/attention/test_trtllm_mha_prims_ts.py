@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """trtllm_mha's Prims-TS verify attention: family selection and plan forcing (CPU,
 FlashInfer internals faked)."""
 

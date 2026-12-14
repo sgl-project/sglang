@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2026 by FlashInfer team.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+// AIR Top-P Renorm: radix-based top-p threshold finding + renormalization.
+// Core algorithm from TensorRT-LLM's AIR Top-P (samplingAirTopPKernels.cu),
+// adapted as a standalone header with no TRT-LLM dependencies.
+//
+// Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Adapted from FlashInfer v0.7.7 (https://github.com/flashinfer-ai/flashinfer, commit
+// 7ac8e6a88583dbb9ca027ba25e1787a8305cfd08), include/flashinfer/air_top_p.cuh
+// (AirTopPRenormProb up to its apply kernel). Changed by NVIDIA as described below. The
+// FlashInfer NOTICE is reproduced in THIRD_PARTY_NOTICES in this directory.
+//
 // SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY: FlashInfer's AIR top-p renorm with its last
 // kernel split over many CTAs, bit-identical to flashinfer.sampling.top_p_renorm_probs.
 //

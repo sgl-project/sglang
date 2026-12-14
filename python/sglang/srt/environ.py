@@ -1771,7 +1771,7 @@ class Envs:
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
     # otherwise --kv-cache-dtype for both sub-pools.
     SGLANG_OPT_SWA_KV_CACHE_DTYPE = EnvStr("")
-    # InferenceX Ergo precision policy (docs/MODELS.md ae803c9): the attention query is
+    # InferenceX Ergo precision policy: the attention query is
     # BF16 only, in decode, verify and prefill/extend, whatever the KV dtype (FP8 E4M3
     # global K/V stays allowed, the sliding window stays BF16). trtllm_mha hands every
     # attention kernel a BF16 Q next to FP8 or BF16 K/V. STRICT (default on): raise if
@@ -2073,13 +2073,13 @@ class Envs:
     # patches 0002 / 0003), an OR of: 1 combine in 8 chunks per token with every
     # top-k slot loaded at once (bitwise the same output), 2 last-arriver grid syncs
     # for the combine-ready and output-ready signals, 4 PDL trigger at the combine's
-    # start, 16 mailbox dispatch (0003 v5, DeepGEMM c141bcf: launches of at most 16
+    # start, 16 mailbox dispatch (0003 v5: launches of at most 16
     # rows per rank push their routes and rows into the peers' mailboxes; every
     # rank must launch the same row count, as the Ergo path does). Applies to
     # launches of at most SMALL_M_MAX_ROWS rows per rank; 0 (default) changes
     # nothing. Sets DeepGEMM's DG_MEGA_MOE_SMALL_M / DG_MEGA_MOE_SMALL_M_MAX_TOKENS;
     # a package without 0002 ignores them (warning), one without 0003 rejects 16.
-    # Served: 19 = 16 + 3. Rhea L0, EP8: 3 vs 0 is -3.6 us per MoE layer at 8
+    # Served: 19 = 16 + 3. VR L0, EP8: 3 vs 0 is -3.6 us per MoE layer at 8
     # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank (dg-0.2.9 README).
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
     SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
@@ -2194,13 +2194,13 @@ class Envs:
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
-    # FP32 accumulation for chip-to-chip sum reductions (MODELS.md M:182; code
-    # version vj; distributed/reduction_policy.py). STRICT (default on): a BF16/
+    # FP32 accumulation for chip-to-chip sum reductions
+    # (distributed/reduction_policy.py). STRICT (default on): a BF16/
     # FP16 sum handed to NCCL (pynccl or torch.distributed) either runs NVLS
     # (NCCL_NVLS_ENABLE=1 and NCCL_ALGO selecting nvls alone for that function,
     # multimem.ld_reduce .acc::f32) or, with _UPCAST (default on), reduces an FP32
     # copy; else it raises. NCCL ring/tree sum BF16 per hop (__hadd2). 0 restores
-    # the pre-vj behaviour (non-compliant, logged once per path). Every process
+    # the earlier behaviour (non-compliant, logged once per path). Every process
     # logs "reduction policy: ..." at start-up. _TRACE counts every reduction per
     # path / dtype / size and logs the table every 30 s.
     SGLANG_REDUCTION_FP32_STRICT = EnvBool(True)
@@ -2209,10 +2209,10 @@ class Envs:
     # Under STRICT: a BF16/FP16 all-reduce above the custom AR v2 cap runs custom
     # AR v2 chunk by chunk (FP32 accumulation) instead of reaching NCCL.
     SGLANG_REDUCTION_CHUNKED_CUSTOM_AR = EnvBool(True)
-    # Code version vj-vr: the chunked custom AR also inside CUDA-graph capture
+    # The chunked custom AR also inside CUDA-graph capture
     # on groups whose custom AR v2 stages graph inputs through its pull buffer
-    # (multi-node, e.g. VR TP8 verify steps above 1024 rows); off = vj (FP32
-    # copy through NCCL inside graphs).
+    # (multi-node, e.g. VR TP8 verify steps above 1024 rows); off = the FP32
+    # copy through NCCL inside graphs.
     SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH = EnvBool(True)
     # Ergo block boundaries (models/ergo.py), all off by default.
     # MoE layers: the shared-expert output norm plus the routed sum and the post-FFN
@@ -2417,17 +2417,17 @@ class Envs:
     # [rows, 32768] a rank, 1 MB a row) of up to this many rows take a column-placed multicast gather instead of
     # the NCCL ring: every rank multimem-stores its shard into its columns of a symmetric [rows, world * w]
     # output (vocab_gather_cols.cuh), so no [world, rows, w] -> [rows, world * w] transpose copy follows. The ring
-    # plus that copy cost 158 / 281 us a target step at 80 / 128 rows (Rhea 228348 nsys). 0 = off; set it to the
+    # plus that copy cost 158 / 281 us a target step at 80 / 128 rows (VR, nsys). 0 = off; set it to the
     # largest verify row count (max running requests x verify rows; the symmetric output is rows x 1 MB on Ergo).
     # Same values as the ring (a copy); the output is collective and allocated before graph capture.
-    # Rhea L0 (job 232513, 2 nodes x 4 GPUs, CUDA graph, max over ranks, bitwise equal to NCCL): ring + copy
+    # VR L0 (2 nodes x 4 GPUs, CUDA graph, max over ranks, bitwise equal to NCCL): ring + copy
     # 145 / 178 / 205 / 302 us at 64 / 80 / 96 / 128 rows, this gather 96 / 115 / 135 / 171 (in place 86 / 109 /
     # 117 / 148).
     SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS = EnvInt(0)
     # With _COLS: calls captured into a CUDA graph (the verify / decode graphs) return the symmetric output in
     # place; eager calls (extend, prefill) still copy. A graph's outputs live only until its next replay, and the next
-    # write to this output is the next target forward's gather (stream-ordered after this step's readers). Rhea L0
-    # (job 232513, 8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
+    # write to this output is the next target forward's gather (stream-ordered after this step's readers). VR L0
+    # (8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
     SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(

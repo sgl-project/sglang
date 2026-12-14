@@ -1,6 +1,8 @@
-"""FP32-accumulation policy for chip-to-chip sum reductions (code version vj).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+"""FP32-accumulation policy for chip-to-chip sum reductions.
 
-InferenceX Ergo precision policy (docs/MODELS.md M:182): chip-to-chip
+InferenceX Ergo precision policy: chip-to-chip
 reductions (all-reduce, reduce-scatter, MoE EP combine) take BF16 input and
 accumulate in FP32. SGLang's own reduction kernels do (custom all-reduce v2,
 the push all-reduce + RMSNorm, the persistent-experts Lamport all-reduce, the
@@ -22,7 +24,7 @@ sum handed to NCCL, through pynccl or torch.distributed:
   is rounded once to the input dtype.
 * otherwise: ``ReductionPolicyError``.
 
-``SGLANG_REDUCTION_FP32_STRICT=0`` restores the pre-vj behaviour (BF16 handed to
+``SGLANG_REDUCTION_FP32_STRICT=0`` restores the earlier behaviour (BF16 handed to
 NCCL ring/tree; NON-COMPLIANT, logged once per path).
 
 ``SGLANG_REDUCTION_CHUNKED_CUSTOM_AR`` (default on, under STRICT): a BF16/FP16
@@ -30,7 +32,7 @@ all-reduce above the custom all-reduce v2 cap runs custom AR v2 chunk by chunk
 (GroupCoordinator.all_reduce) instead of reaching NCCL at all; measured on GB300
 TP4 faster than the NCCL ring up to ~4K rows x 8192 and within 1.1-1.35x above.
 
-``SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH`` (default on, code version vj-vr):
+``SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH`` (default on):
 the same inside CUDA-graph capture on groups whose custom AR v2 stages graph
 inputs through its pull buffer (multi-node, e.g. VR TP8 over two trays), so VR
 verify steps above 1024 rows (MRR 160 at block 6) stay on custom AR v2 instead
@@ -103,14 +105,14 @@ def trace_enabled() -> bool:
 def chunked_custom_ar_enabled() -> bool:
     """All-reduces above the custom all-reduce cap run custom AR v2 chunk by
     chunk (FP32 accumulation) instead of NCCL. Under STRICT only, so STRICT=0
-    keeps the pre-vj NCCL path for A/B controls."""
+    keeps the earlier NCCL path for A/B controls."""
     return _flags()[0] and _flags()[3]
 
 
 def chunked_custom_ar_graph_enabled() -> bool:
     """The chunked custom AR also inside CUDA-graph capture, on groups whose
-    custom AR v2 stages graph inputs through its pull buffer (multi-node). Code
-    version vj-vr; off restores vj (FP32 copy through NCCL inside graphs)."""
+    custom AR v2 stages graph inputs through its pull buffer (multi-node).
+    Off restores the FP32 copy through NCCL inside graphs."""
     return chunked_custom_ar_enabled() and _flags()[4]
 
 

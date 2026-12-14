@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """SGLANG_OPT_SPEC_VERIFY_FAST_PROBS: FlashInfer's one-launch cluster top-p renorm of fp32
 [rows, vocab] probs, launched from SGLang (csrc/top_p_renorm_cluster.cu) on compute
 capability 10.3 and 10.7 with the VR launch plan.

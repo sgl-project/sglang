@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Token rows to FlashInfer Prims-TS routed-MoE inputs (all-reduce EP), and the
 per-expert RMSNorm finalization of its expert-grouped (permuted) output rows.
 

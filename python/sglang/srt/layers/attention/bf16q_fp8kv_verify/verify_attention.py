@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Modifications copyright NVIDIA CORPORATION (bqv / code vs), 2026
+# SPDX-FileCopyrightText: Modifications copyright NVIDIA CORPORATION, 2026
 #
 # Derived from vLLM (https://github.com/vllm-project/vllm), main @ 5d8fb5b037,
 # vllm/models/ergo/nvidia/specialized_decode/global_attention.py (PRs #72980 and #73069),
 # licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
-# Modified by bqv (code vs, 12-12): separate K and V caches with 64-token pages (two TMA boxes per
+# NVIDIA modifications: separate K and V caches with 64-token pages (two TMA boxes per
 # 128-key tile, 4-D tensor maps over [pages, slot, kv head, dim] with any strides), GQA groups of 8
 # q heads per KV head with up to 2 KV heads per rank (each (request, KV head) is a work item), FP32
 # split partials (was FP16), sm_107 enablement; V2 flat token-balanced split with an in-kernel
 # schedule; V5 k_only variant (P E4M3 x V E4M3, kind::f8f6f4, FP32 accumulation), per-row merge
 # kernel, zeroed padding Q lanes. Q stays BF16 end to end; no FP8/FP16 copy of Q.
 # SGLang release copy: the k_only variant only (the BF16 P x BF16 V variant is dropped).
-# xk (code vx, 12-13): EXTEND mode, 16-token query chunks as work items (extend_attention.py).
-"""Ergo BF16-Q FP8-KV global verify attention for SGLang (code vs), SM100/103/107 tcgen05.
+# Also: EXTEND mode, 16-token query chunks as work items (extend_attention.py).
+"""Ergo BF16-Q FP8-KV global verify attention for SGLang, SM100/103/107 tcgen05.
 
 Requests each verifying q_tokens <= 10 tokens, 8 query heads sharing one KV head
 of 128, paged FP8 E4M3 K|V. Query rows (token * 8 + head, <= 80) sit on MMA M / TMEM
@@ -172,7 +172,7 @@ def mma_ts_f8f6f4(
 HEADS = 8
 HEAD_DIM = 128
 MAX_QT = 10
-# xk (code vx): EXTEND mode runs 16-token query chunks (128 rows = one full M = 128 MMA tile).
+# EXTEND mode runs 16-token query chunks (128 rows = one full M = 128 MMA tile).
 MAX_QT_EXTEND = 16
 # bqv V2: work items (request, KV head) <= one per thread of the in-kernel schedule scan.
 MAX_ITEMS = 512
@@ -210,7 +210,7 @@ LOG2E = 1.4426950408889634
 SW128_ROW = 128
 HALF_BYTES = TILE * SW128_ROW  # 64 BF16 dims of a tile
 # One partial row: HEAD_DIM FP32 dims, then the FP32 LSE (padded to 16 B).
-# bqv: FP32 partials by user decision 12-12 ("Go, FP32 partials"); vLLM stores FP16.
+# FP32 partials (vLLM stores FP16).
 SLOT_BYTES = 4 * HEAD_DIM + 16
 SLOT_F = SLOT_BYTES // 4
 LSE_F = HEAD_DIM  # LSE offset in FP32 words
@@ -249,7 +249,7 @@ class ErgoGlobalAttnKernel:
         merge_rows: bool = False,
         extend: bool = False,
     ):
-        # xk (code vx): extend=True serves an EXTEND as 16-token query chunks (rows <= 128); the
+        # extend=True serves an EXTEND as 16-token query chunks (rows <= 128); the
         # main kernel then launches without PDL, because its K/V include keys the previous
         # kernels of the same forward wrote.
         self.extend = extend
@@ -1512,7 +1512,7 @@ def _workspace(device: int, num_ctas: int) -> torch.Tensor:
 
 @cache
 def _workspace_extend(device: int, num_ctas: int) -> torch.Tensor:
-    """xk (code vx): the EXTEND kernels' partials + table, sized for MAX_QT_EXTEND tokens; separate
+    """The EXTEND kernels' partials + table, sized for MAX_QT_EXTEND tokens; separate
     from the verify workspace (EXTEND and verify launches never run concurrently either)."""
     nbytes = (
         num_ctas + MAX_ITEMS

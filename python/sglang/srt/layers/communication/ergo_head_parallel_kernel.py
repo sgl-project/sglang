@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Triton peer-store kernel of the "peer" head-parallel all-to-all
 (SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN=peer): program (step, row block, column
 block) copies a [BLOCK_R, BLOCK_C] tile of block p = (rank + step) % world of

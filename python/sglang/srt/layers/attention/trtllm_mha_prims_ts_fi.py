@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """FlashInfer Prims-TS decode internals that sglang's Prims-TS verify attention
 patches or reuses (FlashInfer >= 0.7.7: ``attention/prims_ts/variants/decode``).
 

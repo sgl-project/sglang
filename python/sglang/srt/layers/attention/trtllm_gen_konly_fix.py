@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """K-only BF16Q/FP8KV transform on trtllm-gen's generation kernels: host-side V TMA fix and self-test.
 
 FlashInfer's trtllm-gen host code (``include/flashinfer/trtllm/fmha/kernelParams.h``,
@@ -6,7 +8,7 @@ false whenever K/V are transformed (dtype K != dtype Q). The K-only transform cu
 (``bf16q_fp8kv_transform_mode="k_only"``: K converted to BF16 in SMEM for BMM1, the softmax P in
 FP8 E4M3 against the untransformed FP8 V in BMM2) read V as a non-transformed operand, i.e.
 swizzled, so with the unswizzled V box every odd 16-byte chunk group of a V row is read from the
-wrong column (GB300 L0, Lyris 4141470: rel L2 1.3 vs an fp32 reference at every shape, token
+wrong column (GB300 L0: rel L2 1.3 vs an fp32 reference at every shape, token
 mapping intact, head-dim 16-B chunks permuted per row). The fix keeps the V descriptor swizzled
 when the selected kernel enables the K-only transform; the separate-K/V and all other kernels get
 the same descriptors as before.

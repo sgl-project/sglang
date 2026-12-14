@@ -198,7 +198,7 @@ Subject: [PATCH 2/3] 0004 small-M bit 7: GC light output fence
  (fence.acq_rel.sys instead of fence.sc.sys before output-ready)
 
 The broadcast-y output-ready tail fenced every epilogue thread's NVLink row stores with __threadfence_system()
-(fence.sc.sys); Rhea L0 phase timers put ~7.9 us (median SM) between combine-done and the output-ready
+(fence.sc.sys); VR L0 phase timers put ~7.9 us (median SM) between combine-done and the output-ready
 arrival at every R. Bit 7 (DG_MEGA_MOE_SMALL_M |= 128) uses fence.acq_rel.sys instead, which is enough for
 the release pattern. DG_MEGA_MOE_GC_FENCE_MODE (flag bits 25-26): 0 = per-thread fence.acq_rel.sys,
 1 = one fence.acq_rel.sys per SM by the arriving lane after the epilogue barrier (last-arriver path),

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """CUDA JIT MoE router logits for few tokens: fp32 logits = bf16 x @ bf16 w^T in one launch.
 
 Ergo's router weights are bf16-rounded, so bf16 storage is exact and every product is exact; the tensor cores

@@ -161,7 +161,7 @@ class PyNcclCommunicator:
         if reduction_policy.nccl_action("pynccl", "allreduce", tensor, op) == (
             reduction_policy.UPCAST
         ):
-            # FP32 accumulation (MODELS.md M:182): NCCL ring/tree sum BF16 per hop.
+            # FP32 accumulation: NCCL ring/tree sum BF16 per hop.
             reduction_policy.upcast_inplace(
                 tensor, lambda work: self.all_reduce(work, op=op)
             )

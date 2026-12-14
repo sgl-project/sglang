@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Rubin (SM107) locality-domain partitioning for the flashinfer_prims_ts runner.
 
 With SGLANG_PRIMS_TS_PARTITIONED, each MoE layer's MXFP4 experts are split two

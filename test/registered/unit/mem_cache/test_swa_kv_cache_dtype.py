@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """SGLANG_OPT_SWA_KV_CACHE_DTYPE: the sliding-window sub-pool's KV dtype."""
 
 import unittest

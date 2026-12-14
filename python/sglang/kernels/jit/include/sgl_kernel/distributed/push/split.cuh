@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 #pragma once
 
 #include <sgl_kernel/utils.cuh>
@@ -54,7 +56,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void all_reduce_1shot_push_only(
     }
   };
   if (p.delay_ns != 0) {
-    // Hold the push back while MegaMoE (launched right after this grid) dispatches over NVLink: measured on Rhea L0
+    // Hold the push back while MegaMoE (launched right after this grid) dispatches over NVLink: measured on VR L0
     // (8 ranks, 64/128 rows), a push started with MegaMoE grows its p90 by ~3 us/layer, one started 20 us later
     // ~1.3-1.6.
     uint64_t t0, t;

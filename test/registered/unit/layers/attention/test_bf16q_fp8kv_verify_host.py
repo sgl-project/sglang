@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Host-side shape logic of the bqv BF16-Q x FP8-KV global-layer attention kernel."""
 
 import importlib

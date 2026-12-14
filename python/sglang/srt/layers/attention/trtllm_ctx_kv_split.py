@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Few-Q-tile test for running a warm extend of the global layers on trtllm-gen's
 generation kernels (BF16-Q prefill over FP8 K/V).
 
@@ -14,7 +16,7 @@ SGLANG_OPT_PF_ATTN_KV_SPLIT only added an FP8-Q route, which the BF16-Q policy
 forbids), trtllm_mha runs such a batch on the stock
 trtllm-gen GENERATION kernels instead (``trtllm_batch_decode_with_kv_cache`` with
 ``max_q_len`` / ``cum_seq_lens_q``: ragged causal Q, tokens x heads grouped, multi-CTA
-KV), the call its ragged-verify path already makes. Rhea L0 (jobs 233454, 233500):
+KV), the call its ragged-verify path already makes. VR L0:
 11.7x at 1 x 360 on 227K, 1.68x at 1 x 2600 on 155K, 1.69x / 3.2x on ragged 2-3 seq
 batches. The generation grid is batch x ceil(max_q x q_heads / 128) tiles; once that
 passes one wave it stops splitting KV and loses (0.86x at 3 x 1750 and 8 x 1530, 0.95x

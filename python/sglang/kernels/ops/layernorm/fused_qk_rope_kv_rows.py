@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo q/k head RMS norm + interleaved RoPE + K/V cache store (FP8 E4M3 or BF16) with
 several tokens per program: extend passes (SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV) and
 large decode / target-verify batches (SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS).

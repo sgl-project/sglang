@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo fused q/k-norm + RoPE + K/V store (BF16 Q; FP8 K/V for the global pool, BF16
 K/V for the BF16 SWA window sub-pool, SGLANG_OPT_SWA_KV_CACHE_DTYPE): bitwise against
 the unfused chain (fused_qk_rmsnorm_from_qkv -> apply_rope(is_neox=False) -> K/V

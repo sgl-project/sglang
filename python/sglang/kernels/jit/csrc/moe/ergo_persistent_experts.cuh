@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // Ergo-1 routed experts of one decode step (<= 8 rows) as one persistent launch over every SM, with the all-reduce
 // fused in (sm_107a, all-reduce EP over 8 ranks, MXFP4 x MXFP8). The design follows the experts stage of a
-// TensorRT-LLM sm_107 megakernel (kernels/megakernel/stages/experts.cuh, Apache-2.0): in-kernel routing, ring-window
+// TensorRT-LLM sm_107 megakernel: in-kernel routing, ring-window
 // expert replication, an even byte cut of the touched experts' weights over the SMs, N = 8 block-scaled tcgen05 MMAs,
 // the per-expert output norm from per-tile sums of squares, and the finalize all-reduce.
 #pragma once

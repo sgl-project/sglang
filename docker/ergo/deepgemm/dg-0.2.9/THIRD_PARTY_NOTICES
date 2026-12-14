@@ -1,0 +1,24 @@
+Third-party notices: DeepGEMM patches in this directory
+=======================================================
+
+0001-0003-mega-moe-ergo-base-c141bcf.patch and 0004-mega-moe-gcmoe.patch modify DeepGEMM as
+published at https://github.com/sgl-project/DeepGEMM, commit
+d66c3ada7739c496c23638f93e0b3b3ec761adf0 (sgl-deep-gemm 0.2.9). Applied in order with
+`git am`, they change these DeepGEMM files:
+
+  csrc/apis/mega_moe.hpp
+  csrc/jit_kernels/heuristics/mega_moe.hpp
+  csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+  deep_gemm/include/deep_gemm/common/tma_copy.cuh
+  deep_gemm/include/deep_gemm/common/types.cuh
+  deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+  deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+  deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+  deep_gemm/mega/__init__.py
+
+The patch files contain lines of those files as diff context and removed lines.
+DeepGEMM is Copyright (c) 2025 DeepSeek and is licensed under the MIT License. Its copyright
+and permission notice is reproduced in LICENSE.DeepGEMM in this directory.
+
+NVIDIA's changes in these patches are licensed under the MIT License of the files they
+modify, reproduced in LICENSE.DeepGEMM.

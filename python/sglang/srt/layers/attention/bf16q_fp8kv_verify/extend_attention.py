@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Modifications copyright NVIDIA CORPORATION (xk / code vx), 2026
-"""xk (code vx): BF16-Q x FP8-KV EXTEND (prefill) attention for the global layers, k_only semantics.
+# SPDX-FileCopyrightText: Modifications copyright NVIDIA CORPORATION, 2026
+"""BF16-Q x FP8-KV EXTEND (prefill) attention for the global layers, k_only semantics.
 
 An EXTEND of n new tokens over a cached prefix of P tokens is served as ceil(n / 16) query chunks
-of 16 tokens. Chunk j is one work item of the bqv verify kernel (verify_attention.py, code vs) in
+of 16 tokens. Chunk j is one work item of the bqv verify kernel (verify_attention.py) in
 its extend mode: its 128 query rows (16 tokens x 8 q heads of one KV head) fill one M = 128 MMA
 tile, and its key range is the request's first P + 16 j + 16 keys with the verify kernel's causal
 mask over the last 16 (token t of the chunk sees keys < P + 16 j + t + 1), which is exactly the

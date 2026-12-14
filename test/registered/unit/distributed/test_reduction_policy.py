@@ -1,4 +1,6 @@
-"""Unit tests for the FP32-accumulation reduction policy (code version vj).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+"""Unit tests for the FP32-accumulation reduction policy.
 
 SGLANG_REDUCTION_FP32_STRICT: every BF16/FP16 sum handed to NCCL runs NVLS
 (.acc::f32) or reduces an FP32 copy, else raises. The CPU tests cover the
@@ -277,7 +279,7 @@ class TestChunkedCustomAllReduce(_EnvCase):
         self.assertTrue(torch.equal(out, x * 4))
         # fits whole: not chunked (the regular custom AR path takes it)
         self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x[:1000]))
-        # fp32 and STRICT=0 keep their pre-vj path
+        # fp32 and STRICT=0 keep their earlier path
         self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x.float()))
         self.set_env(SGLANG_REDUCTION_FP32_STRICT="0")
         self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
@@ -303,7 +305,7 @@ class TestChunkedCustomAllReduce(_EnvCase):
             coord.ca_comm.zero_copy = True
             self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
             coord.ca_comm.zero_copy = False
-            # knob off = vj behaviour inside graphs
+            # knob off = FP32-copy behaviour inside graphs
             self.set_env(SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH="0")
             self.assertIsNone(coord._maybe_chunked_custom_all_reduce(x))
             self.set_env(SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH="1")
@@ -365,7 +367,7 @@ class TestCudaPaths(_EnvCase):
         fp32 = ncclDataTypeEnum.from_torch(torch.float32)
         self.assertTrue(seen)
         self.assertTrue(all(d == fp32 for _, d in seen), seen)
-        # STRICT off: BF16 reaches NCCL (pre-vj behaviour).
+        # STRICT off: BF16 reaches NCCL (earlier behaviour).
         self.set_env(SGLANG_REDUCTION_FP32_STRICT="0")
         seen.clear()
         comm.all_reduce(x)

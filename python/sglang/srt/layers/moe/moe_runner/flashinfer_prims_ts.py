@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """FlashInfer Prims-TS MXFP4 routed experts with MXFP8 activations
 (SM100/SM103/SM107) under all-reduce EP (--moe-a2a-backend none).
 

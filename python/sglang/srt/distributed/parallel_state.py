@@ -866,8 +866,8 @@ class GroupCoordinator:
         )
         if not should_use_custom_allreduce and not should_use_pymscclpp_allreduce:
             # Above the custom all-reduce cap: custom AR v2 chunk by chunk (FP32
-            # accumulation, MODELS.md M:182) instead of an NCCL ring/tree that
-            # sums BF16 per hop (code version vj, SGLANG_REDUCTION_CHUNKED_CUSTOM_AR).
+            # accumulation) instead of an NCCL ring/tree that
+            # sums BF16 per hop (SGLANG_REDUCTION_CHUNKED_CUSTOM_AR).
             chunked = self._maybe_chunked_custom_all_reduce(input_)
             if chunked is not None:
                 return chunked
@@ -1140,8 +1140,8 @@ class GroupCoordinator:
         (multi-node MNNVL groups, e.g. TP8 over two VR trays): each chunk is then
         the same eager-plan launch the captured all-reduces below the cap already
         use. Single-node groups register graph inputs by pointer (one table row
-        per launch), so they keep the FP32-copy path. Code version vj-vr
-        (SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH): VR verify steps of
+        per launch), so they keep the FP32-copy path. With
+        SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH: VR verify steps of
         MRR x (block + 1) > 1024 rows (e.g. MRR 160 at block 6) would otherwise
         reduce an FP32 copy through NCCL inside the graph."""
         zero_copy = getattr(self.ca_comm, "_zero_copy_inputs", None)
@@ -1335,7 +1335,7 @@ class GroupCoordinator:
             )
             == reduction_policy.UPCAST
         ):
-            # FP32 accumulation (MODELS.md M:182) for an NCCL ring/tree sum.
+            # FP32 accumulation for an NCCL ring/tree sum.
             reduction_policy.upcast_outplace(
                 input,
                 output,
@@ -2880,8 +2880,8 @@ def init_distributed_environment(
         )
     # Publish WORLD before model-parallel initialization reads its local rank.
     get_parallel().override_permanently(world_group=_WORLD)
-    # FP32 accumulation for every NCCL sum-reduction (SGLANG_REDUCTION_FP32_STRICT,
-    # code version vj) and the start-up "reduction policy: ..." line.
+    # FP32 accumulation for every NCCL sum-reduction (SGLANG_REDUCTION_FP32_STRICT)
+    # and the start-up "reduction policy: ..." line.
     reduction_policy.install_and_log()
 
 

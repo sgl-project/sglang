@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // Split-phase 1-shot all-reduce of Ergo's shared-expert partial across MegaMoE (SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE):
 // `ergo_shared_partial_push` (1-2 CTAs, beside MegaMoE on a side stream, right after the shared down projection) and,
 // after MegaMoE, `ergo_megamoe_out_split_norm_residual_norm` (all SMs: poll + rank-order sum + the MegaMoE boundary

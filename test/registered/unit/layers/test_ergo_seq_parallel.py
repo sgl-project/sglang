@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo sequence-parallel extend (layers/communication/ergo_seq_parallel.py): the
 row layout of a pass and its NCCL-path collectives, with every rank of the
 attention TP group simulated by a thread."""

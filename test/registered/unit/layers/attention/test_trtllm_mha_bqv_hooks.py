@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """trtllm_mha hooks of the bqv BF16-Q x FP8-KV kernel: SGLANG_OPT_BQV_VERIFY and
 SGLANG_OPT_XK_EXTEND.
 

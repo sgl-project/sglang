@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """DeepGEMM MegaMoE for Ergo's routed experts (``--moe-a2a-backend megamoe``).
 
 Ergo's experts are ReLU2 and not gated, and each expert's output is RMS-normalized

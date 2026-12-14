@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo chat prompt encoder: the per-message token cache gives the ids of an
 uncached encode, is bounded by total cached tokens, skips short texts and can be
 disabled (SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS)."""

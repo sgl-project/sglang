@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Wide standalone split-KV reducer for Prims-TS decode
 (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER).
 

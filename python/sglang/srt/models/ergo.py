@@ -175,7 +175,7 @@ def _parse_ar_norm_cluster_from_rows() -> tuple[int, int]:
     return rows, cluster
 
 
-# VR c56 (Rhea L0, 8 ranks, 2-shot): cluster 8 is fastest at 24-80 rows, but at 96
+# VR at 56 concurrent requests (L0, 8 ranks, 2-shot): cluster 8 is fastest at 24-80 rows, but at 96
 # rows its 768 CTAs run 2 waves (15.1 us a boundary) while cluster 2 runs 12.4 us.
 _AR_NORM_CLUSTER_ATTN_FROM_ROWS = _parse_ar_norm_cluster_from_rows()
 
@@ -2117,9 +2117,9 @@ def _precompile_qkv_epilogue(model: nn.Module) -> int:
 # SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK: wqkv (8 q + 1 k + 1 v heads of 128 at TP8,
 # hidden 8192; the DSpark draft's qkv has the same shape) at 33..64 rows (DSpark
 # block 7: 5-8 requests), where cuBLAS runs nvjet split-K 8 plus a splitKreduce
-# launch (Rhea, real weights, 8 requests: +4.35 us GEMM + 1.76 us reduce a layer).
+# launch (VR, real weights, 8 requests: +4.35 us GEMM + 1.76 us reduce a layer).
 # The cluster split-K reduces its K slices over DSMEM in the kernel (no reduce
-# launch) and streams its weight tiles before the PDL wait. Rhea L0 (one GPU, cold
+# launch) and streams its weight tiles before the PDL wait. VR L0 (one GPU, cold
 # weights, 64-call CUDA graph): at 40-64 rows (64, 32, 4, 8) runs 4.73-4.77 us
 # chained after a GEMM against cuBLAS 5.53-5.64 (the gain needs the PDL lead the
 # server's predecessor gives). From 65 rows cuBLAS wins (best cluster tactic

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // MoE router logits for few tokens: logits[M, E] (fp32) = x[M, K] (bf16) @ w[E, K]^T (bf16) in one launch.
 //
 // Replaces the cuBLAS bf16 GEMM with fp32 output for decode-size batches. bf16 x bf16 products are exact; the tensor

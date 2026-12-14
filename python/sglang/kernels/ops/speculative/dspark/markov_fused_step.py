@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP: one launch per vocab-parallel Markov draft
 step instead of five (w1 gather, the w2 GEMV, the candidate kernel, the finish and
 the index select of the next step).

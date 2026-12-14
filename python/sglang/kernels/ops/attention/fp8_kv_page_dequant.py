@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Gather a batch's FP8 E4M3 K/V pages into a compact BF16 paged cache (trtllm_mha, BF16 Q).
 
 The InferenceX Ergo precision policy allows only a BF16 attention query, also in prefill.

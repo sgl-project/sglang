@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo's sequence-parallel extend on the attention TP group
 (``SGLANG_ERGO_PREFILL_SEQ_PARALLEL``, ``SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL``).
 

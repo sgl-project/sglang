@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY: the deterministic AIR top-p renorm of FlashInfer
 (``top_p_renorm_probs(..., is_deterministic=True)``) with its single-CTA-per-row apply
 kernel split over many CTAs; bit-identical output (see csrc/air_top_p_split_apply.cu).

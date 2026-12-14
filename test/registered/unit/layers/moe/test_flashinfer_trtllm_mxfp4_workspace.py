@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Weight load reserves the trtllm-gen MXFP4 MoE workspace on a standalone or prefill
 server (a disaggregated decode server skips it). Non-gated ReLU2 experts that run
 without combine (Ergo) reserve nothing: they skip FlashInfer's finalize, the only step

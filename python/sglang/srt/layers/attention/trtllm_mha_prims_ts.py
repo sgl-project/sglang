@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """FlashInfer Prims-TS paged decode for trtllm_mha's fixed-length verify calls.
 
 trtllm_mha runs speculative verify through trtllm-gen's decode kernel. Prims-TS
@@ -87,7 +89,7 @@ class PrimsTSFamily:
     # (cluster_smem_reduction) and ``min_loop_iters`` 1 when it splits.
     batch_splits: tuple = ()
     # A batch_splits entry whose tile_size_q groups several verify tokens per Q CTA
-    # is skipped at a q_len that does not fill those tiles (GB300 L0 4104897);
+    # is skipped at a q_len that does not fill those tiles (GB300 L0);
     # True applies it at every q_len (VR L0: 5 splits tile_q 16 at q_len 7 B5-8
     # 5.17-5.28 us vs 6.22-6.28 skipped; the "vts" table only).
     split_entries_any_q_len: bool = False

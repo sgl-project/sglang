@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Ergo-1 decode steps of at most 8 rows on a Persistent experts kernel (SGLANG_OPT_ERGO_PERSISTENT_EXPERTS).
 
 Applies to all-reduce EP (--moe-a2a-backend none) over exactly 8 ranks with MXFP4 experts on sm_107 (VR), with

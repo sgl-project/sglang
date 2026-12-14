@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // Column-placed NVLink all-gather of a TP vocab shard (SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS).
 //
 // Each rank holds `in` = [rows, w] (its vocab columns). Every rank multicast-stores its rows straight into the

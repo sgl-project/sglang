@@ -112,7 +112,7 @@ _XQA_SEMAPHORE_BYTES = 8 * 1024 * 1024
 _BF16Q_FP8KV_SCRATCH_TOKENS = 262144
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS=vt / vts: per-batch plans of the BF16
 # SWA Prims-TS family keyed by (compute capability, per-rank KV heads). VR L0 cold
-# sweep, Rhea 301712 (FlashInfer 0.7.7, Ergo TP8: 8 q / 1 KV head, window 511, us
+# sweep (FlashInfer 0.7.7, Ergo TP8: 8 q / 1 KV head, window 511, us
 # per call, automatic plan -> table). "vt" keeps one split: one KV instance + 6 KV
 # stages to B20 (q_len 8: B1 5.54 -> 5.35, B4 6.20 -> 5.51, B8 6.32 -> 5.62, B12
 # 6.37 -> 5.70; q_len 7 alike), one KV instance B21 and up (B26 7.66 -> 6.44, B50
@@ -133,7 +133,7 @@ _SWA_BF16_VT_ANY_Q_LEN = {(10, 7)}
 # verify runs on trtllm-gen. From B107 the Prims-TS window plan (tile_q 32, 2 CTAs a
 # request) needs a second wave on 212 SMs (one KV instance 12.03-13.93 us, automatic
 # 15.44-20.42) while trtllm-gen runs its persistent Q64/KV256 kernel (9.65-10.79,
-# same outputs); q_len 7 alike (B107 12.34 vs 9.58). VR L0, Rhea 301712.
+# same outputs); q_len 7 alike (B107 12.34 vs 9.58). VR L0.
 _SWA_BF16_VT_TG_BS = {((10, 7), 1): ((107, 1 << 30),)}
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: the draft runner's Prims-TS verify plan.
 _PRIMS_TS_DRAFT_SPLITS = 32

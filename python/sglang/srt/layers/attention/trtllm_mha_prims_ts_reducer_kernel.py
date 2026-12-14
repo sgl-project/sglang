@@ -1,3 +1,28 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from FlashInfer v0.7.7 (https://github.com/flashinfer-ai/flashinfer, commit
+# 7ac8e6a88583dbb9ca027ba25e1787a8305cfd08),
+# flashinfer/attention/prims_ts/variants/decode/kernel/reduction.py. Changed by NVIDIA as
+# described in the module docstring below. FlashInfer NOTICE (Apache License 2.0,
+# section 4(d)):
+#   FlashInfer
+#   Copyright 2025-2026 NVIDIA
+#   Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
 """CuTe DSL kernel of the wide Prims-TS split-KV reducer (see
 trtllm_mha_prims_ts_reducer.py). Imported only when the reducer is enabled.
 

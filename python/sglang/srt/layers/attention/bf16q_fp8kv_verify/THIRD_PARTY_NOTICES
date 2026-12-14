@@ -1,0 +1,44 @@
+Third-party notices: BF16-Q x FP8-KV attention kernels in this directory
+========================================================================
+
+The kernels in this directory are derived from vLLM (https://github.com/vllm-project/vllm),
+commit 5d8fb5b037fee1be5cb579ce992bf22ca201882e. Copyright contributors to the vLLM project.
+vLLM is licensed under the Apache License, Version 2.0, the license of SGLang (see LICENSE at
+the root of this repository). vLLM has no NOTICE file at that commit.
+
+- verify_attention.py: from vllm/models/ergo/nvidia/specialized_decode/global_attention.py;
+  its assert_not_capturing helper is from vLLM's specialized_decode/cutedsl/common/host.py.
+- extend_attention.py: drives the kernel of verify_attention.py and carries its notices.
+- primitives.py: from vllm/models/muse_spark/nvidia/specialized_decode/cutedsl/common/
+  primitives.py, trimmed. Its PTX primitives are adapted from FlashInfer
+  (https://github.com/flashinfer-ai/flashinfer, commit
+  14ba7aaa84718abe7a5648184fa9ad15362e2880, flashinfer/comm/mnnvl_cutedsl/
+  cute_dsl_primitives.py), Copyright (c) 2026 by FlashInfer team, Apache License 2.0.
+- _tcgen05.py: from vllm/cute_utils/_tcgen05.py, trimmed.
+
+Changes made in SGLang are described in the header of each file. Later fixes are recorded in
+the git history of these files.
+
+The FlashInfer NOTICE file (commit 14ba7aaa84), reproduced unchanged as section 4(d) of
+the Apache License requires:
+
+------------------------------------------------------------------------------------------
+FlashInfer
+Copyright 2025-2026 NVIDIA
+Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+
+-------------------------------------------------------------------------------------------------
+Some of the code in this project are adapted from other open-source projects with different
+licenses. This product also bundles some third-party components under other open source licenses.
+See licenses/ for text of these licenses.
+
+The persistent CuTe DSL KDA kernels are adapted from humanfia/kda-for-kda-release,
+Copyright (c) 2026 KDA Team, under the MIT License (licenses/LICENSE.kda-for-kda).
+
+The static PTX KDA kernels are adapted from NVlabs/kda (260927-kda-for-kda),
+Copyright (c) 2026 KDA Team, under the MIT License (LICENSE.kda-for-kda.txt).
+
+The TIRx KDA kernels are adapted from NVlabs/kda (260927-kda-for-kda),
+Copyright (c) 2026 KDA Team, under the MIT License (licenses/LICENSE.kda-for-kda).
+The split kernel also retains its original Apache-2.0 TIRx-author attribution.
+Source: https://github.com/NVlabs/kda/tree/260927-kda-for-kda
