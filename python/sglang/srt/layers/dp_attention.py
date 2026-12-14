@@ -685,9 +685,10 @@ from sglang.srt.distributed.utils import all_gather_single
 
 
 # TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
+def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_tail=False):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
+    assert not (zero_tail and not offset_src), "zero_tail requires offset_src=True"
 
     total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
     dst_start, src_start = 0, 0
@@ -703,19 +704,21 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
 
     dst_end = min(dst_start + sz, total_rows_dst)
     src_end = min(src_start + sz, total_rows_src)
-    actual_sz = min(dst_end - dst_start, src_end - src_start)
+    actual_sz = max(0, int(min(dst_end - dst_start, src_end - src_start)))
 
-    if actual_sz <= 0:
-        return
-
-    dst[dst_start : dst_start + actual_sz].copy_(src[src_start : src_start + actual_sz])
+    if actual_sz > 0:
+        dst[dst_start : dst_start + actual_sz].copy_(
+            src[src_start : src_start + actual_sz]
+        )
+    if zero_tail and actual_sz < total_rows_dst:
+        dst[actual_sz:].zero_()
 
 
 memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
 
 
-def memcpy(dst, src, dim, offset, sz, offset_src):
-    memcpy_func(dst, src, dim, offset, sz, offset_src)
+def memcpy(dst, src, dim, offset, sz, offset_src, zero_tail=False):
+    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_tail=zero_tail)
 
 
 def _cp_shard_rows(
@@ -1278,7 +1281,6 @@ def dp_scatter(
     # since local_tokens may be padded for cuda graph
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
-    local_tokens.fill_(0)
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
     if local_tokens.shape[0] > 0:
@@ -1288,9 +1290,16 @@ def dp_scatter(
 
         if cp_shard_counts is None:
             memcpy(
-                local_tokens, global_tokens, 0, local_start_pos, local_num_tokens, True
+                local_tokens,
+                global_tokens,
+                0,
+                local_start_pos,
+                local_num_tokens,
+                True,
+                zero_tail=True,
             )
         else:
+            local_tokens.fill_(0)
             start, length = _cp_shard_rows(forward_batch, cp_shard_counts)
             local_tokens[:length].copy_(global_tokens[start : start + length])
 
