@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
+    WindowRetirement,
     largest_fitting_chunk,
     request_demand,
 )
@@ -168,6 +169,16 @@ def _retired_peak(
     with (
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+        patch(
+            "sglang.srt.managers.schedule_batch.window_retirement",
+            return_value=WindowRetirement(
+                max(chunk or 0, 0) if overlap and not shares else 0,
+                0,
+                interval,
+                shares,
+                prefill_waits_for_result=overlap,
+            ),
+        ),
         patch(
             "sglang.srt.managers.schedule_batch.get_schedule",
             return_value=SimpleNamespace(
