@@ -55,6 +55,7 @@ if _is_npu:
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+    from sglang.kernels.ops.attention.flash_attention_v3 import _is_fa3_supported
 
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
@@ -93,6 +94,9 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.distributed import utils as dist_utils
+from sglang.srt.layers.attention.vision_utils import (
+    sdpa_packed_segments,
+)
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -271,6 +275,36 @@ def _get_cu_seqlens_for_shape(batch_size: int, seqlen: int, device) -> torch.Ten
     return cu_seqlens
 
 
+def _padded_batch_layout(
+    cu_seqlens: torch.Tensor, bsz: int, seq_len: int, device: torch.device
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Describe a padded batch to a varlen kernel.
+
+    Contract: q/k/v are a ``[bsz, seq_len]`` batch flattened to
+    ``bsz * seq_len`` rows; image ``b`` occupies the first ``n_b <= seq_len``
+    rows of its ``seq_len`` block, and ``cu_seqlens`` is the packed cumsum of
+    the ``n_b``. Idefics2 (MiniCPM-V/o) sends batches this way. Read as packed
+    rows, every image after a padded one attends over the wrong rows and the
+    last real rows are never written.
+
+    Returns ``(padded_cu_seqlens, seq_lens)``: each image's offset in the padded
+    rows and its real length, both int32 on the device and without a host sync.
+    Returns None for packed batches (``bsz == 1``) and for the uniform offsets
+    from ``_get_cu_seqlens_for_shape`` (e.g. InternVL's equal-length tiles),
+    which already match the padded layout.
+    """
+    if bsz <= 1 or cu_seqlens.numel() != bsz + 1:
+        return None
+    padded_cu_seqlens = _get_cu_seqlens_for_shape(bsz, seq_len, device=device)
+    # Identity check against the cached tensor, without a host sync. Callers
+    # pass `device=` by keyword, so they share this lru_cache entry; a miss only
+    # costs the zeroed output below, the result is the same.
+    if cu_seqlens is padded_cu_seqlens:
+        return None
+    seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(device=device, dtype=torch.int32)
+    return padded_cu_seqlens, seq_lens
+
+
 def resolve_seqlens(
     cu_seqlens: torch.Tensor | SingletonCache | None,
     bsz: int,
@@ -441,31 +475,10 @@ class VisionSdpaAttention(nn.Module):
     def _sdpa_per_sequence(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
     ) -> torch.Tensor:
-        # [s, h, head_size] --> [1, h, s, head_size]
-        q, k, v = (
-            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
-            for x in (q, k, v)
+        q, k, v = (x.reshape(-1, self.num_heads, self.head_size) for x in (q, k, v))
+        return sdpa_packed_segments(
+            q, k, v, seq_lens, scale=self.scale, dropout_p=self.dropout
         )
-        output = torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    qi,
-                    ki,
-                    vi,
-                    dropout_p=self.dropout,
-                    is_causal=False,
-                    scale=self.scale,
-                )
-                for qi, ki, vi in zip(
-                    q.split(seq_lens, dim=2),
-                    k.split(seq_lens, dim=2),
-                    v.split(seq_lens, dim=2),
-                )
-            ],
-            dim=2,
-        )
-        # [1, h, s, head_size] --> [s, h, head_size]
-        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
 
     def _sdpa_equal_segments(
         self,
@@ -660,11 +673,13 @@ class VisionTritonAttention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
+        padded = None
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             seq_lens = forward_metadata.seq_lens
             max_seqlen = forward_metadata.max_seqlen
-            output = torch.empty_like(q)
+            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            output = None
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, seq_lens, max_seqlen]; models
             # without a runner keep passing tensors even when the graph env var is set.
@@ -677,13 +692,25 @@ class VisionTritonAttention(nn.Module):
             max_seqlen = cu_seqlens[2]
         else:
             cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
-            seq_lens = kwargs.get("sequence_lengths")
-            if seq_lens is None:
-                seq_lens = cu_seqlens_gpu[1:] - cu_seqlens_gpu[:-1]
-            seq_lens = seq_lens.to(device=q.device, dtype=torch.int32)
-            max_seqlen = resolve_precomputed_max_seqlen(
-                cu_seqlens_gpu, kwargs.get("max_seqlen")
-            )
+            if cu_seqlens is not None:
+                padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            if padded is None:
+                seq_lens = kwargs.get("sequence_lengths")
+                if seq_lens is None:
+                    seq_lens = cu_seqlens_gpu[1:] - cu_seqlens_gpu[:-1]
+                seq_lens = seq_lens.to(device=q.device, dtype=torch.int32)
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens_gpu, kwargs.get("max_seqlen")
+                )
+            output = None
+
+        if padded is not None:
+            # Each image starts at its padded offset and runs for its real
+            # length; the kernel skips the padding rows, so they stay zero.
+            cu_seqlens_gpu, seq_lens = padded
+            max_seqlen = seq_len
+            output = torch.zeros_like(q)
+        elif output is None:
             # [b * s, head, head_size]
             output = torch.empty_like(q)
 
@@ -732,9 +759,11 @@ class VisionFlash3Attention(nn.Module):
         window_size = kwargs.get("window_size", (-1, -1))
         s_aux = kwargs.get("s_aux", None)
 
+        padded = None
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
+            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
             # a runner keep passing tensors even when the graph env var is set.
@@ -743,21 +772,61 @@ class VisionFlash3Attention(nn.Module):
         else:
             cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
             cu_seqlens_gpu = cu_seqlens_gpu.to(dtype=torch.int32).to(q.device)
-            max_seqlen = resolve_precomputed_max_seqlen(
-                cu_seqlens_gpu, kwargs.get("max_seqlen")
-            )
+            if cu_seqlens is not None:
+                padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            if padded is None:
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens_gpu, kwargs.get("max_seqlen")
+                )
 
         fa_kwargs = dict(
+            softmax_scale=softmax_scale,
+            window_size=window_size,
+        )
+        if padded is not None:
+            # Padded offsets plus the real lengths in seqused_q/k: the kernel
+            # skips the padding rows and leaves `out` untouched there.
+            cu_seqlens_gpu, seq_lens = padded
+            max_seqlen = seq_len
+            if _is_cuda and not _is_fa3_supported():
+                # The FA2 fallback ignores seqused_q/k and out; the Triton
+                # kernel reads the padded layout directly.
+                if tuple(window_size) != (-1, -1) or s_aux is not None:
+                    raise NotImplementedError(
+                        "Padded vision batches with window_size or sinks need "
+                        "the FA3 kernel, which is not available on this device."
+                    )
+                output = torch.zeros_like(q)
+                context_attention_fwd(
+                    q,
+                    k,
+                    v,
+                    output,
+                    cu_seqlens_gpu,
+                    seq_lens,
+                    seq_len,
+                    is_causal=False,
+                    sm_scale=softmax_scale,
+                )
+                return output
+            fa_kwargs.update(
+                seqused_q=seq_lens, seqused_k=seq_lens, out=torch.zeros_like(q)
+            )
+        fa_kwargs.update(
             cu_seqlens_q=cu_seqlens_gpu,
             cu_seqlens_k=cu_seqlens_gpu,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
-            softmax_scale=softmax_scale,
-            window_size=window_size,
         )
         if s_aux is not None:
             fa_kwargs["sinks"] = s_aux
         output = flash_attn_func(q, k, v, **fa_kwargs)
+
+        if padded is not None and output.data_ptr() != fa_kwargs["out"].data_ptr():
+            # A kernel without `out` allocated its own output, whose padding
+            # rows were never written.
+            pad = torch.arange(seq_len, device=q.device) >= seq_lens.unsqueeze(1)
+            output.unflatten(0, (bsz, seq_len)).masked_fill_(pad[:, :, None, None], 0)
 
         return output
 
@@ -1550,7 +1619,7 @@ class VisionAttention(nn.Module):
 
         Platform defaults:
         - CUDA (Hopper SM90): "fa3"
-        - CUDA (Blackwell SM100/SM103): "fa4"
+        - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
         - CUDA (other): "triton_attn"
         - Ascend NPU: "ascend_attn"
         - Other platforms: device-specific optimized backend or "sdpa"
@@ -1571,7 +1640,8 @@ class VisionAttention(nn.Module):
             major, _ = get_device_capability()
             if major == 9:
                 backend = "fa3"
-            elif major == 10:
+            elif major in (10, 12):
+                # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
                 backend = "fa4"
             else:
                 backend = "triton_attn"
