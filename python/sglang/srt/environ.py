@@ -1321,6 +1321,11 @@ class Envs:
     # Set uniformly across all workers before graph capture.
     SGLANG_DSV41_MOE_LEADER_LANE = EnvBool(False)
     SGLANG_DSV41_MOE_CHECK_REPLICAS = EnvBool(False)
+    # Nemotron Shortcut: choose the sparse-attention keys of decode and target-verify
+    # rows with one grouped scorer per request and FlashInfer's cluster Top-K, with
+    # the per-forward tables built once and shared by all layers. Read when the
+    # attention backend is created; default OFF.
+    SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT = EnvBool(False)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
