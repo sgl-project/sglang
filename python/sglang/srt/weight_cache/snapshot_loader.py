@@ -240,6 +240,12 @@ class SnapshotLoader(BaseModelLoader):
         """Checkpoint identity for LoadSpec; defaults to path and revision."""
         return path_checkpoint_id()
 
+    def _snapshot_support(
+        self, *, spec: LoadSpec, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> Optional[str]:
+        """Return a raw-only reason, or raise to refuse this load on all ranks."""
+        return snapshot_support(spec)
+
     @abstractmethod
     def _read_marker(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
         """Leader: one read of the shared commit marker under ``group_tag``.
@@ -447,7 +453,7 @@ class SnapshotLoader(BaseModelLoader):
                 # Validate the attestation format BEFORE the lookup sync so an
                 # unknown/corrupt format stops every rank together before any rank
                 # enters _build_skeleton() (which may run constructor collectives).
-                validator.check_format(attestation=manifest.attestation)
+                self._check_format(manifest)
                 extra = self._lookup_agree_extra(spec=spec, manifest=manifest)
                 if type(extra) is not bytes:
                     raise TypeError(
@@ -509,7 +515,9 @@ class SnapshotLoader(BaseModelLoader):
                 device=device_config.device,
                 draft_model_idx=self.load_config.draft_model_idx,
             )
-            raw_only = snapshot_support(spec)
+            raw_only = self._snapshot_support(
+                spec=spec, model_config=model_config, device_config=device_config
+            )
             version: Optional[str] = None
             if raw_only is None and leader:
                 version = self._read_committed_version(
@@ -539,6 +547,17 @@ class SnapshotLoader(BaseModelLoader):
         assert spec is not None
         return spec, raw_only, selected[0].version
 
+    # IPC still carries named tensors until load-diff and the validator land.
+    # Keep source-specific format handling inside the same collective phases.
+    def _check_format(self, manifest: SnapshotManifest) -> None:
+        validator.check_format(attestation=manifest.attestation)
+
+    def _prepare_install(
+        self, *, skeleton: nn.Module, manifest: SnapshotManifest, spec: LoadSpec
+    ) -> Any:
+        load_diff.check_install(skeleton=skeleton, manifest=manifest, spec=spec)
+        return validator.record_construction(skeleton)
+
     def _prepare_skeleton(
         self,
         *,
@@ -556,8 +575,9 @@ class SnapshotLoader(BaseModelLoader):
         def prepare() -> tuple[nn.Module, Any]:
             with MetaDeviceGuard():
                 skeleton = self._build_skeleton(model_config)
-                load_diff.check_install(skeleton=skeleton, manifest=manifest, spec=spec)
-                return skeleton, validator.record_construction(skeleton)
+                return skeleton, self._prepare_install(
+                    skeleton=skeleton, manifest=manifest, spec=spec
+                )
 
         return self._sync_call(
             group=group, fn=prepare, what="Snapshot skeleton preparation failed"
@@ -943,6 +963,27 @@ class SnapshotLoader(BaseModelLoader):
             and meta.device_uuid == local_uuid
         )
 
+    def _install_snapshot(
+        self,
+        *,
+        skeleton: nn.Module,
+        manifest: SnapshotManifest,
+        storages: dict[str, torch.Tensor],
+        spec: LoadSpec,
+        constructed: Any,
+    ) -> nn.Module:
+        model = load_diff.install(
+            skeleton=skeleton, manifest=manifest, storages=storages, spec=spec
+        ).eval()
+        validator.validate(
+            model=model,
+            storages=storages,
+            attestation=manifest.attestation,
+            constructed=constructed,
+            spec=spec,
+        )
+        return model
+
     def _load_snapshot(
         self,
         *,
@@ -966,13 +1007,10 @@ class SnapshotLoader(BaseModelLoader):
             _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
             self._transport = None  # pinned for the process lifetime from here on
         try:
-            model = load_diff.install(
-                skeleton=skeleton, manifest=manifest, storages=storages, spec=spec
-            ).eval()
-            validator.validate(
-                model=model,
+            model = self._install_snapshot(
+                skeleton=skeleton,
+                manifest=manifest,
                 storages=storages,
-                attestation=manifest.attestation,
                 constructed=constructed,
                 spec=spec,
             )
@@ -1059,6 +1097,23 @@ class SnapshotLoader(BaseModelLoader):
                 ).eval(),
                 None,
             )
+        return self._load_for_publish(
+            loader=loader,
+            model_config=model_config,
+            device_config=device_config,
+            spec=spec,
+            raw_only=raw_only,
+        )
+
+    def _load_for_publish(
+        self,
+        *,
+        loader: BaseModelLoader,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        spec: LoadSpec,
+        raw_only: Optional[str],
+    ) -> tuple[nn.Module, Exported]:
         publish_rejection = raw_only
         if publish_rejection is None:
             try:
