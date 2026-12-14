@@ -1601,7 +1601,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _qwen4_exp_overrides,
         )
 
-        def kv_dtype(
+        def kv_overrides(
             source_model_type="qwen4_moe",
             blackwell=True,
             profile=object(),
@@ -1627,6 +1627,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 dcp_size=1,
                 speculative_algorithm=None,
                 speculative_draft_kv_cache_dtype=None,
+                speculative_draft_model_path=None,
             )
             fields.update(kw)
             hf_config = SimpleNamespace(
@@ -1642,9 +1643,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     return_value=profile,
                 ),
             ):
-                return _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config).get(
-                    "kv_cache_dtype"
-                )
+                return _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config)
+
+        def kv_dtype(*args, **kw):
+            return kv_overrides(*args, **kw).get("kv_cache_dtype")
 
         self.assertEqual(kv_dtype(), "fp4_e4m3_block16")
         self.assertEqual(kv_dtype("qwen4"), "fp4_e4m3_block16")
@@ -1667,6 +1669,35 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         )
         self.assertIsNone(kv_dtype(speculative_draft_kv_cache_dtype="bfloat16"))
+
+        def dflash_overrides(dmtp, **kw):
+            draft = SimpleNamespace(dflash_config={"mtp_t1_residual": dmtp})
+            with patch(
+                "sglang.srt.arg_groups.speculative_hook._load_draft_hf_config",
+                return_value=draft,
+            ):
+                return kv_overrides(
+                    speculative_algorithm="DFLASH",
+                    speculative_draft_model_path="draft",
+                    **kw,
+                )
+
+        for draft_kv in (None, "auto", "bf16"):
+            with self.subTest(draft_kv=draft_kv):
+                out = dflash_overrides(False, speculative_draft_kv_cache_dtype=draft_kv)
+                self.assertEqual(out.get("kv_cache_dtype"), "fp4_e4m3_block16")
+                self.assertEqual(
+                    out.get("speculative_draft_kv_cache_dtype"),
+                    None if draft_kv == "bf16" else "bf16",
+                )
+        out = dflash_overrides(False, kv_cache_dtype="bfloat16")
+        self.assertNotIn("speculative_draft_kv_cache_dtype", out)
+        with self.assertRaisesRegex(ValueError, "DFLASH drafts do not support"):
+            dflash_overrides(False, speculative_draft_kv_cache_dtype="fp4_e4m3_block16")
+        self.assertIsNone(dflash_overrides(True).get("kv_cache_dtype"))
+        with self.assertRaisesRegex(ValueError, "does not support DMTP"):
+            dflash_overrides(True, kv_cache_dtype="fp4_e4m3_block16")
+
         for feature in (
             dict(attn_cp_size=2),
             dict(enable_nvidia_megakernel=True),
@@ -1680,6 +1711,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self.assertIsNone(kv_dtype(**feature))
         with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
+
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(
             architectures=["MistralLarge4ForCausalLM"],
