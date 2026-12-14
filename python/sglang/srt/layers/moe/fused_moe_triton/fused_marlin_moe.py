@@ -221,6 +221,7 @@ def fused_marlin_moe(
     activation: str = "silu",
     is_gated: bool = True,
     no_combine: bool = False,
+    no_combine_keep_router_weight: bool = True,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -247,6 +248,8 @@ def fused_marlin_moe(
     - num_bits (int): The number of bits in expert weights quantization.
     - no_combine (bool): Return the router-weighted per-(token, expert) outputs,
         ``[num_tokens, topk, hidden]``, instead of their top-k sum.
+    - no_combine_keep_router_weight (bool): With no_combine, False returns the
+        rows without router weights.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -291,6 +294,18 @@ def fused_marlin_moe(
     N = w2.shape[1] * 16
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
+
+    if M == 0:
+        if no_combine:
+            return torch.empty(
+                (0, topk, K),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None:
+            output = hidden_states if inplace else torch.empty_like(hidden_states)
+        return output
 
     # M block size selection logic
     # TODO: tune this further for specific models
@@ -422,7 +437,7 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=True,
+        mul_topk_weights=not no_combine or no_combine_keep_router_weight,
         zero_inactive_output=True,
         is_ep=expert_map is not None,
         expert_ids_are_sorted=expert_map is None,
