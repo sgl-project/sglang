@@ -154,6 +154,7 @@ def generate(fixture_path):
     fixture["cases"] = [{k: c[k] for k in inputs if k in c} for c in fixture["cases"]]
     for case in fixture["cases"]:
         tok.texts.clear()
+        server._chat_template_cache.clear()
         # A server-side --chat-template override keeps the checkpoint's model
         # type, but content normalization follows the replacement template.
         if "chat_template" in case and not server.is_minimax_m3:
