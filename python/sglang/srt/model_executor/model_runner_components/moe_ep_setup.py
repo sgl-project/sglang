@@ -19,6 +19,7 @@ from sglang.srt.layers.moe.topk import (
     fused_shared_expert_weight,
     is_routed_scaling_factor_fused_in_topk,
 )
+from sglang.srt.model_loader.utils import supports_quantized_moe_partial_block_shards
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_npu, log_info_on_rank0
 from sglang.srt.utils.aiter import use_aiter
@@ -216,6 +217,7 @@ def check_quantized_moe_compatibility(
             # Fp8MoEMethod refines such shards or rejects them at weight creation,
             # before any weight is loaded; this check only runs after loading.
             and quantization_config.get("quant_method") != "fp8"
+            and not supports_quantized_moe_partial_block_shards(model_config)
         ):
             raise ValueError(
                 f"For quantized MoE models, please make sure ({moe_intermediate_size=} / {moe_tp_size=}) % {weight_block_size_n=} == 0 "
