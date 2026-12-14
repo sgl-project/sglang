@@ -490,9 +490,15 @@ def test_extra_decode_cuda_graph_bs_preserves_routed_bucket_below_min_batch_size
     assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=8) == []
     # Smallest bucket is below min_tokens (2*4=8 < 16), so bs=2 is already routed.
     assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=4) == []
-    # Higher min_batch_size adds min_batch_size - 1 to cover all sub-threshold batches.
+    # Higher min_batch_size adds min_batch_size - 1 to cover all sub-threshold batches,
+    # even when smaller buckets already exist below min_batch_size - 1.
     model.experts.mega.min_batch_size = 3
     assert model.extra_decode_cuda_graph_bs([4, 8], req_width=8) == [2]
+    model.experts.mega.min_batch_size = 4
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=8) == [3]
+    assert model.extra_decode_cuda_graph_bs([1, 2, 3, 4, 8], req_width=8) == []
+    assert model.extra_decode_cuda_graph_bs([1, 2], req_width=8) == []
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=2) == []
     # Gate disabled (min_batch_size=1): no extra bucket.
     model.experts.mega.min_batch_size = 1
     assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=8) == []
