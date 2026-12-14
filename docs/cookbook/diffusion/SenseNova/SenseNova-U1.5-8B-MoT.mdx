@@ -4,6 +4,7 @@ description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's n
 metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -113,8 +114,21 @@ For example, add `--enable-breakable-cuda-graph true`, `--warmup-mode server`
 and `--warmup-resolutions 1024x1024` to the server command. The dense BF16 decoder
 captures its image-token layers at startup. Each conditional or unconditional
 prediction uses its own current prefix KV cache. Prompt lengths may vary.
-An unwarmed token shape runs eagerly. Dynamic batches of multiple prompts,
-high quality, think-mode requests and routed MoE decoders use the eager path.
+
+To serve pairs of concurrent requests, enable dynamic batching as above and
+add a second warmup with two prompts at each target resolution. For example,
+append these options to the server command for 512 × 512 images.
+
+```bash Command
+--enable-breakable-cuda-graph true --warmup-mode server \
+  --warmup-resolutions 512x512 \
+  --bcg-extra-warmup-sampling-params '{"prompt":["A teapot","A telescope by an open window"],"seed":1729,"quality":"lossless"}'
+```
+
+The pair warmup captures separate graphs for the conditional and shared
+unconditional inputs. It adds startup time and uses additional GPU memory.
+Each real request keeps its own seed. Unwarmed shapes, batches larger than
+two, high quality, think mode and routed MoE decoders run eagerly.
 
 ### 5.2 Ascend NPU optimizations
 
