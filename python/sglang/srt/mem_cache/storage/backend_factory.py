@@ -3,16 +3,13 @@
 
 import importlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict
+from typing import Any, Dict
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     _maybe_wrap_hicache_storage_failure_injector,
 )
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -180,9 +177,11 @@ class StorageBackendFactory:
         """Create built-in backend with original initialization logic."""
         if backend_name in ("file", "sim"):
             return backend_class(storage_config)
+        elif backend_name == "fast_file":
+            return backend_class(storage_config, mem_pool_host)
         elif backend_name == "nixl":
             return backend_class(storage_config)
-        elif backend_name == "mooncake":
+        elif backend_name in ("mooncake", "kvcr"):
             backend = backend_class(storage_config, mem_pool_host)
             return backend
         elif backend_name == "npu_memcache":
@@ -200,6 +199,12 @@ class StorageBackendFactory:
             elif mem_pool_host.layout == "layer_first":
                 bytes_per_page = (
                     mem_pool_host.get_size_per_token() * mem_pool_host.page_size
+                )
+            else:
+                raise ValueError(
+                    "The hf3fs storage backend does not support "
+                    f"--hicache-mem-layout {mem_pool_host.layout!r}; supported "
+                    "layouts: page_first, page_first_direct, layer_first."
                 )
 
             dtype = mem_pool_host.dtype
@@ -226,6 +231,12 @@ StorageBackendFactory.register_backend(
 )
 
 StorageBackendFactory.register_backend(
+    "fast_file",
+    "sglang.srt.mem_cache.storage.fast_file.fast_file_store",
+    "HiCacheFastFile",
+)
+
+StorageBackendFactory.register_backend(
     "sim", "sglang.srt.mem_cache.storage.sim_storage", "SimHiCacheStorage"
 )
 
@@ -239,6 +250,10 @@ StorageBackendFactory.register_backend(
     "mooncake",
     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store",
     "MooncakeStore",
+)
+
+StorageBackendFactory.register_backend(
+    "kvcr", "sglang.srt.mem_cache.storage.kvcr.kvcr_store", "KVCRStore"
 )
 
 StorageBackendFactory.register_backend(
