@@ -709,7 +709,7 @@ class TestLocalResultBootstrap(CustomTestCase):
             with self.subTest(votes=votes):
                 self.assertEqual(self._decisions(votes), [False] * 3)
 
-    def test_unknown_registration_and_dummy_rank_keep_ring(self):
+    def test_unknown_registration_keeps_ring(self):
         self.assertEqual(self._decisions([None, True, True]), [False] * 3)
 
     def test_decode_registration_must_prove_it_pulls_last_stage(self):
@@ -719,11 +719,11 @@ class TestLocalResultBootstrap(CustomTestCase):
             "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
         }
         info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
-        manager.transfer_infos = {7: {"decode": info}}
+        # An MLA decode rank paired with another prefill TP rank takes neither KV
+        # nor aux from this one; it is skipped before its registration is read.
+        dummy = SimpleNamespace(is_dummy=True, mooncake_session_id="other")
+        manager.transfer_infos = {7: {"decode": info, "other": dummy}}
         self.assertTrue(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
-        info.is_dummy = True
-        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
-        info.is_dummy = False
         manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
         self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
         manager.decode_kv_args_table.clear()
