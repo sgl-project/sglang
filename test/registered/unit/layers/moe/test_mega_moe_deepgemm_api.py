@@ -160,7 +160,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         deep_gemm = self.deep_gemm
         deep_gemm.set_num_sms(148)
         self._max_num_sms_patcher.stop()
-        mega_moe._mega_moe_max_num_sms.cache_clear()
+        mega_moe.configure_mega_moe_hisparse_prefetch(False)
         env_field = mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
         try:
             with (
@@ -175,13 +175,14 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             ):
                 cases = [
                     # Plain serving keeps the legacy 2-SM margin.
-                    ({}, 146),
+                    ({}, False, 146),
                     # HiCache direct backend uses DMA copy engines, not SMs.
                     (
                         {
                             "enable_hierarchical_cache": True,
                             "hicache_io_backend": "direct",
                         },
+                        False,
                         146,
                     ),
                     # HiCache kernel backend (4-CTA TMA load + backup) reserves 8 SMs.
@@ -190,24 +191,68 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             "enable_hierarchical_cache": True,
                             "hicache_io_backend": "kernel",
                         },
+                        False,
                         140,
                     ),
-                    # HiSparse prefetch + kernel backup reserves 8 SMs regardless of hicache_io_backend.
+                    # DeepSeek-V4 / non-shared-index PD decode HiSparse: no prefetch,
+                    # direct-to-host skips staging, ModelRunner waits for backup ->
+                    # keep the legacy 2-SM margin.
                     (
                         {
                             "enable_hisparse": True,
+                            "disaggregation_mode": "decode",
                             "hicache_io_backend": "direct",
                         },
+                        False,
+                        146,
+                    ),
+                    # PD prefill HiSparse has no concurrent staging/prefetch -> 2 SMs.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "prefill",
+                        },
+                        False,
+                        146,
+                    ),
+                    # Shared-index PD decode HiSparse overlaps 4-CTA prefetch_stream -> 4 SMs.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "decode",
+                        },
+                        True,
+                        144,
+                    ),
+                    # Non-PD HiSparse without shared-index prefetch overlaps 4-CTA
+                    # write_staging_stream -> 4 SMs.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "null",
+                        },
+                        False,
+                        144,
+                    ),
+                    # Non-PD HiSparse with shared-index prefetch overlaps both
+                    # prefetch_stream and write_staging_stream -> 8 SMs.
+                    (
+                        {
+                            "enable_hisparse": True,
+                            "disaggregation_mode": "null",
+                        },
+                        True,
                         140,
                     ),
                 ]
-                for overrides, expected_sms in cases:
+                for overrides, has_prefetch, expected_sms in cases:
                     with (
-                        self.subTest(overrides=overrides),
+                        self.subTest(overrides=overrides, has_prefetch=has_prefetch),
                         get_context().override_server_args(
                             model_path="dummy", **overrides
                         ),
                     ):
+                        mega_moe.configure_mega_moe_hisparse_prefetch(has_prefetch)
                         with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
                             self.assertEqual(deep_gemm.get_num_sms(), expected_sms)
                         self.assertEqual(deep_gemm.get_num_sms(), 148)
@@ -218,10 +263,86 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     enable_hierarchical_cache=True,
                     hicache_io_backend="kernel",
                 ):
+                    mega_moe.configure_mega_moe_hisparse_prefetch(False)
                     with mega_moe._configure_mega_moe_deep_gemm_num_sms(
                         deep_gemm, min_reserved_num_sms=16
                     ):
                         self.assertEqual(deep_gemm.get_num_sms(), 132)
+
+            # Cached resolution: repeated eager-forward calls do not re-read env
+            # or RuntimeContext memory config once resolved for a serving config.
+            with (
+                get_context().override_server_args(model_path="dummy"),
+                patch.object(mega_moe, "_device_sm", 100),
+                patch.object(env_field, "is_set", return_value=False) as mock_is_set,
+                patch.object(env_field, "get", return_value=2) as mock_get,
+                patch.object(
+                    mega_moe,
+                    "get_memory",
+                    wraps=mega_moe.get_memory,
+                ) as mock_get_memory,
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=148),
+                ),
+            ):
+                mega_moe.configure_mega_moe_hisparse_prefetch(False)
+                for _ in range(10):
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        self.assertEqual(deep_gemm.get_num_sms(), 146)
+                self.assertEqual(mock_get.call_count, 1)
+                self.assertEqual(mock_is_set.call_count, 1)
+                self.assertEqual(mock_get_memory.call_count, 1)
+
+            # allocate_mega_moe_buffers resolves target shared-index prefetch and
+            # does not let a subsequent draft worker clobber the target setting.
+            shared_index_cfg = SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"],
+                index_topk=2048,
+                index_topk_freq=2,
+                num_hidden_layers=4,
+            )
+            dsv4_cfg = SimpleNamespace(
+                architectures=["DeepseekV4ForCausalLM"],
+                index_topk=512,
+                num_hidden_layers=4,
+            )
+            empty_model = torch.nn.Module()
+            with (
+                patch.object(mega_moe, "_device_sm", 100),
+                patch.object(env_field, "is_set", return_value=False),
+                patch.object(env_field, "get", return_value=2),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=148),
+                ),
+                patch.object(
+                    mega_moe,
+                    "get_moe_a2a_backend",
+                    return_value=MoeA2ABackend.NONE,
+                ),
+                get_context().override_server_args(
+                    model_path="dummy",
+                    enable_hisparse=True,
+                    disaggregation_mode="decode",
+                ),
+            ):
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model, hf_text_config=shared_index_cfg, is_draft_worker=False
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
+                # Draft worker without shared-index config must not reset target cap.
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model, hf_text_config=dsv4_cfg, is_draft_worker=True
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 144)
+                # Target without shared-index prefetch (DeepSeek-V4 PD decode) -> 146.
+                mega_moe.allocate_mega_moe_buffers(
+                    empty_model, hf_text_config=dsv4_cfg, is_draft_worker=False
+                )
+                self.assertEqual(mega_moe._mega_moe_max_num_sms(), 146)
 
             # Explicit SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS overrides auto-IO reservation.
             with (
@@ -240,6 +361,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     enable_hisparse=True,
                 ),
             ):
+                mega_moe.configure_mega_moe_hisparse_prefetch(True)
                 with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
                     self.assertEqual(deep_gemm.get_num_sms(), 148)
                 # Explicit per-caller min_reserved_num_sms still applies.
@@ -257,9 +379,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     hicache_io_backend="kernel",
                 ),
             ):
+                mega_moe.configure_mega_moe_hisparse_prefetch(False)
                 self.assertIsNone(mega_moe._mega_moe_max_num_sms())
         finally:
-            mega_moe._mega_moe_max_num_sms.cache_clear()
+            mega_moe.configure_mega_moe_hisparse_prefetch(False)
             self._max_num_sms_patcher.start()
 
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):

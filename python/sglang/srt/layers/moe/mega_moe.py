@@ -37,7 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -127,12 +127,24 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-# Concurrent KV host/device copy kernels on SM100+ (HiCache TMA launches
-# TMA_BLOCK_QUOTA=4 exclusive-SM CTAs per stream across H2D load and D2H
-# backup; HiSparse pairs a 4-CTA prefetch stream with kernel-backed backup/
-# staging). Reserving 8 SMs lets up to two 4-CTA IO streams overlap persistent
-# MegaMoE without stalling its whole-grid software barrier.
-_CONCURRENT_IO_RESERVED_SMS = 8
+# Each concurrent KV host/device copy stream on SM100+ launches 4 exclusive-SM
+# CTAs (HiCache TMA uses TMA_BLOCK_QUOTA=4 per stream across H2D load and D2H
+# backup; HiSparse uses _prefetch_copy_blocks=4 on prefetch_stream and 4-CTA
+# kernel backup on write_staging_stream in non-PD serving). Reserving 4 SMs per
+# active stream (capped at 8) lets concurrent IO overlap persistent MegaMoE
+# without stalling its whole-grid software barrier.
+_CONCURRENT_IO_STREAM_RESERVED_SMS = 4
+_CONCURRENT_IO_MAX_RESERVED_SMS = 8
+
+_hisparse_has_shared_index_prefetch: bool = False
+
+
+def configure_mega_moe_hisparse_prefetch(enabled: bool) -> None:
+    """Record whether the target model enables HiSparse shared-index prefetch
+    and clear the cached SM budget for the current serving config."""
+    global _hisparse_has_shared_index_prefetch
+    _hisparse_has_shared_index_prefetch = bool(enabled)
+    _mega_moe_max_num_sms.cache_clear()
 
 
 def _concurrent_io_reserved_num_sms() -> int:
@@ -141,27 +153,37 @@ def _concurrent_io_reserved_num_sms() -> int:
     except ValueError:
         # RuntimeContext may be unpublished in standalone kernel/unit tests.
         return 0
-    uses_hicache_kernel_io = (
-        memory.enable_hierarchical_cache and memory.hicache_io_backend == "kernel"
-    )
-    if uses_hicache_kernel_io or memory.enable_hisparse:
-        return _CONCURRENT_IO_RESERVED_SMS
-    return 0
+    if memory.enable_hierarchical_cache and memory.hicache_io_backend == "kernel":
+        return _CONCURRENT_IO_MAX_RESERVED_SMS
+    if not memory.enable_hisparse:
+        return 0
+    reserved = 0
+    if _hisparse_has_shared_index_prefetch:
+        reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
+    try:
+        disagg_mode = get_disagg().disaggregation_mode
+    except ValueError:
+        disagg_mode = "null"
+    if disagg_mode == "null":
+        # Non-PD serving admits prefilled requests via admit_request_into_staging
+        # (overlapping write_staging_stream kernel backup with subsequent steps).
+        # PD decode skips staging (admit_request_direct) and ModelRunner waits
+        # for decode_backup_stream before replay, so PD decode without
+        # shared-index prefetch keeps the default 2-SM margin.
+        reserved += _CONCURRENT_IO_STREAM_RESERVED_SMS
+    return min(reserved, _CONCURRENT_IO_MAX_RESERVED_SMS)
 
 
-@functools.lru_cache(maxsize=1)
-def _device_num_sms() -> int:
-    # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
-    # indexer reconfigure that process-wide, so reserving on top would compound.
-    return torch.cuda.get_device_properties(device="cuda").multi_processor_count
-
-
+@functools.lru_cache(maxsize=4)
 def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
         return None
 
+    # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
+    # indexer reconfigure that process-wide, so reserving on top would compound.
+    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
     env_field = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
     env_reserved_num_sms = env_field.get()
     if env_field.is_set():
@@ -169,10 +191,7 @@ def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     else:
         base_reserved = max(env_reserved_num_sms, _concurrent_io_reserved_num_sms())
     reserved_num_sms = max(base_reserved, min_reserved_num_sms, 0)
-    return max(2, _device_num_sms() - reserved_num_sms)
-
-
-_mega_moe_max_num_sms.cache_clear = _device_num_sms.cache_clear
+    return max(2, num_sms - reserved_num_sms)
 
 
 def _mega_moe_target_num_sms(
@@ -467,9 +486,30 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
-def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
+def allocate_mega_moe_buffers(
+    model: torch.nn.Module,
+    *,
+    hf_text_config=None,
+    is_draft_worker: bool = False,
+) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
+    if not is_draft_worker:
+        has_prefetch = False
+        try:
+            enable_hisparse = get_memory().enable_hisparse
+        except ValueError:
+            enable_hisparse = False
+        if enable_hisparse and hf_text_config is not None:
+            from sglang.srt.managers.hisparse_coordinator import (
+                resolve_shared_index_layers,
+            )
+
+            has_prefetch = (
+                resolve_shared_index_layers(hf_text_config=hf_text_config, log=False)
+                is not None
+            )
+        configure_mega_moe_hisparse_prefetch(has_prefetch)
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return

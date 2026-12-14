@@ -908,7 +908,11 @@ class ModelRunner:
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
         )
-        allocate_mega_moe_buffers(self.model)
+        allocate_mega_moe_buffers(
+            self.model,
+            hf_text_config=self.model_config.hf_text_config,
+            is_draft_worker=self.is_draft_worker,
+        )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(

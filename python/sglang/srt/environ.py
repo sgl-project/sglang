@@ -1834,8 +1834,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
-    # When unset, MegaMoE reserves additional SMs (8) when HiCache kernel IO
-    # or HiSparse is enabled; setting this env var overrides that default.
+    # When unset, MegaMoE reserves additional SMs for active concurrent KV
+    # kernel IO streams (8 for HiCache kernel IO, 4 per active HiSparse
+    # shared-index prefetch or non-PD staging stream); setting this env var
+    # overrides that default.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)

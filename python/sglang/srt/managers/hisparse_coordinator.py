@@ -102,6 +102,7 @@ class HiSparseTokenStats(NamedTuple):
 def resolve_shared_index_layers(
     *,
     hf_text_config,
+    log: bool = True,
 ) -> Optional[List[bool]]:
     """Per-layer "reuses the previous layer's top-k index" pattern, or None.
 
@@ -125,25 +126,28 @@ def resolve_shared_index_layers(
         pattern[provider] or (provider + 1 < num_layers and pattern[provider + 1])
         for provider in dsa_shared_kv_providers(hf_text_config)
     ):
-        logger.warning(
-            "HiSparse shared-index prefetch is unsupported when a shared-KV "
-            "provider layer belongs to a shared-index group; falling back to "
-            "synchronous swap-in."
-        )
+        if log:
+            logger.warning(
+                "HiSparse shared-index prefetch is unsupported when a shared-KV "
+                "provider layer belongs to a shared-index group; falling back to "
+                "synchronous swap-in."
+            )
         return None
     # Speculative decoding is supported by the HiSparse multi-step swap path;
     # only pipeline parallelism still prevents the shared-index prefetch plan.
     if get_parallel().pp_size != 1:
-        logger.warning(
-            "HiSparse shared-index prefetch is unsupported under pipeline "
-            "parallelism; falling back to synchronous swap-in."
-        )
+        if log:
+            logger.warning(
+                "HiSparse shared-index prefetch is unsupported under pipeline "
+                "parallelism; falling back to synchronous swap-in."
+            )
         return None
     if envs.SGLANG_DISABLE_HISPARSE_PREFETCH.get():
-        logger.info(
-            "HiSparse shared-index prefetch disabled via "
-            "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
-        )
+        if log:
+            logger.info(
+                "HiSparse shared-index prefetch disabled via "
+                "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
+            )
         return None
     return pattern
 
