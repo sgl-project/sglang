@@ -12,6 +12,7 @@ from sglang.srt.disaggregation.media_metadata import (
     grid_row,
     image_mrope,
     import_metadata,
+    prepare_metadata,
     validate_server_args,
 )
 from sglang.srt.disaggregation.utils import CustomizedInfoError, MetadataBuffers
@@ -85,6 +86,28 @@ class TestMediaMetadata(CustomTestCase):
         for grid in ([], [1, 2], [0, 4, 4], [2, 4, 4], [1, 3, 4], [1, True, 4]):
             with self.subTest(grid=grid), self.assertRaises(ValueError):
                 grid_row(grid, merge_size=2)
+
+    def test_rank_votes_precede_mutation(self):
+        payload = export_metadata(prefill_request(), merge_size=2, capacity=4096)
+        req = decode_request()
+        result = prepare_metadata(
+            payload,
+            req,
+            merge_size=2,
+            image_token_id=IMAGE_TOKEN_ID,
+            expected_image_tokens=6,
+        )
+        digest = result.digest
+        for votes in ([digest], [digest, None], [digest, bytes(32)]):
+            with self.subTest(votes=votes), self.assertRaisesRegex(ValueError, "ranks"):
+                result.commit(req, votes=votes, world_size=2)
+            self.assertIsNone(req.multimodal_inputs)
+            self.assertEqual(list(req.origin_input_ids), EXPANDED_IDS)
+
+        result.commit(req, votes=[digest, digest], world_size=2)
+        self.assertEqual(req.multimodal_inputs.mm_items[0].identity, IDENTITY)
+        with self.assertRaisesRegex(ValueError, "already committed"):
+            result.commit(req, votes=[digest, digest], world_size=2)
 
     def test_transfer_restores_prefill_identity_without_pixels(self):
         prefill = prefill_request()

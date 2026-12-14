@@ -10,10 +10,15 @@ from __future__ import annotations
 import hashlib
 import struct
 from array import array
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import msgspec
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req_types import MultimodalInputs
 
 
 def media_mode() -> str:
@@ -179,6 +184,30 @@ def export_metadata(req, *, merge_size: int, capacity: int) -> bytes:
     return payload
 
 
+@dataclass(frozen=True)
+class PreparedMedia:
+    """Rank-local result. Only the digest needs to cross the Decode group."""
+
+    digest: bytes
+    padded_ids: array
+    inputs: MultimodalInputs
+
+    def commit(self, req, *, votes: list[bytes | None], world_size: int) -> None:
+        # The transfer queue supplies one slot per rank for the same request
+        # and bootstrap room. A failed local validation contributes None.
+        if (
+            world_size < 1
+            or len(votes) != world_size
+            or any(vote != self.digest for vote in votes)
+        ):
+            raise ValueError("Decode ranks disagree on media metadata")
+        if req.multimodal_inputs is not None:
+            raise ValueError("Decode media metadata already committed")
+        req.origin_input_ids = self.padded_ids
+        req.extend_image_inputs(self.inputs)
+        req.full_untruncated_fill_ids = self.padded_ids + array("q", req.output_ids)
+
+
 def import_metadata(
     payload: bytes,
     req,
@@ -187,7 +216,28 @@ def import_metadata(
     image_token_id: int,
     expected_image_tokens: int,
 ) -> None:
-    """Validate before mutating the request; KV has already been allocated."""
+    # Startup still permits a single rank only. Keep collectives out of
+    # this per-request path until the transfer queue orders the votes.
+    prepared = prepare_metadata(
+        payload,
+        req,
+        merge_size=merge_size,
+        image_token_id=image_token_id,
+        expected_image_tokens=expected_image_tokens,
+    )
+    if prepared is not None:
+        prepared.commit(req, votes=[prepared.digest], world_size=1)
+
+
+def prepare_metadata(
+    payload: bytes,
+    req,
+    *,
+    merge_size: int,
+    image_token_id: int,
+    expected_image_tokens: int,
+) -> PreparedMedia | None:
+    """Validate and stage the local result, leaving the request untouched."""
     from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
     from sglang.srt.multimodal.modality import Modality
 
@@ -249,6 +299,5 @@ def import_metadata(
         mrope_positions=positions,
         mrope_position_delta=delta,
     )
-    req.origin_input_ids = padded_ids
-    req.extend_image_inputs(mm)
-    req.full_untruncated_fill_ids = req.origin_input_ids + array("q", req.output_ids)
+    # The prompt digest alone cannot distinguish two images of the same shape.
+    return PreparedMedia(hashlib.sha256(payload).digest(), padded_ids, mm)
