@@ -1,10 +1,12 @@
 """Unit tests for server_batch against fake servers: spreading a /generate over
-per-DP-rank listeners, and connecting with --base-url alone."""
+per-DP-rank listeners, connecting with --base-url alone, and the /start_profile
+body."""
 
 import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -397,6 +399,23 @@ class TestConnectWithBaseUrl(CustomTestCase):
         # Resolving a model path would look it up on the Hugging Face Hub.
         with patch.object(ServerArgs, "resolve_once", lambda self: None):
             self.assertEqual(self._cli_main("--model-path", "given"), "given")
+
+    def test_profile_sends_detailed_annotations_only_when_requested(self):
+        def start_profile_bodies():
+            return [
+                body
+                for method, path, body in self.server.requests
+                if path == "/start_profile"
+            ]
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            profile = ["--profile", "--profile-output-dir", output_dir]
+            self._cli_main(*profile)
+            self._cli_main(*profile, "--profile-detailed-annotations")
+
+        plain, annotated = start_profile_bodies()
+        self.assertNotIn("detailed_annotations", plain)
+        self.assertIs(annotated["detailed_annotations"], True)
 
     def test_launch_still_requires_a_model(self):
         with (
