@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 
 if TYPE_CHECKING:
@@ -17,8 +16,6 @@ if TYPE_CHECKING:
 
 def supports_kv_only_prefill(model_runner: ModelRunner) -> bool:
     """Use the same launch-time gate for eager execution and graph capture."""
-    if not envs.SGLANG_ENABLE_DLLM_KV_ONLY_PREFILL.get():
-        return False
     args = model_runner.server_args
     model = model_runner.model
     return (
