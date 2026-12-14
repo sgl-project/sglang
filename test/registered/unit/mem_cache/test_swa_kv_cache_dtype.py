@@ -2,10 +2,12 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache import kv_cache_configurator
 from sglang.srt.mem_cache.kv_cache_dtype import (
     bf16_swa_kv_default,
     kv_cache_dtype_str,
@@ -77,6 +79,49 @@ class TestSwaKvCacheDtype(CustomTestCase):
         self.assertEqual(pool_layer_kv_dtype(mixed, 1), BF16)
         self.assertEqual(pool_layer_kv_dtype(mixed, 2), FP8)
         self.assertEqual(pool_layer_kv_dtype(SimpleNamespace(dtype=FP8), 1), FP8)
+
+    def test_cuda_hybrid_builder_passes_swa_dtype(self):
+        # The CUDA hybrid-SWA builder (the path VR takes) must hand the window
+        # dtype to the pool; without it SWAKVPool builds the window in FP8.
+        cfg = SimpleNamespace(
+            is_hybrid_swa_compress=False,
+            kv_cache_dtype_str="fp8_e4m3",
+            kv_cache_dtype=FP8,
+            swa_kv_cache_dtype=BF16,
+            layer_info=SimpleNamespace(
+                swa_attention_layer_ids=[0], full_attention_layer_ids=[1]
+            ),
+            draft_swa_full_capacity=False,
+            pool_page_size=64,
+            post_capture_kv_active=False,
+            model_config=SimpleNamespace(
+                get_num_kv_heads=lambda tp, dcp: 1, head_dim=64
+            ),
+            device="cpu",
+        )
+        pool = mock.MagicMock(name="SWAKVPool")
+        ctx = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=1,
+            speculative_algorithm=None,
+            features=SimpleNamespace(enable_memory_saver=False),
+        )
+        with mock.patch.multiple(
+            kv_cache_configurator,
+            SWAKVPool=pool,
+            get_parallel=lambda: ctx,
+            get_spec=lambda: ctx,
+            get_exec=lambda: ctx,
+        ):
+            kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool(
+                cfg,
+                full_max_total_num_tokens=128,
+                swa_max_total_num_tokens=64,
+                mha_pool_class=object,
+            )
+        kwargs = pool.call_args.kwargs
+        self.assertEqual(kwargs["dtype"], FP8)
+        self.assertEqual(kwargs["swa_dtype"], BF16)
 
 
 if __name__ == "__main__":
