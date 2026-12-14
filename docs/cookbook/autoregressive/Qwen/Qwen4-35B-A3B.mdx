@@ -2,6 +2,7 @@
 title: Qwen4-35B-A3B
 description: "Deploy Qwen4-35B-A3B with SGLang — day-0 recipes for Qwen's next-generation hybrid GDN + QSA Mixture-of-Experts model on NVIDIA, AMD, PPU, and local devices."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 tag: NEW
 ---
 
