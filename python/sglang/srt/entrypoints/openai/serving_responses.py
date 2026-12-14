@@ -2570,13 +2570,17 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         def _append_to_prev_or_new_user(content: Any, turn: Optional[dict]) -> None:
             """Place a user turn, folding it into the one before it when that is a
-            user turn too: templates that alternate roles reject two in a row."""
+            user turn too: templates that alternate roles reject two in a row. Two
+            turns that each carry media of their own stay separate, but content with
+            no media of its own cannot move an image into the other turn's
+            placeholder, so it folds and keeps the roles alternating."""
             if (
                 other_msgs
                 and isinstance(other_msgs[-1], dict)
                 and other_msgs[-1].get("role") == "user"
-                and not (
-                    _has_media(content) or _has_media(other_msgs[-1].get("content"))
+                and (
+                    not _has_media(content)
+                    or not _has_media(other_msgs[-1].get("content"))
                 )
             ):
                 prev = dict(other_msgs[-1])
@@ -2599,25 +2603,48 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return
             _append_to_prev_or_new_user(_take_pending(), None)
 
-        def _keeps_thinking_boundary() -> bool:
-            """Whether this encoder frames assistant thinking by position: dsv32
-            renders a thinking block only after the last user message, so an
-            appended user turn rewrites every earlier assistant block."""
-            return getattr(self, "chat_encoding_spec", None) == "dsv32"
+        def _last_user_index() -> int:
+            for index in range(len(other_msgs) - 1, -1, -1):
+                msg = other_msgs[index]
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    return index
+            return -1
+
+        def _moves_thinking_boundary() -> bool:
+            """Whether a user turn appended here would rewrite an earlier assistant
+            block. dsv32 frames assistant thinking by position: it renders a thinking
+            block for the assistant turns that follow the last user one and rejects a
+            turn there that carries neither reasoning nor a call. So where those turns
+            still render one, a user turn would drop their reasoning and re-prefill
+            everything after them; a plain reply is the opposite case, valid only
+            behind a new user boundary."""
+            if getattr(self, "chat_encoding_spec", None) != "dsv32":
+                return False
+            turns = [
+                msg
+                for msg in other_msgs[_last_user_index() + 1 :]
+                if isinstance(msg, dict) and msg.get("role") == "assistant"
+            ]
+            return bool(turns) and all(
+                msg.get("reasoning_content") or msg.get("tool_calls") for msg in turns
+            )
 
         def _flush_trailing_instruction() -> None:
-            """Place an instruction that arrives after the last user turn. Where the
-            thinking boundary is positional, a user turn would move it and rewrite
-            the earlier assistant blocks, re-prefilling everything after them; a
-            system message renders in place and is not counted as a user turn."""
+            """Place an instruction that arrives after the last user turn.
+
+            A user turn keeps the generation marker the encoder writes for the answer
+            that follows it, and folds into the user turn before it so no template
+            sees two in a row. Where that would rewrite an earlier assistant block the
+            prefix matters more: a system message renders in place, is not counted as
+            a user turn, and leaves the thinking boundary where it is."""
             if not pending_instructions:
                 return
-            if not other_msgs or not _keeps_thinking_boundary():
-                _flush_pending_to_prev_or_new()
+            if _moves_thinking_boundary():
+                content = _take_pending()
+                if content:
+                    other_msgs.append({"role": "system", "content": content})
                 return
-            content = _take_pending()
-            if content:
-                other_msgs.append({"role": "system", "content": content})
+            _flush_pending_to_prev_or_new()
 
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
