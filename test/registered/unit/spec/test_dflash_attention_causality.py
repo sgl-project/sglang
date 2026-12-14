@@ -32,12 +32,9 @@ def _draft_config(
     }
     if dflash_causal is not _UNSET:
         dflash_config["causal"] = dflash_causal
-    fields = dict(
-        num_hidden_layers=len(layer_types),
-        layer_types=list(layer_types),
-        sliding_window=8,
-        dflash_config=dflash_config,
-    )
+    fields = dict(num_hidden_layers=2, sliding_window=8, dflash_config=dflash_config)
+    if layer_types is not None:
+        fields["layer_types"] = list(layer_types)
     if is_causal is not _UNSET:
         fields["is_causal"] = is_causal
     return PretrainedConfig(**fields)
@@ -77,6 +74,30 @@ def test_layer_causality_precedence(is_causal, dflash_causal, expected):
 def test_sliding_window_is_kept_when_dflash_config_makes_layer_bidirectional():
     config = _draft_config(dflash_causal=False)
     assert _get_dflash_layer_attention_params(config, 1) == (7, BIDIRECTIONAL)
+
+
+@pytest.mark.parametrize(
+    "is_causal, dflash_causal, expected",
+    [
+        (_UNSET, _UNSET, BIDIRECTIONAL),
+        (_UNSET, True, CAUSAL),
+        (True, False, CAUSAL),
+        (False, True, BIDIRECTIONAL),
+    ],
+    ids=[
+        "default",
+        "dflash-causal",
+        "is_causal-over-dflash-noncausal",
+        "is_noncausal-over-dflash-causal",
+    ],
+)
+def test_draft_without_layer_types_honors_declared_causality(
+    is_causal, dflash_causal, expected
+):
+    config = _draft_config(
+        is_causal=is_causal, dflash_causal=dflash_causal, layer_types=None
+    )
+    assert _get_dflash_layer_attention_params(config, 0) == (-1, expected)
 
 
 def _check_dcp_mla_draft(*, is_causal=_UNSET, dflash_causal=_UNSET):

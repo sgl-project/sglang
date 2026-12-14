@@ -138,7 +138,9 @@ def _get_dflash_layer_attention_params(
 ) -> Tuple[int, AttentionType]:
     layer_types = get_dflash_layer_types(config)
     if layer_types is None:
-        return -1, AttentionType.ENCODER_ONLY
+        return -1, _get_dflash_attention_type(
+            config, default=AttentionType.ENCODER_ONLY
+        )
     if layer_id >= len(layer_types):
         raise ValueError(
             "DFLASH config.layer_types must contain one entry per draft layer. "
