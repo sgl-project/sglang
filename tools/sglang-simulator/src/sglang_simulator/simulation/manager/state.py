@@ -8,7 +8,10 @@ class StateManager:
     _current_inference_dur: float = 0
     _hicache_l2_load_dur: float = 0
     _hicache_l2_load_layer_ids: set[int] = set()
+    _hicache_l2_load_serialized: bool = False
+    _hicache_l2_load_fenced: bool = False
     _hicache_l2_outer_loop_depth: int = 0
+    _hicache_l2_outer_loop_pipelined: bool = True
     _hicache_l2_outer_layer_has_load: bool = False
     _hicache_l2_backup_dur: float = 0
     _hicache_l2_load_call_count: int = 0
@@ -57,7 +60,10 @@ class StateManager:
         cls._hicache_l2_backup_dur = 0
         cls._hicache_l2_load_dur = 0
         cls._hicache_l2_load_layer_ids = set()
+        cls._hicache_l2_load_serialized = False
+        cls._hicache_l2_load_fenced = False
         cls._hicache_l2_outer_loop_depth = 0
+        cls._hicache_l2_outer_loop_pipelined = True
         cls._hicache_l2_outer_layer_has_load = False
         cls._hicache_l2_load_call_count = 0
         cls._hicache_l2_load_segment_count = 0
@@ -78,10 +84,17 @@ class StateManager:
 
     @classmethod
     @contextmanager
-    def hicache_l2_outer_layer_scope(cls):
-        """Track L2 load layers by outer model layer index instead of pool-local ids."""
+    def hicache_l2_outer_layer_scope(cls, *, pipelined: bool = True):
+        """Track L2 load layers by outer model layer index instead of pool-local ids.
+
+        When ``pipelined`` is False (e.g. whole-transfer restores without a
+        per-layer completion callback or copies on the forward stream), the
+        step's H2D load is serialized before compute (``load_layers == 1``).
+        """
         prev_has_load = cls._hicache_l2_outer_layer_has_load
+        prev_pipelined = cls._hicache_l2_outer_loop_pipelined
         cls._hicache_l2_outer_loop_depth += 1
+        cls._hicache_l2_outer_loop_pipelined = pipelined
         cls._hicache_l2_outer_layer_has_load = False
         try:
             yield
@@ -89,6 +102,7 @@ class StateManager:
             cls._hicache_l2_outer_loop_depth = max(
                 cls._hicache_l2_outer_loop_depth - 1, 0
             )
+            cls._hicache_l2_outer_loop_pipelined = prev_pipelined
             cls._hicache_l2_outer_layer_has_load = prev_has_load
 
     @classmethod
@@ -98,13 +112,20 @@ class StateManager:
             cls._hicache_l2_outer_layer_has_load = False
 
     @classmethod
+    def mark_hicache_l2_load_fenced(cls) -> None:
+        cls._hicache_l2_load_fenced = True
+
+    @classmethod
     def inc_hicache_l2_load_dur(
         cls, dur: float, layer_id: Optional[int] = None
     ) -> None:
         cls._hicache_l2_load_dur += dur
         if cls._hicache_l2_outer_loop_depth > 0:
             if dur > 0:
-                cls._hicache_l2_outer_layer_has_load = True
+                if cls._hicache_l2_outer_loop_pipelined:
+                    cls._hicache_l2_outer_layer_has_load = True
+                else:
+                    cls._hicache_l2_load_serialized = True
         elif layer_id is not None:
             cls._hicache_l2_load_layer_ids.add(int(layer_id))
 
@@ -127,18 +148,28 @@ class StateManager:
 
     @classmethod
     def pop_hicache_l2_load_dur(cls) -> float:
-        dur = cls._hicache_l2_load_dur
-        cls._hicache_l2_load_dur = 0
-        cls._hicache_l2_load_layer_ids.clear()
+        dur, _, _ = cls.pop_hicache_l2_load_timing()
         return dur
 
     @classmethod
     def pop_hicache_l2_load_dur_and_layers(cls) -> tuple[float, int]:
+        dur, layers, _ = cls.pop_hicache_l2_load_timing()
+        return dur, layers
+
+    @classmethod
+    def pop_hicache_l2_load_timing(cls) -> tuple[float, int, bool]:
         dur = cls._hicache_l2_load_dur
-        layers = len(cls._hicache_l2_load_layer_ids)
+        layers = (
+            1
+            if cls._hicache_l2_load_serialized
+            else len(cls._hicache_l2_load_layer_ids)
+        )
+        fenced = cls._hicache_l2_load_fenced
         cls._hicache_l2_load_dur = 0
         cls._hicache_l2_load_layer_ids.clear()
-        return dur, max(layers, 1)
+        cls._hicache_l2_load_serialized = False
+        cls._hicache_l2_load_fenced = False
+        return dur, max(layers, 1), fenced
 
     @classmethod
     def pop_hicache_l2_load_stats(cls) -> dict:

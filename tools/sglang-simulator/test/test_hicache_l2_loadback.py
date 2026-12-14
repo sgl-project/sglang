@@ -9,6 +9,7 @@ import pytest
 import torch
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.simulation.sglang import forward_timing
+from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.forward_timing import (
     AttentionDPTimingCoordinator,
     compute_pipelined_step_timing,
@@ -16,8 +17,9 @@ from sglang_simulator.simulation.sglang.forward_timing import (
 from sglang_simulator.simulation.sglang.mem_pool_host import (
     C_L2TransferEngineHook,
     _install_transport_methods,
-    _sim_backup_from_device_all_layer,
+    _sim_backup_from_device_all_layer_physical,
     _sim_load_to_device_per_layer,
+    _sim_load_to_device_per_layer_physical,
 )
 from sglang_simulator.simulation.types import PlatformConfig
 
@@ -119,11 +121,12 @@ def test_physical_hooks_and_unified_envelope_pool():
     _install_transport_methods(_Delegating)
 
     assert (
-        _Overriding.load_to_device_per_layer_physical is _sim_load_to_device_per_layer
+        _Overriding.load_to_device_per_layer_physical
+        is _sim_load_to_device_per_layer_physical
     )
     assert (
         _Overriding.backup_from_device_all_layer_physical
-        is _sim_backup_from_device_all_layer
+        is _sim_backup_from_device_all_layer_physical
     )
     assert "load_to_device_per_layer_physical" not in _Delegating.__dict__
 
@@ -155,7 +158,86 @@ def test_physical_hooks_and_unified_envelope_pool():
     assert d2h_dur == pytest.approx(expected_d2h, rel=1e-4)
 
 
-def test_l2_transfer_engine_outer_layer_counting():
+@pytest.mark.parametrize(
+    ("row_bytes", "expected_total_bytes"),
+    [
+        (9216, 36864),  # MiniMax NVFP4 Index K: 2 pages x 2 layers x 9,216 B
+        (18432, 73728),  # MiniMax NVFP4 Main KV: 2 pages x 2 layers x 18,432 B
+    ],
+)
+@pytest.mark.parametrize("with_bf16_sched_dtype", [False, True])
+def test_page_row_pool_physical_and_logical_accounting(
+    monkeypatch, row_bytes, expected_total_bytes, with_bf16_sched_dtype
+):
+    if with_bf16_sched_dtype:
+        sched_cfg = SimpleNamespace(kv_cache_data_type=SimpleNamespace(bytes=2))
+        monkeypatch.setattr(
+            ConfigManager, "get_scheduler_config", classmethod(lambda cls: sched_cfg)
+        )
+
+    class _PageRowPool:
+        page_size = 128
+        layer_num = 2
+        dtype = torch.uint8
+
+        def __init__(self):
+            pass
+
+        @property
+        def page_bytes(self) -> int:
+            return self.layer_num * self.row_bytes
+
+        def get_size_per_token(self) -> int:
+            return self.page_bytes // self.page_size
+
+        def _transfer_page_indices(self, host_indices, device_indices, io_backend):
+            return (
+                host_indices[:: self.page_size] // self.page_size,
+                device_indices[:: self.page_size] // self.page_size,
+            )
+
+        def load_to_device_per_layer_physical(self, *a, **kw): ...
+        def backup_from_device_all_layer_physical(self, *a, **kw): ...
+
+    _PageRowPool.row_bytes = row_bytes
+    _install_transport_methods(_PageRowPool)
+    pool = _PageRowPool.__new__(_PageRowPool)
+
+    eff_bw = 32e9 * 0.85
+    expected_d2h = 4e-6 + expected_total_bytes / eff_bw
+
+    # Physical path receives pre-translated page indices from prepare_transfer_indices.
+    page_idx = torch.tensor([0, 1], dtype=torch.int64)
+    for layer_id in range(2):
+        pool.load_to_device_per_layer_physical(
+            None, page_idx, page_idx, layer_id, "kernel"
+        )
+    phys_dur, phys_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    phys_stats = StateManager.pop_hicache_l2_load_stats()
+    assert phys_dur > 0
+    assert phys_layers == 2
+    assert phys_stats["h2d_load_bytes"] == pytest.approx(expected_total_bytes)
+
+    pool.backup_from_device_all_layer_physical(None, page_idx, page_idx, "kernel")
+    assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(
+        expected_d2h, rel=1e-4
+    )
+
+    # Logical path receives token indices (256 tokens = 2 pages) and matches physical bytes.
+    token_idx = torch.arange(0, 256, dtype=torch.int64)
+    for layer_id in range(2):
+        pool.load_to_device_per_layer(None, token_idx, token_idx, layer_id, "kernel")
+    StateManager.pop_hicache_l2_load_dur_and_layers()
+    log_stats = StateManager.pop_hicache_l2_load_stats()
+    assert log_stats["h2d_load_bytes"] == pytest.approx(expected_total_bytes)
+
+    pool.backup_from_device_all_layer(None, token_idx, token_idx, "kernel")
+    assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(
+        expected_d2h, rel=1e-4
+    )
+
+
+def test_l2_transfer_engine_outer_layers_restore_and_fence():
     @dataclass
     class _Transfer:
         host_pool: object
@@ -167,6 +249,7 @@ def test_l2_transfer_engine_outer_layer_counting():
 
     class _FakeEngine:
         io_backend = "kernel"
+        _h2d_on_current_stream = False
 
         def submit_host_to_device(
             self,
@@ -235,21 +318,73 @@ def test_l2_transfer_engine_outer_layer_counting():
         transfer_layer_id_max=6,
         on_layer_done=done_layers.append,
     )
-    dur, layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    dur, layers, fenced = StateManager.pop_hicache_l2_load_timing()
     assert dur > 0
     assert layers == 6
+    assert not fenced
     assert done_layers == [0, 1, 2, 3, 4, 5]
 
-    # Unified envelope pool only loads on layer 0 even if outer loop runs 28 times.
+    # Unified envelope pool only loads on layer 0 even with a 28-layer outer loop.
     unified_cls = _make_unified_pool_class()
     unified_pool = unified_cls.__new__(unified_cls)
     engine.submit_host_to_device(
         [_Transfer(unified_pool, None, idx, idx)],
         transfer_layer_id_max=28,
+        on_layer_done=lambda _: None,
     )
-    u_dur, u_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+    u_dur, u_layers, u_fenced = StateManager.pop_hicache_l2_load_timing()
     assert u_dur > 0
     assert u_layers == 1
+    assert not u_fenced
+
+    # Whole-transfer restore (on_layer_done=None) must serialize (layers=1) and fence.
+    engine.submit_host_to_device(
+        [_Transfer(_LayerPool.__new__(_LayerPool), None, idx, idx)],
+        transfer_layer_id_max=3,
+    )
+    r_dur, r_layers, r_fenced = StateManager.pop_hicache_l2_load_timing()
+    assert r_dur > 0
+    assert r_layers == 1
+    assert r_fenced
+
+    # Same-stream copy (_h2d_on_current_stream=True) serializes even with a callback.
+    engine._h2d_on_current_stream = True
+    engine.submit_host_to_device(
+        [_Transfer(_LayerPool.__new__(_LayerPool), None, idx, idx)],
+        transfer_layer_id_max=3,
+        on_layer_done=lambda _: None,
+    )
+    s_dur, s_layers, s_fenced = StateManager.pop_hicache_l2_load_timing()
+    assert s_dur > 0
+    assert s_layers == 1
+    assert s_fenced
+
+    # HiCacheController.start_loading marks fenced only when load_fence_stream is set.
+    class _FakeController:
+        def __init__(self):
+            pass
+
+        def terminate_prefetch(self, op):
+            return 0, []
+
+        def _storage_hit_query(self, op):
+            return [], 0
+
+        def append_host_mem_release(self, host_indices):
+            pass
+
+        def start_loading(self):
+            return self._ret
+
+    C_HiCacheController.hook(_FakeController)
+    ctrl = _FakeController.__new__(_FakeController)
+    ctrl.load_fence_stream = object()
+    ctrl._ret = -1
+    assert ctrl.start_loading() == -1
+    assert not StateManager.pop_hicache_l2_load_timing()[2]
+    ctrl._ret = 0
+    assert ctrl.start_loading() == 0
+    assert StateManager.pop_hicache_l2_load_timing()[2]
 
 
 @pytest.mark.parametrize(
@@ -259,25 +394,38 @@ def test_l2_transfer_engine_outer_layer_counting():
         "stage_dur",
         "load_dur",
         "layers",
+        "load_start",
         "exp_ready",
         "exp_vis",
     ),
     [
         # Compute-bound layer-wise overlap: visible stall = load / L
-        (0.0, 0.0, 0.020, 0.007, 28, 10.020 + 0.007 / 28, 0.007 / 28),
+        (0.0, 0.0, 0.020, 0.007, 28, None, 10.020 + 0.007 / 28, 0.007 / 28),
         # H2D-bound layer-wise overlap: ready = now + load + fwd / L
-        (0.0, 0.0, 0.015, 0.022, 28, 10.022 + 0.015 / 28, 0.007 + 0.015 / 28),
+        (0.0, 0.0, 0.015, 0.022, 28, None, 10.022 + 0.015 / 28, 0.007 + 0.015 / 28),
         # Zero compute duration still waits for full L2 load completion
-        (0.0, 0.0, 0.0, 0.028, 28, 10.028, 0.028),
+        (0.0, 0.0, 0.0, 0.028, 28, None, 10.028, 0.028),
         # Single-shot all-layer pool (L=1): fully serialized
-        (0.0, 0.0, 0.020, 0.007, 1, 10.027, 0.007),
-        # Hidden behind prior forward or PP upstream activation
-        (10.030, 0.0, 0.020, 0.010, 28, 10.050, 0.0),
-        (10.005, 10.025, 0.010, 0.015, 14, 10.035, 0.0),
+        (0.0, 0.0, 0.020, 0.007, 1, None, 10.027, 0.007),
+        # Unfenced load hidden behind prior forward
+        (10.010, 0.0, 0.015, 0.022, 28, None, 10.025, 0.0),
+        # Fenced behind prior forward (overlap schedule): H2D starts at prev_ready
+        (
+            10.010,
+            0.0,
+            0.015,
+            0.022,
+            28,
+            10.010,
+            10.032 + 0.015 / 28,
+            0.007 + 0.015 / 28,
+        ),
+        # Fenced behind prior forward but still hidden behind PP upstream activation
+        (10.005, 10.025, 0.010, 0.015, 14, 10.005, 10.035, 0.0),
     ],
 )
 def test_compute_pipelined_step_timing(
-    prev_ready, upstream, stage_dur, load_dur, layers, exp_ready, exp_vis
+    prev_ready, upstream, stage_dur, load_dur, layers, load_start, exp_ready, exp_vis
 ):
     ready, vis = compute_pipelined_step_timing(
         now=10.0,
@@ -286,6 +434,7 @@ def test_compute_pipelined_step_timing(
         stage_duration=stage_dur,
         load_duration=load_dur,
         load_layers=layers,
+        load_start=load_start,
     )
     assert ready == pytest.approx(exp_ready)
     assert vis == pytest.approx(exp_vis)

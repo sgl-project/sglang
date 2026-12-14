@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -229,6 +230,7 @@ def compute_pipelined_step_timing(
     load_duration: float,
     load_layers: int,
     *,
+    load_start: Optional[float] = None,
     sync_deadlines_fn=None,
 ) -> tuple[float, float]:
     """Compute (ready_at, visible_load) for a forward with optional L2 load.
@@ -237,24 +239,34 @@ def compute_pipelined_step_timing(
     compute waits only for layer 0 H2D (plus any prior in-flight forward or
     upstream PP activations), and the final layer completes after both the
     compute chain and the final H2D layer plus one compute layer. Single-shot
-    all-layer transfers (load_layers <= 1) stay fully serialized before
-    compute.
+    all-layer transfers or whole-transfer restores (load_layers <= 1) stay
+    fully serialized before compute.
+
+    ``load_start`` gives the earliest time H2D can begin (defaults to ``now``).
+    When the H2D stream is fenced behind an in-flight forward (e.g. overlap
+    scheduling with ``load_fence_stream = forward_stream``), passing
+    ``load_start = max(now, prev_ready_at)`` defers H2D past the prior forward
+    while still allowing overlap with this step's forward and any PP upstream
+    activation wait.
 
     When ``sync_deadlines_fn`` is provided (e.g. Attention-DP in BLOCKING mode
     with a shared ``stage_duration``), both the no-load baseline and with-load
     completion time are reduced in a single unconditional collective call.
     """
     load = max(float(load_duration), 0.0)
+    h2d_start = now if load_start is None else max(float(load_start), now)
     base_ready_at = max(now, prev_ready_at, upstream_ready_at) + stage_duration
     if load > 0 and load_layers > 1:
         first_layer_load = load / load_layers
-        compute_start = max(prev_ready_at, now + first_layer_load, upstream_ready_at)
+        compute_start = max(
+            prev_ready_at, h2d_start + first_layer_load, upstream_ready_at
+        )
         ready_at = max(
             compute_start + stage_duration,
-            now + load + stage_duration / load_layers,
+            h2d_start + load + stage_duration / load_layers,
         )
     else:
-        compute_start = max(prev_ready_at, now + load, upstream_ready_at)
+        compute_start = max(prev_ready_at, h2d_start + load, upstream_ready_at)
         ready_at = compute_start + stage_duration
 
     if sync_deadlines_fn is not None:

@@ -227,7 +227,7 @@ class C_ModelRunnerHook(BaseHook):
                 forward_batch, self.simulation_num_proposed_drafts
             )
             coordinator = self.simulation_coordinator
-            load, load_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
+            load, load_layers, load_fenced = StateManager.pop_hicache_l2_load_timing()
             batches = coordinator.gather_batches(local_batch)
             stage_duration, hop_comm, error = None, 0.0, None
             stage_metrics_local: dict = {}
@@ -288,9 +288,11 @@ class C_ModelRunnerHook(BaseHook):
             else:
                 now = offline_time(self.simulation_ignore_cpu_overhead)
                 sync_deadlines_fn = None
-            # Transfers for this batch can overlap with an earlier forward and
-            # pipeline layer-by-layer with this batch's forward. On PP stage
-            # r > 0, compute also waits for upstream activations + P2P hop.
+            # Transfers for this batch can pipeline layer-by-layer with this
+            # batch's forward and overlap with PP upstream activation waits.
+            # When the H2D copy was fenced behind forward_stream (overlap
+            # scheduling), H2D cannot start until the prior forward finishes.
+            load_start = max(now, self.simulation_ready_at) if load_fenced else now
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
                 prev_ready_at=self.simulation_ready_at,
@@ -298,6 +300,7 @@ class C_ModelRunnerHook(BaseHook):
                 stage_duration=stage_duration,
                 load_duration=load,
                 load_layers=load_layers,
+                load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
 
