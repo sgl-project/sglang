@@ -5591,6 +5591,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dst = self.kv_buffer[layer_id - self.start_layer]
         if (
             self.rocm_fp8_cast_on_write
+            and cache_k.numel() > 0
             and cache_k.dtype == torch.bfloat16
             and cache_k.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
             and self.qk_rope_head_dim > 0
@@ -5681,7 +5682,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and cache_k_rope is not None
             and cache_k_rope.dtype == torch.bfloat16
             and cache_k_rope.numel() > 0
-            # the cast kernel addresses packed rows only
+            # The cast kernel takes row strides, but not column strides.
+            and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
             and paged_layout(dst_buffer) is None
         ):
             world = self._write_loc_dcp_span
