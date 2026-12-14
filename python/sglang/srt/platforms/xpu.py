@@ -128,17 +128,3 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
 
     def get_torch_profiler_activity(self):
         return torch.profiler.ProfilerActivity.XPU
-
-    def get_graph_capture_profile_config(self):
-        from sglang.srt.model_executor.runner_backend.capture_profile import (
-            GraphCaptureProfileConfig,
-        )
-
-        return GraphCaptureProfileConfig(
-            supports_per_shape=False,
-            export_trace=False,
-            snapshot="xpu_graph_runner_memory_usage.pickle",
-            device_time_key="self_xpu_time_total",
-            cpu_time_key="self_cpu_time_total",
-            row_limit=None,
-        )

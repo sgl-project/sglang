@@ -152,14 +152,6 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
-    def get_graph_capture_profile_config(self):
-        """Return graph-specific trace and snapshot options."""
-        from sglang.srt.model_executor.runner_backend.capture_profile import (
-            GraphCaptureProfileConfig,
-        )
-
-        return GraphCaptureProfileConfig()
-
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
         raise NotImplementedError

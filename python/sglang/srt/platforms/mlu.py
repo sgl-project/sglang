@@ -109,15 +109,3 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
 
     def get_torch_profiler_activity(self):
         return torch.profiler.ProfilerActivity.MLU
-
-    def get_graph_capture_profile_config(self):
-        from sglang.srt.model_executor.runner_backend.capture_profile import (
-            GraphCaptureProfileConfig,
-        )
-
-        return GraphCaptureProfileConfig(
-            qualify_runner_name=True,
-            snapshot="memory-{runner_name}-TP-{tp_rank}.pickle",
-            snapshot_in_trace_dir=True,
-            device_time_key="mlu_time_total",
-        )

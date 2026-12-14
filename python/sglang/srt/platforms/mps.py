@@ -111,10 +111,3 @@ class MpsSRTPlatform(MpsDeviceMixin, SRTPlatform):
         return create_metal_torch_profiler(
             lambda: torch.profiler.profile(activities=cpu_activities, **options)
         )
-
-    def get_graph_capture_profile_config(self):
-        from sglang.srt.model_executor.runner_backend.capture_profile import (
-            GraphCaptureProfileConfig,
-        )
-
-        return GraphCaptureProfileConfig(supports_per_shape=False)
