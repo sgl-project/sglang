@@ -542,6 +542,17 @@ Praxis-1, and Motubrain 2.0 recipes, or [Cosmos3 policy and inverse dynamics](/c
 for world-model action generation. Supported inputs, session behavior, and
 transports depend on the policy; consult its metadata and recipe before use.
 
+#### Action sessions
+
+For Praxis-1, set `input.observation.session_id` to a unique string per episode.
+Use the same ID for successive observations. Omitting it keeps requests stateless.
+Call `DELETE /v1/actions/sessions/{session_id}` when the episode ends.
+
+Each worker retains up to 32 sessions, evicting the least recently used first.
+`--action-session-gpu-budget-mib` optionally limits retained session tensors,
+not transient inference allocations. A failed worker forward does not advance
+the episode. Start a new episode after eviction or a worker restart.
+
 ### LoRA Management
 
 A generation request can choose its own LoRA adapters with the `lora` field, without changing the adapters other requests get. The admin endpoints below set the server's own adapters, which every request without a `lora` field uses.

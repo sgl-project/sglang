@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -11,7 +12,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -504,7 +505,45 @@ def parse_avatar_reference_timeline(
     return changes
 
 
-def _video(path, size, limit, source_size=None, device=None):
+def _padded_frames(frames):
+    # The VAE consumes at least nine frames and then groups of four.
+    padded = max(9, frames)
+    return padded + (1 - padded) % 4
+
+
+@dataclass(frozen=True, slots=True)
+class _EditingRGB:
+    """One immutable decoded block. Derive the key and the pixels from the same bytes."""
+
+    data: bytes = field(repr=False)
+    source_size: tuple[int, int]
+    size: tuple[int, int]
+    frames: int
+    device: torch.device
+
+    @property
+    def shape(self):
+        width, height = self.size
+        return (1, 3, _padded_frames(self.frames), height, width)
+
+    def cache_key(self):
+        # The resize and padding rules fix the FP32 tensor layout.
+        return (
+            "vidu-editing-rgb24-v1",
+            hashlib.sha256(self.data).digest(),
+            self.source_size,
+            self.size,
+            self.frames,
+            self.device,
+        )
+
+    def resize(self):
+        return _resize_video(
+            (self.data,), self.size, self.frames, self.source_size, self.device
+        )[0]
+
+
+def _video(path, size, limit, source_size=None, device=None, *, defer_resize=False):
     """Sample at 24 fps, then resize full-resolution frames in float.
 
     Each output timestamp takes the source frame at or before it, and frames
@@ -522,14 +561,47 @@ def _video(path, size, limit, source_size=None, device=None):
     # Read about 4 MiB at a time in whole groups of eight frames, and resize
     # each group of eight as FFmpeg delivers it.
     block_frames = 8 * max(1, (4 << 20) // (8 * frame_bytes))
-    chunks = []
-    for data in _read_video(
+    block_bytes = block_frames * frame_bytes
+    blocks = _read_video(
         path,
         "fps=24:round=up",
         limit,
         ["-f", "rawvideo", "-pix_fmt", "rgb24"],
-        block_bytes=block_frames * frame_bytes,
+        block_bytes=block_bytes,
+    )
+    source_size = (source_width, source_height)
+    # Preserve streaming for large clips. A short final read fits the decoder's
+    # existing buffer. Consume EOF (including FFmpeg exit status) before lookup.
+    if (
+        defer_resize
+        and device is not None
+        and device.type == "cuda"
+        and width > source_width
+        and height > source_height
+        and block_bytes <= 4 << 20
     ):
+        first = next(blocks, b"")
+        if len(first) < block_bytes:
+            second = next(blocks, None)
+            if second is None:
+                frames, tail = divmod(len(first), frame_bytes)
+                if tail:
+                    raise ValueError("Incomplete RGB frame from Editing source")
+                _check_frames(frames, limit)
+                return _EditingRGB(
+                    first, source_size, tuple(size), frames, device
+                ), frames
+            blocks = itertools.chain((second,), blocks)
+        blocks = itertools.chain((first,), blocks)
+    return _resize_video(blocks, size, limit, source_size, device)
+
+
+def _resize_video(blocks, size, limit, source_size, device):
+    width, height = size
+    source_width, source_height = source_size
+    frame_bytes = source_width * source_height * 3
+    chunks = []
+    for data in blocks:
         if len(data) % frame_bytes:
             raise ValueError("Incomplete RGB frame from Editing source")
         rgb = torch.frombuffer(bytearray(data), dtype=torch.uint8).view(
@@ -549,11 +621,10 @@ def _video(path, size, limit, source_size=None, device=None):
     frames = sum(len(chunk) for chunk in chunks)
     _check_frames(frames, limit)
 
-    # The VAE consumes at least nine frames and then groups of four.
-    padded = max(9, frames)
-    padded += (1 - padded) % 4
     pixels = torch.empty(
-        (1, 3, padded, height, width), dtype=torch.float32, device=device
+        (1, 3, _padded_frames(frames), height, width),
+        dtype=torch.float32,
+        device=device,
     )
     start = 0
     for chunk in chunks:

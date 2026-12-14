@@ -85,99 +85,6 @@ html.dark table tbody tr:nth-child(even) td,
   background-color: rgba(255,255,255,0.05);
 }
 
-.sgd-model-catalog {
-  margin: 16px 0 24px;
-  border-top: 1px solid rgb(226, 232, 240);
-}
-
-.sgd-model-entry {
-  display: grid;
-  grid-template-columns: minmax(138px, 0.34fr) minmax(0, 1fr);
-  column-gap: 28px;
-  min-width: 0;
-  padding: 17px 0;
-  border-bottom: 1px solid rgb(226, 232, 240);
-}
-
-.sgd-model-entry-meta {
-  min-width: 0;
-}
-
-.sgd-model-entry-meta h3 {
-  margin: 0;
-  color: rgb(15, 23, 42);
-  font-size: 0.9rem;
-  font-weight: 650;
-  letter-spacing: 0;
-  line-height: 1.4;
-}
-
-.sgd-model-entry-ids {
-  min-width: 0;
-}
-
-.sgd-model-id {
-  min-width: 0;
-  padding: 2px 0;
-}
-
-.sgd-model-entry .sgd-model-id code {
-  display: block;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  color: rgb(51, 65, 85);
-  font-size: 0.78rem;
-  font-weight: 500;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
-.sgd-model-entry-note {
-  margin: 7px 0 0;
-  color: rgb(100, 116, 139);
-  font-size: 0.76rem;
-  line-height: 1.45;
-}
-
-.sgd-model-entry-link {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-  margin-top: 7px;
-  color: rgb(194, 65, 12);
-  font-size: 0.74rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.sgd-model-entry-link:hover {
-  text-decoration: underline;
-}
-
-@media (max-width: 620px) {
-  .sgd-model-entry {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 9px;
-    padding: 15px 0;
-  }
-
-  .sgd-model-entry-meta {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 16px;
-  }
-
-  .sgd-model-entry-link {
-    flex: none;
-    margin-top: 0;
-  }
-}
-
 /* Cookbook directory and cards (/src/snippets/_model_directory.jsx). */
 .sgc-anchor-targets {
   position: relative;
@@ -501,7 +408,16 @@ html.dark .sgc-dir-options,
   border-color: rgb(194, 65, 12);
 }
 
-.sgc-model-card:focus-visible {
+.sgc-model-card-link {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: inherit;
+  color: inherit;
+  text-decoration: none;
+}
+
+.sgc-model-card:has(.sgc-model-card-link:focus-visible) {
   border-color: rgb(194, 65, 12);
   outline: 2px solid rgb(194, 65, 12);
   outline-offset: 2px;
@@ -543,7 +459,8 @@ html.dark .sgc-dir-options,
 
 .sgc-model-tag {
   display: inline-flex;
-  flex: none;
+  max-width: 100%;
+  text-decoration: none;
   align-items: center;
   justify-content: center;
   padding: 4px 8px 3px;
@@ -555,6 +472,8 @@ html.dark .sgc-dir-options,
   line-height: 1;
 }
 
+.sgc-model-tag:hover,
+.sgc-model-tag:focus-visible,
 .sgc-model-tag[data-current="true"] {
   border-color: rgba(213, 88, 22, 0.45);
   color: rgb(194, 65, 12);
@@ -568,44 +487,41 @@ html.dark .sgc-dir-options,
   }
 }
 
-.sgd-chip {
-  display: inline-flex;
-  align-items: center;
-  margin: 2px 4px 2px 0;
-  padding: 2px 8px;
-  border: 1px solid rgba(213, 88, 22, 0.22);
-  border-radius: 999px;
-  background: rgba(213, 88, 22, 0.08);
-  color: rgb(154, 52, 18);
-  font-size: 0.75rem;
-  font-weight: 650;
-  line-height: 1.45;
-}
-
-.sgd-model-tags {
+.sgc-recipe-tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin: 8px 0 30px;
+  margin: 8px 0 24px;
 }
 
-.sgd-model-tags .sgd-chip {
-  margin: 0;
+.sgc-recipe-tags > :is(a, span) {
   padding: 4px 9px;
-  border: 0;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.sgc-recipe-tags > a {
   background: #eef2ff;
   color: #3730a3;
-  font-size: 12px;
-  font-weight: 750;
-  line-height: 1.4;
+  text-decoration: none;
 }
 
-.sgd-model-tags + h2 {
+.sgc-recipe-tags > a:is(:hover, :focus-visible),
+.sgc-model-tag:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sgc-recipe-tags + h2 {
   margin-top: 0;
 }
 
-.prose:has(.sgd-model-tags) {
+.prose:has(.sgc-recipe-tags):has(.sgd-command-builder) {
   overflow-x: clip;
   overflow-y: visible;
 }
@@ -1271,35 +1187,6 @@ html.dark .sgd-command-builder, [data-theme="dark"] .sgd-command-builder {
   .sgd-command-builder *, .sgd-command-builder *::before, .sgd-command-builder *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
 
-
-html.dark .sgd-model-catalog,
-[data-theme="dark"] .sgd-model-catalog,
-html.dark .sgd-model-entry,
-[data-theme="dark"] .sgd-model-entry {
-  border-color: rgba(148, 163, 184, 0.2);
-}
-
-html.dark .sgd-model-entry-meta h3,
-[data-theme="dark"] .sgd-model-entry-meta h3 {
-  color: rgb(241, 245, 249);
-}
-
-html.dark .sgd-model-entry .sgd-model-id code,
-[data-theme="dark"] .sgd-model-entry .sgd-model-id code {
-  background: transparent;
-  color: rgb(203, 213, 225);
-}
-
-html.dark .sgd-model-entry-note,
-[data-theme="dark"] .sgd-model-entry-note {
-  color: rgb(148, 163, 184);
-}
-
-html.dark .sgd-model-entry-link,
-[data-theme="dark"] .sgd-model-entry-link {
-  color: rgb(251, 146, 60);
-}
-
 html.dark .sgc-dir-bar,
 [data-theme="dark"] .sgc-dir-bar,
 html.dark .sgc-dir-empty,
@@ -1393,8 +1280,8 @@ html.dark .sgc-model-card:hover,
   border-color: rgb(251, 146, 60);
 }
 
-html.dark .sgc-model-card:focus-visible,
-[data-theme="dark"] .sgc-model-card:focus-visible {
+html.dark .sgc-model-card:has(.sgc-model-card-link:focus-visible),
+[data-theme="dark"] .sgc-model-card:has(.sgc-model-card-link:focus-visible) {
   border-color: rgb(251, 146, 60);
   outline-color: rgb(251, 146, 60);
 }
@@ -1420,22 +1307,19 @@ html.dark .sgc-model-tag,
   color: rgb(148, 163, 184);
 }
 
+:is(html.dark, [data-theme="dark"]) .sgc-model-tag:is(:hover, :focus-visible),
 html.dark .sgc-model-tag[data-current="true"],
 [data-theme="dark"] .sgc-model-tag[data-current="true"] {
   border-color: rgba(251, 146, 60, 0.5);
   color: rgb(251, 146, 60);
 }
 
-html.dark .sgd-chip,
-[data-theme="dark"] .sgd-chip {
-  border-color: rgba(251, 146, 60, 0.3);
-  background: rgba(251, 146, 60, 0.12);
-  color: rgb(253, 186, 116);
+:is(html.dark, [data-theme="dark"]) .sgc-recipe-tags > span {
+  background: rgba(148, 163, 184, 0.12);
+  color: rgb(203, 213, 225);
 }
 
-html.dark .sgd-model-tags .sgd-chip,
-[data-theme="dark"] .sgd-model-tags .sgd-chip {
-  border: 0;
+:is(html.dark, [data-theme="dark"]) .sgc-recipe-tags > a {
   background: rgba(129, 140, 248, 0.18);
   color: rgb(199, 210, 254);
 }
