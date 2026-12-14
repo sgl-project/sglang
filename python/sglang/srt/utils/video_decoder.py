@@ -1,13 +1,18 @@
-"""Unified video decoder: torchcodec preferred, decord as fallback."""
+"""Video decoding behind pluggable backends; torchcodec and decord are built in."""
 
 import logging
 import os
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import cached_property
 
 import numpy as np
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
+# What "auto" selects; load_audio also reads it as "torchcodec is importable".
 try:
     from torchcodec.decoders import VideoDecoder
 
@@ -34,15 +39,102 @@ def _try_cuda_backend() -> bool:
     return _cuda_backend_enabled
 
 
-class VideoDecoderWrapper:
-    """Unified video decoder that uses torchcodec when available, decord as fallback.
+class VideoDecoderBackend(ABC):
+    """One opened video; subclass it to add a decoder library.
 
-    All frames are returned in NHWC uint8 numpy format for consistency.
+    A registered factory builds it: factory(source, *, device, num_decode_threads).
+    source is a local path or the encoded bytes, device is "cpu" or a hardware
+    decode request such as "cuda", and num_decode_threads is a hint (0 = auto).
+    "cuda" is the opening thread's current GPU; reads may come from other threads.
+    Opening decodes at most one frame; frame_shape sizes each read for the budget.
+    Frames are NHWC uint8 RGB, numpy on the host and a torch tensor on a device,
+    and stay valid after later reads.
+    Raise ImportError when the library is missing; any other error at open is
+    reported to the client as an undecodable video.
     """
+
+    @abstractmethod
+    def __len__(self) -> int:
+        """Frame count."""
+
+    @property
+    @abstractmethod
+    def avg_fps(self) -> float:
+        """Average frames per second."""
+
+    @property
+    @abstractmethod
+    def frame_shape(self) -> tuple[int, int]:
+        """(height, width) of a decoded frame."""
+
+    @abstractmethod
+    def get_frames_at(self, indices: list):
+        """len(indices) frames in request order; indices may repeat."""
+
+    def get_frames_as_tensor(self, indices: list):
+        """The frames of get_frames_at as a torch tensor."""
+        import torch
+
+        frames = self.get_frames_at(indices)
+        return frames if isinstance(frames, torch.Tensor) else torch.from_numpy(frames)
+
+    def __getitem__(self, idx):
+        """One frame for an int, a batch for a slice."""
+        if isinstance(idx, slice):
+            return self.get_frames_at(list(range(*idx.indices(len(self)))))
+        return self.get_frames_at([range(len(self))[idx]])[0]
+
+    @property
+    def device(self) -> str:
+        """Torch device the frames are decoded on."""
+        return "cpu"
+
+    def close(self) -> None:
+        """Release what the backend holds."""
+
+
+VideoDecoderBackendFactory = Callable[..., VideoDecoderBackend]
+
+_VIDEO_DECODER_BACKENDS: dict[str, VideoDecoderBackendFactory] = {}
+
+
+def register_video_decoder_backend(
+    name: str, factory: VideoDecoderBackendFactory
+) -> None:
+    """Make SGLANG_VIDEO_DECODER_BACKEND=name open videos with factory."""
+    if name == "auto":
+        raise ValueError('Video decoder backend name "auto" is reserved')
+    # A name is never re-pointed, so a plugin cannot replace a built-in backend.
+    if _VIDEO_DECODER_BACKENDS.setdefault(name, factory) != factory:
+        raise ValueError(f"Video decoder backend {name!r} is already registered")
+
+
+def get_video_decoder_backend(name: str) -> VideoDecoderBackendFactory:
+    """Factory registered as name; "auto" is torchcodec if importable, else decord."""
+    if name == "auto":
+        name = _BACKEND
+    factory = _VIDEO_DECODER_BACKENDS.get(name)
+    if factory is None:
+        # ImportError, not ValueError: load_video reports ValueError as a bad payload.
+        raise ImportError(
+            f"SGLANG_VIDEO_DECODER_BACKEND={name!r} is not registered. "
+            f"Registered backends: {sorted(_VIDEO_DECODER_BACKENDS)}"
+        )
+    return factory
+
+
+class VideoDecoderWrapper:
+    """A video opened by the backend SGLANG_VIDEO_DECODER_BACKEND selects.
+
+    Frames are NHWC uint8: numpy on the host, a torch tensor on a device.
+    """
+
+    # Class default: subclasses may skip __init__, and __del__ follows a failed open.
+    _backend: VideoDecoderBackend | None = None
 
     def __init__(self, source, device: str = "cpu", num_decode_threads: int = 0):
         """source: file path (str) or video bytes.
-        device: "cpu" or "cuda". GPU decoding only supported with torchcodec.
+        device: "cpu" or "cuda"; a backend that cannot serve it decodes on CPU.
         num_decode_threads: number of parallel decoder instances for frame
             extraction (torchcodec only). 0 = auto (capped at 16),
             1 = single decoder. Set > 1 to split frame indices across
@@ -56,82 +148,39 @@ class VideoDecoderWrapper:
         self._num_decode_threads = num_decode_threads
         self._source_bytes = source if isinstance(source, bytes) else None
         self._source_path = source if isinstance(source, str) else None
-        self._tmp_path = None
-        if _BACKEND == "torchcodec":
-            import torch
-
-            kwargs = {"dimension_order": "NHWC"}
-            if device == "cuda" and _try_cuda_backend() and torch.cuda.is_available():
-                # Readers on other threads resolve bare "cuda" to their own current GPU,
-                # so pin the GPU this thread selected.
-                kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
-            self._tc_kwargs = kwargs
-            try:
-                self._decoder = VideoDecoder(source, **kwargs)
-            except RuntimeError:
-                if "device" in kwargs:
-                    logger.warning("CUDA video decoding failed, falling back to CPU.")
-                    kwargs.pop("device")
-                    self._tc_kwargs = kwargs
-                    self._decoder = VideoDecoder(source, **kwargs)
-                else:
-                    raise
-        else:
-            from decord import VideoReader, cpu
-
-            if isinstance(source, bytes):
-                import tempfile
-
-                fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
-                try:
-                    os.write(fd, source)
-                finally:
-                    os.close(fd)
-                self._tmp_path = tmp_path
-                self._decoder = VideoReader(tmp_path, ctx=cpu(0))
-            else:
-                self._decoder = VideoReader(source, ctx=cpu(0))
+        # Resolved per video: plugins register after this module is imported.
+        name = envs.SGLANG_VIDEO_DECODER_BACKEND.get() or "auto"
+        try:
+            self._backend = get_video_decoder_backend(name)(
+                source, device=device, num_decode_threads=num_decode_threads
+            )
+        except ImportError as e:
+            # Request errors keep only the exception type, so log the reason here.
+            logger.error("Video decoder backend %r is unavailable: %s", name, e)
+            raise
 
     def __len__(self):
-        return len(self._decoder)
+        return len(self._backend)
 
     def __getitem__(self, idx):
         """Return one NHWC uint8 frame (numpy on CPU, tensor on CUDA)."""
         count = len(range(*idx.indices(len(self)))) if isinstance(idx, slice) else 1
         self._check_batch_size(count)
-        if _BACKEND == "torchcodec":
-            frame = self._decoder[idx]
-            data = frame.data if hasattr(frame, "data") else frame
-            return data if data.is_cuda else data.numpy()
-        else:
-            frame = self._decoder[idx]
-            return frame.asnumpy() if hasattr(frame, "asnumpy") else np.array(frame)
+        return self._backend[idx]
 
     @property
     def avg_fps(self) -> float:
-        if _BACKEND == "torchcodec":
-            return self._decoder.metadata.average_fps
-        else:
-            return self._decoder.get_avg_fps()
+        return self._backend.avg_fps
 
     @property
     def decodes_on_cuda(self) -> bool:
-        if _BACKEND != "torchcodec":
-            return False
         import torch
 
-        return torch.device(self._tc_kwargs.get("device", "cpu")).type == "cuda"
+        return torch.device(self._backend.device).type == "cuda"
 
     @cached_property
     def frame_shape(self) -> tuple[int, int]:
-        if _BACKEND == "torchcodec":
-            metadata = self._decoder.metadata
-            height = getattr(metadata, "height", None)
-            width = getattr(metadata, "width", None)
-            if height and width:
-                return int(height), int(width)
-        shape = self._decoder[0].shape
-        return int(shape[-3]), int(shape[-2])
+        return self._backend.frame_shape
 
     def _check_batch_size(self, count):
         from sglang.srt.multimodal.media_budget import check_decoded_bytes
@@ -142,67 +191,19 @@ class VideoDecoderWrapper:
     def get_frames_at(self, indices: list):
         """Return NHWC uint8 frames (numpy on CPU, tensor on CUDA)."""
         self._check_batch_size(len(indices))
-        if _BACKEND == "torchcodec":
-            batch = self._decoder.get_frames_at(indices)
-            return batch.data if batch.data.is_cuda else batch.data.numpy()
-        else:
-            return self._decoder.get_batch(indices).asnumpy()
+        return self._backend.get_frames_at(indices)
 
     def get_frames_as_tensor(self, indices: list):
         """Return frames at given indices as a torch tensor (NHWC, uint8)."""
-        import torch
-
         self._check_batch_size(len(indices))
-        if (
-            _BACKEND == "torchcodec"
-            and self._num_decode_threads != 1
-            and len(indices) > 1
-        ):
-            num_threads = self._num_decode_threads
-            if num_threads <= 0:
-                num_threads = min(os.cpu_count() or 8, 16)
-            num_threads = min(num_threads, len(indices))
-            if num_threads > 1:
-                return self._parallel_decode(indices, num_threads)
-
-        if _BACKEND == "torchcodec":
-            return self._decoder.get_frames_at(indices).data
-        else:
-            arr = self._decoder.get_batch(indices).asnumpy()
-            return torch.from_numpy(arr)
-
-    def _parallel_decode(self, indices, num_threads):
-        """Decode frames using multiple VideoDecoder instances in parallel threads."""
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        import torch
-
-        chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
-        source = self._source
-        kwargs = self._tc_kwargs
-
-        def _decode_chunk(chunk):
-            d = VideoDecoder(source, **kwargs)
-            return d.get_frames_at(chunk).data
-
-        with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
-            future_to_idx = {
-                executor.submit(_decode_chunk, chunk): idx
-                for idx, chunk in enumerate(chunks)
-            }
-            results = [None] * len(chunks)
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                results[idx] = future.result()
-
-        return torch.cat(results, dim=0)
+        return self._backend.get_frames_as_tensor(indices)
 
     @property
     def source_bytes(self) -> bytes | None:
         """Return raw video bytes if available (needed for audio extraction)."""
         if self._source_bytes is not None:
             return self._source_bytes
-        path = self._tmp_path or self._source_path
+        path = self._source_path
         if path is not None:
             if os.path.isfile(path):
                 with open(path, "rb") as f:
@@ -210,14 +211,12 @@ class VideoDecoderWrapper:
         return None
 
     def close(self):
-        self._decoder = None
+        if self._backend is not None:
+            self._backend.close()
+            self._backend = None
         self._source = None
         self._source_bytes = None
         self._source_path = None
-        if getattr(self, "_tmp_path", None) is not None:
-            if os.path.exists(self._tmp_path):
-                os.unlink(self._tmp_path)
-            self._tmp_path = None
 
     def __del__(self):
         self.close()
@@ -234,3 +233,157 @@ class VideoDecoderWrapper:
             device="cpu",
             num_decode_threads=self._num_decode_threads,
         )
+
+
+class TorchCodecBackend(VideoDecoderBackend):
+    """torchcodec. Device plugin seams: _resolve_device, _open, _read, __getitem__."""
+
+    def __init__(self, source, *, device: str, num_decode_threads: int):
+        if _BACKEND != "torchcodec":
+            raise ImportError("torchcodec is not importable")
+        self._source = source
+        self._num_decode_threads = num_decode_threads
+        self._tc_kwargs = {"dimension_order": "NHWC"}
+        device = self._resolve_device(device)
+        if device is not None:
+            self._tc_kwargs["device"] = device
+        try:
+            self._decoder = self._open()
+        except RuntimeError:
+            if device is None:
+                raise
+            logger.warning(
+                "%s video decoding failed, falling back to CPU.",
+                device.split(":")[0].upper(),
+            )
+            del self._tc_kwargs["device"]
+            self._decoder = self._open()
+
+    def _resolve_device(self, device: str) -> str | None:
+        import torch
+
+        if device == "cuda" and _try_cuda_backend() and torch.cuda.is_available():
+            # Readers on other threads resolve bare "cuda" to their own current GPU,
+            # so pin the GPU this thread selected.
+            return f"cuda:{torch.cuda.current_device()}"
+        return None
+
+    def _open(self):
+        return VideoDecoder(self._source, **self._tc_kwargs)
+
+    def _read(self, decoder, indices):
+        return decoder.get_frames_at(indices).data
+
+    def __len__(self):
+        return len(self._decoder)
+
+    def __getitem__(self, idx):
+        frame = self._decoder[idx]
+        data = frame.data if hasattr(frame, "data") else frame
+        return data if data.device.type != "cpu" else data.numpy()
+
+    @property
+    def avg_fps(self) -> float:
+        return self._decoder.metadata.average_fps
+
+    @property
+    def device(self) -> str:
+        return self._tc_kwargs.get("device", "cpu")
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        metadata = self._decoder.metadata
+        height = getattr(metadata, "height", None)
+        width = getattr(metadata, "width", None)
+        if height and width:
+            return int(height), int(width)
+        shape = self._decoder[0].shape
+        return int(shape[-3]), int(shape[-2])
+
+    def get_frames_at(self, indices: list):
+        data = self._read(self._decoder, indices)
+        return data if data.device.type != "cpu" else data.numpy()
+
+    def get_frames_as_tensor(self, indices: list):
+        if self._num_decode_threads != 1 and len(indices) > 1:
+            num_threads = self._num_decode_threads
+            if num_threads <= 0:
+                num_threads = min(os.cpu_count() or 8, 16)
+            num_threads = min(num_threads, len(indices))
+            if num_threads > 1:
+                return self._parallel_decode(indices, num_threads)
+        return self._read(self._decoder, indices)
+
+    def _parallel_decode(self, indices, num_threads):
+        """Decode frames using multiple VideoDecoder instances in parallel threads."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        import torch
+
+        chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
+
+        def _decode_chunk(chunk):
+            return self._read(self._open(), chunk)
+
+        with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
+            future_to_idx = {
+                executor.submit(_decode_chunk, chunk): idx
+                for idx, chunk in enumerate(chunks)
+            }
+            results = [None] * len(chunks)
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                results[idx] = future.result()
+
+        return torch.cat(results, dim=0)
+
+
+class DecordBackend(VideoDecoderBackend):
+    def __init__(self, source, *, device: str, num_decode_threads: int):
+        from decord import VideoReader, cpu
+
+        self._tmp_path = None
+        if isinstance(source, bytes):
+            import tempfile
+
+            fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+            try:
+                os.write(fd, source)
+            finally:
+                os.close(fd)
+            self._tmp_path = source = tmp_path
+        try:
+            self._decoder = VideoReader(source, ctx=cpu(0))
+        except BaseException:
+            # The wrapper never holds a backend that failed to open.
+            self.close()
+            raise
+
+    def __len__(self):
+        return len(self._decoder)
+
+    def __getitem__(self, idx):
+        frame = self._decoder[idx]
+        return frame.asnumpy() if hasattr(frame, "asnumpy") else np.array(frame)
+
+    @property
+    def avg_fps(self) -> float:
+        return self._decoder.get_avg_fps()
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        shape = self._decoder[0].shape
+        return int(shape[-3]), int(shape[-2])
+
+    def get_frames_at(self, indices: list):
+        return self._decoder.get_batch(indices).asnumpy()
+
+    def close(self) -> None:
+        if self._tmp_path is not None:
+            if os.path.exists(self._tmp_path):
+                os.unlink(self._tmp_path)
+            self._tmp_path = None
+
+
+register_video_decoder_backend("torchcodec", TorchCodecBackend)
+register_video_decoder_backend("decord", DecordBackend)
