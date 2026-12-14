@@ -1196,7 +1196,7 @@ class MuseSpark1xMoE(nn.Module):
             )
             if _FINALIZE_AR_PUSH
             and _is_rocm()
-            and mxfp4_moe.COMPACT_A4_ENABLED
+            and (mxfp4_moe.COMPACT_A4_ENABLED or mxfp4_moe.A4W4_ENABLED)
             and self.mxfp4_checkpoint
             and self.tp_size == self.ep_size
             and (self.tp_size, self.num_local_experts) in ((4, 64), (8, 32))
@@ -1325,23 +1325,40 @@ class MuseSpark1xMoE(nn.Module):
         if (
             sp is None
             and self._finalize_ar is not None
-            and not use_a4w4
-            and self.uses_compact_a4(rows, target_verify)
             and self._finalize_ar.applies(rows)
-        ):
-            norm_weight, gain, _ = _post_expert_norm_args(self.post_expert_norm)
-            output = finalize_allreduce.run_compact_a4_allreduce(
-                self._finalize_ar,
-                expert_input,
-                topk_scores,
-                topk_ids,
-                self.experts,
-                self.local_expert_start,
-                norm_weight,
-                self.post_expert_norm.eps,
-                gain,
-                quantized=quantized,
+            and (
+                (use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is None)
+                or (not use_a4w4 and self.uses_compact_a4(rows, target_verify))
             )
+        ):
+            norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
+            assert has_norm and norm_weight is not None
+            if use_a4w4:
+                output = finalize_allreduce.run_a4w4_allreduce(
+                    self._finalize_ar,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts,
+                    self.local_expert_start,
+                    norm_weight,
+                    self.post_expert_norm.eps,
+                    gain,
+                    quantized=quantized,
+                )
+            else:
+                output = finalize_allreduce.run_compact_a4_allreduce(
+                    self._finalize_ar,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts,
+                    self.local_expert_start,
+                    norm_weight,
+                    self.post_expert_norm.eps,
+                    gain,
+                    quantized=quantized,
+                )
             if skip_post_expert_proj:
                 return output
             return self.unpool(output, prefill_fp8=prefill_fp8)
