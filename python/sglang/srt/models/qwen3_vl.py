@@ -18,7 +18,8 @@ import logging
 import re
 from array import array
 from collections import defaultdict
-from functools import lru_cache, partial
+from copy import copy
+from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -44,37 +45,41 @@ from sglang.srt.layers.dp_attention import (
     reject_attn_tp_shard_with_tp_reduce,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    LinearParallelGroup,
+    RowParallelLinear,
+    resolve_linear_parallel_group,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
-    RotaryPosMixin,
-    WeightsMapper,
     compute_cu_seqlens_from_grid_numpy,
+    merge_block_positions,
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
@@ -83,14 +88,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
-from sglang.srt.utils import (
-    add_prefix,
-    cpu_has_amx_support,
-    is_cpu,
-    is_npu,
-    round_up,
-)
-from sglang.srt.utils.hf_transformers_utils import get_processor
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
 _is_npu = is_npu()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
@@ -111,23 +109,16 @@ _is_cpu = is_cpu()
 _VECTORIZED_VL_POS_EMBED_MIN_IMAGES = 6
 
 
-def _resolve_vision_tp(
+def _resolve_vision_parallel_group(
     *,
     use_data_parallel: bool,
-    tp_size: Optional[int],
-    tp_rank: Optional[int],
-) -> tuple[int, int]:
+    parallel_group: Optional[LinearParallelGroup],
+) -> LinearParallelGroup:
     if use_data_parallel:
-        if tp_size is not None or tp_rank is not None:
+        if parallel_group is not None:
             raise ValueError("Explicit vision TP cannot be combined with data parallel")
-        return 1, 0
-    if (tp_size is None) != (tp_rank is None):
-        raise ValueError("Vision tp_size and tp_rank must be set together")
-    if tp_size is None:
-        parallel = get_parallel()
-        return parallel.attn_tp_size, parallel.attn_tp_rank
-    assert tp_rank is not None
-    return tp_size, tp_rank
+        return "replicated"
+    return "attn_tp" if parallel_group is None else parallel_group
 
 
 class Qwen3_VisionMLP(nn.Module):
@@ -140,21 +131,19 @@ class Qwen3_VisionMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         use_data_parallel: bool = False,
-        tp_size: Optional[int] = None,
-        tp_rank: Optional[int] = None,
+        parallel_group: Optional[LinearParallelGroup] = None,
     ):
         super().__init__()
-        self.tp_size, self.tp_rank = _resolve_vision_tp(
-            use_data_parallel=use_data_parallel,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
+        parallel_group = _resolve_vision_parallel_group(
+            use_data_parallel=use_data_parallel, parallel_group=parallel_group
         )
+        _, tp_size = resolve_linear_parallel_group(parallel_group)
         # TODO: this layer shards over attention TP but reduces over the full TP
         # group without attention DP; reduce over the attention-TP group so
         # attention CP narrower than TP can run it.
         reject_attn_tp_shard_with_tp_reduce(
             type(self).__name__,
-            shard_tp_size=self.tp_size,
+            shard_tp_size=tp_size,
             reduces_over_attn_tp=is_dp_attention_enabled(),
             multimodal_encoder=True,
             hint=", or --mm-enable-dp-encoder where the model supports it",
@@ -165,17 +154,16 @@ class Qwen3_VisionMLP(nn.Module):
             bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("linear_fc1", prefix),
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+            parallel_group=parallel_group,
         )
+        self.tp_group = self.linear_fc1.tp_group
         self.linear_fc2 = RowParallelLinear(
             hidden_features,
             in_features,
             bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("linear_fc2", prefix),
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+            parallel_group=parallel_group,
             use_dp_attention_reduce=is_dp_attention_enabled(),
         )
         self.act = ACT2FN[hidden_act]
@@ -242,7 +230,7 @@ class Qwen3_VisionBlock(nn.Module):
         self.attn = VisionAttention(
             embed_dim=dim,
             num_heads=num_heads,
-            head_size=head_size,
+            head_dim=head_size,
             projection_size=num_heads * head_size,
             use_qkv_parallel=True,
             proj_bias=True,
@@ -306,8 +294,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         use_data_parallel: bool = False,
-        tp_size: Optional[int] = None,
-        tp_rank: Optional[int] = None,
+        parallel_group: Optional[LinearParallelGroup] = None,
         disable_merger_proj: bool = False,
     ) -> None:
         super().__init__()
@@ -323,17 +310,16 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
             self.hidden_size if use_postshuffle_norm else context_dim
         )
         if not disable_merger_proj:
-            self.tp_size, self.tp_rank = _resolve_vision_tp(
-                use_data_parallel=use_data_parallel,
-                tp_size=tp_size,
-                tp_rank=tp_rank,
+            parallel_group = _resolve_vision_parallel_group(
+                use_data_parallel=use_data_parallel, parallel_group=parallel_group
             )
+            _, tp_size = resolve_linear_parallel_group(parallel_group)
             # TODO: this layer shards over attention TP but reduces over the full TP
             # group without attention DP; reduce over the attention-TP group so
             # attention CP narrower than TP can run it.
             reject_attn_tp_shard_with_tp_reduce(
                 type(self).__name__,
-                shard_tp_size=self.tp_size,
+                shard_tp_size=tp_size,
                 reduces_over_attn_tp=is_dp_attention_enabled(),
                 multimodal_encoder=True,
                 hint=", or --mm-enable-dp-encoder where the model supports it",
@@ -344,9 +330,9 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
                 bias=True,
                 quant_config=quant_config,
                 prefix=add_prefix("linear_fc1", prefix),
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
+                parallel_group=parallel_group,
             )
+            self.tp_group = self.linear_fc1.tp_group
             self.act_fn = nn.GELU()
             self.linear_fc2 = RowParallelLinear(
                 self.padded_context_dim,
@@ -354,8 +340,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
                 bias=True,
                 quant_config=quant_config,
                 prefix=add_prefix("linear_fc2", prefix),
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
+                parallel_group=parallel_group,
                 use_dp_attention_reduce=is_dp_attention_enabled(),
             )
 
@@ -372,7 +357,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         return x
 
 
-class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
+class Qwen3VLMoeVisionModel(nn.Module):
     def __init__(
         self,
         vision_config: Qwen3VLVisionConfig,
@@ -507,11 +492,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
     def rot_pos_emb(
         self, grid_thw: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # grid_thw is a list here: build the positions directly, without
+        # vision_position_ids' extra call and tensor check per forward
         pos_ids = []
         for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
+            base = merge_block_positions(h, w, self.spatial_merge_size)
             pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
         pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
@@ -592,22 +578,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
             result_parts.append(pos_embed)
 
         return torch.cat(result_parts, dim=0)
-
-    def _torch_interp_indices(
-        self, dim_size: int, device: torch.device
-    ) -> torch.Tensor:
-        side = self.num_grid_per_side
-        if self.align_corners:
-            # align_corners=True
-            return torch.linspace(
-                0, side - 1, dim_size, dtype=torch.float32, device=device
-            )
-        else:
-            # align_corners=False  (match _get_interpolation_indices)
-            idx = (torch.arange(dim_size, dtype=torch.float32, device=device) + 0.5) * (
-                side / dim_size
-            ) - 0.5
-            return idx.clamp_(0, side - 1)
 
     def fast_pos_embed_interpolate_from_list(self, grid_thw):
         num_grid_per_side = self.num_grid_per_side
@@ -793,26 +763,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         merged = torch.empty_like(patch)
         merged[out_within + thw_off[out_image_id]] = patch
         return merged
-
-    def add_padding_to_fi_seqlens(
-        self, seq: np.ndarray, batch_size: int, padding_value: int
-    ) -> np.ndarray:
-        batch_size_padded = next(
-            (b for b in BATCH_BUCKETS if b >= batch_size),
-            # For large batches (> max bucket), round up to a multiple of
-            # the base bucket size to avoid negative pad length.
-            round_up(batch_size, BATCH_BUCKETS[0]),
-        )
-        if batch_size_padded == batch_size:
-            return seq
-        return np.concatenate(
-            [
-                seq,
-                np.full(
-                    (batch_size_padded - batch_size,), padding_value, dtype=seq.dtype
-                ),
-            ]
-        )
 
     def bucket_flashinfer_max_seqlen(self, real_max_seqlen: int) -> int:
         if real_max_seqlen <= 0:
@@ -1022,9 +972,14 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         else:
             cu_seqlens = cu_seqlens.to("cpu")
 
+        # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
+        actual_seq_lengths_cpu = None
+        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+            actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=self.device,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
             packed_indptrs=packed_indptrs,
             sequence_lengths=flashinfer_sequence_lengths,
             flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -1171,9 +1126,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
 
 
-cached_get_processor = lru_cache(get_processor)
-
-
 class Qwen3LLMModel(Qwen3Model):
     def __init__(
         self,
@@ -1302,6 +1254,26 @@ class Qwen3LLMModel(Qwen3Model):
         return hidden_states, aux_hidden_states
 
 
+# Matched per dotted component, so `final_layernorm` and friends stay clear.
+IMAGE_GENERATION_HEAD_RE = re.compile(r"(?:x_embedder|t_embedder|final_layer)\d*")
+
+
+# HiDream-O1-Image ships a stock qwen3_vl config and declares this architecture, but
+# bolts a flow-matching pixel head onto the backbone. load_weights drops names it has
+# no parameter for, so without this the server starts clean and then answers empty.
+def check_not_image_generation_head(name: str) -> None:
+    if not any(IMAGE_GENERATION_HEAD_RE.fullmatch(part) for part in name.split(".")):
+        return
+    raise ValueError(
+        f"Weight '{name}' belongs to a pixel-level image-generation head. This "
+        "checkpoint (e.g. HiDream-ai/HiDream-O1-Image) only borrows the Qwen3-VL "
+        "architecture string and generates images rather than text, so it cannot be "
+        "loaded as Qwen3-VL. Serve it with the diffusion runtime instead, e.g. "
+        "`sglang serve --model-path HiDream-ai/HiDream-O1-Image`; that dispatch keys "
+        "off the model path, so keep the checkpoint's original directory name."
+    )
+
+
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
 
@@ -1337,11 +1309,19 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if self.language_model_only:
             self.visual = None
         else:
+            vision_quant_config = None
+            if isinstance(quant_config, ModelSlimConfig):
+                vision_quant_config = copy(quant_config)
+                # Derived models may disable the language-name mapper while
+                # retaining this vision tower and its checkpoint names.
+                vision_quant_config.apply_weight_name_mapper(
+                    Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
+                )
             self.visual = Qwen3VLMoeVisionModel(
                 config.vision_config,
                 # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
                 # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
-                quant_config=None,
+                quant_config=vision_quant_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 prefix=add_prefix("model.visual", prefix),
                 use_data_parallel=self.use_data_parallel,
@@ -1419,6 +1399,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
+    # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
+    def get_num_deepstack_embeddings(self) -> int:
+        return self.num_deepstack_embeddings
+
     def separate_deepstack_embeds(self, embedding):
         assert embedding.shape[-1] % (1 + self.num_deepstack_embeddings) == 0, (
             f"hidden_state of {embedding.shape} should be divisible by ({1 + self.num_deepstack_embeddings})"
@@ -1445,8 +1429,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         if mm_inputs and mm_inputs.mm_items:
             _require_vision(self)
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
@@ -1463,9 +1446,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
+            return run_dp_sharded_vision_model_on_items(
+                items,
                 self.visual,
-                None,
                 grid_thw.tolist(),
                 rope_type="rope_3d",
                 load_local_pixel_values=partial(self._materialize_visual_items, items),
@@ -1529,7 +1512,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                         (item, proxy, feature_offset, borrowed.shape[0])
                     )
                 elif RETAINED_CUDA_IPC_FEATURE_PROXY_KEY not in model_specific_data:
-                    item.reconstruct(device_index, ipc_consumer_count=consumer_count)
+                    item.reconstruct(device_index)
             features.append(item.feature)
             feature_offset += item.feature.shape[0]
         try:
@@ -1707,6 +1690,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         ]
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
+            check_not_image_generation_head(name)
             if "rotary_emb.inv_freq" in name:
                 continue
             if "language_model" in name:
@@ -1764,18 +1748,13 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                     name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
                     name = name.replace(r"model.visual.", r"visual.")
 
-                try:
-                    # Skip loading extra bias for GPTQ models.
-                    if name.endswith(".bias") and name not in params_dict:
-                        continue
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                    else:
-                        continue
-
-                except KeyError:
-                    print(params_dict.keys())
-                    raise
+                # Skip loading extra bias for GPTQ models.
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
+                if name in params_dict.keys():
+                    param = params_dict[name]
+                else:
+                    continue
 
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)

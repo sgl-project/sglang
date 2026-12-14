@@ -74,6 +74,7 @@ class _GlmStreamingEquivalenceMixin:
         ]
         streamed = self._stream_args(text)
 
+        self.assertEqual(len(final), 1)
         self.assertEqual(len(streamed), len(final), f"call count differs for {text!r}")
         for (s_name, s_args), (f_name, f_args) in zip(streamed, final):
             self.assertEqual(s_name, f_name)
@@ -161,6 +162,14 @@ class TestGlm4MoeDetectorStreaming(_GlmStreamingEquivalenceMixin, CustomTestCase
     """Covers the parsers registered as "glm" and "glm45"."""
 
     detector_cls = Glm4MoeDetector
+
+    def test_empty_value_for_numeric_argument(self):
+        self.assert_stream_matches_final("typed", [("n", "")])
+
+    def test_untyped_json_and_string_fallback(self):
+        for value in ("null", '"123"', "{broken", "1e-3", "[incomplete"):
+            with self.subTest(value=value):
+                self.assert_stream_matches_final("untyped", [("x", value)])
 
     def build_text(self, func_name, pairs):
         body = "".join(
