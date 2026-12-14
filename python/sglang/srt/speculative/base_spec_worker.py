@@ -142,6 +142,10 @@ class EagleDraftWorkerBase(ABC):
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
 
+    def refresh_weight_copies(self) -> None:
+        """Re-derive weights the draft copied from the target, after an online update."""
+        return
+
     @abstractmethod
     def draft():
         pass
