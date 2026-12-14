@@ -350,18 +350,15 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         lens = torch.tensor([2, 1], device="cuda")
         nope = torch.arange(48, device="cuda", dtype=torch.float16).reshape(6, 1, 8)
         rope = nope + 64
-        attn = SimpleNamespace(
-            attn_mqa=SimpleNamespace(layer_id=1),
-            project_context_kv=lambda *args: (nope, rope),
-        )
+        attn = SimpleNamespace(attn_mqa=SimpleNamespace(layer_id=1))
         for prefix in (False, True):
 
             def write():
-                DFlashMLAAttention.write_context_kv(
+                DFlashMLAAttention.store_context_kv(
                     attn,
                     pool=pool,
-                    positions=loc.flatten(),
-                    hidden_states=nope[:, 0],
+                    k_nope=nope,
+                    k_pe=rope,
                     cache_loc=loc.flatten(),
                     swa_cache_loc=swa_loc.flatten(),
                     cache_loc_2d=loc if prefix else None,
@@ -447,17 +444,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     6, 1, 8
                 )
                 rope = nope + 64
-                attn = SimpleNamespace(
-                    attn_mqa=SimpleNamespace(layer_id=1),
-                    project_context_kv=lambda *args: (nope, rope),
-                )
+                attn = SimpleNamespace(attn_mqa=SimpleNamespace(layer_id=1))
 
                 def write():
-                    DFlashMLAAttention.write_context_kv(
+                    DFlashMLAAttention.store_context_kv(
                         attn,
                         pool=pool,
-                        positions=loc.flatten(),
-                        hidden_states=nope[:, 0],
+                        k_nope=nope,
+                        k_pe=rope,
                         cache_loc=loc.flatten(),
                         cache_loc_2d=loc,
                         commit_lens=lens,

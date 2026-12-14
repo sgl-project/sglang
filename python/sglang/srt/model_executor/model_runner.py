@@ -414,6 +414,8 @@ class ModelRunner:
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
     execution_config: Optional[ModelExecutionConfig] = None
+    # Keep every decode graph input out of the shared buffer pool.
+    private_graph_inputs: bool = False
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None

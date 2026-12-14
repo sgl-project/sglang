@@ -102,8 +102,9 @@ CASES = {
             "_hosts_draft": True,
             "draft_model_runner": _model_runner(decode="draft decode"),
             "_aux_graph_runner": "draft aux",
+            "_aux_split": "draft split aux",
         },
-        ["draft decode", "draft aux"],
+        ["draft decode", "draft aux", "draft split aux"],
     ),
     "dmtp": (
         DMTPWorkerV2,
@@ -111,6 +112,7 @@ CASES = {
             "_hosts_draft": True,
             "draft_model_runner": _model_runner(decode="draft decode"),
             "_aux_graph_runner": "draft aux",
+            "_aux_split": None,
             "_mtp_runner": _model_runner(prefill="mtp prefill"),
             "_mtp_extend_graph_runner": "mtp extend",
         },

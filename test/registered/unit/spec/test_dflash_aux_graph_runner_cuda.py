@@ -4,7 +4,10 @@ import torch
 import triton
 
 from sglang.kernels.ops.kvcache.cache_move import set_kv_buffer_prefix_valid_tiled
-from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
+from sglang.srt.speculative.dflash_aux_graph_runner import (
+    DFlashAuxGraphRunner,
+    DFlashSplitAuxGraphRunner,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -151,6 +154,45 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
         )
         runner.capture()
         self.assertTrue(observed_streams)
+        self.assertTrue(all(sid == cap_stream.cuda_stream for sid in observed_streams))
+
+    def test_split_capture_reuses_global_capture_stream(self):
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_or_create_global_graph_capture_stream,
+        )
+
+        device = torch.device("cuda")
+        cap_stream = get_or_create_global_graph_capture_stream()
+        observed_streams = []
+
+        def observe():
+            observed_streams.append(torch.cuda.current_stream(device).cuda_stream)
+
+        def project(hidden, positions):
+            observe()
+            return [(hidden * 2, positions + 1)], None
+
+        def make_store(*, kv, loc, **_):
+            def store():
+                observe()
+                loc.add_(kv[0][1][: loc.numel()])
+
+            return store
+
+        runner = DFlashSplitAuxGraphRunner(
+            project,
+            make_store,
+            capture_bs=[1, 4],
+            block_size=_BLOCK,
+            hidden_width=_WIDTH,
+            hidden_dtype=torch.bfloat16,
+            with_corrector=False,
+            device=device,
+        )
+        runner.capture()
+        self.assertEqual(
+            len(observed_streams), 8
+        )  # warm-up + capture, two graphs, two buckets
         self.assertTrue(all(sid == cap_stream.cuda_stream for sid in observed_streams))
 
 
