@@ -1235,7 +1235,7 @@ pub struct GenerateRequest {
     /// One label per image, video and audio input, in that modality order; "" leaves
     /// an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
     /// never part of cache identity. A batch takes one entry per request: a list, one
-    /// label, or null for none. Not accepted with `encoder_handoff`.
+    /// label, or null for none. For `encoder_handoff`, counts come from its parts.
     #[prost(message, optional, tag = "42")]
     pub mm_routing_labels: ::core::option::Option<MmRoutingLabelsList>,
     #[prost(message, optional, tag = "21")]

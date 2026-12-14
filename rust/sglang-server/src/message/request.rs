@@ -397,12 +397,6 @@ pub fn into_requests(
             "encoder_handoff requires the rid the encoder was given".into(),
         ));
     }
-    // A handoff carries no raw media to count labels against.
-    if external_encoder && mm_routing_labels.as_ref().is_some_and(|l| !l.is_empty()) {
-        return Err(Error::Validation(
-            "mm_routing_labels is not supported with encoder_handoff".into(),
-        ));
-    }
     let client_rid = |r: &str| {
         if in_session || external_encoder {
             Rid::from(r.to_owned())
@@ -506,8 +500,14 @@ pub fn into_requests(
     let images = multimodal::fan_out(image_data, n, is_batch, "image_data")?;
     let videos = multimodal::fan_out(video_data, n, is_batch, "video_data")?;
     let audios = multimodal::fan_out(audio_data, n, is_batch, "audio_data")?;
-    let routing_labels =
-        mm_routing_labels_column(mm_routing_labels, is_batch, &images, &videos, &audios)?;
+    let routing_labels = mm_routing_labels_column(
+        mm_routing_labels,
+        is_batch,
+        &images,
+        &videos,
+        &audios,
+        encoder_handoff.as_deref(),
+    )?;
 
     // Every column above is exactly `n` long, so zip them by value: each
     // request takes ownership of its cell, with no indexing or bounds checks.
@@ -755,6 +755,38 @@ fn label_count_error(batch_index: Option<usize>, labels: usize, inputs: usize) -
     ))
 }
 
+/// An external encoder sends features straight to the scheduler. Count the
+/// declared inputs in label order, independently of the part arrival order.
+fn handoff_counts(json: &str) -> Result<[usize; 3], Error> {
+    #[derive(serde::Deserialize)]
+    struct Part {
+        modality: String,
+        items: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Handoff {
+        parts: Vec<Part>,
+    }
+    let handoff: Handoff = serde_json::from_str(json)
+        .map_err(|_| Error::Validation("invalid encoder_handoff parts".into()))?;
+    let mut counts = [0; 3];
+    for part in handoff.parts {
+        let Some(i) = MmRoutingLabels::MODALITIES
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&part.modality))
+        else {
+            return Err(Error::Validation("invalid encoder_handoff modality".into()));
+        };
+        if part.items == 0 || counts[i] != 0 {
+            return Err(Error::Validation(
+                "encoder_handoff parts must be nonempty and distinct".into(),
+            ));
+        }
+        counts[i] = part.items as usize;
+    }
+    Ok(counts)
+}
+
 /// Per-request `mm_routing_labels`, checked against each request's media as
 /// Python's single and batch normalization do. A single request takes a list
 /// of strings; a batch one entry per request: a list, one label, or null.
@@ -764,6 +796,7 @@ fn mm_routing_labels_column(
     images: &[Vec<MmItem>],
     videos: &[Vec<MmItem>],
     audios: &[Vec<MmItem>],
+    handoff: Option<&str>,
 ) -> Result<Vec<Option<MmRoutingLabels>>, Error> {
     let n = images.len();
     let counts = |i: usize| [images[i].len(), videos[i].len(), audios[i].len()];
@@ -772,7 +805,12 @@ fn mm_routing_labels_column(
     };
     if !is_batch {
         // Python checks the count before the element type.
-        let inputs = counts(0).iter().sum();
+        let counts = match handoff {
+            Some(_) if entries.is_empty() => return Ok(vec![None]),
+            Some(json) => handoff_counts(json)?,
+            None => counts(0),
+        };
+        let inputs = counts.iter().sum();
         if entries.len() != inputs {
             return Err(label_count_error(None, entries.len(), inputs));
         }
@@ -785,7 +823,7 @@ fn mm_routing_labels_column(
                 )),
             })
             .collect::<Result<_, _>>()?;
-        return Ok(vec![request_labels(labels, counts(0), None)?]);
+        return Ok(vec![request_labels(labels, counts, None)?]);
     }
     if entries.len() != n {
         return Err(Error::Validation(
@@ -1586,6 +1624,19 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn handoff_labels_follow_modality_order_without_raw_media() {
+        let body = r#"{"rid":"r","input_ids":[4,2,4],"encoder_handoff":{"encoder_url":"http://e","parts":[{"modality":"video","items":1},{"modality":"IMAGE","items":2}]},"mm_routing_labels":["a","b","clip"]}"#;
+        let (parsed, _) = requests(body).unwrap();
+        let labels = parsed[0].mm_routing_labels.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(labels).unwrap(),
+            serde_json::json!({"image":["a","b"],"video":["clip"]})
+        );
+        assert!(requests(&body.replace(r#","clip""#, "")).is_err());
+        assert!(requests(&body.replace("IMAGE", "video")).is_err());
     }
 
     #[test]
