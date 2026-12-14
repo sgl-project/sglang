@@ -64,6 +64,12 @@ def get_video_worker_device():
     return _assigned_device
 
 
+def resolve_video_worker_device(default_device):
+    """Prefer the process lease, including CUDA device zero, over the default."""
+    device = get_video_worker_device()
+    return default_device if device is None else device
+
+
 def release_video_worker_device():
     """Release the slot on explicit shutdown (also released on process exit)."""
     global _lease_fd, _assigned_device
