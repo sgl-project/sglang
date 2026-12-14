@@ -31,10 +31,20 @@ def _observation(seed, cameras, state_dim):
         pytest.param("robotwin", 2, id="robotwin-tp2"),
     ],
 )
-def test_lingbot_vla_v2_http(model_id, cameras, output_dim, monkeypatch):
+def test_lingbot_vla_v2_http(variant, tp_size, monkeypatch):
     """Both the cached graph and eager path must use the latest observation."""
+    if tp_size > 1 and torch.cuda.device_count() < tp_size:
+        pytest.skip("requires two GPUs")
     # The action graph captures ten steps; the CI fast path would test eager twice.
     monkeypatch.delenv("SGLANG_TEST_NUM_INFERENCE_STEPS", raising=False)
+    model_id = "robbyant/lingbot-vla-v2-6b"
+    if variant == "robotwin":
+        model_id += "-robotwin"
+        cameras = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+        output_dim = 14
+    else:
+        cameras = ("camera_top", "camera_wrist_left", "camera_wrist_right")
+        output_dim = 55
     manager = ServerManager(
         model=model_id,
         port=get_dynamic_server_port(),
