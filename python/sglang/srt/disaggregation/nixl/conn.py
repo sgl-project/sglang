@@ -85,6 +85,7 @@ from sglang.srt.disaggregation.transport.base import (
     Status,
 )
 from sglang.srt.disaggregation.utils import (
+    WindowTailRefusal,
     align_window_tails,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -93,6 +94,7 @@ from sglang.srt.disaggregation.utils import (
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
+    window_tail_refusal,
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
@@ -1590,6 +1592,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # touching room status -- the next pop will retry.
                 staging_deferred = False
 
+                if kv_chunk.is_last_chunk and kv_chunk.state_indices:
+                    # Every destination, before any posts anything for the last
+                    # chunk: a window that cannot pair at one leaves the others
+                    # without it.
+                    for req in reqs_to_be_processed:
+                        if req.is_dummy:
+                            continue
+                        window_refusal = window_tail_refusal(
+                            self.kv_args, kv_chunk.state_indices, req.dst_state_indices
+                        )
+                        if window_refusal is not None:
+                            raise WindowTailRefusal(window_refusal)
+
                 for req in reqs_to_be_processed:
                     assert room == req.room
                     if req.is_dummy:
@@ -1858,7 +1873,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             except Exception as e:
                 # Catch all exceptions to prevent silently killing this
                 # worker thread, but still propagate via failure_exception().
-                if isinstance(e, _NIXL_TRANSPORT_ERRORS) or isinstance(
+                if isinstance(e, WindowTailRefusal):
+                    logger.warning(f"NIXL refused room {room}: {e}")
+                elif isinstance(e, _NIXL_TRANSPORT_ERRORS) or isinstance(
                     e.__cause__, _NIXL_TRANSPORT_ERRORS
                 ):
                     logger.warning(f"NIXL transport error for room {room}: {e}")

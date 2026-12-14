@@ -214,17 +214,58 @@ class TestStateEntryAgreement(CustomTestCase):
             check_state_wire(with_ring, _wire({"window_8": 8}))
 
     def test_prefill_sends_the_tail_its_decode_keeps(self):
+        """Window lists end at the request's last page on both sides: a named
+        sub-pool's longer source keeps its newest pages; a static pool's equal
+        window and block scales pass unchanged; other entries are left alone."""
         kv_args = SimpleNamespace(
-            state_types=[StateType.SWA, StateType.SWA, StateType.SWA],
-            state_sub_pools=["window_16", "window_8", None],
+            state_types=[
+                StateType.SWA,
+                StateType.SWA,
+                StateType.SWA,
+                StateType.BLOCK_SCALE_SWA,
+                StateType.DSA,
+            ],
+            state_sub_pools=["window_16", "window_8", None, None, None],
         )
         aligned = align_window_tails(
             kv_args,
-            [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12]],
-            [[0, 0, 0, 0], [0, 0, 0], [0, 0]],
+            [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11], [20, 21], [30, 31]],
+            [[0, 0, 0, 0], [0, 0, 0], [0, 0], [0, 0], [0]],
         )
-        # A sub-pool window keeps its newest pages; a static pool's entry is unchanged.
-        self.assertEqual(aligned, [[1, 2, 3, 4], [7, 8, 9], [10, 11, 12]])
+        self.assertEqual(
+            aligned, [[1, 2, 3, 4], [7, 8, 9], [10, 11], [20, 21], [30, 31]]
+        )
+
+    def test_a_static_window_of_another_length_is_refused(self):
+        """A static pool keeps the model's sliding window on both servers, so
+        lists of different lengths mean different windows: refused, longer or
+        shorter, for the window and its block scales."""
+        for state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
+            for src, dst in (([1, 2, 3], [0, 0]), ([1, 2], [0, 0, 0])):
+                with self.subTest(state_type=state_type, src=len(src), dst=len(dst)):
+                    kv_args = SimpleNamespace(
+                        state_types=[state_type], state_sub_pools=[None]
+                    )
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        f"sends {len(src)} pages .* decode server needs "
+                        f"{len(dst)}. A static window pool keeps",
+                    ):
+                        align_window_tails(kv_args, [src], [dst])
+
+    def test_a_shorter_window_source_is_refused(self):
+        """A prefill that retains a shorter window cannot supply the decode's
+        oldest window pages: refused, for a static pool as for a sub-pool."""
+        for sub_pool in ("window_8", None):
+            for state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
+                with self.subTest(sub_pool=sub_pool, state_type=state_type):
+                    kv_args = SimpleNamespace(
+                        state_types=[state_type], state_sub_pools=[sub_pool]
+                    )
+                    with self.assertRaisesRegex(
+                        RuntimeError, "sends 2 pages .* decode server needs 3"
+                    ):
+                        align_window_tails(kv_args, [[1, 2]], [[0, 0, 0]])
 
     def test_bootstrap_compares_each_pipeline_stage(self):
         stage_wires = [
