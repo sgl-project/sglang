@@ -239,6 +239,23 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     return static_width
 
 
+# CUDA-graph page tables shared by every backend on a device (target verify, each draft
+# step, draft extend) and every captured batch size. Each replay rewrites the rows it
+# reads first, and the graphs replay one at a time in stream order.
+_shared_graph_tables: Dict[Tuple[str, str], torch.Tensor] = {}
+
+
+def _shared_graph_table(
+    kind: str, rows: int, cols: int, device: torch.device
+) -> torch.Tensor:
+    key = (str(device), kind)
+    table = _shared_graph_tables.get(key)
+    if table is None or table.shape[0] < rows or table.shape[1] != cols:
+        table = torch.zeros(rows, cols, dtype=torch.int32, device=device)
+        _shared_graph_tables[key] = table
+    return table[:rows]
+
+
 def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tensor:
     # Always normalize to (N_total, 1) layout, to avoid deadlock at deep_gemm.fp8_paged_mqa_logits
     if seqlens_32.dim() == 2:
@@ -2333,11 +2350,8 @@ class DeepseekSparseAttnBackend(
             page_table = (
                 None
                 if self.dsa_drop_wide_page_table
-                else torch.zeros(
-                    max_num_tokens,
-                    self.max_kv_len,
-                    dtype=torch.int32,
-                    device=self.device,
+                else _shared_graph_table(
+                    "page_table", max_num_tokens, self.max_kv_len, self.device
                 )
             )
         self.decode_cuda_graph_metadata: Dict = {
@@ -2513,6 +2527,10 @@ class DeepseekSparseAttnBackend(
             ]
         else:
             real_page_table = self._transform_table_1_to_real(page_table_1)
+            if real_page_table is not page_table_1:
+                real_page_table = _shared_graph_table(
+                    "real_page_table", *real_page_table.shape, self.device
+                ).copy_(real_page_table)
 
         paged_mqa_schedule_metadata = None
         paged_mqa_ctx_lens_2d = None
