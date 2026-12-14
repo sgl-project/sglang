@@ -1,4 +1,5 @@
 import concurrent.futures
+import functools
 from contextlib import contextmanager
 from typing import Any, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ from sglang.srt.multimodal.media_io import (
     load_video,
     smart_to_rgb,
 )
+from sglang.srt.multimodal.tokenizer_gpu_placement import get_video_worker_device
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
@@ -58,8 +60,11 @@ class MultimodalProcessorMixin:
     keep_mm_features_on_device = False
 
     def _worker_thread_initializer(self):
-        """Runs first on every IO and processor worker thread; None runs nothing."""
-        return None
+        """Keep asynchronous media worker threads on the tokenizer's GPU."""
+        device = get_video_worker_device()
+        if device is None:
+            return None
+        return functools.partial(torch.cuda.set_device, device)
 
     def _worker_task_setup(self):
         """Runs before every IO and processor worker task not submitted inside
