@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
 
+from sglang.srt.distributed import reduction_policy
 from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
     NCCLLibrary,
     buffer_type,
@@ -21,7 +22,6 @@ from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
     ncclRedOpTypeEnum,
     ncclUniqueId,
 )
-from sglang.srt.distributed import reduction_policy
 from sglang.srt.distributed.utils import StatelessProcessGroup
 from sglang.srt.utils.device import get_current_device_stream_fast
 

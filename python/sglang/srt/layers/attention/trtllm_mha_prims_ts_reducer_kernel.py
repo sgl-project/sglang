@@ -14,9 +14,10 @@ Every arithmetic step, and its order, is FlashInfer's.
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64
 from cuda.bindings import driver as cuda_drv
+from cutlass import Float32, Int32, Int64
 from cutlass.experimental import primitives as prims
+
 from sglang.srt.layers.attention import trtllm_mha_prims_ts_early as _early
 from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi as _fi
 

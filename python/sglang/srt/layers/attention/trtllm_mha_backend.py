@@ -30,6 +30,10 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import (
+    trtllm_mha_prims_ts_early,
+    trtllm_mha_prims_ts_fi,
+)
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
     resolve_window_kv_pool,
@@ -40,10 +44,6 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 )
 from sglang.srt.layers.attention.trtllm_ctx_kv_split import (
     few_q_tiles as ctx_few_q_tiles,
-)
-from sglang.srt.layers.attention import (
-    trtllm_mha_prims_ts_early,
-    trtllm_mha_prims_ts_fi,
 )
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,

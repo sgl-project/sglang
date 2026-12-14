@@ -191,7 +191,9 @@ def fused_markov_step(
     parts = triton.cdiv(width, block)
     # The push gather moves 16-byte rows: an even count of (value, index) pairs.
     parts += parts % 2
-    partial = torch.empty((rows, parts, 2), device=base_logits.device, dtype=torch.float32)
+    partial = torch.empty(
+        (rows, parts, 2), device=base_logits.device, dtype=torch.float32
+    )
     first = prev_candidates is None
     if first:
         g, g_parts = partial, 1

@@ -57,7 +57,7 @@ class WideReducerMode:
     batch: int = 0  # 0: ceil(planned splits / 4), see resolve()
     trigger: bool = False
 
-    def resolve(self, splits: int) -> "WideReducerMode":
+    def resolve(self, splits: int) -> WideReducerMode:
         """Fix an automatic load batch for a plan with ``splits`` forced splits
         (four lanes per fragment: the runtime-split schedule's slot lanes)."""
         if self.batch > 0:
