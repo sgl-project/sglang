@@ -102,7 +102,10 @@ fn compare_decode_load(
 /// Constant-time request view over one captured load snapshot.
 ///
 /// External values are compared only when every candidate is present. Mixed
-/// candidate sets use Router-local active load to preserve ordering.
+/// candidate sets use Router-local active load to preserve ordering. Queue
+/// estimates follow the same rule: they rank the set only when every candidate
+/// publishes one, else the whole set ranks on waiting tokens. Deciding that per
+/// pair is not a total order, and `sort_by` panics on one.
 ///
 /// The key-level helpers (`comparable_get`, `compare_*_keys`,
 /// `select_min_by_load_key`) are `pub(crate)` only for legacy admission.
@@ -112,6 +115,7 @@ pub(crate) struct CandidateLoads<'a> {
     local_active_by_worker_id: HashMap<String, usize>,
     compare_engine: bool,
     compare_basic_engine: bool,
+    compare_queue_estimates: bool,
 }
 
 impl<'a> CandidateLoads<'a> {
@@ -148,12 +152,17 @@ impl<'a> CandidateLoads<'a> {
             && by_worker_id.len() == local_active_by_worker_id.len();
         let compare_basic_engine = !local_active_by_worker_id.is_empty()
             && basic_by_worker_id.len() == local_active_by_worker_id.len();
+        let compare_queue_estimates = compare_engine
+            && by_worker_id
+                .values()
+                .all(|load| load.estimated_prefill_queue_ms.is_some());
         Self {
             by_worker_id,
             basic_by_worker_id,
             local_active_by_worker_id,
             compare_engine,
             compare_basic_engine,
+            compare_queue_estimates,
         }
     }
 
@@ -188,8 +197,14 @@ impl<'a> CandidateLoads<'a> {
         right: &LoadKey<'a>,
     ) -> Ordering {
         match (left.load, right.load) {
-            (Some(left_load), Some(right_load)) => compare_prefill_load(left_load, right_load)
-                .then_with(|| left.local_active.cmp(&right.local_active)),
+            (Some(left_load), Some(right_load)) => {
+                let by_load = if self.compare_queue_estimates {
+                    compare_prefill_load(left_load, right_load)
+                } else {
+                    prefill_load_key(left_load).cmp(&prefill_load_key(right_load))
+                };
+                by_load.then_with(|| left.local_active.cmp(&right.local_active))
+            }
             _ => left.local_active.cmp(&right.local_active),
         }
     }
@@ -215,12 +230,7 @@ impl<'a> CandidateLoads<'a> {
     }
 
     pub(crate) fn prefill_pressure_source(&self) -> &'static str {
-        if self.compare_engine
-            && self
-                .by_worker_id
-                .values()
-                .all(|load| load.estimated_prefill_queue_ms.is_some())
-        {
+        if self.compare_queue_estimates {
             "estimated_prefill_queue_ms"
         } else if self.compare_engine {
             "native_queue_tokens"
@@ -343,6 +353,49 @@ mod tests {
     fn decode_ranking_tie_is_not_broken_by_worker_id() {
         let (a, z) = (worker("a"), worker("z"));
         assert_eq!(compare_decode_engines(&a, &z, None), Ordering::Equal);
+    }
+
+    /// `fast` drains a deep queue sooner than `slow` drains a shallow one, and
+    /// `idle` publishes no estimate. Ranking each pair on what that pair
+    /// publishes gives fast < slow < idle < fast, which `sort_by` panics on.
+    #[test]
+    fn a_candidate_without_a_queue_estimate_makes_the_set_rank_on_waiting_tokens() {
+        let (fast, slow, idle) = (worker("fast"), worker("slow"), worker("idle"));
+        let load = |waiting: u64, estimate: Option<f64>| EngineReportedSchedulingLoad {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            num_waiting_uncached_tokens: waiting,
+            num_used_tokens: 0,
+            num_total_tokens: 0,
+            max_total_num_tokens: 100,
+            max_running_requests: 64,
+            prefill_throughput_tokens_per_s: None,
+            estimated_prefill_queue_ms: estimate,
+            captured_at: Instant::now(),
+        };
+        let snapshot = EngineReportedLoadSnapshot::from_native_cache_workers(
+            7,
+            [
+                (fast.url.clone(), load(10, Some(5.0))),
+                (slow.url.clone(), load(2, Some(10.0))),
+                (idle.url.clone(), load(5, None)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let mixed = CandidateLoads::new(Some(&snapshot), [&fast, &slow, &idle]);
+        assert_eq!(mixed.prefill_pressure_source(), "native_queue_tokens");
+        assert!(mixed.compare_prefill_engines(&slow, &idle).is_lt());
+        assert!(mixed.compare_prefill_engines(&idle, &fast).is_lt());
+        assert!(mixed.compare_prefill_engines(&slow, &fast).is_lt());
+
+        let estimated = CandidateLoads::new(Some(&snapshot), [&fast, &slow]);
+        assert_eq!(
+            estimated.prefill_pressure_source(),
+            "estimated_prefill_queue_ms"
+        );
+        assert!(estimated.compare_prefill_engines(&fast, &slow).is_lt());
     }
 
     #[test]

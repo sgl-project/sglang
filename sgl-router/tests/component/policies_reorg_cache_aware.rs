@@ -178,6 +178,61 @@ fn matches(entries: &[(&str, u32)]) -> PrefixOutcome {
     }
 }
 
+/// Reports a fleet where only some engines have a prefill queue estimate: an
+/// engine's estimate needs a throughput delta between two reports, so one
+/// that prefilled nothing in the last interval has none.
+fn report_mixed_estimates(table: &EngineReportedLoadTable, engines: &[Arc<Worker>]) {
+    let stat = |waiting: u64, prefilled: u64, busy_us: u64| LoadStat {
+        num_running_reqs: 1,
+        num_waiting_reqs: 0,
+        num_tokens: 10,
+        max_total_num_tokens: 10_000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: waiting,
+            num_total_tokens: 10,
+            max_running_requests: 64,
+            total_prefill_uncached_tokens: prefilled,
+            total_prefill_busy_us: busy_us,
+        }),
+    };
+    let now = Instant::now();
+    for (index, engine) in engines.iter().enumerate() {
+        let waiting = (index as u64 * 7) % 13;
+        table.set(&engine.url, 0, stat(waiting, 0, 0), now);
+        if index % 3 != 0 {
+            // Estimate = 13 - waiting ms: the deeper queue drains sooner.
+            table.set(
+                &engine.url,
+                0,
+                stat(waiting, waiting, (13 - waiting) * 1_000),
+                now,
+            );
+        }
+    }
+}
+
+/// Two engines that both publish a queue estimate are ranked on it, any other
+/// pair on waiting tokens, so the candidate ranking was not a total order and
+/// `sort_by` panicked ("user-provided comparison function does not correctly
+/// implement a total order") once enough prefix holders tied on cached depth.
+#[tokio::test]
+async fn ranking_many_tied_holders_with_mixed_queue_estimates_never_panics() {
+    let model = ModelId("m".into());
+    for fleet in [21, 32, 48, 64] {
+        let engines: Vec<Arc<Worker>> = (0..fleet).map(|i| engine(&format!("w{i}"), 0)).collect();
+        let holders: Vec<(&Arc<Worker>, usize)> = engines.iter().map(|e| (e, 8)).collect();
+        let table = EngineReportedLoadTable::new();
+        report_mixed_estimates(&table, &engines);
+        // Default candidate bounds: every holder is ranked before the cut.
+        let policy = CacheAwarePolicy::new(local(&holders), table, config()).unwrap();
+        let pick = policy
+            .pick(&engines, &request(&model))
+            .await
+            .unwrap_or_else(|e| panic!("fleet of {fleet}: {e:?}"));
+        assert!(engines.iter().any(|e| Arc::ptr_eq(e, &pick.engine)));
+    }
+}
+
 #[tokio::test]
 async fn local_prefix_wins_within_group_and_threshold_misses_use_load() {
     let engines = [
