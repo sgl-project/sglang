@@ -1570,10 +1570,9 @@ def _warn_qkv_epilogue_not_precompiled(sliding: bool, kv_dtype, m: int) -> None:
         f"(m={m}): this graph captures the unfused QKV GEMM + fused q/k-norm/RoPE/KV "
         "kernel instead"
     )
-    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT (the trtllm_mha lane's no-fallback guard
-    # of the BF16 SWA KV gates): a capture-time miss is an error there.
-    strict = getattr(envs, "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT", None)
-    if strict is not None and strict.get():
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT (trtllm_mha's no-fallback guard of the
+    # BF16 SWA KV gates): a capture-time miss is an error there.
+    if envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT.get():
         raise RuntimeError(f"SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT: {msg}")
     logger.warning(msg)
 
