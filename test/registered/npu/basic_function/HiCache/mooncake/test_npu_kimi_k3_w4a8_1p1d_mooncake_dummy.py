@@ -34,7 +34,7 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     KIMI_K3_W4A8_MODEL_PATH,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -342,7 +342,7 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
         ``working_set <= device + host``, while forcing traffic to L3 needs
         ``working_set > device + host``. Each tier therefore gets its own bench.
         """
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

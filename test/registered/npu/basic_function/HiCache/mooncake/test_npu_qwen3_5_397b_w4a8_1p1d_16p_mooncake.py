@@ -15,7 +15,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     QWEN3_5_397B_W4A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -313,7 +313,7 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
         # device+host pool, so evicted prefixes reach the L3 store. 8 prompts
         # per group give each prefix several repeats while it is still resident
         # in the host tier, so the same workload exercises L2 and L3.
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
@@ -335,12 +335,12 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
     def test_npu_qwen3_5_397b_w4a8_1p1d_multimodal_throughput(self):
         """Run a 1024x1024 image benchmark through the router.
 
-        ``run_bench_serving``'s built-in ``image`` dataset synthesizes the text
+        ``run_bench_server_traffic``'s built-in ``image`` dataset synthesizes the text
         prompts and base64 images itself, so the ``generate_mm_dataset`` +
         aisbench ``mm-custom-gen`` jsonl path is not involved here.
         """
         num_prompts = 16
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

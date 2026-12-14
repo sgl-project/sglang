@@ -20,7 +20,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_1_FLASH_1017_W4A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -300,7 +300,7 @@ class TestNPUDeepSeekV4_1Flash1017W4A8PDSepMooncake(
         # 64k-token device pool and its 2x host pool (192k tokens together),
         # so the last groups evict the first ones to the Mooncake store and
         # their remaining prompts are served back from L3.
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

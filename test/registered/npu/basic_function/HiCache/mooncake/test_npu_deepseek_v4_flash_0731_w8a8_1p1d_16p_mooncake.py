@@ -9,7 +9,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -280,7 +280,7 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPMooncake(
         # 140k-token device+host pool capped by --max-total-tokens, so the
         # overflow reaches the L3 store. 32 prompts per group give each prefix
         # several repeats (reuse).
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
