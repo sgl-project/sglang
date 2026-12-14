@@ -93,11 +93,8 @@ class DenseLoraRunner:
         is_prefill_graph: bool = False,
     ) -> None:
         """Bind the token-to-adapter metadata for this batch."""
-        self.reset()
         self.phase = phase
-        self.num_tokens = num_tokens
-        self._token_slots = token_slots
-        self.token_slots = token_slots[:num_tokens]
+        self.bind_token_slots(token_slots, num_tokens)
         self.lora_ranks = lora_ranks
         self.scalings = scalings
         # Target verify uses prefill plans inside a decode graph.
@@ -105,14 +102,19 @@ class DenseLoraRunner:
             graph_mode=graph_mode, is_prefill_graph=is_prefill_graph
         )
 
+    def bind_token_slots(self, token_slots: torch.Tensor, num_tokens: int) -> None:
+        """Change row order within a forward, keeping the current workspace mode."""
+        self.reset_routes()
+        self._token_slots = token_slots
+        self.num_tokens = num_tokens
+        self.token_slots = token_slots[:num_tokens]
+
     def set_num_tokens(self, num_tokens: int) -> None:
         """Use the forward's input shape, including graph padding."""
         if not 0 <= num_tokens <= self._token_slots.numel():
             raise ValueError("dense LoRA input exceeds its token-to-adapter buffer")
         if num_tokens != self.num_tokens:
-            self.reset_routes()
-            self.num_tokens = num_tokens
-            self.token_slots = self._token_slots[:num_tokens]
+            self.bind_token_slots(self._token_slots, num_tokens)
 
     def plan_for(
         self,

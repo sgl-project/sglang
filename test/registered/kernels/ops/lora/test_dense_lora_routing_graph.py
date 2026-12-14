@@ -196,6 +196,54 @@ def test_dense_moe_token_route_reuse_graph_replay(overlap, moe_first):
         torch.testing.assert_close(delta.float(), expected_delta, atol=0.005, rtol=0.04)
 
 
+def test_bounded_replay_uses_live_tail_rows_and_padding():
+    backend = TritonV2LoRABackend(4, torch.device("cuda"))
+    runner = backend.runner
+    full = backend.batch_info = backend._new_batch(2, 8, graph=True)
+    _bind(runner, full.token_slots, graph_mode=True, prefill=True)
+    # Two requests with a two-row window. Padding gathers row zero and
+    # scatters past the current bucket, even when the tail fills the bucket.
+    indices = torch.zeros(4, device="cuda", dtype=torch.long)
+    scatter = indices.clone()
+
+    def forward(bucket):
+        runner.raw_route()  # Cache the full route before switching to the tail.
+        with backend.use_token_rows(
+            lambda t: t[indices], padding_mask=scatter >= bucket
+        ):
+            dense = runner.raw_route().token_slots.clone()
+            moe = backend.batch_info.token_slots.clone()
+        return dense, moe, runner.raw_route().token_slots.clone()
+
+    graphs = {}
+    stream, pool = torch.cuda.Stream(), torch.cuda.graph_pool_handle()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for bucket in (8, 4):
+            full.num_tokens = bucket
+            runner.set_num_tokens(bucket)
+            graph = torch.cuda.CUDAGraph()
+            forward(bucket)
+            with torch.cuda.graph(graph, pool=pool, stream=stream):
+                outputs = forward(bucket)
+            assert backend.batch_info is full
+            graphs[bucket] = graph, outputs
+
+        for bucket, slots, rows, expected in (
+            (4, [0, 0, 0, 1], [1, 2, 3, 4], [0, 0, 1, -1]),
+            (8, [1] * 3 + [0] * 5, [1, 2, 6, 7], [1, 1, 0, 0]),
+            (4, [-1, -1, 0, 0], [0, 1, 2, 3], [-1, -1, 0, 0]),
+            (8, [0] * 7 + [-1], [5, 6, 7, 8], [0, 0, -1, -1]),
+        ):
+            graph, (dense, moe, restored) = graphs[bucket]
+            full.token_slots[:bucket].copy_(full.token_slots.new_tensor(slots))
+            scatter.copy_(scatter.new_tensor(rows))
+            indices.copy_(scatter.masked_fill(scatter >= bucket, 0))
+            graph.replay()
+            assert dense.tolist() == moe.tolist() == expected
+            assert restored.tolist() == slots
+
+
 def test_route_cache_visibility_follows_parallel_stream_joins():
     backend = TritonV2LoRABackend(4, torch.device("cuda"))
     runner, workspace = backend.runner, backend.runner.workspace

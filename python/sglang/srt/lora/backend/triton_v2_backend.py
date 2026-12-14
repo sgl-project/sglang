@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import torch
@@ -85,6 +87,30 @@ class TritonV2LoRABackend(BaseLoRABackend):
         self.runner.reset_routes()
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset_routes()
+
+    @contextmanager
+    def use_token_rows(
+        self,
+        rows: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        padding_mask: torch.Tensor | None = None,
+    ):
+        """Follow a temporary selection of hidden-state rows in dense and MoE layers."""
+        full = self.batch_info
+        if full is None:
+            yield
+            return
+        slots = rows(full.token_slots)
+        if padding_mask is not None:
+            slots = slots.masked_fill(padding_mask, -1)
+        full_rows = self.runner.num_tokens
+        self.batch_info = replace(full, token_slots=slots, num_tokens=slots.numel())
+        try:
+            self.runner.bind_token_slots(slots, slots.numel())
+            yield
+        finally:
+            self.batch_info = full
+            self.runner.bind_token_slots(full.token_slots, full_rows)
 
     def init_cuda_graph_moe_buffers(
         self, max_bs, max_loras, compute_dtype, moe_layer, *, prefill=False

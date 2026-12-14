@@ -348,6 +348,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # This hook runs before check_lora_server_args enables LoRA for --lora-paths.
+    lora = cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths))
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
@@ -381,7 +383,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
+            ("LoRA", lora),
             ("radix sessions", cfg.enable_session_radix_cache),
         )
         for feature, enabled in incompatible:
@@ -444,6 +446,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        (
+            "LoRA without --lora-backend triton_v2",
+            lora and cfg.lora_backend != "triton_v2",
+        ),
+        (
+            "LoRA with prefill CP",
+            lora and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
+        ),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

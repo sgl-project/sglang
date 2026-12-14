@@ -5,7 +5,7 @@ import functools
 import logging
 import time
 from array import array
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -229,6 +229,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -3991,6 +3992,7 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    lora_bounded_replay = False
     engram_kv_stream = None
 
     def __init__(
@@ -4159,7 +4161,12 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        # The standalone tail graph has no replay buffer for adapter slots.
+        self.lora_bounded_replay = (
+            self.late_layer_start is not None and get_lora().enable_lora
+        )
+        if not self.lora_bounded_replay:
+            self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4283,6 +4290,8 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        *,
+        lora_scope: Optional[ExitStack] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
@@ -4444,6 +4453,16 @@ class DeepseekV4Model(nn.Module):
                         return residual, pre, tail
                 else:
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
+                if lora_scope is not None:
+                    # Keep source KV on the full mapping. Graph padding gathers
+                    # row zero but scatters past the current bucket.
+                    padding_mask = None
+                    if tail.scatter_indices is not None:
+                        padding_mask = tail.scatter_indices >= input_ids.shape[0]
+                    backend = attn_backend.model_runner.lora_manager.lora_backend
+                    lora_scope.enter_context(
+                        backend.use_token_rows(tail.rows, padding_mask=padding_mask)
+                    )
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4831,15 +4850,23 @@ class DeepseekV4Model(nn.Module):
             # layer loop can free it once the first residual replaces it.
             layer_input = [hidden_states]
             del hidden_states
-            hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
-                positions,
-                layer_input.pop(),
-                forward_batch,
-                input_ids,
-                input_ids_global,
-                capture_dspark,
-                dspark_aux_hidden_states,
-            )
+            # Restore the original adapter rows before logits, also on errors.
+            with (
+                ExitStack()
+                if self.lora_bounded_replay
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                else nullcontext()
+            ) as lora_scope:
+                hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
+                    positions,
+                    layer_input.pop(),
+                    forward_batch,
+                    input_ids,
+                    input_ids_global,
+                    capture_dspark,
+                    dspark_aux_hidden_states,
+                    lora_scope=lora_scope,
+                )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
