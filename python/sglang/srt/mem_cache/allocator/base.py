@@ -151,7 +151,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         windows.
         """
         # PrefillBudget.check_prefill charges the raw prompt plus one page:
-        # input + max_new + page_size < token_capacity. Below 0 the prompt never runs.
+        # input + max_new + page_size < token_capacity. At budget 0 the request is
+        # accepted and returns no new tokens; below 0 it never runs and is aborted.
         budget = token_capacity - input_tokens - self.page_size - 1
         if budget < 0:
             return None

@@ -3209,11 +3209,13 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        group_padding = None
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
             # (-input_len) % size is padding to the next multiple of size.
-            # CP admission reserves the group-padded prompt and a CP group of
-            # headroom; the allocator's clip charges the raw prompt and one page.
+            # The clip charges the group-padded prompt plus a CP group. Admission
+            # (PrefillBudget.check_prefill) charges the raw prompt plus a group,
+            # so the clip is lower by the group padding.
             group_size = self.logical_page_size
             group_padding = (-input_len) % group_size
             extra_headroom = group_size - self.page_size
@@ -3221,10 +3223,7 @@ class Scheduler(
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
-        max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
-            input_len,
-            max_new_tokens,
-            token_capacity=token_capacity,
+        memory_kwargs = dict(
             sliding_window_size=self.sliding_window_size,
             chunk_size=self.chunked_prefill_size,
             prefill_retire_lag=retirement.prefill_retire_lag,
@@ -3234,6 +3233,19 @@ class Scheduler(
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
         )
+        allocator = self.token_to_kv_pool_allocator
+        max_new_tokens = allocator.max_new_tokens_for_memory(
+            input_len, max_new_tokens, token_capacity=token_capacity, **memory_kwargs
+        )
+        if max_new_tokens is None and group_padding is not None:
+            # The abort decision uses admission's charge, the raw prompt: a prompt
+            # admission accepts runs with no new tokens.
+            max_new_tokens = allocator.max_new_tokens_for_memory(
+                input_len,
+                0,
+                token_capacity=token_capacity + group_padding,
+                **memory_kwargs,
+            )
         if max_new_tokens is None:
             req.set_finish_with_abort(
                 f"Request prompt exceeds the KV memory budget: input_len={input_len}."

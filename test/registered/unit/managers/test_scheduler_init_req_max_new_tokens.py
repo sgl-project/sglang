@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+import sglang.srt.layers.cp.base as cp_base
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
@@ -207,6 +208,38 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req = self._new_req(max_new_tokens=64, input_len=8)
 
             self.assertEqual(self._init_and_check(scheduler, req), 11)
+
+    def test_cp_sharded_clip_boundary(self):
+        """A sharded CP KV layout clips by the group-padded prompt plus a CP
+        group, but aborts only a prompt admission refuses: raw prompt plus a
+        group. Between the two the request runs with no new tokens."""
+        page_size, cp_size, local_size = 4, 2, 32
+        group_size = page_size * cp_size
+        capacity = local_size * cp_size
+        strategy = SimpleNamespace(cp_size=cp_size, cp_kv_sharded=True)
+        self.enterContext(patch.object(cp_base, "_STRATEGY", strategy))
+        scheduler = self._new_scheduler(
+            max_total_num_tokens=local_size, page_size=page_size
+        )
+        scheduler.logical_page_size = group_size
+        for input_len, expected, expect_abort in (
+            (1, capacity - 2 * group_size - 1, False),
+            # The last group with a positive clip.
+            (41, 7, False),
+            (48, 7, False),
+            # Group padding pushes the clip below 0; admission still accepts.
+            (49, 0, False),
+            (55, 0, False),
+            # input + group == capacity: admission refuses the prompt alone.
+            (56, 0, True),
+        ):
+            with self.subTest(input_len=input_len):
+                req = self._new_req(max_new_tokens=64, input_len=input_len)
+                aborted = []
+                req.set_finish_with_abort = aborted.append
+                scheduler.init_req_max_new_tokens(req)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+                self.assertEqual(bool(aborted), expect_abort)
 
     def test_sharded_budget_reserves_one_page_per_shard(self):
         max_total_num_tokens, page_size, input_len, shard_widening = 8, 4, 8, 3

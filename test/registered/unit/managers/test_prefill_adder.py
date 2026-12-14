@@ -5,7 +5,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+import sglang.srt.layers.cp.base as cp_base
 import sglang.srt.managers.schedule_policy as schedule_policy
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
@@ -17,6 +19,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
 )
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -1078,6 +1081,54 @@ class TestPrefillAdder(CustomTestCase):
                 )
         self.assertGreater(accepted, 0)
         self.assertGreater(refused, 0)
+
+    def _clip_aborts(self, size, page_size, cp_size, prompt):
+        """Whether Scheduler.init_req_max_new_tokens aborts a lone prompt."""
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.max_req_len = size * cp_size * 2
+        scheduler.max_total_num_tokens = size
+        scheduler.page_size = page_size
+        scheduler.logical_page_size = page_size * cp_size
+        scheduler.kv_shard_widening = 1
+        scheduler.max_new_tokens_limit = None
+        scheduler.sliding_window_size = None
+        scheduler.chunked_prefill_size = None
+        scheduler.tree_cache = self.mock_tree_cache
+        scheduler.token_to_kv_pool_allocator = self._paged_pool(size, page_size)
+        aborted = []
+        req = SimpleNamespace(
+            rid="lone",
+            origin_input_ids=[0] * prompt,
+            sampling_params=SimpleNamespace(max_new_tokens=None, min_new_tokens=0),
+            set_finish_with_abort=aborted.append,
+        )
+        scheduler.init_req_max_new_tokens(req)
+        return bool(aborted)
+
+    def test_cp_sharded_clip_aborts_exactly_what_admission_refuses(self):
+        """Under a sharded CP KV layout the clip charges the group-padded prompt
+        and admission the raw one: the clip aborts a prompt only when an empty
+        pool refuses it with no decode, never one admission would run."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        size, page_size, cp_size = 32, 4, 2
+        override = get_context().override_server_args(page_size=page_size)
+        override.install()
+        self.addCleanup(override.restore)
+        strategy = SimpleNamespace(cp_size=cp_size, cp_kv_sharded=True)
+        self.enterContext(patch.object(cp_base, "_STRATEGY", strategy))
+        aborted = kept = 0
+        for prompt in range(1, size * cp_size + 3):
+            with self.subTest(prompt=prompt):
+                aborts = self._clip_aborts(size, page_size, cp_size, prompt)
+                runs = self._runs_alone_on_paged_pool(size, page_size, prompt, 0)
+                self.assertEqual(aborts, not runs)
+                aborted += aborts
+                kept += runs
+        self.assertGreater(aborted, 0)
+        self.assertGreater(kept, 0)
 
     def test_sharded_admission_defers_prefix_scratch_overflow(self):
         adder = self.create_sharded_adder()
