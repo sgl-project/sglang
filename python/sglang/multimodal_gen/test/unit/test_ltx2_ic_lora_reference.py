@@ -1,18 +1,33 @@
-"""IC-LoRA reference tokens in the one-stage LTX-2 denoising stage (CPU only)."""
+"""IC-LoRA reference conditioning for the one-stage LTX-2 pipeline (CPU only)."""
 
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import torch
+from PIL import Image
 
+from sglang.multimodal_gen.configs.pipeline_configs.ltx_2_5 import (
+    LTX25PipelineConfig,
+)
+from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.models.dits.ltx_2 import (
     LTX2AudioVideoRotaryPosEmbed,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.lora.format_adapter import (
+    normalize_lora_state_dict,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
+    strip_diffusers_transformer_prefix,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising import (
     LTX2_REFERENCE_KEY,
     LTX2DenoisingStage,
     LTX2ModelInputs,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.reference_encoding import (
+    LTX2ReferenceEncodingStage,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -153,6 +168,128 @@ class TestLTX2ICLoRAReference(CustomTestCase):
             LTX2DenoisingStage._check_ltx2_reference_supported(None)
         with mock.patch(f"{module}.get_sp_world_size", return_value=1):
             LTX2DenoisingStage._check_ltx2_reference_supported(reference)
+
+
+class TestLTX2ReferencePreprocessing(CustomTestCase):
+    def test_same_size_is_exact(self):
+        frames = np.random.randint(0, 256, (9, 32, 64, 3), dtype=np.uint8)
+        video = LTX2ReferenceEncodingStage._frames_to_video_tensor(
+            frames, width=64, height=32, device=torch.device("cpu"), dtype=torch.float32
+        )
+        self.assertEqual(tuple(video.shape), (1, 3, 9, 32, 64))
+        expected = torch.from_numpy(frames).permute(3, 0, 1, 2).float() / 127.5 - 1.0
+        torch.testing.assert_close(video[0], expected)
+
+    def test_cover_and_center_crop(self):
+        frames = np.zeros((1, 72, 128, 3), dtype=np.uint8)
+        video = LTX2ReferenceEncodingStage._frames_to_video_tensor(
+            frames, width=64, height=32, device=torch.device("cpu"), dtype=torch.float32
+        )
+        self.assertEqual(tuple(video.shape), (1, 3, 1, 32, 64))
+
+    def test_downscale_matches_pil_bilinear(self):
+        # diffusers resizes references with PIL (antialiased when shrinking)
+        rng = np.random.default_rng(0)
+        frame = (rng.random((64, 128, 3)) * 255).astype(np.uint8)
+        frame = np.asarray(Image.fromarray(frame).resize((128, 64), Image.BOX))
+        video = LTX2ReferenceEncodingStage._frames_to_video_tensor(
+            frame[None],
+            width=64,
+            height=32,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        got = (video[0, :, 0].permute(1, 2, 0) + 1.0) * 127.5
+        want = np.asarray(
+            Image.fromarray(frame).resize((64, 32), Image.BILINEAR), np.float32
+        )
+        self.assertLess(float(np.abs(got.numpy() - want).mean()), 1.0)
+
+    def test_reference_size_rounds_down_to_vae_grid(self):
+        size = LTX2ReferenceEncodingStage._reference_size
+        self.assertEqual(size(960, 544, 1, 32), (960, 544))
+        self.assertEqual(size(1024, 576, 2, 32), (512, 288))
+        # 960x544 / 2 = 480x272: diffusers encodes a centre crop of 480x256
+        self.assertEqual(size(960, 544, 2, 32), (480, 256))
+        with self.assertRaises(ValueError):
+            size(64, 32, 2, 32)
+
+    @staticmethod
+    def _stage(*metadata):
+        stage = object.__new__(LTX2ReferenceEncodingStage)
+        pipeline = SimpleNamespace(
+            get_active_adapter_metadata=lambda module: list(metadata)
+        )
+        stage._pipeline = lambda: pipeline
+        return stage
+
+    def test_downscale_factor_from_lora_metadata(self):
+        stage = self._stage({"reference_downscale_factor": "2"}, {})
+        req = SimpleNamespace(reference_downscale_factor=None)
+        self.assertEqual(stage._resolve_downscale_factors(req, 2), [2, 2])
+        # an adapter without the metadata key (e.g. a PEFT-trained IC-LoRA) means 1
+        self.assertEqual(self._stage({})._resolve_downscale_factors(req, 1), [1])
+
+    def test_downscale_factor_from_request(self):
+        stage = self._stage({"reference_downscale_factor": "2"})
+        self.assertEqual(
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=1), 2
+            ),
+            [1, 1],
+        )
+        self.assertEqual(
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=[1, 2]), 2
+            ),
+            [1, 2],
+        )
+        with self.assertRaises(ValueError):
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=[1, 2]), 3
+            )
+        with self.assertRaises(ValueError):
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=0), 1
+            )
+
+    def test_conflicting_adapter_factors_need_the_request_field(self):
+        stage = self._stage(
+            {"reference_downscale_factor": "1"}, {"reference_downscale_factor": "2"}
+        )
+        with self.assertRaises(ValueError):
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=None), 1
+            )
+        self.assertEqual(
+            stage._resolve_downscale_factors(
+                SimpleNamespace(reference_downscale_factor=2), 1
+            ),
+            [2],
+        )
+
+
+class TestLTX2ICLoRAFiles(CustomTestCase):
+    def test_diffusers_format_ic_lora_maps_to_ltx_dit(self):
+        # PEFT / diffusers-trained IC-LoRA: `transformer.` keys on video attn1, attn2 and ff
+        modules = [
+            "transformer_blocks.0.attn1.to_q",
+            "transformer_blocks.0.attn2.to_out.0",
+            "transformer_blocks.0.ff.net.0.proj",
+        ]
+        sd = {
+            f"transformer.{m}.lora_{ab}.weight": torch.randn(4, 4)
+            for m in modules
+            for ab in "AB"
+        }
+        out = strip_diffusers_transformer_prefix(normalize_lora_state_dict(sd))
+        arch = LTX25PipelineConfig().dit_config.arch_config
+        lora_fn = get_param_names_mapping(arch.lora_param_names_mapping)
+        param_fn = get_param_names_mapping(arch.param_names_mapping)
+        for m in modules:
+            self.assertIn(f"{m}.lora_A.weight", out)
+            name, _, _ = lora_fn(f"{m}.lora_A")
+            self.assertTrue(param_fn(name)[0].startswith("transformer_blocks.0."), name)
 
 
 if __name__ == "__main__":

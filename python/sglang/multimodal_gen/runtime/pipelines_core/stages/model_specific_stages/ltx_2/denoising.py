@@ -1424,6 +1424,9 @@ class LTX2DenoisingStage(DenoisingStage):
             "return_latents": False,
             "return_dict": False,
         }
+        if batch.isolate_modalities:
+            kwargs["disable_a2v_cross_attn"] = True
+            kwargs["disable_v2a_cross_attn"] = True
         if not ctx.use_ltx23_legacy_one_stage:
             kwargs.update(
                 {

@@ -64,5 +64,8 @@ class LTX25SamplingParams(LTX2SamplingParams):
                 "auto_duration_max_seconds",
                 "auto_duration_min_seconds",
                 "use_diffusion_decoder",
+                "reference_video_path",
+                "reference_downscale_factor",
+                "isolate_modalities",
             }
         )
