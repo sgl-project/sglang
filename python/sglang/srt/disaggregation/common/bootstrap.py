@@ -1,8 +1,8 @@
 """Bookkeeping for bootstrap rendezvous before decode has reserved KV.
 
 The transfer backend still owns the destination-pointer handshake and abort
-draining. This table only joins a completed optimistic prefill with decode's
-control endpoint. It performs no I/O, including while holding its lock.
+draining. This table joins prefill readiness or failure with decode's control
+endpoint. It performs no I/O, including while holding its lock.
 """
 
 from __future__ import annotations
@@ -130,6 +130,11 @@ class DeferredBootstrap:
         with self.lock:
             state = self.rooms.get(room)
             return state is not None and state.owner is not None and state.concluded
+
+    def is_failed(self, room: int) -> bool:
+        with self.lock:
+            state = self.rooms.get(room)
+            return state is not None and state.failed
 
     def fail(self, room: int) -> BootstrapNotification:
         with self.lock:
