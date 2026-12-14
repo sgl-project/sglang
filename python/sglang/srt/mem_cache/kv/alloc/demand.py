@@ -194,6 +194,7 @@ def request_demand(
     extra_tokens: int = 0,
     cached_tokens: int = 0,
     held_window_tokens: Optional[Mapping[str, int]] = None,
+    credited_window_tokens: Optional[Mapping[str, int]] = None,
     shares_prefixes: bool = True,
 ) -> KVDemand:
     """What one request still needs to place ``input_tokens`` prompt tokens in
@@ -213,7 +214,11 @@ def request_demand(
 
     The bound never falls as the chunk grows. Every site that prices a request
     (the ceiling clip, admission, a chunked request's commitment) calls this,
-    so a request the clip lets through is one its chunks can finish."""
+    so a request the clip lets through is one its chunks can finish.
+
+    ``credited_window_tokens`` (by window) limits how many of the
+    ``cached_tokens`` count as window rows the request holds already; all of
+    them by default."""
     hits = host_hit_lengths or {}
     own_rows = held_window_tokens or {}
 
@@ -261,7 +266,12 @@ def request_demand(
                 page_size,
                 reprefill_tail_tokens=reprefill_tail_tokens if shares_prefixes else 0,
             )
-            in_prefix = min(base_retained, cached_tokens)
+            credited = (
+                cached_tokens
+                if credited_window_tokens is None
+                else min(cached_tokens, credited_window_tokens.get(name, 0))
+            )
+            in_prefix = min(base_retained, credited)
             # Past its latest checkpoint a chunk keeps up to an interval less a
             # row, or the whole chunk when it takes a branch early in it: a state
             # branch (`branch_checkpoint`) or a window-only cache's branch window.
@@ -599,6 +609,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
     held_window_tokens: Mapping[str, int]
     shares_prefixes: bool
     reprefill_tail_tokens: int = 0
+    credited_window_tokens: Optional[Mapping[str, int]] = None
 
     @property
     def rule(self) -> DemandRule:
@@ -622,6 +633,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
             extra_tokens=self.extra_tokens,
             cached_tokens=self.cached_tokens,
             held_window_tokens=self.held_window_tokens,
+            credited_window_tokens=self.credited_window_tokens,
             shares_prefixes=self.shares_prefixes,
         )
 
@@ -645,6 +657,7 @@ def demand_inputs(
     host_hit_lengths: Optional[Mapping[str, int]] = None,
     extra_tokens: int = 0,
     held_window_tokens: Optional[Mapping[str, int]] = None,
+    credited_window_tokens: Optional[Mapping[str, int]] = None,
     shares_prefixes: bool = True,
 ) -> DemandInputs:
     """The `request_demand` inputs every pricing site builds alike; the
@@ -680,6 +693,9 @@ def demand_inputs(
         extra_tokens=extra_tokens,
         cached_tokens=cached_tokens,
         held_window_tokens=dict(held_window_tokens or {}),
+        credited_window_tokens=(
+            None if credited_window_tokens is None else dict(credited_window_tokens)
+        ),
         shares_prefixes=shares_prefixes,
     )
 
