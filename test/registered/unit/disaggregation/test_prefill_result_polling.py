@@ -1656,8 +1656,11 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.process_disagg_prefill_transfer_queue = Mock()
         self.on_idle = Mock()
         self._pp_pd_local_result_enabled = lambda: local_result
+        # The PD prefill loop reads hf_config for the stage split.
+        self.model_config = SimpleNamespace(
+            num_hidden_layers=8, hf_config=SimpleNamespace()
+        )
         if local_result:
-            self.model_config = SimpleNamespace(num_hidden_layers=8)
             self.flush_wrapper = SimpleNamespace(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = SimpleNamespace(pp_step=lambda all_ranks: None)
             self._pp_send_reqs_to_next_stage = lambda recv_reqs: []
