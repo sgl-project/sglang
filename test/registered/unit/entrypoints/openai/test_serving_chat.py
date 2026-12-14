@@ -7671,7 +7671,7 @@ class TestQwen4Serving(CustomTestCase):
         }
         return chat._build_chat_response(request, [output], 0)
 
-    def _stream_lines(self, chat, request, text, finish_reason):
+    def _stream_lines(self, chat, request, text, finish_reason, flush=True):
         async def collect():
             return [
                 line
@@ -7688,7 +7688,8 @@ class TestQwen4Serving(CustomTestCase):
                     request=request,
                     has_tool_calls={},
                     created=0,
-                    flush=True,
+                    flush=flush,
+                    terminal=finish_reason is not None,
                 )
             ]
 
@@ -7715,6 +7716,88 @@ class TestQwen4Serving(CustomTestCase):
             [(delta["content"], delta.get("tool_calls")) for delta in deltas],
             [("Working on it. ", None)],
         )
+
+    def test_abort_while_arguments_stream_sends_no_empty_remainder(self):
+        """An aborted call is not a completed call with empty arguments."""
+        chat = self._chat(reasoning_parser=None)
+        request = self._tool_request(stream=True)
+        parser = FunctionCallParser(request.tools, "qwen4")
+        parser.parse_stream_chunk(
+            "Working on it. <tool_call>\n<function=run_shell>\n"
+            "<parameter=command>\necho hi\n"
+        )
+
+        # A graceful abort skips the terminal flush, so the call is still
+        # reserved when the final remainder check runs.
+        chunk = chat._check_for_unstreamed_tool_args(
+            parser, {"meta_info": {"id": "chatcmpl-test"}}, request, 0, 0
+        )
+
+        self.assertIsNone(chunk)
+
+    def test_abort_does_not_announce_a_call_first_seen_in_its_chunk(self):
+        """A call cut off by an abort leaves nothing the client can use."""
+        chat = self._chat(reasoning_parser=None)
+        text = (
+            "Working. <tool_call>\n<function=run_shell>\n<parameter=command>\necho hi"
+        )
+
+        lines = self._stream_lines(
+            chat, self._tool_request(stream=True), text, {"type": "abort"}, flush=False
+        )
+        deltas = [
+            json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
+        ]
+
+        self.assertEqual(
+            [(delta["content"], delta.get("tool_calls")) for delta in deltas],
+            [("Working. ", None)],
+        )
+
+    def test_a_dropped_terminal_call_leaves_no_gap_in_visible_indices(self):
+        """Hiding a rejected call keeps the visible indices contiguous."""
+        chat = self._chat(reasoning_parser=None)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+        text = (
+            "done <tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/x\n"
+            "</parameter>\nnot a parameter\n</function>\n</tool_call>"
+            "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+        )
+        request = ChatCompletionRequest(
+            model="x", messages=self.MESSAGES, tools=tools, stream=True
+        )
+
+        lines = self._stream_lines(chat, request, text, {"type": "length"})
+        deltas = [
+            json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
+        ]
+        named = [
+            (call["index"], call["function"]["name"])
+            for delta in deltas
+            for call in delta.get("tool_calls") or []
+            if call["function"]["name"]
+        ]
+
+        self.assertEqual(named, [(0, "ping")])
 
     def test_call_unfinished_at_a_natural_stop_is_a_typed_error(self):
         """A turn the model ended inside a call is not a silent `stop`."""

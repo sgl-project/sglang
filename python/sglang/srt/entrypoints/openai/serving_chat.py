@@ -1042,6 +1042,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 created=created,
                 continuous_usage_stats=continuous_usage_stats,
                 flush=finishing,
+                terminal=finish_reason_type is not None,
                 wire=wire,
             ):
                 if chunk:
@@ -3864,6 +3865,7 @@ class OpenAIServingChat(OpenAIServingBase):
         created: int,
         continuous_usage_stats: bool = False,
         flush: bool = False,
+        terminal: bool = False,
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
@@ -3871,7 +3873,8 @@ class OpenAIServingChat(OpenAIServingBase):
         """Process tool calls in streaming response.
 
         With flush=True (the terminal delta), the parser also drains text it
-        held back waiting for a marker that can no longer arrive.
+        held back waiting for a marker that can no longer arrive. terminal
+        marks the last chunk of the request, including a graceful abort.
         """
         effective_tools = self._effective_tools(request)
         if index not in parser_dict:
@@ -3933,6 +3936,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     logger.warning("Request %s: %s", content["meta_info"]["id"], e)
                     raise
 
+        # A call first seen in the terminal chunk can be dropped by the flush or
+        # cut off by an abort; its name and prefix would describe no usable call.
+        unseen_incomplete: set[int] | None = None
+        if terminal and self.tool_call_parser == "qwen4":
+            incomplete = _incomplete_tool_call_indices(parser)
+            if incomplete:
+                unseen_incomplete = {
+                    call.tool_index
+                    for _, calls in segments
+                    for call in calls
+                    if call.name and call.tool_index in incomplete
+                }
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
             # Yield normal text
@@ -3968,6 +3983,17 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Yield tool calls
             for call_item in calls:
+                if unseen_incomplete and call_item.tool_index in unseen_incomplete:
+                    continue
+                visible_index = call_item.tool_index
+                if unseen_incomplete:
+                    # Hidden calls never reached the client, so later calls close
+                    # the gap they leave in the visible numbering.
+                    visible_index -= sum(
+                        1
+                        for hidden in unseen_incomplete
+                        if hidden < call_item.tool_index
+                    )
                 # Mark that this choice has tool calls
                 has_tool_calls[index] = True
 
@@ -3989,7 +4015,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 tool_call = ToolCall(
                     id=tool_call_id,
-                    index=call_item.tool_index,
+                    index=visible_index,
                     function=FunctionResponse(
                         name=function_name,
                         arguments=call_item.parameters,
@@ -4000,14 +4026,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_call_deltas = [
                         ToolCall(
                             id=tool_call_id,
-                            index=call_item.tool_index,
+                            index=visible_index,
                             function=FunctionResponse(name=function_name, arguments=""),
                         )
                     ]
                     if call_item.parameters:
                         tool_call_deltas.append(
                             ToolCall(
-                                index=call_item.tool_index,
+                                index=visible_index,
                                 function=FunctionResponse(
                                     arguments=call_item.parameters
                                 ),

@@ -1,6 +1,8 @@
 import asyncio
 import json
+import time
 import unittest
+from statistics import median
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -49,6 +51,128 @@ RESPONSE_TEMPLATE = {
 
 
 class NonHarmonyStreamTestCase(CustomTestCase):
+    def test_long_custom_argument_cpu_growth_is_bounded(self):
+        """Four times the input must not rescan every accumulated JSON prefix."""
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = "qwen4"
+
+        def measure(size):
+            value = "a" * size
+            raw = (
+                "<tool_call>\n<function=emit_text>\n<parameter=input>\n"
+                + value
+                + "\n</parameter>\n</function>\n</tool_call>"
+            )
+            cuts = [*range(256, len(raw), 256), len(raw)]
+            chunks = [
+                engine_chunk(raw[:end], i + 1, finish=end == len(raw))
+                for i, end in enumerate(cuts)
+            ]
+            samples = []
+            for _ in range(3):
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    stream=True,
+                    store=False,
+                    tools=[
+                        {
+                            "type": "custom",
+                            "name": "emit_text",
+                            "format": {"type": "text"},
+                        }
+                    ],
+                )
+                fixture = StreamFixture(serving, request)
+                start = time.process_time()
+                events = fixture.run(chunks)
+                samples.append(time.process_time() - start)
+                done = [
+                    p["input"]
+                    for p in event_payloads(events)
+                    if p["type"] == "response.custom_tool_call_input.done"
+                ]
+                self.assertEqual(done, [value])
+            return median(samples)
+
+        measure(1024)  # Exclude first-use protocol initialization from the ratio.
+        small, large = measure(32768), measure(131072)
+        self.assertLess(large, 8 * small + 0.02, (small, large))
+
+    def test_qwen4_aborted_first_string_is_not_a_completed_function_call(self):
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = "qwen4"
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            stream=True,
+            store=False,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        )
+        raw = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+        terminal = engine_chunk(raw, 2, finish=True)
+        terminal["meta_info"]["finish_reason"] = {"type": "abort"}
+        events = StreamFixture(serving, request).run([engine_chunk(raw), terminal])
+        items = [
+            p["item"]
+            for p in event_payloads(events)
+            if p["type"] == "response.output_item.done"
+            and p["item"]["type"] == "function_call"
+        ]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "incomplete")
+        self.assertEqual(items[0]["arguments"], '{"city": "Par')
+
+    def test_qwen4_cut_custom_input_keeps_the_streamed_payload(self):
+        for value in ("{", "Hello"):
+            with self.subTest(value=value):
+                serving = make_serving()
+                serving.reasoning_parser = None
+                serving.tool_call_parser = "qwen4"
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    stream=True,
+                    store=False,
+                    tools=[
+                        {
+                            "type": "custom",
+                            "name": "emit_text",
+                            "format": {"type": "text"},
+                        }
+                    ],
+                )
+                raw = "<tool_call>\n<function=emit_text>\n<parameter=input>\n" + value
+                terminal = engine_chunk(raw, 2, finish=True)
+                terminal["meta_info"]["finish_reason"] = {"type": "length"}
+                events = StreamFixture(serving, request).run(
+                    [engine_chunk(raw), terminal]
+                )
+                payloads = event_payloads(events)
+                deltas = "".join(
+                    p["delta"]
+                    for p in payloads
+                    if p["type"] == "response.custom_tool_call_input.delta"
+                )
+                done = [
+                    p["input"]
+                    for p in payloads
+                    if p["type"] == "response.custom_tool_call_input.done"
+                ]
+                self.assertEqual(deltas, value)
+                self.assertEqual(done, [value])
+
     def test_beam_cut_off_regions_match_full_output(self):
         serving = make_serving()
         serving.reasoning_parser = "beam"
