@@ -167,8 +167,8 @@ class TpPeerPartials:
         import ctypes
 
         from sglang.multimodal_gen.runtime.platforms.cuda import (
-            NonNvmlCudaPlatform,
             device_id_to_physical_device_id,
+            query_nvlink_connected,
         )
 
         group = tp_group.device_group
@@ -203,21 +203,19 @@ class TpPeerPartials:
                 "a stream write into the peer's memory never arrived (peer access "
                 "is reported but not delivered, e.g. PCIe across CPU sockets)"
             )
-        # Pull mode is verified above; keep it if NVML is absent
-        # (NonNvmlCudaPlatform.is_full_nvlink returns False) or topology lookup
-        # fails. Vote before _open_peer so a one-rank import failure reaches
-        # ready()'s vote without cross-pairing, and both ranks agree on push.
+        # Pull mode is verified above; enable push only when NVML confirms no
+        # NVLink between the pair (keeping pull on unknown status or error).
+        # Vote before _open_peer so a one-rank import failure reaches ready()'s
+        # vote without cross-pairing, and both ranks agree on push.
         want_push = False
-        if not isinstance(current_platform, NonNvmlCudaPlatform):
-            try:
-                want_push = not current_platform.is_full_nvlink(
-                    sorted(device_id_to_physical_device_id(d) for d in devices)
-                )
-            except Exception as e:
-                logger.info(
-                    "TP peer partials topology lookup unavailable (%s); keeping pull mode",
-                    e,
-                )
+        try:
+            d0, d1 = sorted(device_id_to_physical_device_id(d) for d in devices)
+            want_push = query_nvlink_connected(d0, d1) is False
+        except Exception as e:
+            logger.info(
+                "TP peer partials topology lookup unavailable (%s); keeping pull mode",
+                e,
+            )
         push = torch.tensor([int(want_push)], dtype=torch.int32, device="cuda")
         dist.all_reduce(push, op=dist.ReduceOp.MIN, group=group)
         self.memops = memops

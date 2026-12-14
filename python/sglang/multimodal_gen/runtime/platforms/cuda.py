@@ -99,6 +99,21 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
+@with_nvml_context
+def query_nvlink_connected(
+    physical_device_id0: int, physical_device_id1: int
+) -> bool | None:
+    """Return whether two physical GPUs have 1-hop NVLink, or None if unknown."""
+    p2p_status = pynvml.nvmlDeviceGetP2PStatus(
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id0),
+        pynvml.nvmlDeviceGetHandleByIndex(physical_device_id1),
+        pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+    )
+    if p2p_status == pynvml.NVML_P2P_STATUS_UNKNOWN:
+        return None
+    return p2p_status == pynvml.NVML_P2P_STATUS_OK
+
+
 class _CudaAttentionBackendResolver:
     backend: AttentionBackendEnum
 

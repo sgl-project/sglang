@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
 )
 from sglang.multimodal_gen.runtime.platforms import cuda as cuda_platform
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.third_party import pynvml
 
 _IPC = "sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a"
 _MULTI = f"{_IPC}_multi"
@@ -281,21 +282,23 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
 
 
 @pytest.mark.parametrize(
-    "visible,nvlink,peer_push",
+    "visible,nvml,peer_push",
     [
-        ("3,1", False, True),
-        ("3,1", False, False),
-        ("3,1", True, True),
-        ("MIG-0,MIG-1", False, True),
-        ("3,1", None, True),
+        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True),
+        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, False),
+        ("3,1", pynvml.NVML_P2P_STATUS_OK, True),
+        ("3,1", pynvml.NVML_P2P_STATUS_UNKNOWN, True),
+        ("3,1", pynvml.NVMLError_NotSupported, True),
+        ("3,1", pynvml.NVMLError_LibraryNotFound, True),
+        ("MIG-0,MIG-1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True),
     ],
 )
 def test_tp_peer_partials_push_mode_follows_nvlink_topology(
-    monkeypatch, visible, nvlink, peer_push
+    monkeypatch, visible, nvml, peer_push
 ):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     state, device_group, cpu_group = TpPeerPartials(), object(), object()
-    reduces, checked = [], []
+    reduces = []
 
     def open_peer(t, group, rank):
         assert len(reduces) == 2
@@ -307,11 +310,9 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         if len(reduces) == 2 and not peer_push:
             tensor.zero_()
 
-    platform = (
-        cuda_platform.NonNvmlCudaPlatform()
-        if nvlink is None
-        else SimpleNamespace(is_full_nvlink=lambda d: checked.append(d) or nvlink)
-    )
+    init_err = nvml is pynvml.NVMLError_LibraryNotFound
+    init_called = visible == "3,1"
+    queried = init_called and not init_err
     with (
         patch(f"{_TP}.dist.get_world_size", return_value=2),
         patch(f"{_TP}.dist.get_rank", return_value=0),
@@ -323,7 +324,17 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
-        patch(f"{_TP}.current_platform", platform),
+        patch.object(
+            pynvml, "nvmlInit", side_effect=nvml if init_err else None
+        ) as nvml_init,
+        patch.object(pynvml, "nvmlShutdown") as nvml_shutdown,
+        patch.object(pynvml, "nvmlDeviceGetHandleByIndex", side_effect=lambda i: i),
+        patch.object(
+            pynvml,
+            "nvmlDeviceGetP2PStatus",
+            side_effect=nvml if isinstance(nvml, type) else None,
+            return_value=nvml,
+        ) as get_p2p,
         patch(f"{_TP}.ipc_shareable_zeros", side_effect=torch.zeros),
         patch(f"{_TP}._open_peer", side_effect=open_peer),
         patch(f"{_TP}.torch.empty", side_effect=lambda *s, **_: torch.zeros(*s)),
@@ -333,13 +344,18 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         state.init(SimpleNamespace(device_group=device_group, cpu_group=cpu_group))
         _, _, peer_recv = state.next_slot(8, torch.bfloat16)
 
-    want_push = visible == "3,1" and nvlink is False
+    want_push = queried and nvml == pynvml.NVML_P2P_STATUS_NOT_SUPPORTED
     push = want_push and peer_push
+    assert (
+        get_p2p.call_args_list
+        == [call(1, 3, pynvml.NVML_P2P_CAPS_INDEX_NVLINK)] * queried
+    )
+    assert nvml_init.call_count == int(init_called)
+    assert nvml_shutdown.call_count == int(queried)
     assert (
         reduces
         == [(device_group, 1), (device_group, int(want_push))] + [(cpu_group, 1)] * push
     )
-    assert checked == [[1, 3]] * (visible == "3,1" and nvlink is not None)
     assert state.copy_stream is (stream_cls.return_value if push else None)
     assert (peer_recv is not None) is push and stream_cls.call_count == int(push)
 
