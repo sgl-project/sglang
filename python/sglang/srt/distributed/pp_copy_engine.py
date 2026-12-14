@@ -42,7 +42,7 @@ _EMPTY = 1  # written by the next rank: last message it pulled from us
 class CopyEngineEntry(msgspec.Struct, frozen=True, array_like=True):
     key: str
     shape: Tuple[int, ...]
-    dtype: str
+    dtype: torch.dtype
     offset: int
 
 
@@ -96,10 +96,6 @@ class _Driver:
         self._check(status, "flag wait")
 
 
-def _dtype_name(dtype: torch.dtype) -> str:
-    return str(dtype).removeprefix("torch.")
-
-
 def plan_layout(
     tensors: Sequence[Tuple[str, torch.Tensor]], slot_bytes: int
 ) -> Optional[Tuple[CopyEngineEntry, ...]]:
@@ -112,7 +108,7 @@ def plan_layout(
             CopyEngineEntry(
                 key=key,
                 shape=tuple(tensor.shape),
-                dtype=_dtype_name(tensor.dtype),
+                dtype=tensor.dtype,
                 offset=offset,
             )
         )
@@ -216,9 +212,7 @@ class PPCopyEngineTransport:
         with self._device_module.stream(stream):
             self._driver.wait(stream, self._own_full, descriptor.seq)
             for entry in descriptor.entries:
-                tensor = torch.empty(
-                    entry.shape, dtype=getattr(torch, entry.dtype), device=device
-                )
+                tensor = torch.empty(entry.shape, dtype=entry.dtype, device=device)
                 self._driver.copy(
                     stream,
                     tensor.data_ptr(),
