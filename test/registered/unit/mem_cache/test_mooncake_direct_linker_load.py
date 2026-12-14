@@ -424,8 +424,8 @@ class TestOffloadOrder(CustomTestCase):
         linker.storage.batch_set_v2.return_value = {PoolName.MAMBA: [False]}
         kv = PoolTransfer(PoolName.KV, keys=["k"])
         mamba = PoolTransfer(PoolName.MAMBA, keys=["k"])
-        self.assertTrue(linker.offload([kv, mamba]))
-        self.assertTrue(linker.offload([kv]))
+        self.assertTrue(linker.offload(1, [kv, mamba]))
+        self.assertTrue(linker.offload(2, [kv]))
         self.assertEqual(linker.offload_results.qsize(), 0)
         linker.offload_queue.put(None)
         linker.offload_thread_func()
