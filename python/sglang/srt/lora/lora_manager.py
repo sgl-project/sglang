@@ -72,7 +72,7 @@ class LoRAManager:
         self,
         base_model: torch.nn.Module,
         base_hf_config: AutoConfig,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         load_config: LoadConfig,
         dtype: torch.dtype,
         server_args: ServerArgs,
@@ -86,7 +86,7 @@ class LoRAManager:
             self.base_hf_config: AutoConfig = base_hf_config.get_text_config()
         else:
             self.base_hf_config: AutoConfig = base_hf_config
-        self.max_loras_per_batch: int = max_loras_per_batch
+        self.max_device_loras: int = max_device_loras
         self.load_config: LoadConfig = load_config
         self.dtype: torch.dtype = dtype
         self.device: torch.device = next(self.base_model.parameters()).device
@@ -120,7 +120,7 @@ class LoRAManager:
             )
         self.pending_lora_load_events = {}
 
-        self.eviction_policy = get_lora().lora_eviction_policy
+        self.eviction_policy = get_lora().device_lora_eviction_policy
         self._experts_shared_outer_override: Optional[bool] = (
             get_lora().experts_shared_outer_loras
         )
@@ -135,7 +135,7 @@ class LoRAManager:
         logger.info(f"Using {lora_backend} as backend of LoRA kernels.")
         backend_type = get_backend_from_name(lora_backend)
         self.lora_backend: BaseLoRABackend = backend_type(
-            max_loras_per_batch=max_loras_per_batch,
+            max_device_loras=max_device_loras,
             device=self.device,
             server_args=server_args,
         )
@@ -200,7 +200,7 @@ class LoRAManager:
             if isinstance(module, FusedMoEWithLoRA):
                 self.lora_backend.init_cuda_graph_moe_buffers(
                     max_bs=max_num_tokens,
-                    max_loras=self.max_loras_per_batch,
+                    max_loras=self.max_device_loras,
                     compute_dtype=self.dtype,
                     moe_layer=module,
                     prefill=True,
@@ -239,7 +239,7 @@ class LoRAManager:
                     is_prefill=is_prefill,
                     max_tokens=max_tokens,
                     decode_max_tokens=decode_max_tokens,
-                    max_loras=self.max_loras_per_batch,
+                    max_loras=self.max_device_loras,
                 )
 
     @property
@@ -417,11 +417,11 @@ class LoRAManager:
             )
 
         # Ensure pinned LoRA adapters does not exceed maximal limit or cause starvation.
-        if lora_ref.pinned and self.num_pinned_loras >= self.max_loras_per_batch - 1:
+        if lora_ref.pinned and self.num_pinned_loras >= self.max_device_loras - 1:
             raise ValueError(
                 f"Failed to load LoRA adapter {lora_ref.lora_name} as a pinned adapter. It is not allowed to pin all slots "
                 "in the LoRA memory pool to avoid starvation for unpinned adapters and base models. Please increase your "
-                "`--max-loras-per-batch` or load it as unpinned LoRA adapters."
+                "`--max-device-loras` or load it as unpinned LoRA adapters."
             )
 
     def unload_lora_adapter(self, lora_ref: LoRARef) -> LoRAUpdateOutput:
@@ -470,7 +470,7 @@ class LoRAManager:
         """
         Validate if the LoRA IDs in the batch can be loaded into the current LoRA memory pool.
         """
-        if len(lora_ids) > self.max_loras_per_batch:
+        if len(lora_ids) > self.max_device_loras:
             return False
 
         # skip pinned LoRA check if no pinned LoRA adapters are loaded.
@@ -493,7 +493,7 @@ class LoRAManager:
         )
 
         required_slots = len(lora_ids) - pinned_loras_in_batch
-        mem_pool_vacancy = self.memory_pool.max_loras_per_batch - self.num_pinned_loras
+        mem_pool_vacancy = self.memory_pool.max_device_loras - self.num_pinned_loras
 
         return required_slots <= mem_pool_vacancy
 
@@ -508,7 +508,7 @@ class LoRAManager:
         if pp_loras and self.validate_lora_batch(cur_uids | pp_loras):
             cur_uids |= pp_loras
 
-        assert len(cur_uids) <= self.max_loras_per_batch
+        assert len(cur_uids) <= self.max_device_loras
         new_uids = {
             uid for uid in cur_uids if uid not in self.memory_pool.uid_to_buffer_id
         }
@@ -580,8 +580,8 @@ class LoRAManager:
 
         base_weight_index = self.memory_pool.uid_to_buffer_id.get(None, 0)
         weight_indices = [base_weight_index] * len(forward_batch.lora_ids)
-        lora_ranks = [0] * self.max_loras_per_batch
-        scalings = [0] * self.max_loras_per_batch
+        lora_ranks = [0] * self.max_device_loras
+        scalings = [0] * self.max_device_loras
         for i, uid in enumerate(forward_batch.lora_ids):
             if uid not in self.memory_pool.uid_to_buffer_id:
                 continue
@@ -650,8 +650,8 @@ class LoRAManager:
             raise ValueError("LoRA ids and segment lengths must have equal length.")
 
         weight_indices = []
-        lora_ranks = [0] * self.max_loras_per_batch
-        scalings = [0.0] * self.max_loras_per_batch
+        lora_ranks = [0] * self.max_device_loras
+        scalings = [0.0] * self.max_device_loras
         for lora_id in lora_ids:
             weight_index = self.memory_pool.get_buffer_id(lora_id)
             weight_indices.append(weight_index)
@@ -1077,7 +1077,7 @@ class LoRAManager:
         """(Re)initialize the LoRA memory pool based on the current configurations."""
         self.memory_pool = LoRAMemoryPool(
             base_hf_config=self.base_hf_config,
-            max_loras_per_batch=self.max_loras_per_batch,
+            max_device_loras=self.max_device_loras,
             dtype=self.dtype,
             max_lora_rank=self.max_lora_rank,
             target_modules=self.target_modules,
@@ -1303,7 +1303,7 @@ def init_lora_cuda_graph_moe_buffers(
     max_tokens = max_bs * (get_spec().speculative_num_draft_tokens or 1)
     if get_parallel().attn_dp_enabled:
         max_tokens *= get_parallel().attn_dp_size
-    max_loras = get_lora().max_loras_per_batch
+    max_loras = get_lora().max_device_loras
     for module in model.modules():
         if isinstance(module, FusedMoEWithLoRA):
             lora_manager.init_cuda_graph_moe_buffers(

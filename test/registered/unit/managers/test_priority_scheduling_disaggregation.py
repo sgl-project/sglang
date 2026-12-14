@@ -680,7 +680,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             scheduler
         )
         manager = LoRAManager.__new__(LoRAManager)
-        manager.max_loras_per_batch = 5
+        manager.max_device_loras = 5
         manager.num_pinned_loras = 0
         scheduler.tp_worker.model_runner.lora_manager = manager
 

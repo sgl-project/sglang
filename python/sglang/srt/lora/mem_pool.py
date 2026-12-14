@@ -135,7 +135,7 @@ class LoRAMemoryPool:
     def __init__(
         self,
         base_hf_config: AutoConfig,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         dtype: torch.dtype,
         max_lora_rank: int,
         target_modules: Set[str],
@@ -155,7 +155,7 @@ class LoRAMemoryPool:
         self.lora_layer_ids: frozenset[int] = frozenset(lora_layer_ids)
         self.has_embed_tokens_lora: bool = has_embed_tokens_lora
         self.has_lm_head_lora: bool = has_lm_head_lora
-        self.max_loras_per_batch: int = max_loras_per_batch
+        self.max_device_loras: int = max_device_loras
         self.dtype: torch.dtype = dtype
         parallel = get_parallel()
         self.tp_size: int = parallel.tp_size
@@ -230,7 +230,7 @@ class LoRAMemoryPool:
         # Here we don't initialize to None since None is a valid uid
         self.buffer_id_to_uid: List[Union[str, None, EmptySlot]] = [
             EMPTY_SLOT
-        ] * self.max_loras_per_batch
+        ] * self.max_device_loras
 
         # Cache lm_head shard_indices from the base model so that buffer
         # allocation uses the same sharding as the base ParallelLMHead layer.
@@ -472,13 +472,13 @@ class LoRAMemoryPool:
             ):
                 expert_dim = 1
             return (
-                self.max_loras_per_batch,
+                self.max_device_loras,
                 expert_dim,
                 max_lora_dim * c,
                 input_dim,
             )
         else:
-            return (self.max_loras_per_batch, max_lora_dim * c, input_dim)
+            return (self.max_device_loras, max_lora_dim * c, input_dim)
 
     def get_embedding_lora_A_shape(
         self,
@@ -493,7 +493,7 @@ class LoRAMemoryPool:
         # Embedding LoRA A is kept unsharded (full vocab) across TP ranks.
         # Each rank does a full lookup; no vocab-dimension splitting needed.
         return (
-            self.max_loras_per_batch,
+            self.max_device_loras,
             max_lora_dim,
             input_dim,
         )
@@ -577,9 +577,9 @@ class LoRAMemoryPool:
                 "down_proj_shared_moe",
             ):
                 expert_dim = 1
-            return (self.max_loras_per_batch, expert_dim, output_dim, max_lora_dim)
+            return (self.max_device_loras, expert_dim, output_dim, max_lora_dim)
         else:
-            return (self.max_loras_per_batch, output_dim, max_lora_dim)
+            return (self.max_device_loras, output_dim, max_lora_dim)
 
     def get_embedding_lora_B_shape(
         self,
@@ -599,7 +599,7 @@ class LoRAMemoryPool:
                 shard_indices=self.lm_head_shard_indices,
             )
         return (
-            self.max_loras_per_batch,
+            self.max_device_loras,
             output_dim,
             max_lora_dim,
         )
@@ -698,7 +698,7 @@ class LoRAMemoryPool:
         if self.lora_added_tokens_size > 0 and self.has_embed_tokens_lora:
             self.new_embeddings_buffer["input_embeddings"] = torch.zeros(
                 (
-                    self.max_loras_per_batch,
+                    self.max_device_loras,
                     self.lora_added_tokens_size,
                     self.embedding_dim,
                 ),
@@ -787,14 +787,14 @@ class LoRAMemoryPool:
 
         def get_available_buffer_slot():
             # 1. Prioritize empty slots
-            for buffer_id in range(self.max_loras_per_batch):
+            for buffer_id in range(self.max_device_loras):
                 if self.buffer_id_to_uid[buffer_id] == EMPTY_SLOT:
                     return buffer_id
 
             # 2. Memory pool is full, need to evict using policy
             candidates = set()
 
-            for buffer_id in range(self.max_loras_per_batch):
+            for buffer_id in range(self.max_device_loras):
                 uid = self.buffer_id_to_uid[buffer_id]
 
                 # Skip if this adapter is needed by current batch
@@ -811,7 +811,7 @@ class LoRAMemoryPool:
 
             if not candidates:
                 raise ValueError(
-                    "No available buffer slots found. Please ensure the number of active (pinned) loras is less than max_loras_per_batch."
+                    "No available buffer slots found. Please ensure the number of active (pinned) loras is less than --max-device-loras."
                 )
 
             # Prefer evicting LoRA adapters over the base model (None).

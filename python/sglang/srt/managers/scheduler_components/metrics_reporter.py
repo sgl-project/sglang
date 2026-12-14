@@ -1256,7 +1256,7 @@ class SchedulerMetricsReporter:
                 return
 
             mem_pool = lora_manager.memory_pool
-            slots_total = mem_pool.max_loras_per_batch
+            slots_total = mem_pool.max_device_loras
 
             # Count active adapters, not idle adapters cached in the pool.
             active_lora_ids = set()
