@@ -66,8 +66,8 @@ def reshape_and_cache_shuffle_5d(
         if slot_idx < 0:
             return
 
-    block_size_i64 = block_size.to(tl.int64)
-    head_size_i64 = head_size.to(tl.int64)
+    block_size_i64 = tl.zeros((), dtype=tl.int64) + block_size
+    head_size_i64 = tl.zeros((), dtype=tl.int64) + head_size
     block_idx = slot_idx // block_size_i64
     slot_in_page = slot_idx % block_size_i64
     page_outer = slot_in_page // X
@@ -109,8 +109,8 @@ def reshape_and_cache_shuffle_5d(
     k = k.to(key_cache_ptr.dtype.element_ty)
     v = v.to(value_cache_ptr.dtype.element_ty)
 
-    layer_stride = num_heads.to(tl.int64) * head_size_i64 * block_size_i64
     head_stride = head_size_i64 * block_size_i64
+    layer_stride = head_stride * num_heads
 
     k_tgt = (
         block_idx * layer_stride
@@ -256,8 +256,8 @@ def gather_shuffle_5d_to_linear(
     token_idx = tl.program_id(0).to(tl.int64)
     head_block_idx = tl.program_id(1).to(tl.int64)
 
-    head_size_i64 = head_size.to(tl.int64)
-    block_size_i64 = block_size.to(tl.int64)
+    head_size_i64 = tl.zeros((), dtype=tl.int64) + head_size
+    block_size_i64 = tl.zeros((), dtype=tl.int64) + block_size
     head_idx = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK).to(tl.int64)
     head_mask = head_idx < num_heads
     d = tl.arange(0, BLOCK_D).to(tl.int64)
@@ -296,8 +296,8 @@ def gather_shuffle_5d_to_linear(
     d_outer = d // X
     d_inner = d % X
 
-    layer_stride = num_heads.to(tl.int64) * head_size_i64 * block_size_i64
     head_stride = head_size_i64 * block_size_i64
+    layer_stride = head_stride * num_heads
 
     k_src = (
         block_idx * layer_stride
