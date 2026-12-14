@@ -909,65 +909,38 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             token_ids,
             is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
-        aligned_len = (
-            len(key)
-            // self.lmcache_connector.chunk_size
-            * self.lmcache_connector.chunk_size
-        )
+        chunk_size = self.lmcache_connector.chunk_size
+        aligned_len = len(key) // chunk_size * chunk_size
         key = key[:aligned_len]
         if len(key) == 0:
             return
         matched = super().match_prefix(MatchPrefixParams(key=key))
-        # Store the currently resident SWA prefix; later callbacks may extend it.
-        resident_len = torch.tensor(
-            [min(matched.device_prefix_len, len(key))],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        self.lmcache_connector.parallel_all_reduce(
-            resident_len, torch.distributed.ReduceOp.MIN
-        )
-        resident_len = (
-            int(resident_len.item())
-            // self.lmcache_connector.chunk_size
-            * self.lmcache_connector.chunk_size
-        )
-        store_start = self.lmcache_connector.get_store_start(req.rid, len(key))
+        # A single MIN gives both the shortest and longest device match.
+        local_len = matched.device_prefix_len
+        bounds = torch.tensor([local_len, -local_len], dtype=torch.int64, device="cpu")
+        self.lmcache_connector.parallel_all_reduce(bounds, torch.distributed.ReduceOp.MIN)
+        min_len, neg_max_len = bounds.tolist()
+        resident_len = min_len // chunk_size * chunk_size
+        store_start = self.lmcache_connector.get_store_start(req.rid, aligned_len)
         if resident_len <= store_start:
-            logger.debug(
-                "LMCache store skipped for %s: no new resident chunk "
-                "after token %d (%d/%d tokens)",
-                req.rid,
-                store_start,
-                resident_len,
-                len(key),
-            )
             return
-        if resident_len < len(key):
-            logger.debug(
-                "LMCache store for %s is limited to the common resident prefix: "
-                "%d/%d tokens",
-                req.rid,
-                resident_len,
-                len(key),
-            )
+        if resident_len < aligned_len:
             key = key[:resident_len]
-            # Re-match so the lock and Mamba state use the shortened boundary.
+        if resident_len != -neg_max_len:
+            # A rank that matched farther may lack a checkpoint at this boundary.
             matched = super().match_prefix(MatchPrefixParams(key=key))
-        store_indices = self.path_device_indices(matched.last_device_node)[
-            store_start : len(key)
-        ]
-        if len(store_indices) != len(key) - store_start:
-            logger.debug(
-                "LMCache store skipped for %s: store indices length: %d, "
-                "store start: %d, key length: %d",
-                req.rid,
-                len(store_indices),
-                store_start,
-                len(key),
+            ready = torch.tensor(
+                [int(matched.device_prefix_len == resident_len)], device="cpu"
             )
-            return
-        lock_params = self.inc_lock_ref(matched.last_device_node).to_dec_params()
+            self.lmcache_connector.parallel_all_reduce(
+                ready, torch.distributed.ReduceOp.MIN
+            )
+            if not ready.item():
+                return
+
+        store_indices = self.path_device_indices(matched.last_device_node)[
+            store_start:resident_len
+        ]
         mamba_value = (
             self.tree_core.get_component_device_value(
                 matched.best_match_node, ComponentType.MAMBA
@@ -975,22 +948,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if self._mamba_component is not None
             else None
         )
-        mamba_is_resident = torch.tensor(
-            [int(self._mamba_component is None or mamba_value is not None)],
-            dtype=torch.int32,
-            device="cpu",
-        )
-        self.lmcache_connector.parallel_all_reduce(
-            mamba_is_resident, torch.distributed.ReduceOp.MIN
-        )
-        if not mamba_is_resident.item():
-            self.dec_lock_ref(matched.last_device_node, lock_params)
-            logger.debug(
-                "LMCache store skipped for %s: no Mamba checkpoint at token %d",
-                req.rid,
-                len(key),
-            )
-            return
+        lock_params = self.inc_lock_ref(matched.last_device_node).to_dec_params()
         try:
             operation = self.lmcache_connector.submit_store(
                 req.rid,
