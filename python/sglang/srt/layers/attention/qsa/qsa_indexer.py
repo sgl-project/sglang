@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.qsa import prefill_filtered_topk
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -466,6 +467,7 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        filtered_topk: bool = True,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -497,6 +499,28 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
+        # filtered_topk=False (context-parallel prefill) keeps the loop below.
+        if (
+            filtered_topk
+            and prefill_filtered_topk.armed
+            and relative
+            and not defer_expansion
+            and not is_batch_invariant_mode_enabled()
+        ):
+            selected = prefill_filtered_topk.select(
+                q,
+                compressed_keys,
+                row_starts,
+                row_ends,
+                query_positions,
+                sequence_lengths_for_rows,
+                max_row_keys,
+                block_topk=self.block_topk,
+                token_topk=self.token_topk,
+                compress_ratio=self.compress_ratio,
+            )
+            if selected is not None:
+                return selected
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
             max_row_keys if relative else compressed_keys.shape[0],
@@ -735,6 +759,8 @@ class QSAIndexer(MultiPlatformOp):
             max_row_keys=indexer_metadata.prefill_max_row_keys(
                 getattr(forward_batch, "seq_lens_cpu", None)
             ),
+            # The filtered top-k is not measured on CP ranks' zigzag rows.
+            filtered_topk=False,
         )
 
     def _forward_impl(
