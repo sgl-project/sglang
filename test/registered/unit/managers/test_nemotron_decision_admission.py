@@ -61,6 +61,15 @@ class TestNemotronDecisionAdmission(CustomTestCase):
         self.validate(12, 0)
         with self.assertRaisesRegex(ValueError, "complete prompt"):
             self.validate(13, 0)
+        embed_req = GenerateReqInput(
+            input_embeds=[[0.1, 0.2]] * 12, sampling_params={"max_new_tokens": 0}
+        )
+        self.manager._validate_one_request(embed_req, None)
+        over_embed_req = GenerateReqInput(
+            input_embeds=[[0.1, 0.2]] * 13, sampling_params={"max_new_tokens": 0}
+        )
+        with self.assertRaisesRegex(ValueError, "complete prompt"):
+            self.manager._validate_one_request(over_embed_req, None)
         self.manager.is_single_token_read = False
         self.validate(65, 128)
 
