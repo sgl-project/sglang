@@ -47,11 +47,9 @@ def low_latency_mxfp8_linear(
     x: torch.Tensor | Mxfp8SwizzledInput,
     weight: torch.Tensor,
     weight_scale: Optional[torch.Tensor],
-    *,
-    out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     return get_kernel("gemm.low_latency_mxfp8_linear", KernelBackend.PLUGIN)(
-        x, weight, weight_scale, out=out
+        x, weight, weight_scale
     )
 
 

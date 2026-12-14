@@ -216,7 +216,6 @@ class CommitKvProj:
         main_x: torch.Tensor | Mxfp8SwizzledInput,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
-        out: Optional[torch.Tensor] = None,
         use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
         if (
@@ -228,7 +227,6 @@ class CommitKvProj:
                 main_x=main_x,
                 wkv_linears=wkv_linears,
                 allow_strided_output=allow_strided_output,
-                out=out,
                 use_low_latency=use_low_latency,
             )
         return cls.torch(main_x=main_x, wkv_linears=wkv_linears)
@@ -249,14 +247,12 @@ class CommitKvProj:
         main_x: torch.Tensor | Mxfp8SwizzledInput,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
-        out: Optional[torch.Tensor] = None,
         use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
         return commit_kv_proj_fused(
             main_x=main_x,
             wkv_linears=wkv_linears,
             allow_strided_output=allow_strided_output,
-            out=out,
             use_low_latency=use_low_latency,
         )
 
@@ -305,7 +301,6 @@ def commit_kv_proj_fused(
     main_x: torch.Tensor | Mxfp8SwizzledInput,
     wkv_linears: list[torch.nn.Module],
     allow_strided_output: bool = False,
-    out: Optional[torch.Tensor] = None,
     use_low_latency: bool = False,
 ) -> list[torch.Tensor]:
     num_stages = len(wkv_linears)
@@ -316,7 +311,7 @@ def commit_kv_proj_fused(
         backend = wkv_linears[0].quant_method.mxfp8_dense_backend
         if backend.is_flashinfer_cutedsl():
             kv_all = low_latency_mxfp8_linear(
-                main_x, stacked.weight, stacked.mxfp8_scale, out=out
+                main_x, stacked.weight, stacked.mxfp8_scale
             )
     if kv_all is not None:
         return _split_commit_kv(kv_all, num_stages, allow_strided_output)

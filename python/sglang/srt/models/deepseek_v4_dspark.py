@@ -925,11 +925,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
     def project_commit_kv(
-        self,
-        *,
-        main_hidden: torch.Tensor,
-        pool: DeepSeekV4TokenToKVPool,
-        out: Optional[torch.Tensor] = None,
+        self, *, main_hidden: torch.Tensor, pool: DeepSeekV4TokenToKVPool
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
@@ -989,7 +985,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),
-            out=out,
             use_low_latency=use_low_latency,
         )
 

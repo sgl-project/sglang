@@ -19,8 +19,6 @@ def low_latency_mxfp8_linear(
     x: torch.Tensor | Mxfp8SwizzledInput,
     weight: torch.Tensor,
     weight_scale: Optional[torch.Tensor],
-    *,
-    out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """``x @ weight.T`` on FlashInfer's cutedsl low-latency MXFP8 GEMM for 1-8 rows,
     or None where it does not apply."""
@@ -44,15 +42,4 @@ def low_latency_mxfp8_linear(
         q, sf = mxfp8_ll.quantize(x.contiguous())
     else:
         q, sf = x
-    valid_out = (
-        out
-        if (
-            out is not None
-            and out.shape == (rows, weight.shape[0])
-            and out.dtype == torch.bfloat16
-            and out.is_contiguous()
-            and out.device == weight.device
-        )
-        else None
-    )
-    return mxfp8_ll.linear(q, sf.reshape(-1), weight, weight_scale, out=valid_out)
+    return mxfp8_ll.linear(q, sf.reshape(-1), weight, weight_scale)
