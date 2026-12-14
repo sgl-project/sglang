@@ -748,6 +748,28 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
         fi; \
     fi
 
+# Ergo DeepGEMM for --moe-a2a-backend megamoe (python/sglang/srt/layers/moe/ergo_mega_moe.py):
+# sgl-project/DeepGEMM d66c3ad (v0.2.9) + docker/ergo/deepgemm/dg-0.2.9 patches 0001-0004, packaged by
+# DeepGEMM's own build_sgl_deep_gemm.sh into /dg, which PYTHONPATH puts ahead of the sgl-deep-gemm wheel.
+ARG ERGO_DEEPGEMM_COMMIT=d66c3ada7739c496c23638f93e0b3b3ec761adf0
+COPY docker/ergo/deepgemm/dg-0.2.9/ /tmp/ergo-deepgemm/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    git init /tmp/dgsrc; \
+    git -C /tmp/dgsrc remote add origin https://github.com/sgl-project/DeepGEMM.git; \
+    git -C /tmp/dgsrc fetch --depth 1 origin "${ERGO_DEEPGEMM_COMMIT}"; \
+    git -C /tmp/dgsrc checkout --detach FETCH_HEAD; \
+    git -C /tmp/dgsrc -c user.name="Ergo DeepGEMM build" -c user.email=noreply@nvidia.com am \
+        /tmp/ergo-deepgemm/0001-0003-mega-moe-ergo-base-c141bcf.patch /tmp/ergo-deepgemm/0004-mega-moe-gcmoe.patch; \
+    cd /tmp/dgsrc && CUDA_HOME=/usr/local/cuda bash build_sgl_deep_gemm.sh; \
+    python3 -m pip install --no-deps --target /dg /tmp/dgsrc/dist/sgl_deep_gemm-*.whl; \
+    test -f /dg/deep_gemm/_C.so; \
+    grep -q relu2 /dg/deep_gemm/mega/__init__.py; \
+    printf 'base=%s\npatched_head=%s\n' "${ERGO_DEEPGEMM_COMMIT}" "$(git -C /tmp/dgsrc rev-parse HEAD)" > /dg/ERGO_DEEPGEMM; \
+    (cd /tmp/ergo-deepgemm && md5sum *.patch) >> /dg/ERGO_DEEPGEMM; \
+    cd / && rm -rf /tmp/dgsrc /tmp/ergo-deepgemm
+ENV PYTHONPATH=/dg
+
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
 
