@@ -4229,6 +4229,80 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+    parked_prefix_len = 0
+
+    def park_send(self, pages, states, num_tokens, aux_index, indices_event):
+        """Snapshot only transport inputs. The bootstrap thread never reads Req."""
+        if self.kv_mgr.is_dummy_cp_rank:
+            return
+        chunk = TransferKVChunk(
+            room=self.bootstrap_room,
+            prefill_kv_indices=pages,
+            index_slice=slice(0, len(pages)),
+            is_last_chunk=True,
+            prefill_aux_index=aux_index,
+            state_indices=states,
+            num_kv_tokens=num_tokens,
+            wait_event=self._next_send_wait_event,
+            indices_event=indices_event,
+            trace_ctx=self.trace_ctx.copy_for_thread(),
+        )
+        self._next_send_wait_event = None
+        self.hold_parked_send(chunk)
+
+    def hold_parked_send(self, chunk: TransferKVChunk) -> None:
+        self.kv_mgr._hold_until_transfer_info(
+            chunk, resolve_suffix=self.resolve_parked_send
+        )
+
+    def withdraw_parked_send(self) -> Optional[TransferKVChunk]:
+        with self.kv_mgr._status_lock:
+            record = self.kv_mgr.send_record(self.bootstrap_room)
+            if record.resolve_suffix != self.resolve_parked_send:
+                return None
+            [chunk] = record.held
+            record.held = record.resolve_suffix = None
+            record.queued -= 1
+            return chunk
+
+    def resolve_parked_send(self, chunk: TransferKVChunk, prefix: int) -> None:
+        """Slice before CP/shard filtering. Destination offsets start at zero."""
+        args = self.kv_mgr.kv_args
+        if not 0 <= prefix <= chunk.num_kv_tokens or prefix % args.page_size:
+            raise ValueError(f"Invalid decode prefix length {prefix}")
+        peers = list(self.kv_mgr.transfer_infos[chunk.room].values())
+        if any(p.decode_prefix_len not in (None, prefix) for p in peers):
+            raise ValueError("Decode ranks disagree on the cached prefix")
+        skip = prefix // args.page_size
+        pages = chunk.prefill_kv_indices[skip:]
+        states = chunk.state_indices
+        for i, kind in enumerate(args.state_types):
+            if kind in (StateType.DSA, StateType.BLOCK_SCALE):
+                states[i] = states[i][skip:]
+            elif kind in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
+                # Window units can have a different size from the KV pages.
+                # Both tails end at the prompt boundary.
+                sizes = {
+                    len(p.dst_state_indices[i])
+                    for p in peers
+                    if not p.is_dummy and i < len(p.dst_state_indices)
+                }
+                if sizes:
+                    size = max(sizes)
+                    if size > len(states[i]):
+                        raise ValueError(
+                            "Decode requested a longer window than prefill holds"
+                        )
+                    states[i] = states[i][len(states[i]) - size :]
+        self.parked_prefix_len = prefix
+        self.init(len(pages), chunk.prefill_aux_index)
+        pages, positions, last, skip_send = self._prepare_send_indices(pages, states)
+        assert last and not skip_send
+        chunk.prefill_kv_indices = pages
+        chunk.index_slice = positions
+        chunk.num_kv_tokens -= prefix
+        self._transfer_start_time = time.perf_counter()
+        self._record_transfer_indices(pages, states)
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

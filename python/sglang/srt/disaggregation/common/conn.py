@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Callable,
     Dict,
     List,
     Literal,
@@ -250,12 +251,13 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "resolve_suffix")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.resolve_suffix: Optional[Callable[[TransferKVChunk, int], None]] = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -764,17 +766,27 @@ class CommonKVManager(BaseKVManager):
         implements it."""
         raise NotImplementedError
 
-    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
+    def _hold_until_transfer_info(
+        self, kv_chunk: TransferKVChunk, *, resolve_suffix=None
+    ) -> bool:
         """Hold a send that arrives while its room is Bootstrapping, or while
         the room still holds earlier ones: only a parked request's last send
         does. A held send counts as queued."""
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
-        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+        if (
+            resolve_suffix is None
+            and not holding
+            and self.request_status.get(room) != KVPoll.Bootstrapping
+        ):
             return False
         with self._status_lock:
             record = self.send_record(room)
+            if resolve_suffix is not None:
+                # Even if transfer info won the race, resolve before enqueue.
+                assert record.held is None and record.queued == 0
+                record.resolve_suffix = resolve_suffix
             if record.held is None:
                 record.held = []
             kv_chunk.send_record = record
@@ -796,11 +808,23 @@ class CommonKVManager(BaseKVManager):
             if status == KVPoll.Bootstrapping:
                 return
             held, record.held = record.held, None
+            resolve, record.resolve_suffix = record.resolve_suffix, None
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
-            for kv_chunk in held:
-                self._queue_transfer_chunk(kv_chunk)
+            if resolve is None:
+                for kv_chunk in held:
+                    self._queue_transfer_chunk(kv_chunk)
+                return
+            # Serialize suffix selection and enqueue with withdrawal/clear.
+            try:
+                resolve(held[0], self.req_to_decode_prefix_len[room])
+                self._queue_transfer_chunk(held[0])
+                return
+            except Exception as exc:
+                reason = f"Failed to queue parked KV: {exc}"
+        # Failure notification takes the status lock and may contact peers.
+        self.conclude_failure(bootstrap_room=room, failure_reason=reason)
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1

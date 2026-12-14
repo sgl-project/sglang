@@ -1589,6 +1589,11 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
+                elif req.pending_bootstrap and self._can_park_suffix(req):
+                    if auxiliary_output is None:
+                        self._park_suffix(req)
+                    else:
+                        held_final_sends.append(req)
                 if get_parallel().pp_size > 1:
                     # The checkpoint may have rebound the row to the slots of a
                     # chunk launched after this request. The request's next send,
@@ -1663,7 +1668,10 @@ class SchedulerDisaggregationPrefillMixin:
                 auxiliary_output_starts,
             )
             for req in held_final_sends:
-                self.send_kv(req)
+                if req.pending_bootstrap:
+                    self._park_suffix(req)
+                else:
+                    self.send_kv(req)
 
         if aborted_reqs:
             self.output_streamer.stream_output(
@@ -1988,6 +1996,51 @@ class SchedulerDisaggregationPrefillMixin:
         may move the rows a held send pins."""
         return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
 
+    def _can_park_suffix(self: Scheduler, req: Req) -> bool:
+        sender = req.disagg_kv_sender
+        if (
+            not hasattr(type(sender), "park_send")
+            or self.transfer_backend != TransferBackend.MOONCAKE
+        ):
+            return False
+        # Only a complete, unsent prompt has one prefix-independent snapshot.
+        # Staging grids and checksums need the prefix on the scheduler.
+        return (
+            self._can_send_kv_on_transfer_info()
+            and not self.enable_staging
+            and self.kv_checksum_computer is None
+            and req.metadata_buffer_index >= 0
+            and req.extend_end >= len(req.origin_input_ids)
+            and not req.start_send_idx
+            and not req.disagg_decode_prefix_len
+            and not sender.curr_idx
+            and not req.kv_sent_on_transfer_info
+            and not req.pp_linker_verdict_pending
+            and all(
+                kind
+                in (
+                    StateType.DSA,
+                    StateType.DSA_TAIL,
+                    StateType.BLOCK_SCALE,
+                    StateType.SWA,
+                    StateType.BLOCK_SCALE_SWA,
+                    StateType.SWA_RING,
+                    StateType.DSV4_REQUEST_STATE,
+                    StateType.REQUEST_ROW,
+                    StateType.DRAFT_RING,
+                    StateType.CORRECTOR_RING,
+                )
+                for kind in sender.kv_mgr.kv_args.state_types
+            )
+        )
+
+    def _park_suffix(self: Scheduler, req: Req) -> None:
+        # Keep write-through rows request-owned. The normal successful release
+        # checkpoints them after transfer; publishing at bootstrap could rebind
+        # and free a row the worker is still reading. A retry checkpoints too.
+        self._send_kv(req, len(req.origin_input_ids), park=True)
+        req.kv_sent_on_transfer_info = True
+
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
@@ -2000,6 +2053,15 @@ class SchedulerDisaggregationPrefillMixin:
     def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
+        if get_disagg().disaggregation_decode_allocation_policy == "early":
+            sender = req.disagg_kv_sender
+            # WaitingForInput can be observed just before the hook queues the
+            # send. After worker cleanup only the sender retains the prefix.
+            req.disagg_decode_prefix_len = sender.kv_mgr.req_to_decode_prefix_len.get(
+                sender.bootstrap_room, sender.parked_prefix_len
+            )
+            if sender.kv_mgr.is_dummy_cp_rank:
+                sender.kv_mgr.update_status(sender.bootstrap_room, KVPoll.Success)
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
 
@@ -2257,6 +2319,7 @@ class SchedulerDisaggregationPrefillMixin:
         end_idx: int,
         first_output_id: Optional[int] = None,
         send_aux: bool = True,
+        park: bool = False,
     ) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
         send ending before the input does stops at the protected prefix and a
@@ -2567,7 +2630,15 @@ class SchedulerDisaggregationPrefillMixin:
                 state_types=state_types if segment_is_last else (),
                 state_indices=ledger_state_indices if segment_is_last else None,
             )
-            if indices_event is not None:
+            if park:
+                sender.park_send(
+                    page_indices,
+                    send_state_indices,
+                    seg_end - seg_start,
+                    req.metadata_buffer_index,
+                    indices_event,
+                )
+            elif indices_event is not None:
                 sender.send(
                     page_indices,
                     send_state_indices,
@@ -2586,6 +2657,23 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if (
+            req.kv_sent_on_transfer_info
+            and get_disagg().disaggregation_decode_allocation_policy == "early"
+        ):
+            # A local Bootstrapping poll can race a transfer on any rank.
+            # Withdraw before voting so no send can start after a yes vote.
+            sender = req.disagg_kv_sender
+            chunk = sender.withdraw_parked_send()
+            can_yield = chunk is not None or sender.kv_mgr.is_dummy_cp_rank
+            [agreed] = all_reduce_attn_tp_cp(
+                [int(can_yield)], self.attn_cp_cpu_group, self.attn_tp_cpu_group
+            )
+            if not agreed:
+                if chunk is not None:
+                    sender.hold_parked_send(chunk)
+                return
+            req.kv_sent_on_transfer_info = False
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
         # keeps optimistic KV request-owned only to keep the backup off the
