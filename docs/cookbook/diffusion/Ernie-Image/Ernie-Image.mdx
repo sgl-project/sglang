@@ -4,6 +4,7 @@ description: "Deploy ERNIE-Image and ERNIE-Image-Turbo with SGLang Diffusion."
 metatags:
     description: "Deploy ERNIE-Image and ERNIE-Image-Turbo with SGLang Diffusion."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

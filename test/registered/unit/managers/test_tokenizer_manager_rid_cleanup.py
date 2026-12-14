@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import msgspec
 import numpy as np
 from fastapi import HTTPException
+from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,6 +41,7 @@ import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers import io_struct, mm_utils  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -53,7 +55,11 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import PushedToRanks  # noqa: E402
+from sglang.srt.managers.load_snapshot import (  # noqa: E402
+    LoadSnapshot,
+    PushedToRanks,
+    UnsentToRanks,
+)
 from sglang.srt.managers.multi_tokenizer_mixin import (  # noqa: E402
     MultiTokenizerRouter,
 )
@@ -74,6 +80,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
 from sglang.srt.observability.req_time_stats import (  # noqa: E402
     APIServerReqTimeStats,
     SchedulerReqTimeStats,
+    convert_time_to_realtime,
 )
 from sglang.srt.observability.request_logger import RequestLogger  # noqa: E402
 from sglang.srt.runtime_context import get_context
@@ -120,6 +127,80 @@ class TestSamplingParamsTruncation(CustomTestCase):
                         [min(20, 100 - length) for length in lengths],
                     )
                     self.assertEqual(shared, {"max_new_tokens": 20})
+
+    def test_truncated_cross_encoder_pair_keeps_one_type_id_per_token(self):
+        """Auto-truncating a rerank pair must cut token_type_ids with input_ids;
+        the model adds one type embedding per token."""
+        override = get_context().override_server_args(disaggregation_mode="null")
+        override.install()
+        self.addCleanup(override.restore)
+        manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
+        manager.max_req_len = 100
+        manager.max_req_input_len = 94
+        manager.num_reserved_tokens = 0
+        manager._embedding_preserve_last_token_id = 2
+        manager.allow_auto_truncate = True
+        manager.validate_total_tokens = True
+        manager.is_generation = False
+        manager.tokenizer = object()
+        manager.mm_processor = None
+        manager.model_config = SimpleNamespace(
+            joint_head_config=None,
+            pointer_head=None,
+            hf_config=SimpleNamespace(
+                architectures=["XLMRobertaForSequenceClassification"]
+            ),
+        )
+        short = ([0] + [5] * 18 + [2], [0] * 10 + [1] * 10)
+        long = ([0] + [5] * 298 + [2], [0] * 10 + [1] * 290)
+        # The query alone is over the limit: the cut falls inside it.
+        long_query = ([0] + [5] * 298 + [2], [0] * 200 + [1] * 100)
+        # The cut lands exactly on the query's own separator.
+        cut_on_query_sep = (
+            [0] + [5] * 92 + [2] + [5] * 205 + [2],
+            [0] * 94 + [1] * 206,
+        )
+        pairs = (short, long, long_query, cut_on_query_sep)
+        req = EmbeddingReqInput(
+            text=[["a query", "a document"]] * len(pairs),
+            is_cross_encoder_request=True,
+        )
+        req.normalize_batch_and_arguments()
+
+        for batch_encode in (False, True):
+            with self.subTest(batch_encode=batch_encode):
+                # Copies: the truncation edits these lists in place.
+                ids = [list(pair[0]) for pair in pairs]
+                type_ids = [list(pair[1]) for pair in pairs]
+                manager._create_tokenized_object = Mock()
+                if batch_encode:
+                    manager._tokenize_texts = AsyncMock(
+                        return_value=(ids, type_ids, None)
+                    )
+                    asyncio.run(manager._batch_tokenize_and_process(len(pairs), req))
+                else:
+                    manager._tokenize_texts = AsyncMock(
+                        side_effect=[(i, t, None) for i, t in zip(ids, type_ids)]
+                    )
+                    for i in range(len(pairs)):
+                        asyncio.run(manager._tokenize_one_request(req[i]))
+
+                sent = [
+                    (call.args[2], call.args[5])
+                    for call in manager._create_tokenized_object.call_args_list
+                ]
+                self.assertEqual([len(ids) for ids, _ in sent], [20, 94, 94, 94])
+                self.assertEqual(
+                    [type_ids for _, type_ids in sent],
+                    # The last slot holds the trailing [SEP] and keeps its type 1.
+                    [
+                        short[1],
+                        [0] * 10 + [1] * 84,
+                        [0] * 93 + [1],
+                        [0] * 93 + [1],
+                    ],
+                )
 
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
         """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
@@ -501,6 +582,20 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
             self.assertNotIn(obj.rid, tm.rid_to_state)
             self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
 
+            tm.lora_ref_cache = {}
+            missing = GenerateReqInput(
+                text="prompt", rid="missing_lora_rid", lora_path="missing-adapter"
+            )
+            missing.normalize_batch_and_arguments()
+            tm._init_req_state(missing)
+            with self.assertRaisesRegex(ValueError, "missing-adapter"):
+                await tm._validate_and_resolve_lora(missing)
+            state = tm.rid_to_state[missing.rid]
+            self.assertIsNone(tm._release_lora_once(state))
+            tm._handle_abort_req(_make_abort_req(missing.rid))
+            self.assertNotIn(missing.rid, tm.rid_to_state)
+            self.assertFalse(tm._lora_release_tasks)
+
         asyncio.run(drive())
 
     def test_abort_sets_finished_and_notifies(self):
@@ -766,6 +861,7 @@ class TestRequestTpotGating(CustomTestCase):
         *,
         stream=False,
         prefill_finished_time=0.0,
+        scheduler_time_stats=None,
     ):
         tm = _make_tokenizer_manager(self)
         tm.enable_metrics = True
@@ -780,9 +876,11 @@ class TestRequestTpotGating(CustomTestCase):
         state.obj.stream = stream
         state.time_stats.created_time = time.perf_counter() - 1.0
         tm.rid_to_state[rid] = state
-        sched_stats = SchedulerReqTimeStats(
-            enable_metrics=True, prefill_finished_time=prefill_finished_time
-        )
+        sched_stats = scheduler_time_stats
+        if sched_stats is None:
+            sched_stats = SchedulerReqTimeStats(
+                enable_metrics=True, prefill_finished_time=prefill_finished_time
+            )
         for completion_tokens, finished_reason in batches:
             batch_output = _make_batch_str_output(rid, finished_reason)
             batch_output.completion_tokens = [completion_tokens]
@@ -808,6 +906,30 @@ class TestRequestTpotGating(CustomTestCase):
             self._run([(40, {"type": "stop"})], prefill_finished_time=produced),
             0.0,
         )
+
+    def test_pd_decode_single_batch_non_streaming_finish(self):
+        """A PD decode server never stamps prefill_finished_time, so a
+        non-streaming finish must use its first prebuilt completion, including
+        when a retraction occurs before the first output."""
+        for retracted in (False, True):
+            with self.subTest(retracted=retracted):
+                sched_stats = SchedulerReqTimeStats(
+                    disagg_mode=DisaggregationMode.DECODE,
+                    enable_metrics=True,
+                    metrics_collector=MagicMock(),
+                )
+                sched_stats.set_decode_prebuilt_finish_time(ts=1000.5)
+                if retracted:
+                    sched_stats.set_retract_time(ts=1000.7)
+                    sched_stats.set_decode_prebuilt_finish_time(ts=1000.9)
+
+                with patch("time.perf_counter", return_value=1001.0):
+                    tpot = self._run(
+                        [(40, {"type": "stop"})],
+                        disaggregation_mode=DisaggregationMode.DECODE,
+                        scheduler_time_stats=sched_stats,
+                    )
+                self.assertAlmostEqual(tpot, 0.5 / 39)
 
     def test_multi_batch_records_only_completed_decode(self):
         cases = [
@@ -851,6 +973,47 @@ class TestNonStreamingFirstTokenTime(CustomTestCase):
         stats, arrival = self._run(stream=False, prefill_finished_time=produced)
         self.assertAlmostEqual(stats.first_token_time, produced, delta=1e-3)
         self.assertGreaterEqual(stats.last_time, arrival)
+
+
+class TestPdDecodeTimeToFirstToken(CustomTestCase):
+    """A PD decode's TTFT counts from its prefill's receipt when the router
+    names it, and never less than from its own receipt."""
+
+    def _ttft_beyond_own(self, prefill_ago):
+        """How much the observed TTFT exceeds the decode's own latency, and how
+        long the request took to set up (the most the header's age can grow)."""
+        tm = _make_tokenizer_manager(self)
+        tm.enable_metrics = True
+        tm.enable_priority_scheduling = False
+        tm.disaggregation_mode = DisaggregationMode.DECODE
+        tm.metrics_collector = MagicMock(labels={})
+        obj = GenerateReqInput(text="prompt", rid="pd_ttft_rid", stream=True)
+        obj.normalize_batch_and_arguments()
+        headers = {}
+        start = time.perf_counter()
+        if prefill_ago is not None:
+            received = convert_time_to_realtime(start) - prefill_ago
+            headers["x-override-pd-prefill-received-ts"] = repr(received)
+        with envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.override(True):
+            tm._init_req_state(obj, SimpleNamespace(headers=Headers(headers)))
+        setup = time.perf_counter() - start
+        state = tm.rid_to_state[obj.rid]
+        batch_output = _make_batch_str_output(obj.rid, finished_reason=_NOT_FINISHED)
+        batch_output.request_stats = [_request_stats()]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        ((_, ttft), kwargs) = tm.metrics_collector.observe_time_to_first_token.call_args
+        self.assertEqual(kwargs, {"stream": True})
+        return ttft - state.time_stats.get_first_token_latency(), setup
+
+    def test_counts_from_the_prefill_receipt(self):
+        beyond, setup = self._ttft_beyond_own(0.2)
+        self.assertGreaterEqual(beyond, 0.2 - 1e-6)
+        self.assertLessEqual(beyond, 0.2 + setup + 1e-6)
+
+    def test_without_the_header_or_with_a_prefill_clock_ahead(self):
+        for prefill_ago in (None, -10.0):
+            with self.subTest(prefill_ago=prefill_ago):
+                self.assertEqual(self._ttft_beyond_own(prefill_ago)[0], 0.0)
 
 
 class TestInitReqStateAtomicity(CustomTestCase):
@@ -1320,6 +1483,69 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
 
         self.assertFalse(tm.rid_to_state)
 
+    @patch(
+        "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
+        side_effect=lambda obj, **kwargs: obj,
+    )
+    def test_parallel_samples_end_the_prompt_s_unsent_count(self, _wrap_shm):
+        """With n > 1, a prompt's n accepted requests count as unsent: one
+        until its warmup is sent, with the later prompts' still counted while
+        the earlier warmups go, and the rest until the samples go out."""
+        tm = _make_tm_for_generate(self)
+        tm.cuda_vmm_feature_transport = Mock()
+        tm.cuda_vmm_feature_transport.prepare_for_dispatch_async = AsyncMock(
+            return_value=[]
+        )
+        tm.positional_embeds_transport = Mock()
+        tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
+        obj = GenerateReqInput(input_ids=[[1, 2, 3], [4, 5]], sampling_params={"n": 2})
+        tokenized = MagicMock()
+        tokenized.mm_inputs = None
+        tokenized.sampling_params = MagicMock()
+        tm._tokenize_one_request = AsyncMock(return_value=tokenized)
+        unsent_at_send = []
+        tm._dispatch_to_scheduler = lambda _: unsent_at_send.append(
+            tm.unsent_to_ranks.totals()[0]
+        )
+
+        async def wait(req_obj, request=None, *, state=None):
+            yield {"meta_info": {"id": req_obj.rid}}
+
+        tm._wait_one_response = wait
+
+        async def drive():
+            return [out async for out in tm.generate_request(obj)]
+
+        asyncio.run(drive())
+        # The two warmups, each sent as its own count ends, then the four
+        # samples.
+        self.assertEqual(unsent_at_send, [(3, 7), (2, 5)] + [(0, 0)] * 4)
+        self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
+
+    def test_a_failure_while_counting_a_batch_releases_what_was_counted(self):
+        tm = _make_tm_for_generate(self)
+        tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
+        add = tm.unsent_to_ranks.add
+        calls = itertools.count()
+
+        def add_failing_second(*args):
+            if next(calls) == 1:
+                raise RuntimeError("count failed")
+            return add(*args)
+
+        obj = GenerateReqInput(input_ids=[[1, 2, 3], [4, 5]], rid=["a", "b"])
+
+        async def drive():
+            await tm.generate_request(obj).__anext__()
+
+        with (
+            patch.object(tm.unsent_to_ranks, "add", side_effect=add_failing_second),
+            self.assertRaisesRegex(RuntimeError, "count failed"),
+        ):
+            asyncio.run(drive())
+        self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
+        self.assertFalse(tm.rid_to_state)
+
     def test_thinking_budget_rejects_runtime_without_strict_thinking(self):
         tm = _make_tm_for_generate(self)
         obj = GenerateReqInput(
@@ -1676,6 +1902,9 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
         asyncio.run(drive())
 
     def test_disconnect_releases_pending_send_and_reader_lock(self):
+        """A send pending on an unwritable socket counts its requests as
+        unreceived once, not as sent and unsent too, and its cancellation
+        takes them back."""
         for batched in (False, True):
             for pickle_ipc in (False, True):
                 with self.subTest(batched=batched, pickle_ipc=pickle_ipc):
@@ -1711,6 +1940,14 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
             prepare_for_dispatch=Mock(return_value=[]), cancel_for_dispatch=Mock()
         )
         tm.batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
+        tm.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
+        tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
+        num_reqs = 2 if batched else 1
+
+        def unreceived():
+            unsent = tm.unsent_to_ranks.totals()
+            return tm.pushed_to_ranks.fill(LoadSnapshot(), unsent).num_unreceived_reqs
+
         source = torch.arange(16, dtype=torch.float32)
         tokenized = []
 
@@ -1825,6 +2062,7 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                 await asyncio.wait_for(pending.wait(), 3)
                 self.assertEqual(tm.model_update_lock._readers, 1)
                 self.assertFalse(futures[0].done())
+                self.assertEqual(unreceived(), num_reqs)
                 if queued:
                     if not cancel_during_probe:
                         futures[0].add_done_callback(lambda _: task.cancel())
@@ -1870,6 +2108,7 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, "disconnected"):
                         await asyncio.wait_for(task, 0.5)
                     self.assertTrue(futures[0].cancelled())
+                    self.assertEqual(unreceived(), 0)
                     self.assertFalse(tm.rid_to_state)
                     tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once()
                     tm.positional_embeds_transport.cancel_for_dispatch.assert_called_once()
@@ -1896,7 +2135,8 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
 
 
 class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
-    """Cancellation after dispatch must stop the scheduler request."""
+    """Cancellation after dispatch must stop the scheduler request. Once
+    dispatched, the request no longer counts as unsent for /v1/loads."""
 
     @patch(
         "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
@@ -1910,6 +2150,7 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
         )
         tm.positional_embeds_transport = Mock()
         tm._dispatch_to_scheduler = Mock()
+        tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
         rid = "disconnect_zombie"
         obj = _make_generate_obj(rid, is_single=True)
         obj.return_prompt_token_ids = False
@@ -1930,6 +2171,7 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
             state = tm.rid_to_state.get(rid)
             self.assertIsNotNone(state)
             self.assertTrue(state.dispatched)
+            self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
 
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -2004,12 +2246,15 @@ class TestAbortBeforeDispatch(CustomTestCase):
         side_effect=lambda obj, **kwargs: obj,
     )
     def test_abort_during_preprocessing_is_not_dispatched(self, _wrap_shm):
-        # Feature publication is the last await before dispatch.
+        # Feature publication is the last await before dispatch. Meanwhile
+        # /v1/loads counts the request as unsent with its input ids, until
+        # the abort ends it.
         for stage in ("tokenize", "publish"):
             with self.subTest(stage=stage):
                 tm = self._make_tm(self)
+                tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
                 rid = f"abort_during_{stage}"
-                obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})
+                obj = GenerateReqInput(input_ids=[5, 6, 7], rid=rid, sampling_params={})
                 tokenized = MagicMock()
                 tokenized.rid = rid
                 tokenized.mm_inputs = self._mm_inputs()
@@ -2032,6 +2277,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
                     )
                     task = asyncio.create_task(tm.generate_request(obj).__anext__())
                     await asyncio.wait_for(entered.wait(), timeout=2)
+                    self.assertEqual(tm.unsent_to_ranks.totals()[0], (1, 3))
                     tm.abort_request(rid)
                     release.set()
                     return await asyncio.wait_for(task, timeout=2)
@@ -2039,6 +2285,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
                 out = asyncio.run(drive())
 
                 self._assert_finished_as_aborted(tm, rid, out)
+                self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
                 tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with(
                     prepared
                 )
@@ -2115,9 +2362,13 @@ class TestAbortBeforeDispatch(CustomTestCase):
 
     def test_batch_dispatches_only_requests_not_aborted(self):
         tm = self._make_tm(self)
+        tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
         kept, aborted = "batch_kept", "batch_aborted"
         for rid in (kept, aborted):
             tm.rid_to_state[rid] = _make_req_state(rid)
+            tm.rid_to_state[rid].obj.routed_dp_rank = None
+            tm.rid_to_state[rid].obj.input_ids = [0] * 4
+        tm._count_unsent(tm.rid_to_state.values())
         tokenized_objs = []
         for rid in (kept, aborted):
             tokenized = MagicMock()
@@ -2134,6 +2385,8 @@ class TestAbortBeforeDispatch(CustomTestCase):
 
         async def drive():
             await tm._send_batch_request(tokenized_objs)
+            # Neither counts as unsent any more: one was sent, one skipped.
+            self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
             waiter = tm._wait_one_response(tm.rid_to_state[aborted].obj, None)
             return await asyncio.wait_for(waiter.__anext__(), timeout=2)
 
