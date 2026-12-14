@@ -8,6 +8,8 @@ biased top-8, renormalized, times the routed scaling factor), places the picks o
 blocks, streams the touched experts' weights as contiguous unit images split evenly over the SMs of each die, applies
 ReLU^2 and Ergo's per-expert output RMSNorm, and sums the routes into ``out`` across all 8 ranks; ``shared`` (a
 partial of the sharded shared expert) is reduced into ``shared_out`` in the same exchange.
+``ergo_persistent_experts_local`` (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY, the kernel's ``ERGO_PE_LOCAL`` build) skips the
+exchange and returns this rank's routed partial.
 """
 
 from __future__ import annotations
@@ -38,6 +40,24 @@ def _jit_module_fast(pdl: int = 0) -> Module:
         "ergo_persistent_experts_fast",
         cuda_files=["moe/ergo_persistent_experts.cuh"],
         cuda_wrappers=[("run", "ErgoPersistentExpertsFast::run")],
+        cuda_arch_policy="specific",
+    )
+
+
+@cache_once
+def _jit_module_local(pdl: int = 0) -> Module:
+    # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the build without the exchange (ERGO_PE_LOCAL, own names); pdl as in
+    # _jit_module_fast
+    return load_jit(
+        "ergo_persistent_experts_fast_local" + ("_pdl" if pdl else ""),
+        cuda_files=["moe/ergo_persistent_experts.cuh"],
+        cuda_wrappers=[
+            (
+                "run_local",
+                "ErgoPersistentExpertsFastLocal%s::run_local" % ("Pdl" if pdl else ""),
+            )
+        ],
+        extra_cuda_cflags=["-DERGO_PE_LOCAL=1", "-DERGO_PE_PDL=%d" % (1 if pdl else 0)],
         cuda_arch_policy="specific",
     )
 
@@ -96,6 +116,59 @@ def ergo_persistent_experts(
         ar_peers,
         shared,
         shared_out,
+        rank,
+        windows,
+        routed_scaling_factor,
+        eps,
+        l2_ahead,
+    )
+
+
+@debug_kernel_api
+def ergo_persistent_experts_local(
+    *,
+    wimg_ptrs: torch.Tensor,
+    sm_dom: torch.Tensor,
+    num_sms_per_domain: tuple[int, int],
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    x: torch.Tensor,
+    gain: torch.Tensor,
+    workspace: dict[str, torch.Tensor],
+    out: torch.Tensor,
+    ar_peers: torch.Tensor,
+    rank: int,
+    windows: int,
+    routed_scaling_factor: float,
+    eps: float,
+    l2_ahead: int = 0,
+    pdl: int = 0,
+) -> None:
+    """`ergo_persistent_experts` without the exchange (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY): ``out`` [T, 8192] bf16 gets
+    this rank's routed partial for a caller that all-reduces it. ``ar_peers`` is still the receive area: the kernel
+    keeps emptying the Lamport copy as the exchange does, so launches with the exchange may follow. The other
+    arguments as in `ergo_persistent_experts`."""
+    w = workspace
+    _jit_module_local(pdl).run_local(
+        wimg_ptrs,
+        sm_dom,
+        num_sms_per_domain[0],
+        num_sms_per_domain[1],
+        logits,
+        bias,
+        x,
+        gain,
+        w["part"],
+        w["part_flag"],
+        w["h"],
+        w["hsf"],
+        w["h_flag"],
+        w["y"],
+        w["ssq"],
+        w["y_flag"],
+        out,
+        w["epoch"],
+        ar_peers,
         rank,
         windows,
         routed_scaling_factor,

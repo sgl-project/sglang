@@ -53,6 +53,7 @@ from sglang.srt.layers.moe.ergo_persistent_experts import (
     ErgoPersistentExpertsWeights,
     ergo_persistent_experts_supported,
     forward_ergo_persistent_experts,
+    forward_ergo_persistent_experts_partial,
     init_ergo_persistent_experts_runtime,
 )
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -134,6 +135,10 @@ _AR_NORM_TRIGGER = envs.SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH.get()
 _AR_NORM_TWO_SHOT_TRIGGER = (
     envs.SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.get()
 )
+# The persistent experts kernel's rows without its exchange: this rank's routed
+# partial goes into the AR_NORM_FUSION push MoE boundary with the shared one
+# (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY).
+_PE_PUSH_BOUNDARY = envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get()
 # MegaMoE layers: the shared expert's all-reduce split around MegaMoE, a push-only
 # kernel beside it and the reduce + MoE boundary norms after it, in decode and target
 # verify of at most _SHARED_AR_SPLIT_MAX_ROWS rows
@@ -1341,17 +1346,21 @@ class ErgoMoEFeedForward(nn.Module):
         each, for a caller that all-reduces them together fused with the boundary
         norms (SGLANG_OPT_ERGO_AR_NORM_FUSION); None, with nothing run, where
         `_allreduce_ep_forward` would not pack both into one all-reduce, and for
-        the persistent experts kernel's rows (it all-reduces them itself)."""
+        the persistent experts kernel's rows (it all-reduces them itself) unless
+        SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY."""
         mode = fb.forward_mode
+        persistent = self._use_persistent_experts(x, fb)
         if not (
             self.allreduce_ep
             and self.shard_shared_expert
             and x.shape[0] > 0
             and x.dtype == torch.bfloat16
             and (mode.is_decode_or_idle() or mode.is_target_verify())
-            and not self._use_persistent_experts(x, fb)
+            and (_PE_PUSH_BOUNDARY or not persistent)
         ):
             return None
+        if persistent:
+            return self._persistent_experts_partials(x)
         side = None
         if _ROUTER_SIDE_STREAM_EP and x.is_cuda:
             tk = self.topk_router if _ROUTER_SIDE_STREAM_EP_TOPK else None
@@ -1455,6 +1464,24 @@ class ErgoMoEFeedForward(nn.Module):
             eps=self.rms_norm_eps,
         )
         return sh_sum if pack else sh, routed
+
+    def _persistent_experts_partials(self, x: torch.Tensor):
+        # SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY: the kernel without its exchange; this
+        # rank's shared and routed partials for the caller's push MoE boundary.
+        side = None
+        if _ROUTER_SIDE_STREAM and x.is_cuda:
+            side = _SideRouterLogits(x, self.gate_kernel)
+        sh = _up_relu2(self.shared_up_proj, x)
+        sh, _ = self.shared_down_proj(sh, skip_all_reduce=True)
+        routed = forward_ergo_persistent_experts_partial(
+            weights=self.persistent_experts,
+            hidden_states=x,
+            router_logits=self.compute_router_logits(x) if side is None else side.get(),
+            router_bias=self.router_bias,
+            routed_scaling_factor=self.routed_scaling_factor,
+            eps=self.rms_norm_eps,
+        )
+        return sh, routed
 
     def _mega_moe_forward(self, x: torch.Tensor, fb):
         # MegaMoE returns every rank's routed rows already gathered, so the

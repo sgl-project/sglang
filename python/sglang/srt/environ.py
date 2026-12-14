@@ -3175,6 +3175,11 @@ class Envs:
     # once its roles are done, the final units' gains loaded before they wait). 0 off;
     # same results.
     SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL = EnvInt(0)
+    # With SGLANG_OPT_ERGO_PERSISTENT_EXPERTS and SGLANG_OPT_ERGO_AR_NORM_FUSION (decode / verify of <= 8 rows): the
+    # kernel skips its own exchange and returns this rank's routed partial; the AR_NORM_FUSION push MoE boundary then
+    # all-reduces it with the shared expert's partial and runs the norms (one push kernel instead of the kernel's
+    # Lamport exchange + the separate norm kernel). Same sums; the norms as the AR_NORM_FUSION MoE boundary.
+    SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY = EnvBool(False)
 
     # ===================================================================
     # MiniMax M3

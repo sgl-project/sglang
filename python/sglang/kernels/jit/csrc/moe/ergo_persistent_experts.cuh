@@ -43,10 +43,24 @@
 #ifndef ERGO_PE_TAIL_PREFETCH
 #define ERGO_PE_TAIL_PREFETCH (ERGO_PE_PDL ? 1 : 0)
 #endif
-#if ERGO_PE_PDL
-// the PDL build: its own names (the host code's inline statics and the kernel symbol are not shared between builds)
+// ERGO_PE_LOCAL (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY): the build without the exchange, `run_local` only: the final units
+// write this rank's routed partial to `out` for a caller that all-reduces it (the AR_NORM_FUSION push MoE boundary,
+// with the shared expert's partial), then empty their slices of the Lamport copy as the exchange would, so launches
+// with the exchange (the other builds, same workspace and receive area) may follow. Same partial as the one the
+// exchange sums.
+#ifndef ERGO_PE_LOCAL
+#define ERGO_PE_LOCAL 0
+#endif
+// Each build has its own names (the host code's inline statics and the kernel symbol are not shared between builds).
+#if ERGO_PE_PDL && ERGO_PE_LOCAL
+#define ergo_persistent ergo_persistent_fast_local_pdl
+#define ErgoPersistentExperts ErgoPersistentExpertsFastLocalPdl
+#elif ERGO_PE_PDL
 #define ergo_persistent ergo_persistent_fast_pdl
 #define ErgoPersistentExperts ErgoPersistentExpertsFastPdl
+#elif ERGO_PE_LOCAL
+#define ergo_persistent ergo_persistent_fast_local
+#define ErgoPersistentExperts ErgoPersistentExpertsFastLocal
 #else
 #define ergo_persistent ergo_persistent_fast
 #define ErgoPersistentExperts ErgoPersistentExpertsFast
@@ -1765,6 +1779,10 @@ __device__ __noinline__ void epochWrapReset(uint32_t* hFlag, uint32_t* yFlag, ui
 }
 
 
+#if ERGO_PE_LOCAL
+__device__ __forceinline__ void arClearSlice(Params const& p, int fu, uint32_t epoch);
+#endif
+
 // ---- the final unit: token t, columns [512 f, 512 f + 512): this rank's bf16(sum_k w_k bf16(y_k rstd_k g_e)) -------
 __device__ __forceinline__ void finalUnit(Params const& p, uint8_t* ms, int fu, uint32_t epoch)
 {
@@ -1862,6 +1880,12 @@ __device__ __forceinline__ void finalUnit(Params const& p, uint8_t* ms, int fu, 
         }
     }
     __nv_bfloat162 const o = __floats2bfloat162_rn(acc0, acc1);
+#if ERGO_PE_LOCAL
+    // this rank's partial; the slice of the Lamport copy this launch empties (arClearCopy), as with the exchange
+    *reinterpret_cast<__nv_bfloat162*>(p.out + static_cast<size_t>(t) * kHidden + col) = o;
+    arClearSlice(p, fu, epoch);
+    return;
+#endif
     if (p.arPeer[0] == nullptr)
     {
         *reinterpret_cast<__nv_bfloat162*>(p.out + static_cast<size_t>(t) * kHidden + col) = o;
@@ -2158,7 +2182,40 @@ __global__ void __launch_bounds__(kThreads, 1) ergoExpertsKernel(__grid_constant
 /// \brief Host entry of the Ergo experts kernel (see ergo_persistent_experts.py for the tensors' layouts).
 struct ErgoPersistentExperts
 {
+#if !ERGO_PE_LOCAL
     static void run(tvm::ffi::TensorView wimg_ptrs, tvm::ffi::TensorView sm_dom, int64_t n_dom0, int64_t n_dom1,
+        tvm::ffi::TensorView logits, tvm::ffi::TensorView bias, tvm::ffi::TensorView x, tvm::ffi::TensorView gain,
+        tvm::ffi::TensorView part, tvm::ffi::TensorView part_flag, tvm::ffi::TensorView h, tvm::ffi::TensorView hsf,
+        tvm::ffi::TensorView h_flag, tvm::ffi::TensorView y, tvm::ffi::TensorView ssq, tvm::ffi::TensorView y_flag,
+        tvm::ffi::TensorView out, tvm::ffi::TensorView epoch, tvm::ffi::TensorView ar_peers,
+        tvm::ffi::Optional<tvm::ffi::TensorView> shared, tvm::ffi::Optional<tvm::ffi::TensorView> shared_out,
+        int64_t rank, int64_t windows, double scaling, double eps, int64_t l2_ahead)
+    {
+        impl(wimg_ptrs, sm_dom, n_dom0, n_dom1, logits, bias, x, gain, part, part_flag, h, hsf, h_flag, y, ssq, y_flag,
+            out, epoch, ar_peers, shared, shared_out, rank, windows, scaling, eps, l2_ahead);
+    }
+#else
+    /// `run` without the exchange (ERGO_PE_LOCAL): `out` gets this rank's routed partial (bf16), for a caller that
+    /// all-reduces it itself; `ar_peers` must still be the receive area, whose copy the kernel keeps emptying.
+    static void run_local(tvm::ffi::TensorView wimg_ptrs, tvm::ffi::TensorView sm_dom, int64_t n_dom0, int64_t n_dom1,
+        tvm::ffi::TensorView logits, tvm::ffi::TensorView bias, tvm::ffi::TensorView x, tvm::ffi::TensorView gain,
+        tvm::ffi::TensorView part, tvm::ffi::TensorView part_flag, tvm::ffi::TensorView h, tvm::ffi::TensorView hsf,
+        tvm::ffi::TensorView h_flag, tvm::ffi::TensorView y, tvm::ffi::TensorView ssq, tvm::ffi::TensorView y_flag,
+        tvm::ffi::TensorView out, tvm::ffi::TensorView epoch, tvm::ffi::TensorView ar_peers, int64_t rank,
+        int64_t windows, double scaling, double eps, int64_t l2_ahead)
+    {
+        using namespace host;
+        TensorMatcher({ergo_persistent::kRanks}).with_dtype<int64_t>().with_device<kDLCPU>().verify(ar_peers);
+        CHECK_HOST(static_cast<int64_t const*>(ar_peers.data_ptr())[0] != 0)
+            << "ergo_persistent_experts: run_local needs the receive area";
+        impl(wimg_ptrs, sm_dom, n_dom0, n_dom1, logits, bias, x, gain, part, part_flag, h, hsf, h_flag, y, ssq, y_flag,
+            out, epoch, ar_peers, tvm::ffi::Optional<tvm::ffi::TensorView>(),
+            tvm::ffi::Optional<tvm::ffi::TensorView>(), rank, windows, scaling, eps, l2_ahead);
+    }
+#endif
+
+private:
+    static void impl(tvm::ffi::TensorView wimg_ptrs, tvm::ffi::TensorView sm_dom, int64_t n_dom0, int64_t n_dom1,
         tvm::ffi::TensorView logits, tvm::ffi::TensorView bias, tvm::ffi::TensorView x, tvm::ffi::TensorView gain,
         tvm::ffi::TensorView part, tvm::ffi::TensorView part_flag, tvm::ffi::TensorView h, tvm::ffi::TensorView hsf,
         tvm::ffi::TensorView h_flag, tvm::ffi::TensorView y, tvm::ffi::TensorView ssq, tvm::ffi::TensorView y_flag,

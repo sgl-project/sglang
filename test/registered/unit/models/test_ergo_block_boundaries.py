@@ -30,6 +30,7 @@ class TestErgoBoundaryKnobs(CustomTestCase):
         self.assertEqual(envs.SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS.get(), "")
         self.assertFalse(envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get())
         self.assertFalse(envs.SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE.get())
+        self.assertFalse(envs.SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY.get())
 
 
 class TestDFlashArNormComm(CustomTestCase):
@@ -145,6 +146,30 @@ class TestErgoSharedSplitComm(CustomTestCase):
         self.assertIsNone(self._comm(4, on=False, decode=True))
         self.assertIsNone(self._comm(4, lease=False, decode=True))
         self.assertIsNone(self._comm(4, split_ok=False, decode=True))
+
+
+class TestErgoPersistentPartials(CustomTestCase):
+    """`forward_partials` on the persistent experts kernel's rows: None (the kernel
+    all-reduces them itself) unless SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY."""
+
+    def _partials(self, rows, push_boundary, persistent=True):
+        from sglang.srt.models import ergo
+
+        ff = SimpleNamespace(
+            allreduce_ep=True,
+            shard_shared_expert=True,
+            _use_persistent_experts=lambda x, fb: persistent,
+            _persistent_experts_partials=lambda x: ("shared", "routed"),
+        )
+        fb = SimpleNamespace(forward_mode=_mode(decode=True))
+        x = torch.empty(rows, 8192, dtype=torch.bfloat16)
+        with mock.patch.object(ergo, "_PE_PUSH_BOUNDARY", push_boundary):
+            return ergo.ErgoMoEFeedForward.forward_partials(ff, x, fb)
+
+    def test_persistent_rows_only_with_the_push_boundary(self):
+        self.assertIsNone(self._partials(4, push_boundary=False))
+        self.assertEqual(self._partials(4, push_boundary=True), ("shared", "routed"))
+        self.assertIsNone(self._partials(0, push_boundary=True))
 
 
 @unittest.skipUnless(_RUN_TRITON, "needs CUDA or TRITON_INTERPRET=1")

@@ -355,3 +355,43 @@ def forward_ergo_persistent_experts(
         pdl=rt.pdl,
     )
     return out, shared_out
+
+
+def forward_ergo_persistent_experts_partial(
+    *,
+    weights: ErgoPersistentExpertsWeights,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    router_bias: torch.Tensor,
+    routed_scaling_factor: float,
+    eps: float,
+) -> torch.Tensor:
+    """This rank's routed partial [T, 8192] bf16 from the kernel without its exchange, for the AR_NORM_FUSION push
+    MoE boundary to all-reduce together with the shared expert's partial (SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY). Same
+    partial as the one the kernel's own exchange sums."""
+    from sglang.kernels.ops.communication.ergo_persistent_experts import (
+        ergo_persistent_experts_local,
+    )
+
+    rt = _RUNTIME
+    x = hidden_states.contiguous()
+    out = torch.empty_like(x)
+    ergo_persistent_experts_local(
+        wimg_ptrs=weights.wimg_ptrs,
+        sm_dom=rt.sm_dom,
+        num_sms_per_domain=rt.num_sms_per_domain,
+        logits=router_logits.contiguous(),
+        bias=router_bias,
+        x=x,
+        gain=weights.gain,
+        workspace=rt.workspace,
+        out=out,
+        ar_peers=rt.ar_peers,
+        rank=rt.rank,
+        windows=weights.windows,
+        routed_scaling_factor=routed_scaling_factor,
+        eps=eps,
+        l2_ahead=rt.fast_flags,
+        pdl=rt.pdl,
+    )
+    return out
