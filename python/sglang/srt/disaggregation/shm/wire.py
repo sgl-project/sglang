@@ -1,11 +1,27 @@
-"""SHM v1 uses the common PD header, REGISTER, TRANSFER, status and aborts."""
+"""SHM transport version 2 keeps the common v1 header and control bodies."""
 
 import msgspec
 
 from sglang.srt.disaggregation.common import v1
 from sglang.srt.disaggregation.common.negotiation import WireVersion
 
-VERSION = WireVersion(1, 1)
+# The head-major payload is incompatible with the earlier row-major transfer.
+VERSION = WireVersion(1, 2)
+
+
+class Export(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=True):
+    name: str
+    total_heads: int
+    head_bytes: int
+    page_size: int
+
+
+class Target(msgspec.Struct, frozen=True):
+    peer: object
+    rank: int
+    tp: int
+    first: int
+    count: int
 
 
 class Chunk(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=True):
@@ -33,5 +49,5 @@ class Destination(msgspec.Struct, frozen=True):
     decode_prefix_len: int
     pages: int
     generation: bytes
-    peer: object
+    target: Target
     is_dummy: bool = False

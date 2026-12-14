@@ -16,7 +16,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.shm import conn
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-h100")
 
 
 def _rank(device, mode, rank=0, tp=1):
@@ -103,52 +103,107 @@ def _wait(mgr, room, wanted):
         time.sleep(0.002)
 
 
-def test_real_workers():
+@pytest.mark.parametrize(
+    "p_tp,d_tp,replicas", [(1, 1, 1), (2, 1, 1), (1, 2, 1), (2, 2, 1), (2, 1, 2)]
+)
+def test_real_workers(p_tp, d_tp, replicas):
     with ExitStack() as stack:
-        p, src, a = _rank(0, DisaggregationMode.PREFILL)
-        stack.callback(p.teardown)
-        d, dst, b = _rank(1, DisaggregationMode.DECODE)
-        stack.callback(d.teardown)
-        stack.callback(conn.ShmKVReceiver.close_all_sockets)
-        for x, y in zip(src, dst):
-            x.normal_()
-            y.fill_(-17)
-        torch.cuda.synchronize(0)
-        torch.cuda.synchronize(1)
-        a[1] = np.arange(16)
-        for room, count in [(901, 139), (902, 0)]:
-            with patch.object(
-                common, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
-            ):
-                sender = conn.ShmKVSender(p, "127.0.0.1:0", room)
-            receiver = conn.ShmKVReceiver(d, "127.0.0.1:0", room)
-            receiver.prefill_info = SimpleNamespace(header_ver=1, transport_ver=1)
-            receiver.bootstrap_infos = [
-                dict(rank_ip=p.local_ip, rank_port=p.rank_port, is_dummy=False)
+
+        def start(device, mode, rank, tp):
+            triple = _rank(device, mode, rank, tp)
+            stack.callback(triple[0].teardown)
+            return triple
+
+        prefill = [start(i, DisaggregationMode.PREFILL, i, p_tp) for i in range(p_tp)]
+        decode = [
+            [
+                start(p_tp + r * d_tp + j, DisaggregationMode.DECODE, j, d_tp)
+                for j in range(d_tp)
             ]
-            receiver.required_dst_info_num = 1
-            d.required_prefill_response_num_table[room] = 1
-            d.update_status(room, KVPoll.WaitingForInput)
-            assert receiver._register_kv_args()
+            for r in range(replicas)
+        ]
+        stack.callback(conn.ShmKVReceiver.close_all_sockets)
+        for i, (_, src, aux) in enumerate(prefill):
+            for x in src:
+                x.normal_()
+            # Distinct values detect a second writer overwriting rank zero's aux.
+            aux[1] = np.arange(16) + 100 * i
+        for group in decode:
+            for _, dst, _ in group:
+                for y in dst:
+                    y.fill_(-17)
+        for i in range(p_tp + replicas * d_tp):
+            torch.cuda.synchronize(i)
+        for count in (139, 0):
+            pending = []
             indices = np.arange(count, dtype=np.int32)
-            receiver.send_metadata(indices[::-1].copy(), 2, [], decode_prefix_len=16)
-            _wait(p, room, KVPoll.WaitingForInput)
-            assert sender.pop_decode_prefix_len() == 16
-            sender.init(count, aux_index=1)
-            with torch.cuda.device(0):
-                if count:
-                    sender.send(indices[:13])
-                sender.send(indices[13:])
-            _wait(d, room, KVPoll.Success)
-            _wait(p, room, KVPoll.Success)
-            np.testing.assert_array_equal(b[2], a[1])
-            b[2] = 0
-            if count:
-                for x, y in zip(src, dst):
-                    assert torch.equal(y[:count].cpu(), x[:count].cpu().flip(0))
-                    assert torch.all(y[count:] == -17)
-            receiver.clear()
-            sender.clear()
+            for r, group in enumerate(decode):
+                room = 901 + count + r
+                with patch.object(
+                    common, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
+                ):
+                    senders = [
+                        conn.ShmKVSender(p, "127.0.0.1:0", room) for p, _, _ in prefill
+                    ]
+                receivers = []
+                for d, _, _ in group:
+                    info = SimpleNamespace(
+                        header_ver=1,
+                        transport_ver=2,
+                        attn_tp_size=p_tp,
+                        attn_cp_size=1,
+                        pp_size=1,
+                        enable_kv_cache_sharding=False,
+                    )
+                    d._resolve_rank_mapping(info)
+                    receiver = conn.ShmKVReceiver(d, "127.0.0.1:0", room)
+                    receiver.prefill_info = info
+                    receiver.bootstrap_infos = [
+                        dict(rank_ip=p.local_ip, rank_port=p.rank_port, is_dummy=False)
+                        for i, (p, _, _) in enumerate(prefill)
+                        if i in info.target_tp_ranks
+                    ]
+                    receiver.required_dst_info_num = info.required_dst_info_num
+                    d.required_prefill_response_num_table[room] = (
+                        info.required_prefill_response_num
+                    )
+                    d.update_status(room, KVPoll.WaitingForInput)
+                    assert receiver._register_kv_args()
+                    receiver.send_metadata(
+                        indices[::-1].copy(), 2, [], decode_prefix_len=16
+                    )
+                    receivers.append(receiver)
+                for i, sender in enumerate(senders):
+                    _wait(prefill[i][0], room, KVPoll.WaitingForInput)
+                    assert sender.pop_decode_prefix_len() == 16
+                    sender.init(count, aux_index=1)
+                    with torch.cuda.device(i):
+                        if count:
+                            sender.send(indices[:13])
+                        sender.send(indices[13:])
+                pending.append((room, group, senders, receivers))
+
+            for room, group, senders, receivers in pending:
+                for p, _, _ in prefill:
+                    _wait(p, room, KVPoll.Success)
+                for j, (d, dst, aux) in enumerate(group):
+                    _wait(d, room, KVPoll.Success)
+                    np.testing.assert_array_equal(
+                        aux[2], prefill[j * p_tp // d_tp][2][1]
+                    )
+                    aux[2] = 0
+                    if count:
+                        for layer, y in enumerate(dst):
+                            full = torch.cat(
+                                [src[layer][:count].cpu() for _, src, _ in prefill],
+                                dim=2,
+                            )
+                            assert torch.equal(
+                                y[:count].cpu(), full.chunk(d_tp, dim=2)[j].flip(0)
+                            )
+                            assert torch.all(y[count:] == -17)
+                for endpoint in receivers + senders:
+                    endpoint.clear()
 
 
 if __name__ == "__main__":

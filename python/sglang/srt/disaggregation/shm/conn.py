@@ -33,10 +33,17 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.shm.pages import Pages
+from sglang.srt.disaggregation.shm.pages import Pages, head_slice
 from sglang.srt.disaggregation.shm.ring import SLOT_BYTES, SLOTS, Ring
 from sglang.srt.disaggregation.shm.transport import PACKED, STAGING, Peer, ShmTransport
-from sglang.srt.disaggregation.shm.wire import BODIES, VERSION, Chunk, Destination
+from sglang.srt.disaggregation.shm.wire import (
+    BODIES,
+    VERSION,
+    Chunk,
+    Destination,
+    Export,
+    Target,
+)
 from sglang.srt.disaggregation.transport.base import Status
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
@@ -50,6 +57,7 @@ class Receive(msgspec.Struct):
     pages: np.ndarray
     aux: int
     progress: dict[int, int]
+    prefill_tp: int
 
 
 def _check_aux(args, index):
@@ -65,14 +73,14 @@ def _check_aux(args, index):
 
 
 class ShmKVManager(CommonKVManager):
-    supported_versions = {1: (1, 1)}
+    supported_versions = {1: (VERSION.transport_ver, VERSION.transport_ver)}
     wire_bodies = BODIES
     supports_deferred_decode_kv_release = True
 
     def __init__(self, args, disaggregation_mode, server_args, is_mla_backend=False):
         parallel = get_parallel()
         if (
-            parallel.attn_tp_size != 1
+            parallel.attn_tp_size not in (1, 2)
             or parallel.attn_cp_size != 1
             or parallel.pp_size != 1
             or parallel.attn_dcp_size != 1
@@ -86,7 +94,7 @@ class ShmKVManager(CommonKVManager):
             or envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK"
         ):
             raise ValueError(
-                "SHM requires single-node TP1 BF16 MHA/GQA, no extra state, speculation or role switch"
+                "SHM requires single-node TP1/TP2 BF16 MHA/GQA, no extra state, speculation or role switch"
             )
         self.prefill = disaggregation_mode == DisaggregationMode.PREFILL
         self.lock = threading.RLock()
@@ -96,7 +104,7 @@ class ShmKVManager(CommonKVManager):
         self.threads = []
         self.ring = None
         self.timeout = envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-        self.pages = Pages(args)
+        self.pages = Pages(args, parallel.attn_tp_size)
         self.stream = torch.cuda.Stream(device=args.gpu_id)
         self.transport = ShmTransport(self.stream)
         if self.prefill:
@@ -137,8 +145,8 @@ class ShmKVManager(CommonKVManager):
             thread.join()
         self.stream.synchronize()
         self.transport.close()
-        for peer in self.peers.values():
-            peer.ring.close()
+        for target in self.peers.values():
+            target.peer.ring.close()
         if self.ring:
             self.ring.close()
         self.server_socket.close(0)
@@ -160,15 +168,21 @@ class ShmKVManager(CommonKVManager):
             aux_item_lens=list(args.aux_item_lens),
             staging_total_size=SLOTS * SLOT_BYTES,
         )
+        export = Export(
+            self.ring.name,
+            self.pages.total_heads,
+            self.pages.head_bytes,
+            self.pages.page_size,
+        )
         return self.wire_codec.encode(
-            body, version=version, blobs=[self.ring.name.encode("ascii")]
+            body, version=version, blobs=[msgspec.msgpack.encode(export)]
         )
 
     def build_transfer_frames(self, *, version, bootstrap_room, **fields):
         body, blobs = v1.encode_transfer(
             room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
         )
-        # SHM v1 appends a request nonce so an old chunk cannot write a
+        # SHM appends a request nonce so an old chunk cannot write a
         # different request reusing this room and the same physical pages.
         blobs.append(self.receives[bootstrap_room].generation)
         return self.wire_codec.encode(body, version=version, blobs=blobs)
@@ -216,31 +230,42 @@ class ShmKVManager(CommonKVManager):
         key = (body.host, body.port)
         self.note_peer_wire_version(*key, message.version)
         args = self.kv_args
+        old = self.peers.pop(key, None)
+        export = msgspec.msgpack.decode(message.blob(body.export), type=Export)
+        first, count, _ = head_slice(
+            self.attn_tp_size,
+            body.attn_tp_size,
+            self.attn_tp_rank,
+            body.tp_rank,
+            self.pages.total_heads,
+        )
         if (
-            body.attn_tp_size != 1
-            or body.tp_rank != 0
-            or body.kv_item_len != self.pages.item
+            export.total_heads != self.pages.total_heads
+            or export.head_bytes != self.pages.head_bytes
+            or export.page_size != self.pages.page_size
+            or body.kv_item_len * body.attn_tp_size
+            != self.pages.item * self.attn_tp_size
             or body.num_kv_buffers != len(args.kv_data_ptrs)
             or body.aux_item_lens != list(args.aux_item_lens)
             or body.staging_total_size != SLOTS * SLOT_BYTES
         ):
-            self.peers.pop(key, None)
             raise WireError("Incompatible SHM registration")
-        name = message.blob(body.export).decode("ascii")
-        old = self.peers.get(key)
-        if old is None or old.ring.name != name:
-            self.peers.pop(key, None)
-            self.peers[key] = Peer(Ring(args.gpu_id, name))
+        peer = (
+            old.peer
+            if old is not None and old.peer.ring.name == export.name
+            else Peer(Ring(args.gpu_id, export.name))
+        )
+        self.peers[key] = Target(peer, body.tp_rank, body.attn_tp_size, first, count)
 
     def _transfer(self, body, message):
         key = (body.host, body.port)
-        peer = self.peers.get(key)
-        if peer is None:
+        target = self.peers.get(key)
+        if target is None:
             self.drop_from_unregistered(body)
             return
         if (
             body.is_dummy
-            or body.required_dst_info_num != 1
+            or body.required_dst_info_num != max(1, target.tp // self.attn_tp_size)
             or body.state_indices
             or body.device_kv_indices is not None
             or len(message.blobs) != 2
@@ -254,12 +279,20 @@ class ShmKVManager(CommonKVManager):
             body.decode_prefix_len,
             len(indices.kv),
             message.blobs[-1],
-            peer,
+            target,
         )
         with self.lock:
             if self.request_status.get(body.room) not in (None, KVPoll.Bootstrapping):
                 return
             infos = self.transfer_infos.setdefault(body.room, {})
+            if any(
+                info.target.tp != target.tp
+                or info.pages != dest.pages
+                or info.decode_prefix_len != dest.decode_prefix_len
+                or (info.target.rank == target.rank and address != key)
+                for address, info in infos.items()
+            ):
+                raise WireError("Inconsistent SHM decode rank metadata")
             infos[key] = dest
             if len(infos) == body.required_dst_info_num:
                 self._on_transfer_info_ready(body.room)
@@ -391,9 +424,11 @@ class ShmKVManager(CommonKVManager):
                 if self._cancelled(chunk):
                     raise InterruptedError("Room closed")
                 slot, ticket = (-1, b"")
+                target = dest.target
                 if len(pages):
+                    step = len(pages) * self.pages.bytes_per_head
                     slot, ticket = self._write(
-                        chunk, dest, len(pages) * self.pages.stride
+                        chunk, target.peer, target.first * step, target.count * step
                     )
                 body = Chunk(
                     chunk.room,
@@ -405,18 +440,21 @@ class ShmKVManager(CommonKVManager):
                     ticket,
                     final,
                 )
+                send_aux = final and self._is_aux_writer(
+                    dst_tp_rank=target.rank, dst_attn_tp_size=target.tp
+                )
                 parts = self.wire_codec.encode(
-                    body, version=VERSION, blobs=aux if final else []
+                    body, version=VERSION, blobs=aux if send_aux else []
                 )
                 addr = NetworkAddress(dest.endpoint, dest.dst_port)
                 self._send_multipart_locked(addr.to_tcp(), parts, is_ipv6=addr.is_ipv6)
 
-    def _write(self, chunk, dest, length):
-        ring = dest.peer.ring
+    def _write(self, chunk, peer, offset, length):
+        ring = peer.ring
         slot, ticket = ring.acquire(self.timeout, lambda: self._cancelled(chunk))
         try:
-            ranges = np.array([[0, slot * SLOT_BYTES, length]], dtype=np.uint64)
-            handle = self.transport.write(dest.peer, PACKED, STAGING, ranges)
+            ranges = np.array([[offset, slot * SLOT_BYTES, length]], dtype=np.uint64)
+            handle = self.transport.write(peer, PACKED, STAGING, ranges)
             deadline = time.monotonic() + self.timeout
             while (result := self.transport.status(handle)).status is Status.PENDING:
                 if time.monotonic() >= deadline:
@@ -444,8 +482,15 @@ class ShmKVManager(CommonKVManager):
                     self.ring.discard(body.slot, body.ticket)
                 return
             end = body.start + body.count
+            _, heads, first = head_slice(
+                req.prefill_tp,
+                self.attn_tp_size,
+                body.writer,
+                self.attn_tp_rank,
+                self.pages.total_heads,
+            )
             if (
-                body.writer != 0
+                body.writer in self.prefill_response_tracker.get(body.room, ())
                 or body.start != req.progress.get(body.writer, 0)
                 or body.count < 0
                 or end > len(req.pages)
@@ -453,7 +498,7 @@ class ShmKVManager(CommonKVManager):
             ):
                 raise WireError("Unexpected SHM page range")
             if body.count:
-                length = body.count * self.pages.stride
+                length = body.count * self.pages.bytes_per_head * heads
                 if length > SLOT_BYTES:
                     raise WireError("Chunk exceeds SHM slot")
                 with (
@@ -465,12 +510,18 @@ class ShmKVManager(CommonKVManager):
                             self.ring.view(body.slot * SLOT_BYTES, length),
                             non_blocking=True,
                         )
-                        self.pages.unpack(req.pages[body.start : end])
+                        self.pages.unpack(req.pages[body.start : end], first, heads)
                     finally:
                         self.stream.synchronize()
             req.progress[body.writer] = end
             if body.final:
-                self._install_aux(req.aux, blobs)
+                if (
+                    body.writer
+                    == self.attn_tp_rank * req.prefill_tp // self.attn_tp_size
+                ):
+                    self._install_aux(req.aux, blobs)
+                elif blobs:
+                    raise WireError("Unexpected auxiliary writer")
                 self.apply_prefill_status(
                     bootstrap_room=body.room,
                     status=KVPoll.Success,
@@ -511,6 +562,7 @@ class ShmKVReceiver(CommonKVReceiver):
                 np.array(kv_indices, dtype=np.int32, copy=True),
                 aux_index,
                 {},
+                self.prefill_info.attn_tp_size,
             )
         super().send_metadata(
             kv_indices, aux_index, state_indices, decode_prefix_len, **kwargs

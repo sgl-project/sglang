@@ -3,8 +3,10 @@
 import numpy as np
 import torch
 
+from sglang.kernels.ops.kvcache.head_outer import copy_kv_head_outer
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.srt.disaggregation.common.staging_buffer import compute_head_slice_params
 from sglang.srt.disaggregation.shm.ring import SLOT_BYTES
-from sglang.srt.disaggregation.shm.transport import byte_view
 
 
 def check_pool(pool):
@@ -18,8 +20,26 @@ def check_pool(pool):
         )
 
 
+def head_slice(p_tp, d_tp, p_rank, d_rank, total_heads):
+    """Only the TP pairs selected by the common bootstrap mapping may write."""
+    if (
+        p_tp not in (1, 2)
+        or d_tp not in (1, 2)
+        or total_heads < 1
+        or total_heads % max(p_tp, d_tp)
+        or not 0 <= p_rank < p_tp
+        or not 0 <= d_rank < d_tp
+        or (p_tp == d_tp and p_rank != d_rank)
+    ):
+        raise ValueError("Expected matching TP1/TP2 shards with no KV replication")
+    start, count, target, _ = compute_head_slice_params(
+        p_tp, d_tp, p_rank, d_rank, total_heads
+    )
+    return start, count, target
+
+
 class Pages:
-    def __init__(self, args):
+    def __init__(self, args, tp):
         sizes = args.kv_item_lens
         if not sizes or len(sizes) % 2 or len(set(sizes)) != 1 or min(sizes) <= 0:
             raise ValueError("SHM requires uniform K/V pages")
@@ -28,30 +48,56 @@ class Pages:
         self.capacity = min(args.kv_data_lens) // self.item
         if self.stride > SLOT_BYTES:
             raise ValueError("One KV page exceeds the SHM staging slot")
-        self.rows = [
-            byte_view(ptr, self.capacity * self.item, args.gpu_id).view(-1, self.item)
-            for ptr in args.kv_data_ptrs
-        ]
+        self.heads = args.kv_head_num
+        self.total_heads = args.total_kv_head_num
+        self.page_size = args.page_size
+        if (
+            self.heads < 1
+            or self.heads * tp != self.total_heads
+            or self.item % (16 * self.heads * self.page_size)
+            or len(sizes) != len(args.kv_data_ptrs)
+            or any(not ptr or ptr % 16 for ptr in args.kv_data_ptrs)
+        ):
+            raise ValueError("SHM requires non-replicated KV and 16-byte aligned heads")
+        self.head_bytes = self.item // (self.heads * self.page_size)
+        self.bytes_per_head = self.stride // self.heads
+        self.ptrs = make_ptr_table(
+            args.kv_data_ptrs, device=f"cuda:{args.gpu_id}"
+        ).view(torch.uint64)
         self.buffer = torch.empty(
             SLOT_BYTES, dtype=torch.uint8, device=f"cuda:{args.gpu_id}"
         )
+        # Compile on the owning rank before accepting any transfers. Order
+        # the pointer table upload before the worker starts using it.
+        self.pack(np.empty(0, dtype=np.int32))
+        torch.cuda.current_stream(args.gpu_id).synchronize()
 
-    def indices(self, pages):
+    def _copy(self, pages, first, count, pack):
         if len(pages) and (pages.min() < 0 or pages.max() >= self.capacity):
             raise ValueError("Invalid local page index")
-        return torch.as_tensor(
-            np.asarray(pages, dtype=np.int64), device=self.buffer.device
+        # NumPy's empty arrays can have a zero stride, while TensorMatcher
+        # expects a contiguous 1-D table even for the compile-only call.
+        ids = (
+            torch.from_numpy(np.ascontiguousarray(pages, dtype=np.int32)).to(
+                self.buffer.device, non_blocking=True
+            )
+            if len(pages)
+            else torch.empty(0, device=self.buffer.device, dtype=torch.int32)
+        )
+        copy_kv_head_outer(
+            self.ptrs,
+            ids,
+            self.buffer,
+            page_size=self.page_size,
+            heads=self.heads,
+            head_bytes=self.head_bytes,
+            first=first,
+            count=count,
+            pack=pack,
         )
 
-    def _packed(self, count):
-        return self.buffer[: count * self.stride].view(len(self.rows), count, self.item)
-
     def pack(self, pages):
-        indices = self.indices(pages)
-        for row, target in zip(self.rows, self._packed(len(pages))):
-            torch.index_select(row, 0, indices, out=target)
+        self._copy(pages, 0, self.heads, True)
 
-    def unpack(self, pages):
-        indices = self.indices(pages)
-        for row, source in zip(self.rows, self._packed(len(pages))):
-            row.index_copy_(0, indices, source)
+    def unpack(self, pages, first, count):
+        self._copy(pages, first, count, False)

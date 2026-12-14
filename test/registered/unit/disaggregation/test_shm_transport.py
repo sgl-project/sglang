@@ -125,7 +125,7 @@ def manager():
     m.kv_args = SimpleNamespace(
         aux_item_lens=[4], aux_data_ptrs=[1], kv_data_ptrs=[1, 2]
     )
-    m.pages = SimpleNamespace(item=256)
+    m.pages = SimpleNamespace(item=256, page_size=1, total_heads=2, head_bytes=128)
     m.kv_args.gpu_id = 0
     m.transfer_infos = {}
     m.peers = {}
@@ -146,10 +146,10 @@ def test_wire_and_prefix(area):
     assert get_kv_class(TransferBackend("shm"), KVClassType.MANAGER) is ShmKVManager
     d, p = manager(), manager()
     d.ring = area
-    d.receives[7] = Receive(b"x" * 16, np.array([1]), 0, {})
+    d.receives[7] = Receive(b"x" * 16, np.array([1]), 0, {}, 1)
     p.prefill = True
     frames = d.build_registration_frames(version=VERSION)
-    assert frames[0][:8] == bytes.fromhex("ff01050100010000")
+    assert frames[0][:8] == bytes.fromhex("ff01050100020000")
     with patch("sglang.srt.disaggregation.shm.conn.Ring", return_value=area):
         p._handle(p.wire_codec.decode(frames))
     frames = d.build_transfer_frames(
@@ -162,7 +162,7 @@ def test_wire_and_prefix(area):
         decode_prefix_len=32,
         is_dummy=False,
     )
-    assert frames[0][:8] == bytes.fromhex("ff01050200010000")
+    assert frames[0][:8] == bytes.fromhex("ff01050200020000")
     p._handle(p.wire_codec.decode(frames))
     assert p.req_to_decode_prefix_len[7] == 32
     assert p.check_status(7) == KVPoll.WaitingForInput
@@ -189,10 +189,67 @@ def test_abort_waits_for_outstanding_write():
 def test_late_chunk_does_not_touch_reused_room():
     d = manager()
     d.ring = Mock()
-    d.receives[7] = Receive(b"B" * 16, np.array([7]), 1, {})
+    d.receives[7] = Receive(b"B" * 16, np.array([7]), 1, {}, 1)
     d._receive(Chunk(7, b"A" * 16, 0, 0, 1, 0, b"x" * 16, True), [])
     d.ring.consume.assert_not_called()
     assert d.receives[7].progress == {}
+
+
+def test_head_mapping():
+    from sglang.srt.disaggregation.shm.pages import head_slice
+
+    assert head_slice(2, 1, 1, 0, 8) == (0, 4, 4)
+    assert head_slice(1, 2, 0, 1, 8) == (4, 4, 0)
+    assert head_slice(2, 2, 1, 1, 8) == (0, 4, 0)
+    with pytest.raises(ValueError):
+        head_slice(2, 2, 0, 1, 8)
+    with pytest.raises(ValueError):
+        head_slice(1, 2, 0, 1, 1)
+
+
+def test_refuse_incompatible_registration(area):
+    d, p = manager(), manager()
+    d.ring = area
+    p.prefill = True
+    d.pages.head_bytes *= 2
+    frames = d.build_registration_frames(version=VERSION)
+    with pytest.raises(WireError, match="Incompatible SHM registration"):
+        p._handle(p.wire_codec.decode(frames))
+    assert not p.peers
+
+
+def test_failed_post_drains_before_recycling(area):
+    p = manager()
+    p._cancelled = Mock(return_value=False)
+    p.timeout = 1
+    p.stream = Mock()
+    p.transport = Mock()
+    p.transport.status.return_value = SimpleNamespace(
+        status=Status.FAILED, reason="bad post"
+    )
+    peer = Peer(area)
+    with pytest.raises(RuntimeError, match="bad post"):
+        p._write(None, peer, 0, 32)
+    p.stream.synchronize.assert_called_once()
+    leases = [area.acquire(1, lambda: False) for _ in range(ring.SLOTS)]
+    assert len({slot for slot, _ in leases}) == ring.SLOTS
+
+
+def test_fan_in_waits_for_both_and_uses_one_aux_writer():
+    d = manager()
+    d.prefill = False
+    d.enable_staging = False
+    d.prefill_response_tracker = {7: set()}
+    d.required_prefill_response_num_table = {7: 2}
+    d._install_aux = Mock()
+    generation = b"r" * 16
+    d.receives[7] = Receive(generation, np.array([], dtype=np.int32), 1, {}, 2)
+    d._receive(Chunk(7, generation, 1, 0, 0, -1, b"", True), [])
+    d._install_aux.assert_not_called()
+    assert d.check_status(7) != KVPoll.Success
+    d._receive(Chunk(7, generation, 0, 0, 0, -1, b"", True), [b"data"])
+    d._install_aux.assert_called_once_with(1, [b"data"])
+    assert d.check_status(7) == KVPoll.Success
 
 
 if __name__ == "__main__":
