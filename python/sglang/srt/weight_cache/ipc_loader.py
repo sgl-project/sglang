@@ -31,7 +31,6 @@ from .coordinator import RankMessage, sync_ranks, sync_result
 from .protocol import (
     PROTOCOL_VERSION,
     check_ipc_quant_support,
-    daemon_alive,
     get_socket_path,
     handshake_with_daemon,
     load_spec_mismatches,
@@ -48,7 +47,7 @@ from .transport import (
     check_served_transport,
     get_client_transport_backend,
 )
-from .utils import load_format_identity, resolve_load_group
+from .utils import daemon_alive, load_format_identity, resolve_load_group
 
 logger = logging.getLogger(__name__)
 

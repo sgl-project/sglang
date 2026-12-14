@@ -46,7 +46,6 @@ from sglang.srt.weight_cache.protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
     check_protocol_version,
-    cleanup_stale_daemon_files,
     get_ready_path,
     get_socket_path,
     handshake_with_daemon,
@@ -61,6 +60,7 @@ from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
 )
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
