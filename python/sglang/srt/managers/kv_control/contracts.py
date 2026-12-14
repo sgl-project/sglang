@@ -119,8 +119,6 @@ def resolve_prefix(target, context, limits):
         raise ControlError(
             "unsupported", "Engine control requires a concrete token prefix"
         )
-    target = validated(target, TokensTarget)
-    validate_target(target)
     if target.namespace != context.namespace:
         raise ControlError("incompatible_namespace", "Target namespace differs")
     if len(target.token_ids) > limits.max_scope_tokens:

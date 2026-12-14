@@ -67,6 +67,19 @@ class TestKVControl(CustomTestCase):
         with pytest.raises(kv.ControlError):
             kv.validated({"namespace": "ns", "token_ids": [2**32]}, kv.TokensTarget)
 
+    def test_prepared_ipc_owns_immutable_tokens(self):
+        control = self.service.control
+        body = dict(
+            kind="submit",
+            context=msgspec.to_builtins(control.context("router")),
+            envelope=msgspec.to_builtins(envelope("a")),
+        )
+        command = rpc._prepare_command(body, control.limits)
+        body["envelope"]["actions"][0]["payload"]["target"]["token_ids"][0] = 9
+        assert rpc.dispatch(self.service, command)["success"]
+        assert self.backend.start.call_args.args[0].target.content.token_ids == (1, 2)
+        assert rpc.dispatch(self.service, body)["error"]["code"] == "conflict"
+
     def test_atomic_preflight(self):
         for limits in (kv.Limits(max_actions=1), kv.Limits(max_active=1)):
             core = rpc.KVControl("engine", "ns", enabled=True, limits=limits)

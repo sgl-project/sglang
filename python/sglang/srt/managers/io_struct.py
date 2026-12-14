@@ -2172,7 +2172,7 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
 
 class KVControlReqInput(BaseReq, kw_only=True):
     request_id: str
-    command: Dict[str, Any]
+    command: Any  # Validated in kv_control.service before scheduler IPC
 
 
 class KVControlReqOutput(BaseReq, kw_only=True):

@@ -33,6 +33,7 @@ from sglang.srt.managers.kv_control.key_namespace import (
 )
 from sglang.srt.managers.kv_control.protection import ProtectionLeases
 from sglang.srt.managers.kv_control.public import public_capabilities
+from sglang.srt.managers.kv_control.registry import NativeBatch, snapshot_envelope
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -134,6 +135,12 @@ class Capabilities(Value, tag="capabilities", tag_field="kind"):
 class Submit(Value, tag="submit", tag_field="kind"):
     context: ControlContext
     envelope: KvHintsEnvelope
+
+
+class _PreparedSubmit(Value):
+    context: ControlContext
+    batch: NativeBatch
+    unhandled: tuple
 
 
 class Query(Value, tag="query", tag_field="kind"):
@@ -459,9 +466,13 @@ class KVControlService:
         )
         registry.validate_context(context)
         if isinstance(command, Submit):
+            command = _prepare_command(command, self.config.limits)
+        if isinstance(command, _PreparedSubmit):
             # Independent control has no external consumer. Opaque actions
             # remain in the reply for their owner to handle.
-            submission = control.submit(command.envelope, context)
+            submission = control.submit_prepared(
+                command.batch, context, command.unhandled
+            )
             return {
                 **msgspec.to_builtins(submission),
                 "cache_watermark": self.cache_watermark(),
@@ -507,25 +518,43 @@ class KVControlService:
         }
 
 
+def _prepare_command(data, limits):
+    if len(msgspec.json.encode(data)) > 1 << 20:
+        raise ControlError("capacity", "Control request exceeds byte limit")
+    command = validated(data, Command)
+    if isinstance(command, Submit):
+        batch, unhandled = snapshot_envelope(command.envelope, limits)
+        return _PreparedSubmit(
+            context=command.context, batch=batch, unhandled=unhandled
+        )
+    return command
+
+
+def _failure(error):
+    return {
+        "success": False,
+        "error": {
+            "code": getattr(error, "code", "invalid_payload"),
+            "reason": str(error)[:512],
+        },
+    }
+
+
 def dispatch(service, data):
-    """Bounded JSON-compatible reply used by typed IPC and in-process callers."""
+    """IPC already carries a frozen command. In-process dicts use the same parser."""
     try:
-        if len(msgspec.json.encode(data)) > 1 << 20:
-            raise ControlError("capacity", "Control request exceeds byte limit")
-        command = validated(data, Command)
+        command = (
+            data
+            if isinstance(data, (Command, _PreparedSubmit))
+            else _prepare_command(data, service.config.limits if service else Limits())
+        )
         if service is None:
             if isinstance(command, Capabilities):
                 return {"success": True, "data": {"enabled": False, "actions": []}}
             raise ControlError("unsupported", "Native KV control is disabled")
         return {"success": True, "data": msgspec.to_builtins(service.execute(command))}
     except (ControlError, ValueError, TypeError, RecursionError) as error:
-        return {
-            "success": False,
-            "error": {
-                "code": getattr(error, "code", "invalid_payload"),
-                "reason": str(error)[:512],
-            },
-        }
+        return _failure(error)
 
 
 def create_scheduler_service(cache, *, waiting_queue=()):
@@ -558,6 +587,12 @@ async def send_tokenizer_control(manager, command):
                 "reason": "KV control requires one TP group",
             },
         }
+    # Freeze token material before crossing the scheduler and TP boundaries.
+    try:
+        config = parse_config(get_memory().kv_control_config)
+        command = _prepare_command(command, config.limits if config else Limits())
+    except (ControlError, ValueError, TypeError, RecursionError) as error:
+        return _failure(error)
     # Keep the communicator slot until its reply arrives even if the caller
     # disconnects, so the next request cannot consume the cancelled call's reply.
     response = await asyncio.shield(

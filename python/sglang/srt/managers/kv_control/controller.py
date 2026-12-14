@@ -23,7 +23,6 @@ from sglang.srt.managers.kv_control.contracts import (
     Status,
     Submission,
     Value,
-    parse_action,
     resolve_prefix,
     validated,
 )
@@ -31,7 +30,11 @@ from sglang.srt.managers.kv_control.public import (
     normalize_public,
     requested_outcomes,
 )
-from sglang.srt.managers.kv_control.registry import OperationRegistry, snapshot_envelope
+from sglang.srt.managers.kv_control.registry import (
+    NativeBatch,
+    OperationRegistry,
+    snapshot_envelope,
+)
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 
 
@@ -117,11 +120,21 @@ class KVControl:
         envelope: KvHintsEnvelope,
         context: ControlContext,
     ) -> Submission:
+        batch, unhandled = snapshot_envelope(envelope, self.limits)
+        return self.submit_prepared(batch, context, unhandled)
+
+    def submit_prepared(
+        self, batch: NativeBatch, context: ControlContext, unhandled=()
+    ) -> Submission:
+        if (
+            len(batch.actions) > self.limits.max_actions
+            or batch.encoded_size > self.limits.max_envelope_bytes
+        ):
+            raise ControlError("capacity", "Native envelope limit exceeded")
         if context.binding_id is not None:
             raise ControlError(
                 "invalid_payload", "Control submissions require an independent context"
             )
-        batch, unhandled = snapshot_envelope(envelope, self.limits)
         if not batch.actions:
             return Submission(replayed=False, unhandled_actions=unhandled)
         submission = self.registry.reserve(batch, context)
@@ -137,7 +150,9 @@ class KVControl:
                     raise ControlError(
                         "unsupported", "Unsupported native protocol version"
                     )
-                payload = parse_action(frozen.thaw())
+                payload = frozen.payload
+                if isinstance(payload, tuple):
+                    raise ControlError(*payload)
                 scope = None
                 if self.executor is None:
                     raise ControlError(

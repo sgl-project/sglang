@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import heapq
-import json
 import time
 import uuid
 from collections.abc import Callable
@@ -23,7 +22,9 @@ from sglang.srt.managers.kv_control.contracts import (
     OperationRef,
     OperationResult,
     OutcomeSummary,
+    Payload,
     PublicResult,
+    parse_action,
     Status,
     Submission,
     Value,
@@ -37,15 +38,7 @@ class FrozenAction(Value):
     action_id: str
     action_type: str
     action_version: str
-    payload_json: bytes
-
-    def thaw(self) -> KvHintAction:
-        return KvHintAction(
-            action_id=self.action_id,
-            action_type=self.action_type,
-            action_version=self.action_version,
-            payload=json.loads(self.payload_json),
-        )
+    payload: Payload | tuple[str, str]
 
 
 class NativeBatch(Value):
@@ -53,6 +46,7 @@ class NativeBatch(Value):
     protocol_version: str
     actions: tuple[FrozenAction, ...]
     fingerprint: bytes
+    encoded_size: int = 0
 
 
 def snapshot_envelope(
@@ -89,31 +83,33 @@ def snapshot_envelope(
             raise ControlError("invalid_envelope", "Duplicate native action_id")
         seen.add(action.action_id)
         try:
-            encoded = json.dumps(
-                action.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            ).encode()
-        except (TypeError, ValueError, OverflowError, RecursionError) as error:
-            raise ControlError(
-                "invalid_envelope", "Native payload cannot be serialized"
-            ) from error
+            payload = parse_action(action)
+        except ControlError as error:
+            payload = (error.code, str(error))
         frozen.append(
             FrozenAction(
                 action_id=action.action_id,
                 action_type=action.action_type,
                 action_version=action.action_version,
-                payload_json=encoded,
+                payload=payload,
             )
         )
-    body = msgspec.json.encode(
-        (envelope.protocol_version, envelope.message_id, tuple(frozen))
-    )
-    if len(body) > limits.max_envelope_bytes:
+    # Canonicalize the wire data once. Preserve invalid numeric values in
+    # the fingerprint so they cannot alias null on a retry.
+    try:
+        raw = (envelope.protocol_version, envelope.message_id, native)
+        size = len(msgspec.json.encode(raw))
+        body = msgspec.msgpack.encode(raw, order="sorted")
+    except (TypeError, ValueError, OverflowError, RecursionError) as error:
+        raise ControlError("invalid_envelope", "Invalid native payload") from error
+    if size > limits.max_envelope_bytes:
         raise ControlError("capacity", "Native envelope byte limit exceeded")
     return NativeBatch(
         message_id=envelope.message_id,
         protocol_version=envelope.protocol_version,
         actions=tuple(frozen),
         fingerprint=hashlib.sha256(body).digest(),
+        encoded_size=size,
     ), tuple(unhandled)
 
 
