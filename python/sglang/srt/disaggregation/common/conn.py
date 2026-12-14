@@ -77,6 +77,19 @@ ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
 
 
+def room_fits_rust_codec(room: int) -> bool:
+    # Python room IDs can exceed the signed 64-bit range of the Rust codecs.
+    return -(1 << 63) <= room < (1 << 63)
+
+
+def room_frame_exceeds_rust_range(frame: bytes) -> bool:
+    try:
+        return not room_fits_rust_codec(int(frame))
+    except ValueError:
+        # Leave malformed frames to the selected codec's own validation.
+        return False
+
+
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
 # sockets and can exhaust ephemeral ports under high concurrency). Thread-local
@@ -741,7 +754,7 @@ class CommonKVManager(BaseKVManager):
         status: KVPoll,
         failure_reason: Optional[str],
     ) -> List[bytes]:
-        if rust_wire_codecs is not None:
+        if rust_wire_codecs is not None and room_fits_rust_codec(bootstrap_room):
             return rust_wire_codecs.encode_kv_status(
                 bootstrap_room,
                 int(status),
@@ -765,7 +778,10 @@ class CommonKVManager(BaseKVManager):
         self, msg: List[bytes]
     ) -> Optional[Tuple[int, int, int, Optional[str]]]:
         """Decode a prefill status message, or None when it is not one."""
-        if rust_wire_codecs is not None:
+        room_idx = int(self.kv_status_msg_tag is not None)
+        if rust_wire_codecs is not None and not (
+            len(msg) > room_idx and room_frame_exceeds_rust_range(msg[room_idx])
+        ):
             parsed = rust_wire_codecs.parse_kv_status(msg, self.kv_status_msg_tag)
             if parsed is None:
                 # Tag mismatch is a silent miss; a tag match with a malformed
@@ -837,7 +853,7 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Notify decode that a staging chunk RDMA is complete (every chunk;
         scatter is arrival-driven)."""
-        if rust_wire_codecs is not None:
+        if rust_wire_codecs is not None and room_fits_rust_codec(room):
             parts = rust_wire_codecs.build_chunk_ready(
                 room,
                 chunk_idx,
@@ -863,7 +879,9 @@ class CommonKVManager(BaseKVManager):
     def handle_chunk_ready(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != b"CHUNK_READY":
             return False
-        if rust_wire_codecs is not None:
+        if rust_wire_codecs is not None and not (
+            len(msg) > 1 and room_frame_exceeds_rust_range(msg[1])
+        ):
             parsed = rust_wire_codecs.parse_chunk_ready(msg)
             if parsed is None:
                 logger.warning("Dropping malformed CHUNK_READY message")

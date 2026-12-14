@@ -620,6 +620,69 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertNotIn(room, mgr._staging_outstanding)
 
 
+class TestNixlRoomIdWireCompatibility(CustomTestCase):
+    def test_room_ids_outside_rust_range_round_trip(self):
+        """Rust-enabled workers can exchange large room IDs with Python peers."""
+        mgr = object.__new__(NixlKVManager)
+        mgr.local_ip = "127.0.0.1"
+        mgr.rank_port = 1234
+        mgr.agent = SimpleNamespace(name="decode_agent")
+        mgr._prefill_unique_rank = lambda: 0
+        mgr._send_multipart_locked = MagicMock()
+        mgr._staging_handler = MagicMock()
+        # Simulate a loaded extension and fail if any of its codecs are called.
+        rust_codecs = object()
+
+        for room in (2**63, -(2**63) - 1):
+            mgr.request_status = {room: KVPoll.WaitingForInput}
+            with (
+                self.subTest(room=room),
+                patch(
+                    "sglang.srt.disaggregation.nixl.conn.rust_wire_codecs", rust_codecs
+                ),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.rust_wire_codecs",
+                    rust_codecs,
+                ),
+            ):
+                metadata = mgr.build_receiver_metadata_message(
+                    bootstrap_room=room,
+                    required_dst_info_num=1,
+                    kv_indices=np.array([4], dtype=np.int32),
+                    aux_index=2,
+                    state_indices=None,
+                    decode_prefix_len=None,
+                    is_dummy=False,
+                )
+                self.assertEqual(metadata[1], str(room).encode("ascii"))
+                self.assertEqual(TransferInfo.from_zmq(metadata[1:]).room, room)
+
+                status = mgr._encode_kv_status_message(
+                    bootstrap_room=room,
+                    status=KVPoll.Failed,
+                    failure_reason="transfer failed",
+                )
+                self.assertEqual(
+                    mgr.parse_kv_status_message(status),
+                    (room, KVPoll.Failed, 0, "transfer failed"),
+                )
+
+                mgr.send_chunk_ready(
+                    room=room,
+                    chunk_idx=1,
+                    page_start=2,
+                    num_pages=3,
+                    writer_id="prefill_agent",
+                    targets=[("127.0.0.1", 1234)],
+                )
+                chunk_ready = mgr._send_multipart_locked.call_args.args[1]
+                self.assertTrue(mgr.handle_chunk_ready(chunk_ready))
+                self.assertEqual(
+                    mgr._staging_handler.handle_chunk_arrived.call_args.args,
+                    (room, 1, 2, 3, "prefill_agent"),
+                )
+
+
 class TestNixlDecodeListener(CustomTestCase):
     def test_decode_listener_receives_zmq_chunk_and_success(self):
         mgr = object.__new__(NixlKVManager)

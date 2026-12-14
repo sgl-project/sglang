@@ -26,6 +26,8 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    room_fits_rust_codec,
+    room_frame_exceeds_rust_range,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_WATERMARK_WAIT_S,
@@ -302,7 +304,9 @@ class TransferInfo:
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
-        if rust_wire_codecs is not None:
+        if rust_wire_codecs is not None and not (
+            msg and room_frame_exceeds_rust_range(msg[0])
+        ):
             d = rust_wire_codecs.parse_metadata(msg)
             return cls(
                 room=d["room"],
@@ -3550,7 +3554,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ) -> List[bytes]:
-        if rust_wire_codecs is not None:
+        if rust_wire_codecs is not None and room_fits_rust_codec(bootstrap_room):
             return rust_wire_codecs.build_metadata(
                 bootstrap_room,
                 self.local_ip,
