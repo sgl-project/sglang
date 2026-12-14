@@ -127,10 +127,10 @@ def point_to_point_pyobj(
     tag: int = 0,
 ):
     """Send data from src to dst in group."""
-    from sglang.srt.distributed.parallel_state import P2PWork
+    from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
 
     if async_send:
-        send_func = dist.isend
+        send_func = isend_outside_profiler
     else:
         send_func = dist.send
     if rank == src:
