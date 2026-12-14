@@ -24,10 +24,23 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
+# No CI runner has a gfx1250 GPU: on the mi35x runner this file skips (like the other gfx1250-only tests under
+# test/registered); run it by hand on a gfx1250 host (python test_muse_spark_sp_embed_gather.py).
 register_amd_ci(est_time=180, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
+
+
+def _gfx1250() -> bool:
+    try:
+        from sglang.srt.utils import is_gfx1250_supported
+
+        return bool(is_gfx1250_supported())
+    except Exception:
+        return False
+
+
 pytestmark = pytest.mark.skipif(
-    not is_hip() or "LOCAL_RANK" not in os.environ,
-    reason="run through the eight-GPU torchrun entry point on ROCm",
+    not is_hip() or "LOCAL_RANK" not in os.environ or not _gfx1250(),
+    reason="run through the eight-GPU torchrun entry point on a gfx1250 ROCm host (the fused SP embedding serves gfx1250 only)",
 )
 
 WORLD = 8
@@ -134,6 +147,20 @@ def test_alternating_row_counts(group, embed, fused):
         assert torch.equal(outs[0].view(torch.int16), expected.view(torch.int16))
     finally:
         sp_mod._sp_embed = saved
+
+
+def test_mapping_follows_the_weight(group, embed, fused):
+    """The mapping is bound to the embedding's weight tensor and address: a weight that moves is no longer
+    ``live()`` (and no longer ``maps()`` the embedding) until it is rebuilt."""
+    assert fused.maps(embed) and fused.live()
+    original = embed.weight.data
+    embed.weight.data = original.clone()
+    try:
+        assert not fused.live()
+        assert not fused.maps(embed)
+    finally:
+        embed.weight.data = original
+    assert fused.maps(embed) and fused.live()
 
 
 def test_glue_declines_without_build(group):

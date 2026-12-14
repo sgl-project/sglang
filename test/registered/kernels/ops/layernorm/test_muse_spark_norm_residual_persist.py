@@ -13,6 +13,8 @@ import torch
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
+# No CI runner has a gfx1250 GPU: on the mi35x runner this file skips (like the other gfx1250-only tests under
+# test/registered); run it by hand on a gfx1250 host.
 register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 H = 8192

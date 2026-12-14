@@ -43,7 +43,8 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import is_gfx1250_supported
 
 SP_MIN_TOKENS = 2048
 # Pipelined Ulysses row chunks, measured on MI355X per layer (check_ulysses_pipeline.py): shards from
@@ -120,22 +121,47 @@ def sp_shard(stream: torch.Tensor, sp: SPShape) -> torch.Tensor:
 # this rank's token shard straight from the owning ranks' peer-mapped vocab shards, one HIP kernel, instead of the
 # local-shard lookup of every token + the [padded, H] reduce-scatter; bitwise the reduce-scatter's rows.
 _sp_embed = None
+_sp_embed_refused_logged = False
 
 
 def build_fused_sp_embed(embed) -> None:
     """Collective over the TP group (every rank, after the weights load): map every rank's vocab shard.
 
+    gfx1250 only (where the gather kernel and the peer mapping were validated), and not under the memory saver
+    (release / resume swap the pages behind the weights' addresses, which neither the mapping nor ``live()`` can
+    see); elsewhere SP prefills keep the lookup + reduce-scatter. Called after every weight load, the same number
+    of times on every rank (it is a collective): a mapping of another embedding, or of a weight tensor a reload
+    replaced or moved, is closed and rebuilt; the ranks agree on that over the CPU group first, so every rank
+    issues the same collectives.
+
     Fails loudly but softly: a refused gate (non-uniform / quantized / non-bf16 shards, added vocab, an allocation
     hipIpc cannot export) is logged as an error on every rank and SP prefills keep the lookup + reduce-scatter.
     """
-    global _sp_embed
-    if not (_FUSED_SP_EMBED and _PREFILL_SP) or _sp_embed is not None:
+    global _sp_embed, _sp_embed_refused_logged
+    if not (_FUSED_SP_EMBED and _PREFILL_SP and is_gfx1250_supported()):
+        return
+    if get_exec().features.enable_memory_saver:
+        if not _sp_embed_refused_logged:
+            _sp_embed_refused_logged = True
+            logger.info(
+                "fused SP embedding is off under --enable-memory-saver (the peer mapping cannot follow "
+                "release / resume); SP prefills keep the vocab-shard lookup + reduce-scatter"
+            )
         return
     group = get_parallel().tp_group
     if group.world_size == 1:
         return
     from sglang.srt.rocm_muse_spark.fused_sp_embed import build
 
+    stale = torch.tensor(
+        [_sp_embed is None or not _sp_embed.maps(embed)], dtype=torch.int32
+    )
+    dist.all_reduce(stale, op=dist.ReduceOp.MAX, group=group.cpu_group)
+    if not stale.item():
+        return
+    if _sp_embed is not None:
+        _sp_embed.close()
+        _sp_embed = None
     try:
         _sp_embed = build(embed, group)
     except RuntimeError as e:
@@ -152,6 +178,14 @@ def sp_embed_shard(input_ids: torch.Tensor, sp: SPShape) -> torch.Tensor | None:
     caller then looks up + reduce-scatters). Padding rows (ids -1) come back zero, as the reduce-scatter's."""
     if _sp_embed is None or sp.verify or not _sp_embed.can_handle(sp.padded):
         return None
+    if not _sp_embed.live():
+        # This rank's embedding weight moved without a weight load rebuilding the mapping: the peers may be
+        # reading freed memory, and a rank-local fallback here would desynchronize the collectives of the
+        # stock path. Fail loudly instead.
+        raise RuntimeError(
+            "fused SP embedding: the embedding weight moved since the peer mapping was built and no "
+            "post_load_weights() rebuilt it"
+        )
     if sp.padded != input_ids.shape[0]:
         input_ids = F.pad(input_ids, (0, sp.padded - input_ids.shape[0]), value=-1)
     return _sp_embed.forward(input_ids)

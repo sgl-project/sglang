@@ -63,7 +63,14 @@ def static_reason(embed, world: int, rank: int) -> str | None:
 
 
 class FusedSpEmbed:
-    """The peer-mapped vocab shards of one TP group and the gather over them."""
+    """The peer-mapped vocab shards of one TP group and the gather over them.
+
+    Bound to the embedding it mapped: ``embed``, its weight tensor (held, so the mapped allocation outlives a
+    weight swap on this rank until the mapping is rebuilt) and the weight's address. ``maps(embed)`` tells the
+    caller when a reload replaced or moved the weight (rebuild, collectively); ``live()`` is the per-forward
+    guard against this rank's weight moving under a mapping no reload hook rebuilt. Both look at this rank
+    only: a peer whose weight was replaced at the same address is caught by the collective ``maps()`` agreement
+    at the next weight load, not here."""
 
     def __init__(self, embed, group):
         w = embed.weight
@@ -71,8 +78,23 @@ class FusedSpEmbed:
         self.rank = group.rank_in_group
         self.partition, self.hidden = w.shape
         self.vocab = embed.org_vocab_size
+        self.embed = embed
+        self.weight = w
+        self.data_ptr = w.data_ptr()
         self.peers = PeerTensors(w, group.cpu_group)
         self._reserve_failed = False
+
+    def maps(self, embed) -> bool:
+        """Whether this mapping is of ``embed``'s current weight (same module, same tensor, same address)."""
+        return (
+            embed is self.embed
+            and embed.weight is self.weight
+            and embed.weight.data_ptr() == self.data_ptr
+        )
+
+    def live(self) -> bool:
+        """Whether the mapped embedding still reads this rank's weight at the mapped address."""
+        return self.embed.weight.data_ptr() == self.data_ptr
 
     def can_handle(self, padded: int) -> bool:
         return padded > 0 and padded % self.world == 0
