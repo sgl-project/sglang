@@ -4737,7 +4737,11 @@ def test_dfly_verify_sanitizes_nan_before_greedy_acceptance(single_rank, monkeyp
         return output
 
     monkeypatch.setattr(_AgreeingLogitsProcessor, "forward", with_nan)
-    with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
+    with (
+        envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
+        envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.override(False),
+        envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False),
+    ):
         first = _dfly_decode_steps(
             monkeypatch, target=target, draft=draft, physical=False
         )[0]
