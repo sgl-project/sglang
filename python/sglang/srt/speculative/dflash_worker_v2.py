@@ -702,6 +702,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH drafts with KDA layers do not support "
                 "--speculative-draft-window-size yet."
             )
+        if (
+            kda_layers
+            and not get_memory().disable_radix_cache
+            and get_exec().mamba.mamba_radix_cache_strategy == "no_buffer"
+        ):
+            raise ValueError(
+                "DFLASH drafts with KDA layers do not support "
+                "--mamba-radix-cache-strategy no_buffer yet: its prefix "
+                "checkpoints copy only the target's state. Use extra_buffer "
+                "or --disable-radix-cache."
+            )
         self._draft_full_attention_layers = [
             layer for layer in self.draft_model.layers if layer not in kda_layers
         ]
