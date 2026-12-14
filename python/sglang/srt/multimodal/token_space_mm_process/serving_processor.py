@@ -29,6 +29,7 @@ from sglang.srt.multimodal.token_space_mm_process.processor import (
 from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
+from sglang.srt.multimodal.tokenizer_gpu_placement import resolve_video_worker_device
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm
 from sglang.srt.utils import is_cuda, is_cuda_alike
@@ -136,7 +137,11 @@ class TokenSpaceSGLangProcessor:
             _processor,
             processor_config=processor_config,
             # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
-            worker_thread_device=server_args.base_gpu_id if is_cuda_alike() else None,
+            worker_thread_device=(
+                resolve_video_worker_device(server_args.base_gpu_id)
+                if is_cuda_alike()
+                else None
+            ),
         )
         # The tokenizer manager sets pad values through it.
         self.hash_executor = MultimodalHashExecutor()
