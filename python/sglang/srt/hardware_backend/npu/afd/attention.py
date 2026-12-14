@@ -42,7 +42,9 @@ class RemoteExperts(torch.nn.Module):
         self.routing_method_type = routing_method_type
         self.cfg = cfg
         self.shape = Shape.from_model(moe.config, cfg)
-        self.rank = cfg.source_rank(p.tp_rank, p.tp_size)
+        self.rank = cfg.source_rank(
+            p.tp_rank, p.tp_size, p.dp_rank if p.dp_size > 1 else 0, p.dp_size
+        )
         self.layer = moe.layer_id - self.shape.dense
         if moe.is_nextn:
             if not 0 <= self.layer < cfg.draft_layers:

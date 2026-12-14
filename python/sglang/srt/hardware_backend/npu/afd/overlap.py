@@ -96,7 +96,7 @@ def prepare_local_batch(batch):
     logger.debug("AFD overlap %s: %d + %d tokens", batch.forward_mode, cut, n - cut)
 
 
-def afd_strategy(layer):
+def afd_strategy(layer, *, v4=True):
     from sglang.srt.models.deepseek_v2 import _scale_routed_and_add_shared
 
     moe = layer.mlp
@@ -120,16 +120,29 @@ def afd_strategy(layer):
     # A0 attention, A0 dispatch, A1 attention, A0 combine, A1 dispatch,
     # next layer A0 attention, A1 combine. The last yield keeps layer
     # boundaries distinct when composing strategies. One send in flight.
-    return OperationsStrategy(
-        operations=[
+    if v4:
+        attention = [
             layer.op_mhc_prepare_attn,
             layer.self_attn.op_attn,
             layer.op_mhc_post_attn_pre_mlp,
+        ]
+        finish = layer.op_mhc_postprocess
+    else:
+        attention = [
+            layer.op_comm_prepare_attn,
+            layer.self_attn.op_prepare,
+            layer.self_attn.op_core,
+            layer.op_comm_prepare_mlp,
+        ]
+        finish = layer.op_comm_postprocess_layer
+    return OperationsStrategy(
+        operations=[
+            *attention,
             YieldOperation(),
             op_afd_dispatch,
             YieldOperation(),
             op_afd_combine,
-            layer.op_mhc_postprocess,
+            finish,
             YieldOperation(),
         ],
         tbo_delta_stages=1,

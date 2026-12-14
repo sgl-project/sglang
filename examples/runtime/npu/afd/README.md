@@ -87,6 +87,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | Variable | Default | Use |
 | --- | --- | --- |
 | `AFD_FFN` | 8 | Number of FFN ranks. Must divide the routed expert count. |
+| `AFD_REPLICAS` | 1 | Independent mixed-mode data-parallel replicas, each using `AFD_TP` devices. Keep `AFD_DP=1`. |
 | `AFD_TP` | 1 | Mixed attention TP. In P/D use `AFD_PREFILL_TP` and `AFD_DECODE_TP` instead. |
 | `AFD_DP` | 1 | Number of attention DP ranks within that group. For P/D use `AFD_PREFILL_DP` and `AFD_DECODE_DP`. |
 | `AFD_CAM_ADDR` | 127.0.0.1:29454 | TCPStore on source rank 0. Keep it separate from `AFD_MASTER_PORT` (29453) for torchrun. |
@@ -100,13 +101,16 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered execution. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. Prefill stays eager. |
-| `AFD_DBO` | 0 | Two-batch overlap on eager TP1 attention without speculation. |
+| `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. Use eager V4 attention. BF16 V2 also supports decode graphs. |
 
 With overlap enabled, SGLang partitions the attention batch and splits the
 full, SWA, C4 and C128 slot lists. Each layer sends one microbatch's routed
 work before starting the other microbatch's attention. Only one CAM
 transaction is outstanding per source. Single-token batches and splits
-inside a request at a non-C128 boundary stay unsplit.
+inside a request at a non-C128 boundary stay unsplit. For V4 P/D one
+can set `AFD_DBO=1` on prefill alone and use `AFD_DECODE_GRAPH=1`
+on decode. Set role-specific options in their respective shells. DBO
+can increase latency substantially on small decode batches.
 
 The fused activation requires Triton-Ascend (tested with
 `3.6.0+dev20261105160244`). It reads the current expert counts on device
@@ -131,16 +135,21 @@ INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
 ### Synchronous CAMP2P
 
 For the mixed example, set `AFD_TRANSPORT=camp2p AFD_FFN_GRAPH=0` in
-both shells and keep attention eager. Use a single TP1 attention worker
-with a fixed FFN pool. For V4, A2E carries BF16
+both shells. Use one or more independent TP1 attention workers
+with a fixed, eager FFN pool. For V4, A2E carries BF16
 hidden states, expert IDs and FP32 weights to FFN shard 0. In this
 two-rank channel the FFN endpoint has native rank 0 and attention rank 1.
 Shard 0 broadcasts those tensors on a separate FFN group. Each shard
 quantizes and groups its local routes, computes the two projections and
 applies the local weights. The sum across shards returns through E2A.
-Layer IDs and row counts travel over the control store. This implementation
-does not handle synchronous P/D sharing, multi-source batching or MXFP8
-transport. Use the default async transport for P/D and graphs.
+Each source gets a dedicated two-rank channel to shard 0. This shard
+orders the requests from the control store and forwards the same source,
+layer and row counts to every other shard before each collective. A source
+can stay idle. The service processes one transaction at a time. With
+`AFD_DECODE_GRAPH=1`, SGLang records the host-side headers during NPU graph
+capture and sends them as one ordered sequence before each replay. A graph
+occupies the FFN until all its transactions complete. Do not use collectives
+across attention sources inside these graphs. MXFP8 is unsupported.
 
 For DeepSeek-Coder-V2-Lite-Instruct BF16, set these variables in both
 shells. The launcher selects grouped CAMP2P and disables FFN graphs.
@@ -162,7 +171,19 @@ To check routing and the first two MoE layers on a single free device,
 run `python test/manual/npu/afd/test_bf16.py --model-path "$MODEL_PATH"`.
 V2 needs a sharded BF16 safetensors checkpoint, one MoE per layer after
 the dense prefix, greedy softmax routing, SiLU and a routed scale of 1.
-Speculation and two-batch overlap are disabled for V2.
+Speculation is disabled for V2. For two independent attention replicas
+and two FFN shards set `AFD_REPLICAS=2` in both shells, then expose two
+devices to the attention process and two other devices to FFN. Source
+rank is `offset + replica * tp_size + tp_rank`. Attention DP partitions
+within one TP group already have separate TP ranks and are counted once.
+
+To run V2 with two microbatches and decode graphs, set `AFD_DBO=1`
+and `AFD_DECODE_GRAPH=1` in the attention shell. The dense prefix uses
+the full batch. Each MoE layer runs the two children with separate KV
+lengths. Replay updates the full lengths for each dense attention op
+and the two halves of the padded lengths for every sparse layer. This
+assumes one update per MLA attention op. A single request stays eager.
+Use the Ascend attention backend shown in the launcher.
 
 ### Multiple hosts
 
@@ -175,6 +196,30 @@ HTTP and local SDMA for P/D. Separate P/D hosts require reachable
 `AFD_SERVER_HOST`, MemFabric settings and a routable bootstrap host on a
 trusted network. This launcher does not configure the fabric or qualify
 multi-host traffic.
+
+For example, split eight FFN ranks evenly across P and D hosts. On both
+hosts set `P_HOST` and `D_HOST` to the same two reachable addresses. Set
+`HCCL_IF_IP` and `GLOO_SOCKET_IFNAME` to the local address and interface.
+Use the same model and operator build on both. The commands below assume
+a working device RDMA fabric and MemFabric support for `device_rdma`.
+They describe the launch layout and have not been validated across hosts.
+
+```bash
+# Every role, with each host's copy of the checkpoint
+export AFD_FFN=8 AFD_FFN_NODES=2 AFD_MASTER_ADDR="$P_HOST"
+export AFD_CAM_ADDR="${P_HOST}:29454" AFD_SERVER_HOST="$HCCL_IF_IP"
+export ASCEND_MF_STORE_URL="tcp://${P_HOST}:32626"
+export ASCEND_MF_TRANSFER_PROTOCOL=device_rdma
+# P host, two shells
+AFD_NODE_RANK=0 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4 bash examples/runtime/npu/afd/launch.sh f-pd
+ASCEND_RT_VISIBLE_DEVICES=0 bash examples/runtime/npu/afd/launch.sh prefill
+# D host, two shells
+AFD_NODE_RANK=1 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4 bash examples/runtime/npu/afd/launch.sh f-pd
+ASCEND_RT_VISIBLE_DEVICES=0 bash examples/runtime/npu/afd/launch.sh decode
+# Client
+python test/manual/npu/afd/check_generation.py --prefill "http://${P_HOST}:32621" \
+  --url "http://${D_HOST}:32622" --bootstrap-host "$P_HOST" --bootstrap-port 32625
+```
 
 ### FFN management
 

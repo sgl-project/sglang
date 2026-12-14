@@ -39,12 +39,9 @@ class AFDConfig:
         if self.transport not in ("async", "camp2p"):
             raise ValueError("transport must be async or camp2p")
         if self.transport == "camp2p" and (
-            self.attention != 1
-            or self.graph
-            or self.elastic_dir
-            or self.executor == "mega"
+            self.graph or self.elastic_dir or self.executor == "mega"
         ):
-            raise ValueError("CAMP2P requires one source and a static eager FFN")
+            raise ValueError("CAMP2P requires a static eager FFN")
         if self.expert_quant not in ("w8a8", "w4a8", "bf16"):
             raise ValueError("expert_quant must be w8a8, w4a8 or bf16")
         if self.expert_quant == "bf16" and (
@@ -114,10 +111,14 @@ class AFDConfig:
             [asdict(replace(self, offset=0)), asdict(shape)], sort_keys=True
         )
 
-    def source_rank(self, tp_rank, tp_size):
-        if not 0 <= tp_rank < tp_size or self.offset + tp_size > self.attention:
-            raise ValueError("SGLang TP ranks exceed the reserved AFD source slots")
-        return self.offset + tp_rank
+    def source_rank(self, tp_rank, tp_size, replica=0, replicas=1):
+        if (
+            not 0 <= tp_rank < tp_size
+            or not 0 <= replica < replicas
+            or self.offset + replicas * tp_size > self.attention
+        ):
+            raise ValueError("SGLang ranks exceed the reserved AFD source slots")
+        return self.offset + replica * tp_size + tp_rank
 
 
 @dataclass(frozen=True)
@@ -187,10 +188,8 @@ def validate_attention(args, model):
     bf16 = cfg.expert_quant == "bf16"
     if args.device != "npu" or args.quantization != (None if bf16 else "modelslim"):
         raise ValueError("AFD needs NPU with unquantized BF16 V2 or ModelSlim V4")
-    if bf16 and (
-        args.enable_two_batch_overlap or args.speculative_algorithm is not None
-    ):
-        raise ValueError("V2 CAMP2P requires non-speculative attention without overlap")
+    if bf16 and args.speculative_algorithm is not None:
+        raise ValueError("V2 CAMP2P requires non-speculative attention")
     shape = Shape.from_model(model, cfg)
     if (
         (not bf16 and shape.limit <= 0)
@@ -208,17 +207,27 @@ def validate_attention(args, model):
         or getattr(args, "dcp_size", 1) != 1
     ):
         raise ValueError("AFD uses static expert placement with PP=CP=DCP=1")
-    if (
-        cfg.elastic_dir or cfg.executor == "mega" or cfg.transport == "camp2p"
-    ) and not (args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph):
-        raise ValueError("Online resize, CAMP2P and Mega require eager attention")
+    if (cfg.elastic_dir or cfg.executor == "mega") and not (
+        args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
+    ):
+        raise ValueError("Online resize and Mega require eager attention")
+    if cfg.transport == "camp2p" and (
+        args.tp_size != 1 or not args.disable_prefill_cuda_graph
+    ):
+        # A graph is served atomically. A collective across two such graphs
+        # would wait for another A source that cannot enter the FFN yet.
+        raise ValueError("CAMP2P requires independent TP1 sources and eager prefill")
     if getattr(args, "enable_two_batch_overlap", False) and (
         args.tp_size != 1
         or args.speculative_algorithm is not None
-        or not args.disable_decode_cuda_graph
+        or (not args.disable_decode_cuda_graph and not bf16)
         or not args.disable_prefill_cuda_graph
+        or (bf16 and shape.dense < 1)
     ):
         raise ValueError(
-            "AFD two-batch overlap needs eager TP1 attention without speculation"
+            "AFD two-batch overlap needs TP1 without speculation and eager "
+            "prefill, plus eager V4 decode or a V2 dense prefix"
         )
-    cfg.source_rank(args.tp_size - 1, args.tp_size)
+    cfg.source_rank(
+        args.tp_size - 1, args.tp_size, replicas=getattr(args, "dp_size", 1)
+    )

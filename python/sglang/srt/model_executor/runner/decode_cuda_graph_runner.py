@@ -129,7 +129,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_flags,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -991,7 +997,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         is_tbo_supported = (
-            forward_batch.can_run_tbo if self.enable_two_batch_overlap else True
+            not self.enable_two_batch_overlap
+            or forward_batch.can_run_tbo
+            # TP1 AFD splits locally, without a DP scheduler all-gather.
+            or (
+                get_disagg().afd_config is not None
+                and forward_batch.forward_mode.is_decode()
+                and forward_batch.batch_size >= 2
+            )
         )
 
         is_ngram_supported = (

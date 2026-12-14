@@ -5,8 +5,6 @@ endpoint owns expert shard zero. On the separate FFN group the endpoint
 broadcasts the activation and routing, then reduces partial expert sums.
 """
 
-import struct
-
 import torch
 import torch.distributed as dist
 
@@ -17,23 +15,43 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 
 from .cam import CAM
+from .packets import Packets
 
 
 class SyncCAM(CAM):
     def _connect(self, store, port, timeout):
-        self.pg = self.ep = None
-        self.shard = self.rank - 1
+        self.ep = None
+        self.pairs = {}
+        self.groups = []
+        sources = self.cfg.attention
+        self.shard = self.rank - sources
+        self.packets = Packets(self.store, self.rank, sources, self.cfg.ffn)
         self.route_on_ffn = self.cfg.expert_quant == "bf16"
-        if self.rank <= 1:
-            wire = 1 - self.rank
-            self.pg = self._group(
-                dist.PrefixStore("pair", store), 2, wire, f"sglang_a2e_{port}", timeout
+        for source in range(sources):
+            if self.rank not in (source, sources):
+                continue
+            wire = int(self.rank == source)
+            group = self._group(
+                dist.PrefixStore(f"pair/{source}", store),
+                2,
+                wire,
+                f"sglang_a2e_{port}_{source}",
+                timeout,
             )
-            name = self.pg._get_backend(torch.device("npu")).get_hccl_comm_name(
+            self.groups.append(group)
+            name = group._get_backend(torch.device("npu")).get_hccl_comm_name(
                 wire, init_comm=True
             )
-            self.pair = (self.shape.hidden, self.shape.topk, 1, 1, wire, name, 8)
-        if self.rank and self.cfg.ffn > 1:
+            self.pairs[source] = (
+                self.shape.hidden,
+                self.shape.topk,
+                1,
+                1,
+                wire,
+                name,
+                8,
+            )
+        if self.shard >= 0 and self.cfg.ffn > 1:
             self.ep = self._group(
                 dist.PrefixStore("ep", store),
                 self.cfg.ffn,
@@ -43,8 +61,9 @@ class SyncCAM(CAM):
             )
 
     def _warmup(self):
-        if self.rank:
-            self.transaction(None)
+        if self.shard >= 0:
+            for _ in range(self.cfg.attention):
+                self.transaction(None)
         else:
             x = self.anchor.new_ones((1, self.shape.hidden))
             ids = torch.arange(self.shape.topk, device=x.device, dtype=torch.int32)[
@@ -72,28 +91,23 @@ class SyncCAM(CAM):
                 raise ValueError("BF16 CAMP2P computes routing on FFN")
         elif ids.shape != weights.shape or ids.shape != (len(x), self.shape.topk):
             raise ValueError("Invalid CAMP2P routing")
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("CAMP2P requires eager attention")
-        # BF16 A2E carries the external routes but no layer ID or shape.
-        header = struct.pack("!II", len(x), layer)
-        for i in range(self.cfg.ffn):
-            self.store.queue_push(f"packet/{i}", header)
+        self.packets.send(len(x), layer, torch.npu.is_current_stream_capturing())
         x = x.contiguous()
         result = self.ops.a2e(
-            x, ids, weights, len(x), *self.pair, int(not self.route_on_ffn)
+            x, ids, weights, len(x), *self.pairs[self.rank], int(not self.route_on_ffn)
         )
         return x, result[3]
 
     def combine(self, pending):
         x, sizes = pending
-        return self.ops.e2a(x, sizes, len(x), *self.pair)
+        return self.ops.e2a(x, sizes, len(x), *self.pairs[self.rank])
 
     def transaction(self, executor):
-        packet = self.store.queue_pop(f"packet/{self.shard}")
-        n, layer = struct.unpack("!II", packet)
+        source, n, layer = self.packets.receive()
         shape = self.shape
         if (
-            not 0 < n <= self.cfg.max_tokens
+            source >= self.cfg.attention
+            or not 0 < n <= self.cfg.max_tokens
             or layer >= shape.layers + self.cfg.draft_layers
         ):
             raise ValueError("Invalid CAMP2P header")
@@ -103,7 +117,7 @@ class SyncCAM(CAM):
                 self.anchor.new_empty((0,), dtype=torch.int32),
                 self.anchor.new_empty((0,), dtype=torch.float32),
                 n,
-                *self.pair,
+                *self.pairs[source],
                 int(not self.route_on_ffn),
             )
         else:
@@ -113,7 +127,7 @@ class SyncCAM(CAM):
         if self.ep is not None:
             for tensor in (x,) if self.route_on_ffn else (x, ids, weights):
                 self.ep.broadcast(tensor, 0).wait()
-        info = torch.tensor([n, 0, layer], device=x.device, dtype=torch.int64)
+        info = torch.tensor([n, source, layer], device=x.device, dtype=torch.int64)
         if executor is None:
             # The first packet establishes all windows before real requests.
             if not self.route_on_ffn:
@@ -149,12 +163,12 @@ class SyncCAM(CAM):
             if self.ep is not None:
                 self.ep.allreduce(out).wait()
         if self.shard == 0:
-            self.ops.e2a(out, sizes, n, *self.pair)
+            self.ops.e2a(out, sizes, n, *self.pairs[source])
         return info
 
     def close(self):
         torch.npu.synchronize()
         self.fence("done")
-        for group in (self.ep, self.pg):
+        for group in (self.ep, *self.groups):
             if group is not None:
                 dist.destroy_process_group(group)

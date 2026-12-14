@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from collections import defaultdict, deque
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from sglang.srt.hardware_backend.npu.afd.config import (
     Shape,
     validate_attention,
 )
+from sglang.srt.hardware_backend.npu.afd.packets import Packets, record_packets
 
 
 class TestAFD(unittest.TestCase):
@@ -100,14 +102,54 @@ class TestAFD(unittest.TestCase):
 
     def test_camp2p(self):
         sync = replace(self.cfg, attention=1, transport="camp2p", executor="layered")
+        pool = replace(sync, attention=4, offset=2)
+        self.assertEqual(pool.source_rank(0, 1, 1, 2), 3)
+        for replica, total in ((2, 2), (0, 3), (-1, 2)):
+            with self.assertRaises(ValueError):
+                pool.source_rank(0, 1, replica, total)
         for options in (
-            {"attention": 2},
             {"graph": True},
             {"executor": "mega", "expert_quant": "w4a8"},
             {"elastic_dir": "/tmp/ctrl", "model_id": "test"},
         ):
             with self.assertRaisesRegex(ValueError, "CAMP2P"):
                 replace(sync, **options)
+
+    def test_camp2p_queue(self):
+        # The store is shared but a separate channel runs in each process.
+        queues = defaultdict(deque)
+        store = SimpleNamespace(
+            queue_push=lambda key, data: queues[key].append(data),
+            queue_pop=lambda key: queues[key].popleft(),
+        )
+        a, b, f, g = [Packets(store, rank, 2, 2) for rank in range(4)]
+        with record_packets() as replay:
+            b.send(8, 0, True)
+            b.send(8, 1, True)
+        self.assertFalse(queues)
+        with self.assertRaises(RuntimeError):
+            b.send(1, 1, True)
+        a.send(3, 2, False)
+        replay.submit()
+        a.send(1, 3, False)
+        replay.submit()
+        pair = [(1, 8, 0), (1, 8, 1)]
+        expected = [(0, 3, 2), *pair, (0, 1, 3), *pair]
+        for worker in (f, g):
+            self.assertEqual([worker.receive() for _ in expected], expected)
+        self.assertFalse(any(queues.values()))
+
+    def test_v2_tbo_replay(self):
+        from sglang.srt.hardware_backend.npu.afd.packets import v2_tbo_lengths
+
+        model = SimpleNamespace(first_k_dense_replace=1, num_hidden_layers=3)
+        data = v2_tbo_lengths([22, 38, 11, 0], "len", model)
+        self.assertEqual(
+            [d["len"] for d in data],
+            [[22, 38, 11, 0], [22, 38], [11, 0], [22, 38], [11, 0]],
+        )
+        with self.assertRaises(ValueError):
+            v2_tbo_lengths([3], "len", model)
 
     def test_bf16_greedy_router(self):
         cfg = replace(self.cfg, transport="camp2p", attention=1, expert_quant="bf16")
@@ -186,6 +228,20 @@ class TestAFD(unittest.TestCase):
             "speculative_algorithm": None,
         }
         validate_attention(SimpleNamespace(**args), self.model)
+        graph = args | {
+            "afd_config": json.dumps(asdict(replace(self.cfg, transport="camp2p"))),
+            "enable_two_batch_overlap": False,
+            "disable_decode_cuda_graph": False,
+            "dp_size": 2,
+        }
+        validate_attention(SimpleNamespace(**graph), self.model)
+        for bad in (
+            {"tp_size": 2},
+            {"disable_prefill_cuda_graph": False},
+            {"dp_size": 9},
+        ):
+            with self.assertRaises(ValueError):
+                validate_attention(SimpleNamespace(**(graph | bad)), self.model)
         for bad in (
             {"tp_size": 2},
             {"speculative_algorithm": "DSPARK"},

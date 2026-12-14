@@ -161,7 +161,9 @@ class TboAttnBackend(AttentionBackend):
                     )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if getattr(forward_batch, "out_cache_loc_dsv4", None) is not None:
+        from sglang.srt.utils import is_npu
+
+        if is_npu():
             from sglang.srt.runtime_context import get_disagg
 
             if get_disagg().afd_config is not None:

@@ -8,8 +8,9 @@ role=${1:?Use f-mixed, mixed, f-pd, prefill or decode}
 shift
 tp=${AFD_TP:-1}
 dp=${AFD_DP:-1}
+replicas=${AFD_REPLICAS:-1}
 ffn=${AFD_FFN:-8}
-a=$tp
+a=$((tp * replicas))
 offset=0
 args=()
 model_args=(--quantization modelslim --kv-cache-dtype bfloat16 --attention-backend dsv4)
@@ -21,6 +22,10 @@ fi
 case "$role" in
     mixed|f-mixed) port=32616 ;;
     f-pd|prefill|decode)
+        if (( replicas != 1 )); then
+            echo "Use AFD_REPLICAS only in mixed mode" >&2
+            exit 2
+        fi
         ptp=${AFD_PREFILL_TP:-1}
         dtp=${AFD_DECODE_TP:-1}
         a=$((ptp + dtp))
@@ -90,6 +95,13 @@ if [[ $role == f-* ]]; then
         --node-rank="${AFD_NODE_RANK:-0}" --nproc-per-node=$((ffn / nodes)) \
         -m sglang.srt.hardware_backend.npu.afd.serve \
         --config "$cfg" --model-path "$MODEL_PATH" "$@"
+fi
+if (( replicas < 1 || (replicas > 1 && dp != 1) )); then
+    echo "Replicas require AFD_DP=1 and a positive AFD_REPLICAS" >&2
+    exit 2
+fi
+if (( replicas > 1 )); then
+    args+=(--dp-size "$replicas")
 fi
 if (( dp < 1 || tp % dp )); then
     echo "The attention group size must be a positive multiple of DP" >&2
