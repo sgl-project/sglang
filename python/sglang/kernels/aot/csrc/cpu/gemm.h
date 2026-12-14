@@ -359,7 +359,9 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K);
+    int64_t K,
+    bool has_limit,
+    float limit);
 
 // tinygemm interface
 template <typename scalar_t>

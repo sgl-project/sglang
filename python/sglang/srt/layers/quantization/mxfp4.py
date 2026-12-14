@@ -1880,7 +1880,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     getattr(layer, "w13_weight_bias", None),
                     getattr(layer, "w2_weight_bias", None),
                     layer.moe_runner_config.gemm1_alpha,
-                    layer.moe_runner_config.gemm1_clamp_limit,
+                    (
+                        layer.moe_runner_config.gemm1_clamp_limit
+                        if layer.moe_runner_config.gemm1_clamp_limit is not None
+                        else layer.moe_runner_config.swiglu_limit
+                    ),
                     True,  # is_vnni
                     layer.moe_runner_config.activation,  # activation
                 )

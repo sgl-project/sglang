@@ -570,7 +570,9 @@ void shared_expert_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K) {
+    int64_t K,
+    bool has_limit,
+    float limit) {
   // handle 2 tiles per block
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
@@ -634,8 +636,40 @@ void shared_expert_kernel_impl(
             /* C     */ C1);
 
         // 1.d silu and mul
+        if (has_limit) {
+          for (int64_t m = 0; m < m_size; ++m) {
+            silu_and_mul_clamp_stub(
+                ic1 + (mb * BLOCK_M + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N, limit);
+          }
+        } else {
+          for (int64_t m = 0; m < m_size; ++m) {
+            silu_and_mul_stub(ic1 + (mb * BLOCK_M + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
+          }
+        }
+      } else if (has_limit) {
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B     */ B0,
+            /* C     */ C0,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ BLOCK_N);
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B     */ B1,
+            /* C     */ C1,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ BLOCK_N);
         for (int64_t m = 0; m < m_size; ++m) {
-          silu_and_mul_stub(ic1 + (mb * BLOCK_M + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
+          silu_and_mul_clamp_stub(
+              ic1 + (mb * BLOCK_M + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N, limit);
         }
       } else {
         // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
@@ -1162,7 +1196,12 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni) {
+    bool is_vnni,
+    const std::optional<double>& limit) {
+  TORCH_CHECK(!(use_int8_w8a8 && limit.has_value()), "shared_expert_cpu: INT8_W8A8 does not support clamp limit");
+  const bool has_limit = limit.has_value();
+  const float limit_val = has_limit ? static_cast<float>(limit.value()) : 0.0f;
+
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
 
@@ -1283,7 +1322,9 @@ at::Tensor shared_expert_cpu(
           routed_scaling_factor_value,
           M,
           N,
-          K);
+          K,
+          has_limit,
+          limit_val);
     } else {
       shared_expert_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
@@ -1296,7 +1337,9 @@ at::Tensor shared_expert_cpu(
           routed_scaling_factor_value,
           M,
           N,
-          K);
+          K,
+          has_limit,
+          limit_val);
     }
   });
   return out_hidden_states;
