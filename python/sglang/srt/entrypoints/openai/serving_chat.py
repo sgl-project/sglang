@@ -4140,22 +4140,16 @@ class OpenAIServingChat(OpenAIServingBase):
         Some reasoning parsers rely on special-token delimiters that would be
         removed during detokenization when ``skip_special_tokens=True``.
         """
-        if self.reasoning_parser == "apertus2509":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "xing4_0":
-            request.skip_special_tokens = False
-
+        parser = self.reasoning_parser
         if (
-            self.reasoning_parser == "mistral" or self._uses_mistral_common_tokenizer
-        ) and request.reasoning_effort not in (None, "none"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "inkling":
-            request.skip_special_tokens = False
-        elif self.reasoning_parser in ("muse", "qwen4"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
+            parser in ("apertus2509", "kimi_k3", "xing4_0", "inkling", "muse", "qwen4")
+            or self.chat_encoding_spec == "kimi_k3"
+            or (
+                (parser == "mistral" or self._uses_mistral_common_tokenizer)
+                and request.reasoning_effort not in (None, "none")
+            )
+            or (parser == "gigachat4" and request.separate_reasoning)
+        ):
             request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
