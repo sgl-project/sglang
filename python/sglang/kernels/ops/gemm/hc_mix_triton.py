@@ -7,19 +7,11 @@ import triton.language as tl
 
 
 @triton.jit
-def _sigmoid_mul_kernel(
-    values,
-    gate,
-    out,
-    scale,
-    numel,
-    BLOCK: tl.constexpr,
-):
+def _scaled_silu_kernel(values, scale, numel, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < numel
     value = tl.load(values + offsets, mask=mask, other=0.0).to(tl.float32) * scale
-    gate_value = tl.load(gate + offsets, mask=mask, other=0.0).to(tl.float32) * scale
-    tl.store(out + offsets, value * tl.sigmoid(gate_value), mask=mask)
+    tl.store(values + offsets, value * tl.sigmoid(value), mask=mask)
 
 
 @triton.jit
@@ -29,7 +21,6 @@ def _mix_kernel(
     out,
     HC: tl.constexpr,
     HS: tl.constexpr,
-    HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     heads = tl.arange(0, HC)
@@ -37,7 +28,7 @@ def _mix_kernel(
     task = tl.program_id(0)
     row = (task // tiles).to(tl.int64)
     cols = (task % tiles) * BLOCK + tl.arange(0, BLOCK)
-    offsets = row * HIDDEN + heads[:, None] * HS + cols[None, :]
+    offsets = (row * HC + heads[:, None]) * HS + cols[None, :]
     mask = cols[None, :] < HS
     values = tl.load(x + offsets, mask=mask, other=0.0).to(tl.float32)
     gates = tl.load(gate + offsets, mask=mask, other=0.0).to(tl.float32)
@@ -55,28 +46,20 @@ def hc_mix_triton(
     rows, hidden = hyper_input_normed.shape
     if hc_count <= 0 or hc_count & (hc_count - 1):
         raise ValueError("the MUSA HC mix kernel requires a power-of-two hc_count")
-    if hidden != hc_count * hidden_size:
-        raise ValueError("hidden dimension must equal hc_count * hidden_size")
+    if hidden != hc_count * hidden_size or not hyper_input_normed.is_contiguous():
+        raise ValueError(
+            "expected contiguous HC mix input with hc_count * hidden_size columns"
+        )
     lowrank = w_down.shape[0]
     if w_down.shape != (lowrank, hidden) or w_up.shape != (hidden, lowrank):
         raise ValueError("HC mix weights have incompatible shapes")
-    out = torch.empty(
-        (rows, hidden_size),
-        dtype=hyper_input_normed.dtype,
-        device=hyper_input_normed.device,
-    )
+    out = hyper_input_normed.new_empty((rows, hidden_size))
     if rows == 0:
         return out
 
     scaled = F.linear(hyper_input_normed, w_down)
-    _sigmoid_mul_kernel[(triton.cdiv(scaled.numel(), 1024),)](
-        scaled,
-        scaled,
-        scaled,
-        1.0 / hc_count,
-        numel=scaled.numel(),
-        BLOCK=1024,
-        num_warps=8,
+    _scaled_silu_kernel[(triton.cdiv(scaled.numel(), 1024),)](
+        scaled, 1.0 / hc_count, scaled.numel(), BLOCK=1024, num_warps=8
     )
     gates = F.linear(scaled, w_up)
     _mix_kernel[(rows * triton.cdiv(hidden_size, 512),)](
@@ -85,7 +68,6 @@ def hc_mix_triton(
         out,
         HC=hc_count,
         HS=hidden_size,
-        HIDDEN=hidden,
         BLOCK=512,
         num_warps=2,
     )

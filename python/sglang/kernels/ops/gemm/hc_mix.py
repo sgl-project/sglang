@@ -169,11 +169,11 @@ def fused_hc_mix_supported(
     is_musa = hyper_input_normed.device.type == "musa"
     # The persistent kernel accumulates the down projection with
     # device-scope atomics, so summation order varies across replays.
-    if _deterministic_inference() and not is_musa:
+    if _deterministic_inference():
         return False
     return (
         not _is_npu
-        and (hyper_input_normed.is_cuda or is_musa)
+        and hyper_input_normed.is_cuda
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype

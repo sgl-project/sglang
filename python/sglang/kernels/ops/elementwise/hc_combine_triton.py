@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 import torch.nn.functional as F
 import triton
@@ -16,7 +14,6 @@ def _combine_kernel(
     out,
     HC: tl.constexpr,
     HS: tl.constexpr,
-    HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     heads = tl.arange(0, HC)
@@ -31,7 +28,7 @@ def _combine_kernel(
         mask=cols < HS,
         other=0.0,
     ).to(tl.float32)
-    offsets = row * HIDDEN + heads[:, None] * HS + cols[None, :]
+    offsets = (row * HC + heads[:, None]) * HS + cols[None, :]
     mask = cols[None, :] < HS
     residual_values = tl.load(residual + offsets, mask=mask, other=0.0).to(tl.float32)
     combined = residual_values + block[None, :] * gates[:, None]
@@ -43,40 +40,34 @@ def hc_combine_triton(
     residual: torch.Tensor,
     normed_residual: torch.Tensor,
     inject_weight: torch.Tensor,
+    out: torch.Tensor,
     hc_count: int,
-    hidden_size: int,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    if block_output.shape[-1] != hidden_size:
-        raise ValueError("block_output.shape[-1] must equal hidden_size")
-    if residual.shape[-1] != hc_count * hidden_size:
-        raise ValueError("residual.shape[-1] must equal hc_count * hidden_size")
-    if normed_residual.shape != residual.shape:
-        raise ValueError("normed_residual must have the same shape as residual")
-    y = block_output.reshape(-1, hidden_size)
-    r = residual.reshape(-1, hc_count * hidden_size)
-    n = normed_residual.reshape(-1, hc_count * hidden_size)
-    if y.shape[0] != r.shape[0]:
-        raise ValueError("block_output and residual must have matching rows")
-    if out is None:
-        combined = torch.empty_like(r)
-    else:
-        if out.shape != residual.shape or out.dtype != residual.dtype:
-            raise ValueError("out must match residual shape and dtype")
-        combined = out.reshape(-1, hc_count * hidden_size)
-    if r.shape[0] == 0:
-        return out if out is not None else combined.reshape(residual.shape)
-
-    gates = F.linear(n, inject_weight)
-    _combine_kernel[(r.shape[0] * triton.cdiv(hidden_size, 512),)](
-        y,
-        r,
+) -> None:
+    rows, hidden_size = block_output.shape
+    if hc_count <= 0 or hc_count & (hc_count - 1):
+        raise ValueError("HC combine requires a power-of-two hc_count")
+    if (
+        residual.shape != (rows, hc_count * hidden_size)
+        or normed_residual.shape != residual.shape
+    ):
+        raise ValueError("incompatible HC combine input shapes")
+    if inject_weight.shape != (hc_count, residual.shape[1]):
+        raise ValueError("incompatible HC combine weight shape")
+    if out.shape != residual.shape or out.dtype != residual.dtype:
+        raise ValueError("out must match residual shape and dtype")
+    for tensor in (block_output, residual, normed_residual, inject_weight, out):
+        if tensor.device != residual.device or not tensor.is_contiguous():
+            raise ValueError("HC combine requires contiguous tensors on one device")
+    if not rows:
+        return
+    gates = F.linear(normed_residual, inject_weight)
+    _combine_kernel[(rows * triton.cdiv(hidden_size, 512),)](
+        block_output,
+        residual,
         gates,
-        combined,
+        out,
         HC=hc_count,
         HS=hidden_size,
-        HIDDEN=hc_count * hidden_size,
         BLOCK=512,
         num_warps=2,
     )
-    return combined.reshape(residual.shape)

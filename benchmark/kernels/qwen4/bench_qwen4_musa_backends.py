@@ -75,47 +75,47 @@ def topk_reference(scores, lengths, topk):
     ).indices.to(torch.int32)
 
 
+def benchmark(name, candidate, reference, *args, rtol=1e-2, atol=5e-3):
+    actual, expected = candidate(*args), reference(*args)
+    if candidate is fast_topk:
+        actual = actual.sort(dim=1).values
+        expected = expected.sort(dim=1).values
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    del actual, expected
+    candidate_ms = repeated(lambda: candidate(*args))
+    reference_ms = repeated(lambda: reference(*args))
+    result = {
+        "operator": name,
+        "rows": args[0].shape[0],
+        "candidate_ms": candidate_ms,
+        "reference_ms": reference_ms,
+        "speedup": reference_ms / candidate_ms,
+    }
+    print(json.dumps(result, separators=(",", ":")))
+
+
 def main() -> None:
     torch.manual_seed(20261130)
-    results = []
-
     rows = 4096
     hidden = 10240
     hc = 4
     hs = 2560
     x = torch.randn((rows, hidden), device="musa", dtype=torch.bfloat16)
     weight = torch.randn((hidden,), device="musa", dtype=torch.bfloat16) * 0.1
-    candidate = lambda: grouped_gemma_rmsnorm(x, weight, 2560)
-    reference = lambda: grouped_reference(x, weight, 2560)
-    torch.testing.assert_close(candidate(), reference(), atol=2e-2, rtol=2e-2)
-    candidate_ms = repeated(candidate)
-    reference_ms = repeated(reference)
-    results.append(
-        {
-            "operator": "grouped_gemma_rmsnorm",
-            "rows": rows,
-            "candidate_ms": candidate_ms,
-            "reference_ms": reference_ms,
-            "speedup": reference_ms / candidate_ms,
-        }
+    benchmark(
+        "grouped_gemma_rmsnorm",
+        grouped_gemma_rmsnorm,
+        grouped_reference,
+        x,
+        weight,
+        hs,
+        rtol=2e-2,
+        atol=2e-2,
     )
 
     down = torch.randn((320, hidden), device="musa", dtype=torch.bfloat16) * 0.02
     up = torch.randn((hidden, 320), device="musa", dtype=torch.bfloat16) * 0.02
-    candidate = lambda: fused_hc_mix(x, down, up, hc, hs)
-    reference = lambda: hc_mix_reference(x, down, up, hc, hs)
-    torch.testing.assert_close(candidate(), reference(), atol=5e-3, rtol=1e-2)
-    candidate_ms = repeated(candidate)
-    reference_ms = repeated(reference)
-    results.append(
-        {
-            "operator": "hc_mix",
-            "rows": rows,
-            "candidate_ms": candidate_ms,
-            "reference_ms": reference_ms,
-            "speedup": reference_ms / candidate_ms,
-        }
-    )
+    benchmark("hc_mix", fused_hc_mix, hc_mix_reference, x, down, up, hc, hs)
 
     block = torch.randn((rows, hs), device="musa", dtype=torch.bfloat16)
     residual = torch.randn((rows, hidden), device="musa", dtype=torch.bfloat16)
@@ -123,47 +123,23 @@ def main() -> None:
     combine_weight = (
         torch.randn((hc, hidden), device="musa", dtype=torch.bfloat16) * 0.02
     )
-    candidate = lambda: hc_combine(block, residual, normed, combine_weight, hc, hs)
-    reference = lambda: hc_combine_reference(
-        block, residual, normed, combine_weight, hc, hs
-    )
-    torch.testing.assert_close(candidate(), reference(), atol=5e-3, rtol=1e-2)
-    candidate_ms = repeated(candidate)
-    reference_ms = repeated(reference)
-    results.append(
-        {
-            "operator": "hc_combine",
-            "rows": rows,
-            "candidate_ms": candidate_ms,
-            "reference_ms": reference_ms,
-            "speedup": reference_ms / candidate_ms,
-        }
+    benchmark(
+        "hc_combine",
+        hc_combine,
+        hc_combine_reference,
+        block,
+        residual,
+        normed,
+        combine_weight,
+        hc,
+        hs,
     )
 
     scores = torch.randn((rows, 8192), device="musa", dtype=torch.float32)
     lengths = torch.randint(4096, 8193, (rows,), device="musa", dtype=torch.int32)
-    candidate = lambda: fast_topk(scores, lengths, 512)
-    reference = lambda: topk_reference(scores, lengths, 512)
-    torch.testing.assert_close(
-        torch.sort(candidate(), dim=1).values,
-        torch.sort(reference(), dim=1).values,
-        atol=0,
-        rtol=0,
+    benchmark(
+        "fast_topk_512", fast_topk, topk_reference, scores, lengths, 512, rtol=0, atol=0
     )
-    candidate_ms = repeated(candidate)
-    reference_ms = repeated(reference)
-    results.append(
-        {
-            "operator": "fast_topk_512",
-            "rows": rows,
-            "candidate_ms": candidate_ms,
-            "reference_ms": reference_ms,
-            "speedup": reference_ms / candidate_ms,
-        }
-    )
-
-    for result in results:
-        print(json.dumps(result, separators=(",", ":")))
 
 
 if __name__ == "__main__":

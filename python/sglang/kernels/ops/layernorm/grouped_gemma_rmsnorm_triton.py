@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 import triton
 import triton.language as tl
@@ -14,6 +12,7 @@ def _grouped_gemma_rmsnorm_kernel(
     out,
     rows,
     stride_x,
+    stride_out,
     group_size: tl.constexpr,
     eps: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -33,50 +32,46 @@ def _grouped_gemma_rmsnorm_kernel(
     variance = tl.sum(values * values, axis=1) * (1.0 / group_size)
     rstd = tl.rsqrt(variance + eps)
     tl.store(
-        out + row_offsets[:, None] * stride_x + offsets[None, :],
+        out + row_offsets[:, None] * stride_out + offsets[None, :],
         values * rstd[:, None] * (scale + 1.0)[None, :],
         mask=(row_offsets[:, None] < rows) & mask_c[None, :],
     )
 
 
 def grouped_gemma_rmsnorm_triton(
-    input: torch.Tensor,
+    x: torch.Tensor,
     weight: torch.Tensor,
     group_size: int,
-    eps: float = 1e-6,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    hidden_size = input.size(-1)
+    eps: float,
+    out: torch.Tensor,
+) -> None:
+    rows, hidden_size = x.shape
     if group_size <= 0 or hidden_size % group_size != 0:
         raise ValueError("hidden_size must be divisible by group_size")
-    if input.dtype not in (torch.bfloat16, torch.float16):
-        raise RuntimeError(f"Unsupported dtype {input.dtype}")
-    if weight.shape != (hidden_size,) or weight.device != input.device:
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(f"Unsupported dtype {x.dtype}")
+    if weight.shape != (hidden_size,) or weight.device != x.device:
         raise ValueError("weight must be a vector matching input.shape[-1]")
-
-    x = input.reshape(-1, hidden_size)
-    if out is None:
-        y = torch.empty_like(x)
-    else:
-        if out.shape != input.shape or out.dtype != input.dtype:
-            raise ValueError("out must match input shape and dtype")
-        y = out.reshape(-1, hidden_size)
-    if x.numel() == 0:
-        return out if out is not None else y.reshape(input.shape)
+    if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+        raise ValueError("out must match input shape, dtype and device")
+    if x.stride(1) != 1 or out.stride(1) != 1 or not weight.is_contiguous():
+        raise ValueError("grouped RMSNorm requires contiguous columns")
+    if not rows:
+        return
 
     block_m = 2
     block_n = triton.next_power_of_2(group_size)
-    grid = (triton.cdiv(x.shape[0], block_m), hidden_size // group_size)
+    grid = (triton.cdiv(rows, block_m), hidden_size // group_size)
     _grouped_gemma_rmsnorm_kernel[grid](
         x,
         weight,
-        y,
-        x.shape[0],
+        out,
+        rows,
         x.stride(0),
+        out.stride(0),
         group_size=group_size,
         eps=eps,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         num_warps=16,
     )
-    return y.reshape(input.shape)

@@ -31,83 +31,61 @@ HIDDEN_SIZE = 2560
 HIDDEN = HC_COUNT * HIDDEN_SIZE
 
 
-def _grouped_rmsnorm_reference(
-    x: torch.Tensor, weight: torch.Tensor, group_size: int, eps: float
-) -> torch.Tensor:
-    rows, hidden_size = x.shape
-    groups = hidden_size // group_size
-    values = x.float().reshape(rows, groups, group_size)
-    variance = values.square().mean(dim=-1, keepdim=True)
-    normalized = values * torch.rsqrt(variance + eps)
-    scale = (weight.float() + 1.0).reshape(1, groups, group_size)
-    return (normalized * scale).reshape_as(x).to(x.dtype)
-
-
-@pytest.mark.parametrize("rows", [1, 32, 513])
-def test_grouped_gemma_rmsnorm(rows: int) -> None:
+@pytest.mark.parametrize("rows,padding", [(0, 0), (1, 0), (32, 0), (513, 0), (3, 16)])
+def test_grouped_gemma_rmsnorm(rows: int, padding: int) -> None:
     torch.manual_seed(0)
-    x = torch.randn((rows, 10240), dtype=torch.bfloat16, device="musa")
-    weight = torch.randn((10240,), dtype=torch.bfloat16, device="musa") * 0.1
+    x = torch.randn((rows, HIDDEN + padding), dtype=torch.bfloat16, device="musa")[
+        :, :HIDDEN
+    ]
+    weight = torch.randn((HIDDEN,), dtype=torch.bfloat16, device="musa") * 0.1
     out = torch.empty_like(x)
 
-    actual = grouped_gemma_rmsnorm(x, weight, 2560, out=out)
-    expected = _grouped_rmsnorm_reference(x, weight, 2560, 1e-6)
+    actual = grouped_gemma_rmsnorm(x, weight, HIDDEN_SIZE, out=out)
+    values = x.float().view(rows, HC_COUNT, HIDDEN_SIZE)
+    normed = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    expected = (normed.reshape_as(x) * (weight.float() + 1)).to(x.dtype)
 
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-def _fast_topk_reference(
-    scores: torch.Tensor,
-    lengths: torch.Tensor,
-    topk: int,
-    row_starts: torch.Tensor | None = None,
-) -> torch.Tensor:
-    starts = torch.zeros_like(lengths) if row_starts is None else row_starts
-    positions = torch.arange(scores.shape[1], device=scores.device)
-    relative = positions.unsqueeze(0) - starts.unsqueeze(1)
-    valid = (relative >= 0) & (relative < lengths.unsqueeze(1))
-    masked = torch.where(valid, scores, -torch.inf)
-    indices = torch.topk(masked, topk, dim=-1, sorted=True).indices
-    long_rows = lengths > topk
-    if long_rows.any():
-        indices[long_rows] -= starts[long_rows].unsqueeze(1)
-    short_rows = lengths <= topk
-    if short_rows.any():
-        ranks = torch.arange(topk, device=scores.device)
-        repair = torch.where(
-            ranks.unsqueeze(0) < lengths[short_rows].unsqueeze(1),
-            ranks.unsqueeze(0),
-            -1,
+def _check_topk(actual, scores, lengths, topk, starts):
+    if starts is None:
+        starts = torch.zeros_like(lengths)
+    relative = torch.arange(scores.shape[1], device=scores.device) - starts[:, None]
+    valid = (relative >= 0) & (relative < lengths[:, None])
+    indices = scores.masked_fill(~valid, -torch.inf).topk(topk).indices
+    ranks = torch.arange(topk, device=scores.device)
+    short = torch.where(ranks < lengths[:, None], ranks, -1)
+    expected = torch.where(lengths[:, None] <= topk, short, indices - starts[:, None])
+    torch.testing.assert_close(
+        actual.sort(dim=1).values, expected.int().sort(dim=1).values, rtol=0, atol=0
+    )
+
+
+def _topk_inputs(rows, columns, row_starts):
+    scores = torch.randn((rows, columns), dtype=torch.float32, device="musa")
+    lengths = torch.randint(0, columns + 1, (rows,), dtype=torch.int32, device="musa")
+    starts = torch.zeros_like(lengths)
+    if row_starts:
+        starts = torch.randint(
+            0, columns // 2, (rows,), dtype=torch.int32, device="musa"
         )
-        indices[short_rows] = repair.to(indices.dtype)
-    return indices.to(torch.int32)
+        lengths = torch.minimum(lengths, columns - starts)
+    lengths[0] = 0
+    lengths[-1] = columns - starts[-1]
+    return scores, lengths, starts
 
 
 @pytest.mark.parametrize("topk,columns", [(512, 8192), (2048, 4096)])
 @pytest.mark.parametrize("row_starts", [False, True])
 def test_fast_topk(topk: int, columns: int, row_starts: bool) -> None:
     torch.manual_seed(1)
-    rows = 17
-    scores = torch.randn((rows, columns), dtype=torch.float32, device="musa")
-    lengths = torch.randint(0, columns + 1, (rows,), dtype=torch.int32, device="musa")
-    lengths[0] = 0
-    lengths[-1] = columns
-    starts = None
-    if row_starts:
-        starts = torch.randint(
-            0, columns // 2, (rows,), dtype=torch.int32, device="musa"
-        )
-        lengths = torch.minimum(lengths, columns - starts)
-
+    scores, lengths, starts = _topk_inputs(17, columns, row_starts)
+    if not row_starts:
+        starts = None
     actual = fast_topk(scores, lengths, topk, starts)
-    expected = _fast_topk_reference(scores, lengths, topk, starts)
-    torch.testing.assert_close(
-        torch.sort(actual, dim=1).values,
-        torch.sort(expected, dim=1).values,
-        rtol=0,
-        atol=0,
-    )
+    _check_topk(actual, scores, lengths, topk, starts)
 
 
 def test_fast_topk_never_returns_padding() -> None:
@@ -131,26 +109,9 @@ def test_fast_topk_never_returns_padding() -> None:
 @pytest.mark.parametrize("row_starts", [False, True])
 def test_qsa_fast_topk_dispatch(topk: int, row_starts: bool) -> None:
     torch.manual_seed(5)
-    rows = 7
-    columns = 8192
-    scores = torch.randn((rows, columns), dtype=torch.float32, device="musa")
-    lengths = torch.randint(0, columns + 1, (rows,), dtype=torch.int32, device="musa")
-    starts = torch.zeros_like(lengths)
-    if row_starts:
-        starts = torch.randint(
-            0, columns // 2, (rows,), dtype=torch.int32, device="musa"
-        )
-        lengths = torch.minimum(lengths, columns - starts)
-    ends = starts + lengths
-
-    actual = qsa_fast_topk(scores, starts, ends, topk)
-    expected = _fast_topk_reference(scores, lengths, topk, starts)
-    torch.testing.assert_close(
-        torch.sort(actual, dim=1).values,
-        torch.sort(expected, dim=1).values,
-        rtol=0,
-        atol=0,
-    )
+    scores, lengths, starts = _topk_inputs(7, 8192, row_starts)
+    actual = qsa_fast_topk(scores, starts, starts + lengths, topk)
+    _check_topk(actual, scores, lengths, topk, starts)
 
 
 def test_qsa_cpu_reference_path_on_musa_host() -> None:
@@ -160,37 +121,31 @@ def test_qsa_cpu_reference_path_on_musa_host() -> None:
     scores = torch.randn((rows, columns), dtype=torch.float32)
     starts = torch.zeros((rows,), dtype=torch.int32)
     lengths = torch.tensor([0, 600, columns], dtype=torch.int32)
-    ends = starts + lengths
-
-    actual = qsa_fast_topk(scores, starts, ends, topk)
-    expected = _fast_topk_reference(scores, lengths, topk, starts)
-    torch.testing.assert_close(
-        torch.sort(actual, dim=1).values,
-        torch.sort(expected, dim=1).values,
-        rtol=0,
-        atol=0,
-    )
+    actual = qsa_fast_topk(scores, starts, lengths, topk)
+    _check_topk(actual, scores, lengths, topk, starts)
 
 
-def test_fast_topk_musa_graph_capture() -> None:
-    torch.manual_seed(8)
-    rows = 17
-    columns = 8192
-    scores = torch.randn((rows, columns), device="musa", dtype=torch.float32)
-    lengths = torch.randint(0, columns + 1, (rows,), device="musa", dtype=torch.int32)
-    expected = fast_topk(scores, lengths, 512)
+def _capture_and_replay(fn):
     capture_stream = torch.musa.Stream()
     capture_stream.wait_stream(torch.musa.current_stream())
     with torch.musa.stream(capture_stream):
-        fast_topk(scores, lengths, 512)
+        fn()
     torch.musa.current_stream().wait_stream(capture_stream)
     torch.musa.synchronize()
 
     graph = torch.musa.MUSAGraph()
     with torch.musa.graph(graph, stream=capture_stream):
-        actual = fast_topk(scores, lengths, 512)
+        actual = fn()
     graph.replay()
     torch.musa.synchronize()
+    return actual
+
+
+def test_fast_topk_musa_graph_capture() -> None:
+    torch.manual_seed(8)
+    scores, lengths, _ = _topk_inputs(17, 8192, False)
+    expected = fast_topk(scores, lengths, 512)
+    actual = _capture_and_replay(lambda: fast_topk(scores, lengths, 512))
 
     torch.testing.assert_close(
         torch.sort(actual, dim=1).values,
@@ -250,33 +205,19 @@ def test_hc_combine(rows: int) -> None:
     weight = torch.randn((HC_COUNT, HIDDEN), dtype=torch.bfloat16, device="musa") * 0.02
     out = torch.empty_like(residual)
 
-    actual = hc_combine(
-        block_output,
-        residual,
-        normed,
-        weight,
-        HC_COUNT,
-        HIDDEN_SIZE,
-        out=out,
-    )
+    args = block_output, residual, normed, weight, HC_COUNT, HIDDEN_SIZE
+    actual = hc_combine(*args, out=out)
     expected = _hc_combine_reference(block_output, residual, normed, weight)
 
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=5e-3)
     if rows <= 32:
-        split = hc_combine_split(
-            block_output,
-            residual,
-            normed,
-            weight,
-            HC_COUNT,
-            HIDDEN_SIZE,
-        )
+        split = hc_combine_split(*args)
         torch.testing.assert_close(split, expected, rtol=1e-2, atol=5e-3)
 
 
-def test_gated_residual_musa_dispatch() -> None:
-    torch.manual_seed(4)
+def _gated_residual_inputs(seed):
+    torch.manual_seed(seed)
     config = HyperConnectionConfig(
         hc_count=HC_COUNT,
         hidden_size=HIDDEN_SIZE,
@@ -285,45 +226,29 @@ def test_gated_residual_musa_dispatch() -> None:
     )
     layer = GatedResidual(config).to("musa").eval()
     hyper_input = torch.randn((2, HIDDEN), dtype=torch.bfloat16, device="musa")
+    return layer, hyper_input
 
-    with torch.no_grad():
-        mixed, residuals = layer.mix(hyper_input)
-        combined = layer.combine(mixed, residuals)
+
+@torch.no_grad()
+def test_gated_residual_musa_dispatch() -> None:
+    layer, hyper_input = _gated_residual_inputs(4)
+    mixed, residuals = layer.mix(hyper_input)
+    combined = layer.combine(mixed, residuals)
 
     assert mixed.shape == (2, HIDDEN_SIZE)
     assert combined.shape == hyper_input.shape
     assert torch.isfinite(combined.float()).all()
 
 
+@torch.no_grad()
 def test_gated_residual_musa_graph_capture() -> None:
-    torch.manual_seed(9)
-    config = HyperConnectionConfig(
-        hc_count=HC_COUNT,
-        hidden_size=HIDDEN_SIZE,
-        params_dtype=torch.bfloat16,
-        hc_lowrank=16,
-    )
-    layer = GatedResidual(config).to("musa").eval()
-    hyper_input = torch.randn((2, HIDDEN), dtype=torch.bfloat16, device="musa")
+    layer, hyper_input = _gated_residual_inputs(9)
 
-    with torch.no_grad():
-        mixed, residuals = layer.mix(hyper_input)
-        expected = layer.combine(mixed, residuals)
-    capture_stream = torch.musa.Stream()
-    capture_stream.wait_stream(torch.musa.current_stream())
-    with torch.no_grad(), torch.musa.stream(capture_stream):
-        layer.mix(hyper_input)
-    torch.musa.current_stream().wait_stream(capture_stream)
-    torch.musa.synchronize()
+    def forward():
+        return layer.combine(*layer.mix(hyper_input))
 
-    graph = torch.musa.MUSAGraph()
-    with torch.no_grad():
-        with torch.musa.graph(graph, stream=capture_stream):
-            graph_mixed, graph_residuals = layer.mix(hyper_input)
-            graph_combined = layer.combine(graph_mixed, graph_residuals)
-    graph.replay()
-    torch.musa.synchronize()
-
+    expected = forward()
+    graph_combined = _capture_and_replay(forward)
     torch.testing.assert_close(graph_combined, expected, rtol=1e-2, atol=5e-3)
 
 

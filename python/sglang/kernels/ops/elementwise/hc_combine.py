@@ -79,21 +79,6 @@ def hc_combine(
     -------
     Combined tensor, same shape/dtype as residual.
     """
-    if residual.device.type == "musa":
-        from sglang.kernels.ops.elementwise.hc_combine_triton import (
-            hc_combine_triton,
-        )
-
-        return hc_combine_triton(
-            block_output,
-            residual,
-            normed_residual,
-            inject_weight,
-            hc_count,
-            hidden_size,
-            out,
-        )
-
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     n = normed_residual.reshape(-1, hc_count * hidden_size)
@@ -101,6 +86,12 @@ def hc_combine(
         out = torch.empty_like(r)
     else:
         out = out.reshape(-1, hc_count * hidden_size)
+
+    if residual.device.type == "musa":
+        from sglang.kernels.ops.elementwise.hc_combine_triton import hc_combine_triton
+
+        hc_combine_triton(y, r, n, inject_weight, out, hc_count)
+        return out.reshape(residual.shape)
 
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine(y, r, n, inject_weight, out)
