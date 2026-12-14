@@ -75,6 +75,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``gpt_oss_attention_backends``: external attention backends that implement
+    GPT-OSS attention, including sliding windows and attention sinks.
     """
 
     supports_triton: bool = False
@@ -84,6 +86,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+    gpt_oss_attention_backends: frozenset[str] = frozenset()
 
 
 class SRTPlatform(DeviceMixin):
@@ -292,10 +295,6 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
-
-    def supports_gpt_oss_attention_backend(self, backend: str) -> bool:
-        """Whether a platform backend implements GPT-OSS attention semantics."""
-        return False
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
         """Whether this platform supports the named speculative algorithm."""

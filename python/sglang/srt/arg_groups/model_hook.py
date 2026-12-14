@@ -606,12 +606,7 @@ def handle_model_specific_adjustments(server_args: Any):
             )
             if current_platform.is_out_of_tree():
                 supported_backends.extend(
-                    backend
-                    for backend in dict.fromkeys(
-                        (prefill_attn_backend, decode_attn_backend)
-                    )
-                    if backend is not None
-                    and current_platform.supports_gpt_oss_attention_backend(backend)
+                    sorted(current_platform.capabilities.gpt_oss_attention_backends)
                 )
             assert (
                 prefill_attn_backend in supported_backends
