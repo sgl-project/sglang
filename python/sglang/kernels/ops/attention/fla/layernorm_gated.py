@@ -451,6 +451,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
+        **({"return_stats": False} if _is_npu else {}),
     )
     return y.reshape(x_shape_og)
 
