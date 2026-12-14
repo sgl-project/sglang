@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.dp_attention import require_gathered_buffer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -1460,6 +1461,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.cuda_graph_runner_for_draft_extend
             and self.cuda_graph_runner_for_draft_extend.can_run_graph(forward_batch)
         )
+        prune_logits = (
+            not can_run_decode_cuda_graph
+            and not forward_batch.forward_mode.is_idle()
+            and forward_batch.global_num_tokens_cpu is None
+            and not require_gathered_buffer()
+        )
+        if prune_logits:
+            forward_batch.spec_info.select_index = select_index
+            if forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL:
+                forward_batch.capture_hidden_mode = CaptureHiddenMode.LAST
 
         # Eager path publishes the indexer top-k into a worker buffer (the graph
         # path uses the runner's static buffer). Gathered at select_index below.
@@ -1510,7 +1521,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
         # Reorganize the spec info for the next batch
-        if not can_run_decode_cuda_graph:
+        if not can_run_decode_cuda_graph and not prune_logits:
             draft_logits_output.next_token_logits = (
                 draft_logits_output.next_token_logits[select_index]
             )
