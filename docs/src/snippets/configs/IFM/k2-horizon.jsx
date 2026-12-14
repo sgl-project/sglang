@@ -11,9 +11,10 @@ export const config = {
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h200", "xeon"],
+  supportedHardware: ["h200", "xeon", "arc_b"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   runModes: ["python"],
 
@@ -57,7 +58,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}} \\
   --model {{MODEL_NAME}} --served-model-name {{MODEL_NAME}} \\
@@ -93,7 +94,6 @@ sgl-eval run gsm8k \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     // CP is unsupported/unvalidated for the xLLM path. DP-attention and
     // alternate MoE backends are also intentionally omitted until validated.
     attention: {
@@ -216,6 +216,19 @@ sgl-eval run gsm8k \\
   },
 
   cells: [
+    {
+      match: { hw: "arc_b", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--dtype bfloat16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     {
       match: { hw: "h200", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
