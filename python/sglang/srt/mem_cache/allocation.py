@@ -150,6 +150,11 @@ def get_last_loc(
     req_pool_indices_tensor: torch.Tensor,
     prefix_lens_tensor: torch.Tensor,
 ) -> torch.Tensor:
+    if req_to_token.device.type == "cpu":
+        return get_last_loc_torch(
+            req_to_token, req_pool_indices_tensor, prefix_lens_tensor
+        )
+
     prefill_backend, decode_backend = attention_backends()
     uses_triton_dispatch = prefill_backend not in (
         "ascend",
@@ -911,6 +916,21 @@ def assign_req_to_token_pool_func(
             end_offset,
             out_cache_loc,
             req_to_token.shape[1],
+        )
+        return
+    if req_to_token.device.type == "cpu":
+        # External platforms may keep the request table and its indices on the host.
+        starts = start_offset.reshape(-1)[:batch_size].long()
+        rows = req_pool_indices.reshape(-1)[:batch_size].long()
+        lengths = (end_offset.reshape(-1)[:batch_size].long() - starts).clamp_min(0)
+        total = int(lengths.sum())
+        if total != out_cache_loc.numel():
+            raise ValueError("Host KV index update does not match the allocated slots.")
+        first = lengths.cumsum(0) - lengths
+        columns = (starts - first).repeat_interleave(lengths, output_size=total)
+        columns += torch.arange(total)
+        req_to_token[rows.repeat_interleave(lengths, output_size=total), columns] = (
+            out_cache_loc.reshape(-1).to(req_to_token.dtype)
         )
         return
     assign_req_to_token_pool[(batch_size,)](
