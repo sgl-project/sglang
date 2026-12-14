@@ -271,6 +271,20 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+# Header of a bootstrap server's health reply: how often its prefill ranks have
+# left it (``CommonKVBootstrapServer._handle_route_delete``).
+PREFILL_RANKS_LEFT_HEADER = "X-SGLang-Prefill-Ranks-Left"
+
+
+def _prefill_left_count(headers) -> Optional[int]:
+    """The count in a health reply's PREFILL_RANKS_LEFT_HEADER. None for a
+    reply without it (a server without the count, the Rust server's)."""
+    try:
+        return int(headers[PREFILL_RANKS_LEFT_HEADER])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -520,6 +534,8 @@ class CommonKVManager(BaseKVManager):
             self.required_prefill_response_num_table: Dict[int, int] = {}
             self.prefill_info_table: Dict[str, PrefillServerInfo] = {}
             self.heartbeat_failures: Dict[str, int] = {}
+            # bootstrap address -> PREFILL_RANKS_LEFT_HEADER of its last health reply
+            self._bootstrap_left: Dict[str, int] = {}
             self.session_pool: Dict = defaultdict(requests.Session)
             self.session_pool_lock = threading.Lock()
             self.addr_to_rooms_tracker: Dict[str, Set[int]] = defaultdict(set)
@@ -2401,6 +2417,36 @@ class CommonKVManager(BaseKVManager):
 
         self._register_topology_row(url, payload)
 
+    def _prefill_ranks_left(self, bootstrap_addr: str, response) -> bool:
+        """Whether a bootstrap server's health reply says its prefill ranks left
+        since the last one (it counts how often, in PREFILL_RANKS_LEFT_HEADER).
+        A reply without the count says nothing."""
+        left = _prefill_left_count(getattr(response, "headers", None))
+        if left is None:
+            return False
+        counts = self._bootstrap_left
+        seen, counts[bootstrap_addr] = counts.get(bootstrap_addr), left
+        if seen is None or seen == left:
+            return False
+        del counts[bootstrap_addr]
+        return True
+
+    def deregister_from_bootstrap(self) -> None:
+        """Tell this engine's bootstrap server that its prefill ranks are leaving (a role switch out of prefill)."""
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(
+            self.bootstrap_host, self.bootstrap_host
+        )
+        if self.dist_init_addr:
+            host = NetworkAddress.parse(self.dist_init_addr).resolved().host
+        try:
+            requests.delete(
+                f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route", timeout=5
+            )
+        except Exception as e:
+            logger.warning(
+                f"Prefill could not deregister from its bootstrap server: {e}"
+            )
+
     def _register_topology_row(self, url: str, payload: Dict) -> None:
         max_retries, initial_delay, max_delay = 5, 1.0, 30.0
         for attempt in range(max_retries):
@@ -2816,6 +2862,10 @@ class CommonKVManager(BaseKVManager):
                         if response.status_code == 200:
                             self.heartbeat_failures[bootstrap_addr] = 0
                             self._on_heartbeat_success(bootstrap_addr)
+                            # the server's prefill ranks left since the last beat (the engine changed role):
+                            # what was fetched from it names endpoints that are gone
+                            if self._prefill_ranks_left(bootstrap_addr, response):
+                                self._handle_node_failure(bootstrap_addr)
                         else:
                             logger.info(
                                 f"Attempting to reconnect to {bootstrap_addr}..."
@@ -4003,6 +4053,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ] = {}
         self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
         self._registered_count = 0
+        self._left = 0  # how often the prefill ranks left this server (a role switch out of prefill)
         self.entry_cleanup_interval = (
             envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
         )
@@ -4037,6 +4088,23 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_get("/health", self._handle_health_check)
 
     async def _handle_health_check(self, request):
+        # The header counts how often the prefill ranks left (_handle_route_delete): a decode
+        # engine's heartbeat that sees it change drops what it had fetched from this server.
+        return web.Response(
+            text="OK", status=200, headers={PREFILL_RANKS_LEFT_HEADER: str(self._left)}
+        )
+
+    async def _handle_route_delete(self, request: web.Request):
+        """The engine stops being a prefill engine (a role switch; this server stays up). Its ranks' KV managers
+        are torn down: their rows are endpoints that are gone, and when it is a prefill engine again the new KV
+        managers have other endpoints and none of the decode engines' registrations. Without this a decode engine
+        that had fetched the rows keeps sending to the old endpoints and its requests hang (seen with two engines
+        a role: a prefill engine that became a decode engine and came back)."""
+        async with self.lock:
+            if self._registered_count:
+                self.prefill_port_table.clear()
+                self._registered_count = 0  # a fetch waits again until every rank of the next prefill stint is here
+                self._left += 1
         return web.Response(text="OK", status=200)
 
     async def _handle_route(self, request: web.Request):
@@ -4045,6 +4113,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return await self._handle_route_put(request)
         elif method == "GET":
             return await self._handle_route_get(request)
+        elif method == "DELETE":
+            return await self._handle_route_delete(request)
         else:
             return web.Response(
                 text="Method not allowed", status=405, content_type="application/json"

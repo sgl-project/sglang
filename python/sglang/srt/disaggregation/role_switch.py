@@ -260,6 +260,8 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
                 km.teardown()
+                if hasattr(km, "deregister_from_bootstrap"):
+                    km.deregister_from_bootstrap()  # decode engines must not keep this KV manager's endpoints
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)
