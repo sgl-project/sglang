@@ -1,0 +1,15 @@
+diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
+index 024e81d..8aa519a 100644
+--- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
++++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp
+@@ -114,6 +114,10 @@ CUTLASS_DEVICE void run_fwd_mainloop_device(Sm100FmhaFwdKernelParams<Traits> con
+   }
+ 
+   __syncthreads();
++  // Release the PDL-launched o_proj now: only its activation loads wait for this grid.
++  if (thread_idx == 0) {
++    cudaTriggerProgrammaticLaunchCompletion();
++  }
+ 
+   {
+     bool const workspace_split = use_workspace_split<Traits>(params);

@@ -1,7 +1,14 @@
 # MiniMax MSA patches
 
 Patches for `MiniMax-AI/MSA` at the commit `docker/Dockerfile.cu134` pins
-(`MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431`). No Dockerfile applies them yet.
+(`MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431`). `docker/Dockerfile.cu134` applies
+both, in the order below, between their before/after manifests.
+
+## fmha-early-release.patch
+
+The Q8KV4 decode FMHA calls `cudaTriggerProgrammaticLaunchCompletion()` right after its
+prologue barrier, so the PDL-launched o_proj that follows starts its weight loads while
+the attention mainloop runs; only its activation loads wait for this grid.
 
 ## q8kv4-prefill-heads-per-kv.patch
 

@@ -1066,8 +1066,11 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
 # against its CUTLASS submodule; installed last so nothing overwrites its top-level packages.
 # Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
 # unless a server passes the flag; commits that predate the plugin skip it.
+# docker/patches/minimax-msa/*.patch are applied to that checkout, each between its
+# before/after sha256 manifests (see the README there).
 ARG MSA_COMMIT
 RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=bind,source=docker/patches/minimax-msa,target=/tmp/msa-patches \
     set -eu; \
     if [ -z "${MSA_COMMIT}" ]; then \
         echo 'WARNING: MSA_COMMIT is empty; the MSA kernels are not installed' >&2; \
@@ -1078,6 +1081,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         git -C /sgl-workspace/minimax-msa fetch --depth 1 origin "${MSA_COMMIT}"; \
         git -C /sgl-workspace/minimax-msa checkout --detach FETCH_HEAD; \
         git -C /sgl-workspace/minimax-msa submodule update --init --recursive; \
+        command -v patch >/dev/null || { apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/*; }; \
+        for p in fmha-early-release q8kv4-prefill-heads-per-kv; do \
+            (cd /sgl-workspace/minimax-msa \
+                && sha256sum -c "/tmp/msa-patches/$p.before.sha256" \
+                && patch -p1 < "/tmp/msa-patches/$p.patch" \
+                && sha256sum -c "/tmp/msa-patches/$p.after.sha256"); \
+        done; \
         python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa; \
         test -f /sgl-workspace/minimax-msa/third_party/cutlass/include/cutlass/cutlass.h; \
         python3 -c "import importlib.metadata as m; d = m.packages_distributions(); \
