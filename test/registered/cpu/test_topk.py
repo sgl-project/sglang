@@ -509,7 +509,7 @@ class TestCustomTopK(CustomTestCase):
             torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
             torch.testing.assert_close(out_weights, ref_weights, rtol=5e-4, atol=5e-4)
 
-    def test_fused_sqrtsoftplus_topk_cpu(self):
+    def test_topk_sqrtsoftplus_cpu(self):
         for (
             dtype,
             (num_tokens, num_experts, topk),
@@ -522,6 +522,7 @@ class TestCustomTopK(CustomTestCase):
             [False, True],
         ):
             torch.manual_seed(0)
+            hidden_states = torch.empty((num_tokens, 1), dtype=dtype)
             logits = torch.randn((num_tokens, num_experts), dtype=dtype) * 2.0
             bias = (
                 torch.randn(num_experts, dtype=torch.float32) * 0.5
@@ -536,8 +537,12 @@ class TestCustomTopK(CustomTestCase):
             if renormalize:
                 ref_weights = ref_weights / ref_weights.sum(dim=-1, keepdim=True)
 
-            out_weights, out_ids = torch.ops.sgl_kernel.fused_sqrtsoftplus_topk_cpu(
-                logits, bias, topk, renormalize
+            out_weights, out_ids = torch.ops.sgl_kernel.topk_sqrtsoftplus_cpu(
+                hidden_states=hidden_states,
+                gating_output=logits,
+                topk=topk,
+                renormalize=renormalize,
+                correction_bias=bias,
             )
             out_scores = scores_ref.gather(1, out_ids.long())
 
