@@ -3,6 +3,9 @@ import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+import torch
+
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -371,15 +374,10 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 expected = ["miss", "hit"] if chunk in (4096, 5887) else ["hit", "miss"]
                 self.assertEqual(self.rank([hit, miss]), expected)
 
-    def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
-        """A full hit loses the final page at admission, but the preceding
-        pages are still recoverable by replay."""
-        page, replay = 256, 5632
-        tree = RadixCache.create_simulated(page_size=page)
-        tree.swa_recompute_len = replay
-        planner = _make_planner("shortest-prefill-first", tree_cache=tree)
-        hit = self.make_req("hit", 12288)
-        tree.insert(InsertParams(key=RadixKey(hit.origin_input_ids)))
+    def _planner_with_evicted_window(self, token_ids):
+        tree = RadixCache.create_simulated(page_size=256)
+        tree.swa_recompute_len = 5632
+        tree.insert(InsertParams(key=RadixKey(token_ids)))
         match = tree.match_prefix
 
         def evicted_window(params):
@@ -388,8 +386,34 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 device_prefix_len=0, swa_recompute_hit_length=result.device_prefix_len
             )
 
-        with patch.object(tree, "match_prefix", side_effect=evicted_window):
-            planner.calc_priority([hit])
+        tree.match_prefix = evicted_window
+        return _make_planner("shortest-prefill-first", tree_cache=tree)
+
+    def test_override_embeddings_rank_as_full_prefill_despite_matching_ids(self):
+        """Token IDs alone cannot recover KV computed with different embeddings."""
+        scoring = _make_req(
+            "score",
+            "",
+            list(range(12289)),
+            positional_embed_overrides=PositionalEmbeds(
+                embeds=torch.ones(1, 4), positions=[0]
+            ),
+        )
+        planner = self._planner_with_evicted_window(scoring.origin_input_ids[:-1])
+        # A shared first 32 IDs must not defer either request as a duplicate.
+        miss = _make_req("miss", "", list(range(32)) + [12345] * (6144 - 32))
+        longer = _make_req("longer", "", [23456] * 16384)
+        order = planner.calc_priority([scoring, miss, longer])
+        self.assertEqual([req.rid for req in order], ["miss", "score", "longer"])
+        self.assertIsNone(scoring.swa_recompute_key)
+
+    def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
+        """A full hit loses the final page at admission, but the preceding
+        pages are still recoverable by replay."""
+        page, replay = 256, 5632
+        hit = self.make_req("hit", 12288)
+        planner = self._planner_with_evicted_window(hit.origin_input_ids)
+        planner.calc_priority([hit])
         cap = planner.chunked_req_limit(
             self.make_req("continuation", 16384), [hit], 8192, page, processed_tokens=0
         )

@@ -1150,6 +1150,17 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
+    def prefix_match_input(self, token_ids: array) -> tuple[array, Optional[int]]:
+        # Token IDs do not identify override embeddings. Repeatedly refused
+        # host loads also fall back to ordinary prefill.
+        if (
+            self.positional_embed_overrides is not None
+            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+        ):
+            return array("q"), None
+        # A raw-token limit avoids copying the prefix on every probe.
+        return token_ids, self._compute_max_prefix_len(len(token_ids))
+
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
@@ -1161,8 +1172,6 @@ class Req(ReqDllmMixin):
             self._init_fill_ids_for_dllm()
         else:
             self.refresh_fill_ids()
-
-        input_len = len(self.full_untruncated_fill_ids)
 
         # Streaming sessions reuse committed KV from the session slot, so
         # custom logprob_start_len is not supported — override to -1.
@@ -1180,22 +1189,10 @@ class Req(ReqDllmMixin):
             )
             self.logprob_start_len = -1
 
-        # Pass the full array with a raw-token cap (limit) instead of slicing,
-        # avoiding an O(context) copy per prefill-batch build.
-        token_ids_to_match = self.full_untruncated_fill_ids
-        key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
-
-        # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values. A
-        # request whose host load-back keeps being refused recomputes instead.
-        if (
-            self.positional_embed_overrides is not None
-            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
-        ):
-            token_ids_to_match = array("q")
-            key_limit = None
-
         if tree_cache is not None:
+            token_ids_to_match, key_limit = self.prefix_match_input(
+                self.full_untruncated_fill_ids
+            )
             if cow_mamba is None:
                 cow_mamba = tree_cache.supports_mamba()
             match_result = match_kv_cache(

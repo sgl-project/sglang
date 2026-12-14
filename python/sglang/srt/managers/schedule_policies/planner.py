@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from array import array
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 import torch
@@ -390,9 +391,8 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
-            self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            prefix_ids = self._match_for_ranking(r)
+            if prefix_ids and r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # the temporary tree compares single tokens, so require an
@@ -425,16 +425,16 @@ class SchedulePlanner:
                 )
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+    def _match_for_ranking(self, r: Req) -> array:
+        """Return the probed token IDs for in-batch prefix sharing."""
+        token_ids = r.origin_input_ids + r.output_ids
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
         # A full match can hide a shorter replayable prefix at admission's limit.
         key_limit = None
         if self.tree_cache.swa_recompute_len is not None:
-            key_limit = r._compute_max_prefix_len(
-                len(r.origin_input_ids) + len(r.output_ids)
-            )
+            token_ids, key_limit = r.prefix_match_input(token_ids)
         match_kv_cache(
             r,
             self.tree_cache,
@@ -443,13 +443,14 @@ class SchedulePlanner:
             probe_external=probe,
         )
         if not self.tree_cache.probes_external_store():
-            return
+            return token_ids
         if probe:
             r.external_hit_end = r.num_matched_prefix_tokens
         else:
             r.num_matched_prefix_tokens = max(
                 r.num_matched_prefix_tokens, r.external_hit_end
             )
+        return token_ids
 
     def _match_head_window(
         self,
