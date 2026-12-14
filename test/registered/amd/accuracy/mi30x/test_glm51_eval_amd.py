@@ -62,7 +62,6 @@ class TestGLM51EvalAMD(unittest.TestCase):
         cls.num_questions = int(os.environ.get("GSM8K_NUM_QUESTIONS", "1319"))
 
     def test_glm51_accuracy(self):
-        all_results = []
         check_gsm8k_models(self, "GLM-5.1 Models (MI325)")
 
 
