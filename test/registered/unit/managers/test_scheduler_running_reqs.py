@@ -215,7 +215,7 @@ class TestRequestListsCheck(CustomTestCase):
         _launch(self.s, _batch([decoding, finishing], ForwardMode.DECODE))
         self.s.running_batch = ScheduleBatch(reqs=[decoding])
 
-        self.assertEqual(finishing.inflight_steps, 1)
+        self.assertTrue(finishing.has_inflight_step())
         self.check(_batch([decoding], ForwardMode.DECODE))
 
     def test_passes_the_decode_rows_of_another_microbatch_mixed_step(self):
@@ -344,7 +344,15 @@ class TestRunningReqsHooks(CustomTestCase):
             try:
                 Scheduler.run_batch(s, batch)
             except _ForwardLaunched:
-                launched.append((rids, [r.inflight_steps > 1 for r in batch.reqs]))
+                launched.append(
+                    (
+                        rids,
+                        [
+                            r.has_inflight_step_other_than(batch.forward_iter)
+                            for r in batch.reqs
+                        ],
+                    )
+                )
                 return SimpleNamespace()
 
         def process_batch_result(batch, result):
@@ -445,7 +453,7 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
         self.assertEqual(list(s.running_reqs), [other])
 
-    def test_launch_counts_in_flight_steps_and_processing_drops_them(self):
+    def test_launch_records_in_flight_steps_and_processing_drops_them(self):
         s = _scheduler()
         a, b = _req("a"), _req("b")
         first = _batch([a, b], ForwardMode.DECODE)
@@ -454,12 +462,17 @@ class TestRunningReqsHooks(CustomTestCase):
         move([a, b], s.running_reqs)
         _launch(s, first)
         _launch(s, second)
-        self.assertEqual((a.inflight_steps, b.inflight_steps), (2, 1))
+        self.assertEqual(
+            (a.inflight_forward_iters, b.inflight_forward_iters),
+            ((first.forward_iter, second.forward_iter), (first.forward_iter,)),
+        )
 
         with envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.override(True):
             s.process_batch_result(first, MagicMock())
             s.process_batch_result(second, MagicMock())
-            self.assertEqual((a.inflight_steps, b.inflight_steps), (0, 0))
+            self.assertEqual(
+                (a.inflight_forward_iters, b.inflight_forward_iters), ((), ())
+            )
             with self.assertRaisesRegex(RuntimeError, r"launched with \[\]"):
                 never_launched = _batch([_req("c")], ForwardMode.DECODE)
                 s.process_batch_result(never_launched, MagicMock())

@@ -854,7 +854,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 )
                 # Pause must not take a cache snapshot that resume repeats.
                 self.assertEqual(checkpoint_ends, [4, 8, 12])
-                self.assertEqual(req.inflight_steps, 0)
+                self.assertEqual(req.inflight_forward_iters, ())
                 self.assertEqual(list(req.output_ids), [11])
                 self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
                 self.assertEqual(scheduler.result_processes, {4: 1, 8: 1, 12: 1})
@@ -920,7 +920,7 @@ class TestPrefillResultPolling(CustomTestCase):
 
                 def release(req, tree_cache, checkpoint):
                     # Only the step being processed still carries it.
-                    self.assertLessEqual(req.inflight_steps, 1)
+                    self.assertLessEqual(len(req.inflight_forward_iters), 1)
                     release_steps.append(scheduler.iteration)
                     req.kv.req_pool_idx = None
                     req.kv.mark_kv_released()
@@ -942,7 +942,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 )
                 self.assertEqual(list(scheduler.waiting_queue), [req])
                 self.assertEqual(req.prefill_attempt_count, 1)
-                self.assertEqual(req.inflight_steps, 0)
+                self.assertEqual(req.inflight_forward_iters, ())
                 self.assertEqual(list(req.output_ids), [])
                 self.assertIsNone(scheduler.chunked_req)
                 self.assertEqual(

@@ -893,12 +893,6 @@ class Req:
     # request reads its window rows.
     window_reads_from: List[int] = dataclasses.field(default_factory=list)
 
-    @property
-    def inflight_steps(self) -> int:
-        """Unprocessed forwards that include the request, as the scheduler
-        counts them."""
-        return self.inflight
-
 
 @dataclasses.dataclass
 class Forward:

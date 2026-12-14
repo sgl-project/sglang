@@ -705,7 +705,7 @@ class SessionController:
         streaming turn in flight, or a turn holding media that is unfinished or
         still carried by a step in flight."""
         return session._inflight or any(
-            (not turn.finished() or turn.inflight_steps > 0)
+            (not turn.finished() or turn.has_inflight_step())
             and turn.multimodal_inputs is not None
             for turn in session.turns.values()
         )

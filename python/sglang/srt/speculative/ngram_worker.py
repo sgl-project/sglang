@@ -239,9 +239,11 @@ class NGRAMWorker(BaseSpecWorker):
         bs = len(batch.reqs)
         stride = self.draft_token_num
 
-        # Splice the last round's accepted tokens until its result is processed;
-        # this launch is counted, so a count above one means it is not yet.
-        pending = [req.inflight_steps > 1 for req in batch.reqs]
+        # Splice the last round's accepted tokens until its result is processed,
+        # while a step launched before this one still carries the request.
+        pending = [
+            req.has_inflight_step_other_than(batch.forward_iter) for req in batch.reqs
+        ]
 
         # Accept-independent prep, hoisted above the blocking .cpu() below.
         req_ids = [req.rid for req in batch.reqs]
