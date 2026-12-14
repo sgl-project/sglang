@@ -57,6 +57,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
     resolve_hf_image_token_counts,
     retry_on_cpu_after_gpu_oom,
 )
+from sglang.srt.multimodal.tokenizer_gpu_placement import resolve_video_worker_device
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
     move_feature_to_cpu,
@@ -484,7 +485,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         # pool thread. set_device opens a CUDA context, so tasks submitted CPU-only
         # and processors that decode nothing on the GPU skip it.
         if self._decodes_media_on_gpu():
-            torch.cuda.set_device(self.server_args.base_gpu_id)
+            torch.cuda.set_device(resolve_video_worker_device(self.server_args.base_gpu_id))
 
     def _decodes_media_on_gpu(self) -> bool:
         # A custom processor (MiMo-V2) may have no HF image or video processor
@@ -506,7 +507,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """Run media work on the GPU this processor's worker threads use."""
         if not is_cuda_alike() or not self._decodes_media_on_gpu():
             return nullcontext()
-        return torch.cuda.device(self.server_args.base_gpu_id)
+        return torch.cuda.device(resolve_video_worker_device(self.server_args.base_gpu_id))
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
         start_method = (

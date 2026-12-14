@@ -200,6 +200,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightVersionReqInput,
     VertexGenerateReqInput,
 )
+from sglang.srt.multimodal.tokenizer_gpu_placement import (
+    assign_video_worker_device,
+    video_worker_gpu_lease_scope,
+)
 from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
@@ -297,6 +301,17 @@ async def init_multi_tokenizer() -> ServerArgs:
     port_args: PortArgs
 
     publish(server_args, role="tokenizer")
+
+    video_gpu_ids = (server_args.mm_process_config or {}).get(
+        "video_worker_gpu_ids"
+    )
+    if video_gpu_ids is not None:
+        device = assign_video_worker_device(video_gpu_ids, torch.cuda)
+        logger.info(
+            "Tokenizer worker %d assigned video preprocessing to cuda:%d",
+            os.getpid(),
+            device,
+        )
 
     # Create a new ipc name for the current process
     port_args.tokenizer_ipc_name = (
@@ -3502,7 +3517,13 @@ def _setup_and_run_http_server(
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
-                with skip_main_reimport_in_spawned_workers():
+                video_gpu_ids = (server_args.mm_process_config or {}).get(
+                    "video_worker_gpu_ids"
+                )
+                with (
+                    video_worker_gpu_lease_scope(video_gpu_ids),
+                    skip_main_reimport_in_spawned_workers(),
+                ):
                     if get_serving().enable_http_worker_reuseport:
                         if reserved_socket is not None:
                             reserved_socket.close()
