@@ -189,9 +189,7 @@ def _transfer_segment_lengths(self, host_indices, device_indices) -> np.ndarray:
     return compute_contiguous_index_lengths(host_indices, device_indices)
 
 
-def _effective_transfer_chunks(
-    size_bytes: np.ndarray, io_backend: str
-) -> np.ndarray:
+def _effective_transfer_chunks(size_bytes: np.ndarray, io_backend: str) -> np.ndarray:
     """Collapse contiguous segments into one launch for fused kernel backends.
 
     Only io_backend == 'direct' issues a separate host-device DMA copy per
@@ -285,9 +283,7 @@ def _install_transport_methods(target) -> None:
     if "load_to_device_per_layer_physical" in target.__dict__:
         target.load_to_device_per_layer_physical = _sim_load_to_device_per_layer
     if "backup_from_device_all_layer_physical" in target.__dict__:
-        target.backup_from_device_all_layer_physical = (
-            _sim_backup_from_device_all_layer
-        )
+        target.backup_from_device_all_layer_physical = _sim_backup_from_device_all_layer
     target.get_data_page = _sim_get_data_page
     target.set_from_flat_data_page = _sim_set_from_flat_data_page
 

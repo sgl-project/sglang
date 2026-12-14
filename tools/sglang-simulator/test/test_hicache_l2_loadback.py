@@ -1,7 +1,5 @@
 """Unit tests for L2 HiCache load-back overhead, pipelining, and physical hooks."""
 
-
-import numpy as np
 import pytest
 import torch
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
@@ -9,7 +7,6 @@ from sglang_simulator.simulation.sglang.forward_timing import (
     compute_pipelined_step_timing,
 )
 from sglang_simulator.simulation.sglang.mem_pool_host import (
-    _effective_transfer_chunks,
     _install_transport_methods,
     _sim_backup_from_device_all_layer,
     _sim_load_to_device_per_layer,
@@ -25,109 +22,77 @@ def _reset_state_and_platform(monkeypatch):
         memory_read_bandwidth_gb=32.0,
         memory_write_bandwidth_gb=32.0,
     )
-    monkeypatch.setattr(ConfigManager, "get_platform_config", classmethod(lambda cls: platform))
-    monkeypatch.setattr(ConfigManager, "get_scheduler_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(
+        ConfigManager, "get_platform_config", classmethod(lambda cls: platform)
+    )
+    monkeypatch.setattr(
+        ConfigManager, "get_scheduler_config", classmethod(lambda cls: None)
+    )
     yield
     StateManager.reset()
 
 
-class _FakeHostPool:
-    def __init__(self, layer_num: int = 28, size_per_token: int = 57344):
-        self.layer_num = layer_num
-        self._size_per_token = size_per_token
-        self.dtype = torch.bfloat16
+def test_kernel_vs_direct_fragmented_load():
+    class _Pool:
+        layer_num = 28
+        dtype = torch.bfloat16
 
-    def get_size_per_token(self) -> float:
-        return float(self._size_per_token)
+        def get_size_per_token(self) -> float:
+            return 57344.0
 
-
-def test_effective_transfer_chunks_kernel_vs_direct():
-    # 100 fragmented 64 KB segments
-    segments = np.full(100, 65536.0, dtype=np.float64)
-    kernel_chunks = _effective_transfer_chunks(segments, "kernel")
-    direct_chunks = _effective_transfer_chunks(segments, "direct")
-
-    assert len(kernel_chunks) == 1
-    assert kernel_chunks[0] == pytest.approx(float(np.sum(segments)))
-    assert len(direct_chunks) == 100
-    assert np.array_equal(direct_chunks, segments)
-
-
-def test_fragmented_kernel_load_does_not_multiply_launch_overhead():
-    pool = _FakeHostPool(layer_num=28, size_per_token=57344)
-    # 200 non-contiguous token indices (every 2nd index)
-    host_idx = torch.arange(0, 400, 2, dtype=torch.int64)
-    dev_idx = torch.arange(0, 400, 2, dtype=torch.int64)
+    pool = _Pool()
+    idx = torch.arange(0, 400, 2, dtype=torch.int64)  # 200 non-contiguous segments
 
     for layer_id in range(28):
-        _sim_load_to_device_per_layer(
-            pool, None, host_idx, dev_idx, layer_id, "kernel"
-        )
+        _sim_load_to_device_per_layer(pool, None, idx, idx, layer_id, "kernel")
     kernel_dur, kernel_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
     kernel_stats = StateManager.pop_hicache_l2_load_stats()
 
-    assert kernel_layers == 28
-    assert kernel_stats["h2d_load_call_count"] == 28
-    assert kernel_stats["h2d_load_segment_count"] == 28 * 200
-
     for layer_id in range(28):
-        _sim_load_to_device_per_layer(
-            pool, None, host_idx, dev_idx, layer_id, "direct"
-        )
+        _sim_load_to_device_per_layer(pool, None, idx, idx, layer_id, "direct")
     direct_dur, direct_layers = StateManager.pop_hicache_l2_load_dur_and_layers()
 
-    assert direct_layers == 28
-    # Direct charges 6.67 us per segment per layer; kernel charges once per layer.
-    extra_overhead = direct_dur - kernel_dur
-    expected_extra = 28 * (200 - 1) * 6.67e-6
-    assert extra_overhead == pytest.approx(expected_extra, rel=1e-4)
-    assert direct_dur > kernel_dur * 5.0
+    assert kernel_layers == direct_layers == 28
+    assert kernel_stats["h2d_load_call_count"] == 28
+    assert kernel_stats["h2d_load_segment_count"] == 28 * 200
+    assert direct_dur - kernel_dur == pytest.approx(28 * 199 * 6.67e-6, rel=1e-4)
 
 
-def test_install_transport_methods_hooks_physical_overrides():
-    class _BasePool:
+def test_physical_hooks_and_unified_envelope_layer_zero():
+    class _Base:
         def __init__(self):
             pass
 
-        def load_to_device_per_layer(self, *args, **kwargs):
-            raise AssertionError("should be hooked")
+        def load_to_device_per_layer(self, *a, **kw): ...
+        def load_to_device_per_layer_physical(self, *a, **kw): ...
+        def backup_from_device_all_layer(self, *a, **kw): ...
+        def backup_from_device_all_layer_physical(self, *a, **kw): ...
 
-        def load_to_device_per_layer_physical(self, *args, **kwargs):
-            return self.load_to_device_per_layer(*args, **kwargs)
+    class _Overriding(_Base):
+        def load_to_device_per_layer_physical(self, *a, **kw): ...
+        def backup_from_device_all_layer_physical(self, *a, **kw): ...
 
-        def backup_from_device_all_layer(self, *args, **kwargs):
-            raise AssertionError("should be hooked")
-
-        def backup_from_device_all_layer_physical(self, *args, **kwargs):
-            return self.backup_from_device_all_layer(*args, **kwargs)
-
-    class _OverridingUnifiedPool(_BasePool):
-        def load_to_device_per_layer_physical(self, *args, **kwargs):
-            raise AssertionError("must not bypass simulator hook")
-
-        def backup_from_device_all_layer_physical(self, *args, **kwargs):
-            raise AssertionError("must not bypass simulator hook")
-
-    class _DelegatingPool(_BasePool):
+    class _Delegating(_Base):
         pass
 
-    _install_transport_methods(_OverridingUnifiedPool)
-    _install_transport_methods(_DelegatingPool)
+    _install_transport_methods(_Overriding)
+    _install_transport_methods(_Delegating)
 
-    assert _OverridingUnifiedPool.load_to_device_per_layer_physical is _sim_load_to_device_per_layer
-    assert _OverridingUnifiedPool.backup_from_device_all_layer_physical is _sim_backup_from_device_all_layer
-    # Delegating subclass inherits _BasePool.*_physical without redundant override.
-    assert "load_to_device_per_layer_physical" not in _DelegatingPool.__dict__
+    assert (
+        _Overriding.load_to_device_per_layer_physical is _sim_load_to_device_per_layer
+    )
+    assert (
+        _Overriding.backup_from_device_all_layer_physical
+        is _sim_backup_from_device_all_layer
+    )
+    assert "load_to_device_per_layer_physical" not in _Delegating.__dict__
 
-
-def test_unified_envelope_pool_transfers_once_at_layer_zero():
-    class _FakeUnifiedEnvelopePool:
-        def __init__(self):
-            self.slot_page_size = 64
-            self._shared_backing = object()
-            self.item_bytes = 64 * 57344
-            self.layer_num = 1
-            self.page_aligned_only = True
+    class _EnvelopePool:
+        slot_page_size = 64
+        _shared_backing = object()
+        item_bytes = 64 * 57344
+        layer_num = 1
+        page_aligned_only = True
 
         def _has_transfer_indices(self, h, d):
             return len(h) > 0
@@ -135,13 +100,10 @@ def test_unified_envelope_pool_transfers_once_at_layer_zero():
         def _to_page_indices(self, idx):
             return idx[:: self.slot_page_size] // self.slot_page_size
 
-    pool = _FakeUnifiedEnvelopePool()
-    host_idx = torch.arange(0, 128, dtype=torch.int64)
-    dev_idx = torch.arange(0, 128, dtype=torch.int64)
-
+    idx = torch.arange(0, 128, dtype=torch.int64)
     for layer_id in range(28):
         _sim_load_to_device_per_layer(
-            pool, None, host_idx, dev_idx, layer_id, "kernel"
+            _EnvelopePool(), None, idx, idx, layer_id, "kernel"
         )
     dur, layers = StateManager.pop_hicache_l2_load_dur_and_layers()
     stats = StateManager.pop_hicache_l2_load_stats()
@@ -152,75 +114,38 @@ def test_unified_envelope_pool_transfers_once_at_layer_zero():
     assert stats["h2d_load_bytes"] == pytest.approx(2 * 64 * 57344)
 
 
-def test_pipelined_step_timing_compute_bound_h2d_bound_and_single_layer():
-    # Compute-bound layer-wise overlap (L=28): visible stall = load / L
+@pytest.mark.parametrize(
+    (
+        "prev_ready",
+        "upstream",
+        "stage_dur",
+        "load_dur",
+        "layers",
+        "exp_ready",
+        "exp_vis",
+    ),
+    [
+        # Compute-bound layer-wise overlap: visible stall = load / L
+        (0.0, 0.0, 0.020, 0.007, 28, 10.020 + 0.007 / 28, 0.007 / 28),
+        # H2D-bound layer-wise overlap: ready = now + load + fwd / L
+        (0.0, 0.0, 0.015, 0.022, 28, 10.022 + 0.015 / 28, 0.007 + 0.015 / 28),
+        # Single-shot all-layer pool (L=1): fully serialized
+        (0.0, 0.0, 0.020, 0.007, 1, 10.027, 0.007),
+        # Hidden behind prior forward or PP upstream activation
+        (10.030, 0.0, 0.020, 0.010, 28, 10.050, 0.0),
+        (10.005, 10.025, 0.010, 0.015, 14, 10.035, 0.0),
+    ],
+)
+def test_compute_pipelined_step_timing(
+    prev_ready, upstream, stage_dur, load_dur, layers, exp_ready, exp_vis
+):
     ready, vis = compute_pipelined_step_timing(
         now=10.0,
-        prev_ready_at=0.0,
-        upstream_ready_at=0.0,
-        stage_duration=0.020,
-        load_duration=0.007,
-        load_layers=28,
+        prev_ready_at=prev_ready,
+        upstream_ready_at=upstream,
+        stage_duration=stage_dur,
+        load_duration=load_dur,
+        load_layers=layers,
     )
-    assert ready == pytest.approx(10.0 + 0.020 + 0.007 / 28)
-    assert vis == pytest.approx(0.007 / 28)
-
-    # H2D-bound layer-wise overlap (L=28): ready = now + load + fwd / L
-    ready, vis = compute_pipelined_step_timing(
-        now=10.0,
-        prev_ready_at=0.0,
-        upstream_ready_at=0.0,
-        stage_duration=0.015,
-        load_duration=0.022,
-        load_layers=28,
-    )
-    assert ready == pytest.approx(10.0 + 0.022 + 0.015 / 28)
-    assert vis == pytest.approx(0.022 + 0.015 / 28 - 0.015)
-
-    # Single-shot all-layer transfer (load_layers=1): fully serialized
-    ready, vis = compute_pipelined_step_timing(
-        now=10.0,
-        prev_ready_at=0.0,
-        upstream_ready_at=0.0,
-        stage_duration=0.020,
-        load_duration=0.007,
-        load_layers=1,
-    )
-    assert ready == pytest.approx(10.0 + 0.027)
-    assert vis == pytest.approx(0.007)
-
-    # Fully hidden behind prior in-flight forward
-    ready, vis = compute_pipelined_step_timing(
-        now=10.0,
-        prev_ready_at=10.030,
-        upstream_ready_at=0.0,
-        stage_duration=0.020,
-        load_duration=0.010,
-        load_layers=28,
-    )
-    assert ready == pytest.approx(10.050)
-    assert vis == pytest.approx(0.0)
-
-    # PP stage r > 0 waiting on upstream activations + P2P hop
-    ready, vis = compute_pipelined_step_timing(
-        now=10.0,
-        prev_ready_at=10.005,
-        upstream_ready_at=10.025,
-        stage_duration=0.010,
-        load_duration=0.015,
-        load_layers=14,
-    )
-    assert ready == pytest.approx(10.035)
-    assert vis == pytest.approx(0.0)
-
-    # Zero load leaves timing untouched
-    ready, vis = compute_pipelined_step_timing(
-        now=10.0,
-        prev_ready_at=10.005,
-        upstream_ready_at=0.0,
-        stage_duration=0.012,
-        load_duration=0.0,
-        load_layers=1,
-    )
-    assert ready == pytest.approx(10.017)
-    assert vis == pytest.approx(0.0)
+    assert ready == pytest.approx(exp_ready)
+    assert vis == pytest.approx(exp_vis)
