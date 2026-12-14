@@ -706,11 +706,21 @@ def test_physical_batches_keep_their_layout(stubbed):
     assert (probe["bsz"], probe["seq_len"]) == (4, 64)
 
 
-def test_auto_measures_against_the_platform_default(monkeypatch):
+@pytest.mark.parametrize(
+    "capability, expected",
+    [
+        ((8, 0), "triton_attn"),
+        ((9, 0), "fa3"),
+        ((10, 0), "fa4"),
+        ((12, 0), "fa4"),
+        ((12, 1), "fa4"),
+    ],
+)
+def test_auto_measures_against_the_platform_default(monkeypatch, capability, expected):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
-    monkeypatch.setattr(vision, "get_device_capability", lambda: (12, 0))
-    assert vision._default_backend("auto") == "triton_attn"
-    assert vision._default_backend(None) == "triton_attn"
+    monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
+    assert vision._default_backend("auto") == expected
+    assert vision._default_backend(None) == expected
     assert vision._default_backend("sdpa") == "sdpa"
 
 
