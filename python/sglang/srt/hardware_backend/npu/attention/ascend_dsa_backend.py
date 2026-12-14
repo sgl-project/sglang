@@ -145,11 +145,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             layout_query == "BSND"
             and envs.SGLANG_NPU_DSA_COALESCED_DMA.get()
-            and query.shape[1:] == (5, 8, 512)
+            and query.ndim == 4
+            and query.shape[-1] == 512
+            and 0 < query.shape[-2] <= 8
             and query.dtype == torch.bfloat16
-            and key.shape[1:] == (128, 1, 512)
+            and key.ndim == 4
+            and key.shape[1] > 0
+            and key.shape[1] <= 1024  # sgl-kernel-npu SFA tiler limit
+            and key.shape[1] % 16 == 0
+            and key.shape[2:] == (1, 512)
             and key.dtype == torch.bfloat16
-            and sparse_indices.shape[-1] == 2051
             and self.qk_rope_head_dim == 0
             and is_npu_arch35()
             and hasattr(torch.ops.npu, "sgl_sparse_flash_attention")
@@ -190,7 +195,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             and self.dsa_index_kpool > 1
             and self.qk_rope_head_dim == 0
             and self.kv_cache_dtype == torch.bfloat16
-            and self.speculative_num_draft_tokens == 5
             and is_npu_arch35()
         ):
             # Stock verification uses the complete fixed-width Q row count
@@ -484,12 +488,9 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
         ):
             return
         attention = self.attn_backends[0]
-        config = model_runner.model_config.hf_config
-        config = getattr(config, "text_config", config)
         self._fused_draft_metadata = (
-            getattr(config, "model_type", None) == "glm5_next_text"
-            and attention.page_size == 128
-            and attention.dsa_index_kpool == 4
+            attention.page_size > 0
+            and attention.dsa_index_kpool > 1
             and attention.speculative_num_draft_tokens == speculative_num_steps + 1
             and attention.kv_cache_dtype == torch.bfloat16
             and attention.qk_rope_head_dim == 0
@@ -559,6 +560,8 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
                         slot_table,
                         max_len,
                         active_batch,
+                        page_size=backends[0].page_size,
+                        pool_ratio=backends[0].dsa_index_kpool,
                     )
                     for backend, values in zip(backends, metadata, strict=True):
                         backend.forward_metadata = values

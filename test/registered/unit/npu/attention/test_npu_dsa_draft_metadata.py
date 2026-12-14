@@ -11,11 +11,14 @@ register_npu_ci(est_time=12, suite="extra-a-test-npu")
 
 
 @pytest.mark.parametrize("draft_width", [5, 6], ids=["D5", "D6"])
+@pytest.mark.parametrize("page_size,pool_ratio", [(64, 2), (128, 4), (256, 8)])
 @pytest.mark.parametrize(
     "bucket,prefix",
     [(1, 127), (8, 4096), (16, 16384), (32, 16384), (128, 65536)],
 )
-def test_draft_metadata_matches_stock_across_replays(draft_width, bucket, prefix):
+def test_draft_metadata_matches_stock_across_replays(
+    draft_width, page_size, pool_ratio, bucket, prefix
+):
     pytest.importorskip("torch_npu")
     if not hasattr(torch, "npu") or not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
@@ -29,7 +32,6 @@ def test_draft_metadata_matches_stock_across_replays(draft_width, bucket, prefix
     )
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    page_size = 128
     width = (prefix + page_size) // page_size + 2
     num_forwards = draft_width - 2
     slots = torch.arange(bucket, 0, -1, dtype=torch.int64, device="npu")
@@ -49,7 +51,9 @@ def test_draft_metadata_matches_stock_across_replays(draft_width, bucket, prefix
                 (bucket, width), 28, dtype=torch.int32, device="npu"
             ),
             pool_page_table=torch.zeros(
-                (bucket, (width + 3) // 4), dtype=torch.int32, device="npu"
+                (bucket, (width + pool_ratio - 1) // pool_ratio),
+                dtype=torch.int32,
+                device="npu",
             ),
             pool_query_ends=torch.zeros(bucket, dtype=torch.int64, device="npu"),
             pool_key_lens=torch.zeros(bucket, dtype=torch.int64, device="npu"),
@@ -60,7 +64,7 @@ def test_draft_metadata_matches_stock_across_replays(draft_width, bucket, prefix
     for step in range(num_forwards):
         backend = object.__new__(AscendDSAAttnBackend)
         backend.page_size = page_size
-        backend.dsa_index_kpool = 4
+        backend.dsa_index_kpool = pool_ratio
         backend.speculative_step_id = step
         backend.speculative_step_offset_npu = torch.tensor(step + 1, device="npu")
         backend.req_to_token = table
@@ -109,7 +113,14 @@ def test_draft_metadata_matches_stock_across_replays(draft_width, bucket, prefix
             backend.init_forward_metadata_out_graph(view)
 
         refresh_draft_metadata(
-            fused, indices, lengths, table, bound, 0 if idle else bucket
+            fused,
+            indices,
+            lengths,
+            table,
+            bound,
+            0 if idle else bucket,
+            page_size=page_size,
+            pool_ratio=pool_ratio,
         )
         for step, (outputs, backend) in enumerate(zip(fused, stock, strict=True)):
             assert tuple(t.data_ptr() for t in outputs) == addresses[step]

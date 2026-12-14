@@ -16,6 +16,7 @@ def _write_step(
     BLOCK_WIDTH: tl.constexpr,
     REAL_WIDTH: tl.constexpr,
     POOL_WIDTH: tl.constexpr,
+    POOL_RATIO: tl.constexpr,
 ):
     (
         seq_lens,
@@ -30,8 +31,8 @@ def _write_step(
     tl.store(seq_lens + row, seq_len)
     tl.store(cache_lens + row, seq_len)
     tl.store(query_ends + row, tl.minimum(row + 1, active_batch))
-    tl.store(key_lens + row, seq_len >> 2)
-    tl.store(tail_lens + row, seq_len & 3)
+    tl.store(key_lens + row, seq_len // POOL_RATIO)
+    tl.store(tail_lens + row, seq_len % POOL_RATIO)
     tl.store(
         blocks + row * BLOCK_WIDTH + columns,
         tl.where(columns < pages, gathered, 0),
@@ -40,13 +41,15 @@ def _write_step(
     real = real_pages + row * REAL_WIDTH + columns
     copy = (columns < pages) & (columns < REAL_WIDTH)
     pooled = (
-        ((columns & 3) == 0) & (columns < REAL_WIDTH) & ((columns >> 2) < POOL_WIDTH)
+        ((columns % POOL_RATIO) == 0)
+        & (columns < REAL_WIDTH)
+        & ((columns // POOL_RATIO) < POOL_WIDTH)
     )
     previous = tl.load(real, mask=pooled & ~copy, other=0)
     tl.store(real, gathered, mask=copy)
     tl.store(
-        pool_pages + row * POOL_WIDTH + (columns >> 2),
-        tl.where(copy, gathered, previous) >> 2,
+        pool_pages + row * POOL_WIDTH + (columns // POOL_RATIO),
+        tl.where(copy, gathered, previous) // POOL_RATIO,
         mask=pooled,
     )
 
@@ -64,6 +67,8 @@ def _refresh(
     BLOCK_WIDTH: tl.constexpr,
     REAL_WIDTH: tl.constexpr,
     POOL_WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    POOL_RATIO: tl.constexpr,
     TILE: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -72,18 +77,22 @@ def _refresh(
     raw_len = tl.load(seq_lens + row)
     # The tuple holds the addresses bound at capture. Its arity is known
     # at compile time, so each graph depth gets one unrolled kernel.
-    max_pages = (tl.minimum(base_max_len + len(step_buffers), TABLE_WIDTH) + 127) >> 7
+    max_pages = (
+        tl.minimum(base_max_len + len(step_buffers), TABLE_WIDTH) + PAGE_SIZE - 1
+    ) // PAGE_SIZE
     gathered = (
         tl.load(
-            slot_table + slot * TABLE_STRIDE + columns * 128,
+            slot_table + slot * TABLE_STRIDE + columns * PAGE_SIZE,
             mask=columns < max_pages,
             other=0,
         ).to(tl.int32)
-        >> 7
+        // PAGE_SIZE
     )
     for step in tl.static_range(len(step_buffers)):
         offset = step + 1
-        pages = (tl.minimum(base_max_len + offset, TABLE_WIDTH) + 127) >> 7
+        pages = (
+            tl.minimum(base_max_len + offset, TABLE_WIDTH) + PAGE_SIZE - 1
+        ) // PAGE_SIZE
         _write_step(
             row,
             columns,
@@ -95,6 +104,7 @@ def _refresh(
             BLOCK_WIDTH,
             REAL_WIDTH,
             POOL_WIDTH,
+            POOL_RATIO,
         )
 
 
@@ -112,7 +122,14 @@ def destination_buffers(metadata):
 
 
 def refresh_draft_metadata(
-    buffers, slots, seq_lens, token_table, base_max_len, active_batch
+    buffers,
+    slots,
+    seq_lens,
+    token_table,
+    base_max_len,
+    active_batch,
+    page_size,
+    pool_ratio,
 ):
     _, _, block, real, pool, *_ = buffers[0]
     block_width, real_width, pool_width = block.shape[1], real.shape[1], pool.shape[1]
@@ -128,5 +145,7 @@ def refresh_draft_metadata(
         block_width,
         real_width,
         pool_width,
+        page_size,
+        pool_ratio,
         triton.next_power_of_2(max(block_width, real_width)),
     )

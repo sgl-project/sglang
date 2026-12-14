@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 VocabShard = VocabShardView
 
 
+def declares_npu_sharded_output(model, *, draft: bool) -> bool:
+    """The outer forward returns the processor output without consuming logits.
+
+    Require a direct declaration so subclasses with a different forward cannot
+    inherit the contract accidentally. Undeclared models keep the native path.
+    """
+    name = "supports_npu_sharded_draft_top1" if draft else "supports_npu_sharded_verify"
+    return type(model).__dict__.get(name, False) is True
+
+
 def spec_allows_vocab_shards(spec) -> bool:
     """Whether the server's verify rule can accept or reject on shard keys."""
     return (
@@ -677,19 +687,3 @@ def reduce_sharded_token_keys(
     gathered = torch.empty(world * keys.numel(), dtype=torch.int64, device=keys.device)
     tp_group.all_gather_into_tensor(gathered, keys.view(-1))
     return keys_to_tokens(gathered, world, splits)
-
-
-def gather_full_logits(
-    logits: torch.Tensor, shard: VocabShard, tp_group
-) -> torch.Tensor:
-    """The FP32 [rows, vocab_size] logits the stock verify builds: all-gather, slice
-    to the vocabulary, cast."""
-    tp, rows = tp_group.world_size, logits.shape[0]
-    # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
-    # memory, which the post-verify graph capture cannot record
-    out = torch.empty(
-        (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
-    )
-    tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
-    full = out.movedim(0, 1).reshape(rows, -1)
-    return full[:, : shard.vocab_size].float()

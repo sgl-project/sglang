@@ -298,6 +298,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
         draft_model = self.draft_runner.model
+        from sglang.srt.speculative.sharded_verify import declares_npu_sharded_output
+
         if (
             _is_npu
             and self.topk == 1
@@ -307,11 +309,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and get_parallel().pp_size == 1
             and self.hot_token_id is None
             and self.draft_runner.canary_manager is None
-            and type(draft_model).__name__ == "Glm5NextForConditionalGenerationNextN"
-            and envs.SGLANG_NPU_GLM_SHARDED_DRAFT_TOP1.get()
+            and declares_npu_sharded_output(draft_model, draft=True)
+            and getattr(draft_model, "logits_processor", None) is not None
+            and (
+                envs.SGLANG_NPU_SHARDED_DRAFT_TOP1.get()
+                or envs.SGLANG_NPU_GLM_SHARDED_DRAFT_TOP1.get()
+            )
         ):
-            draft_model.logits_processor.npu_glm_sharded_draft_top1 = True
-            logger.info("GLM NEXTN uses vocabulary-sharded top-1 draft proposals")
+            draft_model.logits_processor.npu_sharded_draft_top1 = True
+            logger.info("Draft uses vocabulary-sharded top-1 proposals")
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
         self.use_fused_draft_sample = (
@@ -1040,11 +1046,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 vocab_width = (
-                    self.draft_probs_vocab_size if logits_output.next_token_logits is None
+                    self.draft_probs_vocab_size
+                    if logits_output.next_token_logits is None
                     else logits_output.next_token_logits.shape[-1]
                 )
                 maybe_detect_oob(
-                    topk_index, 0, vocab_width,
+                    topk_index,
+                    0,
+                    vocab_width,
                     f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_width}",
                 )
                 if self.hot_token_id is not None:
@@ -1533,9 +1542,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
             if draft_logits_output.draft_top1_token_ids is not None:
-                draft_logits_output.draft_top1_token_ids = draft_logits_output.draft_top1_token_ids[select_index]
+                draft_logits_output.draft_top1_token_ids = (
+                    draft_logits_output.draft_top1_token_ids[select_index]
+                )
             else:
-                draft_logits_output.next_token_logits = draft_logits_output.next_token_logits[select_index]
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index

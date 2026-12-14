@@ -3,11 +3,14 @@
 import unittest
 
 import torch
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    gather_full_logits,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     _npu_sharded_target_tokens,
-    gather_full_logits,
+    declares_npu_sharded_output,
     key_splits,
     keys_to_tokens,
     shard_keys,
@@ -37,6 +40,22 @@ class _FakeGroup:
 
 
 class TestNpuShardedGreedy(CustomTestCase):
+    def test_model_declares_output_contract(self):
+        class GenericTarget:
+            supports_npu_sharded_verify = True
+
+        class GenericDraft:
+            supports_npu_sharded_draft_top1 = True
+
+        class UndeclaredSubclass(GenericTarget):
+            pass
+
+        self.assertTrue(declares_npu_sharded_output(GenericTarget(), draft=False))
+        self.assertFalse(declares_npu_sharded_output(GenericTarget(), draft=True))
+        self.assertTrue(declares_npu_sharded_output(GenericDraft(), draft=True))
+        self.assertFalse(declares_npu_sharded_output(GenericDraft(), draft=False))
+        self.assertFalse(declares_npu_sharded_output(UndeclaredSubclass(), draft=False))
+
     def test_matches_argmax_with_ties_and_padding(self):
         inputs = [
             [0, 2, 2, 2, 0],

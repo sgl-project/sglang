@@ -72,6 +72,7 @@ def bind_eagle_runtime_hooks(
         bind_speculative_runtime_hooks,
     )
     from sglang.srt.layers.logits_processor import LogitsProcessor
+    from sglang.srt.speculative.sharded_verify import declares_npu_sharded_output
 
     hooks = bind_speculative_runtime_hooks(model, STOCK_SPECULATIVE_RUNTIME_HOOKS)
 
@@ -80,14 +81,14 @@ def bind_eagle_runtime_hooks(
     ]
     model_class = type(model).__name__
     supported_model = (
-        model_class == "Glm5NextForConditionalGeneration"
+        declares_npu_sharded_output(model, draft=False)
         if _is_npu
         else model_class in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
     )
     if supports_sharded_verify and supported_model and len(processors) == 1:
         # Only callers whose post-verify consumer understands the shard marker
-        # and validated outer target models opt in. Exact class-name matching
-        # deliberately excludes MTP draft models and unvalidated subclasses.
+        # and compatible outer target models opt in. NPU model classes must
+        # declare this contract directly, not inherit it accidentally.
         processors[0].enable_sharded_verify(
             # A provider's local keys; the stock policy declines every
             # temperature row.

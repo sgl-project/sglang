@@ -126,7 +126,8 @@ class TestSparseAttentionDispatch(CustomTestCase):
                 (False, True, "BSND", key, native),
                 (True, False, "BSND", key, native),
                 (True, True, "TND", key, native),
-                (True, True, "BSND", key[:, :64], native),
+                (True, True, "BSND", key[:, :64], registered),
+                (True, True, "BSND", key[:, :63], native),
             ):
                 npu_ops = SimpleNamespace()
                 if op_available:
@@ -147,6 +148,30 @@ class TestSparseAttentionDispatch(CustomTestCase):
                         ),
                         expected,
                     )
+            with (
+                dsa_mod.envs.SGLANG_NPU_DSA_COALESCED_DMA.override(True),
+                patch.object(
+                    torch.ops,
+                    "npu",
+                    SimpleNamespace(sgl_sparse_flash_attention=object()),
+                ),
+            ):
+                for width, topk in ((1, 64), (6, 257), (9, 1024)):
+                    with self.subTest(width=width, topk=topk):
+                        q = torch.zeros((2, width, 8, 512), dtype=torch.bfloat16)
+                        ix = torch.zeros((2, width, 1, topk), dtype=torch.int32)
+                        self.assertIs(
+                            backend._get_unquantized_sparse_attention(
+                                q, key, ix, "BSND"
+                            ),
+                            registered,
+                        )
+                q = torch.zeros((2, 6, 16, 512), dtype=torch.bfloat16)
+                ix = torch.zeros((2, 6, 1, 257), dtype=torch.int32)
+                self.assertIs(
+                    backend._get_unquantized_sparse_attention(q, key, ix, "BSND"),
+                    native,
+                )
 
 
 class TestGetTopkNpu(CustomTestCase):
