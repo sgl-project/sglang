@@ -56,6 +56,7 @@ from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
     PrimsTSFamily,
     PrimsTSVerifyAttention,
     parse_batch_splits,
+    parse_draft_bs_plans,
     prims_ts_window_split_supported,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
@@ -846,7 +847,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             "target": envs.SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS.get(),
             "swa": 0,  # one CTA per Q tile unless a window-split table applies
         }
-        split_kv_mode, config_fields = "", ()
+        split_kv_mode, config_fields, bs_plans = "", (), ()
         if draft:
             # 32 forced splits per (request, KV head), standalone reducer, 16-row Q
             # tiles (four Q-tile CTAs per split over the 56 grouped rows), 6 KV
@@ -854,6 +855,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             splits = {"target": _PRIMS_TS_DRAFT_SPLITS, "swa": _PRIMS_TS_DRAFT_SPLITS}
             split_kv_mode = "gmem_reduction_with_separate_kernel"
             config_fields = _PRIMS_TS_DRAFT_CONFIG_FIELDS
+            # SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: per-batch draft plans from a
+            # minimum batch size up.
+            bs_plans = parse_draft_bs_plans(
+                envs.SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS.get(),
+                _PRIMS_TS_DRAFT_SPLITS,
+                dict(_PRIMS_TS_DRAFT_CONFIG_FIELDS),
+            )
         reducer = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER.get().strip()
         if reducer:
             from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (
@@ -962,6 +970,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 launch_fields=launch_fields,
                 early_trigger=early_trigger,
                 reducer=reducer,
+                bs_plans=bs_plans,
                 **family,
             )
         if not families:

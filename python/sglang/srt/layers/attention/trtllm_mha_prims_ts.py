@@ -91,6 +91,11 @@ class PrimsTSFamily:
     # True applies it at every q_len (VR L0: 5 splits tile_q 16 at q_len 7 B5-8
     # 5.17-5.28 us vs 6.22-6.28 skipped; the "vts" table only).
     split_entries_any_q_len: bool = False
+    # SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: ((min_bs, splits, config_fields), ...)
+    # in ascending min_bs; a batch >= min_bs takes the largest such entry's splits
+    # and fields instead of ``splits`` / ``config_fields`` (and over
+    # ``batch_splits``).
+    bs_plans: tuple = ()
 
     def uses_pdl(self) -> bool:
         return any(k == "use_pdl" and v for k, v in self.launch_fields)
@@ -114,7 +119,17 @@ class PrimsTSFamily:
                 return (max_batch, splits, split_fields)
         return None
 
+    def _bs_plan(self, batch_size: int):
+        chosen = None
+        for entry in self.bs_plans:
+            if batch_size >= entry[0]:
+                chosen = entry
+        return chosen
+
     def fields_for(self, batch_size: int, q_len: int = 0) -> tuple:
+        plan = self._bs_plan(batch_size)
+        if plan is not None:
+            return plan[2]
         entry = self._split_entry(batch_size, q_len)
         if entry is None or not entry[2]:
             return self.config_fields
@@ -123,6 +138,9 @@ class PrimsTSFamily:
         return tuple(merged.items())
 
     def splits_for(self, batch_size: int, q_len: int = 0) -> int:
+        plan = self._bs_plan(batch_size)
+        if plan is not None:
+            return plan[1]
         if any(batch_size <= max_batch for max_batch, _, _ in self.batch_splits):
             entry = self._split_entry(batch_size, q_len)
             if entry is None:
@@ -132,12 +150,44 @@ class PrimsTSFamily:
 
     def per_batch(self) -> bool:
         """Whether the plan (and its scratch) depends on the batch beyond its size."""
-        return bool(self.batch_splits)
+        return bool(self.batch_splits or self.bs_plans)
 
 
 _BOOL_CONFIG_FIELDS = frozenset(
     {"use_keeps_mma_ab", "groups_tokens_heads_q", "use_pdl", "early_launch_dependents"}
 )
+
+
+def parse_draft_bs_plans(spec: str, splits: int, fields: dict) -> tuple:
+    """``"min_bs:tile_q:splits:kv_stages[,...]"`` -> ((min_bs, splits, fields), ...),
+    ascending min_bs (SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS); a 0 field keeps the
+    draft family's value (``splits`` / ``fields``)."""
+    plans = []
+    for item in (spec or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        parts = item.split(":")
+        if len(parts) != 4:
+            raise ValueError(
+                f"SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS entry {item!r}: want "
+                "min_bs:tile_q:splits:kv_stages"
+            )
+        min_bs, tile_q, n_splits, stages = (int(p) for p in parts)
+        if min_bs < 1 or min(tile_q, n_splits, stages) < 0:
+            raise ValueError(f"SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS entry {item!r}")
+        entry_fields = dict(fields)
+        if tile_q > 0:
+            entry_fields["tile_size_q"] = tile_q
+        if stages > 0:
+            entry_fields["kv_stages"] = stages
+        plans.append(
+            (
+                min_bs,
+                max(2, n_splits) if n_splits > 0 else splits,
+                tuple(entry_fields.items()),
+            )
+        )
+    return tuple(sorted(plans, key=lambda e: e[0]))
 
 
 def parse_config_fields(spec: str) -> tuple:

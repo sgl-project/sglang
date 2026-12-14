@@ -183,6 +183,55 @@ class TestEarlyRelease(CustomTestCase):
             self.assertEqual(extra[0][0], "sglang_prims_ts_early_release")
 
 
+class TestDraftPlanBs(CustomTestCase):
+    """SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: per-batch draft plans from a minimum
+    batch size up (P3's "3:32:16:6,8:32:8:6,14:32:16:6")."""
+
+    _DRAFT = {"tile_size_q": 16, "kv_stages": 6}
+
+    def _family(self, spec):
+        plans = trtllm_mha_prims_ts.parse_draft_bs_plans(spec, 32, self._DRAFT)
+        return trtllm_mha_prims_ts.PrimsTSFamily(
+            name="swa",
+            mask_type="causal",
+            window_left=127,
+            num_qo_heads=8,
+            num_kv_heads=1,
+            head_dim=128,
+            splits=32,
+            config_fields=tuple(self._DRAFT.items()),
+            bs_plans=plans,
+        )
+
+    def test_entries_apply_from_their_min_batch(self):
+        fam = self._family("3:32:16:6,8:32:8:6,14:32:16:6")
+        self.assertTrue(fam.per_batch())
+        tq16 = (("tile_size_q", 16), ("kv_stages", 6))
+        tq32 = (("tile_size_q", 32), ("kv_stages", 6))
+        for bs, splits, fields in (
+            (1, 32, tq16),
+            (2, 32, tq16),
+            (3, 16, tq32),
+            (7, 16, tq32),
+            (8, 8, tq32),
+            (13, 8, tq32),
+            (14, 16, tq32),
+            (40, 16, tq32),
+        ):
+            self.assertEqual(fam.splits_for(bs, 8), splits, bs)
+            self.assertEqual(fam.fields_for(bs, 8), fields, bs)
+
+    def test_zero_fields_keep_the_draft_default_and_empty_is_off(self):
+        fam = self._family("4:0:0:0")
+        self.assertEqual(fam.splits_for(5), 32)
+        self.assertEqual(dict(fam.fields_for(5)), self._DRAFT)
+        self.assertFalse(self._family("").per_batch())
+        with self.assertRaises(ValueError):
+            trtllm_mha_prims_ts.parse_draft_bs_plans("3:32:16", 32, self._DRAFT)
+        with self.assertRaises(ValueError):
+            trtllm_mha_prims_ts.parse_draft_bs_plans("0:32:16:6", 32, self._DRAFT)
+
+
 class TestWideReducerMode(CustomTestCase):
     def test_parse_and_resolve(self):
         from sglang.srt.layers.attention.trtllm_mha_prims_ts_reducer import (

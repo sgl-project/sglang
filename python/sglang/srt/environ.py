@@ -1696,6 +1696,11 @@ class Envs:
     # 16-row Q tiles, 6 KV stages, standalone reducer. Any plan/validation failure,
     # or a call it does not cover, falls back to trtllm-gen.
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT = EnvBool(False)
+    # Per-batch plans of the Prims-TS draft family (with ..._PRIMS_TS_DRAFT):
+    # "min_bs:tile_q:splits:kv_stages[,...]"; a batch >= min_bs takes the entry with
+    # the largest such min_bs (0 keeps the draft default: tile_q 16, 32 splits, 6
+    # stages). "" (default): one draft plan at every batch.
+    SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS = EnvStr("")
     # Any Prims-TS verify family that would fall back to trtllm-gen (a plan or run
     # failure, an uncovered call, a CUDA graph captured without a plan, a family
     # that cannot be served here) raises instead: gates and recipes that require
