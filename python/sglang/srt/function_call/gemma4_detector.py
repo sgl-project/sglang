@@ -250,6 +250,16 @@ def _find_matching_brace(text: str) -> int:
     return (i - 1) if depth == 0 else -1
 
 
+def _extract_arguments(text: str, *, block_closed: bool) -> Optional[tuple[str, int]]:
+    """Return the arguments and consumed length within the current tool block."""
+    match_idx = _find_matching_brace(text)
+    if match_idx != -1:
+        return text[:match_idx], match_idx + 1
+    if block_closed:
+        return text.rstrip().removesuffix("}"), len(text)
+    return None
+
+
 class Gemma4Detector(BaseFormatDetector):
     def __init__(self):
         super().__init__()
@@ -282,13 +292,10 @@ class Gemma4Detector(BaseFormatDetector):
                 if brace != -1:
                     func_name = inner[5:brace]
                     args_content = inner[brace + 1 :]
-                    match_idx = _find_matching_brace(args_content)
-                    if match_idx != -1:
-                        results.append((func_name, args_content[:match_idx]))
-                    elif end != -1:
-                        results.append(
-                            (func_name, args_content.rstrip().removesuffix("}"))
-                        )
+                    parsed = _extract_arguments(args_content, block_closed=end != -1)
+                    if parsed is not None:
+                        args_str, _ = parsed
+                        results.append((func_name, args_str))
             # An unclosed block (output cut by max_tokens) is dropped from the text
             # unless its arguments are complete, as streaming does.
             if end == -1:
@@ -416,26 +423,27 @@ class Gemma4Detector(BaseFormatDetector):
                             self.parsed_pos += 1
                             continue
                     else:
-                        # Parsing arguments (looking for balancing })
-                        match_idx = _find_matching_brace(current_slice)
-                        if match_idx != -1:
-                            args_str = current_slice[:match_idx]
-                            arguments = _parse_gemma4_args(args_str)
-
-                            calls.append(
-                                ToolCallItem(
-                                    tool_index=self.current_tool_id,
-                                    parameters=json.dumps(
-                                        arguments, ensure_ascii=False
-                                    ),
-                                )
-                            )
-                            self.parsed_pos += match_idx + 1
-                            self.current_func_name = None
-                            continue
-                        else:
-                            # Incomplete arguments block
+                        end = current_slice.find(self.tool_call_end_token)
+                        block_closed = end != -1
+                        args_content = (
+                            current_slice[:end] if block_closed else current_slice
+                        )
+                        parsed = _extract_arguments(
+                            args_content, block_closed=block_closed
+                        )
+                        if parsed is None:
                             break
+
+                        args_str, consumed = parsed
+                        arguments = _parse_gemma4_args(args_str)
+                        calls.append(
+                            ToolCallItem(
+                                tool_index=self.current_tool_id,
+                                parameters=json.dumps(arguments, ensure_ascii=False),
+                            )
+                        )
+                        self.parsed_pos += consumed
+                        self.current_func_name = None
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
             logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)

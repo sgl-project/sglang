@@ -6154,6 +6154,22 @@ class TestGemma4Detector(CustomTestCase):
                 parsed = Gemma4Detector().detect_and_parse(text, self.tools)
                 self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
 
+    def test_streaming_recovers_unbalanced_call_before_adjacent_call(self):
+        first = '<|tool_call>call:get_weather{location:Enter name:<|"|>}<tool_call|>'
+        second = (
+            '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|> after'
+        )
+        for chunks in ([first, second], [first + second]):
+            with self.subTest(chunks=len(chunks)):
+                self.detector = Gemma4Detector()
+                text, calls = self._collect_streaming(chunks)
+                self.assertEqual(text, " after")
+                self.assertEqual(sorted(calls), [0, 1])
+                self.assertEqual(
+                    [json.loads(calls[i]["parameters"]) for i in (0, 1)],
+                    [{"location": "Enter name:"}, {"location": "Tokyo"}],
+                )
+
     def test_parse_streaming_increment(self):
         chunks = [
             "Some text ",
