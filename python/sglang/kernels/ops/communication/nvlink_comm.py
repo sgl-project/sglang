@@ -59,6 +59,38 @@ def _jit_push_module(dtype: torch.dtype, world_size: int) -> Module:
     )
 
 
+@cache_once
+def _jit_gather_cols_module(dtype: torch.dtype, num_unroll: int) -> Module:
+    args = make_cpp_args(dtype, is_arch_support_pdl())
+    return load_jit(
+        "vocab_gather_cols",
+        *args,
+        f"unroll{num_unroll}",
+        cuda_files=["distributed/vocab_gather_cols.cuh"],
+        cuda_wrappers=[
+            ("gather_cols", f"VocabGatherCols<{args}>::run<{num_unroll}>"),
+        ],
+    )
+
+
+def all_gather_cols(
+    comm: Communicator,
+    input: torch.Tensor,
+    out_mc_ptr: int,
+    *,
+    num_blocks: int,
+    num_unroll: int = 4,
+) -> None:
+    """Every rank multicast-stores its ``[rows, w]`` shard into the columns
+    ``[rank * w, (rank + 1) * w)`` of the symmetric ``[rows, world * w]`` output
+    whose multicast VA is ``out_mc_ptr`` (SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS).
+    Collective over the communicator's pull plane; ``num_blocks`` must be equal on
+    every rank, and ``w`` a multiple of ``num_unroll * 32`` 16-byte vectors."""
+    _jit_gather_cols_module(input.dtype, num_unroll).gather_cols(
+        comm, input, out_mc_ptr, num_blocks
+    )
+
+
 # `residual` on any of these is folded into the reduction; it may be shaped like
 # this rank's shard or like the whole tensor, of which this rank's slice is taken.
 def all_gather_push(

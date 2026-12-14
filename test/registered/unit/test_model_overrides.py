@@ -2549,6 +2549,148 @@ class TestErgoServingBundle(CustomTestCase):
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
+    def test_explicit_moe_a2a_none_keeps_allreduce_ep(self):
+        from sglang.srt.server_args import ServerArgs
+
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        tok = SimpleNamespace(control_protocol=None)
+        for explicit, expected in ((True, "none"), (False, "deepep_v2")):
+            with self.subTest(explicit=explicit), patch(target, return_value=tok):
+                kw = {"ep_size": 4, "moe_a2a_backend": "none"}
+                kw["_moe_a2a_backend_explicitly_set"] = explicit
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                self.assertEqual(resolution_result(sa, "moe_a2a_backend"), expected)
+        with (
+            patch(target, return_value=tok),
+            self.assertRaisesRegex(ValueError, "all-reduce EP"),
+        ):
+            sa = ServerArgs(model_path="dummy", ep_size=4, moe_a2a_backend="mori")
+            sa.resolve_once()
+            collect_model_override_declarations("ErgoForCausalLM", sa, None)
+
+    def test_static_mxfp4_allreduce_ep_on_rubin_defaults_to_prims_ts(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=None)
+        mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+        none = {"moe_a2a_backend": "none", "_moe_a2a_backend_explicitly_set": True}
+
+        def runner(sm=107, has_op=True, hf_config=mxfp4, **kw):
+            with (
+                patch.object(ergo_module, "get_tokenizer", return_value=tok),
+                patch.object(
+                    ergo_module, "_has_flashinfer_prims_ts_moe", return_value=has_op
+                ),
+                override_platform(is_sm100=sm in (100, 103, 107), device_sm=sm),
+            ):
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_config
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                return resolution_result(sa, "moe_runner_backend")
+
+        # The checkpoint declares MXFP4: no --quantization flag needed.
+        self.assertEqual(runner(ep_size=8, **none), "flashinfer_prims_ts")
+        self.assertEqual(
+            runner(ep_size=8, quantization="mxfp4", **none), "flashinfer_prims_ts"
+        )
+        # DeepEP v2 (implicit or explicit), TP-only, GB300 (SM103), no Prims-TS
+        # op, or MXFP4 quantized online from a BF16 checkpoint: DeepGEMM.
+        self.assertEqual(runner(ep_size=8), "deep_gemm")
+        deepep = {
+            "moe_a2a_backend": "deepep_v2",
+            "_moe_a2a_backend_explicitly_set": True,
+        }
+        self.assertEqual(runner(ep_size=8, **deepep), "deep_gemm")
+        self.assertEqual(runner(ep_size=1, **none), "deep_gemm")
+        self.assertEqual(runner(sm=103, ep_size=8, **none), "deep_gemm")
+        self.assertEqual(runner(has_op=False, ep_size=8, **none), "deep_gemm")
+        online = {"hf_config": None, "quantization": "mxfp4"}
+        self.assertEqual(runner(ep_size=8, **online, **none), "deep_gemm")
+        # An explicit runner stays; flashinfer_prims_ts with EP needs all-reduce EP.
+        explicit = {"moe_runner_backend": "deep_gemm"}
+        self.assertEqual(runner(ep_size=8, **explicit, **none), "deep_gemm")
+        explicit = {"moe_runner_backend": "flashinfer_prims_ts"}
+        self.assertEqual(runner(ep_size=8, **explicit, **none), "flashinfer_prims_ts")
+        with self.assertRaisesRegex(ValueError, "requires --moe-a2a-backend none"):
+            runner(ep_size=8, **explicit)
+
+    def test_megamoe_backend_validation(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=None)
+        mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+
+        def resolved(is_sm100=True, hf_config=mxfp4, **kw):
+            with (
+                patch.object(ergo_module, "get_tokenizer", return_value=tok),
+                override_platform(is_cuda=True, is_sm100=is_sm100, device_sm=107),
+            ):
+                sa = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_config
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                keys = ("moe_a2a_backend", "moe_runner_backend")
+                return tuple(resolution_result(sa, k) for k in keys)
+
+        self.assertEqual(resolved(ep_size=8), ("megamoe", "deep_gemm"))
+        self.assertEqual(
+            resolved(ep_size=8, moe_runner_backend="deep_gemm"),
+            ("megamoe", "deep_gemm"),
+        )
+        with self.assertRaisesRegex(ValueError, "megamoe requires mxfp4"):
+            resolved(ep_size=8, hf_config=None)
+        with self.assertRaisesRegex(ValueError, "requires --moe-a2a-backend none"):
+            resolved(ep_size=8, moe_runner_backend="flashinfer_prims_ts")
+
+    def test_flashinfer_mxfp4_needs_allreduce_ep(self):
+        from sglang.srt.arg_groups.model_overrides import ergo as ergo_module
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=None)
+        mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+
+        def resolved(**kw):
+            with (
+                patch.object(ergo_module, "get_tokenizer", return_value=tok),
+                override_platform(is_cuda=True, is_sm100=True, device_sm=107),
+            ):
+                kw |= {"moe_runner_backend": "flashinfer_mxfp4", "ep_size": 4}
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, mxfp4
+                )
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                keys = ("moe_a2a_backend", "moe_runner_backend")
+                return tuple(resolution_result(sa, k) for k in keys)
+
+        none = {"moe_a2a_backend": "none", "_moe_a2a_backend_explicitly_set": True}
+        self.assertEqual(resolved(**none), ("none", "flashinfer_mxfp4"))
+        for kw in (
+            {},
+            {"moe_a2a_backend": "deepep_v2"},
+            {"moe_a2a_backend": "megamoe"},
+        ):
+            with (
+                self.subTest(**kw),
+                self.assertRaisesRegex(ValueError, "flashinfer_mxfp4 and EP>1"),
+            ):
+                resolved(**kw)
+
 
 if __name__ == "__main__":
     unittest.main()

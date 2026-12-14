@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
 
+from sglang.srt.distributed import reduction_policy
 from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
     NCCLLibrary,
     buffer_type,
@@ -157,6 +158,14 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
+        if reduction_policy.nccl_action("pynccl", "allreduce", tensor, op) == (
+            reduction_policy.UPCAST
+        ):
+            # FP32 accumulation: NCCL ring/tree sum BF16 per hop.
+            reduction_policy.upcast_inplace(
+                tensor, lambda work: self.all_reduce(work, op=op)
+            )
+            return
         stream = self._resolve_stream()
         self.nccl.ncclAllReduce(
             buffer_type(tensor.data_ptr()),
@@ -183,6 +192,16 @@ class PyNcclCommunicator:
 
         if out_tensor is None:
             out_tensor = torch.empty_like(in_tensor)
+
+        if reduction_policy.nccl_action("pynccl", "allreduce", in_tensor, op) == (
+            reduction_policy.UPCAST
+        ):
+            reduction_policy.upcast_outplace(
+                in_tensor,
+                out_tensor,
+                lambda i32, o32: self.outplace_all_reduce(i32, o32, op=op),
+            )
+            return out_tensor
 
         stream = self._resolve_stream()
         self.nccl.ncclAllReduce(
@@ -256,6 +275,16 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
+        func = "reduce" if sizes is not None else "reducescatter"
+        if reduction_policy.nccl_action("pynccl", func, input_tensor, op) == (
+            reduction_policy.UPCAST
+        ):
+            reduction_policy.upcast_outplace(
+                input_tensor,
+                output_tensor,
+                lambda i32, o32: self.reduce_scatter(o32, i32, op=op, sizes=sizes),
+            )
+            return
         stream = self._resolve_stream()
 
         if sizes is not None:

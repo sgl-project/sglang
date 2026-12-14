@@ -529,9 +529,15 @@ struct SPCollectiveKernel {
     CHECK_HOST(block_size >= 32 && block_size <= 512 && block_size % 32 == 0);
   }
 
-  static void check_pull_launch(uint32_t max_blocks, int64_t num_blocks, int64_t block_size) {
-    CHECK_HOST(num_blocks > 0 && num_blocks <= max_blocks);
+  /// The grid of a pull launch: `num_blocks` capped at the communicator's pull width (`get_pull_blocks()`: one block
+  /// per SM unless set, never above the semaphore count), since block i barriers on pull semaphore i. A request above
+  /// it is clamped, as the fused pull all-reduce does (distributed/fused_all_reduce/pull/launch.cuh), so a width tuned
+  /// on a larger part (192 on VR's 212 SMs) still launches on GB300's 152. The pull kernels are grid-stride loops over
+  /// independent 16 B vectors: the width changes which thread moves a vector, never the result.
+  static int64_t pull_launch_blocks(uint32_t max_blocks, int64_t num_blocks, int64_t block_size) {
+    CHECK_HOST(num_blocks > 0);
     CHECK_HOST(block_size >= 32 && block_size <= 1024 && block_size % 32 == 0);
+    return std::min<int64_t>(num_blocks, max_blocks);
   }
 
   static void reduce_scatter_res(
@@ -649,7 +655,7 @@ struct SPCollectiveKernel {
       int64_t block_size) {
     const auto& pull = ref.get()->get_pull_obj();
     CHECK_HOST(output_mc_ptr != 0) << "direct all-gather needs symmetric output";
-    check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
+    num_blocks = pull_launch_blocks(ref.get()->get_pull_blocks(), num_blocks, block_size);
     auto params = make_params(*ref.get(), output, input, std::nullopt, false);
     bind_pull(params, pull);
     params.input = static_cast<const uint8_t*>(input.data_ptr());
@@ -670,7 +676,7 @@ struct SPCollectiveKernel {
       int64_t block_size) {
     const auto& pull = ref.get()->get_pull_obj();
     CHECK_HOST(input_mc_ptr != 0) << "pull RS needs symmetric input";
-    check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
+    num_blocks = pull_launch_blocks(ref.get()->get_pull_blocks(), num_blocks, block_size);
     auto params = make_params(*ref.get(), input, output, residual, residual_is_local);
     bind_pull(params, pull);
     params.input_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(input_mc_ptr));

@@ -1060,11 +1060,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * kv_size
             )
 
-            # SWA layer per-token memory (bytes)
+            # SWA layer per-token memory (bytes), at the window sub-pool's
+            # element size (SGLANG_OPT_SWA_KV_CACHE_DTYPE).
             self._swa_per_token = (
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * kv_size
+                * torch._utils._element_size(kvc.swa_kv_cache_dtype)
             )
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 

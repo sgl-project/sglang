@@ -4,7 +4,7 @@ import collections
 import logging
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -449,9 +449,57 @@ _use_sm107_splitk_tactics = False
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
 
 
+# (m, n, k) -> cluster split-K (mma_m, mma_n, split_k, stages) for rows above the 32
+# that FlashInfer's packaged kernel accepts; run on the vendored copy of the same
+# kernel (dense_bf16_gemm_sm100_splitk_epilogue, "none" epilogue) with its M bound
+# raised to _WIDE_SPLITK_MAX_M. Empty unless a model registers rows
+# (register_bf16_wide_splitk_tactics).
+_BF16_WIDE_SPLITK_TACTICS: dict[tuple[int, int, int], tuple[int, int, int, int]] = {}
+_WIDE_SPLITK_MAX_M = 128
+_wide_splitk_tactic = None
+_run_wide_splitk_dense = None
+
+
+def register_bf16_wide_splitk_tactics(
+    table: dict[tuple[int, int, int], tuple[int, int, int, int]],
+) -> None:
+    """Route ``(m, n, k)`` (32 < m <= 128) to the vendored cluster split-K kernel at
+    the given tactic; validated here so a bad row fails at load, not at capture."""
+    global _wide_splitk_tactic, _run_wide_splitk_dense
+    from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+        SplitKTactic,
+        run_splitk_dense,
+        validate_tactic,
+    )
+
+    for (m, n, k), tactic in table.items():
+        validate_tactic(SplitKTactic(*tactic), m, n, k, max_m=_WIDE_SPLITK_MAX_M)
+    _wide_splitk_tactic = SplitKTactic
+    _run_wide_splitk_dense = run_splitk_dense
+    _BF16_WIDE_SPLITK_TACTICS.update(table)
+
+
+def register_bf16_splitk_tactics(
+    *,
+    cluster: Mapping[tuple[int, int, int], tuple[int, int, int, int]],
+    warp: Mapping[tuple[int, int, int], tuple[int, int, int, int, int]],
+) -> None:
+    """Route a model's exact ``(m, n, k)`` dense BF16 GEMMs to FlashInfer's cluster or
+    warp split-K with the tactics it measured (cutedsl backend only); warp entries win,
+    as in the built-in tables. Call before the tactics are precompiled."""
+    _BF16_SPLITK_TUNED_TACTICS.update(cluster)
+    _BF16_WARP_SPLITK_TUNED_TACTICS.update(warp)
+    if _active_warp_splitk_tactics is not _BF16_WARP_SPLITK_TUNED_TACTICS:
+        _active_warp_splitk_tactics.update(warp)
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
+    return (
+        key in _BF16_SPLITK_TUNED_TACTICS
+        or key in _active_warp_splitk_tactics
+        or key in _BF16_WIDE_SPLITK_TACTICS
+    )
 
 
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -469,7 +517,11 @@ def precompile_splitk_tactics(
     if not _enable_bf16_splitk_gemm:
         return False
     if keys is None:
-        keys = {**_BF16_SPLITK_TUNED_TACTICS, **_active_warp_splitk_tactics}
+        keys = {
+            **_BF16_SPLITK_TUNED_TACTICS,
+            **_active_warp_splitk_tactics,
+            **_BF16_WIDE_SPLITK_TACTICS,
+        }
     device = torch.cuda.current_device()
     for m, n, k in keys:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
@@ -644,6 +696,18 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
+    wide_tactic = _BF16_WIDE_SPLITK_TACTICS.get((m, n, k))
+    if wide_tactic is not None:
+        _run_wide_splitk_dense(
+            x_2d,
+            weight.T,
+            bias,
+            out,
+            True,
+            _wide_splitk_tactic(*wide_tactic),
+            max_m=_WIDE_SPLITK_MAX_M,
+        )
+        return out
     warp_tactic = _active_warp_splitk_tactics.get((m, n, k))
     if warp_tactic is not None:
         _run_warp_splitk_dense(

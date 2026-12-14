@@ -36,8 +36,11 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N tile sizes; kernel-N carries public M, which the grid tiles.
-_SUPPORTED_MMA_N = (8, 16, 32)
+#: Kernel-N tile sizes; kernel-N carries public M, which the grid tiles. 64 only
+#: for explicit wide-M tactics (rows above 32 with a raised ``max_m``; Ergo's GB300
+#: SGLANG_OPT_ERGO_GB_WIDE_ROWS): the grid tiles public M over grid-y, B tails are
+#: TMA zero-filled and the epilogue copy predicates the M tail, so no kernel change.
+_SUPPORTED_MMA_N = (8, 16, 32, 64)
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
 _SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8, 16)
@@ -216,6 +219,7 @@ __all__ = [
     "default_tactic",
     "run_splitk_dense",
     "run_splitk_dense_silu",
+    "run_splitk_dense_relu2",
     "run_splitk_dense_gate",
 ]
 
@@ -340,7 +344,9 @@ def _sigmoid_f32(v):
 
 
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
-_EPILOGUE_MODES = ("none", "silu", "gate")
+#: "relu2" stores relu2 of the bf16-rounded result, the bits of the GEMM
+#: followed by ``relu2(..., fast_math=False)``.
+_EPILOGUE_MODES = ("none", "silu", "gate", "relu2")
 
 #: Named barrier for the gate epilogue's SMEM staging round-trip.
 _GATE_BARRIER_ID = 7
@@ -689,7 +695,10 @@ class SplitKDenseGemmKernel:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(is_a and self.use_pdl):
+        # The relu2 epilogue leaves the trigger to the grid's exit: its dependent is
+        # the next GEMM (Ergo's shared-expert down), which on VR (sm_107) measured
+        # up to 2 us a layer slower when launched beside this kernel.
+        if cutlass.const_expr(is_a and self.use_pdl and self.epilogue_mode != "relu2"):
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -908,6 +917,17 @@ class SplitKDenseGemmKernel:
             if cutlass.const_expr(self.epilogue_mode == "silu"):
                 scaled = rAcc.load() * self.epilogue_scale
                 rAcc.store(scaled * _sigmoid_f32(scaled))
+
+            if cutlass.const_expr(self.epilogue_mode == "relu2"):
+                # relu2 of the bf16-rounded GEMM output, as the separate
+                # activation kernel computes it: fmaxf (max.f32), then the
+                # square rounded to bf16 by the store below.
+                rD.store(rAcc.load().to(c_dtype))
+                for value_idx in cutlass.range_constexpr(cute.size(rmem_layout)):
+                    positive = cute.arch.fmax(
+                        rD[value_idx].to(self.acc_dtype), cutlass.Float32(0.0)
+                    )
+                    rAcc[value_idx] = positive * positive
 
             if cutlass.const_expr(self.epilogue_mode == "gate"):
                 group = self.epilogue_group
@@ -1220,9 +1240,11 @@ def run_splitk_dense(
     out,
     pdl: bool,
     tactic: SplitKTactic,
+    *,
+    max_m: int = _MAX_M,
 ):
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
-    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
+    validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out), max_m=max_m)
     has_bias = bias is not None
     cute_tensors = _to_cute_swap(a, b, out, bias)
     compiled = _get_compiled_splitk_kernel(
@@ -1261,6 +1283,32 @@ def run_splitk_dense_silu(
         leading_dims=cute_tensors[4],
         epilogue_mode="silu",
         epilogue_scale=scale,
+    )
+    stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
+    compiled(*cute_tensors[:3], stream)
+    return out
+
+
+def run_splitk_dense_relu2(
+    a,
+    b,
+    out,
+    pdl: bool,
+    tactic: SplitKTactic,
+    *,
+    max_m: int = _MAX_M,
+):
+    """Run ``bf16(relu2(bf16(A[M,K] @ B[K,N])))``: the bits of ``run_splitk_dense``
+    with the same split_k followed by ``relu2(..., fast_math=False)``."""
+    validate_tactic(tactic, *_validate_runtime_tensors(a, b, None, out), max_m=max_m)
+    cute_tensors = _to_cute_swap(a, b, out, None)
+    compiled = _get_compiled_splitk_kernel(
+        dtype=a.dtype,
+        tactic=tactic,
+        use_pdl=pdl,
+        has_bias=False,
+        leading_dims=cute_tensors[4],
+        epilogue_mode="relu2",
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
     compiled(*cute_tensors[:3], stream)

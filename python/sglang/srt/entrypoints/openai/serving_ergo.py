@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import Any, Optional
@@ -11,6 +13,7 @@ from fastapi import HTTPException
 from sglang.srt.entrypoints.openai import chat_encoding_adapters as _cea
 from sglang.srt.entrypoints.openai.chat_encoding import continues_final_assistant
 from sglang.srt.entrypoints.openai.protocol import FunctionResponse, ToolCall
+from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.runtime_context import get_serving
 
@@ -188,6 +191,39 @@ _SPK_K = "system developer user assistant tool function".split()
 _SPK_V = "System System User Assistant CodeExecutor CodeExecutor".split()
 _SPEAKER_LABELS = dict(zip(_SPK_K, _SPK_V))
 
+# Per-message token cache. Agentic clients resend the whole history every turn and
+# encode_messages tokenizes each message text on its own, so the cached ids of a text
+# are exactly those a fresh encode gives. LRU keyed by (tokenizer path, text), bounded
+# by total cached tokens (SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS; 0 disables it).
+_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE: OrderedDict[tuple[str, str], list[int]] = OrderedDict()
+_TOKEN_CACHE_TOKENS = 0
+_TOKEN_CACHE_LOCK = threading.Lock()
+
+
+def _encode_text(tokenizer: Any, text: str) -> list[int]:
+    # Callers copy the ids into their own list; the cached list is never mutated.
+    global _TOKEN_CACHE_TOKENS
+    cap = envs.SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS.get()
+    path = getattr(tokenizer, "name_or_path", None)
+    if cap <= 0 or len(text) < _TOKEN_CACHE_MIN_CHARS or not path:
+        return tokenizer.encode(text)
+    key = (path, text)
+    with _TOKEN_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(key)
+        if hit is not None:
+            _TOKEN_CACHE.move_to_end(key)
+            return hit
+    ids = tokenizer.encode(text)
+    if len(ids) <= cap:
+        with _TOKEN_CACHE_LOCK:
+            if key not in _TOKEN_CACHE:
+                _TOKEN_CACHE[key] = ids
+                _TOKEN_CACHE_TOKENS += len(ids)
+                while _TOKEN_CACHE_TOKENS > cap and _TOKEN_CACHE:
+                    _TOKEN_CACHE_TOKENS -= len(_TOKEN_CACHE.popitem(last=False)[1])
+    return ids
+
 
 def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
     tools, thinking = kw.get("tools"), kw.get("thinking", True)
@@ -222,7 +258,7 @@ def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
             if role in ("system", "developer") and pending_tools:
                 # Concatenate before tokenizing so trailing "\n" merges as in training.
                 text, pending_tools = text + _format_tool_definitions(pending_tools), []
-            out += tokenizer.encode(text)
+            out += _encode_text(tokenizer, text)
         nxt = ordered[idx + 1] if idx + 1 < len(ordered) else None
         if not (nxt and nxt.get(_JOINED)) and not (cont and nxt is None):
             out.append(p.close_id)
@@ -281,8 +317,8 @@ def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
     c = _content_to_text(msg.get("content"), role="assistant")
     out = []
     if r or not joined:
-        out = [p.reasoning_open_id, *tok.encode(r), p.reasoning_close_id]
-    out += tok.encode(c)
+        out = [p.reasoning_open_id, *_encode_text(tok, r), p.reasoning_close_id]
+    out += _encode_text(tok, c)
     for call in msg.get("tool_calls") or []:
         fn = call["function"]
         args = fn.get("arguments") or {}
@@ -291,7 +327,7 @@ def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
             raise ValueError("Ergo assistant tool call arguments must be a JSON object")
         d = {"name": fn["name"], "arguments": args}
         js = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
-        out += [p.function_open_id, *tok.encode(js), p.function_close_id]
+        out += [p.function_open_id, *_encode_text(tok, js), p.function_close_id]
     return out
 
 

@@ -205,6 +205,11 @@ class ForceGreedy:
 _DRAFT_NOISE_DOMAIN = 0x2D2A9C317E44B1F3
 
 
+_VOCAB_PARALLEL_DRAFT = envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+_FUSED_MARKOV_STEP = envs.SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP.get()
+_DRAFT_VOCAB_GATHER_ROWS = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
+
+
 def draft_noise_key(random_seed: int) -> int:
     return (int(random_seed) ^ _DRAFT_NOISE_DOMAIN) & 0x7FFFFFFFFFFFFFFF
 
@@ -240,6 +245,7 @@ def _draft_step(
     sharded_accept: bool,
     sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
     last_step: bool,
+    defer_logits_gather: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
@@ -307,7 +313,10 @@ def _draft_step(
         else dict(
             vocab_start=shard.start,
             gather=shard.gather.gather_stacked,
-            gather_logits=None if sharded_accept else shard.gather,
+            # A deferred gather keeps this step's logits on the shard.
+            gather_logits=(
+                None if sharded_accept or defer_logits_gather else shard.gather
+            ),
         )
     )
     tokens = MarkovSampleStep.execute(
@@ -365,9 +374,34 @@ def draft_markov_block(
         and not sharded_accept
         else None
     )
+    # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: the steps keep their logits on the
+    # vocab shard and one gather after the block assembles the whole rows.
+    shard_logits = (
+        _deferred_shard_logits(markov_head, base_logits, logits_out)
+        if not greedy_draft and not sharded_accept
+        else None
+    )
+    if shard_logits is not None and _fused_markov_applies(
+        markov_head, base_logits, tp_sync
+    ):
+        tokens = _fused_markov_block(
+            markov_head=markov_head,
+            base_logits=base_logits,
+            anchor_tokens=prev_tokens,
+            step_temperatures=step_temperatures,
+            noise=noise,
+            shard_logits=shard_logits,
+        )
+        _gather_step_logits(markov_head, shard_logits, logits_out, bs * gamma)
+        noise.offset.add_(1)
+        return tokens, logits_out
     for step in range(gamma):
         step_base = base_logits[:, step]
-        step_out = None if greedy_draft else logits_out[:, step]
+        step_out = (
+            None
+            if greedy_draft
+            else (logits_out if shard_logits is None else shard_logits)[:, step]
+        )
         if (
             sm120_fold is not None
             and step == 0
@@ -392,13 +426,119 @@ def draft_markov_block(
             sharded_accept=sharded_accept,
             sm120_fold=sm120_fold,
             last_step=step == gamma - 1,
+            defer_logits_gather=shard_logits is not None,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
     if greedy_draft:
         return torch.stack(draft_tokens, dim=1), None
+    if shard_logits is not None:
+        _gather_step_logits(markov_head, shard_logits, logits_out, bs * gamma)
     noise.offset.add_(1)
     return torch.stack(draft_tokens, dim=1), logits_out
+
+
+def _gather_step_logits(markov_head, shard_logits, logits_out, rows: int) -> None:
+    """The vocab-parallel block's one gather of its kept step logits."""
+    local = shard_logits.view(rows, -1)
+    out = logits_out.view(rows, -1)
+    if _DRAFT_VOCAB_GATHER_ROWS > 0:
+        markov_head.vocab_shard.gather.gather_into(local, out)
+        return
+    full = markov_head.vocab_shard.gather(local)
+    out.copy_(full[:, : logits_out.shape[-1]])
+
+
+def _fused_markov_applies(markov_head, base_logits: torch.Tensor, tp_sync) -> bool:
+    """SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP for a vocab-parallel block: a vanilla
+    head whose bias is exactly the w2-shard GEMV of the previous token's w1 row."""
+    if not _FUSED_MARKOV_STEP or not base_logits.is_cuda:
+        return False
+    from sglang.srt.models.dspark import VanillaMarkov
+
+    if not isinstance(markov_head, VanillaMarkov):
+        return False
+    w1 = markov_head.markov_w1.weight
+    rank = int(markov_head.markov_rank)
+    return (
+        markov_head._w2_rows is not None
+        and markov_head._bias_is_w2_gemv()
+        and type(markov_head).init_state is VanillaMarkov.init_state
+        and markov_head.step_softcap is None
+        and markov_head.step_vocab_limit is None
+        and markov_head.step_logits_activation is None
+        and w1.dtype == markov_head.markov_w2.weight.dtype
+        and w1.is_contiguous()
+        and markov_head.markov_w2.weight.is_contiguous()
+        and rank & (rank - 1) == 0
+        and rank >= 16
+        and markov_head.vocab_shard.start % 4 == 0
+        and not tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+    )
+
+
+def _fused_markov_block(
+    *,
+    markov_head,
+    base_logits: torch.Tensor,
+    anchor_tokens: torch.Tensor,
+    step_temperatures: torch.Tensor,
+    noise: DraftNoise,
+    shard_logits: torch.Tensor,
+) -> torch.Tensor:
+    """The vocab-parallel block's steps, one fused kernel and one candidate
+    exchange each; returns the [bs, gamma] tokens."""
+    from sglang.kernels.ops.speculative.dspark.markov_fused_step import (
+        fused_markov_finish,
+        fused_markov_step,
+    )
+
+    bs, gamma = base_logits.shape[:2]
+    shard = markov_head.vocab_shard
+    w1 = markov_head.markov_w1.weight
+    w2 = markov_head.markov_w2.weight[markov_head._w2_rows]
+    tokens = torch.empty((bs, gamma), dtype=torch.int64, device=base_logits.device)
+    candidates = None
+    for step in range(gamma):
+        partial = fused_markov_step(
+            base_logits=base_logits[:, step],
+            w1=w1,
+            w2=w2,
+            anchor=anchor_tokens,
+            prev_candidates=candidates,
+            tokens_out=tokens,
+            temperatures=step_temperatures,
+            key=noise.key,
+            offset=noise.offset,
+            step=step,
+            logits_out=shard_logits[:, step],
+            vocab_start=shard.start,
+        )
+        candidates = shard.gather.gather_stacked(partial)
+    fused_markov_finish(candidates=candidates, tokens_out=tokens, col=gamma - 1)
+    return tokens
+
+
+def _deferred_shard_logits(
+    markov_head, base_logits: torch.Tensor, logits_out: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """[bs, gamma, shard width] step logits for a block whose whole-vocab
+    ``logits_out`` is gathered once after it (SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT);
+    None keeps the per-step gather."""
+    shard = markov_head.vocab_shard
+    if (
+        not _VOCAB_PARALLEL_DRAFT
+        or shard is None
+        or logits_out is None
+        or markov_head.step_logits_activation is not None
+        or base_logits.shape[-1] != shard.width
+        or logits_out.shape[-1] != markov_head.vocab_size
+        or not logits_out.is_contiguous()
+    ):
+        return None
+    return torch.empty(
+        base_logits.shape, dtype=logits_out.dtype, device=logits_out.device
+    )
 
 
 def sample_draft_block(

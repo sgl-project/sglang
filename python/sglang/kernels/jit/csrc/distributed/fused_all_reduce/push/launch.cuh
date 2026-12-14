@@ -23,7 +23,9 @@ using namespace sglang::device::distributed::push;
 // How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
 enum LaunchFlags : uint32_t {
   EMPTY_FLAG = 0,
-  // Release the dependent grid right after the push (Kimi K3); otherwise after the epilogue.
+  // Release the dependent grid right after the push (Kimi K3); otherwise after the epilogue. The 2-shot kernel honors
+  // it too (after its first push, partial -> owner); no 2-shot caller passed it before Ergo's
+  // SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH.
   TRIGGER_AFTER_PUSH = 1,
   // The entry's rows fit one wave: `__launch_bounds__(N, 1)` frees the registers ptxas needs to keep every gather of
   // the prologue in flight; entries that run several waves keep the default, which packs more CTAs per SM.
@@ -33,8 +35,8 @@ enum LaunchFlags : uint32_t {
   MULTICAST = 4,
 };
 
-// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
-// `kFlags`), for one (world size, hidden, cluster size, PDL).
+// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which reads only
+// `TRIGGER_AFTER_PUSH` of `kFlags`), for one (world size, hidden, cluster size, PDL).
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
   template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
@@ -62,12 +64,13 @@ struct PushLauncher {
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
     if constexpr (kTwoShot) {
+      constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;
       constexpr auto kernel = fused_all_reduce_2shot<
           kWorldSize,
           kHiddenSize,
           kClusterSize,
           kUsePDL,
-          /*kTriggerAfterPush=*/false,
+          kTriggerAfterPush,
           /*kMulticast=*/false,
           /*kOccupancy=*/0,
           PrologueT,

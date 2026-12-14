@@ -131,6 +131,114 @@ def update_trtllm_mha_graph_metadata_kernel(
             tl.store(swa_out_cache_loc_ptr + out_idx, translated, mask=in_range)
 
 
+@triton.jit
+def update_trtllm_mha_graph_metadata_page_parallel_kernel(
+    # inputs
+    req_pool_indices_ptr,  # [bs] int
+    seq_lens_ptr,  # [bs] int
+    req_to_token_ptr,  # [pool_size, req_to_token_stride] int32
+    swa_mapping_ptr,  # [full_size + page_size + 1] int64, or None
+    out_cache_loc_ptr,  # [num_out_tokens] int64, or None
+    qlens_ptr,  # [bs] int, or None (Q_MODE_CUMSUM only)
+    # outputs
+    cache_seqlens_ptr,  # [bs] int32
+    cu_seqlens_k_ptr,  # [bs + 1] int32
+    cu_seqlens_q_ptr,  # [bs + 1] int32, or None
+    page_table_ptr,  # [bs, page_table_stride] int32
+    swa_page_table_ptr,  # [bs, swa_page_table_stride] int32, or None
+    swa_out_cache_loc_ptr,  # [swa_out_len] int64, or None
+    # scalars
+    bs,
+    seqlen_offset,  # added to seq_lens for cache_seqlens / cu_seqlens_k
+    max_seq_pages,  # page-table columns to (re)write per row
+    q_stride,  # Q_MODE_STRIDED stride
+    num_out_tokens,  # valid prefix of out_cache_loc
+    swa_out_len,  # full swa_out_cache_loc length (zero-padded tail)
+    req_to_token_stride,
+    page_table_stride,
+    swa_page_table_stride,
+    # constexpr
+    PAGE_SIZE: tl.constexpr,
+    HAS_SWA: tl.constexpr,
+    HAS_SWA_OUT: tl.constexpr,
+    Q_MODE: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
+    BS_BLOCK: tl.constexpr,
+    # 1: the page tables are refreshed out-of-graph, so rebuild only the
+    # seqlen metadata. 0 = static pool, full rebuild.
+    SKIP_PAGE_TABLE: tl.constexpr = 0,
+):
+    # update_trtllm_mha_graph_metadata_kernel on a 2-D grid
+    # (SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL): axis 1 is the PAGE_BLOCK-page
+    # chunk of each row's page table, one program per chunk instead of one
+    # program looping over the row. Writes the same values.
+    pid = tl.program_id(axis=0)
+    chunk = tl.program_id(axis=1)
+
+    if pid < bs:
+        # One program per batch row: cache_seqlens + page table row(s).
+        seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
+        if chunk == 0:
+            tl.store(cache_seqlens_ptr + pid, seqlen)
+
+        if not SKIP_PAGE_TABLE:
+            req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
+            row_in = req_to_token_ptr + req_pool_index * req_to_token_stride
+            row_out = page_table_ptr + pid.to(tl.int64) * page_table_stride
+            if HAS_SWA:
+                swa_row_out = (
+                    swa_page_table_ptr + pid.to(tl.int64) * swa_page_table_stride
+                )
+            # Self-guard on the device-side seqlen: pages past cdiv(cache_seqlen,
+            # PAGE_SIZE) keep stale values the attention kernels never read.
+            num_live_pages = tl.minimum(tl.cdiv(seqlen, PAGE_SIZE), max_seq_pages)
+            if chunk * PAGE_BLOCK < num_live_pages:
+                page_idx = chunk * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
+                mask = page_idx < num_live_pages
+                token = tl.load(
+                    row_in + page_idx.to(tl.int64) * PAGE_SIZE, mask=mask, other=0
+                )
+                tl.store(row_out + page_idx, token // PAGE_SIZE, mask=mask)
+                if HAS_SWA:
+                    token64 = token.to(tl.int64)
+                    # Real req_to_token slots are >=0; the token>=0 guard + other=-1 mirror
+                    # the swa_out_cache_loc -1 sentinel (uniform handling, no wrap).
+                    swa_token = tl.load(
+                        swa_mapping_ptr + token64, mask=mask & (token64 >= 0), other=-1
+                    )
+                    swa_page = tl.where(swa_token < 0, -1, swa_token // PAGE_SIZE)
+                    tl.store(swa_row_out + page_idx, swa_page.to(tl.int32), mask=mask)
+    elif (pid == bs) & (chunk == 0):
+        # Single program: cu_seqlens_k (+ optional cu_seqlens_q) cumsum.
+        offs = tl.arange(0, BS_BLOCK)
+        mask = offs < bs
+        seqlens = (tl.load(seq_lens_ptr + offs, mask=mask, other=0)).to(tl.int32)
+        seqlens = tl.where(mask, seqlens + seqlen_offset, 0)
+        tl.store(cu_seqlens_k_ptr + 1 + offs, tl.cumsum(seqlens, axis=0), mask=mask)
+        if Q_MODE == 1:  # Q_MODE_CUMSUM
+            qlens = tl.load(qlens_ptr + offs, mask=mask, other=0).to(tl.int32)
+            qlens = tl.where(mask, qlens, 0)
+            tl.store(cu_seqlens_q_ptr + 1 + offs, tl.cumsum(qlens, axis=0), mask=mask)
+        if Q_MODE == 2:  # Q_MODE_STRIDED
+            tl.store(
+                cu_seqlens_q_ptr + 1 + offs,
+                ((offs + 1) * q_stride).to(tl.int32),
+                mask=mask,
+            )
+    elif chunk == 0:
+        # Remaining programs: swa_out_cache_loc translate + zero padding.
+        if HAS_SWA_OUT:
+            out_idx = (pid - bs - 1) * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
+            in_range = out_idx < swa_out_len
+            is_real = in_range & (out_idx < num_out_tokens)
+            loc = tl.load(out_cache_loc_ptr + out_idx, mask=is_real, other=0)
+            translated = tl.load(
+                swa_mapping_ptr + loc, mask=is_real & (loc >= 0), other=0
+            )
+            translated = tl.where(is_real & (loc < 0), -1, translated)
+            tl.store(swa_out_cache_loc_ptr + out_idx, translated, mask=in_range)
+
+
 def update_trtllm_mha_graph_metadata(
     *,
     req_pool_indices,
@@ -152,6 +260,7 @@ def update_trtllm_mha_graph_metadata(
     q_stride: int = 0,
     q_mode: int = Q_MODE_NONE,
     skip_page_table: bool = False,
+    page_parallel: bool = False,
 ):
     """Launch the fused metadata update (one kernel for the whole replay init).
 
@@ -163,6 +272,12 @@ def update_trtllm_mha_graph_metadata(
     still rebuilt in one launch, but the page-table writes are compiled out --
     the bound tables are capture-stable read tables the `RunnerIds`
     refreshes out-of-graph. ``page_table`` may then be None.
+
+    ``page_parallel=True`` (SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL) runs the
+    2-D-grid copy of the kernel: each row's page table is rebuilt by
+    cdiv(max_seq_pages, PAGE_BLOCK) programs instead of one serial loop, whose
+    dependent gathers are the whole kernel time at batch 1 and long contexts.
+    Outputs are identical.
     """
     if bs == 0:
         return
@@ -190,8 +305,12 @@ def update_trtllm_mha_graph_metadata(
 
     grid_extra = triton.cdiv(swa_out_len, PAGE_BLOCK) if has_swa_out else 0
     grid = (bs + 1 + grid_extra,)
+    kernel = update_trtllm_mha_graph_metadata_kernel
+    if page_parallel and not skip_page_table:
+        grid = (*grid, max(1, triton.cdiv(max_seq_pages, PAGE_BLOCK)))
+        kernel = update_trtllm_mha_graph_metadata_page_parallel_kernel
 
-    update_trtllm_mha_graph_metadata_kernel[grid](
+    kernel[grid](
         req_pool_indices,
         seq_lens,
         req_to_token,

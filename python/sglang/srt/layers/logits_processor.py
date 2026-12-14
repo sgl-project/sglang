@@ -710,6 +710,9 @@ class LogitsProcessor(nn.Module):
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
         )
+        # SGLANG_OPT_LOGITS_NVLINK_GATHER: set by `enable_nvlink_logits_gather`.
+        self._nvlink_logits_gather = None
+        self._nvlink_logits_gather_dtype = None
 
         chunking_group = None
         if (
@@ -773,6 +776,56 @@ class LogitsProcessor(nn.Module):
                 and get_capture_logits_variant() == VERIFY_VOCAB_SHARDS
             )
         return self.verify_uses_vocab_shards(forward_batch)
+
+    def enable_nvlink_logits_gather(
+        self, *, local_width: int, dtype: torch.dtype
+    ) -> bool:
+        """SGLANG_OPT_LOGITS_NVLINK_GATHER: gather this processor's TP logits shards
+        with the NVLink push gather where they fit one push slot. Collective over the
+        TP group; call on every rank before the symmetric workspaces are finalized
+        (before graph capture). ``dtype`` is the lm_head output dtype. True when the
+        NVLink gather is in place."""
+        if not (
+            envs.SGLANG_OPT_LOGITS_NVLINK_GATHER.get()
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not self.final_logit_softcapping
+            and self.logit_scale is None
+        ):
+            return False
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            NVLinkVocabGather,
+        )
+
+        dtype = self._logits_dtype(dtype)
+        gather = make_vocab_gather(
+            get_parallel().tp_group,
+            local_width=local_width,
+            dtype=dtype,
+            prefer_nvlink=True,
+            symm_rows=0,
+            # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: verify logits past the push slot.
+            cols_rows=max(0, envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS.get()),
+            cols_graph_alias=envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS.get(),
+        )
+        if not isinstance(gather, NVLinkVocabGather):
+            return False
+        self._nvlink_logits_gather = gather
+        self._nvlink_logits_gather_dtype = dtype
+        return True
+
+    def _nvlink_gather_fits(self, logits: torch.Tensor) -> bool:
+        gather = self._nvlink_logits_gather
+        return (
+            gather is not None
+            and logits.dtype == self._nvlink_logits_gather_dtype
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and logits.shape[0] > 0
+            and gather.fits(logits)
+        )
 
     @property
     def logits_gatherer_pending(self) -> bool:
@@ -1536,6 +1589,8 @@ class LogitsProcessor(nn.Module):
             ):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
+            elif self._nvlink_gather_fits(logits):
+                logits = self._nvlink_logits_gather(logits)
             else:
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
@@ -2286,6 +2341,23 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
         )
 
     return True
+
+
+def enable_nvlink_logits_gathers(model: nn.Module, *, dtype: torch.dtype) -> int:
+    """SGLANG_OPT_LOGITS_NVLINK_GATHER: put the model's LogitsProcessors on the NVLink
+    push gather; collective, before the symmetric workspaces are finalized. Returns
+    how many took it. A model with other than one lm_head keeps its gathers."""
+    if not envs.SGLANG_OPT_LOGITS_NVLINK_GATHER.get():
+        return 0
+    heads = [module for module in model.modules() if isinstance(module, ParallelLMHead)]
+    if len(heads) != 1:
+        return 0
+    local_width = int(heads[0].num_embeddings_per_partition)
+    return sum(
+        module.enable_nvlink_logits_gather(local_width=local_width, dtype=dtype)
+        for module in model.modules()
+        if isinstance(module, LogitsProcessor)
+    )
 
 
 def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None:

@@ -102,6 +102,21 @@ class Memory(msgspec.Struct):
         Optional[str],
         "Name of a radix-cache backend previously registered via register_radix_cache_backend. Omit this flag to use the built-in default cache selection chain.",
     ] = None
+    swa_kv_cache_dtype: A[
+        Optional[str],
+        Arg(
+            help=(
+                "KV cache dtype of a hybrid model's sliding-window (SWA) sub-pool, "
+                "mirrored into SGLANG_OPT_SWA_KV_CACHE_DTYPE (setting both to "
+                "different values is an error). Default (unset or auto): that "
+                "environment variable, else, for Ergo, bf16 SWA K/V next to an "
+                "fp8_e4m3 global pool on trtllm_mha, other models "
+                "--kv-cache-dtype for both sub-pools. bf16/bfloat16: BF16 "
+                "explicitly (raises where it cannot be served)."
+            ),
+            choices=["auto", "bf16", "bfloat16"],
+        ),
+    ] = None
 
     # -------------------------------------------------------------------------
     # Hierarchical cache

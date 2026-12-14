@@ -642,6 +642,41 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    # Non-static, non-compact DSpark verify (eager accept + commit): project the verify's
+    # target hidden (fc + hidden_norm + stacked K/V projection) on a side stream right
+    # after the verify graph, overlapping the eager sampling/accept chain; the commit
+    # then only stores. Same kernels, same inputs: bit-identical results.
+    SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
+    # With SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: also on static verify steps whose accept and
+    # commit run eagerly (sampled with top-p / top-k, grammar; no graph accept), and with
+    # the fused K/V-write bundle, project the verify's target hidden (fc + hidden_norm,
+    # the replicated fc reads the whole [hidden, K x hidden] weight) on the side stream
+    # right after the verify graph; the commit takes the projected rows. Same kernels,
+    # same inputs: bit-identical.
+    SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP = EnvBool(False)
+    # The commit-projection side stream of SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP
+    # on a CUDA green context of SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS SMs. The replicated
+    # fc GEMM (~110 us on GB300, HBM-bound) otherwise holds every SM, so the eager accept
+    # chain on the main stream starts only after it. On fewer SMs the fc runs longer but
+    # next to the chain; the SM count trades the two (GB300 TP8 c1: 24 SMs -50.7 us per
+    # step, 64 SMs ~0, 16 SMs worse). Retune per GPU. Same kernel, same grid, same inputs
+    # on fewer SMs: bit-identical. Read per step; falls back to the plain side stream
+    # when a green context cannot be created.
+    SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN = EnvBool(False)
+    SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS = EnvInt(24)
+    # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
+    # FlashInfer's softmax and the top-p renorm on FlashInfer's one-launch cluster kernel
+    # (#9598), launched from SGLang on compute capability 10.3 / 10.7 with the VR plan
+    # (kernels/ops/sampling/top_p_renorm_cluster.py; rows 1..320 x vocab 262144), the
+    # deterministic top-p renorm where that kernel does not serve the call. Not bitwise:
+    # the probs are within ~4e-6 relative of torch's, and the kept set can differ from
+    # AIR's only at the nucleus boundary (AIR's float32 masses vs exact fixed-point ones).
+    SGLANG_OPT_SPEC_VERIFY_FAST_PROBS = EnvBool(False)
+    # Deterministic AIR top-p renorm (FlashInfer top_p_renorm_probs, is_deterministic):
+    # the same init and radix kernels, then its one-CTA-per-row apply kernel split over
+    # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
+    # Bit-identical output; ~-78 us a call at vocab 262144 on GB300.
+    SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -655,6 +690,33 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
+    # Vocab-parallel DSpark draft logits for the dense draft (DSparkDraftModel) with
+    # a vanilla markov head: base logits stay on the lm_head vocab shards, each step
+    # biases and samples its shard (exchanging per-shard token candidates) and the
+    # kept step logits are gathered once after the block, not the base logits
+    # before it. Same Gumbel noise per global token id; the shard GEMM's sum order
+    # may differ from the full-vocab one in the last bf16 bit of the bias.
+    SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT = EnvBool(False)
+    # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT on a vanilla markov head: each
+    # draft step is one kernel (resolve the previous token from the exchanged
+    # candidates, its w1 row, the w2-shard bias GEMV, add, round, keep and select)
+    # plus the candidate exchange, instead of five kernels. Changes draft numerics:
+    # the in-kernel bias GEMV sums in another order than cuBLAS (last bf16 bit of
+    # a bias), which can move a near-tie draft token.
+    SGLANG_OPT_DSPARK_FUSED_MARKOV_STEP = EnvBool(False)
+    # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: row capacity of the NVLink pull
+    # output of the draft's vocab gather (the kept step logits, bs * gamma rows). 0
+    # keeps the default (max_running_requests rows), which sends B >= 3 blocks to the
+    # NCCL ring plus a transpose; set it to max_bs * gamma to take the pull path. The
+    # pulled rows are copied straight into the step-logits buffer. Same values.
+    SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS = EnvInt(0)
+    # SGLANG_SIMULATE_ACC_LEN with truncating sampling (top-p ...), eager DSpark accept:
+    # draw the simulated bonus from the sampling accept's target probs row at the
+    # simulated length instead of recomputing that row's softmax + renorm alone, and draw
+    # it with torch.multinomial's single-sample steps (exponential_, div, argmax) without
+    # its validity asserts. Benchmark path only. Same RNG draws; the probs row can differ
+    # from the one-row recompute in the last bits (softmax kernel variant by row count).
+    SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # Static verify graphs with bs in [MIN_BS, MAX_BS] (MAX_BS 0: unbounded) run the
@@ -993,6 +1055,10 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    # Hybrid SWA (full + SWA pools) with a fixed --hicache-size: host window tokens
+    # per host full token. Unset splits the size by the device pools' bytes, so the
+    # host pools keep --swa-full-tokens-ratio.
+    SGLANG_HICACHE_SWA_HOST_RATIO = EnvFloat(None)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
@@ -1592,6 +1658,141 @@ class Envs:
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS = EnvInt(0)
     # Measured with 4 KV heads per rank on one GPU type; re-tune elsewhere.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS = EnvInt(12)
+    # KV split count of the full-attention target verify per base CTA count
+    # (batch x KV heads per rank), "lo-hi:S,..." applied exactly (also below FlashInfer's
+    # own sm_count // base choice) at any batch, or "auto" for the per-GPU table
+    # (trtllm_mha_backend _FULL_ATTN_KV_SPLIT_TABLE_BY_CC: GB300 sm_103 only). Counts
+    # outside the table keep SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS. A fixed split per
+    # request wave-quantizes (32 splits x B CTAs on 152 GB300 SMs: 2 waves from B 5).
+    # Same kernel and precision (FP32 partials), split count only. Default off.
+    SGLANG_OPT_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_TABLE = EnvStr("")
+    # Same KV split for the ENCODER_ONLY target-verify call (the DSPARK/DFLASH draft's
+    # full-attention layers: bs*L expanded single-token rows on XQA / native NVFP4,
+    # else bs rows with the verify window folded into the GQA group). That call
+    # ignores SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS, and FlashInfer picks only
+    # sm_count // (rows * kv_heads) splits. 0 keeps FlashInfer's choice.
+    SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS = EnvInt(0)
+    # Run trtllm_mha's fixed-q-len verify attention on FlashInfer's experimental
+    # Prims-TS decode (FlashInfer >= 0.7.7, SM100-family) instead of trtllm-gen (the
+    # calls it cannot serve, and any plan/validation failure, fall back to trtllm-gen).
+    # TARGET: the target's full-attention verify layers (seq_len_q=L, causal). A BF16
+    # query over an FP8 global pool is not planned (trtllm-gen's BF16Q/FP8KV
+    # generation kernels run it; logged).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET = EnvBool(False)
+    # SWA: the target's sliding-window verify layers (causal).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_SWA = EnvBool(False)
+    # Forced KV splits per (request, KV head) for the TARGET calls
+    # (Prims-TS's own choice, SMs / batch, is as slow as trtllm-gen's default on
+    # skewed lengths). 0 keeps Prims-TS's choice.
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS = EnvInt(32)
+    # Run the DSpark/DFlash draft runner's DECODER verify attention (BF16 Q/KV; the
+    # Ergo draft: sliding window 32767, causal over the 7-token block, 8 q heads /
+    # 1 KV head per TP8 rank) on Prims-TS instead of trtllm-gen, whose kernel for
+    # that call stops at 65 CTAs with an in-kernel reduction: 32 forced KV splits,
+    # 16-row Q tiles, 6 KV stages, standalone reducer. Any plan/validation failure,
+    # or a call it does not cover, falls back to trtllm-gen.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT = EnvBool(False)
+    # Any Prims-TS verify family that would fall back to trtllm-gen (a plan or run
+    # failure, an uncovered call, a CUDA graph captured without a plan, a family
+    # that cannot be served here) raises instead: gates and recipes that require
+    # the Prims-TS paths set it.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT = EnvBool(False)
+    # Prims-TS verify attention (the TARGET / SWA families and, with
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT, the draft's) launched as a PDL dependent of
+    # the kernel before it (FmhaDecodeConfig.use_pdl): its CTAs set up their barriers
+    # and TMEM while that kernel finishes and acquire it with griddepcontrol.wait
+    # before reading anything it writes. Same kernels and bits. Forced-split plans
+    # (split PDL needs the standalone GMEM reducer) pin the reducer-valid geometry of
+    # the automatic plan; a plan that still rejects it is planned without it
+    # (warning; raises under ..._PRIMS_TS_STRICT).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL = EnvBool(False)
+    # With SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: Prims-TS verify attention (same families)
+    # and its standalone split reducer release their PDL dependents (the o_proj GEMM,
+    # which loads its whole weight slice into its SMEM ring before its
+    # griddepcontrol.wait) right after their own acquire instead of at their tails, so
+    # the o_proj weights stream during the attention. FlashInfer patch 0004's
+    # early_launch_dependents when the installed FlashInfer has it, else applied from
+    # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
+    # for the attention grid to complete: same bits.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
+    # Standalone split-KV reducer of every Prims-TS verify family (target and
+    # draft): "" keeps FlashInfer's; "wide[:threads=N][:batch=N][:trigger=0|1]"
+    # runs trtllm_mha_prims_ts_reducer's (bit-identical: same per-lane split
+    # order and merges, all of a lane's loads in flight, N-thread CTAs, optional
+    # PDL trigger at entry so o_proj launches early). Defaults 128 threads, batch 0
+    # (= ceil(planned splits / 4): every load of a lane in one round trip), no trigger.
+    # Without trigger=1 it triggers after its own griddepcontrol.wait when the family is
+    # planned with SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER, else at exit. A
+    # malformed value raises at backend init (fail fast).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER = EnvStr("")
+    # Per-batch window splits / plan fields of a BF16 SWA Prims-TS family, as
+    # "max_batch:splits[:field=int+field=int],..." in ascending max_batch (splits 0/1
+    # = one split; the fields are FmhaDecodeConfig overrides for those batches;
+    # batches above the last entry keep the automatic plan); "" or "auto" (no
+    # per-GPU table in this port) turn it off; "vt" / "vts": the VR tables measured
+    # per KV-head count (trtllm_mha_backend _SWA_BF16_VT_SPLITS: one split, plan fields
+    # only; _SWA_BF16_VTS_SPLITS: plus window splits). A split request's window is
+    # cut into up to `splits` KV ranges merged in-kernel through cluster SMEM (BF16
+    # partials, FP32 merge), PDL kept; that needs FlashInfer patch 0005, so on stock
+    # FlashInfer 0.7.7 the split entries run one split with their fields ("vts" runs
+    # "vt"; warning).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS = EnvStr("auto")
+    # Per-batch kv_stages of a BF16 SWA Prims-TS family, as "max_batch:stages,..." in
+    # ascending max_batch (stages 0 = automatic plan; batches above the last entry
+    # keep the automatic plan); "" turns it off; "auto" takes the table measured for
+    # this GPU and per-rank KV head count (trtllm_mha_backend _SWA_BF16_KV_STAGES_BY_CC
+    # / _BY_CC_KVH: GB300 sm_103 at 1 KV head only so far; other GPUs, VR included,
+    # keep the automatic plan). A SWA_BF16_SPLITS entry's kv_stages goes over it.
+    # FlashInfer's automatic BF16 window plan fits 4 KV stages (FP8: 9). Stages change
+    # only the KV pipeline depth, not the math.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_STAGES = EnvStr("auto")
+    # "vt": the batch ranges (per GPU and per-rank KV head count, trtllm_mha_backend
+    # _SWA_BF16_VT_TG_BS) whose BF16 SWA verify calls run on trtllm-gen's generation
+    # kernels instead of the Prims-TS SWA family ("" off). At large batches the
+    # Prims-TS window plan needs a second wave of CTAs while trtllm-gen switches to
+    # its persistent Q64/KV256 kernel (VR TP8 L0: B >= 107).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS = EnvStr("")
+    # Serve an eager target verify whose Q carries trailing pad rows: the MLP-sync
+    # prep (a gathered buffer, e.g. moe-a2a megamoe) pads input_ids to a multiple of
+    # attn_tp_size, so at q_len 7 an eager batch not a multiple of 8 (TP8; e.g. MRR
+    # 36 above the 32 graph cap) arrives with ceil8(7 * batch) rows. On: Prims-TS
+    # runs the batch * q_len real rows (pad rows zero) like trtllm-gen, and the eager
+    # verify metadata takes q_len from spec_info instead of rows // batch. Off: such
+    # a call is uncovered (falls back, or raises under
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_STRICT).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS = EnvBool(False)
+    # CUDA-graph metadata update (update_trtllm_mha_graph_metadata): rebuild each
+    # row's page table with one program per 512-page chunk instead of one program
+    # looping over the row (identical values; at batch 1 and 100K+ contexts the
+    # serial loop of dependent gathers costs tens of us per graph replay).
+    SGLANG_OPT_TRTLLM_MHA_META_PAGE_PARALLEL = EnvBool(False)
+    # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
+    # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
+    # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,
+    # otherwise --kv-cache-dtype for both sub-pools.
+    SGLANG_OPT_SWA_KV_CACHE_DTYPE = EnvStr("")
+    # InferenceX Ergo precision policy: the attention query is
+    # BF16 only, in decode, verify and prefill/extend, whatever the KV dtype (FP8 E4M3
+    # global K/V stays allowed, the sliding window stays BF16). trtllm_mha hands every
+    # attention kernel a BF16 Q next to FP8 or BF16 K/V. STRICT (default on): raise if
+    # any trtllm_mha attention call would receive a Q that is not in the model dtype,
+    # and at start-up if a configuration would plan one (native FP4 KV on trtllm-gen,
+    # FP8 fmha_v2 prefill on SM90/SM120).
+    SGLANG_ATTN_Q_BF16_STRICT = EnvBool(True)
+    # BF16 Q over FP8 K/V on trtllm-gen's generation kernels (decode, verify incl.
+    # ragged, the mixed-prefill tail, generation-kernel prefill): "k_only" (default: K
+    # converted to BF16 in SMEM for the BF16 BMM1, the softmax P quantized to FP8 E4M3
+    # for the FP8 BMM2 with the FP8 V; Q stays BF16; FP8 P is allowed by the policy
+    # ruling of 12-11) or "separate_kv" (FlashInfer's own default: K and V converted to
+    # BF16 in SMEM, BF16 P).
+    SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM = EnvStr("k_only")
+    # bqv: trtllm_mha target verify of the global (FP8 K/V) layers with BF16 Q on the
+    # CuTe DSL kernel in layers/attention/bf16q_fp8kv_verify (vLLM-derived; SM100/103/107,
+    # 64-token pages, 128-dim heads, 8 q heads per KV head, 1-2 KV heads per rank, verify
+    # width <= 10, B <= 256). k_only semantics (SGLANG_ATTN_BF16Q_FP8KV_TRANSFORM=k_only):
+    # BF16 Q x BF16-widened K, P E4M3 x V E4M3 (tcgen05 kind::f8f6f4), FP32 accumulation
+    # and split partials, Q never converted. Any call it does not cover runs as before.
+    SGLANG_OPT_BQV_VERIFY = EnvBool(False)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
@@ -1854,6 +2055,32 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Ergo under --moe-a2a-backend megamoe: rows per rank of its symmetric buffer
+    # (DeepGEMM rounds up to a multiple of 1920). Larger attention-TP slices, e.g.
+    # a 16K prefill chunk over 8 ranks, run as several launches.
+    SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
+        1920, deprecated_name="SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK"
+    )
+    # Ergo DeepGEMM MegaMoE small-M decode features (docker/ergo/deepgemm/dg-0.2.9
+    # patches 0002 / 0003), an OR of: 1 combine in 8 chunks per token with every
+    # top-k slot loaded at once (bitwise the same output), 2 last-arriver grid syncs
+    # for the combine-ready and output-ready signals, 4 PDL trigger at the combine's
+    # start, 16 mailbox dispatch (0003 v5: launches of at most 16
+    # rows per rank push their routes and rows into the peers' mailboxes; every
+    # rank must launch the same row count, as the Ergo path does). Applies to
+    # launches of at most SMALL_M_MAX_ROWS rows per rank; 0 (default) changes
+    # nothing. Sets DeepGEMM's DG_MEGA_MOE_SMALL_M / DG_MEGA_MOE_SMALL_M_MAX_TOKENS;
+    # a package without 0002 ignores them (warning), one without 0003 rejects 16.
+    # Served: 19 = 16 + 3. VR L0, EP8: 3 vs 0 is -3.6 us per MoE layer at 8
+    # rows/rank; 19 vs 3 a further -2.3 to -4.3 us at 1-16 rows/rank.
+    SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M = EnvInt(0)
+    SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS = EnvInt(16)
+    # Ergo MoE layers on DeepGEMM MegaMoE, decode / target verify with this rank's
+    # slice in one launch: the routing front (router, top-k, MegaMoE pre-dispatch
+    # quant into the symmetric buffer) on a side stream forked at the MoE input,
+    # concurrent with the shared expert, joined right before the MegaMoE launch.
+    # Same kernels and inputs, so bit-identical routes and outputs.
+    SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -1939,6 +2166,77 @@ class Envs:
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
+    # FP32 accumulation for chip-to-chip sum reductions
+    # (distributed/reduction_policy.py). STRICT (default on): a BF16/
+    # FP16 sum handed to NCCL (pynccl or torch.distributed) either runs NVLS
+    # (NCCL_NVLS_ENABLE=1 and NCCL_ALGO selecting nvls alone for that function,
+    # multimem.ld_reduce .acc::f32) or, with _UPCAST (default on), reduces an FP32
+    # copy; else it raises. NCCL ring/tree sum BF16 per hop (__hadd2). 0 restores
+    # the earlier behaviour (non-compliant, logged once per path). Every process
+    # logs "reduction policy: ..." at start-up. _TRACE counts every reduction per
+    # path / dtype / size and logs the table every 30 s.
+    SGLANG_REDUCTION_FP32_STRICT = EnvBool(True)
+    SGLANG_REDUCTION_NCCL_FP32_UPCAST = EnvBool(True)
+    SGLANG_REDUCTION_TRACE = EnvBool(False)
+    # Under STRICT: a BF16/FP16 all-reduce above the custom AR v2 cap runs custom
+    # AR v2 chunk by chunk (FP32 accumulation) instead of reaching NCCL.
+    SGLANG_REDUCTION_CHUNKED_CUSTOM_AR = EnvBool(True)
+    # The chunked custom AR also inside CUDA-graph capture
+    # on groups whose custom AR v2 stages graph inputs through its pull buffer
+    # (multi-node, e.g. VR TP8 verify steps above 1024 rows); off = the FP32
+    # copy through NCCL inside graphs.
+    SGLANG_REDUCTION_CHUNKED_CUSTOM_AR_GRAPH = EnvBool(True)
+    # Ergo block boundaries (models/ergo.py), all off by default.
+    # MoE layers: the shared-expert output norm plus the routed sum and the post-FFN
+    # norm-blend-norm in one launch (two today); bit-identical (same per-row
+    # reductions and roundings).
+    SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS = EnvBool(False)
+    # TP decode and target verify (no DP attention): each layer's two TP all-reduces
+    # fused with the norm-blend-norm after them, as one push kernel over the TP group's
+    # symmetric workspace (multicast where the plane has it; FP32 rank-order sum
+    # rounded to bf16, the custom all-reduce's bits): wo's all-reduce + the
+    # post-attention boundary, and (all-reduce EP) the shared + routed all-reduce (no
+    # pack kernel) + the MoE output norm and post-FFN boundary. The row norms sum in
+    # another order (fp32 residual within ~1 ulp, bf16 next input within a few ulp at
+    # rounding ties).
+    SGLANG_OPT_ERGO_AR_NORM_FUSION = EnvBool(False)
+    # Most rows (decode / verify) that take the fused boundaries: 16 by default (the
+    # c1 / c8 tuning); up to 128 (values outside 1..128 clamp). The MoE boundary's
+    # 2 * hidden row (32 KiB at hidden 8192) must also fit the push slot, checked per
+    # batch: 64 rows on GB300 (2 MiB slot), 128 on VR (4 MiB).
+    SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS = EnvInt(16)
+    # The attention boundary's 2-shot push from this many rows up (0 = never): each
+    # row's owner rank (row % world) sums the ranks' partials in rank order and returns
+    # the bf16 sum, so every rank runs the norms on the 1-shot kernel's bits (only the
+    # sign of exact zeros may differ, the -0 Lamport remap). Unicast only.
+    SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN = EnvInt(0)
+    # PDL trigger point of the fused boundaries: True triggers the dependent launch
+    # right after the push (before the poll and the norms) instead of at the end
+    # (1-shot launches; the 2-shot ones take the knob below).
+    SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH = EnvBool(False)
+    # The 2-shot boundaries' PDL trigger right after their first push (partial -> row
+    # owner) instead of after the epilogue, so the next GEMM stages its prologue under
+    # the exchange. The dependent still waits for the whole grid
+    # (griddepcontrol.wait), so only the overlap changes.
+    SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH = EnvBool(False)
+    # MegaMoE layers, decode / target verify of 1..160 rows: the shared expert's
+    # all-reduce as a split-phase 1-shot push instead of the custom all-reduce between
+    # the shared down projection and the router. Right after the down projection a
+    # push-only kernel (2 CTAs x 1024 threads, one TPC MegaMoE leaves free:
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS >= 2, else the split stays off; 20 us
+    # start delay, off MegaMoE's dispatch) multicasts this rank's partial into every
+    # rank's push slot on a side stream, beside routing and MegaMoE; after MegaMoE one
+    # kernel polls the partials, sums them in rank order (fp32, rounded to bf16: the
+    # 1-shot all-reduce's bits) and runs the MoE output norm + post-FFN norm-blend-norm,
+    # replacing the shared all-reduce and the MoE output norm. Uses the AR-norm lease on
+    # the TP group's custom all-reduce workspace (requested also when
+    # SGLANG_OPT_ERGO_AR_NORM_FUSION is off). Row norms sum in another order than the
+    # Triton norm.
+    SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE = EnvBool(False)
+    # DFlash / DSpark dense draft layers (models/dflash.py): each o_proj / down_proj
+    # TP all-reduce and the residual add + RMSNorm after it as one push kernel
+    # (decode-sized blocks, plain pre-norm layers, TP 2/4/8 on CUDA).
+    SGLANG_OPT_DFLASH_AR_NORM_FUSION = EnvBool(False)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
@@ -2076,6 +2374,27 @@ class Envs:
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
+    # The TP all-gather of decode / verify logits on the NVLink push gather of the TP group's symmetric workspace
+    # (NVLinkVocabGather, as SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT gathers draft logits) instead of the NCCL ring,
+    # for logits that fit one push slot (the target model's processors, set up before graph capture). Same values;
+    # the push protocol may flip the sign of an exactly-zero logit.
+    SGLANG_OPT_LOGITS_NVLINK_GATHER = EnvBool(False)
+    # With SGLANG_OPT_LOGITS_NVLINK_GATHER: logits past the push slot (VR c56 verify: 8 rows a request, fp32
+    # [rows, 32768] a rank, 1 MB a row) of up to this many rows take a column-placed multicast gather instead of
+    # the NCCL ring: every rank multimem-stores its shard into its columns of a symmetric [rows, world * w]
+    # output (vocab_gather_cols.cuh), so no [world, rows, w] -> [rows, world * w] transpose copy follows. The ring
+    # plus that copy cost 158 / 281 us a target step at 80 / 128 rows (VR, nsys). 0 = off; set it to the
+    # largest verify row count (max running requests x verify rows; the symmetric output is rows x 1 MB on Ergo).
+    # Same values as the ring (a copy); the output is collective and allocated before graph capture.
+    # VR L0 (2 nodes x 4 GPUs, CUDA graph, max over ranks, bitwise equal to NCCL): ring + copy
+    # 145 / 178 / 205 / 302 us at 64 / 80 / 96 / 128 rows, this gather 96 / 115 / 135 / 171 (in place 86 / 109 /
+    # 117 / 148).
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS = EnvInt(0)
+    # With _COLS: calls captured into a CUDA graph (the verify / decode graphs) return the symmetric output in
+    # place; eager calls (extend, prefill) still copy. A graph's outputs live only until its next replay, and the next
+    # write to this output is the next target forward's gather (stream-ordered after this step's readers). VR L0
+    # (8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2241,6 +2560,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Ergo chat prompt encoder: per-message token cache (message text -> ids),
+    # bounded by total cached tokens per process; 0 disables it.
+    SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS = EnvInt(8_000_000)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2771,6 +3093,94 @@ class Envs:
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================
+    # Ergo MoE: routing and routed-expert kernels
+    # ===================================================================
+    # The sigmoid router masks the padded rows (ids -1, weights 0) itself when the
+    # one-warp / Triton router serves it, instead of a separate mask launch after it.
+    SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
+    # Ergo MoE router logits of at most 64 rows (decode, target verify) from the bf16
+    # router weights with one JIT GEMV launch (exact products, fp32 sums in a fixed
+    # order) instead of the cuBLAS bf16 GEMM with fp32 output. Logits differ from the
+    # GEMM's in fp32 summation order only. Needs SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT: the
+    # clustered build is not in this tree, so without it the GEMM stays.
+    SGLANG_OPT_ERGO_ROUTER_GEMV = EnvBool(False)
+    # With SGLANG_OPT_ERGO_ROUTER_GEMV: the router GEMV without a thread block cluster
+    # (per-CTA partials in a global workspace, the last CTA of an expert tile sums them
+    # in slice order) and with shared memory sized for the smallest 8/16/32/64-row
+    # bucket that holds the batch. The CTAs fit beside other kernels' CTAs, which the
+    # side-stream router needs.
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT = EnvBool(False)
+    # K slices (of 16) per CTA of that build: 1 = 128 CTAs at 256 experts, 4 = 32 CTAs
+    # that each load 4x the weights (same logits). Fewer CTAs leave more SMs to the
+    # kernels the side-stream router runs beside.
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA = EnvInt(1)
+    # That build copies each CTA's weight slab to shared memory with 16-byte cp.async
+    # before the PDL wait instead of loading the WMMA fragments from global memory
+    # (same fragments, same logits).
+    SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W = EnvBool(False)
+    # Ergo MoE layers on the persistent experts kernel (decode / target verify, <= 8
+    # rows): the router logits on a side stream forked at the MoE input, concurrent with
+    # the shared expert's up / relu2 / down, joined before the experts kernel. Same
+    # kernels and logits (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM = EnvBool(False)
+    # Ergo MoE layers on the all-reduce EP path (no persistent experts), decode / target
+    # verify with the sharded shared expert: the router logits on a side stream forked
+    # at the MoE input, concurrent with the shared expert, joined before top-k. Same
+    # kernel and inputs (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP = EnvBool(False)
+    # With SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP: also run the top-k (sigmoid + bias, the
+    # one-warp route kernel) on that side stream right after the logits, so the main
+    # stream joins at the routed experts with the routes ready (bit-identical).
+    SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM_EP_TOPK = EnvBool(False)
+    # Ergo all-reduce EP (flashinfer_mxfp4 expert-sorted rows): the routed-output
+    # finalize maps global expert ids to local ones itself (no eager id-map ops), reads
+    # only the token's local routes, and with the shared expert's partial sums reduced
+    # in the same all-reduce, the shared down projection and the finalize write straight
+    # into the all-reduce buffer (no pack kernel). Bit-identical.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: launch that finalize with PDL.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_PDL = EnvBool(False)
+    # With SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE: split that finalize's hidden columns over this many programs per
+    # token (0/1 = one program per token). Each program still reduces every local route's full row for its rstd
+    # (same bits); at c1 (8 tokens) one program per token leaves most SMs idle.
+    SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS = EnvInt(0)
+    # Ergo under all-reduce EP over 8 ranks on sm_107 (VR) or sm_103 (GB300) with MXFP4 experts: decode and
+    # target-verify steps of at most 8 rows run the routed experts, their output norm, the
+    # weighted sum and the all-reduce (with the shared expert's partial) as one persistent
+    # launch (layers/moe/ergo_persistent_experts.py). Each rank keeps WINDOWS blocks of 32
+    # experts (its own and its ring predecessors') in the kernel's layout besides the
+    # regular expert stack: about 1.1 GB per block and MoE layer. Needs
+    # SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST (the only build in this tree).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS = EnvBool(False)
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS = EnvInt(2)
+    # The persistent experts kernel's control loop: lane-parallel unit indices, the MMA
+    # warp waiting for groups of units and issuing them from one elected lane, a clock64
+    # watchdog. Same units, MMAs and results as the regular loop (not in this tree).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST = EnvBool(False)
+    # Units of a tile the MMA warp waits for before issuing them (1, 2 or 4).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_FAST_GROUP = EnvInt(4)
+    # Units each CTA pulls into L2 ahead of its 8-stage ring on sm_107 (0..248; 0 off).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_L2_AHEAD_SM107 = EnvInt(0)
+    # sm_103 (GB300) only: units each CTA pulls into L2 ahead of its 4-stage ring (0..252; other values fall back
+    # to 4, since the kernel reads the bits above 7 as flags).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_L2_AHEAD = EnvInt(4)
+    # 1: launch the kernel as a programmatic dependent (PDL) of the router GEMV before it
+    # (barriers, TMEM and bias set up before its griddepcontrol.wait, dependents triggered
+    # once its roles are done, the final units' gains loaded before they wait). 0 off;
+    # same results.
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_PDL = EnvInt(0)
+    # With SGLANG_OPT_ERGO_PERSISTENT_EXPERTS and SGLANG_OPT_ERGO_AR_NORM_FUSION (decode / verify of <= 8 rows): the
+    # kernel skips its own exchange and returns this rank's routed partial; the AR_NORM_FUSION push MoE boundary then
+    # all-reduces it with the shared expert's partial and runs the norms (one push kernel instead of the kernel's
+    # Lamport exchange + the separate norm kernel). Same sums; the norms as the AR_NORM_FUSION MoE boundary.
+    SGLANG_OPT_ERGO_PE_PUSH_BOUNDARY = EnvBool(False)
+    # with ..._PE_PUSH_BOUNDARY and ..._PERSISTENT_EXPERTS_FAST: the experts kernel ends after its experts (no final
+    # units: no y-flag waits, no weighted-sum loads, no routed partial store) and the push MoE boundary's prologue
+    # forms the routed partial from the experts' outputs after the experts' grid completes. Same arithmetic and order
+    # as the kernel's final units: bit-identical outputs.
+    SGLANG_OPT_ERGO_PE_RAW_TAIL = EnvBool(False)
+
+    # ===================================================================
     # MiniMax M3
     # ===================================================================
     SGLANG_OPT_USE_BF16_ROUTER_GEMM = EnvBool(True)
@@ -2895,6 +3305,40 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Ergo sequence-parallel extend (layers/communication/ergo_seq_parallel.py)
+    # ===================================================================
+    # Sequence-parallel extend under attention TP: the fp32 residual stream and
+    # its norms stay on each rank's ceil(T / tp) token rows, the attention and
+    # shared-expert row-parallel outputs are reduce-scattered onto them instead
+    # of all-reduced, the column-parallel inputs are all-gathered from them, and
+    # each rank routes its own rows (no routed all-gather; under all-reduce EP
+    # the routed partial sums are reduce-scattered). Not bit-exact with the
+    # all-reduce path. EXTEND passes of at least ..._MIN_TOKENS tokens only;
+    # decode, target verify, mixed batches, DP attention and CUDA graphs are
+    # unchanged.
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL = EnvBool(False)
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # The sequence-parallel extend above (same MIN_TOKENS) under
+    # --moe-a2a-backend megamoe: each rank's MegaMoE launch takes and returns its
+    # own rows, with no broadcast of the routed output to every rank. Without it,
+    # megamoe extends stay replicated whatever SGLANG_ERGO_PREFILL_SEQ_PARALLEL is.
+    SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL = EnvBool(False)
+    # Which MegaMoE implementation `--moe-a2a-backend megamoe` runs for Ergo: only
+    # "deepgemm" (DeepGEMM's MegaMoE via layers/moe/ergo_mega_moe.py), the default;
+    # any other value is a startup error.
+    SGLANG_ERGO_MEGAMOE_IMPL = EnvStr("deepgemm")
+    # The sequence-parallel extend's reduce-scatters and all-gathers as NVLS
+    # multimem kernels on two persistent symmetric buffers (2 x rows x hidden BF16,
+    # rows = the largest extend pass) that wo and the down projections write
+    # into; NCCL when the attention TP group has no multicast workspace.
+    SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # In sequence-parallel extends: the MoE output norm (shared-expert norm plus
+    # the routed sum) and the post-FFN norm-blend-norm in one launch on each
+    # rank's rows (two today); bit-identical (same per-row reductions and
+    # roundings).
+    SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS = EnvBool(False)
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
@@ -2956,6 +3400,100 @@ class Envs:
     # the request until the sink takes it, as in the Python server; "drop"
     # drops the line (counted in sglang:request_log_dropped_lines_total).
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
+
+    # ===================================================================
+    # Ergo attention projection and dense BF16 GEMMs (models/ergo.py)
+    # ===================================================================
+    # Normalize the q and k heads straight from the strided QKV projection output
+    # in one launch (replaces two contiguous copies and two norm launches per
+    # attention layer). Bit-identical to the unfused path.
+    SGLANG_ERGO_FUSE_QK_NORM = EnvBool(False)
+    # Decode and target verify on trtllm_mha: the q/k RMSNorm, RoPE (sliding-window
+    # layers) and the K/V cache store (FP8, or the BF16 window sub-pool's BF16) in
+    # one launch; Q stays BF16. Bit-identical to the unfused path.
+    SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
+    # 1: the fused q/k-norm + RoPE + K/V store Triton kernels and the two block
+    # boundary norm kernels (ergo_norm_residual.py) launch with PDL (launch_pdl),
+    # wait (griddepcontrol.wait) before their first read and release their
+    # dependent right after the wait (early trigger). Same results; 0 = off.
+    SGLANG_OPT_ERGO_TRITON_PDL = EnvInt(0)
+    # Ergo-1 TP8 on VR (sm_107): FlashInfer cluster / warp split-K for the dense BF16
+    # GEMMs of <= 32 decode rows (shared-expert up, wqkv, the dense block's up/down;
+    # the DSpark draft's qkv shares wqkv's shape), tactics measured there instead of
+    # the TGV / cuBLAS routes. Same math, different fp32 summation order. Needs the
+    # cutedsl BF16 GEMM backend (the default on SM10x).
+    # EXTEND passes on trtllm_mha (Ergo): the q/k head norm, RoPE (sliding-window
+    # layers) and K/V cache store (FP8, or the BF16 SWA window sub-pool) in one
+    # token-major launch instead of the norm, RoPE and K/V store launches. 5 (the
+    # only build ported): tiles of tokens with the replaced kernels' sum tree written
+    # out, bit-identical on VR and ~3x the three-launch chain at 16K tokens; 0 off.
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV = EnvInt(0)
+    # Tokens per program of that launch (2 is best on VR).
+    SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS = EnvInt(2)
+    # Decode / target verify (Ergo, SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV): the q/k norm +
+    # RoPE + K/V store as the token-major launch above instead of one 4-warp program
+    # per head row, from this many token rows up (0 = off; one KV head per rank).
+    # Bit-identical. VR L0: the per-row launch is latency-bound once its programs
+    # need several waves, 3.34 -> 2.27 us at 208 rows, 5.82 -> 2.42 at 512, 10.70 ->
+    # 3.05 at 1008; at <= 144 rows both are ~2 us.
+    SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS = EnvInt(0)
+    # Tokens per program of that launch (1 best on VR up to ~900 rows, 2 above).
+    SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS = EnvInt(1)
+    SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
+    # Ergo-1 TP8 on VR (sm_107), wqkv (and the DSpark draft's qkv, same shape) at 33
+    # to SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M decode / verify rows: the cluster
+    # split-K GEMM (split partials reduced in-kernel over DSMEM, weights loaded before
+    # the PDL wait) instead of cuBLAS's split-K tile and its separate splitKreduce
+    # launch. Same math, another fp32 summation order (not bitwise to cuBLAS).
+    SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK = EnvBool(False)
+    # Largest row count the knob above serves (33..128). Above 64 rows cuBLAS measured
+    # faster on VR, so the default keeps them on cuBLAS.
+    SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK_MAX_M = EnvInt(64)
+    # With SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV and SGLANG_OPT_ERGO_VR_GEMM_TABLE on VR
+    # (sm_107), decode / verify of 8 or 16 rows: the attention QKV projection runs
+    # as a warp split-K GEMM launched in clusters of one head whose epilogue gathers
+    # each head's rows over DSMEM and runs the q/k RMSNorm, RoPE and K/V cache store
+    # of `_fused_qk_rmsnorm_rope_kv_kernel` op for op (same Q and cache bytes); the
+    # separate launch goes away. On GB300 (sm_103) the same kernel at 1-16 rows (TP8)
+    # with GB300 tactics, without SGLANG_OPT_ERGO_VR_GEMM_TABLE. Elsewhere a no-op.
+    # The Ergo MoE shared expert's relu2(up(x)) as one GEMM with the squared ReLU in
+    # its epilogue (bf16 round, max(x, 0)^2 in fp32, bf16 round: the separate
+    # activation kernel's bits) instead of a separate activation launch. Tuned
+    # tactics for sm_107 (VR) with SGLANG_OPT_ERGO_VR_GEMM_TABLE, where the epilogue
+    # runs in that table's cluster split-K kernel (same split_k, same bits) for the
+    # TP8 shared-expert up at <= 16 rows, and for sm_103 (GB300), where it runs in
+    # the warp split-K kernel for the TP8 shared-expert up at <= 32 rows and the TP8
+    # dense block up at <= 8 rows (models/ergo.py); elsewhere a no-op.
+    SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE, the shared expert's up+relu2 kernel
+    # triggers its PDL dependent (the shared down GEMM) at its start, so the down's
+    # CTAs load their weights beside it (same bits): warp split-K (sm_103) tactics
+    # only, so a no-op on VR (sm_107), whose rows are cluster split-K (which keeps
+    # its trigger at exit).
+    SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER = EnvBool(False)
+    # sm_103: add the attention-TP-4 shared-expert up shard (2048 x 8192) to the
+    # up+relu2 epilogue tactic table (BF16; TEP4/TP4 stacks ran cuBLAS + relu2 there).
+    # Default off (changes kernels of existing TEP4 stacks).
+    SGLANG_OPT_ERGO_UP_RELU2_TP4_TACTIC = EnvBool(False)
+    # sm_103 (GB300): cluster split-K rows for the MegaMoE decode stacks' per-rank
+    # dense BF16 GEMMs at 17-64 verify rows (TP8 wqkv 1280 x 8192, o_proj / shared
+    # down 8192 x 1024; TP4 wqkv 2560 x 8192, o_proj / shared down 8192 x 2048) and,
+    # with SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE, relu2-epilogue rows for the
+    # shared-expert up shard (TP8 1024 x 8192 at 33-128 rows, TP4 2048 x 8192 at
+    # 17-128), where these ran cuBLAS (+ splitKreduce, + a separate relu2). FP32
+    # accumulation, other summation order (BF16-class). See models/ergo.py
+    # _GB_WIDE_SPLITK_RANGES. Default off.
+    SGLANG_OPT_ERGO_GB_WIDE_ROWS = EnvBool(False)
+    SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE = EnvBool(False)
+    # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE, the QKV GEMM triggers its PDL dependents
+    # (the attention) when its main loop ends instead of at its exit. Every such
+    # dependent reads Q and the K/V cache only after its griddepcontrol.wait, which
+    # waits for the QKV grid to complete: same bits.
+    SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER = EnvBool(False)
+    # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: also a tactic for the TP4 / TEP4
+    # per-rank wqkv (16 q + 2 k + 2 v heads of 128, hidden 8192: n 2560) at m <= 8
+    # (VR and GB300 tactics). Off keeps the table TP8-only.
+    SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4 = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon

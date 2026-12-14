@@ -493,8 +493,32 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
+def _apply_swa_kv_cache_dtype(cfg) -> None:
+    """Mirror --swa-kv-cache-dtype into SGLANG_OPT_SWA_KV_CACHE_DTYPE.
+
+    The environment variable is the single value every process resolves the
+    sliding-window sub-pool's dtype from (pool sizing and allocation, the
+    attention backend, the fused K/V-store kernels), and child processes
+    inherit it. Setting both to different values is an error. Unset or "auto"
+    leaves the environment (the default: BF16 SWA next to an fp8_e4m3 global KV
+    for Ergo served by trtllm_mha, the global KV dtype for other models);
+    "bf16" / "bfloat16" asks for BF16 explicitly."""
+    arg = cfg.swa_kv_cache_dtype
+    if arg is None or arg == "auto":
+        return
+    canon = {"bfloat16": "bf16"}
+    env = envs.SGLANG_OPT_SWA_KV_CACHE_DTYPE.get().strip().lower()
+    if env not in ("", "auto") and canon.get(env, env) != canon.get(arg, arg):
+        raise ValueError(
+            f"--swa-kv-cache-dtype {arg} conflicts with "
+            f"SGLANG_OPT_SWA_KV_CACHE_DTYPE={env}; set one of them."
+        )
+    envs.SGLANG_OPT_SWA_KV_CACHE_DTYPE.set(canon.get(arg, arg))
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    _apply_swa_kv_cache_dtype(cfg)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"

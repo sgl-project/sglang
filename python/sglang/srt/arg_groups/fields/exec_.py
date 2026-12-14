@@ -1032,6 +1032,9 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "none"
+    # Recorded from argv: "none" is also the default, and Ergo keeps an explicit
+    # "none" (all-reduce EP) where it would otherwise default to DeepEP v2.
+    _moe_a2a_backend_explicitly_set: A[bool, Arg(no_cli=True)] = False
     enable_w4a4_mxfp4_megamoe: A[
         bool,
         "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "

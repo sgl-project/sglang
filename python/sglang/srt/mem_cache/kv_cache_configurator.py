@@ -448,6 +448,32 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+_swa_kv_cache_dtype_logged: set = set()
+
+
+def _log_swa_kv_cache_dtype(swa_dtype, kv_cache_dtype, fallback) -> None:
+    """Once per process: the window sub-pool's dtype when it differs from the
+    full one, or a warning when Ergo's BF16-SWA default could not apply."""
+    key = (swa_dtype, kv_cache_dtype, fallback)
+    if key in _swa_kv_cache_dtype_logged:
+        return
+    _swa_kv_cache_dtype_logged.add(key)
+    if fallback is not None:
+        logger.warning(
+            "SWA KV cache is %s (below BF16): the BF16-SWA default could not "
+            "apply (%s); not allowed under the Ergo precision policy.",
+            kv_cache_dtype,
+            fallback,
+        )
+    elif swa_dtype is not None:
+        logger.info(
+            "SWA KV sub-pool in %s, full KV sub-pool in %s "
+            "(SGLANG_OPT_SWA_KV_CACHE_DTYPE).",
+            swa_dtype,
+            kv_cache_dtype,
+        )
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -506,6 +532,31 @@ class KVCacheConfigurator:
             and self.spec_algorithm.is_dspark()
             and not self.is_draft_worker
         )
+
+    @property
+    def swa_kv_cache_dtype(self) -> torch.dtype:
+        """KV dtype of the sliding-window sub-pool (SGLANG_OPT_SWA_KV_CACHE_DTYPE,
+        ``kv_cache_dtype.resolve_swa_kv_cache_dtype``); ``kv_cache_dtype`` when
+        both sub-pools share it, and always for a draft runner."""
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            bf16_swa_kv_default,
+            resolve_swa_kv_cache_dtype,
+        )
+        from sglang.srt.runtime_context import attention_backends
+
+        if self.is_draft_worker:
+            return self.kv_cache_dtype
+        swa_dtype, fallback = resolve_swa_kv_cache_dtype(
+            self.kv_cache_dtype,
+            kv_cache_dtype_str=self.kv_cache_dtype_str,
+            is_hybrid_swa=self.is_hybrid_swa,
+            mha_window_pool=not (self.use_mla_backend or self.is_hybrid_swa_compress),
+            unified_memory=get_memory().enable_unified_memory,
+            attention_backends=attention_backends(),
+            bf16_default=bf16_swa_kv_default(self.model_config),
+        )
+        _log_swa_kv_cache_dtype(swa_dtype, self.kv_cache_dtype, fallback)
+        return swa_dtype or self.kv_cache_dtype
 
     @property
     def draft_attn_tp_size(self) -> int:
@@ -3020,6 +3071,7 @@ class KVCacheConfigurator:
             size_swa=size_swa,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
+            swa_dtype=self.swa_kv_cache_dtype,
             post_capture_active=self.post_capture_kv_active,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size

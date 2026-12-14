@@ -279,11 +279,15 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         start = int(lm_head.shard_indices.org_vocab_start_index)
         end = int(lm_head.shard_indices.org_vocab_end_index)
         self._w2_rows = slice(start, end)
+        # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: room for the kept step logits
+        # (bs * gamma rows) on the NVLink pull path; None keeps the default rows.
+        spec_rows = envs.SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS.get()
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
             dtype=self.step_logits_dtype(lm_head.weight.dtype),
             prefer_nvlink=prefer_nvlink,
+            symm_rows=spec_rows if spec_rows > 0 else None,
         )
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")
@@ -651,10 +655,24 @@ class DSparkDraftMixin:
         if hasattr(self, "configure_embed_dtype"):
             self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
-        if (
-            not self.supports_vocab_parallel_draft_logits
-            or int(getattr(lm_head, "tp_size", 1)) <= 1
-        ):
+        if int(getattr(lm_head, "tp_size", 1)) <= 1:
+            return
+        if not self.supports_vocab_parallel_draft_logits:
+            # SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: the TP-sharded vanilla markov
+            # step only; every other head keeps the whole-vocab base logits.
+            if (
+                envs.SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT.get()
+                and type(self.markov_head) is VanillaMarkov
+                and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+                and not getattr(lm_head, "use_attn_tp_group", False)
+                and int(lm_head.num_embeddings_per_partition)
+                == int(lm_head.shard_indices.org_vocab_end_index)
+                - int(lm_head.shard_indices.org_vocab_start_index)
+            ):
+                self.markov_head.configure_tp_shard(
+                    lm_head=lm_head,
+                    prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
+                )
             return
         if (
             type(self.markov_head) is VanillaMarkov
@@ -972,6 +990,34 @@ class DSparkDraftMixin:
         }
         return self._stacked_ctx_kv_cache
 
+    def precompute_ctx_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        pool,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The (k_all, v_all) the stacked write path derives from ``target_hidden``, or
+        None when ``write_target_hidden_kv`` would not take that path for ``pool``.
+
+        Everything here is independent of the accept result (the commit length only
+        gates the final stores), so a caller can run it on a side stream while the
+        accept computes, then pass the result as ``write_target_hidden_kv(ctx_kv=...)``.
+        The kernels and inputs are those of the inline path: bit-identical outputs.
+        """
+        if (
+            _has_mla_layers(self.layers)
+            or self._fused_kv_write_bundle(pool) is not None
+        ):
+            return None
+        stacked = self._stacked_ctx_kv_params()
+        if stacked is None:
+            return None
+        ctx_hidden = self.project_target_hidden(target_hidden)
+        return self._project_ctx_kv_stacked(
+            ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+        )
+
     def write_target_hidden_kv(
         self,
         *,
@@ -983,14 +1029,19 @@ class DSparkDraftMixin:
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
+        ctx_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
+        # ctx_kv: precompute_ctx_kv's result for this target_hidden and positions.
+        if ctx_kv is not None:
+            ctx_hidden = None
+        else:
+            ctx_hidden = (
+                target_hidden
+                if target_hidden_is_projected
+                else self.project_target_hidden(target_hidden)
+            )
 
-        bundle = self._fused_kv_write_bundle(pool)
+        bundle = None if ctx_kv is not None else self._fused_kv_write_bundle(pool)
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,
@@ -1022,11 +1073,15 @@ class DSparkDraftMixin:
             )
             return
 
-        stacked = self._stacked_ctx_kv_params()
-        if stacked is not None:
-            k_all, v_all = self._project_ctx_kv_stacked(
-                ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
-            )
+        if ctx_kv is not None:
+            stacked = True
+            k_all, v_all = ctx_kv
+        else:
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is not None:
+                k_all, v_all = self._project_ctx_kv_stacked(
+                    ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+                )
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if isinstance(attn, DFlashMLAAttention):

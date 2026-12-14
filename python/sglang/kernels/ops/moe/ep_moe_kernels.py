@@ -1399,6 +1399,310 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
 
 
 @triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_kernel(
+    rows_ptr,
+    route_index_ptr,
+    local_expert_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(top_k):
+        route = token * top_k + slot
+        row = tl.load(route_index_ptr + route).to(tl.int64)
+        local_expert = tl.load(local_expert_ids_ptr + route)
+        is_local = (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts)
+        mask = col_mask & is_local
+        x = tl.load(rows_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        variance = tl.sum(x * x, axis=0) / hidden_size
+        rstd = tl.rsqrt(variance + eps)
+        scale = tl.load(
+            norm_scales_ptr + local_expert * hidden_size + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        normalized = tl.where(is_local, x * rstd * scale, 0.0)
+        # Rounded to the rows' dtype, as the two-kernel path stores it before weighting.
+        normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+        accumulator += normalized * tl.load(route_weights_ptr + route).to(tl.float32)
+    tl.store(output_ptr + token * hidden_size + cols, accumulator, mask=col_mask)
+
+
+def expert_rmsnorm_weighted_sum_indexed(
+    rows: torch.Tensor,
+    route_index: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """expert_rmsnorm_weighted_sum reading each route's expert output from
+    rows[route_index] ([num_tokens, top_k], -1 for another rank's expert) instead of
+    a gathered [num_tokens, top_k, hidden] tensor: one pass over the local routes
+    only, with the same per-route reduction, rounding and slot order."""
+    num_tokens, top_k = route_index.shape
+    hidden_size = rows.shape[-1]
+    assert local_expert_ids.shape == route_index.shape == route_weights.shape
+    assert norm_scales.ndim == 2 and norm_scales.shape[1] == hidden_size
+    assert rows.is_contiguous()
+    output = torch.empty(
+        (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
+    )
+    if num_tokens == 0:
+        return output
+    block_h = triton.next_power_of_2(hidden_size)
+    _expert_rmsnorm_weighted_sum_indexed_kernel[(num_tokens,)](
+        rows,
+        route_index.contiguous(),
+        local_expert_ids.contiguous(),
+        route_weights.contiguous(),
+        norm_scales.contiguous(),
+        output,
+        eps,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        num_warps=16 if block_h >= 4096 else 8,
+    )
+    return output
+
+
+@triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_global_kernel(
+    rows_ptr,
+    route_index_ptr,
+    topk_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    output_stride,
+    first_local_expert,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    TOP_K_POW2: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    slots = tl.arange(0, TOP_K_POW2)
+    slot_mask = slots < top_k
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    # All of the token's route metadata in one load each, instead of one dependent
+    # load per slot.
+    route_rows = tl.load(
+        route_index_ptr + token * top_k + slots, mask=slot_mask, other=-1
+    )
+    route_experts = (
+        tl.load(topk_ids_ptr + token * top_k + slots, mask=slot_mask, other=-1).to(
+            tl.int32
+        )
+        - first_local_expert
+    )
+    route_weights = tl.load(
+        route_weights_ptr + token * top_k + slots, mask=slot_mask, other=0.0
+    ).to(tl.float32)
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in tl.static_range(top_k):
+        pick = slots == slot
+        row = tl.sum(tl.where(pick, route_rows, 0), axis=0).to(tl.int64)
+        local_expert = tl.sum(tl.where(pick, route_experts, 0), axis=0)
+        # Another rank's route adds an exact +0.0 on the dense path; the
+        # accumulator starts at +0.0 and so is never -0.0, so skipping it is exact.
+        if (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts):
+            x = tl.load(
+                rows_ptr + row * hidden_size + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+            variance = tl.sum(x * x, axis=0) / hidden_size
+            rstd = tl.rsqrt(variance + eps)
+            scale = tl.load(
+                norm_scales_ptr + local_expert.to(tl.int64) * hidden_size + cols,
+                mask=col_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized = x * rstd * scale
+            # Rounded to the rows' dtype, as the two-kernel path stores it.
+            normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+            weight = tl.sum(tl.where(pick, route_weights, 0.0), axis=0)
+            accumulator += normalized * weight
+    tl.store(
+        output_ptr + token * output_stride + cols,
+        accumulator.to(output_ptr.dtype.element_ty),
+        mask=col_mask,
+    )
+
+
+@triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_global_cols_kernel(
+    rows_ptr,
+    route_index_ptr,
+    topk_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    output_stride,
+    first_local_expert,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    TOP_K_POW2: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """_expert_rmsnorm_weighted_sum_indexed_global_kernel with the hidden columns split
+    over grid axis 1: each program still reduces every local route's full row for its
+    variance (the same BLOCK_H-wide tl.sum, so the same rstd bits; the row is re-read
+    from L2), then normalizes, weights and stores only its BLOCK_C columns, with the
+    same per-element ops, rounding and slot order."""
+    token = tl.program_id(0).to(tl.int64)
+    col0 = tl.program_id(1) * BLOCK_C
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    ccols = col0 + tl.arange(0, BLOCK_C)
+    ccol_mask = ccols < hidden_size
+    slots = tl.arange(0, TOP_K_POW2)
+    slot_mask = slots < top_k
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    route_rows = tl.load(
+        route_index_ptr + token * top_k + slots, mask=slot_mask, other=-1
+    )
+    route_experts = (
+        tl.load(topk_ids_ptr + token * top_k + slots, mask=slot_mask, other=-1).to(
+            tl.int32
+        )
+        - first_local_expert
+    )
+    route_weights = tl.load(
+        route_weights_ptr + token * top_k + slots, mask=slot_mask, other=0.0
+    ).to(tl.float32)
+    accumulator = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for slot in tl.static_range(top_k):
+        pick = slots == slot
+        row = tl.sum(tl.where(pick, route_rows, 0), axis=0).to(tl.int64)
+        local_expert = tl.sum(tl.where(pick, route_experts, 0), axis=0)
+        if (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts):
+            x = tl.load(
+                rows_ptr + row * hidden_size + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+            variance = tl.sum(x * x, axis=0) / hidden_size
+            rstd = tl.rsqrt(variance + eps)
+            xc = tl.load(
+                rows_ptr + row * hidden_size + ccols, mask=ccol_mask, other=0.0
+            ).to(tl.float32)
+            scale = tl.load(
+                norm_scales_ptr + local_expert.to(tl.int64) * hidden_size + ccols,
+                mask=ccol_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized = xc * rstd * scale
+            normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+            weight = tl.sum(tl.where(pick, route_weights, 0.0), axis=0)
+            accumulator += normalized * weight
+    tl.store(
+        output_ptr + token * output_stride + ccols,
+        accumulator.to(output_ptr.dtype.element_ty),
+        mask=ccol_mask,
+    )
+
+
+def expert_rmsnorm_weighted_sum_indexed_global(
+    rows: torch.Tensor,
+    route_index: torch.Tensor,
+    topk_ids: torch.Tensor,
+    first_local_expert: int,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+    *,
+    out: Optional[torch.Tensor] = None,
+    use_pdl: bool = False,
+    col_splits: int = 0,
+) -> torch.Tensor:
+    """expert_rmsnorm_weighted_sum_indexed taking the dispatcher's expert ids as they
+    are (global ids with first_local_expert, or local ids with 0) instead of a
+    precomputed local-id map, reading only the token's local routes, and storing
+    into ``out`` ([num_tokens, hidden], row stride free) when given. Bit-identical
+    to the local-id-map + indexed kernel path (same per-route reduction, rounding
+    and slot order). col_splits > 1 splits the hidden columns over that many
+    programs per token (SGLANG_OPT_ERGO_FUSED_MOE_FINALIZE_COL_SPLITS; same bits)."""
+    num_tokens, top_k = route_index.shape
+    hidden_size = rows.shape[-1]
+    assert topk_ids.shape == route_index.shape == route_weights.shape
+    assert norm_scales.ndim == 2 and norm_scales.shape[1] == hidden_size
+    assert rows.is_contiguous()
+    if out is None:
+        out = torch.empty(
+            (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
+        )
+    assert out.shape == (num_tokens, hidden_size) and out.stride(1) == 1
+    if num_tokens == 0:
+        return out
+    block_h = triton.next_power_of_2(hidden_size)
+    if col_splits > 1:
+        block_c = triton.next_power_of_2(-(-hidden_size // col_splits))
+        _expert_rmsnorm_weighted_sum_indexed_global_cols_kernel[
+            (num_tokens, triton.cdiv(hidden_size, block_c))
+        ](
+            rows,
+            route_index.contiguous(),
+            topk_ids.contiguous(),
+            route_weights.contiguous(),
+            norm_scales.contiguous(),
+            out,
+            out.stride(0),
+            first_local_expert,
+            eps,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            TOP_K_POW2=triton.next_power_of_2(top_k),
+            num_local_experts=norm_scales.shape[0],
+            BLOCK_H=block_h,
+            BLOCK_C=block_c,
+            USE_PDL=use_pdl,
+            num_warps=16 if block_h >= 4096 else 8,
+            **({"launch_pdl": True} if use_pdl else {}),
+        )
+        return out
+    _expert_rmsnorm_weighted_sum_indexed_global_kernel[(num_tokens,)](
+        rows,
+        route_index.contiguous(),
+        topk_ids.contiguous(),
+        route_weights.contiguous(),
+        norm_scales.contiguous(),
+        out,
+        out.stride(0),
+        first_local_expert,
+        eps,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        TOP_K_POW2=triton.next_power_of_2(top_k),
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        USE_PDL=use_pdl,
+        num_warps=16 if block_h >= 4096 else 8,
+        **({"launch_pdl": True} if use_pdl else {}),
+    )
+    return out
+
+
+@triton.jit
 def _expert_rms_norm_masked_inplace_kernel(
     o, e, sc, w, sm, eps, cap, H: tl.constexpr, A: tl.constexpr, BH: tl.constexpr
 ):

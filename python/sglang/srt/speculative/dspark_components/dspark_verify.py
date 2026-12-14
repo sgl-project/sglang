@@ -36,7 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
-from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
@@ -78,6 +78,8 @@ _is_npu = is_npu()
 _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNaN())
 
 _PADDING_LOGIT = -1.0e4
+# SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS (see environ.py).
+_SIM_BONUS_FROM_ACCEPT_PROBS = envs.SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS.get()
 
 
 def target_model_type(target_worker) -> Optional[str]:
@@ -175,6 +177,212 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: side stream, its done event, and the
+        # (k_all, v_all) it computed for the step's commit_hidden.
+        self._commit_proj_stream: Optional[torch.cuda.Stream] = None
+        self._commit_proj_done: Optional[torch.cuda.Event] = None
+        self._pending_commit_kv: Optional[tuple] = None
+        self._num_commit_proj_overlapped = 0
+        # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: the projected (fc + hidden_norm)
+        # rows the side stream computed for this step's eager commit.
+        self._pending_commit_hidden: Optional[torch.Tensor] = None
+        self._num_commit_hidden_overlapped = 0
+        # SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: the green-context side stream (False once
+        # creating it failed).
+        self._commit_proj_green_stream = None
+
+    @in_draft_model_scope
+    def begin_commit_projection(
+        self,
+        *,
+        logits_output,
+        verify_window: VerifyWindow,
+        bs: int,
+        run_compact: bool,
+        eager_commit: bool = False,
+    ) -> None:
+        """SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: right after the verify launch, run the
+        draft's projection of the verify hidden on a side stream.
+
+        ``eager_commit``: the caller expects this step's accept and commit to run
+        eagerly (no graph accept); with SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP a
+        static verify step, or a draft with the fused K/V-write bundle, then projects
+        the target hidden (fc + hidden_norm) on the side stream instead.
+
+        The projection (fc, hidden_norm, stacked K/V projection, K norm, RoPE) reads
+        only the verify's hidden and positions, not the accept result; commit_hidden
+        then waits for it and only stores. Run it inside the draft context, like
+        commit_hidden. No-op (the commit projects inline) wherever the inline path is
+        not the plain eager DSpark one."""
+        self._pending_commit_kv = None
+        self._pending_commit_hidden = None
+        if (
+            run_compact
+            or self.kv_injector is None
+            or not envs.SGLANG_DSPARK_OVERLAP_COMMIT_PROJ.get()
+        ):
+            return
+        static_overlap = (
+            eager_commit and envs.SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP.get()
+        )
+        if self.verify_epilogue is not None:
+            if static_overlap:
+                self._begin_commit_hidden_projection(
+                    logits_output=logits_output, verify_window=verify_window, bs=bs
+                )
+            return
+        injector = self.kv_injector
+        model = injector.draft_model
+        hidden = logits_output.hidden_states
+        pool = injector.draft_model_runner.token_to_kv_pool
+        if (
+            not hasattr(model, "precompute_ctx_kv")
+            or hidden is None
+            or not hidden.is_cuda
+            or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+            # inject_target_hidden rewrites mrope positions; the side stream does not.
+            or getattr(model, "is_mrope_enabled", False)
+            # A TP-split or quantized fc runs a collective / non-plain GEMM: keep it on
+            # the main stream, in order with the other ranks' collectives.
+            or getattr(model, "fc_tp_columns", None) is not None
+            or getattr(model, "quantizable", False)
+            # A draft that overrides write_target_hidden_kv (inkling2_mtp, ...) does not
+            # take ctx_kv: keep it on the inline path.
+            or not getattr(
+                type(model).write_target_hidden_kv, "__qualname__", ""
+            ).startswith("DSparkDraftMixin.")
+        ):
+            return
+        # The same rows and positions commit_hidden hands to the injector.
+        stride = self.verify_num_draft_tokens
+        hidden = hidden.view(bs, stride, -1).reshape(-1, hidden.shape[-1])
+        positions = verify_window.positions_2d.reshape(-1).to(torch.int64)
+        if hidden.shape[0] > positions.shape[0]:
+            hidden = hidden[: positions.shape[0]]
+        main = torch.cuda.current_stream()
+        # Build the lazily cached weights (stacked K/V weight, fused-write bundle) on the
+        # main stream: first built on the side stream, the main stream's later readers
+        # (prefill commits) would have no ordering against that build.
+        model._fused_kv_write_bundle(pool)
+        model._stacked_ctx_kv_params()
+        side = self._commit_side_stream(hidden.device, allow_green=False)
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode():
+            kv = model.precompute_ctx_kv(
+                target_hidden=hidden, positions=positions, pool=pool
+            )
+            self._commit_proj_done.record(side)
+        if kv is None:
+            if static_overlap:
+                # The fused K/V-write bundle path: precompute_ctx_kv declined before
+                # launching anything on the side stream; project the hidden instead.
+                self._begin_commit_hidden_projection(
+                    logits_output=logits_output, verify_window=verify_window, bs=bs
+                )
+            return
+        hidden.record_stream(side)
+        positions.record_stream(side)
+        self._pending_commit_kv = kv
+        self._num_commit_proj_overlapped += 1
+        if self._num_commit_proj_overlapped == 1:
+            logger.info(
+                "DSpark commit projection runs on a side stream, overlapping the "
+                "accept (first step)."
+            )
+
+    def _begin_commit_hidden_projection(
+        self,
+        *,
+        logits_output,
+        verify_window: VerifyWindow,
+        bs: int,
+    ) -> None:
+        """SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: run the draft's
+        ``project_target_hidden`` (fc + hidden_norm) of the rows commit_hidden injects on
+        the side stream; commit_hidden joins it and hands the projected rows to the
+        injector (target_hidden_is_projected), which then runs the K/V projection and
+        the stores as before. Same kernel calls on the same rows: bit-identical."""
+        injector = self.kv_injector
+        model = injector.draft_model
+        hidden = logits_output.hidden_states
+        pool = injector.draft_model_runner.token_to_kv_pool
+        if (
+            hidden is None
+            or not hidden.is_cuda
+            or not hasattr(model, "project_target_hidden")
+            # The MLA injection path does not take projected rows.
+            or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+            # A TP-split or quantized fc runs a collective / non-plain GEMM: keep it on
+            # the main stream, in order with the other ranks' collectives.
+            or getattr(model, "fc_tp_columns", None) is not None
+            or getattr(model, "quantizable", False)
+            or not getattr(
+                type(model).write_target_hidden_kv, "__qualname__", ""
+            ).startswith("DSparkDraftMixin.")
+        ):
+            return
+        # The rows commit_hidden -> inject_target_hidden project (its n_real trim).
+        stride = self.verify_num_draft_tokens
+        hidden = hidden.view(bs, stride, -1).reshape(-1, hidden.shape[-1])
+        n_real = verify_window.positions_2d.numel()
+        if hidden.shape[0] > n_real:
+            hidden = hidden[:n_real]
+        main = torch.cuda.current_stream()
+        side = self._commit_side_stream(hidden.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode():
+            projected = model.project_target_hidden(hidden)
+            self._commit_proj_done.record(side)
+        hidden.record_stream(side)
+        self._pending_commit_hidden = projected
+        self._num_commit_hidden_overlapped += 1
+        if self._num_commit_hidden_overlapped == 1:
+            logger.info(
+                "DSpark commit's target-hidden projection runs on a side stream, "
+                "overlapping the eager accept (SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_"
+                "OVERLAP, first step)."
+            )
+
+    def _commit_side_stream(
+        self, device: torch.device, allow_green: bool = True
+    ) -> torch.cuda.Stream:
+        """The commit projection's side stream (and its done event): the plain stream, or
+        with SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN a stream of a CUDA green context of
+        SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS SMs. The main stream still sees every SM.
+        allow_green=False (the precompute_ctx_kv path, whose K/V, norm and RoPE kernels
+        were not validated on a green-context stream) keeps the plain stream."""
+        if self._commit_proj_done is None:
+            self._commit_proj_done = torch.cuda.Event()
+        if allow_green and envs.SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN.get():
+            if self._commit_proj_green_stream is None:
+                sms = int(envs.SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS.get())
+                try:
+                    from torch.cuda.green_contexts import GreenContext
+
+                    self._commit_proj_green_ctx = GreenContext(
+                        num_sms=sms, device_id=device.index
+                    )
+                    self._commit_proj_green_stream = (
+                        self._commit_proj_green_ctx.Stream()
+                    )
+                    logger.info(
+                        "DSpark commit projection side stream on a green context of %d "
+                        "SMs (SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN).",
+                        sms,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    self._commit_proj_green_stream = False
+                    logger.warning(
+                        "SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: no green context of %d SMs "
+                        "(%s); the plain side stream is used.",
+                        sms,
+                        e,
+                    )
+            if self._commit_proj_green_stream is not False:
+                return self._commit_proj_green_stream
+        if self._commit_proj_stream is None:
+            self._commit_proj_stream = torch.cuda.Stream(device=device)
+        return self._commit_proj_stream
 
     def accept_and_finalize(
         self,
@@ -201,6 +409,17 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        # SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS: the simulated bonus reads the
+        # accept's truncated target probs instead of recomputing its row.
+        accept_target_probs = (
+            []
+            if _SIM_BONUS_FROM_ACCEPT_PROBS
+            and self._simulated_num_correct_drafts is not None
+            and simulate_bonus_sampling_info is sampling_info
+            and sampling_info.facts.truncates
+            and not sampling_info.facts.any_greedy
+            else None
+        )
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
@@ -212,6 +431,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_probs_out=accept_target_probs,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -235,6 +455,9 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            simulated_target_probs=(
+                accept_target_probs[0] if accept_target_probs else None
+            ),
         )
 
     def begin_simulated_step(self) -> None:
@@ -417,8 +640,27 @@ class TargetVerifyExecutor:
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
         cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        extra = {}
+        target_hidden = hidden.reshape(-1, hidden.shape[-1])
+        projected, self._pending_commit_hidden = self._pending_commit_hidden, None
+        if projected is not None:
+            # SGLANG_OPT_DSPARK_STATIC_COMMIT_PROJ_OVERLAP: join the side-stream
+            # projection and inject the projected rows.
+            torch.cuda.current_stream().wait_event(self._commit_proj_done)
+            projected.record_stream(torch.cuda.current_stream())
+            target_hidden = projected
+            extra["target_hidden_is_projected"] = True
+        pending, self._pending_commit_kv = self._pending_commit_kv, None
+        if pending is not None:
+            # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: join the side-stream projection; its
+            # tensors are read on this stream.
+            main = torch.cuda.current_stream()
+            main.wait_event(self._commit_proj_done)
+            for t in pending:
+                t.record_stream(main)
+            extra["precomputed_ctx_kv"] = pending
         self.kv_injector.inject_target_hidden(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=target_hidden,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_window.verify_cache_loc_2d.shape),
             positions=verify_window.positions_2d.reshape(-1),
@@ -426,6 +668,7 @@ class TargetVerifyExecutor:
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
             batch=batch,
+            **extra,
         )
 
     def _run_ragged(
@@ -1154,10 +1397,13 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    simulated_target_probs: Optional[torch.Tensor] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
-    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
+    ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus.
+    ``simulated_target_probs``: the sampling accept's truncated target probs, which a
+    truncating simulated bonus then samples instead of recomputing its row."""
     bs = correct_len.shape[0]
     if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
@@ -1172,6 +1418,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                target_probs=simulated_target_probs,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1231,10 +1478,17 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
-    if sampling_info.facts.truncates:
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p.
+    ``target_probs`` ([bs, rows, vocab]): that distribution as the accept built it."""
+    if sampling_info.facts.truncates and target_probs is not None:
+        rows = target_probs.reshape(bs * verify_num_draft_tokens, -1).index_select(
+            0, _simulated_rows(correct_len, verify_num_draft_tokens)
+        )
+        bonus = _multinomial_one(rows)
+    elif sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1254,6 +1508,15 @@ def sample_simulated_bonus(
             rows_per_request=verify_num_draft_tokens,
         )
     return bonus.to(greedy_bonus.dtype).view_as(greedy_bonus)
+
+
+def _multinomial_one(probs: torch.Tensor) -> torch.Tensor:
+    """torch.multinomial(probs, 1) on [rows, vocab] probs: its single-sample path
+    (q ~ Exp(1) from the default generator, argmax(probs / q)) without the validity
+    asserts around it; the same draws, so the same token."""
+    q = torch.empty_like(probs).exponential_(1)
+    torch.div(probs, q, out=q)
+    return torch.argmax(q, dim=-1, keepdim=True)
 
 
 def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.Tensor:
@@ -1343,7 +1606,10 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_probs_out: Optional[list] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``target_probs_out``: a list that gets the truncated target probs when the
+    sampling accept builds them (SGLANG_OPT_DSPARK_SIM_BONUS_FROM_ACCEPT_PROBS)."""
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
@@ -1399,6 +1665,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            target_probs_out=target_probs_out,
         )
     if not sampling_info.facts.any_greedy:
         return sampled

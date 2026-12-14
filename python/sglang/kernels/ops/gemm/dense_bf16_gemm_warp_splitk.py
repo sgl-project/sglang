@@ -10,6 +10,12 @@
 # front projection needs to keep router-logit precision. Delete this module
 # and call FlashInfer's kernel from ``cutedsl_bf16_gemm.py`` once a FlashInfer
 # release accepts an FP32 ``out``.
+#
+# Second addition: an optional squared-ReLU epilogue (``relu2=True``) for a
+# bf16 ``out``, for the Ergo shared-expert / dense up projection on GB300
+# (SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE). It rounds the fp32 sum to bf16 first and
+# then applies ``max(x, 0)^2`` in fp32 with one more bf16 rounding, the exact
+# sequence of the GEMM followed by ``relu2(..., fast_math=False)``.
 """BF16 GEMM with cp.async and four compute warps holding split-K partials."""
 
 from __future__ import annotations
@@ -451,7 +457,14 @@ def _make_smem_layout(dtype, rows: int, cols: int, stages: int):
 
 
 class CpAsyncWarpSplitKKernel:
-    def __init__(self, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool) -> None:
+    def __init__(
+        self,
+        tactic: WarpSplitKTactic,
+        use_pdl: bool,
+        has_bias: bool,
+        relu2: bool = False,
+        early_trigger: bool = False,
+    ) -> None:
         self.output_tile = tactic.output_tile
         self.token_tile = tactic.token_tile
         self.k_tile = tactic.k_tile
@@ -463,6 +476,12 @@ class CpAsyncWarpSplitKKernel:
         self.use_pdl = use_pdl
         self.has_bias = has_bias
         self.smem_bytes = _smem_bytes(tactic)
+        self.relu2 = relu2
+        # PDL: let the dependent grid launch at this grid's start instead of after the
+        # activation loads are issued, so its CTAs can load their weights (which no
+        # grid writes) beside this one. The dependent's griddepcontrol.wait still
+        # waits for this grid's completion: same results.
+        self.early_trigger = early_trigger
 
     @cute.experimental.jit
     def __call__(self, weight, activation, bias, output, stream: _cuda.CUstream):
@@ -502,6 +521,8 @@ class CpAsyncWarpSplitKKernel:
         sB_layout: cute.ComposedLayout,
         tiled_mma: cute.TiledMma,
     ):
+        if const_expr(self.use_pdl and self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
         output_tile_idx, token_tile_idx, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -785,9 +806,21 @@ class CpAsyncWarpSplitKKernel:
                 feature = linear % self.output_tile
                 token = linear // self.output_tile
                 if token_base + token < cute.size(output, mode=[0]):
-                    output[token_base + token, output_base + feature] = final_acc[
-                        value
-                    ].to(output.element_type)
+                    if const_expr(self.relu2):
+                        # relu2 of the bf16-rounded GEMM output, as the
+                        # separate activation kernel computes it.
+                        rounded = (
+                            final_acc[value].to(output.element_type).to(cutlass.Float32)
+                        )
+                        # fmaxf of the activation kernel (max.f32).
+                        positive = cute.arch.fmax(rounded, cutlass.Float32(0.0))
+                        output[token_base + token, output_base + feature] = (
+                            positive * positive
+                        ).to(output.element_type)
+                    else:
+                        output[token_base + token, output_base + feature] = final_acc[
+                            value
+                        ].to(output.element_type)
 
 
 def _from_dlpack(tensor: _torch.Tensor):
@@ -846,10 +879,97 @@ def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=N
     return out
 
 
+def _from_dlpack_dynamic_m(tensor: _torch.Tensor):
+    return from_dlpack(tensor.detach(), assumed_align=32).mark_compact_shape_dynamic(
+        mode=0, stride_order=(0, 1), divisibility=1
+    )
+
+
+@functools.cache
+def _compile_dynamic_m(
+    device_index: int,
+    n: int,
+    k: int,
+    tactic: WarpSplitKTactic,
+    out_dtype: _torch.dtype,
+    relu2: bool,
+    early_trigger: bool = False,
+):
+    """The kernel for every M up to ``_MAX_M`` (one compile per tactic, M dynamic,
+    as FlashInfer 0.7.4 compiles this kernel); PDL on, no bias. ``early_trigger``:
+    the dependents may launch at the grid's start (same results)."""
+    with _torch.cuda.device(device_index):
+        empty = lambda shape, dtype=_torch.bfloat16: _torch.empty(
+            shape, device="cuda", dtype=dtype
+        )
+        return cute_ext.compile(
+            CpAsyncWarpSplitKKernel(
+                tactic, True, False, relu2=relu2, early_trigger=early_trigger
+            ),
+            from_dlpack(empty((n, k)), assumed_align=32),
+            _from_dlpack_dynamic_m(empty((_MAX_M, k))),
+            from_dlpack(empty((n,), out_dtype), assumed_align=32),
+            _from_dlpack_dynamic_m(empty((_MAX_M, n), out_dtype)),
+            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+        )
+
+
+def _compile_relu2(
+    device_index: int,
+    n: int,
+    k: int,
+    tactic: WarpSplitKTactic,
+    early_trigger: bool = False,
+):
+    if early_trigger:
+        return _compile_dynamic_m(
+            device_index, n, k, tactic, _torch.bfloat16, True, True
+        )
+    return _compile_dynamic_m(device_index, n, k, tactic, _torch.bfloat16, True)
+
+
+def _run_dynamic_m(
+    a, b, out, tactic: WarpSplitKTactic, relu2: bool, early_trigger: bool = False
+):
+    m, n, k = validate_inputs(a, b, out)
+    validate_tactic(tactic, m, n, k)
+    device_index = a.device.index
+    assert device_index is not None
+    with _torch.cuda.device(a.device):
+        compiled = (
+            _compile_dynamic_m(device_index, n, k, tactic, out.dtype, relu2, True)
+            if early_trigger
+            else _compile_dynamic_m(device_index, n, k, tactic, out.dtype, relu2)
+        )
+        compiled(
+            from_dlpack(b.T.detach(), assumed_align=32),
+            _from_dlpack_dynamic_m(a),
+            from_dlpack(out[0].detach(), assumed_align=32),
+            _from_dlpack_dynamic_m(out),
+            _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
+        )
+    return out
+
+
+def run_warp_splitk_dense_relu2(
+    a, b, out, tactic: WarpSplitKTactic, early_trigger: bool = False
+):
+    """``out = relu2(bf16(a @ b))``, all bf16, PDL on: the GEMM's bf16 output
+    followed by ``relu2(..., fast_math=False)``, bit for bit, in one kernel
+    (SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE). ``early_trigger``: the next kernel may
+    launch at this one's start (SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER; same bits)."""
+    if out.dtype != _torch.bfloat16:
+        raise ValueError("the relu2 epilogue needs a bf16 out")
+    if early_trigger:
+        return _run_dynamic_m(a, b, out, tactic, relu2=True, early_trigger=True)
+    return _run_dynamic_m(a, b, out, tactic, relu2=True)
+
+
 __all__ = [
     "WarpSplitKTactic",
     "autotune_tactics",
     "default_tactic",
     "run_warp_splitk_dense",
+    "run_warp_splitk_dense_relu2",
     "validate_inputs",
 ]

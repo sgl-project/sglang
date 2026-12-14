@@ -461,6 +461,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        # FlashInfer Prims-TS mxfp4_mxfp8 (SM100/SM103/SM107): the same MXFP4
+        # weights, re-laid out once, x MXFP8 (1x32) activations; returns
+        # unweighted routes for the model to finalize (no_combine).
+        self.use_prims_ts = get_moe_runner_backend().is_flashinfer_prims_ts()
         (
             self.use_deepgemm_mxfp4_w4a16_valu,
             self.use_deepgemm_mxfp4_w4a16_mma,
@@ -578,10 +582,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif self.use_deep_gemm or self.use_mega_moe:
+        elif self.use_deep_gemm or self.use_mega_moe or self.use_prims_ts:
             # Every DeepGEMM flavor consumes the checkpoint layout directly
             # (packed e2m1 K-major + ue8m0 g32 scales); SAIL's grouped GEMM is
             # the "nopad" variant, so padding here would shift its N and K.
+            # Prims-TS re-lays the same tensors out in place after loading.
             pass
         elif get_platform().is_sm100:
             if self.use_flashinfer:
@@ -842,6 +847,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer._mxfp4_backend = "marlin"
             return
 
+        if self.use_prims_ts and not self.use_mega_moe:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                shuffle_mxfp4_moe_weights_for_prims_ts,
+            )
+
+            shuffle_mxfp4_moe_weights_for_prims_ts(layer)
+            # FlashInfer's per-expert FC1 / FC2 output scales: the UE8M0 block
+            # scales carry the magnitudes.
+            layer.prims_ts_output_scales = torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=layer.w13_weight.device,
+            )
+            layer._mxfp4_backend = "flashinfer_prims_ts"
+            return
+
         if self.use_deep_gemm_w4a8 or self.use_mega_moe:
             from sglang.srt.layers.quantization.fp8_utils import (
                 repack_deepgemm_ue8m0_scale,
@@ -882,15 +903,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
 
                 mma_type = _mega_moe_mma_type(layer)
+                # Non-gated ReLU2 experts (Ergo) keep their L1 rows: no gate/up
+                # interleave, and the patched DeepGEMM's activation="relu2".
+                cfg = layer.moe_runner_config
+                relu2 = not cfg.is_gated and cfg.activation == "relu2"
                 check_mega_moe_shapes(
                     hidden=layer.w13_weight.shape[2] * 2,
-                    intermediate=layer.w13_weight.shape[1] // 2,
+                    intermediate=layer.w13_weight.shape[1] // (1 if relu2 else 2),
                     mma_type=mma_type,
                 )
+                kw = {"activation": "relu2"} if relu2 else {}
                 l1_pair, l2_pair = transform_weights_for_mega_moe(
                     (layer.w13_weight.data, layer.w13_weight_scale.data),
                     (layer.w2_weight.data, layer.w2_weight_scale.data),
                     mma_type=mma_type,
+                    **kw,
                 )
                 layer.mega_l1_weights = l1_pair
                 layer.mega_l2_weights = l2_pair
@@ -1715,6 +1742,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_deep_gemm()
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+        elif moe_runner_backend.is_flashinfer_prims_ts():
+            if moe_runner_config.is_gated or moe_runner_config.activation != "relu2":
+                # Gated experts need FC1's gate/up row interleave, which
+                # shuffle_mxfp4_moe_weights_for_prims_ts does not do.
+                raise NotImplementedError(
+                    "--moe-runner-backend flashinfer_prims_ts with MXFP4 experts "
+                    "supports non-gated ReLU2 experts (Ergo) only."
+                )
+            self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         elif moe_runner_backend.is_flashinfer_mxfp4() and self._fi_kernel in (
             "cutlass_sm90",
             "cutlass_sm120",
@@ -1848,6 +1884,24 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self.use_prims_ts:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                FlashInferPrimsTsMoeQuantInfo,
+            )
+
+            quant_info = FlashInferPrimsTsMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                # FlashInfer's MXFP4 ops take the UE8M0 scales as float8_e4m3fn.
+                w13_scale=layer.w13_weight_scale.view(torch.float8_e4m3fn),
+                w2_weight=layer.w2_weight,
+                w2_scale=layer.w2_weight_scale.view(torch.float8_e4m3fn),
+                num_experts=layer.num_experts,
+                num_local_experts=layer.num_local_experts,
+                intermediate_size=layer.intermediate_size_per_partition,
+                output_scales=layer.prims_ts_output_scales,
+            )
+            return self.runner.run(dispatch_output, quant_info)
 
         if self.use_deep_gemm:
             # Covers every DeepGEMM flavor: NVIDIA's W4A8 and SAIL's W4A16 /

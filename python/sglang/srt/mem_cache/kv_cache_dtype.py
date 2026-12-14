@@ -26,6 +26,26 @@ TORCH_DTYPE_TO_KV_CACHE_STR = {
     torch.bfloat16: "bf16",
 }
 
+
+def kv_cache_dtype_str(dtype: torch.dtype) -> str:
+    """The --kv-cache-dtype label of a resolved pool dtype ("bf16", "fp8_e4m3",
+    ...); ``str(dtype)`` for dtypes without one."""
+    return TORCH_DTYPE_TO_KV_CACHE_STR.get(dtype, str(dtype).removeprefix("torch."))
+
+
+# kv_cache_dtype_str under a name the resolvers' same-named argument does not shadow.
+_dtype_label = kv_cache_dtype_str
+
+
+def pool_layer_kv_dtype(pool, layer_id: int) -> torch.dtype:
+    """KV dtype a layer's K/V live in. A hybrid pool can keep its sliding-window
+    sub-pool in another dtype than the full one (SGLANG_OPT_SWA_KV_CACHE_DTYPE),
+    so per-layer consumers (FP8 descales, Q dtype, fused K/V stores) ask the
+    pool instead of reading one runner-wide dtype."""
+    per_layer = getattr(pool, "layer_kv_dtype", None)
+    return per_layer(layer_id) if callable(per_layer) else pool.dtype
+
+
 # Quantization recipes of the NPU DSA quantized indexer cache. Unlike the
 # quant_lightning_indexer (v2) FP8/MXFP8/FP4 quant modes, the INT8 recipe
 # runs the v1 npu_quant_lightning_indexer op, where the quantization is
@@ -253,3 +273,92 @@ def resolve_indexer_quant_mode(
             f"got {main_kv_cache_dtype}."
         )
     return quant_mode
+
+
+# SGLANG_OPT_SWA_KV_CACHE_DTYPE values -> setting. "" / "auto": BF16 window
+# sub-pool for the models in BF16_SWA_KV_DEFAULT_ARCHS next to an fp8_e4m3 global
+# KV when the attention backends read a per-layer KV dtype, else the global dtype.
+# "bf16" / "bfloat16": BF16 window sub-pool, raising where it cannot be served.
+_SWA_KV_CACHE_DTYPE_SETTINGS = {
+    "": "auto",
+    "auto": "auto",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+}
+
+# Backends that read a layer's KV dtype from its sub-pool (per-layer Q/KV dtype,
+# descales, fused K/V stores), i.e. can serve a BF16 window next to an FP8 pool.
+BF16_SWA_KV_ATTENTION_BACKENDS = frozenset({"trtllm_mha"})
+
+# Models whose sliding-window KV is BF16 by default next to an fp8_e4m3 global
+# KV: Ergo, whose precision policy keeps the SWA KV in BF16.
+BF16_SWA_KV_DEFAULT_ARCHS = frozenset({"ErgoForCausalLM"})
+
+
+def bf16_swa_kv_default(model_config) -> bool:
+    """``model_config``'s architecture opts into the BF16-SWA default."""
+    hf_config = getattr(model_config, "hf_config", None)
+    archs = getattr(hf_config, "architectures", None) or ()
+    return any(arch in BF16_SWA_KV_DEFAULT_ARCHS for arch in archs)
+
+
+def swa_kv_cache_dtype_setting() -> str:
+    """SGLANG_OPT_SWA_KV_CACHE_DTYPE canonicalized to "auto" or "bf16"."""
+    from sglang.srt.environ import envs
+
+    raw = envs.SGLANG_OPT_SWA_KV_CACHE_DTYPE.get().strip().lower()
+    if raw not in _SWA_KV_CACHE_DTYPE_SETTINGS:
+        allowed = sorted(k for k in _SWA_KV_CACHE_DTYPE_SETTINGS if k)
+        msg = f"SGLANG_OPT_SWA_KV_CACHE_DTYPE={raw!r}: expected one of {allowed}"
+        raise ValueError(f"{msg} or empty.")
+    return _SWA_KV_CACHE_DTYPE_SETTINGS[raw]
+
+
+def resolve_swa_kv_cache_dtype(
+    kv_cache_dtype: torch.dtype,
+    *,
+    kv_cache_dtype_str: Optional[str] = None,
+    is_hybrid_swa: bool = True,
+    mha_window_pool: bool = True,
+    unified_memory: bool = False,
+    attention_backends: Optional[tuple] = None,
+    bf16_default: bool = False,
+) -> tuple[Optional[torch.dtype], Optional[str]]:
+    """The sliding-window sub-pool's KV dtype for a TARGET runner's pool, None
+    when it is ``kv_cache_dtype``, and why the BF16 default could not apply to a
+    model that opts into it (None otherwise; the start-up warning).
+
+    ``is_hybrid_swa``: the model has a window sub-pool. ``mha_window_pool``: a
+    plain MHA one (not MLA, not compressed). ``attention_backends``: the
+    ``(prefill, decode)`` pair, None if not known yet. Draft runners must not
+    call this: their KV dtype is --speculative-draft-kv-cache-dtype."""
+    setting = swa_kv_cache_dtype_setting()
+    if not is_hybrid_swa or kv_cache_dtype == torch.bfloat16:
+        return None, None
+    label = kv_cache_dtype_str or _dtype_label(kv_cache_dtype)
+    fp8_global = (
+        kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and label == "fp8_e4m3"
+    )
+    gap = None
+    if attention_backends is not None:
+        bad = [b for b in attention_backends if b not in BF16_SWA_KV_ATTENTION_BACKENDS]
+        if bad:
+            gap = f"attention backends {bad} read one KV dtype for every layer"
+    if setting == "bf16":
+        if not mha_window_pool or unified_memory or not fp8_global or gap:
+            raise ValueError(
+                "SGLANG_OPT_SWA_KV_CACHE_DTYPE=bf16 needs an MHA hybrid "
+                "sliding-window pool, --kv-cache-dtype fp8_e4m3, no "
+                f"--enable-unified-memory and trtllm_mha ({gap or label})."
+            )
+        return torch.bfloat16, None
+    if not bf16_default or not mha_window_pool:
+        return None, None
+    if not fp8_global:
+        return None, f"the global KV cache is {label}, not fp8_e4m3"
+    if unified_memory:
+        return None, "--enable-unified-memory keeps one dtype for every sub-pool"
+    if gap is not None:
+        return None, gap
+    return torch.bfloat16, None

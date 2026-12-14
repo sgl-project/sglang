@@ -8,6 +8,7 @@ from typing import (
     Any,
     Callable,
     Iterator,
+    NamedTuple,
     Optional,
     OrderedDict,
     Protocol,
@@ -308,6 +309,26 @@ class RoutewiseCombineInput(CombineInput, Protocol):
     hidden_states: torch.Tensor
     topk_weights: torch.Tensor
     routewise_layout: RoutewiseLayout
+
+
+class PermutedRoutes(NamedTuple):
+    """Unweighted routes in a runner's expert-grouped row order (all-reduce EP),
+    awaiting model finalization into a StandardCombineInput.
+
+    Route ``s * top_k + k`` is slot s's k-th route; slots are the token rows.
+    """
+
+    # [P, hidden]; P includes the runner's tile padding.
+    hidden_states: torch.Tensor
+    # [S * top_k] int32 row of each route in hidden_states; < 0: none here.
+    route_rows: torch.Tensor
+    # [S * top_k] local expert of each route; outside [0, E_local): none here.
+    route_experts: torch.Tensor
+    # [S * top_k] router weights.
+    route_weights: torch.Tensor
+    top_k: int
+    # Rows of the combine input (slot s finalizes into row s).
+    num_out_rows: int
 
 
 # ------------------------------ Base Dispatcher -------------------------------------

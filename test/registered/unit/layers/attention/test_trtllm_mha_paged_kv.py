@@ -139,6 +139,11 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
             )
         )
         if native_fp4:
+            # Native FP4 KV takes an FP8 query: only allowed with the BF16-Q
+            # policy off.
+            stack.enter_context(
+                trtllm_mha_backend.envs.SGLANG_ATTN_Q_BF16_STRICT.override(False)
+            )
             stack.enter_context(
                 patch.object(
                     trtllm_mha_backend,
@@ -373,6 +378,28 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
             self._scope_sm_count(window_left=-1, batch_size=32, max_split_ctas=255),
             self.SMS,
         )
+
+    def test_encoder_verify_splits_use_their_own_count_at_any_batch(self):
+        # SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS passes its own split count
+        # and min_bs 1, with FULL_ATTN_KV_SPLITS off: bs 8 is under MIN_BS 12.
+        backend = self._backend()
+        backend._full_attn_kv_splits = 0
+        decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
+        with self._flashinfer(decode):
+            with backend._full_attn_kv_split_scope(
+                window_left=-1,
+                batch_size=8,
+                kv_cache=self._kv_cache(),
+                splits=16,
+                min_bs=1,
+            ):
+                seen = decode.get_device_sm_count(None)
+            with backend._full_attn_kv_split_scope(
+                window_left=-1, batch_size=32, kv_cache=self._kv_cache()
+            ):
+                unsplit = decode.get_device_sm_count(None)
+        self.assertEqual(seen, 16 * self.KV_HEADS * 8)
+        self.assertEqual(unsplit, self.SMS)
 
     def test_scope_restores_the_sm_count_after_an_error(self):
         decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)

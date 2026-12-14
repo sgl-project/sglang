@@ -58,6 +58,13 @@ FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
+    if get_exec().moe.moe_runner_backend == "flashinfer_prims_ts":
+        from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+            PRIMS_TS_MXFP4_OPS,
+        )
+
+        # Untuned: the autotune pass only compiles their default tiles.
+        skip_ops.update(PRIMS_TS_MXFP4_OPS)
     return skip_ops
 
 
@@ -130,6 +137,7 @@ def _kernels_take_flashinfer_tactics(
         "flashinfer_cutedsl",
         "flashinfer_cutlass",
         "flashinfer_megamoe",
+        "flashinfer_prims_ts",
     ]
 
     from sglang.srt.layers.quantization.fp4_utils import (

@@ -25,6 +25,7 @@ from typing import Optional, Union
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 try:
@@ -45,6 +46,18 @@ def _flashinfer_has_deterministic(name: str) -> bool:
 
 _FI_TOP_P_DETERMINISTIC = _flashinfer_has_deterministic("top_p_renorm_probs")
 _FI_TOP_K_DETERMINISTIC = _flashinfer_has_deterministic("top_k_renorm_probs")
+
+# SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY: the deterministic AIR top-p with its apply kernel
+# split over CTAs; bit-identical to the library call it replaces.
+_AIR_TOP_P_SPLIT_APPLY = envs.SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY.get()
+
+
+def _top_p_renorm_split_apply(probs, top_p):
+    from sglang.kernels.ops.sampling.air_top_p_split import (
+        top_p_renorm_probs_split_apply,
+    )
+
+    return top_p_renorm_probs_split_apply(probs, top_p)
 
 
 def renorm_deterministic() -> bool:
@@ -72,6 +85,10 @@ def _top_p_renorm_prob(
     if deterministic is None:
         deterministic = renorm_deterministic()
     if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
+        if _AIR_TOP_P_SPLIT_APPLY:
+            renormed = _top_p_renorm_split_apply(probs, top_p)
+            if renormed is not None:
+                return renormed
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
@@ -79,6 +96,25 @@ def _top_p_renorm_prob(
     # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
     return _platform.top_p_renorm_prob(probs, top_p)
+
+
+def top_p_renorm_prob_cluster(
+    probs: torch.Tensor, top_p: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """FlashInfer's one-launch cluster top-p renorm of fp32 [rows, vocab] probs
+    (kernels/ops/sampling/top_p_renorm_cluster.py), or None where it does not serve the
+    call (shape, device, build); the caller then takes ``top_p_renorm_prob``. Its
+    fixed-point sums do not depend on a summation order, so it is deterministic across
+    ranks like the AIR ``is_deterministic`` path."""
+    if not probs.is_cuda:
+        return None
+    from sglang.kernels.ops.sampling.top_p_renorm_cluster import (
+        top_p_renorm_probs_cluster,
+    )
+
+    return top_p_renorm_probs_cluster(
+        probs, top_p.reshape(-1).to(torch.float32).contiguous()
+    )
 
 
 def _top_k_renorm_prob(
@@ -114,4 +150,5 @@ __all__ = [
     "renorm_deterministic",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
+    "top_p_renorm_prob_cluster",
 ]
