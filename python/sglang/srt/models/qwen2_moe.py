@@ -527,6 +527,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_hidden_size = config.hidden_size
         self._router_quant_overlap_spec = None
         self._finalize_gate_mode = envs.SGLANG_OPT_QWEN_MOE_FINALIZE_GATE_MODE.get()
+        if (
+            _is_cuda
+            and config.hidden_size == _FUSED_FINALIZE_GATE_HIDDEN_DIM
+            and config.num_experts_per_tok == _FUSED_FINALIZE_GATE_TOP_K
+            and get_flags().capture.enable_torch_compile
+            and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
+            and self.moe_a2a_backend.is_none()
+            and self.supports_deferred_finalize
+        ):
+            logger.info_once(
+                "Qwen3.8 uses inline finalize for one-token torch.compile captures "
+                "because native TopK returns standard routing instead of bypassed routing."
+            )
 
     def get_moe_weights(self):
         return [
@@ -1213,8 +1226,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not defer_finalize
             and num_tokens > 0
             and self.moe_a2a_backend.is_none()
-            and not get_flags().capture.enable_torch_compile
-            and not torch.compiler.is_compiling()
+            # TopK selects the capture path before DP gathers the MoE rows.
+            and not self.topk.uses_native_compile_routing
             and self.supports_deferred_finalize
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )

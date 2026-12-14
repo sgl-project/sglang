@@ -13,6 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
@@ -618,15 +619,28 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         # The existing Qwen3.8 shape follows the upstream switch even in mode 0.
         moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
         moe.supports_deferred_finalize = True
-        moe.topk = SimpleNamespace(
-            topk_config=SimpleNamespace(
-                top_k=10, output_format=qwen2_moe.TopKOutputFormat.BYPASSED
-            )
+        moe.topk = qwen2_moe.TopK(
+            top_k=10,
+            layer_id=0,
+            is_draft=False,
+            shared_experts=SharedExpertsConfig(),
+            output_format=qwen2_moe.TopKOutputFormat.BYPASSED,
         )
         moe._forward_shared_experts = lambda *a, **k: None
-        hs = torch.zeros(1, 2560, dtype=torch.bfloat16)
 
-        def check(*, expected, enabled=True, a2a=False, capture=False, compiling=False):
+        def check(
+            *,
+            expected,
+            enabled=True,
+            a2a=False,
+            capture_tokens=None,
+            tokens=1,
+            compile_enabled=False,
+        ):
+            hs = torch.zeros(tokens, 2560, dtype=torch.bfloat16)
+            moe.topk.leave_torch_compile()
+            if capture_tokens is not None:
+                moe.topk.enter_torch_compile(num_tokens=capture_tokens)
             moe.moe_a2a_backend.is_none = lambda: not a2a
             observed = []
 
@@ -646,10 +660,12 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     qwen2_moe,
                     "get_flags",
                     return_value=SimpleNamespace(
-                        capture=SimpleNamespace(enable_torch_compile=capture)
+                        capture=SimpleNamespace(
+                            enable_torch_compile=compile_enabled
+                            or capture_tokens is not None
+                        )
                     ),
                 ),
-                patch.object(torch.compiler, "is_compiling", return_value=compiling),
                 self.assertRaises(_Stop),
             ):
                 qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
@@ -658,8 +674,11 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         check(expected=True)
         check(enabled=False, expected=False)
         check(a2a=True, expected=False)
-        check(capture=True, expected=False)
-        check(compiling=True, expected=False)
+        check(capture_tokens=1, expected=False)
+        check(tokens=2, capture_tokens=1, expected=False)
+        check(tokens=8, compile_enabled=True, expected=True)
+        check(tokens=8, capture_tokens=8, expected=True)
+        check(compile_enabled=True, expected=True)
 
     def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
