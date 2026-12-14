@@ -485,6 +485,129 @@ def test_streams_call_arguments_as_they_are_sampled(
     ]
 
 
+_CALL_OPENING = (
+    "<|message_model|>",
+    "weather",
+    "<|content_invoke_tool_json|>",
+    '{"name":"weather","args":{"city":"',
+)
+
+
+def _continue_call(adapter, prefix, **kwargs):
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+    messages = [
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": prefix},
+    ]
+    request = ChatCompletionRequest(
+        model="m",
+        messages=messages,
+        tools=[_WEATHER_TOOL],
+        continue_final_message=True,
+        **kwargs,
+    )
+    prompt = adapter.encode_messages(
+        messages=messages,
+        request=request,
+        tools=[_WEATHER_TOOL],
+        thinking=False,
+        image_data=[],
+    )
+    return request, prompt
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_streams_tool_prefill_from_first_sampled_token(
+    serving_context, served, incremental
+):
+    adapter = _inkling2_serving(served)._encoding_adapter
+    opening = (*_message("thinking", "private"), *_CALL_OPENING)
+    end = _ids("<|end_message|>")
+    request, prompt = _continue_call(
+        adapter, "".join(opening), stream=True, stop_token_ids=[42]
+    )
+    expected = _ids(*opening)
+    assert prompt[-len(expected) :] == expected
+    assert request.stop_token_ids == [42, *end]
+
+    city = 'S海 "X"\\}'
+    body = json.dumps(city, ensure_ascii=False)[1:] + ',"days":2 }\n}'
+    # One byte per step splits both UTF-8 characters and JSON escapes.
+    chunks = [[token] for token in _ids(body.encode())] + [end]
+    steps = _stream_chat(adapter, request, chunks, incremental=incremental)
+    calls = []
+    for step in steps:
+        for delta in step:
+            assert not delta.get("content") and not delta.get("reasoning_content")
+            calls.extend(delta["tool_calls"])
+    first = [c["function"] for d in steps[0] for c in d["tool_calls"]]
+    assert [(f["name"], f["arguments"]) for f in first] == [
+        ("weather", ""),
+        (None, '{"city":"S'),
+    ]
+    assert {c["index"] for c in calls} == {0}
+    assert calls[0]["id"]
+    assert all(c["id"] is None and c["function"]["name"] is None for c in calls[1:])
+    args = "".join(c["function"]["arguments"] for c in calls)
+    assert calls[-1]["function"]["arguments"] == "}"
+    assert json.loads(args) == {"city": city, "days": 2}
+
+
+def test_non_streamed_tool_prefill_returns_one_call(serving_context, served):
+    adapter = _inkling2_serving(served)._encoding_adapter
+    end = _ids("<|end_message|>")
+    request, _ = _continue_call(adapter, "".join(_CALL_OPENING), stop_token_ids=end)
+    assert request.stop_token_ids == end
+    reasoning, content, result, finish = adapter.parse_chat_response(
+        request=request,
+        output_ids=_ids('SF"}}') + end,
+        finish_reason={"type": "stop", "matched": end[0]},
+    )
+    assert not reasoning and not content and finish["type"] == "tool_calls"
+    assert [(c.function.name, json.loads(c.function.arguments)) for c in result] == [
+        ("weather", {"city": "SF"})
+    ]
+
+
+def test_rejected_tool_prefill_stays_incomplete(serving_context, served):
+    adapter = _inkling2_serving(served)._encoding_adapter
+    request, _ = _continue_call(adapter, "".join(_CALL_OPENING), stream=True)
+    parser = adapter._new_output_parser(request, stream_tool_calls=True)
+    assert parser.num_consumed_tokens == 0
+    assert parser.feed([]) == InklingOutputDelta()
+    started = parser.feed(_ids("SF"))
+    rejected = parser.finish(_ids('"},"extra":1}', "<|end_message|>"))
+    assert parser.incomplete_tool_call_indices == {0}
+    assert _client_calls(parser, started.merge(rejected).tool_calls) == (
+        ["weather"],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix,choice",
+    [
+        ("".join(_CALL_OPENING), "none"),
+        ("".join(_CALL_OPENING), "required"),
+        ("".join(_CALL_OPENING).replace("weather", "unoffered"), "auto"),
+        ("".join(_CALL_OPENING).replace('"weather"', '"other"'), "auto"),
+        ("".join(_CALL_OPENING).replace("city", r"bad\key"), "auto"),
+        ("".join(_CALL_OPENING) + "not an opening", "auto"),
+    ],
+)
+def test_unrecognized_tool_prefill_remains_text(
+    serving_context, served, prefix, choice
+):
+    adapter = _inkling2_serving(served)._encoding_adapter
+    request, prompt = _continue_call(adapter, prefix, tool_choice=choice)
+    expected = _ids("<|message_model|>", "<|content_text|>", prefix)
+    assert prompt[-len(expected) :] == expected
+    assert not request.stop_token_ids
+    parser = adapter._new_output_parser(request, stream_tool_calls=True)
+    assert parser.finish(_ids("SF")) == InklingOutputDelta(content="SF")
+
+
 @pytest.mark.parametrize("incremental", [False, True])
 def test_abort_never_completes_an_open_tool_call(serving_context, served, incremental):
     """Bug regression: an abort while a call with complete JSON was still open

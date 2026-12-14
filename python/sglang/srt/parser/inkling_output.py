@@ -69,6 +69,7 @@ class InklingOutputParser:
         stream_reasoning: bool = True,
         stream_tool_calls: bool = False,
         continues_text_block: bool = False,
+        tool_prefill_ids: Sequence[int] | None = None,
         spec: str = "inkling",
     ):
         self._tml = load_tml_renderers(spec)
@@ -104,13 +105,16 @@ class InklingOutputParser:
         self.incomplete_tool_call_indices: set[int] = set()
         self._finished = False
         self.num_consumed_tokens = 0
-        if continues_text_block:
-            # The prompt ended inside an open model text block, so the sampled
-            # tokens carry no header; replay the opener so they parse as text.
-            for token_id in self._text_opener_ids:
-                self._parse(token_id, _DeltaBuilder())
+        if tool_prefill_ids or continues_text_block:
+            # Rebuild the open block without counting prompt tokens or releasing
+            # any call pieces until the first generated tokens arrive.
+            prompt_delta = _DeltaBuilder()
+            for token_id in tool_prefill_ids or self._text_opener_ids:
+                self._parse(token_id, prompt_delta)
 
     def feed(self, token_ids: Sequence[int]) -> InklingOutputDelta:
+        if not token_ids:
+            return InklingOutputDelta()
         delta = _DeltaBuilder()
         for token_id in token_ids:
             self._feed_token(token_id, delta)
