@@ -51,8 +51,8 @@ from typing import (
 )
 
 import aiohttp
+import meteorjson
 import numpy as np
-import orjson
 import requests
 import setproctitle
 import torch
@@ -73,7 +73,7 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
@@ -238,6 +238,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
+    ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
@@ -336,6 +337,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -350,7 +352,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -488,18 +490,21 @@ async def lifespan(fast_api_app: FastAPI):
             await tool_server.aclose()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
+    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity and on numbers past the float64 range: those now 400
+    instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = orjson.loads(await self.body())
+            self._json = meteorjson.loads(await self.body())
         return self._json
 
 
@@ -930,6 +935,7 @@ async def server_info(request: Request):
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
@@ -939,7 +945,8 @@ async def server_info(request: Request):
                 "version": __version__,
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
-                "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                "supports_inline_system": chat.supports_inline_system,
+                "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )
     )
@@ -947,6 +954,7 @@ async def server_info(request: Request):
 
 # example usage:
 # curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"pp_max_micro_batch_size": 8}}'
+# curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"max_running_requests_cap": 32}}'
 @app.api_route("/set_internal_state", methods=["POST", "PUT"])
 async def set_internal_state(
     obj: Annotated[SetInternalStateReq, Body()], request: Request
@@ -2471,7 +2479,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": orjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
     return ret
 
 
