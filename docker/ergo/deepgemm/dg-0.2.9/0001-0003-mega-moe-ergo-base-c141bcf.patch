@@ -1,0 +1,2571 @@
+From 797df708d52ea1390578c2a9edfce062f010e03c Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Fri, 4 Dec 2026 17:08:53 -0500
+Subject: [PATCH 1/8] 0001-mega-moe-relu2-per-expert-gain (Ergo fork patch,
+ base for 0002)
+
+---
+ csrc/apis/mega_moe.hpp                        |  36 +++-
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |   3 +
+ .../impls/sm100_fp8_fp4_mega_moe.hpp          |  12 +-
+ deep_gemm/include/deep_gemm/common/types.cuh  |   2 +
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 164 +++++++++++++++++-
+ .../include/deep_gemm/scheduler/mega_moe.cuh  |  26 +--
+ deep_gemm/mega/__init__.py                    |  29 +++-
+ 7 files changed, 242 insertions(+), 30 deletions(-)
+
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 6769d05..f424d8b 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -47,9 +47,13 @@ get_symm_buffer_size_for_mega_moe(
+ 
+     // SiTU is implemented by the SM100 FP8xFP4/FP8xFP8/NVFP4 MegaMoE kernel.
+     const auto mma_kind = parse_mma_kind(mma_type);
+-    DG_HOST_ASSERT(parse_activation(activation) != MegaMoEActivation::SiTU or
++    const auto activation_kind = parse_activation(activation);
++    DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
+                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
+     DG_HOST_ASSERT(num_shared_experts >= 0);
++    // ReLU2 (non-gated L1) is implemented by the SM100 FP8xFP4/FP8xFP8 kernel, without shared experts
++    const bool is_gated_l1 = activation_kind != MegaMoEActivation::ReLU2;
++    DG_HOST_ASSERT(is_gated_l1 or (mma_kind == MmaKind::MXFP8FP4 and num_shared_experts == 0));
+ 
+     // Ring capacity: worst-case live pool blocks over all candidate BLOCK_M; mirrors the kernel assert.
+     // TODO: we temporarily assume the SM count is consistent with the runtime value
+@@ -66,7 +70,7 @@ get_symm_buffer_size_for_mega_moe(
+     for (const auto& block_m: layout::kCandidateBlockM) {
+         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
+         const auto num_live_pool_blocks = sched::get_num_max_live_pool_blocks(
+-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
++            num_pool_blocks, num_sms, hidden, intermediate_hidden, is_gated_l1);
+         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
+     }
+     num_ring_tokens = math::align(num_ring_tokens, layout::kLCMCandidateBlockM);
+@@ -245,6 +249,11 @@ static void fp8_fp4_mega_moe(
+     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or
+                    mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::NVFP4);
+     DG_HOST_ASSERT(activation_kind != MegaMoEActivation::SiTU or not activation_clamp_opt.has_value());
++    // ReLU2: plain `[E, I, K]` L1 rows of FP8 or FP4 weights, FP8 activations, no clamp, alphas or shared experts
++    const bool is_relu2 = activation_kind == MegaMoEActivation::ReLU2;
++    DG_HOST_ASSERT(not is_relu2 or (mma_kind == MmaKind::MXFP8FP4 and weight_layout == MegaMoEWeightLayout::GateUpBlock8 and
++                                    not activation_clamp_opt.has_value() and not shared_l1_weights_tuple_opt.has_value() and
++                                    not use_x_scales and not l1_alphas.has_value()));
+     // K3 SiTU config (activation_situ_{beta,linear_beta}). Passed to the kernel as template
+     // parameters: it only takes its equal-transform shortcut for this pair, and computes the
+     // literal SiTU for any other.
+@@ -272,7 +281,8 @@ static void fp8_fp4_mega_moe(
+     DG_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+     DG_HOST_ASSERT(num_experts_per_rank == num_experts_per_rank_);
+     DG_HOST_ASSERT(hidden == hidden_);
+-    DG_HOST_ASSERT(intermediate_hidden_2 == 2 * intermediate_hidden);
++    const int l1_shape_n = is_relu2 ? intermediate_hidden : 2 * intermediate_hidden;
++    DG_HOST_ASSERT(intermediate_hidden_2 == l1_shape_n);
+ 
+     // Check weight SF layout for byte-packing, MN-major, and TMA alignment
+     constexpr int kGranMN = 1;
+@@ -286,7 +296,7 @@ static void fp8_fp4_mega_moe(
+         DG_HOST_ASSERT(l1_weights_sf.nbytes() == int64_t(num_experts_per_rank) * intermediate_hidden * 2 * (hidden / kGranK));
+         DG_HOST_ASSERT(l2_weights_sf.nbytes() == int64_t(num_experts_per_rank) * hidden * (intermediate_hidden / kGranK));
+     } else {
+-        check_sf_layout(l1_weights_sf, intermediate_hidden * 2, hidden, kGranMN, kGranK,
++        check_sf_layout(l1_weights_sf, l1_shape_n, hidden, kGranMN, kGranK,
+                         num_experts_per_rank, not use_shuffled_weights, false, torch::kInt);
+         check_sf_layout(l2_weights_sf, hidden, intermediate_hidden, kGranMN, kGranK,
+                         num_experts_per_rank, not use_shuffled_weights, false, torch::kInt);
+@@ -368,14 +378,25 @@ static void fp8_fp4_mega_moe(
+     }
+ 
+     // `[hidden]` FP32 gain, optional; `weight_first` picks `rms_norm(w * x)`.
++    // A `[num_experts_per_rank, hidden]` gain is per local expert: `w_e * rms_norm(x)`, applied by the expert's rank
+     DG_HOST_ASSERT(post_expert_norm or not post_expert_norm_weight.has_value());
+     DG_HOST_ASSERT(not post_expert_norm or num_shared_experts == 0);
+     DG_HOST_ASSERT(not post_expert_norm or post_expert_norm_eps >= 0.0f);
++    bool post_norm_per_expert_weight = false;
+     if (post_expert_norm_weight.has_value()) {
+         DG_HOST_ASSERT(post_expert_norm_weight->scalar_type() == torch::kFloat);
+         DG_HOST_ASSERT(post_expert_norm_weight->is_contiguous());
+-        DG_HOST_ASSERT(post_expert_norm_weight->dim() == 1);
+-        DG_HOST_ASSERT(post_expert_norm_weight->size(0) == hidden);
++        DG_HOST_ASSERT(post_expert_norm_weight->device() == y.device());
++        post_norm_per_expert_weight = post_expert_norm_weight->dim() == 2;
++        if (post_norm_per_expert_weight) {
++            DG_HOST_ASSERT(post_expert_norm_weight->size(0) == num_experts_per_rank);
++            DG_HOST_ASSERT(post_expert_norm_weight->size(1) == hidden);
++            DG_HOST_ASSERT(not post_expert_norm_weight_first);
++            DG_HOST_ASSERT(deep_jit::get_env<int>("DG_USE_FP8_COMBINE") == 0);
++        } else {
++            DG_HOST_ASSERT(post_expert_norm_weight->dim() == 1);
++            DG_HOST_ASSERT(post_expert_norm_weight->size(0) == hidden);
++        }
+     }
+ 
+     // Already registered tensors
+@@ -418,7 +439,8 @@ static void fp8_fp4_mega_moe(
+                                post_expert_norm_eps,
+                                mma_kind,
+                                use_fp8_combine, weight_layout, global_num_tokens,
+-                               situ_beta, situ_linear_beta, broadcast_y);
++                               situ_beta, situ_linear_beta, broadcast_y,
++                               post_norm_per_expert_weight);
+     } else {
+         DG_HOST_UNREACHABLE("Unsupported architecture");
+     }
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 548c27a..267312f 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -134,6 +134,8 @@ static MegaMoEActivation parse_activation(const std::string& activation_str) {
+         return MegaMoEActivation::SwiGLU;
+     if (activation_str == "swigluoai")
+         return MegaMoEActivation::SwiGLUOAI;
++    if (activation_str == "relu2")
++        return MegaMoEActivation::ReLU2;
+     DG_HOST_ASSERT(activation_str == "situ");
+     return MegaMoEActivation::SiTU;
+ }
+@@ -143,6 +145,7 @@ static std::string to_activation_name(const MegaMoEActivation& activation) {
+         case MegaMoEActivation::SwiGLU:     return "MegaMoEActivation::SwiGLU";
+         case MegaMoEActivation::SwiGLUOAI:  return "MegaMoEActivation::SwiGLUOAI";
+         case MegaMoEActivation::SiTU:       return "MegaMoEActivation::SiTU";
++        case MegaMoEActivation::ReLU2:      return "MegaMoEActivation::ReLU2";
+     }
+     DG_HOST_UNREACHABLE("Unknown activation");
+ }
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index 0739d23..29960d9 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -180,7 +180,8 @@ static void sm100_fp8_fp4_mega_moe(
+     const std::optional<int64_t>& global_num_tokens = std::nullopt,
+     const float& situ_beta = 4.0f,
+     const float& situ_linear_beta = 25.0f,
+-    const bool& broadcast_y = false
++    const bool& broadcast_y = false,
++    const bool& post_norm_per_expert_weight = false
+ ) {
+     const bool use_shuffled_weights = weight_layout == MegaMoEWeightLayout::RowShuffled;
+     const bool use_up_gate_block16 = weight_layout == MegaMoEWeightLayout::UpGateBlock16;
+@@ -190,6 +191,8 @@ static void sm100_fp8_fp4_mega_moe(
+     const auto num_ring_tokens = static_cast<int>(l1_acts.size(0));
+     const auto num_sf_ring_tokens = static_cast<int>(l1_acts_sf.size(0));
+     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
++    // ReLU2 L1 is not gated: one weight row per output column
++    const int l1_shape_n = intermediate_hidden * (activation == MegaMoEActivation::ReLU2 ? 1 : 2);
+ 
+     // Heuristics
+     const auto config = get_mega_moe_config(
+@@ -253,7 +256,7 @@ static void sm100_fp8_fp4_mega_moe(
+         l1_weights_sf, true, num_experts_per_rank * intermediate_hidden * 2 / 128,
+         hidden / (kGranK * 4), sf_smem_outer_dim, config.block_n / 128) :
+         make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
+-                                                           intermediate_hidden * 2, hidden,
++                                                           l1_shape_n, hidden,
+                                                            config.block_n, kGranK,
+                                                            num_experts_per_rank, 0, 0, false,
+                                                            sf_smem_outer_dim, static_cast<int>(l1_weights_sf.stride(-1)));
+@@ -373,7 +376,7 @@ static void __instantiate_kernel() {{
+         {}, {}, {}, {}, {},
+         {}, {},
+         {}, {}, {}, {}, {},
+-        {}, {}, {}
++        {}, {}, {}, {}
+     >);
+ }};
+ )", num_max_tokens_per_rank,
+@@ -406,7 +409,8 @@ static void __instantiate_kernel() {{
+     to_weight_layout_name(weight_layout),
+     config.use_sm107_k64 ? "true" : "false",
+     config.use_simt_pull ? "true" : "false",
+-    broadcast_y ? "true" : "false"));
++    broadcast_y ? "true" : "false",
++    post_norm_per_expert_weight ? "true" : "false"));
+     // Launch
+     launch_with_shared_memory_mode(
+         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
+diff --git a/deep_gemm/include/deep_gemm/common/types.cuh b/deep_gemm/include/deep_gemm/common/types.cuh
+index 826248a..7da6fed 100644
+--- a/deep_gemm/include/deep_gemm/common/types.cuh
++++ b/deep_gemm/include/deep_gemm/common/types.cuh
+@@ -19,6 +19,8 @@ enum class MegaMoEActivation {
+     SwiGLUOAI   = 1,
+     // Tanh-bounded gate and soft-clipped up
+     SiTU        = 2,
++    // Non-gated `relu(x @ W1)^2`: L1 N is the intermediate size, not twice it
++    ReLU2       = 3,
+ };
+ 
+ // How MegaMoE expert weights and their SFs are stored, per expert. `g{j}` / `u{j}` are the gate / up rows
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 652cfe0..29703e9 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -128,8 +128,12 @@ template <
+     // SIMT dispatch pull (no SMEM send buffer)
+     bool kUseSimtPull = false,
+     bool kBroadcastY = false,
++    // `post_expert_norm_weight` is a `[num_experts_per_rank, kHidden]` table: each expert's own gain, applied by
++    // the expert's rank in the L2 epilogue (the norm's sum of squares stays on the pre-gain output)
++    bool kPostNormPerExpertWeight = false,
+     bool kHasShared = (kNumSharedExperts > 0),
+-    uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
++    // ReLU2 is not gated: one L1 output column per weight row
++    uint32_t L1_SHAPE_N = kIntermediateHidden * (kActivation == MegaMoEActivation::ReLU2 ? 1u : 2u),
+     uint32_t L1_SHAPE_K = kHidden,
+     uint32_t L2_SHAPE_N = kHidden,
+     uint32_t L2_SHAPE_K = kIntermediateHidden,
+@@ -179,6 +183,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kUseInterleavedWeights = kWeightLayout == MegaMoEWeightLayout::GateUpInterleaved or kUseUpGateBlock16;
+     constexpr bool kUseSitu = kActivation == MegaMoEActivation::SiTU;
+     constexpr float kSwiGLUAlpha = kActivation == MegaMoEActivation::SwiGLUOAI ? 1.702f : 0.0f;
++    constexpr bool kUseReLU2 = kActivation == MegaMoEActivation::ReLU2;
++    constexpr bool kPerExpertPostNormWeight = kPostNormPerExpertWeight;
++    // ReLU2: a 128-row weight tile yields 128 output columns (gated: 64)
++    constexpr uint32_t L1_OUT_BLOCK_N = kUseReLU2 ? BLOCK_N : BLOCK_N / 2;
+     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+     using Allocator = ptx::Allocator2Sm;
+ 
+@@ -258,6 +266,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr bool kUseFullPoolFP8FP4Path =
+         not kHasShared and kRingCoversFullPool and BLOCK_K == BLOCK_N and
+         (L2_SHAPE_K / BLOCK_K) <= 32;
++    // ReLU2 L1 weights are plain `[E, I, K]` rows (no gate/up interleave). With half the gated L1 N clusters per M
++    // block, the L1 frontier leads L2's in M-block space; the host sizes the ring for the non-gated L1
++    // (`sched::get_num_max_live_pool_blocks`), as for any intermediate narrower than the hidden size
++    DG_STATIC_ASSERT(not kUseReLU2 or (not kIsFP4Acts and kWeightLayout == MegaMoEWeightLayout::GateUpBlock8 and
++                                       not kHasShared and not kWithL1Alphas and not kUseXScales and
++                                       kActivationClamp == cute::numeric_limits<float>::infinity()),
++                     "ReLU2 needs FP8 activations, the default weight layout, no shared experts and no clamp");
++    DG_STATIC_ASSERT(not kPerExpertPostNormWeight or
++                     (kWithPostExpertNorm and kPostNormHasWeight and not kPostNormWeightFirst and not kUseFp8Combine),
++                     "The per-expert gain needs the post-expert norm with a weight, not weight-first, BF16 combine");
+     const auto get_ring_block_idx = [](const uint32_t& pool_block_idx) {
+         if constexpr (kRingCoversFullPool)
+             return pool_block_idx;
+@@ -277,7 +295,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             return pool_block_idx / kNumRingBlocks;
+     };
+ 
+-    using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
++    using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N>;
+ 
+     // SF and its buffer configs
+     constexpr uint32_t kGranK = get_sf_gran_k(kMmaKind);
+@@ -372,16 +390,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+     // Shared memory sizes
+     // NOTES: FP8 CD output for L1 (2 TMA stages, BLOCK_N/2 post-SwiGLU), BF16 output for L2 (no TMA, a single stage)
+-    constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
+     constexpr uint32_t L1_OUT_BLOCK_N_BYTES = L1_OUT_BLOCK_N * kNumElemBits / 8;
+     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M_L1 / 2; // float2
++    // ReLU2 stores its 128 columns as two of the host's `BLOCK_N / 2`-wide L1 output TMA boxes; it drops to one TMA
++    // store stage if two would grow the epilogue SMEM union beyond what the host sized for the gated layout
++    constexpr uint32_t kL1OutBoxBytes = (BLOCK_N / 2) * kNumElemBits / 8;
++    constexpr uint32_t kNumL1TMAStoreStages = (kUseReLU2 and STORE_BLOCK_M_L1 > STORE_BLOCK_M_L2) ? 1 : kNumTMAStoreStages;
++    DG_STATIC_ASSERT(kNumL1TMAStoreStages * STORE_BLOCK_M_L1 * L1_OUT_BLOCK_N_BYTES <=
++                     cute::max(kNumTMAStoreStages * STORE_BLOCK_M_L1 * kL1OutBoxBytes,
++                               STORE_BLOCK_M_L2 * BLOCK_N * static_cast<uint32_t>(sizeof(nv_bfloat16))),
++                     "ReLU2 must not grow the SMEM the host sized");
+ 
+     struct SharedStorage {
+         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
+         // NOTES: the SIMT pull goes through registers, so it needs no send buffer
+         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kUseSimtPull ? 16 : kNumBytesPerPull];
+         union {
+-            alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M_L1 * L1_OUT_BLOCK_N_BYTES];
++            alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumL1TMAStoreStages][STORE_BLOCK_M_L1 * L1_OUT_BLOCK_N_BYTES];
+             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M_L2 * BLOCK_N];
+         } smem_d;
+         alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][LOAD_BLOCK_M * BLOCK_K_BYTES];
+@@ -1625,6 +1650,111 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     wait_and_prefetch_next(s, num_valid_store_blocks, raw_values);
+                     auto& store_block_raw_values = raw_values[s % (kNumPrefetchStages + 1)];
+ 
++                    if constexpr (kUseReLU2) {
++                        // ReLU2, not gated: every TMEM lane is an output column. Warp `w` holds columns
++                        // `[32w, 32w + 32)` of the tile (one per-32 SF group, so no cross-warp amax); value pair `q`
++                        // of an atom is column `8q + lane / 4`, tokens `2 * (lane % 4) + {0, 1}`.
++                        // Activation, SF and FP8 cast happen per atom before the SMEM wait to keep registers low
++                        const uint32_t tma_stage_idx = s % kNumL1TMAStoreStages;
++                        uint32_t fp8_values[kNumAtomsPerStore][2];
++                        #pragma unroll
++                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                            const uint32_t j = s * kNumAtomsPerStore + i;
++                            if (not kWithPostExpertNorm and (j * ATOM_M) % 32 == 0 and
++                                (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
++                                stored_cached_weight = *buffer.l1_topk_weights_buffer
++                                    .get_data_buffer(ring_m_idx + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx)
++                                    .template get_base_ptr<float>();
++                            }
++                            float2 weights = {1.0f, 1.0f};
++                            if constexpr (not kWithPostExpertNorm) {
++                                weights = {
++                                    ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
++                                    ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
++                                };
++                            }
++                            if constexpr (kWithL2ActScales)
++                                weights = __fmul2_rn(weights, {l2_act_gs, l2_act_gs});
++
++                            // `relu(x)^2 * w`
++                            const auto raw = reinterpret_cast<const float2*>(store_block_raw_values[i]);
++                            float2 values[4];
++                            float2 amax = {0.0f, 0.0f};
++                            #pragma unroll
++                            for (uint32_t q = 0; q < 4; ++ q) {
++                                const float2 r = {fmaxf(raw[q].x, 0.0f), fmaxf(raw[q].y, 0.0f)};
++                                values[q] = __fmul2_rn(__fmul2_rn(r, r), weights);
++                                amax.x = fmaxf(amax.x, fabsf(values[q].x));
++                                amax.y = fmaxf(amax.y, fabsf(values[q].y));
++                            }
++                            amax.x = math::warp_reduce<4, true>(amax.x, math::ReduceMax<float>());
++                            amax.y = math::warp_reduce<4, true>(amax.y, math::ReduceMax<float>());
++
++                            float2 sf, sf_inv;
++                            math::get_e4m3_sf_and_sf_inv(amax, sf, sf_inv);
++                            #pragma unroll
++                            for (uint32_t h = 0; h < 2; ++ h) {
++                                const float2 first = __fmul2_rn(values[h * 2 + 0], sf_inv);
++                                const float2 second = __fmul2_rn(values[h * 2 + 1], sf_inv);
++                                const auto fp8x4 = __nv_fp8x4_e4m3(make_float4(first.x, first.y, second.x, second.y));
++                                fp8_values[i][h] = *reinterpret_cast<const uint32_t*>(&fp8x4);
++                            }
++
++                            // SF group `4 * n_block_idx + w` (MN-major, as the gated path)
++                            if (lane_idx < 4) {
++                                const uint32_t k_idx = n_block_idx * 4 + warp_idx_in_wg;
++                                const uint32_t k_uint_idx = k_idx / 4, byte_idx = k_idx % 4;
++                                const uint32_t mn_stride = kNumSFRingTokens * sizeof(uint32_t);
++                                const auto sf_base_ptr = buffer.l2_sf_buffer.get_base_ptr<uint8_t>();
++                                const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1 + i * ATOM_M;
++                                __builtin_assume(token_base_idx < BLOCK_M);
++                                const auto sf_token_idx = block_idx * SF_BLOCK_M
++                                    + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
++                                const auto sf_addr = k_uint_idx * mn_stride + sf_token_idx * static_cast<uint32_t>(sizeof(uint32_t)) + byte_idx;
++                                sf_base_ptr[sf_addr] = static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(&sf.x) >> 23);
++                                sf_base_ptr[sf_addr + 4 * static_cast<uint32_t>(sizeof(uint32_t))] =
++                                    static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(&sf.y) >> 23);
++                            }
++                        }
++
++                        // Wait shared memory release from previous TMA store
++                        ptx::tma_store_wait<kNumL1TMAStoreStages - 1>();
++                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
++
++                        // Columns `[32w + 16h, 32w + 16h + 16)` are 16-byte chunk `2w + h` of the 128-byte row:
++                        // box `w / 2`, chunk `2 * (w % 2) + h` in it, with the gated path's 64B swizzle
++                        const auto smem_stage = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]);
++                        #pragma unroll
++                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
++                            const auto smem_box = smem_stage + (warp_idx_in_wg / 2) * (STORE_BLOCK_M_L1 * kL1OutBoxBytes)
++                                + i * ATOM_M * kL1OutBoxBytes;
++                            const uint32_t row = lane_idx;
++                            #pragma unroll
++                            for (uint32_t h = 0; h < 2; ++ h) {
++                                const uint32_t col = (warp_idx_in_wg % 2) * 2 + h;
++                                ptx::SM100_U8x4_STSM_T<uint32_t>::copy(
++                                    fp8_values[i][h], smem_box + row * kL1OutBoxBytes + (col ^ (row / 2)) * kNumBankGroupBytes);
++                            }
++                        }
++                        cute::tma_store_fence();
++                        ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
++
++                        // Two TMA stores (one per 64-column box) after all atoms in this store block
++                        if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
++                            #pragma unroll
++                            for (uint32_t b = 0; b < 2; ++ b) {
++                                cute::SM90_TMA_STORE_2D::copy(
++                                    &tensor_map_l1_output,
++                                    smem_stage + b * (STORE_BLOCK_M_L1 * kL1OutBoxBytes),
++                                    n_block_idx * L1_OUT_BLOCK_N_BYTES + b * kL1OutBoxBytes,
++                                    m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M_L1);
++                            }
++                            cute::tma_store_arrive();
++                        }
++                        __syncwarp();
++                        continue;
++                    }
++
+                     // Iterate all atoms in the store block
+                     float2 activation_values[kNumAtomsPerStore][2];
+                     float2 amax_values[kNumAtomsPerStore];
+@@ -1899,6 +2029,16 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         l2_alpha = __ldg(l2_alphas + task_info.local_expert_idx);
+                 }
+ 
++                // Per-expert post-norm gain of this lane's 8 output columns `n_idx + (lane % 16) * 8 + [0, 8)`
++                float2 expert_gains[kPerExpertPostNormWeight ? 4 : 1];
++                if constexpr (kPerExpertPostNormWeight) {
++                    const auto gain_ptr = reinterpret_cast<const float4*>(
++                        post_expert_norm_weight + task_info.local_expert_idx * kHidden + n_idx + (lane_idx % 16) * 8);
++                    const float4 g0 = __ldg(gain_ptr), g1 = __ldg(gain_ptr + 1);
++                    expert_gains[0] = {g0.x, g0.y}, expert_gains[1] = {g0.z, g0.w};
++                    expert_gains[2] = {g1.x, g1.y}, expert_gains[3] = {g1.z, g1.w};
++                }
++
+                 // L2 BF16 epilogue: write GEMM output to remote combine buffer via NVLink
+                 #pragma unroll
+                 for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
+@@ -2050,7 +2190,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                             const auto dst_ptr = math::advance_ptr<float4>(
+                                 dst_token.get_base_ptr(),
+                                 n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
+-                            *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
++                            if constexpr (kPerExpertPostNormWeight) {
++                                // Ship `x * g_e`; the sum of squares below stays on the pre-gain `x` (norm, then gain)
++                                float4 gained;
++                                const auto in_pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
++                                const auto out_pairs = reinterpret_cast<nv_bfloat162*>(&gained);
++                                #pragma unroll
++                                for (uint32_t q = 0; q < 4; ++ q)
++                                    out_pairs[q] = __float22bfloat162_rn(__fmul2_rn(__bfloat1622float2(in_pairs[q]), expert_gains[q]));
++                                *sym_buffer.map(dst_ptr, dst_rank_idx) = gained;
++                            } else {
++                                *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
++                            }
+ 
+                             // Squares the values just stored, so the norm sees what the
+                             // combine would have read back.
+@@ -2409,7 +2560,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 }
+ 
+                 // Both norm forms reduce to `w * sum_k(inv_rms_k * topk_weight_k * x_k)`.
+-                if constexpr (kPostNormHasWeight) {
++                // The per-expert gain was applied by the expert's rank
++                if constexpr (kPostNormHasWeight and not kPerExpertPostNormWeight) {
+                     #pragma unroll
+                     for (uint32_t j = 0; j < kNumLoadUint4PerLane; ++ j) {
+                         const uint32_t base_elem_idx = chunk * kNumLoadElemsPerChunk +
+diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+index 708ac7c..5f43703 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh
+@@ -45,18 +45,21 @@ int get_num_l1_warmup_waves(
+ }
+ 
+ // Host-side ring capacity helper for the MegaMoE schedule.
++// `is_gated_l1`: L1 computes gate and up (N = 2 * intermediate), else one column per output (ReLU2, N = intermediate)
+ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
+     const int& num_total_m_blocks,
+     const int& num_sms,
+     const int& hidden,
+-    const int& intermediate_hidden) {
++    const int& intermediate_hidden,
++    const bool& is_gated_l1 = true) {
+     constexpr int kMegaMoEBlockN = 128;
+     constexpr int kNumCTAsPerCluster = 2;
+ 
+-    DG_UNIFIED_ASSERT((intermediate_hidden * 2) % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
++    const int l1_shape_n = intermediate_hidden * (is_gated_l1 ? 2 : 1);
++    DG_UNIFIED_ASSERT(l1_shape_n % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
+     DG_UNIFIED_ASSERT(hidden % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
+     const int num_clusters = num_sms / kNumCTAsPerCluster;
+-    const int num_l1_n_clusters = intermediate_hidden * 2 / (kNumCTAsPerCluster * kMegaMoEBlockN);
++    const int num_l1_n_clusters = l1_shape_n / (kNumCTAsPerCluster * kMegaMoEBlockN);
+     const int num_l2_n_clusters = hidden / (kNumCTAsPerCluster * kMegaMoEBlockN);
+     const int num_l1_clusters = num_total_m_blocks * num_l1_n_clusters;
+     const int num_l1_waves = math::constexpr_ceil_div(num_l1_clusters, num_clusters);
+@@ -139,17 +142,18 @@ DG_STATIC_ASSERT(sizeof(sched::TaskInfo<true>) == sizeof(sched::TaskInfo<false>)
+ 
+ // Each finished L1 N block toggles its bit in `l2_full_mask`, so L2 K blocks can start as soon as they are fed
+ // NOTES: the mask parity per ring generation relies on the ring capacity, see `get_num_max_live_pool_blocks`
+-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K,
++// `L1_OUT_BLOCK_N`: L1 output columns per N block (gated `BLOCK_N / 2`, non-gated `BLOCK_N`)
++template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2,
+           bool kUseMask = (L1_SHAPE_N / BLOCK_N <= 64)>
+ struct L2KBlockDependency;
+ 
+-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
+-struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true> {
++template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N>
++struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, true> {
+     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+-    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
++    static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / L1_OUT_BLOCK_N;
+     static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
+     DG_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
+-    DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
++    DG_STATIC_ASSERT(BLOCK_K % L1_OUT_BLOCK_N == 0, "Invalid L1/L2 shape relationship");
+ 
+     const uint64_t* mask_ptr;
+     uint64_t expected_mask, pending_mask = kFullMask;
+@@ -173,10 +177,10 @@ struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true> {
+ // Reuse that word as a cumulative completion counter and wait for the entire L1
+ // result, as in the original ring protocol. L2 empty counts prevent producers
+ // from overwriting this generation before all L2 consumers have finished.
+-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
+-struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, false> {
++template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, uint32_t L1_OUT_BLOCK_N>
++struct L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, L1_OUT_BLOCK_N, false> {
+     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+-    DG_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
++    DG_STATIC_ASSERT(BLOCK_K % L1_OUT_BLOCK_N == 0, "Invalid L1/L2 shape relationship");
+ 
+     const uint64_t* count_ptr;
+     uint64_t expected_count;
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 70e3b37..8eeb8d3 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -15,6 +15,9 @@ except Exception as exception:
+ 
+ from .. import _C
+ 
++# `relu2`: non-gated `relu(x @ W1)^2` experts (L1 weights `[E, intermediate_hidden, hidden]`, no gate/up interleave)
++_ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
++
+ 
+ def _check_legacy_fp4_acts_env() -> None:
+     """The fork's `DG_USE_FP4_ACTS` / `DG_USE_MXF4_KIND` env vars are superseded by
+@@ -51,9 +54,11 @@ class SymmBuffer:
+                  base: Optional['SymmBuffer'] = None,
+                  gather_output: bool = False):
+         num_max_tokens_per_rank = align(num_max_tokens_per_rank, _C.get_token_alignment_for_mega_moe())
+-        assert activation in ('swiglu', 'swigluoai', 'situ'), f'Unsupported activation `{activation}`'
++        assert activation in _ACTIVATIONS, f'Unsupported activation `{activation}`'
+         assert activation != 'situ' or mma_type in ('fp8xfp4', 'fp8xfp8', 'nvfp4xnvfp4'), \
+             '`situ` activation is supported only for `fp8xfp4`, `fp8xfp8` and `nvfp4xnvfp4` MegaMoE'
++        assert activation != 'relu2' or (mma_type in ('fp8xfp4', 'fp8xfp8') and num_shared_experts == 0), \
++            '`relu2` activation is supported only for `fp8xfp4` and `fp8xfp8` MegaMoE without shared experts'
+         _check_legacy_fp4_acts_env()
+         self.group = group
+         self.num_experts = num_experts
+@@ -199,10 +204,16 @@ def transform_weights_for_mega_moe(
+     mma_type: str = 'fp8xfp4'
+ ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+            Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
+-    assert activation in ('swiglu', 'swigluoai', 'situ'), f'Unsupported activation `{activation}`'
++    assert activation in _ACTIVATIONS, f'Unsupported activation `{activation}`'
+     assert activation != 'situ' or (
+         isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple)
+     ), '`situ` activation needs quantized (weight, sf) MegaMoE weights'
++    if activation == 'relu2':
++        # Non-gated: no gate/up interleave, only the UTCCP transpose of both SFs
++        assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple) and mma_type in ('fp8xfp4', 'fp8xfp8'), \
++            '`relu2` activation needs quantized (weight, sf) `fp8xfp4` or `fp8xfp8` MegaMoE weights'
++        return ((l1_weights[0], _transpose_sf_for_utccp(l1_weights[1])),
++                (l2_weights[0], _transpose_sf_for_utccp(l2_weights[1])))
+     if isinstance(l1_weights, tuple):
+         # FP8/MXFP4/NVFP4: interleave gate/up for weight and SF, then transpose L1 SF for UTCCP.
+         interleave = _interleave_weights_packed_fp4 if mma_type in ('mxf4xmxf4', 'nvfp4xnvfp4') \
+@@ -288,7 +299,21 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+                      post_expert_norm_weight_first: bool = False,
+                      broadcast_y: bool = False):
+     # `broadcast_y`: `y` is `sym_buffer.gathered_y[:num_ranks * num_tokens]`; every rank gets all ranks' rows, rank-major
++    # `activation='relu2'`: weights from `transform_weights_for_mega_moe(..., activation='relu2')` and a buffer
++    # allocated with `activation='relu2'` (its ring is sized for the non-gated L1)
++    # `post_expert_norm_weight`: `[hidden]` (one gain for every expert) or `[num_experts_per_rank, hidden]` (each
++    # local expert's own gain, `w_e * rms_norm(x)`; not with `post_expert_norm_weight_first` or `DG_USE_FP8_COMBINE`)
+     weight_layout = _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
++    assert activation in _ACTIVATIONS, f'Unsupported activation `{activation}`'
++    if (activation == 'relu2') != (sym_buffer.activation == 'relu2'):
++        raise ValueError('`relu2` MegaMoE needs a symmetric buffer allocated with `activation="relu2"`, '
++                         f'got a `{sym_buffer.activation}` buffer for `{activation}`')
++    if post_expert_norm_weight is not None and post_expert_norm_weight.dim() == 2:
++        num_experts_per_rank = sym_buffer.num_experts // sym_buffer.group.size()
++        if post_expert_norm_weight.shape != (num_experts_per_rank, sym_buffer.hidden) or post_expert_norm_weight_first:
++            raise ValueError('A per-expert `post_expert_norm_weight` is `[num_experts_per_rank, hidden]` = '
++                             f'{(num_experts_per_rank, sym_buffer.hidden)} and not weight-first; '
++                             f'got {tuple(post_expert_norm_weight.shape)}')
+     if broadcast_y:
+         # NOTES: an empty `y` has a null `data_ptr()`, so compare storage and offset
+         gathered_y = sym_buffer.gathered_y
+-- 
+2.34.1
+
+
+From db274525b5f9e8a833ce5abf0d1174df5d56d455 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Fri, 4 Dec 2026 17:18:02 -0500
+Subject: [PATCH 2/8] 0002-mega-moe-small-m: small-M decode features of the FP8
+ x FP4 MegaMoE (default off)
+
+DG_MEGA_MOE_SMALL_M flags for launches of at most DG_MEGA_MOE_SMALL_M_MAX_TOKENS (16) tokens per rank:
+bit 0 concurrent combine (8 chunks per token, all top-k slots loaded at once; bitwise the same output),
+bit 1 last-arriver combine-ready / output-ready signals (no grid syncs 2 and 3; cleanup waits on own readiness),
+bit 2 early PDL trigger at the combine. DG_MEGA_MOE_PHASE_TIMERS=1: per-SM phase stamps in the stats tensor.
+Flags 0 compile to the same PTX as 0001.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/apis/mega_moe.hpp                        |   7 +-
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  26 ++
+ .../impls/sm100_fp8_fp4_mega_moe.hpp          |   8 +-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 341 +++++++++++++++++-
+ deep_gemm/include/deep_gemm/ptx/ld_st.cuh     |   7 +
+ deep_gemm/mega/__init__.py                    |  13 +
+ 6 files changed, 379 insertions(+), 23 deletions(-)
+
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index f424d8b..7e978f3 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -328,10 +328,13 @@ static void fp8_fp4_mega_moe(
+                         std::nullopt, true, false, torch::kInt);
+     }
+ 
+-    // Check stats counter
++    // Check stats counter; with `DG_MEGA_MOE_PHASE_TIMERS` it holds 32 uint64 phase stamps per SM instead
+     if (cumulative_local_expert_recv_stats.has_value()) {
+         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->scalar_type() == torch::kInt);
+-        DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
++        if (is_mega_moe_phase_timers())
++            DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() >= 64 * get_num_sms_for_mega_moe());
++        else
++            DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank);
+         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
+     }
+ 
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 267312f..bd88c8d 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -92,6 +92,11 @@ static std::optional<int> get_smem_mode_for_mega_moe(const int& smem_size) {
+ }
+ 
+ // Locality domains are read per physical SM, so a grid smaller than the GPU stays correct
++// `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): the kernel writes 32 uint64 phase stamps per SM into the stats tensor
++static bool is_mega_moe_phase_timers() {
++    return deep_jit::get_env<int>("DG_MEGA_MOE_PHASE_TIMERS", 0) != 0;
++}
++
+ static int get_num_sms_for_mega_moe() {
+     const auto num_sms = runtime->get_num_sms();
+     DG_HOST_ASSERT(num_sms > 0 and num_sms % 2 == 0 and num_sms <= jit->device.get_num_sms());
+@@ -322,6 +327,27 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
+     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
+ }
+ 
++// Small-M decode features of the FP8 x FP4 kernel (`kSmallMFlags`): `DG_MEGA_MOE_SMALL_M` bits 0 (concurrent
++// combine loads), 1 (last-arriver readiness signals) and 2 (early PDL trigger) for launches of at most
++// `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both variables
++// are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do not fit)
++static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hidden, const int& num_topk,
++                                           const int& num_shared_experts, const bool& use_fp8_combine,
++                                           const MegaMoEConfig& config) {
++    uint32_t flags = 0;
++    if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & 7u;
++    constexpr int kNumSmallMCombineChunks = 8, kNumBarrierBytes = 8192;
++    const int chunk_bytes = hidden * static_cast<int>(sizeof(nv_bfloat16)) / kNumSmallMCombineChunks;
++    const int num_stage_bytes = (num_topk + (num_shared_experts > 0 ? 1 : 0) + 1) *
++                                (config.num_epilogue_threads / 32) * chunk_bytes;
++    if (use_fp8_combine or chunk_bytes % 512 != 0 or num_stage_bytes > config.smem_size - kNumBarrierBytes)
++        flags &= ~1u;
++    if (is_mega_moe_phase_timers())
++        flags |= 8u;
++    return flags;
++}
++
+ static MegaMoEConfig get_mega_moe_config(
+     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
+     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index 29960d9..3bdff04 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -347,6 +347,8 @@ static void sm100_fp8_fp4_mega_moe(
+         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
+ 
+     const auto num_sms = get_num_sms_for_mega_moe();
++    const auto small_m_flags = get_mega_moe_small_m_flags(
++        num_tokens, hidden, num_topk, num_shared_experts, use_fp8_combine, config);
+ 
+     // Compile
+     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
+@@ -376,7 +378,8 @@ static void __instantiate_kernel() {{
+         {}, {}, {}, {}, {},
+         {}, {},
+         {}, {}, {}, {}, {},
+-        {}, {}, {}, {}
++        {}, {}, {}, {},
++        {}
+     >);
+ }};
+ )", num_max_tokens_per_rank,
+@@ -410,7 +413,8 @@ static void __instantiate_kernel() {{
+     config.use_sm107_k64 ? "true" : "false",
+     config.use_simt_pull ? "true" : "false",
+     broadcast_y ? "true" : "false",
+-    post_norm_per_expert_weight ? "true" : "false"));
++    post_norm_per_expert_weight ? "true" : "false",
++    small_m_flags));
+     // Launch
+     launch_with_shared_memory_mode(
+         get_smem_mode_for_mega_moe(config.smem_size), kernel, {
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 29703e9..f7d182a 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -131,6 +131,10 @@ template <
+     // `post_expert_norm_weight` is a `[num_experts_per_rank, kHidden]` table: each expert's own gain, applied by
+     // the expert's rank in the L2 epilogue (the norm's sum of squares stays on the pre-gain output)
+     bool kPostNormPerExpertWeight = false,
++    // Small-M decode features (0 = the kernel as before), set by the host for launches of at most
++    // `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` tokens per rank (`DG_MEGA_MOE_SMALL_M`), see `kSmallMCombine` and below.
++    // Bit 3 (phase timers, `DG_MEGA_MOE_PHASE_TIMERS`) is a debug build: the stats tensor holds the stamps
++    uint32_t kSmallMFlags = 0,
+     bool kHasShared = (kNumSharedExperts > 0),
+     // ReLU2 is not gated: one L1 output column per weight row
+     uint32_t L1_SHAPE_N = kIntermediateHidden * (kActivation == MegaMoEActivation::ReLU2 ? 1u : 2u),
+@@ -220,6 +224,44 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
+     const uint32_t lane_idx = ptx::get_lane_idx();
+ 
++    // Small-M decode features (`kSmallMFlags`):
++    //  - bit 0 `kSmallMCombine`: each token's combine is split into `kSmallMCombineChunks` chunks (more warps at a
++    //    few tokens per rank), and a warp loads all top-k slots of its chunk at once (one TMA wave on one barrier)
++    //    instead of two at a time. Same FP32 accumulation order (shared slot, then routed slots in top-k order), so
++    //    the output is bitwise the same
++    //  - bit 1 `kSmallMLastArriver`: no grid syncs before the combine-ready and output-ready signals. Every SM arrives
++    //    on a counter once; the last arriving SM signals the peers itself (and waits for theirs at the end), so no SM
++    //    waits for SM 0 to observe the others. The dispatch warps' workspace cleanup waits for this rank's own
++    //    combine readiness instead (every local SM's GEMM epilogue is done)
++    //  - bit 2 `kEarlyPDLTrigger`: each CTA triggers the dependent launch once its combine starts. Only for
++    //    successors that call `griddepcontrol.wait` before touching anything this kernel reads or writes
++    //  - bit 3 `kPhaseTimers` (debug): per SM, 16 `%globaltimer` and 16 `clock64` stamps at the phase boundaries
++    //    into `cumulative_local_expert_recv_stats` (an int32 tensor of at least `kNumSMs * 64`; stats are not kept)
++    constexpr bool kSmallMCombine = (kSmallMFlags & 1u) != 0;
++    constexpr bool kSmallMLastArriver = (kSmallMFlags & 2u) != 0;
++    constexpr bool kEarlyPDLTrigger = (kSmallMFlags & 4u) != 0;
++    constexpr bool kPhaseTimers = (kSmallMFlags & 8u) != 0;
++    DG_STATIC_ASSERT(kSmallMFlags < 16, "Unknown small-M flags");
++    // Grid sync counters 2 and 3 are unused by the kernel otherwise
++    constexpr uint32_t kCombineReadyArrivalIndex = 2;
++    constexpr uint32_t kOutputReadyArrivalIndex = 3;
++    uint64_t* phase_timers = kPhaseTimers ?
++        reinterpret_cast<uint64_t*>(cumulative_local_expert_recv_stats) + sm_idx * 32 : nullptr;
++    // Phase timer slots: 0 entry, 1 after the grid dependency, 2 dispatch counted, 3 after grid sync 1, 4 counts
++    // visible (dispatch NVLink barrier), 5 pull done (warp 0), 6 first L1 tile, 7 last L1 epilogue end, 8 first L2
++    // tile, 9 last L2 epilogue end, 10 GEMM loop done, 11 combine ready signalled, 12 peers ready (first combine
++    // task of epilogue warp 0), 13 combine done, 14 output ready (end), 15 cleanup barrier done
++    const auto stamp = [&](const uint32_t& slot) {
++        if constexpr (kPhaseTimers) {
++            uint64_t global_ns;
++            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(global_ns) :: "memory");
++            phase_timers[slot] = global_ns;
++            phase_timers[16 + slot] = static_cast<uint64_t>(clock64());
++        }
++    };
++    if (thread_idx == 0)
++        stamp(0);
++
+     // Prefetch TMA descriptors at the very beginning
+     if (warp_idx == 0) {
+         cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
+@@ -499,6 +541,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+     // Wait for primary kernel completion
+     cudaGridDependencySynchronize();
++    if (thread_idx == 0)
++        stamp(1);
+     const uint32_t tmem_base = ptx::ld_shared(&shared_storage.tmem_ptr_in_smem);
+ 
+     // Task scheduler
+@@ -633,10 +677,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         });
+ 
+         // Grid sync
++        if (thread_idx == 0)
++            stamp(2);
+         comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+             workspace, sm_idx, thread_idx,
+             [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+         );
++        if (thread_idx == 0)
++            stamp(3);
+ 
+         // Write expert count
+         if (sm_idx == 0) {
+@@ -688,6 +736,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             /* After the NVLink barrier, every SM has seen it */ true,
+             &nvl_barrier_counter
+         );
++        if (thread_idx == 0)
++            stamp(4);
+ 
+         // Ensure the epilogue barrier cannot run with the pull barrier
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+@@ -995,7 +1045,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+         // Clean workspace for the next usage, and also do cumulative stats
+         // NOTES: it is overlapped with combine reduction epilogue
++        if (thread_idx == 0)
++            stamp(5);
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++        if constexpr (kSmallMLastArriver) {
++            // The epilogue releases the barrier above without a grid sync: before cleaning the ring and expert counters,
++            // wait until every local SM's GEMM epilogue is done, i.e. until the last arriving SM has released this
++            // rank's own combine readiness (cleared by SM 0 before the dispatch NVLink barrier of this launch)
++            if (thread_idx == 0) {
++                const auto own_grid_idx = ptx::get_grid_idx() + 1;
++                const auto ready_ptr = workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx);
++                comm::wait_until([&]() { return ptx::ld_acq_sys(ready_ptr) == own_grid_idx; },
++                                 [&]() { printf("DeepGEMM small-M cleanup wait timeout: rank=%u, sm=%u\n", sym_buffer.rank_idx, sm_idx); });
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++        }
+ 
+         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
+         if (sm_idx == 0) {
+@@ -1033,7 +1097,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 if (warp_idx == 0) {
+                     *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                 } else if (warp_idx == 1) {
+-                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
++                    if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr and not kPhaseTimers)
+                         ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
+                     __syncwarp();
+                 }
+@@ -1062,6 +1126,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             /* Before the NVLink barrier, there is a grid sync; the pull barrier's waiters rely on it */ true,
+             /* At the end of kernel does not need to sync */ false
+         );
++        if (thread_idx == 0)
++            stamp(15);
+     } else if (warp_idx == kNumDispatchWarps) {
+         // Adjust registers
+         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+@@ -1529,12 +1595,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         // Persistently schedule over blocks
+         uint32_t current_iter_idx = 0;
+         task_info_t task_info;
++        bool is_first_l1_task = true, is_first_l2_task = true;
+         while (scheduler.get_next_task(task_info)) {
+             // Wait UMMA arrival
+             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
+             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
+             shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
+             ptx::tcgen05_after_thread_sync();
++            if constexpr (kPhaseTimers) {
++                const bool is_l1_task = task_info.block_phase == sched::BlockPhase::Linear1 or
++                                        task_info.block_phase == sched::BlockPhase::SharedLinear1;
++                if (epilogue_thread_idx == 0 and is_l1_task and is_first_l1_task)
++                    stamp(6);
++                if (epilogue_thread_idx == 0 and not is_l1_task and is_first_l2_task)
++                    stamp(8);
++                is_first_l1_task &= not is_l1_task;
++                is_first_l2_task &= is_l1_task;
++            }
+ 
+             // Now we can release the task
+             scheduler.release_task_info();
+@@ -2247,7 +2324,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 // Ensure the next epilogue safe to use shared memory
+                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+             }
++            if constexpr (kPhaseTimers) {
++                if (epilogue_thread_idx == 0)
++                    stamp(task_info.block_phase == sched::BlockPhase::Linear1 or
++                          task_info.block_phase == sched::BlockPhase::SharedLinear1 ? 7 : 9);
++            }
+         }
++        if (epilogue_thread_idx == 0)
++            stamp(10);
+ 
+         // Deallocate tensor memory
+         // NOTES: must be called by the same logical warp ID on both CTAs
+@@ -2303,25 +2387,233 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+         // Peers' grid indices for tagging their combine readiness; the load overlaps with the grid sync
+         DG_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
++        DG_STATIC_ASSERT(kNumRanks <= 32, "The last arriver signals from one warp");
+         uint64_t peer_grid_idx = 0;
+-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++        if ((kSmallMLastArriver or sm_idx == 0) and epilogue_thread_idx < kNumRanks)
+             peer_grid_idx = *workspace.get_peer_grid_idx_ptr(epilogue_thread_idx);
+ 
+-        // All local L2 writes are done after this grid sync
+-        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+-            workspace, sm_idx, epilogue_thread_idx,
+-            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+-        );
++        // Small-M: every SM arrives once on a counter (after this SM's own stores, ordered as in `grid_sync`); the SM
++        // whose arrival completes the round runs `signal(rank)` on lanes [0, kNumRanks) of epilogue warp 0. The
++        // counter keeps `grid_sync`'s tagged sum: SM 0 adds `tag - (kNumSMs - 1)`, the others 1, so its low bits are 0
++        // again exactly when all SMs have arrived (the workspace starts zeroed and every launch completes the round)
++        const auto arrive_and_signal_if_last = [&]<uint32_t kArrivalIndex>(const auto& signal) {
++            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
++            if (epilogue_warp_idx == 0) {
++                constexpr uint32_t kFinishSumTag = 0x80000000u;
++                uint32_t is_last = 0;
++                if (lane_idx == 0) {
++                    const uint32_t value = sm_idx == 0 ? kFinishSumTag - (kNumSMs - 1) : 1u;
++                    const uint32_t old_value = ptx::atomic_add_acq_rel(
++                        workspace.template get_grid_sync_count_ptr<kArrivalIndex>(), value);
++                    is_last = ((old_value + value) & (kFinishSumTag - 1)) == 0;
++                }
++                if (__shfl_sync(0xffffffff, is_last, 0) and lane_idx < kNumRanks)
++                    signal(lane_idx);
++                __syncwarp();
++            }
++        };
++
++        if constexpr (kSmallMLastArriver) {
++            arrive_and_signal_if_last.template operator()<kCombineReadyArrivalIndex>([&](const uint32_t& rank) {
++                ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), rank), peer_grid_idx);
++            });
++        } else {
++            // All local L2 writes are done after this grid sync
++            comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
++                workspace, sm_idx, epilogue_thread_idx,
++                [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
++            );
+ 
+-        // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
+-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+-            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
++            // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
++            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++                ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
++        }
+ 
+         // Barrier with dispatch warps, so that they can do clean workspace
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++        if (epilogue_thread_idx == 0) {
++            stamp(11);
++            // Let the dependent kernel launch (its `griddepcontrol.wait` still waits for this grid to complete)
++            if constexpr (kEarlyPDLTrigger)
++                cudaTriggerProgrammaticLaunchCompletion();
++        }
+ 
+-        // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
+         const auto grid_idx = ptx::get_grid_idx() + 1;
++        if constexpr (kSmallMCombine) {
++            // Small-M combine: `kSmallMCombineChunks` chunks per token, so a few tokens per rank still spread over many
++            // warps, and each warp loads every slot of its chunk at once into its own stages (one per slot, then a
++            // store stage), all completing on one barrier. The accumulation is the two-stage loop's, slot by slot in
++            // the same order, so the output is bitwise the same
++            constexpr uint32_t kSmallMCombineChunks = 8;
++            constexpr uint32_t kNumSlots = kNumTopk + (kNumSharedExperts > 0 ? 1u : 0u);
++            constexpr uint32_t kSMChunkBytes = kNumHiddenBytes / kSmallMCombineChunks;
++            constexpr uint32_t kSMChunkUint4 = kSMChunkBytes / sizeof(uint4);
++            constexpr uint32_t kSMUint4PerLane = kSMChunkUint4 / 32;
++            constexpr uint32_t kSMChunkElems = kHidden / kSmallMCombineChunks;
++            DG_STATIC_ASSERT(not kUseFp8Combine, "The small-M combine is BF16 only");
++            DG_STATIC_ASSERT(not kWithPostExpertNorm or kFusedPostNormPartials,
++                             "The small-M combine reads the fused post-norm partials");
++            DG_STATIC_ASSERT(kHidden % kSmallMCombineChunks == 0 and kSMChunkBytes % sizeof(uint4) == 0 and
++                             kSMChunkUint4 % 32 == 0, "Invalid small-M combine chunk");
++            DG_STATIC_ASSERT((kNumSlots + 1) * kNumEpilogueWarps * kSMChunkBytes <= kNumReusableSmemBytes,
++                             "The small-M combine stages do not fit the reusable shared memory");
++            const auto sm_stage = [&](const uint32_t& i) {
++                return math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx * (kNumSlots + 1) + i) * kSMChunkBytes);
++            };
++            const auto sm_store_buffer = sm_stage(kNumSlots);
++            const auto sm_barrier = &shared_storage.combine_barriers[epilogue_warp_idx * 2];
++            uint32_t sm_phase = 0;
++            bool is_first_task = true;
++
++            // Shared slot first, then routed slots in top-k order
++            const auto pop_slot = [](uint32_t& mask) -> uint32_t {
++                const uint32_t slot_idx = (mask >> kNumTopk) ? kNumTopk : __ffs(mask) - 1;
++                mask ^= 1u << slot_idx;
++                return slot_idx;
++            };
++
++            for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx;
++                 token_chunk_idx < num_tokens * kSmallMCombineChunks;
++                 token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
++                const uint32_t token_idx = token_chunk_idx / kSmallMCombineChunks;
++                const uint32_t chunk_idx = token_chunk_idx % kSmallMCombineChunks;
++
++                // Read top-k slot indices: each lane reads one slot, then broadcast via ballot
++                const int stored_topk_slot_idx = lane_idx < kNumTopk ?
++                    static_cast<int>(buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]) :
++                    (kNumSharedExperts > 0 and lane_idx == kNumTopk ? static_cast<int>(kNumTopk) : -1);
++                const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
++
++                // Every slot is loaded at once: wait for the ranks of all selected experts first
++                const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
++                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
++                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
++                comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
++                                 [&]() { printf("DeepGEMM combine peers timeout: rank=%u, token=%u\n", sym_buffer.rank_idx, token_idx); });
++                if (is_first_task and epilogue_thread_idx == 0)
++                    stamp(12);
++                is_first_task = false;
++
++                // Issue every slot's chunk load, one barrier for all of them
++                const uint32_t num_slots = __popc(total_mask);
++                if (num_slots > 0) {
++                    if (cute::elect_one_sync()) {
++                        uint32_t mask = total_mask;
++                        for (uint32_t i = 0; i < num_slots; ++ i) {
++                            const uint32_t slot_idx = pop_slot(mask);
++                            const auto src_ptr = math::advance_ptr<uint8_t>(
++                                buffer.combine_token_buffer.get_rank_buffer(slot_idx)
++                                                    .get_data_buffer(token_idx).get_base_ptr(),
++                                chunk_idx * kSMChunkBytes);
++                            ptx::tma_load_1d(sm_stage(i), src_ptr, sm_barrier, kSMChunkBytes);
++                        }
++                        ptx::mbarrier_arrive_and_set_tx(sm_barrier, num_slots * kSMChunkBytes);
++                    }
++                    __syncwarp();
++                }
++
++                // Per-slot norm scale, overlapped with the loads: lane `s` reads slot `s`'s total, already accumulated
++                // by the L2 tiles (the peers' readiness above orders their partials)
++                float slot_norm_scale = 1.0f;
++                if constexpr (kFusedPostNormPartials) {
++                    const float my_topk_weight = lane_idx < kNumTopk ?
++                        __ldg(buffer.input_topk_weights_buffer.get_base_ptr<float>() +
++                              token_idx * kNumTopk + lane_idx) : 0.0f;
++                    // Not `__ldg`: peers write this over NVLink, the read-only path is not coherent
++                    float sum_sq = 0.0f;
++                    if (lane_idx < kNumTopk and (total_mask >> lane_idx & 1))
++                        sum_sq = *workspace.get_post_norm_sum_sq_ptr(token_idx, lane_idx);
++                    const float inv_rms = rsqrtf(sum_sq / static_cast<float>(kHidden) + kPostNormEps);
++                    slot_norm_scale = my_topk_weight * inv_rms;
++                    __syncwarp();
++                }
++
++                // Accumulate every slot in FP32, in the order the loads were issued
++                float2 reduced[kSMUint4PerLane * kNumElemsPerUint4] = {};
++                if (num_slots > 0) {
++                    sm_barrier->wait(sm_phase);
++                    sm_phase ^= 1;
++                }
++                uint32_t mask = total_mask;
++                for (uint32_t i = 0; i < num_slots; ++ i) {
++                    const uint32_t slot_idx = pop_slot(mask);
++                    float slot_scale = 1.0f;
++                    if constexpr (kWithPostExpertNorm)
++                        slot_scale = __shfl_sync(0xffffffff, slot_norm_scale, slot_idx);
++                    const auto stage = sm_stage(i);
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kSMUint4PerLane; ++ j) {
++                        const auto uint4_values = stage[j * 32 + lane_idx];
++                        const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
++                        #pragma unroll
++                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
++                            auto& acc = reduced[j * kNumElemsPerUint4 + l];
++                            if constexpr (kWithPostExpertNorm) {
++                                const float2 pair = __bfloat1622float2(bf16_values[l]);
++                                acc.x = __fmaf_rn(pair.x, slot_scale, acc.x);
++                                acc.y = __fmaf_rn(pair.y, slot_scale, acc.y);
++                            } else {
++                                ptx::accumulate(acc, bf16_values[l]);
++                            }
++                        }
++                    }
++                }
++                // The next task's TMA loads overwrite the stages
++                cutlass::arch::fence_view_async_shared();
++
++                // A shared post-norm gain multiplies the reduced row (a per-expert gain was applied by the expert's rank)
++                if constexpr (kPostNormHasWeight and not kPerExpertPostNormWeight) {
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kSMUint4PerLane; ++ j) {
++                        const uint32_t base_elem_idx = chunk_idx * kSMChunkElems + (j * 32 + lane_idx) * (kNumElemsPerUint4 * 2);
++                        #pragma unroll
++                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
++                            auto& acc = reduced[j * kNumElemsPerUint4 + l];
++                            acc = __fmul2_rn(acc, __ldg(reinterpret_cast<const float2*>(
++                                post_expert_norm_weight + base_elem_idx + l * 2)));
++                        }
++                    }
++                }
++
++                // Cast and write the store stage
++                #pragma unroll
++                for (uint32_t j = 0; j < kSMUint4PerLane; ++ j) {
++                    uint4 casted;
++                    auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
++                    #pragma unroll
++                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
++                        casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
++                    if (j == 0) {
++                        ptx::tma_store_wait<0>();
++                        __syncwarp();
++                    }
++                    ptx::st_shared(sm_store_buffer + j * 32 + lane_idx, casted.x, casted.y, casted.z, casted.w);
++                }
++                __syncwarp();
++
++                // Broadcast: every rank's gathered `y` gets this chunk at `rank_idx * num_tokens + token_idx`
++                if constexpr (kBroadcastY) {
++                    const auto dst_ptr = math::advance_ptr<uint4>(
++                        y, (static_cast<uint64_t>(sym_buffer.rank_idx) * num_tokens + token_idx) * kNumHiddenBytes + chunk_idx * kSMChunkBytes);
++                    #pragma unroll
++                    for (uint32_t j = lane_idx; j < kSMChunkUint4; j += 32) {
++                        const auto value = ptx::ld_shared(sm_store_buffer + j);
++                        #pragma unroll
++                        for (uint32_t r = 0; r < kNumRanks; ++ r)
++                            *sym_buffer.map(dst_ptr + j, (sym_buffer.rank_idx + r) % kNumRanks) = value;
++                    }
++                    __syncwarp();
++                } else if (cute::elect_one_sync()) {
++                    cute::tma_store_fence();
++                    ptx::tma_store_1d(
++                        math::advance_ptr(y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk_idx * kSMChunkBytes),
++                        sm_store_buffer, kSMChunkBytes);
++                    cute::tma_store_arrive();
++                }
++                __syncwarp();
++            }
++        } else
++        // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
+         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
+             const uint32_t token_idx = token_chunk_idx / kNumChunks;
+             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
+@@ -2642,22 +2934,33 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 __syncwarp();
+             }
+         }
++        if (epilogue_thread_idx == 0)
++            stamp(13);
+ 
+         if constexpr (kBroadcastY) {
+             // All this rank's broadcast rows are written after the fence and grid sync; then tag every peer
+             // and wait until every peer has tagged this rank, so `y` is complete when the kernel finishes
+             __threadfence_system();
+-            comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+-                workspace, sm_idx, epilogue_thread_idx,
+-                [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+-            );
+-            if (sm_idx == 0 and epilogue_thread_idx < kNumRanks) {
+-                ptx::st_rel_sys(sym_buffer.map(workspace.get_output_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
+-                const auto ready_ptr = workspace.get_output_ready_grid_idx_ptr(epilogue_thread_idx);
++            const auto signal_and_wait = [&](const uint32_t& rank) {
++                ptx::st_rel_sys(sym_buffer.map(workspace.get_output_ready_grid_idx_ptr(sym_buffer.rank_idx), rank), peer_grid_idx);
++                const auto ready_ptr = workspace.get_output_ready_grid_idx_ptr(rank);
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(ready_ptr) == grid_idx; },
+-                                 [&]() { printf("DeepGEMM broadcast output timeout: rank=%u, peer=%u\n", sym_buffer.rank_idx, epilogue_thread_idx); });
++                                 [&]() { printf("DeepGEMM broadcast output timeout: rank=%u, peer=%u\n", sym_buffer.rank_idx, rank); });
++            };
++            if constexpr (kSmallMLastArriver) {
++                // The last arriving SM signals and waits; the kernel cannot complete before it does
++                arrive_and_signal_if_last.template operator()<kOutputReadyArrivalIndex>(signal_and_wait);
++            } else {
++                comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
++                    workspace, sm_idx, epilogue_thread_idx,
++                    [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
++                );
++                if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++                    signal_and_wait(epilogue_thread_idx);
+             }
+         }
++        if (epilogue_thread_idx == 0)
++            stamp(14);
+     }
+ #else
+     if (blockIdx.x == 0 and threadIdx.x == 0)
+diff --git a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+index 836cf15..1e351cf 100644
+--- a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
++++ b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+@@ -388,6 +388,13 @@ CUTLASS_DEVICE uint32_t atomic_add_rel(const uint32_t* ptr, const uint32_t& valu
+     return ret;
+ }
+ 
++// Acquire-release RMW: the last arrival of a round observes every earlier arrival's prior writes
++CUTLASS_DEVICE uint32_t atomic_add_acq_rel(const uint32_t* ptr, const uint32_t& value) {
++    uint32_t ret;
++    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(ret) : "l"(ptr), "r"(value) : "memory");
++    return ret;
++}
++
+ CUTLASS_DEVICE void st_rel(const uint64_t* ptr, const uint64_t value) {
+     asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+ }
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 8eeb8d3..d2d9648 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -18,6 +18,19 @@ from .. import _C
+ # `relu2`: non-gated `relu(x @ W1)^2` experts (L1 weights `[E, intermediate_hidden, hidden]`, no gate/up interleave)
+ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ 
++# Small-M decode features of the FP8 x FP4 kernel, read per call from `DG_MEGA_MOE_SMALL_M` (an OR of these values) for
++# launches of at most `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (default 16) tokens per rank; larger launches are unchanged.
++#   concurrent_combine: 8 combine chunks per token, every top-k slot of a chunk loaded at once (bitwise the same output)
++#   last_arriver: no grid syncs before the combine-ready / output-ready signals; the last arriving SM signals the peers
++#   early_pdl_trigger: the dependent launch is triggered when the combine starts (successors must `griddepcontrol.wait`)
++SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4}
++# `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
++# `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
++MEGA_MOE_PHASE_TIMER_SLOTS = (
++    'entry', 'grid_dependency', 'dispatch_counted', 'grid_sync_1', 'counts_visible', 'pull_done',
++    'first_l1_tile', 'last_l1_epilogue', 'first_l2_tile', 'last_l2_epilogue', 'gemm_done', 'combine_ready',
++    'peers_ready', 'combine_done', 'output_ready', 'cleanup_done')
++
+ 
+ def _check_legacy_fp4_acts_env() -> None:
+     """The fork's `DG_USE_FP4_ACTS` / `DG_USE_MXF4_KIND` env vars are superseded by
+-- 
+2.34.1
+
+
+From 548c9f6b8b078e7a54b310acc6f897559dbb01c0 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Fri, 4 Dec 2026 18:13:23 -0500
+Subject: [PATCH 3/8] 0002: __syncwarp between the last arriver's acquire and
+ its lanes' release stores
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index f7d182a..60fedd7 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -2407,6 +2407,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         workspace.template get_grid_sync_count_ptr<kArrivalIndex>(), value);
+                     is_last = ((old_value + value) & (kFinishSumTag - 1)) == 0;
+                 }
++                // Orders lane 0's acquire before the other lanes' release stores (memory ordering among the warp)
++                __syncwarp();
+                 if (__shfl_sync(0xffffffff, is_last, 0) and lane_idx < kNumRanks)
+                     signal(lane_idx);
+                 __syncwarp();
+-- 
+2.34.1
+
+
+From f672661416ddfe49cd548e381c60254ede45ccf4 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sat, 5 Dec 2026 08:14:05 -0500
+Subject: [PATCH 4/8] 0003-mega-moe-mailbox-dispatch: small-M bit 4 (16), push
+ tokens into peer mailboxes, local route lists (default off)
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  45 +-
+ .../impls/sm100_fp8_fp4_mega_moe.hpp          |   3 +-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 417 +++++++++++++-----
+ deep_gemm/mega/__init__.py                    |   5 +-
+ 4 files changed, 354 insertions(+), 116 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index bd88c8d..25450a2 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -328,15 +328,50 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
+ }
+ 
+ // Small-M decode features of the FP8 x FP4 kernel (`kSmallMFlags`): `DG_MEGA_MOE_SMALL_M` bits 0 (concurrent
+-// combine loads), 1 (last-arriver readiness signals) and 2 (early PDL trigger) for launches of at most
+-// `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both variables
+-// are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do not fit)
++// combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger) and 4 (mailbox dispatch) for launches of
++// at most `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both
++// variables are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do
++// not fit). Bit 4 (a different cross-rank dispatch protocol: every rank must launch the same `num_tokens`) needs at
++// most 16 tokens per rank, the SIMT pull, no x scales and no in-kernel shared experts, 16 + `num_ranks` SMs, and its
++// mailbox in the tail of the token-source-metadata region; it is dropped otherwise
++static constexpr int kMegaMoEMailboxSlots = 16;
++
++static bool is_mega_moe_mailbox_supported(const int& num_ranks, const int& num_experts_per_rank,
++                                          const int& num_max_tokens_per_rank, const int& num_tokens,
++                                          const int& hidden, const int& num_topk, const int& num_shared_experts,
++                                          const bool& use_x_scales, const int& num_sms,
++                                          const MegaMoEConfig& config) {
++    if (num_tokens > kMegaMoEMailboxSlots or not config.use_simt_pull or use_x_scales or num_shared_experts > 0)
++        return false;
++    if (num_ranks > 32 or num_topk > 32 or num_sms < kMegaMoEMailboxSlots + num_ranks)
++        return false;
++    // Mirrors the kernel's `kMailbox*` constants (FP8 activations: one byte per element, SF words per 128 elements)
++    const auto align_up = [](const uint64_t& x, const uint64_t& a) { return (x + a - 1) / a * a; };
++    const uint64_t meta_offset = align_up(static_cast<uint64_t>(hidden) + hidden / 128 * 4 + num_topk * 8, 16);
++    const uint64_t slot_bytes = align_up(meta_offset + 16, 128);
++    const uint64_t pool_offset = static_cast<uint64_t>(num_ranks) * kMegaMoEMailboxSlots *
++                                 std::min(num_topk, num_experts_per_rank) +
++                                 static_cast<uint64_t>(num_experts_per_rank) * config.block_m;
++    const uint64_t num_max_pool_tokens = layout::get_num_max_pool_tokens<uint64_t>(
++        num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
++    constexpr uint64_t kMetadataBytes = 12;
++    return pool_offset * kMetadataBytes + 128 + static_cast<uint64_t>(num_ranks) * kMegaMoEMailboxSlots * slot_bytes <=
++           num_max_pool_tokens * kMetadataBytes;
++}
++
+ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hidden, const int& num_topk,
+                                            const int& num_shared_experts, const bool& use_fp8_combine,
+-                                           const MegaMoEConfig& config) {
++                                           const MegaMoEConfig& config,
++                                           const int& num_ranks = 0, const int& num_experts_per_rank = 0,
++                                           const int& num_max_tokens_per_rank = 0, const bool& use_x_scales = false,
++                                           const int& num_sms = 0) {
+     uint32_t flags = 0;
+     if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
+-        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & 7u;
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & 23u;
++    if ((flags & 16u) and not is_mega_moe_mailbox_supported(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
++                                                            num_tokens, hidden, num_topk, num_shared_experts,
++                                                            use_x_scales, num_sms, config))
++        flags &= ~16u;
+     constexpr int kNumSmallMCombineChunks = 8, kNumBarrierBytes = 8192;
+     const int chunk_bytes = hidden * static_cast<int>(sizeof(nv_bfloat16)) / kNumSmallMCombineChunks;
+     const int num_stage_bytes = (num_topk + (num_shared_experts > 0 ? 1 : 0) + 1) *
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index 3bdff04..c3a5b57 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -348,7 +348,8 @@ static void sm100_fp8_fp4_mega_moe(
+ 
+     const auto num_sms = get_num_sms_for_mega_moe();
+     const auto small_m_flags = get_mega_moe_small_m_flags(
+-        num_tokens, hidden, num_topk, num_shared_experts, use_fp8_combine, config);
++        num_tokens, hidden, num_topk, num_shared_experts, use_fp8_combine, config,
++        num_ranks, num_experts / num_ranks, num_max_tokens_per_rank, use_x_scales, num_sms);
+ 
+     // Compile
+     const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 60fedd7..389840b 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -237,11 +237,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     //    successors that call `griddepcontrol.wait` before touching anything this kernel reads or writes
+     //  - bit 3 `kPhaseTimers` (debug): per SM, 16 `%globaltimer` and 16 `clock64` stamps at the phase boundaries
+     //    into `cumulative_local_expert_recv_stats` (an int32 tensor of at least `kNumSMs * 64`; stats are not kept)
++    //  - bit 4 `kMailboxDispatch` (at most `kMailboxSlots` tokens per rank): each rank pushes its tokens (row, SF,
++    //    top-k ids and weights) into every destination rank's mailbox at kernel start and publishes one tagged
++    //    word per (token, destination) with a system-scope release. A builder warp per source rank turns the
++    //    routes into this rank's per-expert lists and counts locally, and the pull reads the rows from the local
++    //    mailbox. No count atomics, no grid sync 1, no count push and no NVLink barrier before the pull, and no
++    //    remote read round trip. Every rank must launch with the same `num_tokens` (a different cross-rank protocol)
+     constexpr bool kSmallMCombine = (kSmallMFlags & 1u) != 0;
+     constexpr bool kSmallMLastArriver = (kSmallMFlags & 2u) != 0;
+     constexpr bool kEarlyPDLTrigger = (kSmallMFlags & 4u) != 0;
+     constexpr bool kPhaseTimers = (kSmallMFlags & 8u) != 0;
+-    DG_STATIC_ASSERT(kSmallMFlags < 16, "Unknown small-M flags");
++    constexpr bool kMailboxDispatch = (kSmallMFlags & 16u) != 0;
++    DG_STATIC_ASSERT(kSmallMFlags < 32, "Unknown small-M flags");
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+     constexpr uint32_t kCombineReadyArrivalIndex = 2;
+     constexpr uint32_t kOutputReadyArrivalIndex = 3;
+@@ -601,6 +608,34 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     // ponytail: BF16 combine only; the FP8 combine would have to fold in its per-tile SF
+     constexpr bool kFusedPostNormPartials = kWithPostExpertNorm and not kUseFp8Combine;
+ 
++    // Mailbox dispatch (small-M bit 4): `kNumRanks x kMailboxSlots` slots of `kMailboxSlotBytes`, placed in the tail of
++    // the token-source-metadata region, which a launch of at most `kMailboxSlots` tokens per rank never reaches
++    // (its pool holds at most `kMailboxPoolOffset` tokens). The offset is relative to the workspace base, so it is the
++    // same on every rank of the symmetric buffer
++    constexpr uint32_t kMailboxSlots = 16;
++    constexpr uint32_t kNumMailboxDataBytes = kHidden * kNumElemBits / 8;
++    constexpr uint32_t kNumMailboxSFUint32 = kHidden / kSFChunkK;
++    constexpr uint32_t kMailboxSFOffset = kNumMailboxDataBytes;
++    constexpr uint32_t kMailboxTopkOffset = kMailboxSFOffset + kNumMailboxSFUint32 * 4;
++    constexpr uint32_t kMailboxWeightsOffset = kMailboxTopkOffset + kNumTopk * 4;
++    // Meta: grid index + 1 (u64) at +0, then the released `(tag << 32) | num_tokens` (u64) at +8
++    constexpr uint32_t kMailboxMetaOffset = math::constexpr_align(kMailboxWeightsOffset + kNumTopk * 4, 16u);
++    constexpr uint32_t kMailboxSlotBytes = math::constexpr_align(kMailboxMetaOffset + 16, 128u);
++    constexpr uint32_t kMailboxPoolOffset =
++        kNumRanks * kMailboxSlots * math::constexpr_min(kNumTopk, kNumExpertsPerRank) + kNumExpertsPerRank * BLOCK_M;
++    DG_STATIC_ASSERT(not kMailboxDispatch or
++                     static_cast<uint64_t>(kMailboxPoolOffset) * sizeof(layout::TokenSrcMetadata) + 128 +
++                     static_cast<uint64_t>(kNumRanks) * kMailboxSlots * kMailboxSlotBytes <=
++                     static_cast<uint64_t>(kNumMaxPoolTokens) * sizeof(layout::TokenSrcMetadata),
++                     "The mailbox does not fit in the token-source-metadata tail");
++    const auto get_mailbox_slot = [=](const uint32_t& src_rank_idx, const uint32_t& token_idx) {
++        const uint64_t mailbox_offset = math::align<uint64_t>(
++            reinterpret_cast<uint64_t>(workspace.get_token_src_metadata_ptr(kMailboxPoolOffset)) -
++            reinterpret_cast<uint64_t>(workspace.signals), 128);
++        return reinterpret_cast<uint8_t*>(workspace.signals) + mailbox_offset +
++               static_cast<uint64_t>(src_rank_idx * kMailboxSlots + token_idx) * kMailboxSlotBytes;
++    };
++
+     // Different warp roles
+     if (warp_idx < kNumDispatchWarps) {
+         // Adjust registers
+@@ -628,119 +663,277 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             }
+         };
+ 
+-        // Ordered before any adder: locally by the grid sync below, across ranks by the
+-        // `kBeforeDispatchPullBarrierTag` barrier every rank enters after it.
+-        if constexpr (kFusedPostNormPartials) {
+-            const auto sum_sq_ptr = workspace.get_post_norm_sum_sq_ptr();
+-            for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx;
+-                 i < num_tokens * kNumTopk; i += kNumSMs * kNumDispatchThreads)
+-                sum_sq_ptr[i] = 0.0f;
+-        }
++        if constexpr (kMailboxDispatch) {
++            // Mailbox dispatch (small-M bit 4). Slot `[src rank][token]` of every rank's mailbox holds the source
++            // token's FP8 row, its SF words, its top-k ids (int32) and weights, the source's grid index + 1, and a
++            // meta word `(tag << 32) | source num_tokens` published last with a system-scope release
++            DG_STATIC_ASSERT(kUseSimtPull and not kUseXScales and not kHasShared, "Mailbox dispatch needs the SIMT pull");
++            DG_STATIC_ASSERT(kNumRanks <= 32 and kNumTopk <= 32, "Mailbox dispatch publishes from one warp");
++            DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots + kNumRanks, "Not enough SMs for the mailbox pushers and builders");
++            DG_DEVICE_ASSERT(num_tokens <= kMailboxSlots);
++
++            // The launch epoch: every rank advances the barrier counter identically, and SM 0 advances it only in the
++            // end-of-kernel barrier, after a grid sync that every SM reaches after this read
++            uint32_t tag = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u;
++            tag = (tag == 0u or tag == 0xffffffffu) ? 1u : tag;
++
++            // Push: dispatch warp 0 of SM `t` owns token `t` (SM 0 also publishes an empty slot 0 without tokens)
++            if (warp_idx == 0 and sm_idx < cute::max(num_tokens, 1u)) {
++                const uint32_t token_idx = sm_idx;
++                const bool has_token = token_idx < num_tokens;
++                constexpr uint32_t kNumPushUint4PerLane = kNumMailboxDataBytes / (16 * 32);
++                constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumMailboxSFUint32, 32u);
++                DG_STATIC_ASSERT(kNumMailboxDataBytes % (16 * 32) == 0, "Invalid hidden for the mailbox push");
++                uint4 pushed[kNumPushUint4PerLane];
++                uint32_t pushed_sf[kNumSFUint32PerLane];
++                int expert_idx = -1;
++                float topk_weight = 0.0f;
++                if (has_token) {
++                    const auto token_ptr = buffer.input_token_buffer.get_data_buffer(token_idx).template get_base_ptr<uint4>();
++                    const auto sf_ptr = buffer.input_sf_buffer.get_data_buffer(token_idx).template get_base_ptr<uint32_t>();
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
++                        pushed[j] = token_ptr[j * 32 + lane_idx];
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
++                        const uint32_t j = i * 32 + lane_idx;
++                        pushed_sf[i] = j < kNumMailboxSFUint32 ? sf_ptr[j] : 0;
++                    }
++                    if (lane_idx < kNumTopk) {
++                        expert_idx = static_cast<int>(
++                            buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]);
++                        topk_weight = buffer.input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + lane_idx];
++                    }
++                }
++                const uint32_t dst_rank_mask = __reduce_or_sync(0xffffffff,
++                    expert_idx >= 0 ? (1u << (static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank)) : 0u);
+ 
+-        uint32_t nvl_barrier_counter = 0;
+-        if (thread_idx == 0)
+-            nvl_barrier_counter = *workspace.get_nvl_barrier_counter_ptr();
++                // The only zeroing of this token's post-norm partials: every adder runs after a release below
++                if constexpr (kFusedPostNormPartials) {
++                    if (has_token and lane_idx < kNumTopk)
++                        workspace.get_post_norm_sum_sq_ptr()[token_idx * kNumTopk + lane_idx] = 0.0f;
++                }
++                // Graph replays reuse grid IDs: clear local readiness before any peer can be notified, i.e. before
++                // the releases below (each peer's GEMM needs every slot of this rank)
++                if (token_idx == 0 and lane_idx < kNumRanks) {
++                    *workspace.get_combine_ready_grid_idx_ptr(lane_idx) = 0;
++                    if constexpr (kBroadcastY)
++                        *workspace.get_output_ready_grid_idx_ptr(lane_idx) = 0;
++                }
+ 
+-        // Count experts' tokens
+-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+-           atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+-        });
+-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++                const auto local_slot = get_mailbox_slot(sym_buffer.rank_idx, token_idx);
++                const uint64_t own_grid_idx = ptx::get_grid_idx() + 1;
++                #pragma unroll
++                for (uint32_t dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx) {
++                    const auto slot = sym_buffer.map(local_slot, dst_rank_idx);
++                    if (has_token) {
++                        if ((dst_rank_mask >> dst_rank_idx) & 1u) {
++                            #pragma unroll
++                            for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
++                                reinterpret_cast<uint4*>(slot)[j * 32 + lane_idx] = pushed[j];
++                            #pragma unroll
++                            for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
++                                const uint32_t j = i * 32 + lane_idx;
++                                if (j < kNumMailboxSFUint32)
++                                    reinterpret_cast<uint32_t*>(slot + kMailboxSFOffset)[j] = pushed_sf[i];
++                            }
++                        }
++                        if (lane_idx < kNumTopk) {
++                            reinterpret_cast<int*>(slot + kMailboxTopkOffset)[lane_idx] = expert_idx;
++                            reinterpret_cast<float*>(slot + kMailboxWeightsOffset)[lane_idx] = topk_weight;
++                        }
++                    }
++                    if (lane_idx == 0)
++                        *reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset) = own_grid_idx;
++                }
++                // The warp barrier orders every lane's stores before each publishing lane's release
++                __syncwarp();
++                if (lane_idx < kNumRanks) {
++                    ptx::st_rel_sys(reinterpret_cast<uint64_t*>(sym_buffer.map(local_slot, lane_idx) + kMailboxMetaOffset + 8),
++                                    (static_cast<uint64_t>(tag) << 32) | num_tokens);
++                }
++                __syncwarp();
++            }
++            if (thread_idx == 0)
++                stamp(2);
++
++            // Build: dispatch warp 0 of SM `kMailboxSlots + s` turns source rank `s`'s slots into this rank's lists
++            if (warp_idx == 0 and sm_idx >= kMailboxSlots and sm_idx < kMailboxSlots + kNumRanks) {
++                const uint32_t src_rank_idx = sm_idx - kMailboxSlots;
++                uint64_t meta = 0;
++                const auto meta_ptr = reinterpret_cast<const uint64_t*>(
++                    get_mailbox_slot(src_rank_idx, cute::min(lane_idx, kMailboxSlots - 1)) + kMailboxMetaOffset + 8);
++                comm::wait_until([&]() {
++                    meta = lane_idx < kMailboxSlots ? ptx::ld_acq_sys(meta_ptr) : 0;
++                    const bool is_tagged = static_cast<uint32_t>(meta >> 32) == tag;
++                    const bool is_slot0_tagged = __shfl_sync(0xffffffff, is_tagged, 0);
++                    const uint32_t num_src_tokens = __shfl_sync(0xffffffff, static_cast<uint32_t>(meta), 0);
++                    return __all_sync(0xffffffff, is_slot0_tagged and (lane_idx >= num_src_tokens or is_tagged));
++                }, [&]() { printf("DeepGEMM mailbox wait timeout: rank=%u, src=%u, lane=%u, meta=%llx, tag=%u\n",
++                                  sym_buffer.rank_idx, src_rank_idx, lane_idx, static_cast<unsigned long long>(meta), tag); });
++                // Orders every lane's acquire before the other lanes' reads
++                __syncwarp();
++                const uint32_t num_src_tokens = __shfl_sync(0xffffffff, static_cast<uint32_t>(meta), 0);
+ 
+-        // Get SM offset. An SM without tokens for an expert leaves its counter alone
+-        constexpr uint32_t kNumExpertsPerDispatchThread = math::constexpr_ceil_div(kNumExperts, kNumDispatchThreads);
+-        uint32_t expert_send_status[kNumExpertsPerDispatchThread] = {};
+-        const auto for_each_thread_expert = [&](const auto& process) {
+-            #pragma unroll
+-            for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
+-                if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts)
+-                    process(j, i);
++                // Per-expert positions (shared counters zeroed at kernel start; unused otherwise in this mode). The order
++                // of rows within an expert does not change any output bit
++                const auto expert_counts = shared_storage.expert_token_count;
++                constexpr uint32_t kNumEntriesPerLane = math::constexpr_ceil_div(kMailboxSlots * kNumTopk, 32u);
++                #pragma unroll
++                for (uint32_t i = 0; i < kNumEntriesPerLane; ++ i) {
++                    const uint32_t entry_idx = i * 32 + lane_idx;
++                    if (entry_idx < num_src_tokens * kNumTopk) {
++                        const uint32_t slot_token_idx = entry_idx / kNumTopk, slot_topk_idx = entry_idx % kNumTopk;
++                        const int expert_idx = reinterpret_cast<const int*>(
++                            get_mailbox_slot(src_rank_idx, slot_token_idx) + kMailboxTopkOffset)[slot_topk_idx];
++                        const uint32_t local_expert_idx = static_cast<uint32_t>(expert_idx) - sym_buffer.rank_idx * kNumExpertsPerRank;
++                        if (expert_idx >= 0 and local_expert_idx < kNumExpertsPerRank) {
++                            const auto pos = atomicAdd_block(expert_counts + local_expert_idx, 1u);
++                            *workspace.get_src_token_topk_idx_ptr(local_expert_idx, src_rank_idx, pos) = entry_idx;
++                        }
++                    }
++                }
++                __syncwarp();
++                if (lane_idx == 0) {
++                    *workspace.get_peer_grid_idx_ptr(src_rank_idx) =
++                        *reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, 0) + kMailboxMetaOffset);
++                }
++                for (uint32_t i = lane_idx; i < kNumExpertsPerRank; i += 32)
++                    *workspace.get_expert_recv_count_ptr(src_rank_idx, i) = expert_counts[i];
++                // Every lane's list and count stores before each lane's release; the sum keeps the count push's form
++                __syncwarp();
++                for (uint32_t i = lane_idx; i < kNumExpertsPerRank; i += 32) {
++                    ptx::red_add_rel(workspace.get_expert_recv_count_sum_ptr(i),
++                                     (static_cast<uint64_t>(kNumSMs) << 32) | expert_counts[i]);
++                }
++                __syncwarp();
+             }
+-        };
+-        for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
+-            if (const uint64_t num_tokens_to_expert = shared_storage.expert_token_count[i]; num_tokens_to_expert != 0)
+-                expert_send_status[j] = static_cast<uint32_t>(
+-                    ptx::atomic_add(workspace.get_expert_send_count_ptr(i), num_tokens_to_expert));
+-        });
+-        for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
+-            shared_storage.expert_token_count[i] = expert_send_status[j];
+-        });
+-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+-
+-        // Write source indices (~2 us with 512 tokens)
+-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+-            const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+-        });
++            if (thread_idx == 0)
++                stamp(3);
+ 
+-        // Grid sync
+-        if (thread_idx == 0)
+-            stamp(2);
+-        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
+-            workspace, sm_idx, thread_idx,
+-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
+-        );
+-        if (thread_idx == 0)
+-            stamp(3);
++            // Every source's lists are here once the sums are complete; the fence makes it an acquire
++            scheduler.fetch_expert_recv_count();
++            ptx::fence_acq_rel_gpu();
++            if (thread_idx == 0)
++                stamp(4);
+ 
+-        // Write expert count
+-        if (sm_idx == 0) {
+-            // Push this launch's grid index to every peer for tagging combine readiness; +1 differs from a zeroed workspace
+-            DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
+-            if (thread_idx < kNumRanks) {
+-                // Graph replays reuse grid IDs. Clear local readiness before the
+-                // dispatch NVLink barrier permits this launch's peer notifications.
+-                *workspace.get_combine_ready_grid_idx_ptr(thread_idx) = 0;
+-                if constexpr (kBroadcastY)
+-                    *workspace.get_output_ready_grid_idx_ptr(thread_idx) = 0;
+-                *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
++            // Orders the epilogue (which reads `peer_grid_idx`) after the acquire above
++            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++        } else {
++            // Ordered before any adder: locally by the grid sync below, across ranks by the
++            // `kBeforeDispatchPullBarrierTag` barrier every rank enters after it.
++            if constexpr (kFusedPostNormPartials) {
++                const auto sum_sq_ptr = workspace.get_post_norm_sum_sq_ptr();
++                for (uint32_t i = sm_idx * kNumDispatchThreads + thread_idx;
++                     i < num_tokens * kNumTopk; i += kNumSMs * kNumDispatchThreads)
++                    sum_sq_ptr[i] = 0.0f;
+             }
+-            __syncwarp();
+ 
++            uint32_t nvl_barrier_counter = 0;
++            if (thread_idx == 0)
++                nvl_barrier_counter = *workspace.get_nvl_barrier_counter_ptr();
++
++            // Count experts' tokens
++            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
++               atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
++            });
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++
++            // Get SM offset. An SM without tokens for an expert leaves its counter alone
++            constexpr uint32_t kNumExpertsPerDispatchThread = math::constexpr_ceil_div(kNumExperts, kNumDispatchThreads);
++            uint32_t expert_send_status[kNumExpertsPerDispatchThread] = {};
++            const auto for_each_thread_expert = [&](const auto& process) {
++                #pragma unroll
++                for (uint32_t j = 0; j < kNumExpertsPerDispatchThread; ++ j) {
++                    if (const uint32_t i = j * kNumDispatchThreads + thread_idx; i < kNumExperts)
++                        process(j, i);
++                }
++            };
+             for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
+-                expert_send_status[j] = static_cast<uint32_t>(*workspace.get_expert_send_count_ptr(i));
++                if (const uint64_t num_tokens_to_expert = shared_storage.expert_token_count[i]; num_tokens_to_expert != 0)
++                    expert_send_status[j] = static_cast<uint32_t>(
++                        ptx::atomic_add(workspace.get_expert_send_count_ptr(i), num_tokens_to_expert));
+             });
+             for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
+-                const auto dst_rank_idx = i / kNumExpertsPerRank;
+-                const auto dst_local_expert_idx = i % kNumExpertsPerRank;
+-                // The receiver waits for `kNumSMs` per rank in the upper half. It is a constant here: the grid sync
+-                // above, not this value, is what orders every SM's count before the read of the send count
+-                const uint64_t expert_status = (static_cast<uint64_t>(kNumSMs) << 32) | expert_send_status[j];
+-                *sym_buffer.map(
+-                    workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
+-                    dst_rank_idx) = expert_send_status[j];
+-                if constexpr (kUseSimtPull) {
+-                    // NOTES: no return value, so the pushes of all experts are in flight together; the release of the
+-                    // NVLink barrier below orders them before the peers pull
+-                    ptx::red_add_sys(
+-                        sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+-                        expert_status);
+-                } else {
+-                    ptx::atomic_add_sys(
+-                        sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+-                        expert_status);
+-                }
++                shared_storage.expert_token_count[i] = expert_send_status[j];
+             });
+-        }
+-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+ 
+-        // Barrier before pulling
+-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+-                             kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
+-            workspace, sym_buffer, sm_idx, thread_idx,
+-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+-            /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
+-            /* After the NVLink barrier, every SM has seen it */ true,
+-            &nvl_barrier_counter
+-        );
+-        if (thread_idx == 0)
+-            stamp(4);
++            // Write source indices (~2 us with 512 tokens)
++            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
++                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
++                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
++                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
++                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
++                *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
++            });
+ 
+-        // Ensure the epilogue barrier cannot run with the pull barrier
+-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++            // Grid sync
++            if (thread_idx == 0)
++                stamp(2);
++            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
++                workspace, sm_idx, thread_idx,
++                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }
++            );
++            if (thread_idx == 0)
++                stamp(3);
++
++            // Write expert count
++            if (sm_idx == 0) {
++                // Push this launch's grid index to every peer for tagging combine readiness; +1 differs from a zeroed workspace
++                DG_STATIC_ASSERT(kNumRanks <= kNumDispatchThreads, "Insufficient threads for the grid index push");
++                if (thread_idx < kNumRanks) {
++                    // Graph replays reuse grid IDs. Clear local readiness before the
++                    // dispatch NVLink barrier permits this launch's peer notifications.
++                    *workspace.get_combine_ready_grid_idx_ptr(thread_idx) = 0;
++                    if constexpr (kBroadcastY)
++                        *workspace.get_output_ready_grid_idx_ptr(thread_idx) = 0;
++                    *sym_buffer.map(workspace.get_peer_grid_idx_ptr(sym_buffer.rank_idx), thread_idx) = ptx::get_grid_idx() + 1;
++                }
++                __syncwarp();
++
++                for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
++                    expert_send_status[j] = static_cast<uint32_t>(*workspace.get_expert_send_count_ptr(i));
++                });
++                for_each_thread_expert([&](const uint32_t& j, const uint32_t& i) {
++                    const auto dst_rank_idx = i / kNumExpertsPerRank;
++                    const auto dst_local_expert_idx = i % kNumExpertsPerRank;
++                    // The receiver waits for `kNumSMs` per rank in the upper half. It is a constant here: the grid sync
++                    // above, not this value, is what orders every SM's count before the read of the send count
++                    const uint64_t expert_status = (static_cast<uint64_t>(kNumSMs) << 32) | expert_send_status[j];
++                    *sym_buffer.map(
++                        workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
++                        dst_rank_idx) = expert_send_status[j];
++                    if constexpr (kUseSimtPull) {
++                        // NOTES: no return value, so the pushes of all experts are in flight together; the release of the
++                        // NVLink barrier below orders them before the peers pull
++                        ptx::red_add_sys(
++                            sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
++                            expert_status);
++                    } else {
++                        ptx::atomic_add_sys(
++                            sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
++                            expert_status);
++                    }
++                });
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++
++            // Barrier before pulling
++            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
++                                 kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
++                workspace, sym_buffer, sm_idx, thread_idx,
++                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
++                /* After the grid sync above, there is no more writes by other SMs (except 0) */ false,
++                /* After the NVLink barrier, every SM has seen it */ true,
++                &nvl_barrier_counter
++            );
++            if (thread_idx == 0)
++                stamp(4);
++
++            // Ensure the epilogue barrier cannot run with the pull barrier
++            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++        }
+ 
+         // Pull token data and SF from remote ranks into local L1 buffer
+         uint32_t pull_mbarrier_phase = 0;
+@@ -755,7 +948,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         uint32_t expert_pool_block_offset = 0;
+ 
+         // Wait token data arrival
+-        scheduler.fetch_expert_recv_count();
++        if constexpr (not kMailboxDispatch)
++            scheduler.fetch_expert_recv_count();
+ 
+         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
+@@ -866,8 +1060,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 }
+             }
+ 
+-            const auto src_base_ptr = sym_buffer.map(
+-                buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
++            // Mailbox dispatch: the source's row is already in this rank's mailbox
++            const auto src_base_ptr = kMailboxDispatch ?
++                static_cast<void*>(get_mailbox_slot(current_rank_in_expert_idx, src_token_idx)) :
++                sym_buffer.map(buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
+             const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(get_ring_token_idx(pool_token_idx)).get_base_ptr();
+             if constexpr (kUseSimtPull) {
+                 // SIMT pull: each lane loads its 16-byte slices of the token into registers, then stores them, with no
+@@ -878,9 +1074,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 constexpr uint32_t kNumSFUint32 = kHidden / kSFChunkK;
+                 constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumSFUint32, 32u);
+                 DG_STATIC_ASSERT(kNumSFUint32 > 0 and kHidden % kSFChunkK == 0, "Invalid SF");
+-                const auto remote_sf_ptr = sym_buffer.map(
+-                    buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
+-                    current_rank_in_expert_idx);
++                const auto remote_sf_ptr = kMailboxDispatch ?
++                    reinterpret_cast<uint32_t*>(get_mailbox_slot(current_rank_in_expert_idx, src_token_idx) + kMailboxSFOffset) :
++                    sym_buffer.map(buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
++                                   current_rank_in_expert_idx);
+                 uint4 pulled[kNumPullUint4PerLane];
+                 #pragma unroll
+                 for (uint32_t j = 0; j < kNumPullUint4PerLane; ++ j)
+@@ -891,9 +1088,11 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                     const uint32_t j = i * 32 + lane_idx;
+                     pulled_sf[i] = j < kNumSFUint32 ? remote_sf_ptr[j] : 0;
+                 }
+-                const auto weight = *sym_buffer.map(
+-                    buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
+-                    current_rank_in_expert_idx);
++                const auto weight = kMailboxDispatch ?
++                    reinterpret_cast<const float*>(get_mailbox_slot(current_rank_in_expert_idx, src_token_idx) +
++                                                   kMailboxWeightsOffset)[src_topk_idx] :
++                    *sym_buffer.map(buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
++                                    current_rank_in_expert_idx);
+ 
+                 // Store SF and the token locally
+                 const auto local_sf_ptr = buffer.l1_sf_buffer.get_base_ptr<uint32_t>();
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index d2d9648..e1753b8 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -23,7 +23,10 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #   concurrent_combine: 8 combine chunks per token, every top-k slot of a chunk loaded at once (bitwise the same output)
+ #   last_arriver: no grid syncs before the combine-ready / output-ready signals; the last arriving SM signals the peers
+ #   early_pdl_trigger: the dependent launch is triggered when the combine starts (successors must `griddepcontrol.wait`)
+-SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4}
++#   mailbox_dispatch: at most 16 tokens per rank; each rank pushes its tokens into the destinations' mailboxes and the
++#     routes are turned into lists locally (no count barrier, no remote pull). A different cross-rank protocol: every
++#     rank must launch with the same number of tokens. Dropped where unsupported (see `is_mega_moe_mailbox_supported`)
++SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+ # `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
+ MEGA_MOE_PHASE_TIMER_SLOTS = (
+-- 
+2.34.1
+
+
+From acf3df9a9a0321767171ac3a87f13def0e3810b1 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sat, 5 Dec 2026 09:04:35 -0500
+Subject: [PATCH 5/8] 0003 mailbox dispatch v2: one pusher warp per (token,
+ destination) pair, builders on warp 1, single poller per SM
+
+A VR smoke (R 64) timed the v1 push at 8.3 us (one warp storing a token
+to up to 8 ranks, then 8 releases): slower than the protocol it replaces. Spread the push over
+num_tokens x ranks SMs (warp 0 of SM p fills slot (p / ranks, p % ranks) and releases it), so
+each warp stores at most one 8.5 KB slot. The post-norm partial [t][k] is zeroed by the pair
+of the rank holding expert k (unrouted slots by every pair); readiness word d is cleared by
+pair (0, d). Builders move to dispatch warp 1 of SM s. In the count fetch only warp 0 of each
+SM polls the sums; the other dispatch warps read them after a named barrier. Needs
+num_sms >= 16 x ranks (host drops the bit otherwise). Flags-0 PTX unchanged.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |   2 +-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 105 +++++++++---------
+ 2 files changed, 56 insertions(+), 51 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 25450a2..4973cdb 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -343,7 +343,7 @@ static bool is_mega_moe_mailbox_supported(const int& num_ranks, const int& num_e
+                                           const MegaMoEConfig& config) {
+     if (num_tokens > kMegaMoEMailboxSlots or not config.use_simt_pull or use_x_scales or num_shared_experts > 0)
+         return false;
+-    if (num_ranks > 32 or num_topk > 32 or num_sms < kMegaMoEMailboxSlots + num_ranks)
++    if (num_ranks > 32 or num_topk > 32 or num_sms < kMegaMoEMailboxSlots * num_ranks)
+         return false;
+     // Mirrors the kernel's `kMailbox*` constants (FP8 activations: one byte per element, SF words per 128 elements)
+     const auto align_up = [](const uint64_t& x, const uint64_t& a) { return (x + a - 1) / a * a; };
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 389840b..ebb2dd4 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -669,17 +669,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             // meta word `(tag << 32) | source num_tokens` published last with a system-scope release
+             DG_STATIC_ASSERT(kUseSimtPull and not kUseXScales and not kHasShared, "Mailbox dispatch needs the SIMT pull");
+             DG_STATIC_ASSERT(kNumRanks <= 32 and kNumTopk <= 32, "Mailbox dispatch publishes from one warp");
+-            DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots + kNumRanks, "Not enough SMs for the mailbox pushers and builders");
+-            DG_DEVICE_ASSERT(num_tokens <= kMailboxSlots);
++                        DG_DEVICE_ASSERT(num_tokens <= kMailboxSlots);
+ 
+             // The launch epoch: every rank advances the barrier counter identically, and SM 0 advances it only in the
+             // end-of-kernel barrier, after a grid sync that every SM reaches after this read
+             uint32_t tag = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u;
+             tag = (tag == 0u or tag == 0xffffffffu) ? 1u : tag;
+ 
+-            // Push: dispatch warp 0 of SM `t` owns token `t` (SM 0 also publishes an empty slot 0 without tokens)
+-            if (warp_idx == 0 and sm_idx < cute::max(num_tokens, 1u)) {
+-                const uint32_t token_idx = sm_idx;
++            // Push: dispatch warp 0 of SM `p` owns the pair (token `p / kNumRanks`, destination `p % kNumRanks`) and
++            // fills that one slot (one release per slot, so no cross-warp ordering). Pairs of token 0 also run
++            // without tokens, so every destination sees slot 0 with the count
++            DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots * kNumRanks, "Not enough SMs for one mailbox pusher per pair");
++            if (warp_idx == 0 and sm_idx < cute::max(num_tokens, 1u) * kNumRanks) {
++                const uint32_t token_idx = sm_idx / kNumRanks, dst_rank_idx = sm_idx % kNumRanks;
+                 const bool has_token = token_idx < num_tokens;
+                 constexpr uint32_t kNumPushUint4PerLane = kNumMailboxDataBytes / (16 * 32);
+                 constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumMailboxSFUint32, 32u);
+@@ -689,8 +691,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 int expert_idx = -1;
+                 float topk_weight = 0.0f;
+                 if (has_token) {
++                    // All loads in flight together; the row is only stored where needed
+                     const auto token_ptr = buffer.input_token_buffer.get_data_buffer(token_idx).template get_base_ptr<uint4>();
+                     const auto sf_ptr = buffer.input_sf_buffer.get_data_buffer(token_idx).template get_base_ptr<uint32_t>();
++                    if (lane_idx < kNumTopk) {
++                        expert_idx = static_cast<int>(
++                            buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]);
++                        topk_weight = buffer.input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + lane_idx];
++                    }
+                     #pragma unroll
+                     for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
+                         pushed[j] = token_ptr[j * 32 + lane_idx];
+@@ -699,67 +707,59 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         const uint32_t j = i * 32 + lane_idx;
+                         pushed_sf[i] = j < kNumMailboxSFUint32 ? sf_ptr[j] : 0;
+                     }
+-                    if (lane_idx < kNumTopk) {
+-                        expert_idx = static_cast<int>(
+-                            buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token_idx * kNumTopk + lane_idx]);
+-                        topk_weight = buffer.input_topk_weights_buffer.get_base_ptr<float>()[token_idx * kNumTopk + lane_idx];
+-                    }
+                 }
+-                const uint32_t dst_rank_mask = __reduce_or_sync(0xffffffff,
+-                    expert_idx >= 0 ? (1u << (static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank)) : 0u);
++                const bool is_dst_expert = expert_idx >= 0 and
++                    static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank == dst_rank_idx;
++                const bool is_dst_needed = __any_sync(0xffffffff, is_dst_expert);
+ 
+-                // The only zeroing of this token's post-norm partials: every adder runs after a release below
++                // Post-norm partial `[token][k]` is only added by the rank holding expert `k`, after it acquired this
++                // pair's slot: zero it here, before the release. Unrouted slots are zeroed by every pair (same value)
+                 if constexpr (kFusedPostNormPartials) {
+-                    if (has_token and lane_idx < kNumTopk)
++                    if (has_token and lane_idx < kNumTopk and (is_dst_expert or expert_idx < 0))
+                         workspace.get_post_norm_sum_sq_ptr()[token_idx * kNumTopk + lane_idx] = 0.0f;
+                 }
+-                // Graph replays reuse grid IDs: clear local readiness before any peer can be notified, i.e. before
+-                // the releases below (each peer's GEMM needs every slot of this rank)
+-                if (token_idx == 0 and lane_idx < kNumRanks) {
+-                    *workspace.get_combine_ready_grid_idx_ptr(lane_idx) = 0;
++                // Graph replays reuse grid IDs: readiness word `d` of this rank is only written by rank `d`, after it
++                // acquired slot 0 from this rank, i.e. after the release of pair (0, d) below
++                if (token_idx == 0 and lane_idx == 0) {
++                    *workspace.get_combine_ready_grid_idx_ptr(dst_rank_idx) = 0;
+                     if constexpr (kBroadcastY)
+-                        *workspace.get_output_ready_grid_idx_ptr(lane_idx) = 0;
++                        *workspace.get_output_ready_grid_idx_ptr(dst_rank_idx) = 0;
+                 }
+ 
+-                const auto local_slot = get_mailbox_slot(sym_buffer.rank_idx, token_idx);
+-                const uint64_t own_grid_idx = ptx::get_grid_idx() + 1;
+-                #pragma unroll
+-                for (uint32_t dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx) {
+-                    const auto slot = sym_buffer.map(local_slot, dst_rank_idx);
+-                    if (has_token) {
+-                        if ((dst_rank_mask >> dst_rank_idx) & 1u) {
+-                            #pragma unroll
+-                            for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
+-                                reinterpret_cast<uint4*>(slot)[j * 32 + lane_idx] = pushed[j];
+-                            #pragma unroll
+-                            for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
+-                                const uint32_t j = i * 32 + lane_idx;
+-                                if (j < kNumMailboxSFUint32)
+-                                    reinterpret_cast<uint32_t*>(slot + kMailboxSFOffset)[j] = pushed_sf[i];
+-                            }
+-                        }
+-                        if (lane_idx < kNumTopk) {
+-                            reinterpret_cast<int*>(slot + kMailboxTopkOffset)[lane_idx] = expert_idx;
+-                            reinterpret_cast<float*>(slot + kMailboxWeightsOffset)[lane_idx] = topk_weight;
++                const auto slot = sym_buffer.map(get_mailbox_slot(sym_buffer.rank_idx, token_idx), dst_rank_idx);
++                if (has_token) {
++                    if (is_dst_needed) {
++                        #pragma unroll
++                        for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
++                            reinterpret_cast<uint4*>(slot)[j * 32 + lane_idx] = pushed[j];
++                        #pragma unroll
++                        for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
++                            const uint32_t j = i * 32 + lane_idx;
++                            if (j < kNumMailboxSFUint32)
++                                reinterpret_cast<uint32_t*>(slot + kMailboxSFOffset)[j] = pushed_sf[i];
+                         }
+                     }
+-                    if (lane_idx == 0)
+-                        *reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset) = own_grid_idx;
++                    if (lane_idx < kNumTopk) {
++                        reinterpret_cast<int*>(slot + kMailboxTopkOffset)[lane_idx] = expert_idx;
++                        reinterpret_cast<float*>(slot + kMailboxWeightsOffset)[lane_idx] = topk_weight;
++                    }
+                 }
+-                // The warp barrier orders every lane's stores before each publishing lane's release
++                if (lane_idx == 0)
++                    *reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset) = ptx::get_grid_idx() + 1;
++                // The warp barrier orders every lane's stores before lane 0's release
+                 __syncwarp();
+-                if (lane_idx < kNumRanks) {
+-                    ptx::st_rel_sys(reinterpret_cast<uint64_t*>(sym_buffer.map(local_slot, lane_idx) + kMailboxMetaOffset + 8),
++                if (lane_idx == 0)
++                    ptx::st_rel_sys(reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset + 8),
+                                     (static_cast<uint64_t>(tag) << 32) | num_tokens);
+-                }
+                 __syncwarp();
+             }
+             if (thread_idx == 0)
+                 stamp(2);
+ 
+-            // Build: dispatch warp 0 of SM `kMailboxSlots + s` turns source rank `s`'s slots into this rank's lists
+-            if (warp_idx == 0 and sm_idx >= kMailboxSlots and sm_idx < kMailboxSlots + kNumRanks) {
+-                const uint32_t src_rank_idx = sm_idx - kMailboxSlots;
++            // Build: dispatch warp 1 of SM `s` turns source rank `s`'s slots into this rank's lists
++            DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Mailbox builders use dispatch warp 1");
++            if (warp_idx == 1 and sm_idx < kNumRanks) {
++                const uint32_t src_rank_idx = sm_idx;
+                 uint64_t meta = 0;
+                 const auto meta_ptr = reinterpret_cast<const uint64_t*>(
+                     get_mailbox_slot(src_rank_idx, cute::min(lane_idx, kMailboxSlots - 1)) + kMailboxMetaOffset + 8);
+@@ -811,8 +811,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             if (thread_idx == 0)
+                 stamp(3);
+ 
+-            // Every source's lists are here once the sums are complete; the fence makes it an acquire
+-            scheduler.fetch_expert_recv_count();
++            // Every source's lists are here once the sums are complete; the fence makes it an acquire. One warp per SM
++            // polls (fewer pollers on the lines the builders release into), the others read the complete sums after
++            if (warp_idx == 0)
++                scheduler.fetch_expert_recv_count();
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++            if (warp_idx != 0)
++                scheduler.fetch_expert_recv_count();
+             ptx::fence_acq_rel_gpu();
+             if (thread_idx == 0)
+                 stamp(4);
+-- 
+2.34.1
+
+
+From 303590cb75dc311d0babac714e3e199cfd8487d7 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sat, 5 Dec 2026 09:14:45 -0500
+Subject: [PATCH 6/8] 0003 mailbox dispatch v3: routes as epoch-tagged words
+ (no fence), rows behind a per-slot release, tagged readiness
+
+A VR L0 run of v2: k19 - k3 = -2.1/-2.0/-1.7 us/layer at 1/8/16 rows/rank, and the
+push (row stores + st.release.sys) still takes 6.6-7.0 us before any destination can count. The
+expert counts gate the scheduler, and the weight stream starts from them.
+
+- Each (token, destination) warp first stores the routes as 8-byte words with the launch tag in
+  the upper half: (tag << 32) | (num_tokens << 27) | 3 x 9-bit (expert + 1), and for token 0 the
+  grid word (tag << 32) | (u32)(grid index + 1). Relaxed system-scope stores, no fence; the
+  builder polls the words and sees each whole (single-copy atomic).
+- Then, only where the destination holds an expert of the token: zero the partials of those
+  experts, store the row, SF and weights, and release the slot's row meta (tag).
+- The pull acquires the row meta of each slot it reads.
+- Readiness values in this mode are (tag << 32) | (u32)(grid index + 1): the builder stores the
+  source's grid word as peer_grid_idx, and the waiters (epilogue, last-arriver cleanup) compare
+  with their own. The epilogue reads the tag before its first dispatch/epilogue barrier. Stale
+  words never match, so nothing is cleared at kernel start (the clears had needed a release
+  before any peer could signal).
+- The host fit check mirrors the new slot layout (same 8576 B at hidden 8192, top-k 8) and
+  needs fewer than 511 experts.
+
+Flags-0 and flags-3 PTX unchanged vs 548c9f6.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  10 +-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 237 +++++++++++-------
+ 2 files changed, 152 insertions(+), 95 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 4973cdb..d327fb4 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -345,10 +345,14 @@ static bool is_mega_moe_mailbox_supported(const int& num_ranks, const int& num_e
+         return false;
+     if (num_ranks > 32 or num_topk > 32 or num_sms < kMegaMoEMailboxSlots * num_ranks)
+         return false;
+-    // Mirrors the kernel's `kMailbox*` constants (FP8 activations: one byte per element, SF words per 128 elements)
++    // Mirrors the kernel's `kMailbox*` constants (FP8 activations: one byte per element, SF words per 128 elements;
++    // 3 experts of 9 bits per route word, plus one grid word, then the row meta)
++    if (num_experts_per_rank * num_ranks >= 511)
++        return false;
+     const auto align_up = [](const uint64_t& x, const uint64_t& a) { return (x + a - 1) / a * a; };
+-    const uint64_t meta_offset = align_up(static_cast<uint64_t>(hidden) + hidden / 128 * 4 + num_topk * 8, 16);
+-    const uint64_t slot_bytes = align_up(meta_offset + 16, 128);
++    const uint64_t route_offset = align_up(static_cast<uint64_t>(hidden) + hidden / 128 * 4 + num_topk * 4, 16);
++    const uint64_t meta_offset = route_offset + ((num_topk + 2) / 3 + 1) * 8;
++    const uint64_t slot_bytes = align_up(meta_offset + 8, 128);
+     const uint64_t pool_offset = static_cast<uint64_t>(num_ranks) * kMegaMoEMailboxSlots *
+                                  std::min(num_topk, num_experts_per_rank) +
+                                  static_cast<uint64_t>(num_experts_per_rank) * config.block_m;
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index ebb2dd4..129bb65 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -237,12 +237,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     //    successors that call `griddepcontrol.wait` before touching anything this kernel reads or writes
+     //  - bit 3 `kPhaseTimers` (debug): per SM, 16 `%globaltimer` and 16 `clock64` stamps at the phase boundaries
+     //    into `cumulative_local_expert_recv_stats` (an int32 tensor of at least `kNumSMs * 64`; stats are not kept)
+-    //  - bit 4 `kMailboxDispatch` (at most `kMailboxSlots` tokens per rank): each rank pushes its tokens (row, SF,
+-    //    top-k ids and weights) into every destination rank's mailbox at kernel start and publishes one tagged
+-    //    word per (token, destination) with a system-scope release. A builder warp per source rank turns the
+-    //    routes into this rank's per-expert lists and counts locally, and the pull reads the rows from the local
+-    //    mailbox. No count atomics, no grid sync 1, no count push and no NVLink barrier before the pull, and no
+-    //    remote read round trip. Every rank must launch with the same `num_tokens` (a different cross-rank protocol)
++    //  - bit 4 `kMailboxDispatch` (at most `kMailboxSlots` tokens per rank): at kernel start one warp per (token,
++    //    destination) writes the token's routes into the destination's mailbox as epoch-tagged 8-byte words (no
++    //    fence), then, where the destination holds one of its experts, the row, SF and weights, published by a
++    //    system-scope release of the slot's row meta. A builder warp per source rank turns the route words into this
++    //    rank's per-expert lists and counts locally, and the pull reads each row from the local mailbox once its row
++    //    meta is tagged. No count atomics, no grid sync 1, no count push and no NVLink barrier before the pull, and no
++    //    remote read round trip. Readiness words carry the epoch, so none is cleared at kernel start. Every rank must
++    //    launch with the same `num_tokens` (a different cross-rank protocol)
+     constexpr bool kSmallMCombine = (kSmallMFlags & 1u) != 0;
+     constexpr bool kSmallMLastArriver = (kSmallMFlags & 2u) != 0;
+     constexpr bool kEarlyPDLTrigger = (kSmallMFlags & 4u) != 0;
+@@ -616,11 +618,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr uint32_t kNumMailboxDataBytes = kHidden * kNumElemBits / 8;
+     constexpr uint32_t kNumMailboxSFUint32 = kHidden / kSFChunkK;
+     constexpr uint32_t kMailboxSFOffset = kNumMailboxDataBytes;
+-    constexpr uint32_t kMailboxTopkOffset = kMailboxSFOffset + kNumMailboxSFUint32 * 4;
+-    constexpr uint32_t kMailboxWeightsOffset = kMailboxTopkOffset + kNumTopk * 4;
+-    // Meta: grid index + 1 (u64) at +0, then the released `(tag << 32) | num_tokens` (u64) at +8
+-    constexpr uint32_t kMailboxMetaOffset = math::constexpr_align(kMailboxWeightsOffset + kNumTopk * 4, 16u);
+-    constexpr uint32_t kMailboxSlotBytes = math::constexpr_align(kMailboxMetaOffset + 16, 128u);
++    constexpr uint32_t kMailboxWeightsOffset = kMailboxSFOffset + kNumMailboxSFUint32 * 4;
++    // Route words: each 8-byte word carries the launch tag in its upper half, so a reader that sees the tag sees the
++    // whole word (single-copy atomic) and needs no fence: `(tag << 32) | (num_tokens << 27) | 3 x 9-bit (expert + 1)`,
++    // `kNumMailboxRouteWords` per slot, then the grid word `(tag << 32) | (u32) (grid index + 1)`, which is also the
++    // value the destination writes into this rank's readiness words. The row meta (released `tag`) follows
++    constexpr uint32_t kNumMailboxRouteWords = math::constexpr_ceil_div(kNumTopk, 3u);
++    constexpr uint32_t kMailboxRouteOffset = math::constexpr_align(kMailboxWeightsOffset + kNumTopk * 4, 16u);
++    constexpr uint32_t kMailboxMetaOffset = kMailboxRouteOffset + (kNumMailboxRouteWords + 1) * 8;
++    constexpr uint32_t kMailboxSlotBytes = math::constexpr_align(kMailboxMetaOffset + 8, 128u);
+     constexpr uint32_t kMailboxPoolOffset =
+         kNumRanks * kMailboxSlots * math::constexpr_min(kNumTopk, kNumExpertsPerRank) + kNumExpertsPerRank * BLOCK_M;
+     DG_STATIC_ASSERT(not kMailboxDispatch or
+@@ -636,6 +642,18 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                static_cast<uint64_t>(src_rank_idx * kMailboxSlots + token_idx) * kMailboxSlotBytes;
+     };
+ 
++    // Mailbox dispatch launch epoch: every rank advances the barrier counter identically, and SM 0 advances it only in
++    // the end-of-kernel barrier, after a grid sync that every SM's dispatch warps reach after their dispatch/epilogue
++    // barrier, which every warp of the SM passes after this read
++    const auto read_mailbox_tag = [&]() {
++        const uint32_t tag = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u;
++        return (tag == 0u or tag == 0xffffffffu) ? 1u : tag;
++    };
++    // Readiness value of a mailbox launch: tagged with the epoch, so a stale word never matches and none is cleared
++    const auto mailbox_ready_value = [](const uint32_t& tag, const uint64_t& grid_idx_plus_1) {
++        return (static_cast<uint64_t>(tag) << 32) | static_cast<uint32_t>(grid_idx_plus_1);
++    };
++
+     // Different warp roles
+     if (warp_idx < kNumDispatchWarps) {
+         // Adjust registers
+@@ -663,22 +681,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             }
+         };
+ 
++        uint32_t mailbox_tag = 0;
+         if constexpr (kMailboxDispatch) {
+             // Mailbox dispatch (small-M bit 4). Slot `[src rank][token]` of every rank's mailbox holds the source
+-            // token's FP8 row, its SF words, its top-k ids (int32) and weights, the source's grid index + 1, and a
+-            // meta word `(tag << 32) | source num_tokens` published last with a system-scope release
++            // token's FP8 row, SF words and top-k weights (published by a system-scope release of the row meta), and
++            // its routes and grid index as tagged words (no fence: the builder reads them as they land)
+             DG_STATIC_ASSERT(kUseSimtPull and not kUseXScales and not kHasShared, "Mailbox dispatch needs the SIMT pull");
+             DG_STATIC_ASSERT(kNumRanks <= 32 and kNumTopk <= 32, "Mailbox dispatch publishes from one warp");
+-                        DG_DEVICE_ASSERT(num_tokens <= kMailboxSlots);
+-
+-            // The launch epoch: every rank advances the barrier counter identically, and SM 0 advances it only in the
+-            // end-of-kernel barrier, after a grid sync that every SM reaches after this read
+-            uint32_t tag = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u;
+-            tag = (tag == 0u or tag == 0xffffffffu) ? 1u : tag;
+-
+-            // Push: dispatch warp 0 of SM `p` owns the pair (token `p / kNumRanks`, destination `p % kNumRanks`) and
+-            // fills that one slot (one release per slot, so no cross-warp ordering). Pairs of token 0 also run
+-            // without tokens, so every destination sees slot 0 with the count
++            DG_STATIC_ASSERT(kNumExperts < 511, "Route words hold 9-bit expert indices");
++            DG_STATIC_ASSERT(kMailboxSlots < 32, "Route words hold a 5-bit token count");
++            DG_STATIC_ASSERT(kNumMailboxRouteWords + 1 <= 32, "Route words are stored from one warp");
++            DG_DEVICE_ASSERT(num_tokens <= kMailboxSlots);
++            mailbox_tag = read_mailbox_tag();
++            const uint32_t tag = mailbox_tag;
++
++            // Push: dispatch warp 0 of SM `p` owns the pair (token `p / kNumRanks`, destination `p % kNumRanks`). Pairs
++            // of token 0 also run without tokens, so every destination sees slot 0 with the count
+             DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots * kNumRanks, "Not enough SMs for one mailbox pusher per pair");
+             if (warp_idx == 0 and sm_idx < cute::max(num_tokens, 1u) * kNumRanks) {
+                 const uint32_t token_idx = sm_idx / kNumRanks, dst_rank_idx = sm_idx % kNumRanks;
+@@ -708,96 +726,116 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         pushed_sf[i] = j < kNumMailboxSFUint32 ? sf_ptr[j] : 0;
+                     }
+                 }
+-                const bool is_dst_expert = expert_idx >= 0 and
+-                    static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank == dst_rank_idx;
+-                const bool is_dst_needed = __any_sync(0xffffffff, is_dst_expert);
++                const auto slot = sym_buffer.map(get_mailbox_slot(sym_buffer.rank_idx, token_idx), dst_rank_idx);
+ 
+-                // Post-norm partial `[token][k]` is only added by the rank holding expert `k`, after it acquired this
+-                // pair's slot: zero it here, before the release. Unrouted slots are zeroed by every pair (same value)
+-                if constexpr (kFusedPostNormPartials) {
+-                    if (has_token and lane_idx < kNumTopk and (is_dst_expert or expert_idx < 0))
+-                        workspace.get_post_norm_sum_sq_ptr()[token_idx * kNumTopk + lane_idx] = 0.0f;
+-                }
+-                // Graph replays reuse grid IDs: readiness word `d` of this rank is only written by rank `d`, after it
+-                // acquired slot 0 from this rank, i.e. after the release of pair (0, d) below
+-                if (token_idx == 0 and lane_idx == 0) {
+-                    *workspace.get_combine_ready_grid_idx_ptr(dst_rank_idx) = 0;
+-                    if constexpr (kBroadcastY)
+-                        *workspace.get_output_ready_grid_idx_ptr(dst_rank_idx) = 0;
++                // Routes first, as tagged words with no fence: they gate the destination's expert counts
++                uint64_t route_word = static_cast<uint64_t>(tag) << 32;
++                if (lane_idx < kNumMailboxRouteWords)
++                    route_word |= static_cast<uint64_t>(num_tokens) << 27;
++                #pragma unroll
++                for (uint32_t i = 0; i < 3; ++ i) {
++                    const uint32_t src_lane = cute::min(lane_idx * 3 + i, 31u);
++                    const int e = __shfl_sync(0xffffffff, expert_idx, src_lane);
++                    if (lane_idx < kNumMailboxRouteWords and lane_idx * 3 + i < kNumTopk)
++                        route_word |= static_cast<uint64_t>(e + 1) << (9 * i);
+                 }
++                if (lane_idx == kNumMailboxRouteWords)
++                    route_word = mailbox_ready_value(tag, ptx::get_grid_idx() + 1);
++                if (lane_idx < kNumMailboxRouteWords or (lane_idx == kNumMailboxRouteWords and token_idx == 0))
++                    ptx::st_relaxed_sys(reinterpret_cast<uint64_t*>(slot + kMailboxRouteOffset) + lane_idx, route_word);
+ 
+-                const auto slot = sym_buffer.map(get_mailbox_slot(sym_buffer.rank_idx, token_idx), dst_rank_idx);
+-                if (has_token) {
+-                    if (is_dst_needed) {
+-                        #pragma unroll
+-                        for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
+-                            reinterpret_cast<uint4*>(slot)[j * 32 + lane_idx] = pushed[j];
+-                        #pragma unroll
+-                        for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
+-                            const uint32_t j = i * 32 + lane_idx;
+-                            if (j < kNumMailboxSFUint32)
+-                                reinterpret_cast<uint32_t*>(slot + kMailboxSFOffset)[j] = pushed_sf[i];
+-                        }
++                // Then the row, SF and weights, published by the row meta's release, where the destination holds an
++                // expert of the token
++                const bool is_dst_expert = expert_idx >= 0 and
++                    static_cast<uint32_t>(expert_idx) / kNumExpertsPerRank == dst_rank_idx;
++                if (__any_sync(0xffffffff, is_dst_expert)) {
++                    // Post-norm partial `[token][k]` is only added by the rank holding expert `k`, after it acquired this
++                    // pair's row meta: zero it here, before the release (unrouted slots are never read)
++                    if constexpr (kFusedPostNormPartials) {
++                        if (is_dst_expert)
++                            workspace.get_post_norm_sum_sq_ptr()[token_idx * kNumTopk + lane_idx] = 0.0f;
+                     }
+-                    if (lane_idx < kNumTopk) {
+-                        reinterpret_cast<int*>(slot + kMailboxTopkOffset)[lane_idx] = expert_idx;
+-                        reinterpret_cast<float*>(slot + kMailboxWeightsOffset)[lane_idx] = topk_weight;
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kNumPushUint4PerLane; ++ j)
++                        reinterpret_cast<uint4*>(slot)[j * 32 + lane_idx] = pushed[j];
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumSFUint32PerLane; ++ i) {
++                        const uint32_t j = i * 32 + lane_idx;
++                        if (j < kNumMailboxSFUint32)
++                            reinterpret_cast<uint32_t*>(slot + kMailboxSFOffset)[j] = pushed_sf[i];
+                     }
++                    if (lane_idx < kNumTopk)
++                        reinterpret_cast<float*>(slot + kMailboxWeightsOffset)[lane_idx] = topk_weight;
++                    // The warp barrier orders every lane's stores before lane 0's release
++                    __syncwarp();
++                    if (lane_idx == 0)
++                        ptx::st_rel_sys(reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset), static_cast<uint64_t>(tag));
+                 }
+-                if (lane_idx == 0)
+-                    *reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset) = ptx::get_grid_idx() + 1;
+-                // The warp barrier orders every lane's stores before lane 0's release
+-                __syncwarp();
+-                if (lane_idx == 0)
+-                    ptx::st_rel_sys(reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset + 8),
+-                                    (static_cast<uint64_t>(tag) << 32) | num_tokens);
+                 __syncwarp();
+             }
+             if (thread_idx == 0)
+                 stamp(2);
+ 
+-            // Build: dispatch warp 1 of SM `s` turns source rank `s`'s slots into this rank's lists
++            // Build: dispatch warp 1 of SM `s` turns source rank `s`'s route words into this rank's lists. Lane `l` reads
++            // words `l` and `l + 32` of the `kMailboxSlots x kNumMailboxRouteWords` route words, then slot 0's grid word
+             DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Mailbox builders use dispatch warp 1");
++            constexpr uint32_t kNumBuilderWords = kMailboxSlots * kNumMailboxRouteWords + 1;
++            constexpr uint32_t kNumBuilderWordsPerLane = math::constexpr_ceil_div(kNumBuilderWords, 32u);
+             if (warp_idx == 1 and sm_idx < kNumRanks) {
+                 const uint32_t src_rank_idx = sm_idx;
+-                uint64_t meta = 0;
+-                const auto meta_ptr = reinterpret_cast<const uint64_t*>(
+-                    get_mailbox_slot(src_rank_idx, cute::min(lane_idx, kMailboxSlots - 1)) + kMailboxMetaOffset + 8);
++                const auto word_ptr = [&](const uint32_t& w) {
++                    return w < kMailboxSlots * kNumMailboxRouteWords ?
++                        reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, w / kNumMailboxRouteWords) +
++                                                          kMailboxRouteOffset) + w % kNumMailboxRouteWords :
++                        reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, 0) + kMailboxRouteOffset) +
++                                                          kNumMailboxRouteWords;
++                };
++                uint64_t words[kNumBuilderWordsPerLane];
++                uint32_t num_src_tokens = 0;
+                 comm::wait_until([&]() {
+-                    meta = lane_idx < kMailboxSlots ? ptx::ld_acq_sys(meta_ptr) : 0;
+-                    const bool is_tagged = static_cast<uint32_t>(meta >> 32) == tag;
+-                    const bool is_slot0_tagged = __shfl_sync(0xffffffff, is_tagged, 0);
+-                    const uint32_t num_src_tokens = __shfl_sync(0xffffffff, static_cast<uint32_t>(meta), 0);
+-                    return __all_sync(0xffffffff, is_slot0_tagged and (lane_idx >= num_src_tokens or is_tagged));
+-                }, [&]() { printf("DeepGEMM mailbox wait timeout: rank=%u, src=%u, lane=%u, meta=%llx, tag=%u\n",
+-                                  sym_buffer.rank_idx, src_rank_idx, lane_idx, static_cast<unsigned long long>(meta), tag); });
+-                // Orders every lane's acquire before the other lanes' reads
+-                __syncwarp();
+-                const uint32_t num_src_tokens = __shfl_sync(0xffffffff, static_cast<uint32_t>(meta), 0);
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumBuilderWordsPerLane; ++ i) {
++                        const uint32_t w = i * 32 + lane_idx;
++                        words[i] = w < kNumBuilderWords ? ptx::ld_volatile(word_ptr(w)) : 0;
++                    }
++                    const bool is_slot0_tagged = __shfl_sync(0xffffffff, static_cast<uint32_t>(words[0] >> 32), 0) == tag;
++                    num_src_tokens = (__shfl_sync(0xffffffff, static_cast<uint32_t>(words[0]), 0) >> 27) & 31u;
++                    bool ok = is_slot0_tagged;
++                    #pragma unroll
++                    for (uint32_t i = 0; i < kNumBuilderWordsPerLane; ++ i) {
++                        const uint32_t w = i * 32 + lane_idx;
++                        const bool is_needed = w < kMailboxSlots * kNumMailboxRouteWords ?
++                            w / kNumMailboxRouteWords < num_src_tokens : w < kNumBuilderWords;
++                        ok &= (not is_needed) or static_cast<uint32_t>(words[i] >> 32) == tag;
++                    }
++                    return __all_sync(0xffffffff, ok);
++                }, [&]() { printf("DeepGEMM mailbox wait timeout: rank=%u, src=%u, lane=%u, word=%llx, tag=%u\n",
++                                  sym_buffer.rank_idx, src_rank_idx, lane_idx, static_cast<unsigned long long>(words[0]), tag); });
+ 
+                 // Per-expert positions (shared counters zeroed at kernel start; unused otherwise in this mode). The order
+                 // of rows within an expert does not change any output bit
+                 const auto expert_counts = shared_storage.expert_token_count;
+-                constexpr uint32_t kNumEntriesPerLane = math::constexpr_ceil_div(kMailboxSlots * kNumTopk, 32u);
+                 #pragma unroll
+-                for (uint32_t i = 0; i < kNumEntriesPerLane; ++ i) {
+-                    const uint32_t entry_idx = i * 32 + lane_idx;
+-                    if (entry_idx < num_src_tokens * kNumTopk) {
+-                        const uint32_t slot_token_idx = entry_idx / kNumTopk, slot_topk_idx = entry_idx % kNumTopk;
+-                        const int expert_idx = reinterpret_cast<const int*>(
+-                            get_mailbox_slot(src_rank_idx, slot_token_idx) + kMailboxTopkOffset)[slot_topk_idx];
+-                        const uint32_t local_expert_idx = static_cast<uint32_t>(expert_idx) - sym_buffer.rank_idx * kNumExpertsPerRank;
+-                        if (expert_idx >= 0 and local_expert_idx < kNumExpertsPerRank) {
+-                            const auto pos = atomicAdd_block(expert_counts + local_expert_idx, 1u);
+-                            *workspace.get_src_token_topk_idx_ptr(local_expert_idx, src_rank_idx, pos) = entry_idx;
++                for (uint32_t i = 0; i < kNumBuilderWordsPerLane; ++ i) {
++                    const uint32_t w = i * 32 + lane_idx;
++                    const uint32_t slot_token_idx = w / kNumMailboxRouteWords, word_in_slot = w % kNumMailboxRouteWords;
++                    if (w < kMailboxSlots * kNumMailboxRouteWords and slot_token_idx < num_src_tokens) {
++                        #pragma unroll
++                        for (uint32_t j = 0; j < 3; ++ j) {
++                            const uint32_t slot_topk_idx = word_in_slot * 3 + j;
++                            const int expert_idx = static_cast<int>((words[i] >> (9 * j)) & 511u) - 1;
++                            const uint32_t local_expert_idx = static_cast<uint32_t>(expert_idx) - sym_buffer.rank_idx * kNumExpertsPerRank;
++                            if (slot_topk_idx < kNumTopk and expert_idx >= 0 and local_expert_idx < kNumExpertsPerRank) {
++                                const auto pos = atomicAdd_block(expert_counts + local_expert_idx, 1u);
++                                *workspace.get_src_token_topk_idx_ptr(local_expert_idx, src_rank_idx, pos) =
++                                    slot_token_idx * kNumTopk + slot_topk_idx;
++                            }
+                         }
+                     }
++                    if (w == kNumBuilderWords - 1)
++                        *workspace.get_peer_grid_idx_ptr(src_rank_idx) = words[i];
+                 }
+                 __syncwarp();
+-                if (lane_idx == 0) {
+-                    *workspace.get_peer_grid_idx_ptr(src_rank_idx) =
+-                        *reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, 0) + kMailboxMetaOffset);
+-                }
+                 for (uint32_t i = lane_idx; i < kNumExpertsPerRank; i += 32)
+                     *workspace.get_expert_recv_count_ptr(src_rank_idx, i) = expert_counts[i];
+                 // Every lane's list and count stores before each lane's release; the sum keeps the count push's form
+@@ -1065,7 +1103,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 }
+             }
+ 
+-            // Mailbox dispatch: the source's row is already in this rank's mailbox
++            // Mailbox dispatch: the source's row is in this rank's mailbox once its row meta carries this launch's tag
++            if constexpr (kMailboxDispatch) {
++                const auto meta_ptr = reinterpret_cast<const uint64_t*>(
++                    get_mailbox_slot(current_rank_in_expert_idx, src_token_idx) + kMailboxMetaOffset);
++                comm::wait_until([&]() { return ptx::ld_acq_sys(meta_ptr) == static_cast<uint64_t>(mailbox_tag); },
++                                 [&]() { printf("DeepGEMM mailbox row timeout: rank=%u, src=%u, token=%u, tag=%u\n",
++                                                sym_buffer.rank_idx, current_rank_in_expert_idx, src_token_idx, mailbox_tag); });
++            }
+             const auto src_base_ptr = kMailboxDispatch ?
+                 static_cast<void*>(get_mailbox_slot(current_rank_in_expert_idx, src_token_idx)) :
+                 sym_buffer.map(buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
+@@ -1257,7 +1302,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             // wait until every local SM's GEMM epilogue is done, i.e. until the last arriving SM has released this
+             // rank's own combine readiness (cleared by SM 0 before the dispatch NVLink barrier of this launch)
+             if (thread_idx == 0) {
+-                const auto own_grid_idx = ptx::get_grid_idx() + 1;
++                const auto own_grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, ptx::get_grid_idx() + 1) :
++                                                             ptx::get_grid_idx() + 1;
+                 const auto ready_ptr = workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx);
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(ready_ptr) == own_grid_idx; },
+                                  [&]() { printf("DeepGEMM small-M cleanup wait timeout: rank=%u, sm=%u\n", sym_buffer.rank_idx, sm_idx); });
+@@ -1793,6 +1839,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         DG_STATIC_ASSERT(STORE_BLOCK_M_L1 % ATOM_M == 0 and STORE_BLOCK_M_L2 % ATOM_M == 0, "Invalid store block M");
+         DG_STATIC_ASSERT(BLOCK_N == 128, "Invalid block N");
+ 
++        // Mailbox dispatch: this launch's readiness values carry the epoch, read here, before the barrier below (SM 0
++        // advances the counter only after every SM's dispatch warps passed their side of it)
++        uint32_t mailbox_tag = 0;
++        if constexpr (kMailboxDispatch)
++            mailbox_tag = read_mailbox_tag();
++
+         // Ensure the epilogue barrier cannot run with the pull barrier
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+ 
+@@ -2644,7 +2696,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 cudaTriggerProgrammaticLaunchCompletion();
+         }
+ 
+-        const auto grid_idx = ptx::get_grid_idx() + 1;
++        const auto grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, ptx::get_grid_idx() + 1) :
++                                                 ptx::get_grid_idx() + 1;
+         if constexpr (kSmallMCombine) {
+             // Small-M combine: `kSmallMCombineChunks` chunks per token, so a few tokens per rank still spread over many
+             // warps, and each warp loads every slot of its chunk at once into its own stages (one per slot, then a
+-- 
+2.34.1
+
+
+From 172cdfdcfc00ad3e6f6724156b182d526f151d05 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sat, 5 Dec 2026 09:20:40 -0500
+Subject: [PATCH 7/8] 0003 mailbox dispatch v4: pushers and builders on the
+ highest SMs
+
+A VR L0 run of v3: k19 - k3 = -3.36/-2.85/-3.79 us/layer at 1/8/16 rows/rank
+(weighted -3.05). The pushers (SMs 0..127) hold their SM's dispatch warps in the row release for
+~7 us, and the pull hands its first (token, expert) rows to the lowest SMs' warps, so the pull
+ended at ~10 us. Pair p now runs on SM kNumSMs - 1 - p and builder s on warp 1 of
+SM kNumSMs - 1 - s. Flags-0 PTX unchanged.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh  | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 129bb65..c045370 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -695,11 +695,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             mailbox_tag = read_mailbox_tag();
+             const uint32_t tag = mailbox_tag;
+ 
+-            // Push: dispatch warp 0 of SM `p` owns the pair (token `p / kNumRanks`, destination `p % kNumRanks`). Pairs
+-            // of token 0 also run without tokens, so every destination sees slot 0 with the count
++            // Push: dispatch warp 0 of SM `kNumSMs - 1 - p` owns the pair `p` (token `p / kNumRanks`, destination
++            // `p % kNumRanks`): the highest SMs, as the pull hands its first rows to the lowest ones and a pusher's
++            // release holds its SM's dispatch warps. Pairs of token 0 also run without tokens, so every destination
++            // sees slot 0 with the count
+             DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots * kNumRanks, "Not enough SMs for one mailbox pusher per pair");
+-            if (warp_idx == 0 and sm_idx < cute::max(num_tokens, 1u) * kNumRanks) {
+-                const uint32_t token_idx = sm_idx / kNumRanks, dst_rank_idx = sm_idx % kNumRanks;
++            const uint32_t mailbox_pair_idx = kNumSMs - 1 - sm_idx;
++            if (warp_idx == 0 and mailbox_pair_idx < cute::max(num_tokens, 1u) * kNumRanks) {
++                const uint32_t token_idx = mailbox_pair_idx / kNumRanks, dst_rank_idx = mailbox_pair_idx % kNumRanks;
+                 const bool has_token = token_idx < num_tokens;
+                 constexpr uint32_t kNumPushUint4PerLane = kNumMailboxDataBytes / (16 * 32);
+                 constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumMailboxSFUint32, 32u);
+@@ -776,13 +779,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             if (thread_idx == 0)
+                 stamp(2);
+ 
+-            // Build: dispatch warp 1 of SM `s` turns source rank `s`'s route words into this rank's lists. Lane `l` reads
++            // Build: dispatch warp 1 of SM `kNumSMs - 1 - s` turns source rank `s`'s route words into this rank's lists. Lane `l` reads
+             // words `l` and `l + 32` of the `kMailboxSlots x kNumMailboxRouteWords` route words, then slot 0's grid word
+             DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Mailbox builders use dispatch warp 1");
+             constexpr uint32_t kNumBuilderWords = kMailboxSlots * kNumMailboxRouteWords + 1;
+             constexpr uint32_t kNumBuilderWordsPerLane = math::constexpr_ceil_div(kNumBuilderWords, 32u);
+-            if (warp_idx == 1 and sm_idx < kNumRanks) {
+-                const uint32_t src_rank_idx = sm_idx;
++            if (warp_idx == 1 and mailbox_pair_idx < kNumRanks) {
++                const uint32_t src_rank_idx = mailbox_pair_idx;
+                 const auto word_ptr = [&](const uint32_t& w) {
+                     return w < kMailboxSlots * kNumMailboxRouteWords ?
+                         reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, w / kNumMailboxRouteWords) +
+-- 
+2.34.1
+
+
+From c141bcf2d9f6200226716a0675da899c1c64331c Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Sat, 5 Dec 2026 09:53:34 -0500
+Subject: [PATCH 8/8] 0003 mailbox dispatch v5: one mailbox layout for every
+ BLOCK_M, tags with bit 31
+
+Review fixes (round 3, megamoe_k2 REVIEW.md):
+- The mailbox offset was sized with the kernel's BLOCK_M, so the BLOCK_M 16 (<= 8 rows/rank) and
+  BLOCK_M 64 (9-16 rows/rank) kernels used mailboxes 18432 B apart. Each kernel's route words, grid
+  word and row metas then sat on FP8 row bytes the other kernel left there: the first launch after a
+  BLOCK_M switch could take a stale row slice as a tagged word (wrong routes, a mailbox wait trap, or
+  rows read before they land). The offset now uses the largest candidate BLOCK_M (240) in the kernel
+  and in the host mirror, so all mailbox kernels share one layout.
+- Tags were counter + 1 (0 or ~0 -> 1). Token-source metadata left in the mailbox by larger launches
+  (prefill) holds rank/token/top-k values below 3840, which equal the tag early in a process; and at
+  the 2^32 wrap three consecutive launches got tag 1. Tags are now 2^31 | ((counter + 1) & (2^30 - 1)).
+
+Flags-0 and flags-3 PTX are identical to 548c9f6 (nvcc 13.0, sm_100a); flags 19 / 27 at BLOCK_M 16
+and 64 compile with 128 registers and 56 B spill, as v4.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp        |  3 ++-
+ .../deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh  | 17 ++++++++++++-----
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index d327fb4..3e68066 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -353,9 +353,10 @@ static bool is_mega_moe_mailbox_supported(const int& num_ranks, const int& num_e
+     const uint64_t route_offset = align_up(static_cast<uint64_t>(hidden) + hidden / 128 * 4 + num_topk * 4, 16);
+     const uint64_t meta_offset = route_offset + ((num_topk + 2) / 3 + 1) * 8;
+     const uint64_t slot_bytes = align_up(meta_offset + 8, 128);
++    // The kernel places the mailbox after the pool of the largest candidate BLOCK_M (one layout for every BLOCK_M)
+     const uint64_t pool_offset = static_cast<uint64_t>(num_ranks) * kMegaMoEMailboxSlots *
+                                  std::min(num_topk, num_experts_per_rank) +
+-                                 static_cast<uint64_t>(num_experts_per_rank) * config.block_m;
++                                 static_cast<uint64_t>(num_experts_per_rank) * layout::kMaxCandidateBlockM;
+     const uint64_t num_max_pool_tokens = layout::get_num_max_pool_tokens<uint64_t>(
+         num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
+     constexpr uint64_t kMetadataBytes = 12;
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index c045370..7e544b4 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -613,7 +613,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     // Mailbox dispatch (small-M bit 4): `kNumRanks x kMailboxSlots` slots of `kMailboxSlotBytes`, placed in the tail of
+     // the token-source-metadata region, which a launch of at most `kMailboxSlots` tokens per rank never reaches
+     // (its pool holds at most `kMailboxPoolOffset` tokens). The offset is relative to the workspace base, so it is the
+-    // same on every rank of the symmetric buffer
++    // same on every rank of the symmetric buffer. It is sized with the largest candidate BLOCK_M, not this kernel's: the
++    // BLOCK_M 16 and 64 kernels then share one mailbox layout, so a tagged word of one never lands on the row bytes the
++    // other left there (with per-BLOCK_M offsets, the BLOCK_M 64 kernel's route words and row metas sat on the BLOCK_M 16
++    // kernel's FP8 rows, and the reverse)
+     constexpr uint32_t kMailboxSlots = 16;
+     constexpr uint32_t kNumMailboxDataBytes = kHidden * kNumElemBits / 8;
+     constexpr uint32_t kNumMailboxSFUint32 = kHidden / kSFChunkK;
+@@ -628,7 +631,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr uint32_t kMailboxMetaOffset = kMailboxRouteOffset + (kNumMailboxRouteWords + 1) * 8;
+     constexpr uint32_t kMailboxSlotBytes = math::constexpr_align(kMailboxMetaOffset + 8, 128u);
+     constexpr uint32_t kMailboxPoolOffset =
+-        kNumRanks * kMailboxSlots * math::constexpr_min(kNumTopk, kNumExpertsPerRank) + kNumExpertsPerRank * BLOCK_M;
++        kNumRanks * kMailboxSlots * math::constexpr_min(kNumTopk, kNumExpertsPerRank) +
++        kNumExpertsPerRank * static_cast<uint32_t>(layout::kMaxCandidateBlockM);
++    DG_STATIC_ASSERT(BLOCK_M <= static_cast<uint32_t>(layout::kMaxCandidateBlockM), "The mailbox offset assumes the largest candidate BLOCK_M");
+     DG_STATIC_ASSERT(not kMailboxDispatch or
+                      static_cast<uint64_t>(kMailboxPoolOffset) * sizeof(layout::TokenSrcMetadata) + 128 +
+                      static_cast<uint64_t>(kNumRanks) * kMailboxSlots * kMailboxSlotBytes <=
+@@ -644,10 +649,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+     // Mailbox dispatch launch epoch: every rank advances the barrier counter identically, and SM 0 advances it only in
+     // the end-of-kernel barrier, after a grid sync that every SM's dispatch warps reach after their dispatch/epilogue
+-    // barrier, which every warp of the SM passes after this read
++    // barrier, which every warp of the SM passes after this read. Bit 31 is set, so a tag never equals a field of the
++    // token-source metadata (rank, token, top-k index: all below 2^31) that a larger launch left in the mailbox; the
++    // low 30 bits are the counter + 1, so consecutive launches never share a tag (the old `0 or ~0 -> 1` mapping gave
++    // three launches at the 2^32 wrap the same tag) and the tag is never 0 or ~0
+     const auto read_mailbox_tag = [&]() {
+-        const uint32_t tag = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u;
+-        return (tag == 0u or tag == 0xffffffffu) ? 1u : tag;
++        return 0x80000000u | ((ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr()) + 1u) & 0x3fffffffu);
+     };
+     // Readiness value of a mailbox launch: tagged with the epoch, so a stale word never matches and none is cleared
+     const auto mailbox_ready_value = [](const uint32_t& tag, const uint64_t& grid_idx_plus_1) {
+-- 
+2.34.1
+
