@@ -468,7 +468,7 @@ class TestStorageOwnedKvEventPublisher(CustomTestCase):
                 kv_events_config=kv_events_config,
                 tree_cache=tree_cache,
                 send_metrics_from_scheduler=None,
-                max_running_requests=1,
+                get_max_running_requests=lambda: 1,
                 max_total_num_tokens=1,
                 get_stats=lambda: None,
             )
