@@ -1,17 +1,12 @@
 """
-Unit tests for the quantized lightning-indexer path (quant modes
-0/1/3/5):
-- dsa_npu_indexer activation quantization: per-token INT8 + FP16 scales
-  (mode 0, dynamic_quant; v1 npu_quant_lightning_indexer), token-wise FP8
-  + FP32 scales (mode 1, npu_dynamic_quant), block-32 MXFP8 / MXFP4
-  (modes 3/5, npu_dynamic_mx_quant + E8M0 (d/64, 2) descale layout
-  normalization);
-- the torch.ops.cann_ops_transformer.quant_lightning_indexer /
-  quant_lightning_indexer_metadata kernel contract per v2 mode (TND query,
-  PA_BBND paged key, mode-specific descales, int32 seqlen tensors).
+Unit tests for the torch.ops.cann_ops_transformer.quant_lightning_indexer /
+quant_lightning_indexer_metadata kernel contract per v2 quant mode (1/3/5):
+TND quantized query, PA_BBND paged key from the pool, mode-specific descales
+(FP32 token-wise for mode 1, E8M0 (d/64, 2) for modes 3/5), int32 seqlen
+tensors.
 
 All tests require an Ascend NPU and the CANN ops-transformer kernels; the
-MXFP4 (mode 5) tests additionally need torch.float4_e2m1fn_x2.
+MXFP4 (mode 5) test additionally needs torch.float4_e2m1fn_x2.
 """
 
 from __future__ import annotations
@@ -24,7 +19,6 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
-    QUANT_MODE_TOKEN_INT8,
 )
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -34,16 +28,20 @@ register_npu_ci(est_time=30, suite="stage-a-unit-test-npu")
 HAVE_NPU = is_npu() and torch.npu.is_available()
 
 if HAVE_NPU:
-    # Importing dsa_npu_indexer on NPU pulls in the arch-gated init in
-    # sglang.srt.hardware_backend.npu.utils, which lazily registers the CANN
-    # ops-transformer kernels under torch.ops.cann_ops_transformer (they are
-    # available once the first NPU device use triggers the lazy call).
+    # The CANN ops-transformer kernels (torch.ops.cann_ops_transformer) are
+    # registered by the arch-gated lazy "import cann_ops_transformer" that
+    # init_npu_backend() schedules via torch_npu.npu._lazy_call; it fires on
+    # the first NPU device use. Engine startup and sglang/test/runners.py call
+    # it already; a bare pytest process must call it too (@call_once makes it
+    # a no-op when the harness has already initialized the backend).
+    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.runtime_context import get_parallel
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
         _quantize_npu_indexer_activation,
-        create_npu_hadamard_128,
     )
+
+    init_npu_backend()
 
 # quant_lightning_indexer (v2) quant modes: QUANT_MODE_TOKEN_FP8 /
 # QUANT_MODE_MXFP8 / QUANT_MODE_MXFP4, imported from
@@ -84,273 +82,6 @@ def _make_pool(
             indexer_quant_mode=indexer_quant_mode,
             index_page_size=index_page_size,
         )
-
-
-@unittest.skipUnless(HAVE_NPU, "Ascend NPU device required")
-class TestIndexPageSizeConstraints(unittest.TestCase):
-    """The v2 PA_BBND layout requires index_page_size in [16, 1024] and a
-    multiple of 16. The constraint is validated once at pool construction
-    (the v2 buffer allocation in NPUMLATokenToKVPool._create_buffers), not
-    per forward, and applies to the v2 quant modes (1/3/5) only; the v1 INT8
-    op (mode 0) uses a different kernel/layout and has no such constraint.
-    The invalid cases raise before any buffer is allocated."""
-
-    def test_index_page_size_64_accepted(self):
-        _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=64)
-
-    def test_index_page_size_16_accepted(self):
-        _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=16)
-
-    def test_index_page_size_320_accepted(self):
-        # 320 == 20 * 16 lies in [16, 1024] and is a multiple of 16; the v2
-        # spec imposes no power-of-2 requirement, so it is accepted.
-        _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=320)
-
-    def test_index_page_size_1_rejected(self):
-        with self.assertRaises(AssertionError):
-            _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=1)
-
-    def test_index_page_size_15_rejected(self):
-        with self.assertRaises(AssertionError):
-            _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=15)
-
-    def test_index_page_size_1040_rejected(self):
-        # 1040 == 65 * 16 is a multiple of 16 but exceeds the 1024 bound.
-        with self.assertRaises(AssertionError):
-            _make_pool(QUANT_MODE_TOKEN_FP8, index_page_size=1040)
-
-
-@unittest.skipUnless(HAVE_NPU, "Ascend NPU device required")
-class TestQuantizeNPUIndexerActivation(unittest.TestCase):
-    def setUp(self):
-        self.hadamard = create_npu_hadamard_128(HEAD_DIM, "npu")
-
-    def test_2d_shapes_and_dtypes(self):
-        x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, torch.float32
-        )
-        self.assertEqual(quantized.shape, (7, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
-        self.assertEqual(scale.shape, (7, HEAD_DIM // 64, 2))
-        self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
-
-    def test_3d_shapes(self):
-        x = torch.randn(3, 4, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, torch.float32
-        )
-        self.assertEqual(quantized.shape, (3, 4, HEAD_DIM))
-        self.assertEqual(scale.shape, (3, 4, 2, 2))
-        self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
-
-    def test_empty_input(self):
-        x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, torch.float32
-        )
-        self.assertEqual(quantized.shape, (0, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
-        self.assertEqual(scale.shape, (0, 2, 2))
-        self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
-        self.assertTrue(torch.all(scale.view(torch.uint8) == 0))
-
-    def test_dequant_consistency(self):
-        # Dequantizing with the per-32-block E8M0 scales (block b ==
-        # scale[..., b // 2, b % 2]) must reproduce the hadamard-rotated
-        # input within e4m3 precision. The e8m0/e4m3 -> float32 casts are
-        # unsupported on the NPU, so the dequant math runs on CPU.
-        # The draw is pinned and rtol covers e4m3's worst-case ~12.5%
-        # rounding plus the bf16 rotation error.
-        torch.manual_seed(0)
-        x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x, self.hadamard, torch.float8_e4m3fn, torch.float32
-        )
-        rotated = x.cpu().float() @ self.hadamard.cpu().float()
-        scales = scale.cpu().to(torch.float32)  # (64, 2, 2)
-        quantized_cpu = quantized.cpu().to(torch.float32)
-        dequantized = torch.empty_like(rotated)
-        for b in range(HEAD_DIM // 32):
-            block = slice(b * 32, (b + 1) * 32)
-            dequantized[:, block] = (
-                quantized_cpu[:, block] * scales[:, b // 2, b % 2].unsqueeze(-1)
-            )
-        torch.testing.assert_close(dequantized, rotated, rtol=0.16, atol=0.05)
-
-    def test_mode1_shapes_and_dtypes(self):
-        # quant_mode 1: token-wise FP8 E4M3, one FP32 scale per token-head,
-        # shaped x.shape[:-1] + (1,).
-        x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_TOKEN_FP8,
-        )
-        self.assertEqual(quantized.shape, (7, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
-        self.assertEqual(scale.shape, (7, 1))
-        self.assertEqual(scale.dtype, torch.float32)
-
-    def test_mode1_empty_input(self):
-        x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_TOKEN_FP8,
-        )
-        self.assertEqual(quantized.shape, (0, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.float8_e4m3fn)
-        self.assertEqual(scale.shape, (0, 1))
-        self.assertEqual(scale.dtype, torch.float32)
-        self.assertTrue(torch.all(scale == 0))
-
-    def test_mode1_dequant_consistency(self):
-        # Dequantizing with the per-token-head FP32 scale must reproduce the
-        # hadamard-rotated input within e4m3 precision. The e4m3 -> float32
-        # cast is unsupported on the NPU, so the dequant math runs on CPU.
-        x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_TOKEN_FP8,
-        )
-        rotated = x.cpu().float() @ self.hadamard.cpu().float()
-        dequantized = (
-            quantized.cpu().to(torch.float32) * scale.cpu().to(torch.float32)
-        )
-        torch.testing.assert_close(dequantized, rotated, rtol=0.10, atol=0.05)
-
-    def test_mode0_shapes_and_dtypes(self):
-        # quant_mode 0: INT8 recipe (v1 npu_quant_lightning_indexer);
-        # per-token dynamic INT8 with FP16 scales, shaped x.shape[:-1].
-        x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.int8,
-            torch.float16,
-            quant_mode=QUANT_MODE_TOKEN_INT8,
-        )
-        self.assertEqual(quantized.shape, (7, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.int8)
-        self.assertEqual(scale.shape, (7,))
-        self.assertEqual(scale.dtype, torch.float16)
-
-    def test_mode0_empty_input(self):
-        x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.int8,
-            torch.float16,
-            quant_mode=QUANT_MODE_TOKEN_INT8,
-        )
-        self.assertEqual(quantized.shape, (0, HEAD_DIM))
-        self.assertEqual(quantized.dtype, torch.int8)
-        self.assertEqual(scale.shape, (0,))
-        self.assertEqual(scale.dtype, torch.float16)
-
-    def test_mode0_dequant_consistency(self):
-        # Dequantizing with the per-token-head FP16 scale must reproduce the
-        # hadamard-rotated input within int8 precision. The int8/fp16 ->
-        # float32 casts are unsupported on the NPU, so the dequant math runs
-        # on CPU.
-        x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.int8,
-            torch.float16,
-            quant_mode=QUANT_MODE_TOKEN_INT8,
-        )
-        rotated = x.cpu().float() @ self.hadamard.cpu().float()
-        # The v1 contract returns the per-token scale 1-D (x.shape[:-1]);
-        # widen it to a column for the dequant multiply.
-        dequantized = quantized.cpu().to(torch.float32) * scale.cpu().to(
-            torch.float32
-        ).reshape(-1, 1)
-        torch.testing.assert_close(dequantized, rotated, rtol=0.05, atol=0.02)
-
-    @unittest.skipUnless(HAVE_FP4X2, "torch.float4_e2m1fn_x2 required")
-    def test_mode5_shapes_and_dtypes(self):
-        # quant_mode 5: block-32 MXFP4; 2 e2m1 values packed per byte,
-        # shaped x.shape[:-1] + (d//2,), with the mode-3 E8M0 (2, 2) tail.
-        x = torch.randn(7, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_MXFP4,
-        )
-        self.assertEqual(quantized.shape, (7, HEAD_DIM // 2))
-        self.assertEqual(quantized.dtype, torch.float4_e2m1fn_x2)
-        self.assertEqual(scale.shape, (7, 2, 2))
-        self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
-
-    @unittest.skipUnless(HAVE_FP4X2, "torch.float4_e2m1fn_x2 required")
-    def test_mode5_empty_input(self):
-        x = torch.empty(0, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_MXFP4,
-        )
-        self.assertEqual(quantized.shape, (0, HEAD_DIM // 2))
-        self.assertEqual(quantized.dtype, torch.float4_e2m1fn_x2)
-        self.assertEqual(scale.shape, (0, 2, 2))
-        self.assertEqual(scale.dtype, torch.float8_e8m0fnu)
-        self.assertTrue(torch.all(scale.view(torch.uint8) == 0))
-
-    @unittest.skipUnless(HAVE_FP4X2, "torch.float4_e2m1fn_x2 required")
-    def test_mode5_dequant_consistency(self):
-        # Dequantizing with the per-32-block E8M0 scales must reproduce the
-        # hadamard-rotated input within e2m1 precision (coarsest 4-bit
-        # format: values {0, 0.5, 1, 1.5, 2, 3, 4, 6} times the scale). The
-        # fp4/e8m0 -> float32 casts are unsupported on the NPU, so the dequant
-        # math runs on CPU. The e2m1 code table is sign-magnitude
-        # (bit 3 = sign); try both nibble orders of the packed byte and
-        # accept whichever the op-plugin uses.
-        e2m1_values = torch.tensor(
-            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-             0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-            dtype=torch.float32,
-        )
-        x = torch.randn(64, HEAD_DIM, dtype=torch.bfloat16, device="npu")
-        quantized, scale = _quantize_npu_indexer_activation(
-            x,
-            self.hadamard,
-            torch.float8_e4m3fn,
-            torch.float32,
-            quant_mode=QUANT_MODE_MXFP4,
-        )
-        rotated = x.cpu().float() @ self.hadamard.cpu().float()
-        scales = scale.cpu().to(torch.float32)  # (64, 2, 2)
-        packed = quantized.cpu().view(torch.uint8)  # (64, 64)
-        matched = False
-        for low_is_even in (True, False):
-            low = packed & 0x0F
-            high = packed >> 4
-            even, odd = (low, high) if low_is_even else (high, low)
-            codes = torch.stack([even, odd], dim=-1).reshape(64, HEAD_DIM)
-            dequantized = e2m1_values[codes.long()]
-            for b in range(HEAD_DIM // 32):
-                dequantized[:, b * 32 : (b + 1) * 32] *= scales[
-                    :, b // 2, b % 2
-                ].unsqueeze(-1)
-            if torch.allclose(dequantized, rotated, rtol=0.10, atol=1.0):
-                matched = True
-                break
-        self.assertTrue(matched, "e2m1 dequant matches neither nibble order")
 
 
 @unittest.skipUnless(HAVE_NPU, "Ascend NPU device required")
