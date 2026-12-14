@@ -45,6 +45,10 @@ inline constexpr uint32_t kNumWarps = kThreads / device::kWarpSize;
 inline constexpr uint32_t kSliceLen = 4096;
 inline constexpr uint32_t kMaxSlices = 64;
 static_assert(kMaxSlices <= kThreads);
+// Elements of a slice each thread holds in registers: all of them when the slice is at most
+// kSliceLen long (vocabularies up to kSliceLen * kMaxSlices). Longer slices loop over the rest.
+inline constexpr uint32_t kCached = kSliceLen / kThreads;
+static_assert(kSliceLen % kThreads == 0);
 
 struct SliceStats {
   float max;  // of the scaled logits in the slice; -inf if none is finite
@@ -117,8 +121,24 @@ __global__ __launch_bounds__(kThreads) void slice_stats_kernel(const __grid_cons
   const uint32_t begin = part * p.slice_len;
   const uint32_t end = min(begin + p.slice_len, p.vocab);
 
+  // Every thread visits its elements in the order `begin + threadIdx.x + k * kThreads`, the
+  // first kCached of them from registers, so each slice is read once.
+  // All loads go out before the first division.
+  float scaled[kCached];
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    scaled[k] = i < end ? logits[i] : kNegInf;
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    if (begin + threadIdx.x + k * kThreads < end) scaled[k] = __fdiv_rn(scaled[k], temperature);
+  }
   float thread_max = kNegInf;
-  for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k)
+    thread_max = fmaxf(thread_max, scaled[k]);
+  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
     thread_max = fmaxf(thread_max, __fdiv_rn(logits[i], temperature));
   }
   const float slice_max = block_max(thread_max, s_warp, &s_block);
@@ -126,7 +146,12 @@ __global__ __launch_bounds__(kThreads) void slice_stats_kernel(const __grid_cons
   float thread_sum = 0.0f;
   // A slice with nothing finite contributes nothing (exp(-inf - -inf) is NaN).
   if (slice_max != kNegInf) {
-    for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+#pragma unroll
+    for (uint32_t k = 0; k < kCached; ++k) {
+      if (begin + threadIdx.x + k * kThreads < end)
+        thread_sum = __fadd_rn(thread_sum, expf(__fsub_rn(scaled[k], slice_max)));
+    }
+    for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
       thread_sum = __fadd_rn(thread_sum, scaled_exp(logits[i], temperature, slice_max));
     }
   }
@@ -142,23 +167,26 @@ __global__ __launch_bounds__(kThreads) void slice_stats_kernel(const __grid_cons
 ///        combines the row's slices the same way, so the row has one maximum and one sum.
 __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant__ Params p) {
   constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+  __shared__ SliceStats s_stats[kMaxSlices];
   __shared__ float s_terms[kMaxSlices];
   __shared__ float s_row[2];
   const uint32_t row = blockIdx.y;
   const uint32_t part = blockIdx.x;
   const float temperature = p.temperatures[row / p.rows_per_request];
-  const SliceStats* stats = p.stats + row * p.num_slices;
 
+  // Load the row's slice stats in parallel; thread 0 then folds them in index order.
+  if (threadIdx.x < p.num_slices) s_stats[threadIdx.x] = p.stats[row * p.num_slices + threadIdx.x];
+  __syncthreads();
   if (threadIdx.x == 0) {
     float row_max = kNegInf;
     for (uint32_t s = 0; s < p.num_slices; ++s)
-      row_max = fmaxf(row_max, stats[s].max);
+      row_max = fmaxf(row_max, s_stats[s].max);
     s_row[0] = row_max;
   }
   __syncthreads();
   const float row_max = s_row[0];
   if (threadIdx.x < p.num_slices) {
-    const SliceStats slice = stats[threadIdx.x];
+    const SliceStats slice = s_stats[threadIdx.x];
     s_terms[threadIdx.x] = slice.max == kNegInf ? 0.0f : __fmul_rn(slice.sum, expf(__fsub_rn(slice.max, row_max)));
   }
   __syncthreads();
@@ -175,7 +203,18 @@ __global__ __launch_bounds__(kThreads) void softmax_kernel(const __grid_constant
   float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
   const uint32_t begin = part * p.slice_len;
   const uint32_t end = min(begin + p.slice_len, p.vocab);
-  for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+  float values[kCached];
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    values[k] = i < end ? logits[i] : 0.0f;
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    if (i < end) probs[i] = __fdiv_rn(scaled_exp(values[k], temperature, row_max), row_sum);
+  }
+  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
     probs[i] = __fdiv_rn(scaled_exp(logits[i], temperature, row_max), row_sum);
   }
 }
@@ -195,8 +234,19 @@ __global__ __launch_bounds__(kThreads) void kept_sum_kernel(const __grid_constan
   const uint32_t begin = part * p.slice_len;
   const uint32_t end = min(begin + p.slice_len, p.vocab);
 
+  float values[kCached];
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    values[k] = i < end ? probs[i] : 0.0f;
+  }
   float thread_sum = 0.0f;
-  for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    if (begin + threadIdx.x + k * kThreads < end && values[k] >= threshold)
+      thread_sum = __fadd_rn(thread_sum, values[k]);
+  }
+  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
     const float value = probs[i];
     if (value >= threshold) thread_sum = __fadd_rn(thread_sum, value);
   }
@@ -206,14 +256,16 @@ __global__ __launch_bounds__(kThreads) void kept_sum_kernel(const __grid_constan
 
 /// \brief One block per (slice, row): rescale what the threshold keeps, zero the rest, in place.
 __global__ __launch_bounds__(kThreads) void renorm_kernel(const __grid_constant__ Params p) {
+  __shared__ float s_kept[kMaxSlices];
   __shared__ float s_norm;
   const uint32_t row = blockIdx.y;
   const uint32_t part = blockIdx.x;
+  if (threadIdx.x < p.num_slices) s_kept[threadIdx.x] = p.kept[row * p.num_slices + threadIdx.x];
+  __syncthreads();
   if (threadIdx.x == 0) {
-    const float* kept = p.kept + row * p.num_slices;
     float total = 0.0f;
     for (uint32_t s = 0; s < p.num_slices; ++s)
-      total = __fadd_rn(total, kept[s]);
+      total = __fadd_rn(total, s_kept[s]);
     // The guard FlashInfer's own renorm applies.
     s_norm = total > 1e-8f ? __fdiv_rn(1.0f, total) : 1.0f;
   }
@@ -223,7 +275,18 @@ __global__ __launch_bounds__(kThreads) void renorm_kernel(const __grid_constant_
   float* probs = p.probs + static_cast<uint64_t>(row) * p.vocab;
   const uint32_t begin = part * p.slice_len;
   const uint32_t end = min(begin + p.slice_len, p.vocab);
-  for (uint32_t i = begin + threadIdx.x; i < end; i += kThreads) {
+  float values[kCached];
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    values[k] = i < end ? probs[i] : 0.0f;
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < kCached; ++k) {
+    const uint32_t i = begin + threadIdx.x + k * kThreads;
+    if (i < end) probs[i] = values[k] >= threshold ? __fmul_rn(values[k], norm) : 0.0f;
+  }
+  for (uint32_t i = begin + threadIdx.x + kCached * kThreads; i < end; i += kThreads) {
     const float value = probs[i];
     probs[i] = value >= threshold ? __fmul_rn(value, norm) : 0.0f;
   }
