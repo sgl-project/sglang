@@ -39,10 +39,10 @@ on:
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B068'
       use_image_sglang:
-        description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out source."
+        description: "If 'true', the job imports sglang from the image's site-packages. Set 'false' (default) to use the checked-out source."
         required: false
         type: string
-        default: 'true'
+        default: 'false'
 
 concurrency:
   group: npu-release-model-data-${{ github.ref }}
@@ -79,9 +79,13 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          # The pod overlays the checkout's sglang/benchmark (see
-          # run_npu_testcase.sh) because the image's bundled snapshot predates
-          # the server_traffic split and its meteorjson dependency.
+          # When the job imports the image's sglang (use_image_sglang=true), the
+          # pod overlays the checkout's sglang/benchmark (see run_npu_testcase.sh)
+          # because the image's bundled snapshot predates the server_traffic split
+          # and its meteorjson dependency.
+          - name: test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy
+            test_type: perf
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy.py
           - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
             test_type: perf
             test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
@@ -97,9 +101,9 @@ jobs:
           # - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
           #   test_type: perf
           #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
-          - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
+          - name: test_npu_kimi_k3_1p1d_mooncake_dummy
             test_type: perf
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_kimi_k3_1p1d_mooncake_dummy.py
           - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
             test_type: perf
             test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
@@ -123,7 +127,7 @@ jobs:
       # runner reads from the case file.
       container_patches: ${{ matrix.container_patches || '' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
-      use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || 'false' }}
       test_method: ${{ matrix.test_method || '' }}
     secrets: inherit
 

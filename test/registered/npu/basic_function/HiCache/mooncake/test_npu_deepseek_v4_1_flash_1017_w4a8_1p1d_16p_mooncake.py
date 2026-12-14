@@ -31,7 +31,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
-    est_time=3600,
+    est_time=1500,
     suite="",
     nightly=True,
     disabled="mooncake testcase",
@@ -167,7 +167,7 @@ DEEPSEEK_V4_1_FLASH_W4A8_PD_SEP_PREFILL_ARGS = [
     # L2 (host) HiCache plus the L3 Mooncake store.
     "--enable-hierarchical-cache",
     "--hicache-ratio",
-    2,
+    3,
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-mem-layout",
@@ -179,11 +179,10 @@ DEEPSEEK_V4_1_FLASH_W4A8_PD_SEP_PREFILL_ARGS = [
     "--hicache-storage-backend",
     "mooncake",
     "--enable-cache-report",
-    # Test-only pool cap: with the 2x host ratio from the script the device +
-    # host pool would otherwise swallow the whole bench working set and the L3
-    # store would never see an eviction. 64k device tokens + 128k host tokens
-    # (192k together) is small enough that the shared-prefix set overflows into
-    # the store.
+    # Test-only pool cap: 64k device tokens + 192k host tokens (3x ratio, 256k
+    # together) stay just below the ~272k shared-prefix working set, so reused
+    # prefixes are served from L2 while the remaining overflow still reaches
+    # the L3 store.
     "--max-total-tokens",
     65536,
     *DEEPSEEK_V4_1_FLASH_W4A8_DSPARK_ARGS,
@@ -294,10 +293,10 @@ class TestNPUDeepSeekV4_1Flash1017W4A8PDSepMooncake(
         }
         super().setUpClass()
 
-    def test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_l3_storage_hit_rate(self):
+    def test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_l2_l3_hit_rate(self):
         """Run a GSP bench above device + host; assert L2 host and L3 reuse."""
         # 16 groups x ~16k prefix = ~257k unique prefix tokens against the
-        # 64k-token device pool and its 2x host pool (192k tokens together),
+        # 64k-token device pool and its 3x host pool (256k tokens together),
         # so the last groups evict the first ones to the Mooncake store and
         # their remaining prompts are served back from L3.
         metrics = run_bench_server_traffic(

@@ -1,4 +1,4 @@
-"""Dummy-weight Kimi-K3-w4a8 1P1D PD-separation test on two A3 nodes.
+"""Dummy-weight Kimi-K3 1P1D PD-separation test on two A3 nodes.
 
 The full 2.8T Kimi-K3 needs a 2P4D (six-node) pool for PD separation. This case
 instead builds a structurally truncated, randomly initialized copy of the model
@@ -211,8 +211,8 @@ def _build_dummy_override():
     )
 
 
-class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
-    """Kimi-K3-w4a8 1P1D: PD hand-off + L2/L3 HiCache, no accuracy."""
+class TestNPUKimiK3_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
+    """Kimi-K3 1P1D with dummy weights: PD hand-off + L2/L3 HiCache, no accuracy."""
 
     # The asserted tiers are set per bench by _run_gsp_tier_bench: a uniform
     # shared-prefix workload cannot hit L2 and L3 at the same time, so each
@@ -227,7 +227,7 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
                 "protocol": "ascend",
                 "global_segment_size": "8gb",
                 "local_hostname": resolve_local_ip(),
-                "extra_backend_tag": "pd-1p1d-kimi-k3-w4a8-dummy",
+                "extra_backend_tag": "pd-1p1d-kimi-k3-dummy",
             }
         )
         mooncake_envs = {
@@ -285,7 +285,7 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
         }
         super().setUpClass()
 
-    def test_npu_kimi_k3_w4a8_1p1d_basic_completion(self):
+    def test_npu_kimi_k3_1p1d_basic_completion(self):
         """A streaming chat request must survive the prefill -> decode hand-off."""
         url = f"http://{self.host}:{self.port}/v1/chat/completions"
         payload = {
@@ -367,7 +367,7 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
         finally:
             self.min_hit_rate_pcts = previous
 
-    def test_npu_kimi_k3_w4a8_1p1d_l2_host_hit_rate(self):
+    def test_npu_kimi_k3_1p1d_l2_host_hit_rate(self):
         """Hot prefixes overflow L1 but stay in the L2 host pool for reuse."""
         # 3 groups x ~32k prefix = ~96k, above the 64k device pool. Two
         # neighbouring prefixes (~64k) fit the 1.2x host pool, so a prefix
@@ -385,7 +385,7 @@ class TestNPUKimiK3W4A8_1P1D_Dummy(TestNpuAccuracyMultiNodePdSepTestCaseBase):
             warmup_requests=2,
         )
 
-    def test_npu_kimi_k3_w4a8_1p1d_l3_storage_hit_rate(self):
+    def test_npu_kimi_k3_1p1d_l3_storage_hit_rate(self):
         """A working set above device+host forces hits from the L3 store."""
         # 12 groups x ~16k prefix = ~192k, above the ~144k device+host pool, so
         # evicted prefixes are dropped to the Mooncake store and read back.

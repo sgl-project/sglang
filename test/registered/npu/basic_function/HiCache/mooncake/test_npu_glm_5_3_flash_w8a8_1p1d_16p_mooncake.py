@@ -20,7 +20,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
-    est_time=2400,
+    est_time=1500,
     suite="",
     nightly=True,
     disabled="mooncake testcase",

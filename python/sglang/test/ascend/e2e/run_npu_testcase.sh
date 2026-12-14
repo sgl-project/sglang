@@ -149,9 +149,9 @@ unset HTTP_PROXY
 unset ASCEND_LAUNCH_BLOCKING
 
 # SGLANG_USE_IMAGE=true keeps importing sglang from the image's site-packages
-# (release data runs against the published image). The checkout's test helpers
-# still have to be visible on top of whatever the image bundled, so they are
-# copied into site-packages before anything imports them.
+# (opt-in, e.g. to collect data against a published image). The checkout's test
+# helpers still have to be visible on top of whatever the image bundled, so they
+# are copied into site-packages before anything imports them.
 # The image's sglang snapshot can predate refactors those helpers depend on
 # (e.g. sglang/benchmark was split into server_traffic.py), so the matching
 # benchmark package is overlaid from the checkout as well; it is self-contained
@@ -167,16 +167,15 @@ if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ];
     if [ -d "${IMAGE_SGLANG_PKG}/benchmark" ] && [ -d "${sglang_source_path}/python/sglang/benchmark" ]; then
         echo "Syncing PR sglang/benchmark → ${IMAGE_SGLANG_PKG}/benchmark"
         cp -r "${sglang_source_path}/python/sglang/benchmark/"* "${IMAGE_SGLANG_PKG}/benchmark/"
-        # The overlaid package may import wheels the image predates (orjson was
-        # replaced by meteorjson); install only what is still missing instead of
-        # widening the copied surface.
-        ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || \
-            ${PYTHON_FOR_SGLANG} -m pip install meteorjson \
-                -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
     fi
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
+# Both the overlaid and the checked-out sglang/benchmark import meteorjson (it
+# replaced orjson upstream); the image may predate the dependency.
+${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null || \
+    ${PYTHON_FOR_SGLANG} -m pip install meteorjson \
+        -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
 
 # set environment of cann
 . /usr/local/Ascend/cann/set_env.sh

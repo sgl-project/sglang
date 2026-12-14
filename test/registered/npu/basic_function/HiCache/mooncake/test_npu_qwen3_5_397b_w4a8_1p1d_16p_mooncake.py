@@ -26,7 +26,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
-    est_time=2400,
+    est_time=1500,
     suite="",
     nightly=True,
     disabled="mooncake testcase",
@@ -152,7 +152,7 @@ QWEN3_5_397B_A17B_PD_SEP_PREFILL_ARGS = [
     "--hybrid-cache-checkpoints-level",
     3,
     "--hicache-ratio",
-    1.2,
+    2,
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-mem-layout",
@@ -307,12 +307,13 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
         super().setUpClass()
 
     @check_role(allowed_roles=["router"])
-    def test_npu_qwen3_5_397b_w4a8_1p1d_cache_hit_rate(self):
+    def test_npu_qwen3_5_397b_w4a8_1p1d_l2_l3_hit_rate(self):
         """Check the L2 host and L3 Mooncake storage hit rates in one bench."""
-        # 6 groups x ~32k prefix = ~192k unique prefix tokens, above the ~144k
-        # device+host pool, so evicted prefixes reach the L3 store. 8 prompts
-        # per group give each prefix several repeats while it is still resident
-        # in the host tier, so the same workload exercises L2 and L3.
+        # 6 groups x ~32k prefix = ~192k unique prefix tokens, above the ~196k
+        # device+host pool (64k device + 2x host), so reused prefixes hit L2
+        # while the overflow reaches the L3 store. 8 prompts per group give
+        # each prefix several repeats while it is still resident in the host
+        # tier, so the same workload exercises L2 and L3.
         metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
