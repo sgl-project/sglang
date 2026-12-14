@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Deque,
     Dict,
     List,
@@ -203,6 +204,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
+    LoRAUpdateOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
     OpenSessionReqOutput,
@@ -339,6 +341,9 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
+)
+from sglang.srt.managers.scheduler_components.post_capture_transient import (
+    measure_post_capture_transient,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -1362,6 +1367,8 @@ class Scheduler(
                 model_runner.prewarm_sampling()
             else:
                 self.draft_worker.prewarm_sampling()
+            if model_runner.token_to_kv_pool.post_capture_active:
+                measure_post_capture_transient(self)
         if model_runner.token_to_kv_pool.post_capture_active:
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
@@ -1511,8 +1518,6 @@ class Scheduler(
                     else self.draft_worker.graph_memory_usage
                 ),
             ),
-            # TODO: max_running_requests_under_SLO has no setter — dead chain.
-            max_running_requests_under_SLO=None,
             page_size=self.page_size,
             num_pages=self.max_total_num_tokens
             // self.token_to_kv_pool_allocator.page_size,
@@ -3273,7 +3278,7 @@ class Scheduler(
             kv_events_config=get_observability().kv_events_config,
             tree_cache=self.tree_cache,
             send_metrics_from_scheduler=self.ipc_channels.send_metrics_from_scheduler,
-            max_running_requests=self.max_running_requests,
+            get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
         )
@@ -3302,7 +3307,7 @@ class Scheduler(
         self.load_inquirer = SchedulerLoadInquirer(
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
-            max_running_requests=self.max_running_requests,
+            get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -5133,18 +5138,38 @@ class Scheduler(
     def init_min_free_slots_delayer(self):
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
-        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
+        # Re-run when the admission cap changes, which sizes the default.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
         min_free_slots = resolve_min_free_slots(
             get_schedule().min_free_slots_delay,
-            self.max_running_requests,
+            self.get_admission_cap(),
             is_dflash_family=self.spec_algorithm.is_dflash_family(),
-            admission_cap=get_parallel().pp_max_micro_batch_size,
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
                 min_free_slots=min_free_slots
             )
+
+    def get_max_running_requests(self) -> int:
+        """The most running requests this scheduler holds right now.
+
+        Memory is sized by max_running_requests at startup; the cap, which
+        /set_internal_state can change, only lowers it. Like
+        --max-running-requests, the cap is global and split across the
+        attention-DP ranks.
+        """
+        cap = get_schedule().max_running_requests_cap
+        if cap is None:
+            return self.max_running_requests
+        per_rank_cap = max(1, cap // get_parallel().attn_dp_size)
+        return min(per_rank_cap, self.max_running_requests)
+
+    def get_admission_cap(self) -> int:
+        """The most running requests one running batch admits right now: the
+        scheduler's limit, lowered by the pipeline micro-batch size."""
+        return min(
+            get_parallel().pp_max_micro_batch_size, self.get_max_running_requests()
+        )
 
     def get_num_allocatable_reqs(
         self,
@@ -5154,7 +5179,7 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
+        slot_budget = self.get_admission_cap() - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
@@ -5167,7 +5192,7 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
-        res = min(pp_budget, row_budget)
+        res = min(slot_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
             res = min(res, row_budget // beam_width)
@@ -5415,7 +5440,7 @@ class Scheduler(
             num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             dllm_config=self.dllm_config,
@@ -5435,7 +5460,7 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if adder.add_chunked_req(resumed_req) is None:
+            if adder.add_chunked_req(resumed_req, self.truncation_align_size) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -7811,7 +7836,7 @@ class Scheduler(
     ) -> LoadLoRAAdapterReqOutput:
         """In-place loading a new lora adapter from disk or huggingface."""
 
-        result = self.tp_worker.load_lora_adapter(recv_req)
+        result = self._run_lora_update(self.tp_worker.load_lora_adapter, recv_req)
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7823,7 +7848,9 @@ class Scheduler(
     ) -> LoadLoRAAdapterFromTensorsReqOutput:
         """In-place loading a new lora adapter from serialized tensors."""
 
-        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
+        result = self._run_lora_update(
+            self.tp_worker.load_lora_adapter_from_tensors, recv_req
+        )
         if result.success:
             self.kv_event_lora_names.register(
                 lora_id=recv_req.lora_id, lora_name=recv_req.lora_name
@@ -7838,8 +7865,36 @@ class Scheduler(
         # The unload zeroes the adapter's pool slot on this stream; a step
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
-        result = self.tp_worker.unload_lora_adapter(recv_req)
-        return result
+        return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
+
+    def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
+        try:
+            result = update(recv_req)
+        except Exception as e:
+            logger.exception("%s failed", type(recv_req).__name__)
+            result = LoRAUpdateOutput(success=False, error_message=str(e))
+        # Only the group's first rank replies, so it must carry any rank's failure.
+        results = control_request_all_gather_object(result)
+        failed = [r for r in results if not r.success]
+        if not failed:
+            return result
+        error_message = " | ".join(
+            dict.fromkeys(r.error_message for r in failed if r.error_message)
+        )
+        if not self.pp_group.is_first_rank:
+            # Only the first stage replies, so a later stage's failure would go
+            # unreported; stop the server instead.
+            raise RuntimeError(
+                f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
+            )
+        loaded_adapters = {}
+        for r in results:
+            loaded_adapters.update(r.loaded_adapters or {})
+        return LoRAUpdateOutput(
+            success=False,
+            error_message=error_message,
+            loaded_adapters=loaded_adapters,
+        )
 
     def init_weights_send_group_for_remote_instance(
         self, recv_req: InitWeightsSendGroupForRemoteInstanceReqInput
