@@ -260,10 +260,22 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if req.bidir_prefix_len >= 0:
             up_to = min(up_to, req.bidir_prefix_len)
         self._publish_external_loaded_prefix(req, token_ids_len=up_to)
+        is_finished = req.finished()
+        # With Mamba extra buffers, a cold intermediate prefill chunk without
+        # a tracked boundary cannot publish a new reusable checkpoint.
+        store_possible = (
+            self._mamba_component is None
+            or not self.enable_mamba_extra_buffer
+            or req.bidir_prefix_len >= 0
+            or is_finished
+            or req.kv.mamba_last_track_seqlen is not None
+            or req.kv.cache_protected_len > 0
+        )
         super().checkpoint(req, up_to=up_to, **kwargs)
         self._retire_loaded_flow(req.rid)
-        self._submit_store(req, req.full_untruncated_fill_ids[:up_to])
-        if req.finished():
+        if store_possible:
+            self._submit_store(req, req.full_untruncated_fill_ids[:up_to])
+        if is_finished:
             self._request_session_finish(req.rid)
 
     def check_hicache_events(self) -> None:
