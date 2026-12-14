@@ -2130,6 +2130,10 @@ mod tests {
                 "return_sampling_mask is not supported by the Rust server",
             ),
             (
+                serde_json::json!({"text": ["a", "b"], "skip_radix_cache_query": [false, true]}),
+                "skip_radix_cache_query is not supported by the Rust server",
+            ),
+            (
                 serde_json::json!({"text": ["a", "b"], "token_indices_to_pool": [null, [0]]}),
                 "token_indices_to_pool is not supported by the Rust server",
             ),
