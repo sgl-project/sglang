@@ -548,9 +548,22 @@ def test_reference_mode_cache_keys_pixels_and_vae_settings(monkeypatch):
             mode()
         assert vae.calls == 5
         monkeypatch.setattr(qwen_image21, "model_parallel_is_initialized", lambda: True)
-        monkeypatch.setattr(qwen_image21, "get_world_size", lambda: 2)
-        mode()
-        mode()
+        replica = SimpleNamespace(world_size=2, cpu_group=object())
+        monkeypatch.setattr(qwen_image21, "get_replica_group", lambda: replica)
+        local_hits = []
+        peer_hits = iter((True, True, False, True))
+
+        def vote(flag, *, op, group):
+            assert group is replica.cpu_group and op == torch.distributed.ReduceOp.MIN
+            local_hits.append(bool(flag.item()))
+            peer_hit = next(peer_hits)
+            flag.fill_(local_hits[-1] and peer_hit)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+        cache.clear()
+        for _ in range(4):
+            assert torch.equal(mode(), changed + 1)
+        assert local_hits == [False, True, True, True]
         assert vae.calls == 7
 
 

@@ -176,7 +176,7 @@ def _project_lm_head(
 
 
 def _transform_logits(processor: LogitsProcessor, logits: torch.Tensor) -> torch.Tensor:
-    if processor.logit_scale is not None:
+    if processor.logit_scale is not None and processor.logit_scale != 1.0:
         logits.mul_(processor.logit_scale)
     softcap = processor.final_logit_softcapping
     if softcap is None:
