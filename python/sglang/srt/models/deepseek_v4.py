@@ -75,6 +75,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
 )
+from sglang.srt.layers.attention.dsv4.hip_attn_block import take_q_norm_quant
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
 from sglang.srt.layers.attention.graph_utils import (
@@ -614,6 +615,11 @@ def _apply_wo_a_bf16_matmul(
 
 
 def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
+    if not e8m0:
+        # q_lora's norm + quant, when the gfx950 attention-block q front already made it
+        fused = take_q_norm_quant(hidden_states, weight, eps)
+        if fused is not None:
+            return fused
     if e8m0:
         # Consumers run the e8m0 mxscale GEMM (SGLANG_DSV4_DENSE_MXSCALE).
         from sglang.kernels.ops.layernorm.rmsnorm_fp8_e8m0 import (

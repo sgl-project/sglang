@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import contextmanager
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -2256,6 +2257,22 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
 
 
+# Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
+# DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
+# for every GEMM it does not take.
+_bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
+
+
+@contextmanager
+def bpreshuffle_gemm_override(fn: Callable[..., Optional[torch.Tensor]]):
+    global _bpreshuffle_gemm_override
+    prev, _bpreshuffle_gemm_override = _bpreshuffle_gemm_override, fn
+    try:
+        yield
+    finally:
+        _bpreshuffle_gemm_override = prev
+
+
 def aiter_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2386,13 +2403,23 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
-    output = gemm_a8w8_blockscale_op(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        dtype=output_dtype,
-    )
+    output = None
+    if (
+        _bpreshuffle_gemm_override is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and not use_triton
+    ):
+        output = _bpreshuffle_gemm_override(
+            q_input, weight, x_scale, weight_scale, output_dtype
+        )
+    if output is None:
+        output = gemm_a8w8_blockscale_op(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            dtype=output_dtype,
+        )
 
     if bias is not None:
         output += bias
