@@ -1966,12 +1966,12 @@ class Scheduler(
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
             )
-            # Advertise the bootstrap queue's ceiling (it rejects
-            # `len > max_input_len`) so frontends and startup warmups never
-            # send a prompt it would refuse.
+            # Publish the bootstrap queue's admission ceiling (both limits are
+            # inclusive), so frontends, auto-truncation and startup warmups
+            # never produce a prompt the queue would refuse.
             self.max_req_input_len = min(
                 self.max_req_input_len,
-                self.disagg_prefill_bootstrap_queue.max_input_len + 1,
+                self.disagg_prefill_bootstrap_queue.max_input_len,
             )
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 

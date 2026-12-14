@@ -59,9 +59,9 @@ class _FakeTokenizerManager:
             raise ValueError(f"{n_in=} + {max_new=} exceeds {self.context_len=}")
         if (
             self.max_req_input_len is not None
-            and len(req.input_ids) >= self.max_req_input_len
+            and len(req.input_ids) > self.max_req_input_len
         ):
-            raise ValueError(f"{len(req.input_ids)=} >= {self.max_req_input_len=}")
+            raise ValueError(f"{len(req.input_ids)=} > {self.max_req_input_len=}")
         if any(not (0 <= tok < self.model_config.vocab_size) for tok in req.input_ids):
             raise ValueError("token id out of vocab range")
         if (
@@ -189,8 +189,8 @@ def test_warmup_all_skips_grammar_probes_on_decode():
 def test_warmups_respect_pd_prefill_bootstrap_ceiling(name):
     # Two 8,256-token KV shards with 64-token pages: the bootstrap queue admits
     # at most (16,512 - 2 * 64 - 3) // 64 * 64 = 16,320 tokens, which the
-    # scheduler advertises as max_req_input_len = 16,321.
-    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16321)
+    # scheduler publishes as max_req_input_len.
+    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16320)
     asyncio.run(warmup_mod.execute_warmups("prefill", [name], tm))
     assert max(len(r.input_ids) for r in tm.requests) == 12288
 

@@ -170,11 +170,11 @@ def _max_warmup_input_len(tm: Any, max_new_tokens: int = 1) -> Optional[int]:
         if ctx_len is not None:
             limits.append(ctx_len - reserved_tokens - output_tokens)
 
-    # Scheduler rejects requests with `len(input_ids) >= max_req_input_len`;
-    # on PD prefill it already includes the bootstrap queue's ceiling.
+    # The longest prompt the scheduler accepts (inclusive); on PD prefill it
+    # already includes the bootstrap queue's ceiling.
     max_req_input_len = _positive_int(getattr(tm, "max_req_input_len", None))
     if max_req_input_len is not None:
-        limits.append(max_req_input_len - 1)
+        limits.append(max_req_input_len)
 
     chunked_prefill_size = getattr(server_args, "chunked_prefill_size", None)
     max_prefill_tokens = _positive_int(getattr(server_args, "max_prefill_tokens", None))
