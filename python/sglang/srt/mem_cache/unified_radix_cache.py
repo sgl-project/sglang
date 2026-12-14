@@ -1009,6 +1009,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def _disengage_exclusive_l3(self, reason: str) -> None:
         if self._exclusive_l3 is None:
             return
+        # The storage hand-offs stop waiting for the stream-fenced copies once
+        # exclusive L3 is off.
+        self.wait_fenced_writes()
         self._exclusive_l3 = None
         self._l3_moves_on_reload = False
         self._l3_pending_moves = None

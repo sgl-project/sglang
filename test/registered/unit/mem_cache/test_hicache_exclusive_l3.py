@@ -1869,6 +1869,17 @@ class _ExclusiveL3Suite:
             self.cache.reset()
         self.assertEqual(pending_at_clear, [0])
 
+    def test_turning_exclusive_l3_off_waits_for_the_fenced_copies(self):
+        """Once exclusive L3 is off the storage hand-offs no longer wait for
+        fenced copies, so turning it off (here by a detach) waits for them."""
+        self._build_fenced_prefill()
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        self.assertEqual(self.engine.pending_copies, 1)
+        detached, message = self.cache.detach_storage_backend()
+        self.assertTrue(detached, message)
+        self.assertIsNone(self.cache._exclusive_l3)
+        self.assertEqual(self.engine.pending_copies, 0)
+
     def test_reclaiming_a_device_duplicate_counts_no_loss(self):
         self._build(watermark=1.0)
         nodes = self._insert_seqs(_DEVICE_SEQS + 1)
