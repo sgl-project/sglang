@@ -52,6 +52,10 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 
 from .layers import (
     AdaLN,
@@ -1368,6 +1372,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         *,
         cache_sink,
         write,
+        conditions,
         source_cache,
         step_kv: list[StepKV] | None = None,
     ):
@@ -1381,17 +1386,13 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         saved = []
         for i, block in enumerate(self.vidu_blocks):
-            conditions, history = (
-                self.static_conditions[i],
-                [part[i] for part in cache],
-            )
             video, source, video_kv, source_kv, layer_kv = block(
                 block.forward_editing,
                 video,
                 source,
                 step,
-                conditions,
-                history,
+                conditions[i],
+                [part[i] for part in cache],
                 pos,
                 cache_sink=cache_sink,
                 source_kv=source_cache[i] if reuse_source else None,
@@ -1409,80 +1410,54 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         return self.final_layer(video, step).float(), saved
 
-    def _editing_step_graphed(
-        self,
-        *,
-        video,
-        source,
-        step,
-        pos,
-        cache,
-        cache_sink,
-        write,
-        conditions,
-        source_kv,
-    ):
-        """editing_step with every tensor it reads or produces as an argument or result.
+    @eager_on_graph
+    def _editing_step_boundary(self):
+        # Capture warmups must not notify the caller. Replay reads the live
+        # callback so a cached graph never holds onto an earlier request.
+        if not is_in_breakable_cuda_graph() and self._editing_on_step is not None:
+            self._editing_on_step()
 
-        A captured graph replays fixed addresses, so the prefill conditions and the
-        reused source KV come in as inputs and fresh source KV goes out as a result.
-        """
-        collect = source_kv == ()
-        source_cache = list(source_kv) if source_kv is not None else None
-        held, self.static_conditions = self.static_conditions, conditions
+    def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
+        # Capture the whole window so StepKV stays in the graph pool across
+        # steps. Only the final video and history KV escape the replay.
+        run = self._editing_window
+        if graphs_enabled(video.device):
+            run = graph_runner(self, "_bcg_editing", run)
+        self._editing_on_step = on_step
         try:
-            velocity, saved = self.editing_step(
-                video,
+            return run(
+                video=video,
+                source=source,
+                pos=pos,
+                cache=cache,
+                cache_sink=cache_sink,
+                conditions=self.static_conditions,
+                reuse_source=self.reuse_editing_source_kv,
+            )
+        finally:
+            self._editing_on_step = None
+
+    def _editing_window(
+        self, *, video, source, pos, cache, cache_sink, conditions, reuse_source
+    ):
+        source_cache: list[KV] | None = [] if reuse_source else None
+        step_kv: list[StepKV] = []
+        for step in range(len(self.timesteps) - 1, 0, -1):
+            if step < len(self.timesteps) - 1:
+                self._editing_step_boundary()
+            s, t = self.timesteps[step - 1], self.timesteps[step]
+            velocity, current = self.editing_step(
+                video.to(self.dtype),
                 source,
                 step,
                 pos,
                 cache,
                 cache_sink=cache_sink,
-                write=write,
+                write=step == 1,
+                conditions=conditions,
                 source_cache=source_cache,
+                step_kv=step_kv,
             )
-        finally:
-            self.static_conditions = held
-        return velocity, saved, tuple(source_cache) if collect else None
-
-    def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
-        # Source frames attend only to themselves and use modulation at t=0.
-        # Keep their per-layer keys and values for this single denoising window.
-        source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
-        # Eager steps also keep each layer's attention KV for the window; graph
-        # replays rebuild it from their captured inputs.
-        step_kv: list[StepKV] = []
-        for step in range(len(self.timesteps) - 1, 0, -1):
-            if on_step is not None and step < len(self.timesteps) - 1:
-                on_step()
-            s, t = self.timesteps[step - 1], self.timesteps[step]
-            if graphs_enabled(video.device):
-                runner = graph_runner(self, "_bcg_editing", self._editing_step_graphed)
-                velocity, current, fresh = runner(
-                    video=video.to(self.dtype),
-                    source=source,
-                    step=step,
-                    pos=pos,
-                    cache=cache,
-                    cache_sink=cache_sink,
-                    write=step == 1,
-                    conditions=self.static_conditions,
-                    source_kv=None if source_cache is None else tuple(source_cache),
-                )
-                if fresh is not None:
-                    source_cache.extend(fresh)
-            else:
-                velocity, current = self.editing_step(
-                    video.to(self.dtype),
-                    source,
-                    step,
-                    pos,
-                    cache,
-                    cache_sink=cache_sink,
-                    write=step == 1,
-                    source_cache=source_cache,
-                    step_kv=step_kv,
-                )
             video = video + velocity * (s - t)
         return video, current
 

@@ -430,3 +430,56 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
+
+    class TinyBackbone(mini.ViduS3DenseBackbone):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.device = torch.device("cuda")
+            self.dtype = torch.float32
+            self.timesteps = (0.0, 0.5, 1.0)
+            self.reuse_editing_source_kv = True
+
+        def editing_step(
+            self, video, source, step, pos, cache, *, step_kv, conditions, **kwargs
+        ):
+            # The second step must see the first step's input, even though
+            # the Euler update has already changed video.
+            if not step_kv:
+                step_kv.append(mini.StepKV(video + conditions[0], source, 0, 1))
+            kv = step_kv[0]
+            return kv.key, [mini.KV(kv.key, kv.value)]
+
+    monkeypatch.setattr(mini, "graphs_enabled", lambda device: True)
+    model = TinyBackbone()
+    calls, saved = [], []
+    # First call runs eager, second captures, third replays with fresh inputs.
+    for i in (1, 2, 3):
+        video = torch.tensor([float(i)], device=model.device)
+        model.static_conditions = (video * 2,)
+        result, history = model.editing_denoise(
+            video,
+            video,
+            None,
+            (),
+            cache_sink=False,
+            on_step=lambda i=i: calls.append(i),
+        )
+        torch.testing.assert_close(result, -2 * video)
+        saved.append(history[0].key)
+
+    assert calls == [1, 2, 3]
+    assert any(r.entries for r in model._vidu_s3_graph_runners.values())
+    assert torch.cat(saved).tolist() == [3.0, 6.0, 9.0]
+
+    def cancel():
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        model.editing_denoise(video, video, None, (), cache_sink=False, on_step=cancel)
+    retry, _ = model.editing_denoise(video, video, None, (), cache_sink=False)
+    torch.testing.assert_close(retry, -2 * video)
