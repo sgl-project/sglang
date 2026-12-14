@@ -391,15 +391,7 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids, key_limit = self._match_for_ranking(r)
-            if prefix_ids and r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if key_limit is not None or is_mm_page_proof_namespace(r.cache_salt):
-                    # The temporary tree compares individual tokens, but admission
-                    # can reuse only complete pages for recompute and media.
-                    threshold = ceil_align(threshold, self.tree_cache.page_size)
-                can_follow = key_limit is None or key_limit >= threshold
-                candidates.append((r, prefix_ids[:threshold], threshold, can_follow))
+            self._match_for_ranking(r, candidates)
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
@@ -428,8 +420,10 @@ class SchedulePlanner:
                 )
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req) -> tuple[array, Optional[int]]:
-        """Return the probed token IDs and reuse limit for in-batch prefix sharing."""
+    def _match_for_ranking(
+        self, r: Req, candidates: Optional[list[tuple[Req, array, int, bool]]] = None
+    ) -> None:
+        """Match a waiter and optionally collect it for in-batch prefix sharing."""
         token_ids = r.origin_input_ids + r.output_ids
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
@@ -437,7 +431,9 @@ class SchedulePlanner:
         # A full match can hide a shorter replayable prefix at admission's limit.
         key_limit = None
         if self.tree_cache.swa_recompute_len is not None:
-            token_ids, key_limit = r.prefix_match_input(token_ids)
+            key_limit = r.prefix_match_limit(len(token_ids))
+            if key_limit is None:
+                token_ids = array("q")
         match_kv_cache(
             r,
             self.tree_cache,
@@ -445,15 +441,27 @@ class SchedulePlanner:
             max_prefix_len=key_limit,
             probe_external=probe,
         )
-        if not self.tree_cache.probes_external_store():
-            return token_ids, key_limit
-        if probe:
-            r.external_hit_end = r.num_matched_prefix_tokens
-        else:
-            r.num_matched_prefix_tokens = max(
-                r.num_matched_prefix_tokens, r.external_hit_end
-            )
-        return token_ids, key_limit
+        if self.tree_cache.probes_external_store():
+            if probe:
+                r.external_hit_end = r.num_matched_prefix_tokens
+            else:
+                r.num_matched_prefix_tokens = max(
+                    r.num_matched_prefix_tokens, r.external_hit_end
+                )
+
+        if (
+            candidates is None
+            or not token_ids
+            or r.prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+        ):
+            return
+        threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        if key_limit is not None or is_mm_page_proof_namespace(r.cache_salt):
+            # The temporary tree compares individual tokens, but admission
+            # can reuse only complete pages for recompute and media.
+            threshold = ceil_align(threshold, self.tree_cache.page_size)
+        can_follow = key_limit is None or key_limit >= threshold
+        candidates.append((r, token_ids[:threshold], threshold, can_follow))
 
     def _match_head_window(
         self,

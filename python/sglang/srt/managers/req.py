@@ -1150,16 +1150,16 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
-    def prefix_match_input(self, token_ids: array) -> tuple[array, Optional[int]]:
+    def prefix_match_limit(self, input_len: int) -> Optional[int]:
+        """Return the raw-token cap, or None when the cache key must be empty."""
         # Token IDs do not identify override embeddings. Repeatedly refused
         # host loads also fall back to ordinary prefill.
         if (
             self.positional_embed_overrides is not None
             or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
         ):
-            return array("q"), None
-        # A raw-token limit avoids copying the prefix on every probe.
-        return token_ids, self._compute_max_prefix_len(len(token_ids))
+            return None
+        return self._compute_max_prefix_len(input_len)
 
     def init_next_round_input(
         self,
@@ -1190,9 +1190,10 @@ class Req(ReqDllmMixin):
             self.logprob_start_len = -1
 
         if tree_cache is not None:
-            token_ids_to_match, key_limit = self.prefix_match_input(
-                self.full_untruncated_fill_ids
-            )
+            token_ids_to_match = self.full_untruncated_fill_ids
+            key_limit = self.prefix_match_limit(len(token_ids_to_match))
+            if key_limit is None:
+                token_ids_to_match = array("q")
             if cow_mamba is None:
                 cow_mamba = tree_cache.supports_mamba()
             match_result = match_kv_cache(
