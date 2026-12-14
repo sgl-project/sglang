@@ -9,7 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sglang.srt.arg_groups.choices import ONLINE_QUANTIZATION_CHOICES
+from sglang.srt.arg_groups.choices import (
+    DEPRECATED_QUANTIZATION_TO_ONLINE,
+    ONLINE_QUANTIZATION_CHOICES,
+    QUANTIZATION_CHOICES,
+)
 from sglang.srt.arg_groups.moe_hook import handle_moe_kernel_config
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.serving_hook import handle_missing_default_values
@@ -126,6 +130,7 @@ class TestOnlineQuantizationCliChoices(CustomTestCase):
             "modelslim",
             "gguf",
             "compressed-tensors",
+            "modelopt_fp4",
             "unquant",
         ):
             with self.subTest(method=method):
@@ -133,6 +138,7 @@ class TestOnlineQuantizationCliChoices(CustomTestCase):
                     parser.parse_args(
                         ["--model-path", "dummy", "--online-quantization", method]
                     )
+        self.assertNotIn("modelopt_fp4", ONLINE_QUANTIZATION_CHOICES)
 
     def test_out_of_tree_plugin_extension_point_registers_online_choice(self):
         from sglang.srt.layers import quantization as quant_mod
@@ -276,6 +282,166 @@ class TestOnlineQuantizationServerArgsResolution(CustomTestCase):
         self.assertEqual(
             resolution_result(sa_mxfp8, "moe_runner_backend"), "flashinfer_trtllm"
         )
+
+    def test_legacy_pure_runtime_quantization_routes_and_warns_once(self):
+        cases = (
+            ("nvfp4_online", "nvfp4"),
+            ("mxfp_w4a8", "mxfp_w4a8"),
+            ("quark_mxfp4", "quark_mxfp4"),
+        )
+        for legacy_method, canonical in cases:
+            with self.subTest(legacy_method=legacy_method):
+                print_warning_once.cache_clear()
+                sa = ServerArgs(model_path="dummy", quantization=legacy_method)
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertLogs(
+                        "sglang.srt.utils.log_utils", level="WARNING"
+                    ) as logs,
+                ):
+                    handle_missing_default_values(sa)
+
+                self.assertEqual(sa.quantization, legacy_method)
+                self.assertIsNone(resolution_result(sa, "quantization"))
+                self.assertEqual(
+                    resolution_result(sa, "online_quantization"), canonical
+                )
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f"--online-quantization {canonical}", logs.output[0])
+
+                sa2 = ServerArgs(model_path="dummy", quantization=legacy_method)
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+                ):
+                    handle_missing_default_values(sa2)
+                self.assertIsNone(resolution_result(sa2, "quantization"))
+                self.assertEqual(
+                    resolution_result(sa2, "online_quantization"), canonical
+                )
+
+    def test_legacy_pure_runtime_prepare_server_args_and_moe_backend(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            _write_hf_checkpoint(model_dir)
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                override_platform(is_cuda=True, is_sm100=True),
+                self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+            ):
+                sa = prepare_server_args(
+                    [
+                        "--model-path",
+                        model_dir,
+                        "--device",
+                        "cuda",
+                        "--quantization",
+                        "nvfp4_online",
+                    ]
+                )
+                sa.resolve_once()
+            self.assertEqual(sa.quantization, "nvfp4_online")
+            self.assertIsNone(resolution_result(sa, "quantization"))
+            self.assertEqual(resolution_result(sa, "online_quantization"), "nvfp4")
+            self.assertEqual(
+                resolution_result(sa, "moe_runner_backend"), "flashinfer_trtllm"
+            )
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("--online-quantization nvfp4", logs.output[0])
+
+    def test_legacy_pure_runtime_not_routed_when_online_quantization_set(self):
+        for quant, online_quant in (
+            ("nvfp4_online", "fp8"),
+            ("nvfp4_online", "nvfp4"),
+            ("mxfp_w4a8", "fp8"),
+            ("quark_mxfp4", "nvfp4"),
+        ):
+            with self.subTest(quant=quant, online_quant=online_quant):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    quantization=quant,
+                    online_quantization=online_quant,
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    handle_missing_default_values(sa)
+
+    def test_closed_legacy_whitelist_rejects_new_runtime_only_methods(self):
+        from sglang.srt.layers import quantization as quant_mod
+
+        self.assertEqual(
+            set(DEPRECATED_QUANTIZATION_TO_ONLINE),
+            {"nvfp4_online", "mxfp_w4a8", "quark_mxfp4"},
+        )
+        with patch.dict(
+            QUANTIZATION_METHODS,
+            {
+                "mxfp4": Mxfp4Config,
+                "mlx_q4": MlxQuantizationConfig,
+                "mlx_q8": MlxQuantizationConfig,
+            },
+        ):
+            for choice in QUANTIZATION_CHOICES:
+                if (
+                    choice == "unquant"
+                    or not quant_mod.is_quantization_method_supported(choice)
+                ):
+                    continue
+                caps = quant_mod.get_quantization_capabilities(choice)
+                if not caps.supports_offline and caps.supports_online:
+                    self.assertIn(choice, DEPRECATED_QUANTIZATION_TO_ONLINE)
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--model-path", "dummy", "--quantization", "nvfp4"])
+
+        sa_nvfp4 = ServerArgs(model_path="dummy", quantization="nvfp4")
+        with (
+            patch(
+                "sglang.srt.arg_groups.serving_hook.get_device",
+                return_value="cuda",
+            ),
+            self.assertRaisesRegex(ValueError, "--online-quantization nvfp4"),
+        ):
+            handle_missing_default_values(sa_nvfp4)
+
+        sa_plugin = ServerArgs(model_path="dummy", quantization="custom_plugin_online")
+        with (
+            patch(
+                "sglang.srt.arg_groups.serving_hook.get_device",
+                return_value="cuda",
+            ),
+            patch.object(
+                quant_mod.current_platform, "is_out_of_tree", return_value=True
+            ),
+            patch.object(
+                quant_mod.current_platform,
+                "get_quantization_config",
+                side_effect=lambda name: (
+                    _CustomPluginOnlineQuantConfig
+                    if name == "custom_plugin_online"
+                    else None
+                ),
+            ),
+            self.assertRaisesRegex(
+                ValueError, "--online-quantization custom_plugin_online"
+            ),
+        ):
+            handle_missing_default_values(sa_plugin)
 
 
 def _write_hf_checkpoint(
@@ -590,6 +756,449 @@ class TestModelConfigOnlineProvenanceAndContract(CustomTestCase):
                     quantization="unquant",
                     online_quantization="fp8",
                 )
+
+    def test_legacy_pure_runtime_quantization_matches_online_quantization_config(self):
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        cases = (
+            ("nvfp4_online", "nvfp4", NvFp4OnlineConfig),
+            ("mxfp_w4a8", "mxfp_w4a8", Mxfp4W4A8Config),
+            ("quark_mxfp4", "quark_mxfp4", QuarkConfig),
+        )
+        with tempfile.TemporaryDirectory() as model_dir:
+            _write_hf_checkpoint(model_dir)
+            for legacy_method, canonical, expected_cls in cases:
+                with self.subTest(legacy_method=legacy_method):
+                    print_warning_once.cache_clear()
+                    sa_legacy = ServerArgs(
+                        model_path=model_dir,
+                        device="cuda",
+                        quantization=legacy_method,
+                    )
+                    with (
+                        patch(
+                            "sglang.srt.arg_groups.serving_hook.get_device",
+                            return_value="cuda",
+                        ),
+                        self.assertLogs(
+                            "sglang.srt.utils.log_utils", level="WARNING"
+                        ) as logs,
+                    ):
+                        handle_missing_default_values(sa_legacy)
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(f"--online-quantization {canonical}", logs.output[0])
+
+                    with self.assertNoLogs(
+                        "sglang.srt.utils.log_utils", level="WARNING"
+                    ):
+                        mc_legacy = ModelConfig.from_server_args(sa_legacy)
+
+                    sa_new = ServerArgs(
+                        model_path=model_dir,
+                        device="cuda",
+                        online_quantization=canonical,
+                    )
+                    with patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ):
+                        handle_missing_default_values(sa_new)
+                    mc_new = ModelConfig.from_server_args(sa_new)
+
+                    self.assertIsNone(mc_legacy.checkpoint_quantization)
+                    self.assertEqual(mc_legacy.online_quantization, canonical)
+                    self.assertEqual(mc_legacy.quantization, canonical)
+                    self.assertEqual(
+                        (
+                            mc_legacy.checkpoint_quantization,
+                            mc_legacy.online_quantization,
+                            mc_legacy.quantization,
+                        ),
+                        (
+                            mc_new.checkpoint_quantization,
+                            mc_new.online_quantization,
+                            mc_new.quantization,
+                        ),
+                    )
+                    qcfg_legacy = get_quant_config(mc_legacy, LoadConfig(), mapping)
+                    qcfg_new = get_quant_config(mc_new, LoadConfig(), mapping)
+                    self.assertIsInstance(qcfg_legacy, expected_cls)
+                    self.assertIs(type(qcfg_legacy), type(qcfg_new))
+                    self.assertEqual(
+                        qcfg_legacy.packed_modules_mapping,
+                        qcfg_new.packed_modules_mapping,
+                    )
+                    self.assertEqual(qcfg_legacy.get_name(), qcfg_new.get_name())
+
+        # Requantization sources routed from legacy --quantization
+        with tempfile.TemporaryDirectory() as fp8_dir:
+            _write_hf_checkpoint(
+                fp8_dir,
+                quantization_config={
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                    "weight_block_size": [128, 128],
+                },
+            )
+            for legacy_method, canonical, expected_cls in (
+                ("nvfp4_online", "nvfp4", NvFp4OnlineConfig),
+                ("quark_mxfp4", "quark_mxfp4", QuarkConfig),
+            ):
+                with self.subTest(fp8_requant=legacy_method):
+                    print_warning_once.cache_clear()
+                    sa = ServerArgs(
+                        model_path=fp8_dir,
+                        device="cuda",
+                        quantization=legacy_method,
+                    )
+                    with (
+                        patch(
+                            "sglang.srt.arg_groups.serving_hook.get_device",
+                            return_value="cuda",
+                        ),
+                        self.assertLogs("sglang.srt.utils.log_utils", level="WARNING"),
+                    ):
+                        handle_missing_default_values(sa)
+                    mc = ModelConfig.from_server_args(sa)
+                    self.assertEqual(mc.checkpoint_quantization, "fp8")
+                    self.assertEqual(mc.online_quantization, canonical)
+                    self.assertEqual(mc.quantization, canonical)
+                    self.assertIsInstance(
+                        get_quant_config(mc, LoadConfig(), {}), expected_cls
+                    )
+
+        with tempfile.TemporaryDirectory() as mo_fp8_dir:
+            _write_hf_checkpoint(
+                mo_fp8_dir,
+                sidecar_quant_config={
+                    "producer": {"name": "modelopt", "version": "0.29.0"},
+                    "quantization": {"quant_algo": "FP8"},
+                },
+            )
+            print_warning_once.cache_clear()
+            sa_mo_fp8 = ServerArgs(
+                model_path=mo_fp8_dir,
+                device="cuda",
+                quantization="nvfp4_online",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                self.assertLogs("sglang.srt.utils.log_utils", level="WARNING"),
+            ):
+                handle_missing_default_values(sa_mo_fp8)
+            mc_mo_fp8 = ModelConfig.from_server_args(sa_mo_fp8)
+            self.assertEqual(mc_mo_fp8.checkpoint_quantization, "modelopt_fp8")
+            self.assertEqual(mc_mo_fp8.online_quantization, "nvfp4")
+            self.assertEqual(mc_mo_fp8.quantization, "nvfp4")
+            qcfg_mo_fp8 = get_quant_config(mc_mo_fp8, LoadConfig(), {})
+            self.assertIsInstance(qcfg_mo_fp8, NvFp4OnlineConfig)
+            self.assertTrue(qcfg_mo_fp8.is_checkpoint_fp8_serialized)
+
+        with tempfile.TemporaryDirectory() as mo_nvfp4_dir:
+            _write_hf_checkpoint(
+                mo_nvfp4_dir,
+                sidecar_quant_config={
+                    "producer": {"name": "modelopt", "version": "0.29.0"},
+                    "quantization": {"quant_algo": "NVFP4", "group_size": 16},
+                },
+            )
+            print_warning_once.cache_clear()
+            sa_mo_nvfp4 = ServerArgs(
+                model_path=mo_nvfp4_dir,
+                device="cuda",
+                quantization="quark_mxfp4",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                self.assertLogs("sglang.srt.utils.log_utils", level="WARNING"),
+            ):
+                handle_missing_default_values(sa_mo_nvfp4)
+            mc_mo_nvfp4 = ModelConfig.from_server_args(sa_mo_nvfp4)
+            self.assertEqual(mc_mo_nvfp4.checkpoint_quantization, "modelopt_fp4")
+            self.assertEqual(mc_mo_nvfp4.online_quantization, "quark_mxfp4")
+            self.assertEqual(mc_mo_nvfp4.quantization, "quark_mxfp4")
+            qcfg_mo_nvfp4 = get_quant_config(mc_mo_nvfp4, LoadConfig(), {})
+            self.assertIsInstance(qcfg_mo_nvfp4, QuarkConfig)
+            self.assertIsInstance(
+                qcfg_mo_nvfp4.dequantization_config, Nvfp4SourceConfig
+            )
+
+    def test_legacy_dual_mode_quantization_routes_on_bf16_and_skips_offline(self):
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        dual_mode_cases = (
+            ("fp8", Fp8Config),
+            ("mxfp8", Fp8Config),
+            ("mxfp4", Mxfp4Config),
+            ("bitsandbytes", BitsAndBytesConfig),
+            ("mlx_q4", MlxQuantizationConfig),
+            ("mlx_q8", MlxQuantizationConfig),
+        )
+        with (
+            tempfile.TemporaryDirectory() as model_dir,
+            patch.dict(
+                QUANTIZATION_METHODS,
+                {
+                    "mxfp4": Mxfp4Config,
+                    "mlx_q4": MlxQuantizationConfig,
+                    "mlx_q8": MlxQuantizationConfig,
+                },
+            ),
+        ):
+            _write_hf_checkpoint(model_dir)
+            for method, expected_cls in dual_mode_cases:
+                with self.subTest(mode="bf16", method=method):
+                    print_warning_once.cache_clear()
+                    sa = ServerArgs(
+                        model_path=model_dir,
+                        device="cuda",
+                        quantization=method,
+                    )
+                    with (
+                        patch(
+                            "sglang.srt.arg_groups.serving_hook.get_device",
+                            return_value="cuda",
+                        ),
+                        self.assertNoLogs(
+                            "sglang.srt.utils.log_utils", level="WARNING"
+                        ),
+                    ):
+                        handle_missing_default_values(sa)
+                    self.assertEqual(resolution_result(sa, "quantization"), method)
+                    self.assertIsNone(resolution_result(sa, "online_quantization"))
+
+                    with self.assertLogs(
+                        "sglang.srt.utils.log_utils", level="WARNING"
+                    ) as logs:
+                        mc_legacy = ModelConfig.from_server_args(sa)
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(f"--online-quantization {method}", logs.output[0])
+
+                    with self.assertNoLogs(
+                        "sglang.srt.utils.log_utils", level="WARNING"
+                    ):
+                        ModelConfig.from_server_args(sa)
+
+                    mc_new = ModelConfig(
+                        model_path=model_dir, online_quantization=method
+                    )
+                    self.assertIsNone(mc_legacy.checkpoint_quantization)
+                    self.assertEqual(mc_legacy.online_quantization, method)
+                    self.assertEqual(mc_legacy.quantization, method)
+                    self.assertEqual(
+                        (
+                            mc_legacy.checkpoint_quantization,
+                            mc_legacy.online_quantization,
+                            mc_legacy.quantization,
+                        ),
+                        (
+                            mc_new.checkpoint_quantization,
+                            mc_new.online_quantization,
+                            mc_new.quantization,
+                        ),
+                    )
+                    qcfg_legacy = get_quant_config(mc_legacy, LoadConfig(), mapping)
+                    qcfg_new = get_quant_config(mc_new, LoadConfig(), mapping)
+                    self.assertIsInstance(qcfg_legacy, expected_cls)
+                    self.assertIs(type(qcfg_legacy), type(qcfg_new))
+                    self.assertEqual(
+                        qcfg_legacy.packed_modules_mapping,
+                        qcfg_new.packed_modules_mapping,
+                    )
+                    self.assertEqual(qcfg_legacy.get_name(), qcfg_new.get_name())
+
+            offline_cases = (
+                (
+                    "fp8_inline",
+                    "fp8",
+                    {
+                        "quant_method": "fp8",
+                        "activation_scheme": "dynamic",
+                        "fmt": "e4m3",
+                    },
+                    None,
+                ),
+                (
+                    "mxfp8_inline",
+                    "mxfp8",
+                    {"quant_method": "mxfp8", "activation_scheme": "dynamic"},
+                    None,
+                ),
+                (
+                    "mxfp8_sidecar",
+                    "mxfp8",
+                    None,
+                    {
+                        "producer": {"name": "modelopt", "version": "0.29.0"},
+                        "quantization": {"quant_algo": "MXFP8"},
+                    },
+                ),
+                ("mxfp4_inline", "mxfp4", {"quant_method": "mxfp4"}, None),
+                (
+                    "bnb_inline",
+                    "bitsandbytes",
+                    {"quant_method": "bitsandbytes", "load_in_4bit": True},
+                    None,
+                ),
+                ("mlx_q4_inline", "mlx_q4", {"group_size": 64, "bits": 4}, None),
+                ("mlx_q8_inline", "mlx_q8", {"group_size": 64, "bits": 8}, None),
+            )
+            for case_name, method, inline_cfg, sidecar_cfg in offline_cases:
+                with (
+                    self.subTest(mode="offline", case=case_name),
+                    tempfile.TemporaryDirectory() as offline_dir,
+                ):
+                    print_warning_once.cache_clear()
+                    _write_hf_checkpoint(
+                        offline_dir,
+                        quantization_config=inline_cfg,
+                        sidecar_quant_config=sidecar_cfg,
+                    )
+                    sa = ServerArgs(
+                        model_path=offline_dir,
+                        device="cuda",
+                        quantization=method,
+                    )
+                    with (
+                        patch(
+                            "sglang.srt.arg_groups.serving_hook.get_device",
+                            return_value="cuda",
+                        ),
+                        self.assertNoLogs(
+                            "sglang.srt.utils.log_utils", level="WARNING"
+                        ),
+                    ):
+                        handle_missing_default_values(sa)
+                        mc_offline = ModelConfig.from_server_args(sa)
+                    self.assertEqual(mc_offline.checkpoint_quantization, method)
+                    self.assertIsNone(mc_offline.online_quantization)
+                    self.assertEqual(mc_offline.quantization, method)
+
+    def test_legacy_modelopt_fp4_online_warning_and_offline_silence(self):
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+        from sglang.srt.layers.quantization.nvfp4_online import (
+            _ModelOptFp4OnlineConfig,
+        )
+
+        # 1. BF16 checkpoint -> legacy online MoE path + warning pointing to nvfp4
+        with tempfile.TemporaryDirectory() as bf16_dir:
+            _write_hf_checkpoint(bf16_dir)
+            print_warning_once.cache_clear()
+            sa_bf16 = ServerArgs(
+                model_path=bf16_dir,
+                device="cuda",
+                quantization="modelopt_fp4",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="cuda",
+                ),
+                self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+            ):
+                handle_missing_default_values(sa_bf16)
+
+            with self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs:
+                mc_bf16 = ModelConfig.from_server_args(sa_bf16)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("--online-quantization nvfp4", logs.output[0])
+            self.assertIsNone(mc_bf16.checkpoint_quantization)
+            self.assertEqual(mc_bf16.online_quantization, "modelopt_fp4")
+            self.assertEqual(mc_bf16.quantization, "modelopt_fp4")
+            qcfg_bf16 = get_quant_config(mc_bf16, LoadConfig(), {})
+            self.assertIsInstance(qcfg_bf16, _ModelOptFp4OnlineConfig)
+            self.assertEqual(qcfg_bf16.get_name(), "modelopt_fp4")
+            self.assertFalse(qcfg_bf16.is_checkpoint_nvfp4_serialized)
+            self.assertFalse(qcfg_bf16.use_per_token_activation)
+
+        # 2. FP8 checkpoint -> legacy online MoE requant + warning pointing to nvfp4
+        with tempfile.TemporaryDirectory() as fp8_dir:
+            _write_hf_checkpoint(
+                fp8_dir,
+                quantization_config={
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                    "weight_block_size": [128, 128],
+                },
+            )
+            print_warning_once.cache_clear()
+            sa_fp8 = ServerArgs(
+                model_path=fp8_dir,
+                device="cuda",
+                quantization="modelopt_fp4",
+            )
+            with patch(
+                "sglang.srt.arg_groups.serving_hook.get_device",
+                return_value="cuda",
+            ):
+                handle_missing_default_values(sa_fp8)
+
+            with self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs:
+                mc_fp8 = ModelConfig.from_server_args(sa_fp8)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("--online-quantization nvfp4", logs.output[0])
+            self.assertEqual(mc_fp8.checkpoint_quantization, "fp8")
+            self.assertEqual(mc_fp8.online_quantization, "modelopt_fp4")
+            self.assertEqual(mc_fp8.quantization, "modelopt_fp4")
+            qcfg_fp8 = get_quant_config(mc_fp8, LoadConfig(), {})
+            self.assertIsInstance(qcfg_fp8, _ModelOptFp4OnlineConfig)
+            self.assertTrue(qcfg_fp8.is_checkpoint_fp8_serialized)
+            self.assertFalse(qcfg_fp8.use_per_token_activation)
+
+        # 3. Offline ModelOpt FP4 checkpoints -> silent offline path
+        offline_variants = (
+            (
+                "sidecar_nvfp4",
+                None,
+                {
+                    "producer": {"name": "modelopt", "version": "0.29.0"},
+                    "quantization": {"quant_algo": "NVFP4", "group_size": 16},
+                },
+            ),
+            (
+                "inline_nvfp4",
+                {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16},
+                None,
+            ),
+            ("inline_generic_modelopt", {"quant_method": "modelopt"}, None),
+        )
+        for name, inline_cfg, sidecar_cfg in offline_variants:
+            with (
+                self.subTest(offline_variant=name),
+                tempfile.TemporaryDirectory() as mo_dir,
+            ):
+                print_warning_once.cache_clear()
+                _write_hf_checkpoint(
+                    mo_dir,
+                    quantization_config=inline_cfg,
+                    sidecar_quant_config=sidecar_cfg,
+                )
+                sa_offline = ServerArgs(
+                    model_path=mo_dir,
+                    device="cuda",
+                    quantization="modelopt_fp4",
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.serving_hook.get_device",
+                        return_value="cuda",
+                    ),
+                    self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+                ):
+                    handle_missing_default_values(sa_offline)
+                    mc_offline = ModelConfig.from_server_args(sa_offline)
+                self.assertEqual(mc_offline.checkpoint_quantization, "modelopt_fp4")
+                self.assertIsNone(mc_offline.online_quantization)
+                self.assertEqual(mc_offline.quantization, "modelopt_fp4")
+                if sidecar_cfg is not None or (
+                    inline_cfg is not None and "quant_algo" in inline_cfg
+                ):
+                    qcfg_offline = get_quant_config(mc_offline, LoadConfig(), {})
+                    self.assertIsInstance(qcfg_offline, ModelOptFp4Config)
 
 
 if __name__ == "__main__":

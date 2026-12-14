@@ -10,7 +10,11 @@ import random
 import socket
 from typing import Any
 
-from sglang.srt.arg_groups.choices import normalize_online_quantization
+from sglang.srt.arg_groups.choices import (
+    DEPRECATED_QUANTIZATION_TO_ONLINE,
+    normalize_online_quantization,
+    warn_deprecated_quantization_for_online,
+)
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -627,6 +631,34 @@ def handle_missing_default_values(server_args: Any):
             "_handle_missing_default_values",
             online_quantization=online_quantization,
         )
+
+    # Route closed transitional pure-runtime `--quantization` values to
+    # `online_quantization` when `--online-quantization` was not provided.
+    if cfg.quantization is not None and online_quantization is None:
+        lowered_quant = cfg.quantization.lower()
+        if lowered_quant in DEPRECATED_QUANTIZATION_TO_ONLINE:
+            online_quantization = warn_deprecated_quantization_for_online(lowered_quant)
+            declare_resolution(
+                server_args,
+                "_handle_missing_default_values",
+                quantization=None,
+                online_quantization=online_quantization,
+            )
+        elif lowered_quant != "unquant":
+            from sglang.srt.layers.quantization import (
+                get_quantization_capabilities,
+                is_quantization_method_supported,
+            )
+
+            if is_quantization_method_supported(lowered_quant):
+                quant_caps = get_quantization_capabilities(lowered_quant)
+                if not quant_caps.supports_offline and quant_caps.supports_online:
+                    raise ValueError(
+                        f"Quantization method '{cfg.quantization}' is a runtime-only "
+                        "quantization method and cannot be passed via "
+                        f"`--quantization`. Use `--online-quantization {lowered_quant}` "
+                        "instead."
+                    )
 
     # Resolve --quantization unquant before model config validation. Record
     # the explicit opt-out so later auto-detection does not re-enable

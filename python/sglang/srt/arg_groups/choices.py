@@ -1,6 +1,7 @@
 """Shared config choices, re-exported by server_args for plugin compatibility."""
 
 import argparse
+from types import MappingProxyType
 from typing import Any, Callable, Optional
 
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
@@ -32,8 +33,10 @@ LOAD_FORMAT_CHOICES = [
     "runai_streamer",
 ]
 
-# TODO: this list should likely contain only methods that support online quantization, or that support using custom quantization classes compatible with a given `quant_method` in config.json.
-# Some of the choices here do NOT support online quantization.
+# Offline checkpoint formats for `--quantization`, plus dual-mode formats and
+# the closed transitional runtime-only compatibility entries below. New
+# runtime-only quantization methods must be registered in
+# `ONLINE_QUANTIZATION_CHOICES` only.
 QUANTIZATION_CHOICES = [
     "awq",
     "fp8",  # MOE + linear online quantization.
@@ -89,6 +92,38 @@ ONLINE_QUANTIZATION_CHOICES = [
 ONLINE_QUANTIZATION_ALIASES = {
     "nvfp4_online": "nvfp4",
 }
+
+# Closed transitional compatibility map for legacy `--quantization <online>`
+# callers. Do not add new runtime-only quantization methods here; register new
+# runtime-only methods in `ONLINE_QUANTIZATION_CHOICES` only.
+DEPRECATED_QUANTIZATION_TO_ONLINE = MappingProxyType(
+    {
+        "nvfp4_online": "nvfp4",
+        "mxfp_w4a8": "mxfp_w4a8",
+        "quark_mxfp4": "quark_mxfp4",
+    }
+)
+
+DEPRECATED_QUANTIZATION_ONLINE_TARGETS = MappingProxyType(
+    {
+        **DEPRECATED_QUANTIZATION_TO_ONLINE,
+        "modelopt_fp4": "nvfp4",
+    }
+)
+
+
+def warn_deprecated_quantization_for_online(method: str) -> str:
+    """Warn once when `--quantization <method>` triggers runtime quantization."""
+    from sglang.srt.utils.log_utils import print_warning_once
+
+    lowered = method.lower()
+    target = DEPRECATED_QUANTIZATION_ONLINE_TARGETS.get(lowered, lowered)
+    print_warning_once(
+        f"`--quantization {lowered}` is deprecated for runtime weight "
+        "quantization and will be removed in a future release. Use "
+        f"`--online-quantization {target}` instead."
+    )
+    return target
 
 
 def normalize_online_quantization(method: Optional[str]) -> Optional[str]:

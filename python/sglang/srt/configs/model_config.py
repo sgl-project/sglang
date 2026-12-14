@@ -2563,7 +2563,10 @@ class ModelConfig:
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.arg_groups.choices import normalize_online_quantization
+        from sglang.srt.arg_groups.choices import (
+            normalize_online_quantization,
+            warn_deprecated_quantization_for_online,
+        )
         from sglang.srt.layers.quantization import (
             QUANTIZATION_METHODS,
             get_quantization_capabilities,
@@ -2891,6 +2894,9 @@ class ModelConfig:
                 else:
                     self.checkpoint_quantization = self.quantization
                     self.online_quantization = None
+
+        if cli_online is None and self.online_quantization is not None:
+            warn_deprecated_quantization_for_online(self.online_quantization)
 
         if self.quantization is not None:
             if not is_quantization_method_supported(self.quantization):
