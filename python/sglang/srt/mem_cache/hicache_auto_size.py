@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MambaStateBufferInfo,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -167,7 +167,9 @@ def _size_hicache_by_headroom() -> None:
         return
     requested = memory.hicache_size
     entries = parse_hicache_size_by_headroom(spec)
-    headroom_gib = host_memory_headroom_bytes() / 1024**3
+    # Like the explicit-size budget, fall back to host memory when cgroup
+    # discovery fails.
+    headroom_gib = available_host_memory_bytes(allow_cgroup_fallback=True) / 1024**3
     size = _hicache_size_for_headroom(
         headroom_gib=headroom_gib, entries=entries, default_size=requested
     )
