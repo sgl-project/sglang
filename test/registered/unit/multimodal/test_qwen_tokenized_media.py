@@ -64,7 +64,9 @@ from transformers import (
 )
 
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
@@ -79,6 +81,9 @@ from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
+)
+from sglang.srt.multimodal.token_space_mm_process.registry import (
+    register_token_space_models,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
@@ -485,6 +490,67 @@ class TestQwenTokenizedMedia(CustomTestCase):
                 for item in legacy.mm_items
             ],
         )
+
+    def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
+        """Built by the server's factory, the token-space route hands the scheduler
+        pixel values in the model dtype, with the legacy route's bytes."""
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        config = _qwen3_vl_config()
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+            enable_token_space_processor=True,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        # a visible pre-sm80 GPU keeps fp32 pixels, so pin the branch without one
+        no_cuda = patch.object(base_processor, "is_cuda", return_value=False)
+        no_cuda.start()
+        self.addCleanup(no_cuda.stop)
+        register_token_space_models()
+        native = get_mm_processor(
+            config,
+            server_args,
+            hf_processor,
+            None,
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        )
+        self.addCleanup(native.shutdown)
+        self.assertIsInstance(native, TokenSpaceSGLangProcessor)
+        legacy_processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy_processor.shutdown)
+        legacy_processor.bind_model_dtype(torch.bfloat16)
+        prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
+        images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
+        legacy = asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=prompt,
+                request_obj=GenerateReqInput(text=prompt, image_data=images),
+            )
+        )
+        served = asyncio.run(
+            native.process_mm_data_async(
+                image_data=images,
+                input_text=hf_processor.tokenizer.encode(
+                    prompt, add_special_tokens=False
+                ),
+            )
+        )
+        self.assertEqual(
+            [item.feature.dtype for item in served.mm_items], [torch.bfloat16] * 2
+        )
+        self.assert_same_output(served, legacy)
+        native._core.strategy.video_config = {}
+        frames = torch.full((16, 3, 64, 64), 127, dtype=torch.uint8)
+        video = _process_media(native, videos=[frames])
+        self.assertIs(video["pixel_values_videos"].dtype, torch.bfloat16)
 
     def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
         """An image prompt is encoded in an io thread, so it must not reconfigure
