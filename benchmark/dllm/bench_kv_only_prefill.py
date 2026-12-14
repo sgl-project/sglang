@@ -1,6 +1,7 @@
 """Measure cold-prefix first-text and completion latency through /generate.
 
-Run against a server started with SGLANG_ENABLE_DLLM_KV_ONLY_PREFILL=0 or 1.
+Eligible LLaDA2 servers use KV-only prefill automatically. For a full-forward
+baseline, add --enable-return-hidden-states without changing the backends.
 Input JSONL records contain input_ids and optional uid, dataset, and input_sha.
 Use the same manifest, ordering, and batch size for both server configurations.
 """
@@ -15,12 +16,13 @@ from pathlib import Path
 import requests
 
 
-def measure(session, base_url, records, max_new_tokens, timeout):
+def measure(session, base_url, records, max_new_tokens, timeout, *, incremental):
     response = session.post(base_url + "/flush_cache?timeout=30", timeout=timeout)
     response.raise_for_status()
     first_text = [None] * len(records)
     completed = [None] * len(records)
-    outputs = [None] * len(records)
+    output_ids = [[] for _ in records]
+    finish_reasons = [None] * len(records)
     start = time.perf_counter()
     with session.post(
         base_url + "/generate",
@@ -42,20 +44,26 @@ def measure(session, base_url, records, max_new_tokens, timeout):
                 continue
             result = json.loads(line[6:])
             elapsed = (time.perf_counter() - start) * 1000
+            if "error" in result:
+                raise RuntimeError(f"Generation failed: {result['error']}")
             index = result.get("index", 0)
-            finish_reason = result.get("meta_info", {}).get("finish_reason")
+            finish_reason = result["meta_info"]["finish_reason"]
             if finish_reason and finish_reason.get("type") == "abort":
                 raise RuntimeError(f"Generation aborted: {finish_reason}")
+            if incremental:
+                output_ids[index].extend(result["output_ids"])
+            elif finish_reason:
+                output_ids[index] = result["output_ids"]
             if result.get("text", "").strip() and first_text[index] is None:
                 first_text[index] = elapsed
             if finish_reason:
                 completed[index] = elapsed
-                outputs[index] = result
-    if any(result is None for result in outputs):
+                finish_reasons[index] = finish_reason
+    if any(reason is None for reason in finish_reasons):
         raise RuntimeError("The stream ended before every request completed")
     rows = []
-    for index, (record, result) in enumerate(zip(records, outputs, strict=True)):
-        ids = result["output_ids"]
+    for index, record in enumerate(records):
+        ids = output_ids[index]
         rows.append(
             {
                 "uid": record.get("uid"),
@@ -68,7 +76,7 @@ def measure(session, base_url, records, max_new_tokens, timeout):
                 "output_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
                 "first_text_ms": first_text[index],
                 "e2e_ms": completed[index],
-                "finish_reason": result["meta_info"]["finish_reason"],
+                "finish_reason": finish_reasons[index],
             }
         )
     return rows
@@ -107,18 +115,32 @@ def main():
         requests.Session() as session,
         args.output.open("w", encoding="utf-8") as output,
     ):
+        info = session.get(args.base_url + "/server_info", timeout=args.timeout)
+        info.raise_for_status()
+        incremental = info.json()["incremental_streaming_output"]
         for _ in range(args.warmup):
             measure(
-                session, args.base_url, records[: args.batch_size], 32, args.timeout
+                session,
+                args.base_url,
+                records[: args.batch_size],
+                32,
+                args.timeout,
+                incremental=incremental,
             )
         for offset in range(0, len(records), args.batch_size):
             batch = records[offset : offset + args.batch_size]
             rows = measure(
-                session, args.base_url, batch, args.max_new_tokens, args.timeout
+                session,
+                args.base_url,
+                batch,
+                args.max_new_tokens,
+                args.timeout,
+                incremental=incremental,
             )
             measurements.extend(rows)
             for row in rows:
-                output.write(json.dumps(row) + "\n")
+                output.write(json.dumps(row) + "
+")
             output.flush()
     first_text = [
         row["first_text_ms"] for row in measurements if row["first_text_ms"] is not None
