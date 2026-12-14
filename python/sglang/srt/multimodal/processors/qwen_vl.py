@@ -52,6 +52,8 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     MAX_PIXELS,
     MIN_PIXELS,
     _get_processor_video_config,
+    is_qwen4_vl_processor,
+    normalize_qwen_chat_messages,
     preprocess_video_sync,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
@@ -283,9 +285,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             self._processor = with_exact_gpu_image_preprocess(_processor)
 
         # Qwen4VLProcessor expands the media placeholders of the ids it is given.
-        self._hf_processor_takes_input_ids = (
-            type(_processor).__name__ == "Qwen4VLProcessor"
-        )
+        self._hf_processor_takes_input_ids = is_qwen4_vl_processor(_processor)
         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
         self.IM_TOKEN_ID = hf_config.image_token_id
@@ -313,6 +313,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
 
     @property
     def spatial_merge_size(self):
