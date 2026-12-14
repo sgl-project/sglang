@@ -8,7 +8,7 @@ import time
 import zlib
 from array import array
 from collections import deque
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
@@ -26,7 +26,9 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -99,6 +101,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    unpack_device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -195,6 +198,37 @@ device_module = get_device_module()
 # A drain is an object gather over the attention groups whatever its size,
 # so residency events coalesce this long instead of gathering every step.
 _STORAGE_KV_EVENT_DRAIN_INTERVAL_S = 0.1
+# Arbitrary; far above the few rounds a stage takes to report in a new epoch.
+_STORAGE_UNREPORTED_WARN_ROUNDS = 1000
+# Port, host length, host bytes (an IPv6 literal fits).
+_PP_STORE_ADDRESS_SLOTS = 2 + 64
+# Arbitrary; failed ticks in a row before PP0 escalates to one error.
+_PP_STORE_OPEN_ERROR_TICKS = 100
+
+
+class _PPSyncAddressRelay:
+    """PPConsensusStore's PP-group handle: sends PP0's address down the HiCache
+    PP-sync channel in tick order. A collective would make PP0 wait for stages
+    that receive the attach only after PP0's tick (PD prefill forwards it later)."""
+
+    def __init__(self, cache: UnifiedRadixCache):
+        self._cache = cache
+        self.exchanged = False
+        self.address: Optional[tuple[str, int]] = None
+
+    def broadcast_object(self, obj, src=0):
+        data = torch.zeros(_PP_STORE_ADDRESS_SLOTS, dtype=torch.int64)
+        if obj is not None:
+            host = list(obj[0].encode())
+            data[0], data[1] = obj[1], len(host)
+            data[2 : 2 + len(host)] = torch.tensor(host)
+        self._cache._pp_sync(data)
+        self.exchanged = True
+        port, size = data[:2].tolist()
+        if port == 0:
+            raise RuntimeError("PP0 has no HiCache PP store this tick")
+        self.address = (bytes(data[2 : 2 + size].tolist()).decode(), port)
+        return self.address
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -248,6 +282,19 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
+    # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
+    _pp_ready_store: Optional[PPConsensusStore] = None
+    # Whether this cache opens that store, in the first tick with storage on.
+    _pp_store_expected: bool = False
+    # PP0's failed store opens in a row, for one warning and one later error.
+    _pp_store_open_failures: int = 0
+    # Per-queue counts every stage drained in lockstep this epoch.
+    _storage_drained: tuple[int, ...] = ()
+    # Bumped by each reset and rank-local drain on every stage; part of each store key.
+    _storage_epoch: int = 0
+    # PP0's rounds in a row with a silent stage while it has items queued.
+    _storage_unreported_rounds: int = 0
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
@@ -264,6 +311,7 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
+    linker: Optional[UnifiedCacheLinkerWrapper] = None
 
     def __init__(
         self,
@@ -513,7 +561,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
-            send_work = torch.distributed.isend(
+            send_work = isend_outside_profiler(
                 copy_of_data,
                 group_dst=self.pp_rank + 1,
                 group=self.pp_group,
@@ -591,6 +639,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # ongoing_backup: the ack drain settles every write at a rank-agreed
         # written prefix of this span (buffer mode reads it from its entry).
         self._backup_requested_tokens: dict[int, int] = {}
+        self._restart_storage_totals()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -735,6 +784,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+        self._pp_store_expected = (
+            self.pp_size > 1
+            and self.pp_group is not None
+            and self.host_memory_mode == "cache"
+        )
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)
@@ -917,10 +971,13 @@ class UnifiedRadixCache(BasePrefixCache):
             step = self.tree_core.begin_insert(params)
             while True:
                 self._apply_cache_actions(step.actions)
-                if step.result is not None:
+                result = step.result
+                if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
-                    assert not step.result.cache_actions
-                    return step.result
+                    assert not result.cache_actions
+                    if self.linker is not None and not result.rotation_tail_declined:
+                        self.linker.publish_inserted_kv(result.last_device_node)
+                    return result
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
@@ -2195,8 +2252,8 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, FreeDeviceKV):
             # tree values are page-aligned copies of a kv row: page-exact segments
             storage = self.kv_storage()
-            for indices in action.indices:
-                storage.free_token_rows(indices)
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
+                storage.free_token_rows(indices, rotation_base=phase)
         elif isinstance(action, FreeDeviceKVFullOnly):
             storage = self.kv_storage()
             for indices in action.indices:
@@ -4274,21 +4331,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         buffer_mode = self.host_memory_mode == "buffer_only"
 
-        def _try_alloc_storage_hit(operation) -> bool:
+        def _try_alloc_storage_hit(
+            operation, info: Optional[_OngoingPrefetch] = None
+        ) -> bool:
             """Allocate the hit-sized bounce and launch the transfer.
             Returns False when staging pressure defers the allocation
             (buffer mode parks and retries; cache mode revokes)."""
             request = operation.handle
-            info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
             if info is None:
-                return True  # aborted/cleaned; nothing to retry
-            if operation.is_terminated():
-                if operation.deadline_expired:
-                    # Cut by the tick vote while parked: same reason as the poll.
-                    self._finish_storage_prefetch(request, 0, reason="deadline")
-                self.revoke_pending_prefetch(request)
-                return True
+                info = self.ongoing_prefetch.get(request)
+                if info is None or info.operation is not operation:
+                    return (
+                        True  # aborted/cleaned or superseded by retry; nothing to retry
+                    )
+                if operation.is_terminated():
+                    if operation.deadline_expired:
+                        # Cut by the tick vote while parked: same reason as the poll.
+                        self._finish_storage_prefetch(request, 0, reason="deadline")
+                    self.revoke_pending_prefetch(request)
+                    return True
 
             if buffer_mode and cc.prefetch_rate_limited():
                 # Pool is load-saturated: hold the KNOWN hit until staged
@@ -4415,8 +4477,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
-                if info is None:
-                    if hit_tokens > 0:
+                if info is None or info.operation is not operation:
+                    if info is None and hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
                     continue
                 self._record_storage_swa_gap(operation)
@@ -4455,7 +4517,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 parked_ahead = buffer_mode and bool(
                     self.buffer_pipeline.pending_hit_allocs
                 )
-                if parked_ahead or not _try_alloc_storage_hit(operation):
+                if parked_ahead or not _try_alloc_storage_hit(operation, info):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
@@ -4652,6 +4714,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
 
     def drain_storage_control_queues(self) -> None:
+        """PP=1 only (test kits): under PP, check_hicache_events drains only what
+        every stage has received."""
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = list(extra_release_queues)
@@ -4708,6 +4772,7 @@ class UnifiedRadixCache(BasePrefixCache):
             },
             log_metrics=False,
         )
+        self._restart_storage_totals()
 
     # ---- HiCache: Storage backend lifecycle (delegated) ----
 
@@ -4765,6 +4830,121 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def _storage_queue_sizes(
+        self, extra_pool_names: tuple[PoolName, ...]
+    ) -> tuple[int, ...]:
+        cc = self.cache_controller
+        return (
+            cc.prefetch_hit_queue.qsize(),
+            cc.ack_prefetch_queue.qsize(),
+            cc.ack_backup_queue.qsize(),
+            cc.host_mem_release_queue.qsize(),
+            *(cc.extra_host_mem_release_queues[n].qsize() for n in extra_pool_names),
+        )
+
+    def _open_pp_ready_store(self) -> None:
+        # Runs in the tick, where storage is on at the same point on every stage.
+        if not self._pp_store_expected or self._pp_ready_store is not None:
+            return
+        relay = _PPSyncAddressRelay(self)
+        try:
+            self._pp_ready_store = PPConsensusStore(self.pp_size, self.pp_rank, relay)
+        except Exception:
+            if not relay.exchanged:
+                # Keep the PP-sync stream aligned: PP0 says "no store", the rest hear it.
+                with suppress(RuntimeError):
+                    relay.broadcast_object(None)
+            if relay.address is not None:
+                raise  # PP0 opened a store this rank cannot join
+            if self.pp_rank == 0:
+                self._pp_store_open_failures += 1
+                if self._pp_store_open_failures in (1, _PP_STORE_OPEN_ERROR_TICKS):
+                    log = (
+                        logger.warning
+                        if self._pp_store_open_failures == 1
+                        else logger.error
+                    )
+                    log(
+                        "HiCache PP storage drain: PP0 could not open its PP store "
+                        "(%d ticks in a row); retrying every tick, and nothing is "
+                        "drained until it opens.",
+                        self._pp_store_open_failures,
+                        exc_info=True,
+                    )
+
+    def _storage_ready_key(self, index: int) -> str:
+        return f"hicache_storage:{self._storage_epoch}:{index}"
+
+    def _storage_drained_counts(self, num_queues: int) -> tuple[int, ...]:
+        # Sized on the first report of an epoch; the extra host pools are fixed by then.
+        if not self._storage_drained:
+            self._storage_drained = (0,) * num_queues
+        return self._storage_drained
+
+    def _report_storage_totals(self, sizes: tuple[int, ...]) -> None:
+        # Items received so far (drained + queued) only grow, so PP0 may read
+        # a stale total and still never ask a stage for more than it holds.
+        drained = self._storage_drained_counts(len(sizes))
+        for index, (done, size) in enumerate(zip(drained, sizes)):
+            key = self._storage_ready_key(index)
+            if self._pp_ready_store.get(key) != done + size:
+                self._pp_ready_store[key] = done + size
+
+    def _min_storage_totals(self, sizes: tuple[int, ...]) -> tuple[int, ...]:
+        drained = self._storage_drained_counts(len(sizes))
+        store = self._pp_ready_store
+        peer_totals = [
+            (
+                store.collect(self._storage_ready_key(index))[1:]
+                if store is not None
+                else [None] * (self.pp_size - 1)
+            )
+            for index in range(len(sizes))
+        ]
+        self._warn_on_unreported_stages(sizes=sizes, peer_totals=peer_totals)
+        # A stage that has not reported in this epoch holds nothing undrained.
+        return tuple(
+            min(done + size, *(done if t is None else t for t in totals)) - done
+            for done, size, totals in zip(drained, sizes, peer_totals)
+        )
+
+    def _warn_on_unreported_stages(
+        self, *, sizes: tuple[int, ...], peer_totals: list[list[Optional[int]]]
+    ) -> None:
+        # Epochs out of step (unequal resets or detaches across stages) look like
+        # a stage that never reports: PP0 relays 0 and the queues only grow.
+        unreported = any(sizes) and any(None in totals for totals in peer_totals)
+        self._storage_unreported_rounds = (
+            self._storage_unreported_rounds + 1 if unreported else 0
+        )
+        if self._storage_unreported_rounds == _STORAGE_UNREPORTED_WARN_ROUNDS:
+            missing = sorted(
+                {
+                    rank
+                    for totals in peer_totals
+                    for rank, total in enumerate(totals, start=1)
+                    if total is None
+                }
+            )
+            logger.warning(
+                "HiCache PP storage drain: PP ranks %s sent no queue totals for "
+                "storage epoch %d in %d rounds while PP0 has items queued; nothing "
+                "is drained until they do (epochs out of step across stages?).",
+                missing,
+                self._storage_epoch,
+                self._storage_unreported_rounds,
+            )
+
+    def _restart_storage_totals(self) -> None:
+        # A rank-local drain or clear desyncs the drained counts; a new epoch
+        # keeps PP0 from reading totals counted against the old ones.
+        if self._pp_ready_store is not None:
+            for index in range(len(self._storage_drained)):
+                self._pp_ready_store.pop(self._storage_ready_key(index))
+        self._storage_epoch += 1
+        self._storage_drained = ()
+        self._storage_unreported_rounds = 0
+
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -4780,20 +4960,18 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes = (
                 (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
             )
+            if self._pp_ready_store is not None and self.enable_storage:
+                self._report_storage_totals(self._storage_queue_sizes(extra_pool_names))
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
-                (
-                    cc.prefetch_hit_queue.qsize(),
-                    cc.ack_prefetch_queue.qsize(),
-                    cc.ack_backup_queue.qsize(),
-                    cc.host_mem_release_queue.qsize(),
-                    *(extra_release_queues[name].qsize() for name in extra_pool_names),
-                )
+                self._storage_queue_sizes(extra_pool_names)
                 if self.enable_storage
                 else ()
             )
+            if self._pp_store_expected and storage_queue_sizes:
+                storage_queue_sizes = self._min_storage_totals(storage_queue_sizes)
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
@@ -5127,6 +5305,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         return comp._mamba_host_only_checkpoint()
 
+    def _anchor_lacks_mamba_state(self, node_id: NodeId) -> bool:
+        return (
+            self._mamba_host_only_checkpoint()
+            and not self.tree_core.is_root(node_id)
+            and self.tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+            is None
+        )
+
     def _init_mamba_path_cap_counts_host(self) -> None:
         """Let the per-path Mamba state cap count and free host copies; a no-op
         without a cap (checkpoints level 3) or a Mamba host pool in cache mode."""
@@ -5149,7 +5335,8 @@ class UnifiedRadixCache(BasePrefixCache):
         params: InitLoadBackParams,
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
-        mode, or a host-only anchor whose previous load-back is still in flight."""
+        mode, a host-only anchor whose previous load-back is still in flight,
+        or a refused load-back whose device anchor has no state to extend from."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -5174,12 +5361,20 @@ class UnifiedRadixCache(BasePrefixCache):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
             # request can reach this anchor before the first H->D is acked.
-            if (
+            # A state-only fetch may go beside it: its H->D fills only the request's
+            # own slot, and the load stream orders it after the anchor's.
+            beside_inflight = (
                 self._mamba_host_only_checkpoint()
                 and best_match_node_id in self.ongoing_load_back
+            )
+            if beside_inflight and not (
+                params.host_hit_length == 0
+                and not any(req.window_host_hit_lengths.values())
+                and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
+                req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -5192,6 +5387,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return len(new_indices), best_match_node_id
+            if beside_inflight:
+                # Refused beside the in-flight load: retry, as before, rather than
+                # run on from a cleared state slot.
+                return None
+            # A refused load-back falls back to the device anchor and extends from
+            # its device Mamba state. A non-root anchor without one (host-only
+            # checkpoints) would extend from zeros, so admission retries instead;
+            # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
+            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+                req.load_back_refusals += 1
+                return None
 
         return 0, last_best_match_device_node_id
 
@@ -5255,6 +5461,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             self._raise_if_storage_workers_died()
         self._bound_async_work()
+        if self.enable_storage:
+            self._open_pp_ready_store()
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
@@ -5282,6 +5490,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
+            if self._pp_ready_store is not None:
+                self._storage_drained = tuple(
+                    done + n
+                    for done, n in zip(self._storage_drained, storage_queue_sizes)
+                )
         if self.enable_storage:
             # After the drain: a prefetch it retired is not voted on.
             self._vote_prefetch_deadlines()
@@ -5402,6 +5615,8 @@ class UnifiedRadixCache(BasePrefixCache):
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it; a streaming turn borrowing its own record has it.
         """
+        if not self.supports_prefix_sharing():
+            return 0
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
@@ -5578,6 +5793,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def evictable_size(self) -> int:
         return self.tree_core.evictable_size()
 
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        fn = getattr(self.tree_core, "gpu_cache_eviction_age_s", None)
+        return fn() if fn is not None else None
+
     def protected_size(self) -> int:
         return self.full_protected_size()
 
@@ -5599,17 +5818,15 @@ class UnifiedRadixCache(BasePrefixCache):
     @property
     def has_pinned_device_slots(self) -> bool:
         """Whether an attached external linker may pin resident device slots."""
-        linker = getattr(self, "linker", None)
-        cache_linker = getattr(linker, "cache_linker", None)
-        return getattr(cache_linker, "publishes_inserted_kv", False) is True
+        return (
+            self.linker is not None
+            and self.linker.cache_linker.publishes_inserted_kv is True
+        )
 
     def mamba_evictable_size(self, include_pinned: bool = True) -> int:
         evictable = self.tree_core.mamba_evictable_size()
-        if not include_pinned:
-            linker = getattr(self, "linker", None)
-            cache_linker = getattr(linker, "cache_linker", None)
-            if cache_linker is not None:
-                evictable -= cache_linker.pinned_slots(PoolName.MAMBA)
+        if not include_pinned and self.linker is not None:
+            evictable -= self.linker.cache_linker.pinned_slots(PoolName.MAMBA)
         return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
@@ -5780,6 +5997,21 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
+
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        paths: list[tuple[tuple[Any, int], ...]] = [() for _ in nodes]
+        # A session's virtual node shows no path: its slot holds the prefix.
+        shown = [
+            i
+            for i, node in enumerate(nodes)
+            if node is not None and not is_virtual_node(node)
+        ]
+        infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
+        for i, path in zip(shown, infos):
+            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+        return paths
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""

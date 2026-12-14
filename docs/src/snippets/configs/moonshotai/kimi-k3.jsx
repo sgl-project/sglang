@@ -500,7 +500,7 @@ export const config = {
   // sweep is 8k-in / 1k-out random, num_prompts = 5 × concurrency, cache-cold.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -2486,7 +2486,7 @@ export const config = {
         "--tp-size 64",
         "--attn-dp-size 4",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--mem-fraction-static 0.78",
         "--chunked-prefill-size 16384",
@@ -2556,7 +2556,7 @@ export const config = {
         "--pp-size 2",
         "--attn-dp-size 2",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 8",
         "--enable-dense-mlp-attn-tp",
         "--disable-radix-cache",
         "--disable-custom-all-reduce",
@@ -2623,7 +2623,7 @@ export const config = {
         "--pp-size 1",
         "--attn-dp-size 4",
         "--enable-dp-lm-head",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--disable-radix-cache",
         "--disable-custom-all-reduce",
@@ -2695,7 +2695,6 @@ export const config = {
         "--chunked-prefill-size 2048",
         "--cuda-graph-bs-decode 32",
         "--max-running-requests 32",
-        "--enable-shared-experts-attn-tp",
         "--enable-dense-mlp-attn-tp",
         "--shared-experts-tp-size 4",
         "--reasoning-parser kimi_k3",
