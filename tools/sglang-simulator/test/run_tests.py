@@ -56,9 +56,7 @@ def _extract_module_markers(path: Path) -> set[str]:
         if value is None:
             continue
 
-        elements = (
-            value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
-        )
+        elements = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
         for elem in elements:
             name = _marker_name_from_expr(elem)
             if name is not None:
@@ -68,9 +66,7 @@ def _extract_module_markers(path: Path) -> set[str]:
 
 def classify_test_file(path: Path) -> str:
     markers = _extract_module_markers(path)
-    matched = [
-        suite for suite, marker in SUITE_MARKERS.items() if marker in markers
-    ]
+    matched = [suite for suite, marker in SUITE_MARKERS.items() if marker in markers]
     if len(matched) > 1:
         raise ValueError(
             f"{path}: conflicting simulator suite markers: {', '.join(matched)}"
@@ -80,7 +76,9 @@ def classify_test_file(path: Path) -> str:
 
 def discover_suite_files(test_dir: Path, suite: str) -> list[Path]:
     if suite not in VALID_SUITES:
-        raise ValueError(f"Unknown simulator suite {suite!r}; expected one of {VALID_SUITES}")
+        raise ValueError(
+            f"Unknown simulator suite {suite!r}; expected one of {VALID_SUITES}"
+        )
     return [
         path
         for path in sorted(test_dir.glob("test_*.py"))
@@ -111,7 +109,10 @@ def run_suite(
 ) -> int:
     files = discover_suite_files(test_dir=test_dir, suite=suite)
     if not files:
-        print(f"No simulator test files found for suite {suite!r} in {test_dir}", file=sys.stderr)
+        print(
+            f"No simulator test files found for suite {suite!r} in {test_dir}",
+            file=sys.stderr,
+        )
         return 1
 
     # Run each file in its own pytest process because simulator hooks patch
