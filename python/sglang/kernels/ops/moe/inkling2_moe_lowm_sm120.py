@@ -46,16 +46,17 @@ def _route_module():
 
 
 @cache_once
-def _quant_module(hidden_size: int):
+def _quant_module(hidden_size: int, grouped: bool):
     _require_sm12x()
     return load_jit(
         "inkling2_moe_quant_lowm_sm120",
         str(hidden_size),
+        str(int(grouped)),
         cuda_files=["inkling2/moe_nvfp4_quant_lowm_sm120.cuh"],
         cuda_wrappers=[
             (
                 "nvfp4_quant_dedup_lowm",
-                f"inkling2_moe_nvfp4_quant_sm120::nvfp4_quant_dedup_lowm<{hidden_size}>",
+                f"inkling2_moe_nvfp4_quant_sm120::nvfp4_quant_dedup_lowm<{hidden_size}, {int(grouped)}>",
             ),
         ],
     )
@@ -141,7 +142,7 @@ def route_metadata_lowm(ids, weights, num_experts=_NUM_EXPERTS):
     return src2dst, dst2src, gammas, offsets
 
 
-def nvfp4_quant_dedup_lowm(x, ids, src2dst, offsets):
+def nvfp4_quant_dedup_lowm(x, ids, src2dst, offsets, *, grouped=False):
     """Quantize each token once and scatter to valid expert slots (skipping -1 sentinels)."""
     tokens, width = x.shape
     rows = ids.numel()
@@ -155,7 +156,7 @@ def nvfp4_quant_dedup_lowm(x, ids, src2dst, offsets):
     scales = torch.empty((scale_rows, width // 16), dtype=torch.uint8, device=x.device)
     amax = torch.empty(rows, dtype=torch.float32, device=x.device)
     if tokens:
-        _quant_module(width).nvfp4_quant_dedup_lowm(
+        _quant_module(width, grouped).nvfp4_quant_dedup_lowm(
             x, ids.reshape(-1).contiguous(), src2dst, offsets, values, scales, amax
         )
     return values, scales, amax

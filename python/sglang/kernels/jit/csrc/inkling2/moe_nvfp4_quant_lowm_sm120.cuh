@@ -103,7 +103,7 @@ SGL_DEVICE void quantize_part_fast4(
 
 }  // namespace
 
-template <int32_t K>
+template <int32_t K, bool Grouped>
 __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
     bf16_t const* __restrict__ x,
     int32_t const* __restrict__ ids,
@@ -167,10 +167,17 @@ __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
       v[i] = __bfloat162float(h[i]);
 
     float const block_max = part_max<4>(v);
-    float const amax = block_max_reduce_with_enc<kThreads>(block_max, red[parity], s_enc[parity]);
+    float amax;
     uint32_t packed;
     uint8_t scale;
-    quantize_part_fast4(v, s_enc[parity][1], s_enc[parity][2], s_enc[parity][3], block_max, packed, scale);
+    if constexpr (Grouped) {
+      // Match the routed prefill kernel's reciprocal and subnormal handling.
+      amax = inkling2_routed_quant::block_max_reduce<kThreads>(block_max, red[parity]);
+      inkling2_routed_quant::quantize_part<4>(v, amax, block_max, packed, scale);
+    } else {
+      amax = block_max_reduce_with_enc<kThreads>(block_max, red[parity], s_enc[parity]);
+      quantize_part_fast4(v, s_enc[parity][1], s_enc[parity][2], s_enc[parity][3], block_max, packed, scale);
+    }
 
     uint32_t const p0 = packed & 0xFFFFu;
     uint32_t const p1 = __shfl_down_sync(0xFFFFFFFFu, p0, 1);
@@ -202,6 +209,9 @@ __global__ void __launch_bounds__((K / 16) * 4) nvfp4_quant_dedup_lowm_kernel(
         }
       }
     }
+  }
+  if constexpr (Grouped) {
+    inkling2_routed_quant::zero_tails(s_offsets, kNumExperts, x_scales, kScaleK);
   }
   device::PDLTriggerSecondary<true>();
 }
@@ -289,8 +299,7 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
 
 /**
  * \brief Deduplicated per-token NVFP4 4over6 quantization scattered to top-8 expert slots.
- * \note Leaves 128-row per-expert scale tails unzeroed; only safe for predicated consumers
- *       such as nvfp4_gemm_lowm_scaled.
+ * \note Grouped GEMM requires zeroed scale tails. The low-M consumer predicates its loads.
  * \param x Input [T, K] BF16 token activations.
  * \param ids Flat [T * 8] int32 expert IDs.
  * \param src2dst Flat [T * 8] int32 token-slot to expert-order row indices.
@@ -299,7 +308,7 @@ __global__ void __launch_bounds__((N / 16) * 4) nvfp4_swiglu_quant_bf16_lowm_ker
  * \param x_scales Output [scale_rows, K / 16] uint8 swizzled E4M3 block scales.
  * \param x_amax Output [T * 8] FP32 per-row absmax.
  */
-template <int32_t K>
+template <int32_t K, bool Grouped>
 inline void nvfp4_quant_dedup_lowm(
     tvm::ffi::TensorView x,
     tvm::ffi::TensorView ids,
@@ -336,7 +345,7 @@ inline void nvfp4_quant_dedup_lowm(
   constexpr int32_t kThreads = (K / 16) * 4;
   host::LaunchKernel(static_cast<uint32_t>(tokens), kThreads, device.unwrap())
       .enable_pdl(true)(
-          nvfp4_quant_dedup_lowm_kernel<K>,
+          nvfp4_quant_dedup_lowm_kernel<K, Grouped>,
           static_cast<bf16_t const*>(x.data_ptr()),
           static_cast<int32_t const*>(ids.data_ptr()),
           static_cast<int32_t const*>(src2dst.data_ptr()),
