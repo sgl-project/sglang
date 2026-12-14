@@ -135,10 +135,11 @@ class HookRegistry:
             hook_type: Type of hook (default: AFTER).
             source: Optional source info. If None, auto-read from context var
                 set by ``load_plugins()``.
-            required: If True, ``load_plugins()`` raises when this hook is not
-                applied even if its plugin is not in ``SGLANG_REQUIRED_PLUGINS``.
-                When False, a failure is only logged unless the plugin is listed
-                in ``SGLANG_REQUIRED_PLUGINS``.
+            required: If True (default), ``load_plugins()`` raises when this
+                hook is not applied even if its plugin is not in
+                ``SGLANG_REQUIRED_PLUGINS``. When False, a failure is only
+                logged unless the plugin is listed in
+                ``SGLANG_REQUIRED_PLUGINS``.
 
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
@@ -465,8 +466,9 @@ def plugin_hook(
         class MyScheduler(Scheduler):
             ...
 
-    Pass ``required=True`` to make ``load_plugins()`` abort startup if this
-    hook is not applied, even when its plugin is not in ``SGLANG_REQUIRED_PLUGINS``.
+    By default (``required=True``), ``load_plugins()`` aborts startup if this
+    hook is not applied. Pass ``required=False`` to log hook apply failures
+    instead (unless the plugin is listed in ``SGLANG_REQUIRED_PLUGINS``).
 
     The decorated function/class is returned unchanged so it can still be
     used directly if needed.

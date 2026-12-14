@@ -275,7 +275,9 @@ class TestLoadPlugins(CustomTestCase):
 
 def bad_hook_plugin():
     HookRegistry.register(
-        "sglang.srt.plugins.no_such_function", lambda result, *a, **k: result
+        "sglang.srt.plugins.no_such_function",
+        lambda result, *a, **k: result,
+        required=False,
     )
 
 
@@ -379,7 +381,7 @@ class TestLoadPluginsWithRealHookRegistry(CustomTestCase):
             HookRegistry.apply_hooks()
 
         def critical_plugin():
-            HookRegistry.register(target, lambda result: result)
+            HookRegistry.register(target, lambda result: result, required=False)
 
         mock_eps.return_value = [
             _make_ep("trivial", load_fn=early_apply_plugin),
@@ -409,7 +411,7 @@ class TestLoadPluginsWithRealHookRegistry(CustomTestCase):
             HookRegistry.apply_hooks()
 
         def late_plugin():
-            HookRegistry.register(target, lambda result: result)
+            HookRegistry.register(target, lambda result: result, required=False)
 
         mock_eps.return_value = [
             _make_ep("critical", load_fn=critical_plugin),
@@ -425,7 +427,7 @@ class TestLoadPluginsWithRealHookRegistry(CustomTestCase):
     def test_required_hook_fail_to_apply_without_required_plugins(
         self, mock_eps, mock_envs
     ):
-        """Raise when hooks with register(required=True) fail to apply."""
+        """Raise when hooks with default required=True fail to apply."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
         mock_envs.SGLANG_PLUGINS.get.return_value = ""
         mock_envs.SGLANG_REQUIRED_PLUGINS.get.return_value = ()
@@ -433,7 +435,6 @@ class TestLoadPluginsWithRealHookRegistry(CustomTestCase):
         HookRegistry.register(
             "sglang.srt.plugins.no_such_function",
             lambda result: result,
-            required=True,
         )
 
         with self.assertRaisesRegex(
