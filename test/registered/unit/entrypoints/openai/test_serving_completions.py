@@ -433,6 +433,8 @@ class ServingCompletionTestCase(unittest.TestCase):
         req = CompletionRequest(model="x", prompt="Hi", max_tokens=10, stream=True)
         adapted_request, _ = self.sc._convert_to_internal_request(req)
         # No output yet, or three id rows still queued at the abort.
+        # Usage is off: an abort chunk has no prompt_tokens (pre-existing, out
+        # of scope here), so usage would report prompt_tokens 0.
         for deltas in ((), ("a", "b", "c")):
             with (
                 self.subTest(queued_rows=len(deltas)),

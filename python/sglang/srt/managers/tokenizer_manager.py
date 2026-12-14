@@ -527,8 +527,8 @@ def _incremental_delta(
     """One incremental streaming chunk: ``delta_output_ids`` (and, on a text
     stream, ``delta_text``), with meta_info's incremental lists sliced from
     ``state.last_output_offset``; then moves that offset to the end of the
-    output. ``delta_text`` None means a token-id stream (BatchTokenIDOutput),
-    whose chunks have no text key."""
+    output. ``delta_text`` None means a token-id row (BatchTokenIDOutput),
+    whose chunk has no text key; the abort chunk passes "" on either stream."""
     _slice_streaming_output_meta_info(
         meta_info,
         state.last_output_offset,
@@ -3058,8 +3058,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if "output_ids" in out:
             out["output_ids"] = [id for chunk in out_list for id in chunk["output_ids"]]
         if "text" in out:
-            # Token-id chunks have no text; the abort chunk after them has "".
-            out["text"] = "".join(chunk.get("text", "") for chunk in out_list)
+            if self.skip_tokenizer_init:
+                # Token-id chunks have no text; the abort chunk after them has "".
+                texts = (chunk.get("text", "") for chunk in out_list)
+            else:
+                texts = (chunk["text"] for chunk in out_list)
+            out["text"] = "".join(texts)
         if "meta_info" in out:
             meta_info_list = [chunk["meta_info"] for chunk in out_list]
             meta_info = dict(meta_info_list[-1])
@@ -4926,7 +4930,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         output_ids = state.output_ids
         incremental = is_stream and self.incremental_streaming_output
-        # An incremental abort sends no text (below), so skip the join.
+        # An incremental abort's text is "" (below), so skip the join.
         text = "" if incremental else state.get_text()
         if drop_output:
             output_ids, text = [], ""
@@ -4959,7 +4963,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if incremental:
             # _handle_batch_output queues each row's text and ids in one chunk
             # and moves the offset past them, so nothing is left unsent here:
-            # the abort chunk brings no ids, no text and no logprobs.
+            # the abort chunk brings no ids, empty text and no logprobs.
             if state.last_output_offset != len(output_ids):
                 logger.error(
                     "Incremental stream rid=%s has %d unsent output ids at abort; "

@@ -4327,6 +4327,58 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(content, "Hello, world!")
                 self.assertEqual(choices[-1]["finish_reason"], "abort")
 
+    def test_streaming_abort_of_a_queued_token_id_request(self):
+        """--skip-tokenizer-init: a request aborted before the client read any
+        chunk ends with the abort chunk alone, which must still carry "text"
+        (the empty string) for the stream to read it."""
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            max_tokens=100,
+            stream=True,
+        )
+        # No output yet, or three id rows still queued at the abort.
+        for deltas in ((), ("a", "b", "c")):
+            with (
+                self.subTest(queued_rows=len(deltas)),
+                get_context().override_server_args(incremental_streaming_output=True),
+                patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
+                ) as conv_mock,
+            ):
+                conv_mock.return_value.get_prompt.return_value = "Test prompt"
+                chunks = abort_stream_chunks(
+                    deltas, incremental=True, token_id_output=True
+                )
+
+                async def _mock_generate(*args, _chunks=chunks, **kwargs):
+                    for chunk in _chunks:
+                        yield chunk
+
+                self.tm.generate_request = _mock_generate
+                adapted_request, _ = self.chat._convert_to_internal_request(
+                    req, self.fastapi_request
+                )
+
+                async def run_stream():
+                    return [
+                        chunk
+                        async for chunk in self.chat._generate_chat_stream(
+                            adapted_request, req, self.fastapi_request
+                        )
+                    ]
+
+                raw_chunks = get_or_create_event_loop().run_until_complete(run_stream())
+                choices = [
+                    choice
+                    for raw in raw_chunks
+                    if raw.startswith("data: ") and raw.strip() != "data: [DONE]"
+                    for choice in json.loads(raw[len("data: ") :]).get("choices", [])
+                ]
+                content = "".join(c["delta"].get("content") or "" for c in choices)
+                self.assertEqual(content, "")
+                self.assertEqual(choices[-1]["finish_reason"], "abort")
+
     # ------------- X-Data-Parallel-Rank header tests -------------
 
     def test_extract_routed_dp_rank_header_overrides_body(self):
