@@ -36,6 +36,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
+    _glm4v_pre_resize_frames_for_size,
     _glm_effective_presize_budget,
     _merge_glm_video_configs,
     glm_budget_kwargs,
@@ -487,8 +488,8 @@ class EncoderPreprocessor:
                 self.io_executor,
                 functools.partial(
                     glm_decode_frames_at,
-                    # Full-clip count. local_indices is this rank's shard.
-                    budget_frame_count=len(global_indices),
+                    # Padded full-clip count so all ranks pick one resize canvas.
+                    budget_frame_count=padded_frame_count,
                 ),
                 vr,
                 local_indices,
@@ -515,30 +516,68 @@ class EncoderPreprocessor:
                 "peer encoder rank failed during sharded video decode",
                 code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
+        pre_resized = bool(
+            video_config.get("max_tokens_per_frame") is not None
+            or video_config.get("_presize_budget")
+        )
         if frames is None:
             height, width = vr.frame_shape
             frames = np.zeros((0, height, width, 3), dtype=np.uint8)
-        elif tail_pad > 0 and len(frames) > 0:
-            # Mirror HF Glm4v/Glm5Next video_processor.patchify() by repeating
-            # the last frame so tail frames reach the encoder as a full patch.
-            if isinstance(frames, torch.Tensor):
-                pad_frames = frames[-1:].expand(tail_pad, *frames.shape[1:])
-                frames = torch.cat((frames, pad_frames), dim=0)
-            else:
-                pad_frames = np.repeat(frames[-1:], tail_pad, axis=0)
-                frames = np.concatenate((frames, pad_frames), axis=0)
+        else:
+            if (
+                not pre_resized
+                and len(frames) > 0
+                and getattr(self.video_processor, "do_resize", True)
+            ):
+                vp_size = getattr(self.video_processor, "size", None)
+                shortest_edge = (
+                    vp_size.get("shortest_edge")
+                    if isinstance(vp_size, dict)
+                    else getattr(vp_size, "shortest_edge", None)
+                )
+                longest_edge = (
+                    vp_size.get("longest_edge")
+                    if isinstance(vp_size, dict)
+                    else getattr(vp_size, "longest_edge", None)
+                )
+                if (
+                    shortest_edge
+                    and longest_edge
+                    and int(longest_edge) > 1
+                    and padded_frame_count
+                ):
+                    patch_size = getattr(self.video_processor, "patch_size", None) or 14
+                    merge_size = getattr(self.video_processor, "merge_size", None) or 2
+                    expand_factor = (
+                        getattr(self.video_processor, "patch_expand_factor", None) or 1
+                    )
+                    frames = _glm4v_pre_resize_frames_for_size(
+                        frames,
+                        num_frames=padded_frame_count,
+                        factor=int(patch_size * merge_size * expand_factor),
+                        temporal_factor=int(temporal_patch_size),
+                        min_pixels=int(shortest_edge),
+                        max_pixels=int(longest_edge),
+                    )
+                    pre_resized = True
+            if tail_pad > 0 and len(frames) > 0:
+                # Mirror HF Glm4v/Glm5Next video_processor.patchify() by repeating
+                # the last frame so tail frames reach the encoder as a full patch.
+                if isinstance(frames, torch.Tensor):
+                    pad_frames = frames[-1:].expand(tail_pad, *frames.shape[1:])
+                    frames = torch.cat((frames, pad_frames), dim=0)
+                else:
+                    pad_frames = np.repeat(frames[-1:], tail_pad, axis=0)
+                    frames = np.concatenate((frames, pad_frames), axis=0)
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
-        # Preserve the same per-frame spatial budget as the unsharded request.
-        if padded_frame_count and len(frames):
-            budget = video_config.get("max_image_tokens")
-            if budget is None:
-                budget = getattr(self.video_processor, "max_image_tokens", None)
-            if budget is not None:
-                video_processor_kwargs["max_image_tokens"] = max(
-                    1, int(int(budget) * len(frames) / padded_frame_count)
-                )
+        if pre_resized:
+            # Frames were already resized to one clip-wide canvas computed from
+            # padded_frame_count; skip per-shard resize so ranks keep identical
+            # spatial grids even on uneven temporal splits.
+            video_processor_kwargs["do_resize"] = False
+            video_processor_kwargs.pop("max_image_tokens", None)
         video_processor_kwargs["_dp_meta"] = {
             "global_indices": list(global_indices),
             "fps": video_fps,

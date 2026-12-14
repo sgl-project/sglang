@@ -413,6 +413,68 @@ def _vendor_smart_resize_canvas(
     return canvas_height, canvas_width
 
 
+def _glm4v_smart_resize_canvas(
+    num_frames, height, width, *, temporal_factor, factor, min_pixels, max_pixels
+):
+    """Replica of HF Glm4vVideoProcessor smart_resize for clip-level DP canvas selection."""
+    if height < factor or width < factor:
+        scale = max(factor / height, factor / width)
+        height = int(height * scale)
+        width = int(width * scale)
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    t_bar = max(temporal_factor, round(num_frames / temporal_factor) * temporal_factor)
+    if t_bar * h_bar * w_bar > max_pixels:
+        beta = math.sqrt((num_frames * height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif t_bar * h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (num_frames * height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return h_bar, w_bar
+
+
+def _glm4v_pre_resize_frames_for_size(
+    frames,
+    *,
+    num_frames,
+    factor,
+    temporal_factor,
+    min_pixels,
+    max_pixels,
+):
+    """Resize a DP video shard to the Glm4v smart_resize canvas of the full padded clip."""
+    import torchvision.transforms.functional as TF
+
+    if not isinstance(frames, torch.Tensor):
+        frames = torch.from_numpy(np.asarray(frames))
+    nchw = frames.permute(0, 3, 1, 2)
+    _, _, height, width = nchw.shape
+    target_height, target_width = _glm4v_smart_resize_canvas(
+        num_frames,
+        height,
+        width,
+        temporal_factor=temporal_factor,
+        factor=factor,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+    if (target_height, target_width) != (height, width):
+        nchw = torch.cat(
+            [
+                TF.resize(
+                    chunk,
+                    [target_height, target_width],
+                    interpolation=TF.InterpolationMode.BICUBIC,
+                    antialias=True,
+                )
+                for chunk in nchw.split(GLM_VIDEO_PRE_RESIZE_CHUNK)
+            ]
+        )
+    return nchw.permute(0, 2, 3, 1).contiguous()
+
+
 def _pre_resize_frames_for_processor(
     frames,
     *,
@@ -422,6 +484,7 @@ def _pre_resize_frames_for_processor(
     min_pixels,
     max_pixels,
     resize_mode,
+    budget_frame_count=None,
 ):
     """Pre-resize in chunks to avoid HF's native-resolution float32 intermediate while preserving its output grid."""
     import torchvision.transforms.functional as TF
@@ -430,8 +493,11 @@ def _pre_resize_frames_for_processor(
         frames = torch.from_numpy(np.asarray(frames))
     nchw = frames.permute(0, 3, 1, 2)
     num_frames, _, height, width = nchw.shape
+    effective_num_frames = (
+        int(budget_frame_count) if budget_frame_count is not None else num_frames
+    )
     canvas_height, canvas_width = _vendor_smart_resize_canvas(
-        num_frames,
+        effective_num_frames,
         height,
         width,
         temporal_factor=temporal_factor,
@@ -443,7 +509,7 @@ def _pre_resize_frames_for_processor(
         content_height, content_width = canvas_height, canvas_width
     else:
         scale = min(canvas_height / height, canvas_width / width)
-        if num_frames * height * width >= min_pixels:
+        if effective_num_frames * height * width >= min_pixels:
             scale = min(1.0, scale)
         content_height = max(1, min(canvas_height, math.floor(height * scale)))
         content_width = max(1, min(canvas_width, math.floor(width * scale)))
@@ -482,7 +548,11 @@ def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None
     if max_tokens_per_frame is not None:
         frames = _resize_frames_to_max_tokens(frames, max_tokens_per_frame)
     elif budget := video_config.get("_presize_budget"):
-        frames = _pre_resize_frames_for_processor(frames, **budget)
+        frames = _pre_resize_frames_for_processor(
+            frames,
+            budget_frame_count=budget_frame_count,
+            **budget,
+        )
     return frames
 
 
