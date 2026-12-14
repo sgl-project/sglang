@@ -423,6 +423,15 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         )
         self.assertIn("|| ''", run["container"])
 
+    def test_skipped_nvidia_install_handles_absent_container_on_host_runners(self):
+        # The runner evaluates step env before checking the step's if condition.
+        steps = self.stage["jobs"]["run"]["steps"]
+        install = next(step for step in steps if step.get("id") == "nvidia-install")
+        self.assertEqual(
+            install["env"]["SGLANG_CI_CONTAINER_IMAGE"],
+            "${{ inputs.nvidia_gb300 && fromJson(needs.nvidia-checks.outputs.container || '{}').image || '' }}",
+        )
+
     def test_pilot_is_nonblocking_but_required_jobs_and_test_errors_stay_visible(self):
         finish = self.caller["jobs"]["pr-test-finish"]
         pilot = "base-c-test-nvidia-gb300"

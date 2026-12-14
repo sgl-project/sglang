@@ -365,7 +365,7 @@ jobs:
         shell: bash
         env:
           CUSTOM_BUILD_SGL_KERNEL: 'false'
-          SGLANG_CI_CONTAINER_IMAGE: ${{ fromJson(needs.nvidia-checks.outputs.container).image }}
+          SGLANG_CI_CONTAINER_IMAGE: ${{ inputs.nvidia_gb300 && fromJson(needs.nvidia-checks.outputs.container || '{}').image || '' }}
           SGLANG_CI_RUST_ARTIFACT: ${{ inputs.rust_ext_artifact }}
           SGLANG_CI_RUST_ARTIFACT_OUTCOME: ${{ steps.nvidia-rust.outcome }}
           SGLANG_CI_ROUTER_ARTIFACT: ${{ inputs.sgl_router_artifact }}
