@@ -23,6 +23,7 @@ from sglang.srt.live_update.cuda_graph.registry import (
     _Unfreezable,
     get_registry,
     materialize_value,
+    region_dispatch,
     region_nodes,
     region_signature,
     region_site,
@@ -908,10 +909,11 @@ def _launch_template(swap: RegionSwap, site: OpSite, chain: Sequence[CapturedNod
     launch = region_launch(site, canonical)
     # Bind the ABI *and* exact scalar bytes, in addition to the usual
     # function, launch dimensions and tensor positions. No live addresses.
+    signature = site.verification_signature(templated=True)
     if swap.template_chain:
         prefix = f"template:chain:{swap.scratch_bytes}:"
         key = (
-            site.region_signature,
+            signature,
             launch,
             schemas,
             values,
@@ -919,40 +921,57 @@ def _launch_template(swap: RegionSwap, site: OpSite, chain: Sequence[CapturedNod
         )
     else:
         prefix = "template:"
-        key = (site.region_signature, launch, swap.template_args, values[0])
+        key = (signature, launch, swap.template_args, values[0])
     return prefix + hashlib.sha256(repr(key).encode()).hexdigest(), template, canonical
 
 
 def capture_region_templates(
     swap: RegionSwap, new_fn: Callable, sites: Sequence[OpSite]
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
-    """Specialize once per verified signature for this apply only.
+    """Recheck every replayable site unless its adapter guarantees static dispatch.
 
     The caller has checked the live region boundaries and complete canary
     coverage. No captured node, graph, module or tensor survives in a cache.
     """
+    dispatch = region_dispatch(new_fn)
+    if dispatch is None:
+        raise GraphUpdateRefused(f"region {swap.region}: missing launcher dispatch")
     reps = {}
     for site in sites:
+        if site.dispatch != dispatch:
+            raise GraphUpdateRefused(f"region {swap.region}: stale or missing dispatch")
         try:
             if site.region_signature != region_signature(site.args, site.kwargs["out"]):
                 raise ValueError("stale template boundary")
         except ValueError as exc:
             raise GraphUpdateRefused(f"region {site.op}: {exc}") from exc
-        reps.setdefault(site.region_signature, site)
+        if dispatch.static:
+            reps.setdefault(site.region_signature, site)
+    selected = list(reps.values()) if dispatch.static else sites
     keep, chains = capture_op_params(
         new_fn,
-        list(reps.values()),
+        selected,
         warmup=False,
         preserve_internal_pdl=swap.preserve_internal_pdl,
     )
     templates = {}
-    for sig, chain in zip(reps, chains, strict=True):
-        fingerprint, template, _ = _launch_template(swap, reps[sig], chain)
-        if swap.verified[sig] != fingerprint:
+    for i, (site, chain) in enumerate(zip(selected, chains, strict=True)):
+        fingerprint, template, canonical = _launch_template(swap, site, chain)
+        if (
+            swap.verified.get(site.verification_signature(templated=True))
+            != fingerprint
+        ):
             raise GraphUpdateRefused(
                 f"region {swap.region}: launch template differs from canary"
             )
-        templates[sig] = template
+        if dispatch.static:
+            templates[site.region_signature] = template
+        else:
+            # Use this site's own captured nodes, with the same canonical
+            # padding as the canary. Never reuse another site's literals.
+            chains[i] = canonical
+    if not dispatch.static:
+        return keep, chains
     return keep, [_bind_chain(templates[s.region_signature], s) for s in sites]
 
 
@@ -977,10 +996,9 @@ def verify_region_swap(
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
 
-    ``template_args`` or ``template_chain`` explicitly declares a fixed launch recipe (see RegionSwap).
-    Do not use it with address-dependent dispatch, mutable state or hidden
-    buffers. At apply time only one representative per signature is relaunched;
-    all other sites receive the same verified recipe with their own pointers.
+    ``template_args`` or ``template_chain`` declares the ABI, not permission to
+    reuse launches. Bind matching RegionDispatch annotations to both functions.
+    Only static dispatch reuses one verified representative per signature.
 
     ``private_target`` explicitly adopts a *different* operator version's semantics. Only for
     two trusted, preloaded, single-CUmodule builds with private dispatch and no registrations.
@@ -994,6 +1012,11 @@ def verify_region_swap(
         mutable_inputs or unordered_rows or private_target is not None
     ):
         raise GraphUpdateRefused("launch template requires a stateless exact canary")
+    dispatch = region_dispatch(new_fn) if swap.templated else None
+    if swap.templated and (dispatch is None or dispatch != region_dispatch(reference)):
+        return msgspec.structs.replace(
+            swap, verified={}, mismatches=("missing or inconsistent region dispatch",)
+        )
     if swap.schedule_only:
         raise GraphUpdateRefused("use verify_schedule_swap for schedule changes")
     if swap.private_modules is not None or (
@@ -1056,6 +1079,7 @@ def verify_region_swap(
                         _private_module(n.func for n in chain),
                     )
             if swap.templated:
+                site.dispatch = dispatch
                 fingerprint, _, chain = _launch_template(swap, site, chain)
             else:
                 fingerprint = region_launch(site, chain, modules)
@@ -1090,7 +1114,8 @@ def verify_region_swap(
                             raise ValueError("region modified inputs")
             finally:
                 driver.destroy_exec(executable)
-            if verified.setdefault(site.region_signature, fingerprint) != fingerprint:
+            signature = site.verification_signature(templated=swap.templated)
+            if verified.setdefault(signature, fingerprint) != fingerprint:
                 raise ValueError("inconsistent launch for one I/O signature")
         except (GraphUpdateRefused, ValueError, RuntimeError, TypeError) as exc:
             bad.append(f"sample {i}: {exc}")

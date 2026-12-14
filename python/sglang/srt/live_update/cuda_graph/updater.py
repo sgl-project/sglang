@@ -49,6 +49,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     RANDOM_KERNEL_MARKERS,
     EditKind,
     GraphAction,
+    GraphDispatchRefused,
     GraphInventory,
     GraphPlan,
     GraphUpdateRefused,
@@ -244,6 +245,7 @@ class CudaGraphUpdater:
             {s.old.name for s in swaps} | {e.kernel.name for e in edits},
             ops={s.op for s in op_swaps},
             regions={s.region for s in region_swaps},
+            template_regions={s.region for s in region_swaps if s.templated},
             stages={s.op for s in op_swaps if s.stage_launches is not None},
             checked_kernels={
                 s.old.name for s in swaps if s.verified_launches is not None
@@ -384,15 +386,21 @@ class CudaGraphUpdater:
                 raise GraphUpdateRefused(f"op {name}: missing callable in op_impls")
             if region:
                 # Recheck the live templates before any host relaunch: the plan may be stale.
-                reason = swap.refusal([s.region_signature for _, s in pairs])
+                reason = swap.refusal(
+                    [
+                        s.verification_signature(templated=swap.templated)
+                        for _, s in pairs
+                    ]
+                )
                 if (
                     reason
                     or any(s.schedule_only for _, s in pairs)
                     or any(name in e.record_errors for e in entries)
                 ):
-                    raise GraphUpdateRefused(
-                        f"region {name}: {reason or 'invalid site'}"
+                    refusal = (
+                        GraphDispatchRefused if swap.templated else GraphUpdateRefused
                     )
+                    raise refusal(f"region {name}: {reason or 'invalid site'}")
                 for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
                     chains = [site.nodes for _, site in group]
                     try:
@@ -420,7 +428,10 @@ class CudaGraphUpdater:
             )
             templated = region and swap.templated
             if templated:
-                tmp_gs, chains = capture_region_templates(swap, impls[name], sites)
+                try:
+                    tmp_gs, chains = capture_region_templates(swap, impls[name], sites)
+                except GraphUpdateRefused as exc:
+                    raise GraphDispatchRefused(str(exc)) from exc
             else:
                 tmp_gs, chains = capture_op_params(
                     impls[name],

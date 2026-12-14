@@ -24,6 +24,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
 )
 from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
+    RegionDispatch,
     get_registry,
     recorded_region,
 )
@@ -38,9 +39,11 @@ from sglang.srt.live_update.recorder import Stage  # noqa: E402
 
 PLAN = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,))
 ROPE_DIR = os.getenv("SGLANG_REGION_ROPE_DIR")
+ABS_DISPATCH = RegionDispatch("abs", static=True)
 
 
 @recorded_region("abs")
+@ABS_DISPATCH
 def _reference(x):
     return x.neg().neg().abs()
 
@@ -70,6 +73,7 @@ def _abs_bias(src, dst, bias):
     tl.store(dst + i, tl.abs(tl.load(src + i)) + bias)
 
 
+@ABS_DISPATCH
 def _template_abs(x, *, out, bias=0.0):
     _abs_bias[(x.numel() // 64,)](x, out[0], bias)
 
@@ -126,6 +130,7 @@ class TestRegionSwap(unittest.TestCase):
 
         calls = []
 
+        @ABS_DISPATCH
         def counted(x, *, out):
             calls.append(x.numel())
             _template_abs(x, out=out)
@@ -173,6 +178,7 @@ class TestRegionSwap(unittest.TestCase):
         g, _, z = _graph(self.x)
         self.step.decide(plan=PLAN, region_swaps=[swap])
 
+        @ABS_DISPATCH
         def changed(x, *, out):
             _template_abs(x, out=out, bias=2.0)
 
@@ -183,6 +189,127 @@ class TestRegionSwap(unittest.TestCase):
         )
         g.replay()
         self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+    def test_per_site_dispatch_checks_nonrepresentative_scalar_before_install(self):
+        dispatch = RegionDispatch("abs")
+        reference = dispatch(torch.abs)
+        launch = dispatch(_template_abs)
+        launch(self.x, out=(torch.empty_like(self.x),))
+        swap = verify_region_swap(ABS_TEMPLATE, reference, launch, [(self.x,)])
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        xs = [torch.randn_like(self.x) for _ in range(3)]
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            ys = [self.reg.record_region("abs", reference, x) for x in xs]
+        calls = []
+
+        @dispatch
+        def changed(x, *, out):
+            calls.append(x.data_ptr())
+            launch(x, out=out, bias=2.0 if x.data_ptr() == xs[-1].data_ptr() else 0.0)
+
+        self.step.decide(plan=PLAN, region_swaps=[swap])
+        with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
+            self.step.rebuild(op_impls={"abs": changed})
+        self.assertEqual(calls, [x.data_ptr() for x in xs])
+        self.assertIs(self.step.graph_plan.action, GraphAction.RECAPTURE)
+        self.assertEqual(self.step.pending, 0)
+        self.assertFalse(
+            next(e for e in self.reg.entries() if e.graph() is g).installed
+        )
+        g.replay()
+        for x, y in zip(xs, ys):
+            self.assertTrue(torch.equal(y, x.abs()))
+        self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.assertEqual(self.step.rebuild(op_impls={"abs": launch}).installed, 1)
+        self.step.undo()
+
+    def test_same_shape_different_kernel_on_last_site_requests_recapture(self):
+        dispatch = RegionDispatch("unary")
+        xs = [torch.rand_like(self.x) + 1 for _ in range(2)]
+        last = xs[-1].data_ptr()
+
+        @dispatch
+        def original(x):
+            return x.neg() if x.data_ptr() == last else x.abs()
+
+        @dispatch
+        def launch(x, *, out):
+            _unary[(1,)](x, out[0], x.data_ptr() == last)
+
+        for x in xs:
+            launch(x, out=(torch.empty_like(x),))
+        swap = verify_region_swap(
+            RegionSwap(region="unary", template_args=(0, 1, "null", "null")),
+            original,
+            launch,
+            [(xs[0],)],
+        )
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            ys = [self.reg.record_region("unary", original, x) for x in xs]
+        self.step.decide(plan=PLAN, region_swaps=[swap])
+        with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
+            self.step.rebuild(op_impls={"unary": launch})
+        self.assertIs(self.step.graph_plan.action, GraphAction.RECAPTURE)
+        self.assertFalse(self.step.pending)
+        g.replay()
+        self.assertTrue(torch.equal(ys[0], xs[0].abs()))
+        self.assertTrue(torch.equal(ys[1], xs[1].neg()))
+
+    def test_mixed_capture_dispatch_recaptures_before_rank_agreement(self):
+        _template_abs(self.x, out=(torch.empty_like(self.x),))
+        swap = verify_region_swap(ABS_TEMPLATE, _reference, _template_abs, [(self.x,)])
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        g, _, _ = _graph(self.x)
+        peer = GraphStep()
+        local = peer.decide(plan=PLAN, region_swaps=[swap])
+        self.assertIs(local.action, GraphAction.REINSTANTIATE)
+        for fn in (
+            torch.abs,
+            RegionDispatch("abs")(torch.abs),
+            RegionDispatch("other", static=True)(torch.abs),
+        ):
+            with self.subTest(fn=fn):
+                other = torch.cuda.CUDAGraph()
+                with self.reg.scope("decode"), torch.cuda.graph(other):
+                    self.reg.record_region("abs", fn, self.x)
+                refused = self.step.decide(plan=PLAN, region_swaps=[swap])
+                self.assertIs(refused.action, GraphAction.RECAPTURE)
+                self.assertIs(
+                    peer.agree([local, refused]).action, GraphAction.RECAPTURE
+                )
+                other.reset()
+                local = peer.decide(plan=PLAN, region_swaps=[swap])
+                self.assertIs(local.action, GraphAction.REINSTANTIATE)
+        self.assertFalse(
+            next(e for e in self.reg.entries() if e.graph() is g).installed
+        )
+
+    def test_unrecorded_or_changed_dispatch_cannot_reuse_template(self):
+        _template_abs(self.x, out=(torch.empty_like(self.x),))
+        g, _, _ = _graph(self.x)
+        unknown = verify_region_swap(
+            ABS_TEMPLATE, _reference, _template_abs.__wrapped__, [(self.x,)]
+        )
+        self.assertIs(
+            self.step.decide(plan=PLAN, region_swaps=[unknown]).action,
+            GraphAction.RECAPTURE,
+        )
+        swap = verify_region_swap(ABS_TEMPLATE, _reference, _template_abs, [(self.x,)])
+        self.step.decide(plan=PLAN, region_swaps=[swap])
+
+        @RegionDispatch("neg", static=True)
+        def wrong_key(*args, **kwargs):
+            self.fail("must reject before launching")
+
+        with self.assertRaisesRegex(GraphUpdateRefused, "dispatch"):
+            self.step.rebuild(op_impls={"abs": wrong_key})
+        self.assertIs(self.step.graph_plan.action, GraphAction.RECAPTURE)
+        self.assertFalse(
+            next(e for e in self.reg.entries() if e.graph() is g).installed
+        )
 
     def test_fuse_split_and_undo(self):
         g, y, z = _graph(self.x)
@@ -357,6 +484,7 @@ class TestRegionSwap(unittest.TestCase):
     def test_chain_template_native_splice_and_scratch_offsets(self):
         self._scratch_canary()
 
+        @ABS_DISPATCH
         def shifted(x, *, out, scratch):
             _workspace_abs(x, out=out, scratch=scratch, offset=256)
 
@@ -384,10 +512,11 @@ class TestRegionSwap(unittest.TestCase):
             step = GraphStep(CudaGraphUpdater(native_splice=use_native))
             step.decide(plan=PLAN, region_swaps=[swap])
             with self.assertRaisesRegex(GraphUpdateRefused, "differs from canary"):
-                step.rebuild(op_impls={"abs": _workspace_abs})
+                step.rebuild(op_impls={"abs": ABS_DISPATCH(_workspace_abs)})
             self.assertEqual(e.installed, 0)
             calls = []
 
+            @ABS_DISPATCH
             def launch(*a, **kw):
                 calls.append(1)
                 shifted(*a, **kw)

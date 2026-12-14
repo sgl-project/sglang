@@ -113,6 +113,37 @@ def materialize_value(v: Any) -> Any:
     return v
 
 
+@dataclass(frozen=True)
+class RegionDispatch:
+    """An adapter's frozen specialization, shared by reference and out launcher.
+
+    By default each call must be reproducible from the recorded tensors and
+    this specialization. Only opt into static reuse when the I/O signature
+    and key fully determine dispatch, attributes and literal arguments.
+    Do not annotate a launcher that depends on unrecorded mutable state.
+    """
+
+    key: str
+    static: bool = False
+
+    def __post_init__(self):
+        if type(self.key) is not str or not self.key or type(self.static) is not bool:
+            raise ValueError("expected a nonempty dispatch key and boolean reuse mode")
+
+    def __call__(self, fn: Callable) -> Callable:
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        wrapped.__region_dispatch__ = self
+        return wrapped
+
+
+def region_dispatch(fn: Callable) -> Optional[RegionDispatch]:
+    dispatch = getattr(fn, "__region_dispatch__", None)
+    return dispatch if isinstance(dispatch, RegionDispatch) else None
+
+
 @dataclass
 class OpSite:
     """One recorded op call bound to its ordered ``CUgraphNode`` chain in a ``GraphEntry.template``."""
@@ -124,11 +155,20 @@ class OpSite:
     # Only regions record the original return buffers (as the launcher's out= tuple).
     region_signature: str = ""
     schedule_only: bool = False
+    dispatch: Optional[RegionDispatch] = None
 
     @property
     def node(self):
         """Entry node of this site's chain."""
         return self.nodes[0]
+
+    def verification_signature(self, *, templated: bool) -> str:
+        """Include the frozen dispatch in the rank's vote, not just in the late apply check."""
+        if templated and self.dispatch is not None:
+            return repr(
+                (self.dispatch.key, self.dispatch.static, self.region_signature)
+            )
+        return self.region_signature
 
     def with_scratch(self, buf: torch.Tensor) -> OpSite:
         """Transient launcher arguments only. The graph generation owns the slab."""
@@ -396,6 +436,7 @@ class GraphRegistry:
                     raise ValueError("region inputs must be positional")
                 site = region_site(op_id, tuple(added), args, out)
                 site.schedule_only = schedule_only
+                site.dispatch = region_dispatch(fn)
                 self._pending_sites.setdefault(int(cap_graph), []).append(site)
             except (ValueError, _Unfreezable) as exc:
                 self._pending_errors.setdefault(int(cap_graph), {})[op_id] = (
@@ -505,6 +546,7 @@ class GraphRegistry:
         regions: Iterable[str] = (),
         stages: Iterable[str] = (),
         checked_kernels: Iterable[str] = (),
+        template_regions: Iterable[str] = (),
     ) -> GraphInventory:
         checked_kernels = set(checked_kernels)
         names = set(names) | checked_kernels
@@ -512,6 +554,7 @@ class GraphRegistry:
         stages = set(stages)
         ops = set(ops) | stages
         regions = set(regions)
+        template_regions = set(template_regions)
         stage_signatures = {}
         stage_errors = {}
         signatures = collections.defaultdict(list)
@@ -538,7 +581,9 @@ class GraphRegistry:
                             sig = (
                                 schedule_trace(e.template, site)[0]
                                 if site.schedule_only
-                                else site.region_signature
+                                else site.verification_signature(
+                                    templated=site.op in template_regions
+                                )
                             )
                             signatures[site.op].append(sig)
                         except (ValueError, RuntimeError) as exc:

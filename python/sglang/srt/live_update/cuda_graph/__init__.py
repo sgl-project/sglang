@@ -48,6 +48,17 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   allocations or return value. Keep the build alive through replay and rollback. Run
   ``verify_region_swap(RegionSwap(region="relu_rope"), original, fused, samples)`` on scratch inputs
   covering each layout. Only declare covered functions and source paths entirely owned by the region.
+- For ``template_args`` or ``template_chain``, apply the same ``registry.RegionDispatch(key)``
+  to the original function (below ``@recorded_region``) and the out launcher before capture
+  and verification. The key identifies the frozen specialization, e.g. activation kind and
+  quantization mode. By default, relaunch every site and compare its kernel chain, launch
+  configuration, tensor bindings and literal bytes with the canary before editing any graph.
+  Use ``static=True`` only if the key and I/O layout fully determine that launch; this reuses
+  one template per layout. Neither a matching shape nor one passing sample proves this.
+  Leave dispatch undeclared if it depends on state the adapter cannot reproduce: recapture.
+- A missing or inconsistent template contract at planning time requests RECAPTURE. A dispatch
+  mismatch discovered during rebuild raises ``GraphDispatchRefused`` and changes the local
+  plan to RECAPTURE. Undo successful peers and agree again before collectively recapturing.
 - By default the verifier requires unchanged inputs and byte-identical outputs in order. Declare
   in-place state by positional index with ``mutable_inputs=(0, 1)`` to compare its final bytes too.
   Use ``unordered_rows=(i, k, v)`` only if downstream consumers allow a common permutation of

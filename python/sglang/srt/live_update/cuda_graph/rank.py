@@ -41,6 +41,7 @@ from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
+    GraphDispatchRefused,
     GraphPlan,
     GraphUpdateRefused,
     KernelRef,
@@ -196,9 +197,17 @@ class GraphStep:
     ) -> GraphReceipt:
         """Optionally compare every affected graph with eager before accepting the transaction."""
         previous = tuple(previous_builds)
-        receipt = self.updater.apply(
-            self.graph_plan, op_impls=op_impls, replay_checks=replay_checks
-        )
+        try:
+            receipt = self.updater.apply(
+                self.graph_plan, op_impls=op_impls, replay_checks=replay_checks
+            )
+        except GraphDispatchRefused as exc:
+            # Never enter a collective from a single rank. The caller must
+            # undo successful peers and agree again before releasing graphs.
+            self.graph_plan = GraphPlan(
+                action=GraphAction.RECAPTURE, reasons=(str(exc),)
+            )
+            raise
         receipt.previous_builds = previous
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()

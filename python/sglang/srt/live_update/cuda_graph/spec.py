@@ -304,13 +304,13 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Rank-local source and target CUmodules of an isolated, preloaded operator.
     # Only the explicit target-eager canary can issue matching fingerprints.
     private_modules: Optional[tuple[int, int]] = None
-    # Opt in ONLY for a stateless, single-kernel launcher whose dispatch,
-    # attributes and literals depend solely on the recorded I/O signature.
+    # Stateless single-kernel ABI. The original capture, canary and replacement
+    # must agree on RegionDispatch. Only its static mode permits template reuse.
     # One entry per CUDA parameter: tensor index in (*inputs, *outputs),
     # "scalar" (1/2/4 bytes), "size" (positive int32-range value stored in
     # 8 bytes) or "null" (8 zero bytes). Empty means relaunch every site.
     template_args: tuple[int | str, ...] = ()
-    # Same static dispatch contract, one schema per kernel. A "scratch"
+    # Same dispatch contract, one schema per kernel. A "scratch"
     # pointer is relative to the private per-site workspace; the offset
     # must match the canary. Struct fields require explicit widths ("u8",
     # "u16", "u32", "size", "null", "pad32" for four zero bytes), or
@@ -456,3 +456,7 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
 
 class GraphUpdateRefused(Exception):
     """The update cannot be applied to the graphs in place; the commit takes RECAPTURE instead."""
+
+
+class GraphDispatchRefused(GraphUpdateRefused):
+    """Dispatch preflight failed before editing any graph. Re-vote before recapture."""
