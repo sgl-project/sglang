@@ -75,15 +75,11 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
-    if images.is_some()
-        && (messages.iter().any(spells_image_placeholder)
-            || spells_image_placeholder(&request["tools"]))
-    {
-        return Err(RenderError::Declined(
-            "text that spells the image placeholder".into(),
-        ));
-    }
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages
+        .into_iter()
+        .map(reasoning_alias)
+        .map(engine_message)
+        .collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
     let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -103,7 +99,16 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = images.as_deref().map_or(0, Vec::len);
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(&request)?;
+    let keeps_final_assistant = !continuing
+        && messages.last().is_some_and(|last| {
+            last["role"] == "assistant" && !last["reasoning_content"].is_null()
+        });
+    let prefix = if keeps_final_assistant {
+        String::new()
+    } else {
+        split_continuation(&mut messages, continuing)
+    };
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
             "images with continue_final_message".into(),
@@ -133,6 +138,17 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined(
             "numbers serde_json prints unlike Python".into(),
+        ));
+    }
+    if images.is_some()
+        && (messages.iter().any(spells_image_placeholder)
+            || tools.iter().flatten().any(spells_image_placeholder)
+            || args.iter().any(|(key, value)| {
+                key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)
+            }))
+    {
+        return Err(RenderError::Declined(
+            "text that spells the image placeholder".into(),
         ));
     }
     let PromptFormatter::OAI(formatter) = formatter;
@@ -407,6 +423,16 @@ fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
 /// The message SGLang's Jinja path hands the template: content as
 /// `process_content_for_template_format` (the selected template's format) and
 /// `normalize_tool_content` leave it.
+fn reasoning_alias(mut message: Value) -> Value {
+    let is_assistant = message["role"]
+        .as_str()
+        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+    if is_assistant && message["reasoning"].is_string() && message["reasoning_content"].is_null() {
+        message["reasoning_content"] = message["reasoning"].clone();
+    }
+    message
+}
+
 fn spells_image_placeholder(value: &Value) -> bool {
     match value {
         Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
@@ -455,6 +481,9 @@ fn template_message(
             }
             Some(kind) if MEDIA_PARTS.contains(&kind) => {
                 return Err(RenderError::Declined("MiniMax-M3 media".into()));
+            }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
             }
             Some("tool_reference") => references = true,
             _ => {}
