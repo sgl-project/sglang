@@ -232,6 +232,7 @@ class MoeRowTransport(ComputeTransport):
         self.batch = forward_batch
         self.cp_return_contiguous = cp_return_contiguous
         self._use_cp = _use_cp
+        self._afd = getattr(moe, "afd", False)
         self._use_tp_moe_gather = _use_tp_moe_gather
         self._use_tp_attn_a2a_scatter = _use_tp_attn_a2a_scatter
         self.dp_return = dp_return
@@ -286,7 +287,7 @@ class MoeRowTransport(ComputeTransport):
                 hidden_states = hidden_states + _shared_local[:n]
         if _use_tp_attn_a2a_scatter:
             assert _a2a_scatter_chunks is not None
-            if _is_hip:
+            if _is_hip or self._afd:
                 hidden_states = _attn_tp_all_gather_chunks(
                     hidden_states, chunk_rows=[t.shape[0] for t in _a2a_scatter_chunks]
                 )

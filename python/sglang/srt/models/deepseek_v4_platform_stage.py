@@ -370,6 +370,8 @@ class NonCudaDecoderMixin:
             input_ids,
             input_ids_global,
             boundary_reduction=self.boundary_reduction,
+            moe_gather=False if self.mlp.afd else None,
+            attn_scatter=(get_parallel().attn_tp_size > 1 if self.mlp.afd else None),
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
         with prepared.scope():

@@ -224,6 +224,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_device,
     get_exec,
     get_forward,
@@ -5764,7 +5765,10 @@ class DeepseekV4ForCausalLM(
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             weight_names = []
+            afd = _is_npu and get_disagg().afd_config is not None
             for name, loaded_weight in weights:
+                if afd and ".experts." in name:
+                    continue
                 if (
                     (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a)
                     and name.endswith(".wo_a.weight")

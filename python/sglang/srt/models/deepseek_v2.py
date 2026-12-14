@@ -224,6 +224,7 @@ from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -874,27 +875,36 @@ class DeepseekV2MoE(nn.Module):
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )
-        self.experts = get_moe_impl_class(quant_config)(
-            num_experts=num_experts_for_moe + num_redundant_experts,
-            num_fused_shared_experts=self.num_fused_shared_experts,
-            top_k=top_k_for_moe,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
-            layer_id=self.layer_id,
-            quant_config=quant_config,
-            routed_scaling_factor=self.routed_scaling_factor,
-            routing_method_type=getattr(
-                config, "routing_method_type", RoutingMethodType.DeepSeekV3
-            ),
-            swiglu_limit=getattr(config, "swiglu_limit", None),
-            prefix=add_prefix("experts", prefix),
-            uses_expert_location=uses_expert_location,
-            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
-            enable_qwen35_fp8_deferred_finalize=(
-                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and self.is_mistral_large_4
-            ),
-        )
+        self.afd = _is_npu and is_deepseek_v4 and get_disagg().afd_config is not None
+        if self.afd:
+            from sglang.srt.hardware_backend.npu.afd.attention import RemoteExperts
+
+            self.experts = RemoteExperts(
+                self,
+                getattr(config, "routing_method_type", RoutingMethodType.DeepSeekV3),
+            )
+        else:
+            self.experts = get_moe_impl_class(quant_config)(
+                num_experts=num_experts_for_moe + num_redundant_experts,
+                num_fused_shared_experts=self.num_fused_shared_experts,
+                top_k=top_k_for_moe,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                layer_id=self.layer_id,
+                quant_config=quant_config,
+                routed_scaling_factor=self.routed_scaling_factor,
+                routing_method_type=getattr(
+                    config, "routing_method_type", RoutingMethodType.DeepSeekV3
+                ),
+                swiglu_limit=getattr(config, "swiglu_limit", None),
+                prefix=add_prefix("experts", prefix),
+                uses_expert_location=uses_expert_location,
+                # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
+                enable_qwen35_fp8_deferred_finalize=(
+                    envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+                    and self.is_mistral_large_4
+                ),
+            )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(
@@ -1008,7 +1018,7 @@ class DeepseekV2MoE(nn.Module):
             # Disable TP for shared experts for A2A/FP4 allgather paths, or when
             # explicitly requested for DSV4 checkpoints whose shared scales are
             # not divisible by the global TP size.
-            _shared_expert_use_tp1 = (
+            _shared_expert_use_tp1 = self.afd or (
                 get_moe_a2a_backend().is_deepep()
                 or get_moe_a2a_backend().is_pplx()
                 or get_moe_a2a_backend().is_mooncake()
@@ -1222,6 +1232,16 @@ class DeepseekV2MoE(nn.Module):
             should_use_gluon_moe,
         )
         from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
+
+        if self.afd:
+            ids = input_ids if input_ids is not None else input_ids_global
+            routed, shared = self.experts(self, hidden_states, forward_batch, ids)
+            return _scale_routed_and_add_shared(
+                routed,
+                shared,
+                routed_scaling_factor=self.routed_scaling_factor,
+                fused_in_topk=self.routed_scaling_factor_fused_in_topk,
+            )
 
         routed = self.__dict__.pop("_routed_prequant", None)
         if routed is not None:

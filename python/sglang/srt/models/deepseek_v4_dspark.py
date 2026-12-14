@@ -78,6 +78,7 @@ from sglang.srt.models.dspark import (
     project_through_lm_head,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_platform,
 )
@@ -1117,7 +1118,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             num_experts=(n_routed_experts + self.num_fused_shared_experts),
         )
 
+        afd = _is_npu and get_disagg().afd_config is not None
         for name, loaded_weight in weights:
+            if afd and ".experts." in name:
+                continue
             mapped = (
                 remap_dspark_weight_name_npu(name)
                 if (_is_npu and not is_npu_arch35())

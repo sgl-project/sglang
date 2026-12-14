@@ -1,0 +1,72 @@
+"""SGLang owns routing, shared experts and final scaling. F owns routed weights."""
+
+from functools import lru_cache
+
+import torch
+from sglang.srt.runtime_context import get_disagg, get_parallel
+
+from .config import AFDConfig, Shape
+
+
+@lru_cache(maxsize=1)
+def connection(cfg, shape, rank):
+    if cfg.elastic_dir:
+        from .elastic import ElasticCAM
+
+        return ElasticCAM(cfg, shape, rank)
+    from .cam import CAM
+
+    return CAM(cfg, shape, rank)
+
+
+class RemoteExperts(torch.nn.Module):
+    num_local_experts = 0
+    should_fuse_routed_scaling_factor_in_topk = False
+
+    def __init__(self, moe, routing_method_type):
+        super().__init__()
+        cfg = AFDConfig.parse(get_disagg().afd_config)
+        p = get_parallel()
+        if (
+            moe.num_fused_shared_experts
+            or not moe.moe_a2a_backend.is_none()
+            or moe.moe_ep_size != 1
+        ):
+            raise ValueError(
+                "AFD requires --disable-shared-experts-fusion --moe-a2a-backend none and EP=1 on A"
+            )
+        if p.pp_size != 1 or p.attn_cp_size != 1:
+            raise ValueError("AFD requires PP=CP=1 on A")
+        self.runner_backend = moe.moe_runner_backend
+        self.routing_method_type = routing_method_type
+        self.cfg = cfg
+        self.shape = Shape.from_model(moe.config, cfg)
+        self.rank = cfg.source_rank(p.tp_rank, p.tp_size)
+        self.layer = moe.layer_id
+        if moe.is_nextn:
+            if not 0 <= self.layer < cfg.draft_layers:
+                raise ValueError("Reserve the draft stages in afd_config.draft_layers")
+            self.layer += self.shape.layers
+        if not 0 <= self.layer < self.shape.layers + cfg.draft_layers:
+            raise ValueError("Invalid AFD layer")
+        # Join before DSV4 custom AiCPU initialization and graph capture,
+        # including ranks that have no tokens in the first batch.
+        self.link = connection(self.cfg, self.shape, self.rank)
+
+    def forward(self, moe, x, batch, input_ids):
+        if not len(x):
+            return x, None
+        link = self.link
+        logits = moe.gate(x, forward_batch=batch)
+        kwargs = {"input_ids": input_ids} if moe.is_hash else {}
+        topk = moe.topk(x, logits, **kwargs)
+        ids = topk.topk_ids.int().contiguous()
+        weights = topk.topk_weights.float().contiguous()
+        parts = []
+        for start in range(0, len(x), self.cfg.max_tokens):
+            rows = slice(start, start + self.cfg.max_tokens)
+            pending = link.dispatch(self.layer, x[rows], ids[rows], weights[rows])
+            if not start:
+                shared = moe._forward_shared_experts(x)
+            parts.append(link.combine(pending))
+        return parts[0] if len(parts) == 1 else torch.cat(parts), shared
