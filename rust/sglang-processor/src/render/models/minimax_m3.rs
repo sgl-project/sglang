@@ -4,43 +4,25 @@
 use std::collections::HashMap;
 
 use dynamo_renderer::PromptFormatter;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::glm53::valid_documents;
+use super::ModelReasoningHooks;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
-use super::qwen38::{prints_unlike_python, template_tools};
-use super::template_context::PreservedRequest;
-use crate::py::{py_truthy, python_float, python_json_compact};
+use super::template_context::{
+    PreservedRequest, prepare_model_jinja_args, prints_unlike_python, template_tools,
+};
+use crate::py::{python_float, python_json_compact};
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
-
-/// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
-/// render, or `chat_template` renders another template.
-const RESERVED_KWARGS: &[&str] = &[
-    "add_generation_prompt",
-    "chat_template",
-    "continue_final_message",
-    "conversation",
-    "messages",
-    "return_assistant_tokens_mask",
-    "return_dict",
-    "tokenize",
-    "tools",
-];
-
-/// `apply_chat_template` flags that default to `False`: falsy, a kwarg is that
-/// default, and the template never sees it.
-const DEFAULT_FALSE_KWARGS: &[&str] = &["continue_final_message", "return_assistant_tokens_mask"];
+use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
 
 /// `serving_chat._M3_REASONING_EFFORTS`.
 const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-const MEDIA_PARTS: &[&str] = &["image_url", "input_image", "video_url", "audio_url"];
 
 /// `template_detection._is_minimax_m3`: M3's think tags or its tool-call namespace token.
 pub(crate) fn is_minimax_m3(template: &str) -> bool {
@@ -62,14 +44,24 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let format = input.format();
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
-    let mut args = template_args(&request, defaults)?;
-    let tools = template_tools(&request)?;
+    let mut args = prepare_model_jinja_args(
+        &request,
+        defaults,
+        input,
+        ModelReasoningHooks {
+            minimax_m3: true,
+            ..Default::default()
+        },
+    )?;
+    let tools = template_tools(&request, input)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -85,7 +77,8 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(&request)?;
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -112,12 +105,25 @@ pub(crate) fn render(
             "numbers serde_json prints unlike Python".into(),
         ));
     }
+    let final_text = explicit_jinja_continuation(format, &mut args, &mut messages)?;
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
-    let prompt = formatter
-        .render(&PreservedRequest { tools, args })
+    let mut prompt = formatter
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: format.unwrap_or(true),
+        })
         .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
     Ok((prompt, prefix))
+}
+
+pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String> {
+    let messages = request["messages"]
+        .as_array()
+        .ok_or("messages must be an array")?;
+    validate(request, messages)
 }
 
 /// `_validate_minimax_m3_request`: the thinking type, the effort within the
@@ -137,7 +143,9 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
     }
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
-    let effort = requested_effort(request)
+    let own_effort = normalized_request_effort(request)?;
+    let effort = own_effort
+        .as_ref()
         .or_else(|| request["chat_template_kwargs"].get("reasoning_effort"))
         .filter(|effort| !effort.is_null());
     if let Some(effort) = effort.filter(|effort| {
@@ -155,12 +163,18 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
         ));
     }
     let roots: Vec<usize> = (0..messages.len())
-        .filter(|&i| messages[i]["role"] == "root")
+        .filter(|&i| has_role(&messages[i], "root"))
         .collect();
     if !matches!(roots.as_slice(), [] | [0]) {
         return Err("A root message must be the first message, and at most one is allowed.".into());
     }
     tool_call_pairing(messages)
+}
+
+fn has_role(message: &Value, name: &str) -> bool {
+    message["role"]
+        .as_str()
+        .is_some_and(|role| role.eq_ignore_ascii_case(name))
 }
 
 /// `_tool_call_pairing_error`: every assistant tool call is answered by exactly one
@@ -169,7 +183,7 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
     let mut pending: Option<Vec<&Value>> = None;
     let mut unpaired_ids = false;
     for message in messages {
-        if message["role"] == "tool" {
+        if has_role(message, "tool") {
             if unpaired_ids {
                 continue;
             }
@@ -195,7 +209,7 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
         let calls = message["tool_calls"]
             .as_array()
             .filter(|calls| !calls.is_empty());
-        if let Some(calls) = calls.filter(|_| message["role"] == "assistant") {
+        if let Some(calls) = calls.filter(|_| has_role(message, "assistant")) {
             // A set in Python: a repeated id is answered once.
             let mut ids: Vec<&Value> = Vec::new();
             for id in calls.iter().map(|call| &call["id"]) {
@@ -209,85 +223,26 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
         }
     }
     if pending.is_some_and(|pending| !pending.is_empty())
-        && messages.last().is_some_and(|m| m["role"] == "tool")
+        && messages.last().is_some_and(|m| has_role(m, "tool"))
     {
         return Err("Tool calls have no tool message answering them.".into());
     }
     Ok(())
 }
 
-/// The kwargs SGLang renders with: `_normalize_minimax_m3_request` on the
-/// request's own kwargs, then again once the server's defaults fill them in.
-fn template_args(
-    request: &Value,
-    defaults: &HashMap<String, Value>,
-) -> Result<HashMap<String, Value>, RenderError> {
-    let mut kwargs: Map<String, Value> = match &request["chat_template_kwargs"] {
-        Value::Null => Map::new(),
-        Value::Object(kwargs) => kwargs.clone(),
-        _ => return Err("chat_template_kwargs must be an object".into()),
-    };
-    // `normalize_reasoning_inputs`.
-    if let Some(thinking) = requested_thinking(request) {
-        kwargs.entry("thinking").or_insert(thinking.into());
-        kwargs.entry("enable_thinking").or_insert(thinking.into());
-    }
-    // `_convert_to_internal_request`: the kwargs effort replaces the request's.
-    let mut effort = kwargs
-        .remove("reasoning_effort")
-        .filter(|effort| !effort.is_null())
-        .or_else(|| requested_effort(request).cloned());
-    let thinking = &request["thinking"];
-    normalize(&mut kwargs, &mut effort, thinking);
-    if !defaults.is_empty() {
-        // `_process_messages`: the defaults fill in the kwargs, and a default effort
-        // stands in for a missing one.
-        for (key, value) in defaults {
-            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        if effort.is_none() {
-            effort = kwargs
-                .get("reasoning_effort")
-                .filter(|e| !e.is_null())
-                .cloned();
-        }
-        normalize(&mut kwargs, &mut effort, thinking);
-    }
-    for key in DEFAULT_FALSE_KWARGS {
-        if kwargs.get(*key).is_some_and(|value| !py_truthy(value)) {
-            kwargs.remove(*key);
-        }
-    }
-    if let Some(key) = RESERVED_KWARGS
-        .iter()
-        .find(|key| kwargs.contains_key(**key))
-    {
-        // Python's `apply_chat_template` rejects these rather than rendering a
-        // different template, so this is a request error (400), not a decline.
-        return Err(RenderError::Failed(format!("chat_template_kwargs.{key}")));
-    }
-    // `render_jinja_template` raises unless `documents` iterates as dicts.
-    if !valid_documents(kwargs.get("documents").unwrap_or(&Value::Null)) {
-        return Err("chat_template_kwargs.documents must iterate as objects".into());
-    }
-    // `_apply_jinja_template`: the effort, under the kwargs.
-    let mut args: HashMap<String, Value> = effort
-        .map(|effort| ("reasoning_effort".to_owned(), effort))
-        .into_iter()
-        .collect();
-    args.extend(kwargs);
-    Ok(args)
-}
-
 /// `_normalize_minimax_m3_request`: the thinking config mapped onto the template's
 /// `thinking_mode`, and the effort kept only while it is in the enum and thinking
 /// is on. An effort never changes the thinking mode.
-fn normalize(kwargs: &mut Map<String, Value>, effort: &mut Option<Value>, thinking: &Value) {
+pub(in crate::render) fn normalize(
+    kwargs: &mut HashMap<String, Value>,
+    effort: &mut Option<Value>,
+    thinking: &Value,
+) {
     let kwargs_effort = kwargs.remove("reasoning_effort").filter(|e| !e.is_null());
     let mut current = effort.take().or(kwargs_effort);
     if !thinking.is_null() {
         kwargs
-            .entry("thinking_mode")
+            .entry("thinking_mode".into())
             .or_insert_with(|| thinking["type"].clone());
     }
     if kwargs
@@ -333,7 +288,7 @@ fn python_floats(value: &mut Value) -> Result<(), RenderError> {
 
 /// `_canonicalize_tool_message_order(sort_text_runs=True)`: each run of tool results
 /// after an assistant's tool calls, sorted into call order when the ids pair one to one.
-fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
+pub(super) fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
     let mut canonical = Vec::with_capacity(messages.len());
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {
@@ -395,7 +350,7 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
     for part in parts {
         match part["type"].as_str() {
             Some("text" | "input_text") => texts.push(part["text"].clone()),
-            Some(kind) if MEDIA_PARTS.contains(&kind) => {
+            Some(kind) if crate::render::media::is_media_part_type(kind) => {
                 return Err(RenderError::Declined("MiniMax-M3 media".into()));
             }
             Some("tool_reference") => references = true,

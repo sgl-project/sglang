@@ -21,14 +21,7 @@ pub trait TextTokenizer: Send + Sync {
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
         let mut ids = self.encode_segments(prompt, false)?;
-        if !continuation.is_empty() {
-            let suffix = self.encode(continuation, true)?;
-            let bos = self.bos_token_id();
-            ids.extend_from_slice(
-                bos.and_then(|bos| suffix.strip_prefix(&[bos]))
-                    .unwrap_or(&suffix),
-            );
-        }
+        append_continuation(self, &mut ids, continuation)?;
         Ok(ids)
     }
 
@@ -42,6 +35,69 @@ pub trait TextTokenizer: Send + Sync {
             .map(|segment| segment.text)
             .collect::<String>();
         self.encode(&text, add_special_tokens)
+    }
+}
+
+fn append_continuation(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    continuation: &str,
+) -> Result<(), Error> {
+    if !continuation.is_empty() {
+        let suffix = tokenizer.encode(continuation, true)?;
+        ids.extend_from_slice(
+            tokenizer
+                .bos_token_id()
+                .and_then(|bos| suffix.strip_prefix(&[bos]))
+                .unwrap_or(&suffix),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+impl crate::PreparedChat {
+    pub fn encode(&self, tokenizer: &dyn TextTokenizer) -> Result<Vec<i32>, Error> {
+        if let Some(ids) = &self.ids {
+            return Ok(ids.iter().map(|&id| id as i32).collect());
+        }
+        if self.add_special_tokens {
+            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
+            append_continuation(tokenizer, &mut ids, &self.continuation)?;
+            return Ok(ids);
+        }
+        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
+            vec![dynamo_tokenizers::EncodeSegment::new(
+                self.prompt.as_str(),
+                true,
+            )]
+        });
+        if self.chunking == crate::render::PromptChunking::KimiK3 {
+            let mut ids =
+                tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&segments), false)?;
+            self.truncate_prompt_ids(&mut ids);
+            if !self.continuation.is_empty() {
+                let prefix = [dynamo_tokenizers::EncodeSegment::control(
+                    &self.continuation,
+                )];
+                let suffix =
+                    tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&prefix), true)?;
+                ids.extend_from_slice(
+                    tokenizer
+                        .bos_token_id()
+                        .and_then(|bos| suffix.strip_prefix(&[bos]))
+                        .unwrap_or(&suffix),
+                );
+            }
+            return Ok(ids);
+        }
+        if self.truncate_prompt_to.is_none() {
+            return tokenizer.encode_chat(&segments, &self.continuation);
+        }
+        let mut ids = tokenizer.encode_segments(&segments, false)?;
+        self.truncate_prompt_ids(&mut ids);
+        append_continuation(tokenizer, &mut ids, &self.continuation)?;
+        Ok(ids)
     }
 }
 

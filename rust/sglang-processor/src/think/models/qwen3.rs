@@ -10,3 +10,9 @@ pub(super) const THINK: TagConfig = TagConfig {
     reasoning_default: ReasoningDefault::on_unless("enable_thinking"),
     tool_start_at_line_start: false,
 };
+
+/// Qwen3 through Qwen3.8 prefill `<think>` (with optional trailing newline)
+/// when reasoning is enabled.
+pub(super) fn prompt_starts_in_reasoning(prompt: &str) -> bool {
+    prompt.trim_end().ends_with(THINK.start)
+}

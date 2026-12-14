@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
+use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
-use super::glm53::has_negative_zero;
 use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
-use super::qwen38::{template_args, template_tools};
+use super::template_context::{
+    PreservedRequest, has_negative_zero, prepare_model_jinja_args, template_tools,
+};
 use crate::render::RenderError;
+use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
 
 const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
 const MEDIA_PARTS: &[&str] = &[
@@ -26,7 +28,9 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let format = input.format();
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -34,16 +38,14 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     let continuing = continues_final_message(&request)?;
-    if request["chat_template_kwargs"]
-        .as_object()
-        .is_some_and(|kwargs| kwargs.contains_key("chat_template"))
-    {
-        return Err("Request-supplied chat_template is not allowed.".into());
-    }
-    let mut args = build_template_args(&request, defaults)?;
-    let tools = template_tools(&request)?;
+    let mut args = build_template_args(&request, defaults, input)?;
+    let tools = template_tools(&request, input)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_beam_continuation(&mut messages, continuing);
+    let prefix = if format.is_none() || continuing {
+        split_beam_continuation(&mut messages, continuing)
+    } else {
+        String::new()
+    };
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -54,24 +56,26 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
+    let final_text = explicit_jinja_continuation(format, &mut args, &mut messages)?;
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
-    let prompt = formatter
-        .render(&BeamTemplateRequest { tools, args })
+    let mut prompt = formatter
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: format.unwrap_or(true),
+        })
         .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
     Ok((prompt, prefix))
 }
 
 fn build_template_args(
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<HashMap<String, Value>, RenderError> {
-    let mut args = template_args(request, defaults)?;
-    if !args.contains_key("reasoning_effort")
-        && let Some(effort) = request["thinking"].get("effort").filter(|v| !v.is_null())
-    {
-        args.insert("reasoning_effort".into(), effort.clone());
-    }
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default())?;
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
@@ -133,31 +137,4 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
     }
     message["content"] = texts.join(" ").into();
     Ok(message)
-}
-
-struct BeamTemplateRequest {
-    tools: Option<Vec<Value>>,
-    args: HashMap<String, Value>,
-}
-
-impl OAIChatLikeRequest for BeamTemplateRequest {
-    fn model(&self) -> String {
-        String::new()
-    }
-
-    fn messages(&self) -> minijinja::Value {
-        minijinja::Value::from(Vec::<minijinja::Value>::new())
-    }
-
-    fn tools(&self) -> Option<minijinja::Value> {
-        self.tools.as_ref().map(minijinja::Value::from_serialize)
-    }
-
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
-
-    fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
-        Some(&self.args)
-    }
 }

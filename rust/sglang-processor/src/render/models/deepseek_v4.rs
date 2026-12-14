@@ -18,7 +18,8 @@ use tokenizers::{AddedVocabulary, Tokenizer};
 
 use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
 use crate::py::python_json_compact;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -61,6 +62,27 @@ impl DeepSeekTokenizer {
         })
     }
 
+    /// Match Python `DeepSeekRecipe.from_hf_tokenizer`: verify the checkpoint
+    /// tokenizer defines DeepSeek-V4's required special tokens in its added
+    /// vocabulary so incompatible overrides do not silently encode them as UNK.
+    pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
+        let added = self.full.get_added_vocabulary().get_vocab();
+        for token in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            ASSISTANT_TOKEN,
+            THINK_START_TOKEN,
+            THINK_END_TOKEN,
+        ] {
+            if !added.contains_key(token) {
+                return Err(format!(
+                    "special token \"{token}\" is not in the added vocabulary"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The tokenizer with its added vocabulary, which output parsing decodes with.
     #[cfg(feature = "openai")]
     pub(crate) fn full(&self) -> &Arc<Tokenizer> {
@@ -97,11 +119,12 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 /// with its image sources in placeholder order.
 pub(crate) fn render(
     v41: bool,
+    input: ChatInput,
     request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
     let thinking = thinking(&request, defaults);
-    let (effort, budget) = effort(v41, &request, defaults)?;
+    let (effort, budget) = effort(v41, input, &request, defaults)?;
     let task = task(&request)?;
     let mut continue_final = continues_final_message(&request)?;
 
@@ -131,18 +154,26 @@ pub(crate) fn render(
         }
     }
 
+    let has_message_tools = messages
+        .iter()
+        .any(|m| m["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
     let mut body = Map::new();
     body.insert("messages".into(), messages.into());
     if let Some(response_format) = request.get("response_format").filter(|f| !f.is_null()) {
         body.insert("response_format".into(), response_format.clone());
     }
-    if let Some(tools) = handler_tools(&request)? {
+    let tools = handler_tools(&request, input)?;
+    if let Some(tools) = tools {
         body.insert("tools".into(), tools.into());
         if let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null()) {
             body.insert("tool_choice".into(), choice.clone());
         }
+    } else if has_message_tools
+        && let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null())
+    {
+        body.insert("tool_choice".into(), choice.clone());
     }
-    pre_normalize(&mut body, thinking, continue_final)?;
+    pre_normalize(&mut body, thinking, continue_final, input)?;
     body.insert("model".into(), model_name(v41).into());
     if budget.is_some() {
         body.insert("reasoning_effort".into(), BUDGET_TIER.into());
@@ -209,7 +240,7 @@ pub(crate) fn parse_start(
         "messages".into(),
         json!([{"role": "user", "content": ""}, continued]),
     );
-    pre_normalize(&mut body, true, true)?;
+    pre_normalize(&mut body, true, true, ChatInput::Chat)?;
     body.insert("model".into(), model_name(v41).into());
     Ok(convert(body)?.parsing_options.thinking_initial_stage)
 }
@@ -308,22 +339,27 @@ pub(crate) fn thinking(request: &Value, defaults: &HashMap<String, Value>) -> bo
 /// (`serving_deepseek_recipe._encode`).
 fn effort(
     v41: bool,
+    input: ChatInput,
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
-    let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
+    let kwargs_effort = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
-        .map(numeric_effort)
-        // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
-        .or_else(|| requested_effort(request).map(request_effort_value))
-        .or_else(|| {
-            defaults
-                .get("reasoning_effort")
-                .filter(|effort| !effort.is_null())
-                .map(numeric_effort)
-        })
-        .filter(|effort| effort != "none")
-        .or_else(|| env_effort(v41));
+        .map(numeric_effort);
+    let request_effort = normalized_request_effort(request)?;
+    let requested = if matches!(input, ChatInput::Chat) {
+        kwargs_effort.or(request_effort)
+    } else {
+        request_effort.or(kwargs_effort)
+    }
+    .or_else(|| {
+        defaults
+            .get("reasoning_effort")
+            .filter(|effort| !effort.is_null())
+            .map(numeric_effort)
+    })
+    .filter(|effort| effort != "none")
+    .or_else(|| env_effort(v41));
     match requested {
         None => Ok((None, None)),
         Some(Value::String(effort)) => Ok((Some(effort), None)),
@@ -331,19 +367,6 @@ fn effort(
             "DeepSeek-V4 reasoning_effort must be a named tier, got {effort}"
         )),
         Some(effort) => parse_effort_budget(&effort).map(|budget| (None, Some(budget))),
-    }
-}
-
-/// `protocol.py`: request efforts are a tier name or a float.
-fn request_effort_value(effort: &Value) -> Value {
-    match effort {
-        Value::String(text) => text
-            .parse::<f64>()
-            .ok()
-            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
-            .map_or_else(|| effort.clone(), |value| json!(value)),
-        Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
-        _ => effort.clone(),
     }
 }
 
@@ -399,7 +422,7 @@ fn parse_effort_budget(effort: &Value) -> Result<u32, String> {
 
 /// The handler's tool dumps: none when `tool_choice` is `"none"` or the request
 /// has no tools, only the chosen one for a named choice (`serving_chat.py`).
-fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>, String> {
     let Some(tools) = request["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
@@ -424,14 +447,14 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
     };
     tools
         .iter()
-        .map(tool_dump)
+        .map(|tool| tool_dump(tool, input))
         .collect::<Result<_, _>>()
         .map(Some)
 }
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
-fn tool_dump(tool: &Value) -> Result<Value, String> {
-    let mut function = function_dump(tool)?;
+fn tool_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    let mut function = function_dump(tool, input)?;
     function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();
     dump.insert(
@@ -454,6 +477,7 @@ fn pre_normalize(
     body: &mut Map<String, Value>,
     thinking: bool,
     continue_final: bool,
+    input: ChatInput,
 ) -> Result<(), String> {
     body.insert(
         "thinking".into(),
@@ -466,8 +490,12 @@ fn pre_normalize(
     {
         body.remove("response_format");
     }
-    if body.contains_key("tools") {
-        match body.get("tool_choice") {
+    let choice = body.get("tool_choice").cloned();
+    if !body.contains_key("tools") || choice.as_ref().and_then(Value::as_str) == Some("none") {
+        body.remove("tools");
+        body.remove("tool_choice");
+    } else {
+        match choice.as_ref() {
             Some(Value::String(choice)) if choice == "required" => {
                 // SGLang enforces the choice with its grammar, which expects the
                 // model to open the calls block itself.
@@ -476,15 +504,40 @@ fn pre_normalize(
             Some(Value::Object(_)) => _ = body.insert("tool_choice".into(), "auto".into()),
             _ => {}
         }
-    } else {
-        body.remove("tool_choice");
     }
     let Some(Value::Array(messages)) = body.get_mut("messages") else {
         return Err("messages must be an array".into());
     };
+    let named_choice = choice
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("function"))
+        .and_then(|f| f.get("name"));
+    let disable_tools = choice.as_ref().and_then(Value::as_str) == Some("none");
     for message in messages.iter_mut() {
         if message["role"] == "developer" {
             message["role"] = "system".into();
+        }
+        let is_system = message["role"] == "system";
+        if let Some(obj) = message.as_object_mut() {
+            let tools = match obj.remove("tools") {
+                Some(Value::Array(tools)) if is_system && !disable_tools => {
+                    let mut normalized = Vec::with_capacity(tools.len());
+                    for tool in tools {
+                        if let Some(name) = named_choice
+                            && tool["function"]["name"] != *name
+                        {
+                            continue;
+                        }
+                        normalized.push(tool_dump(&tool, input)?);
+                    }
+                    normalized
+                }
+                _ => Vec::new(),
+            };
+            if !tools.is_empty() {
+                obj.insert("tools".into(), Value::Array(tools));
+            }
         }
         let calls = message
             .get_mut("tool_calls")

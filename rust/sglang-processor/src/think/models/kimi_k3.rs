@@ -8,6 +8,12 @@ use crate::kimi_k3_format::{
 };
 use crate::think::ReasoningOptions;
 
+/// Kimi-K3 prefills `<|open|>think<|sep|>` when reasoning is enabled, so the
+/// generated stream starts inside the think channel with no opening marker.
+pub(super) fn prompt_starts_in_reasoning(prompt: &str) -> bool {
+    prompt.trim_end().ends_with(THINK_OPEN)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct KimiK3Detector {
     in_reasoning: bool,
@@ -167,19 +173,20 @@ impl KimiK3Detector {
 
     /// `finish`.
     pub(crate) fn finish(&mut self) -> (String, String) {
+        // KimiK3Detector.finish removes incomplete framing outside tool output.
+        if !self.tools_passthrough {
+            self.buffer
+                .truncate(strip_partial_marker_suffix(&self.buffer).len());
+        }
         self.streamed_reasoning.clear();
-        if !self.force_nonempty_content {
-            return self.base_finish();
+        if self.force_nonempty_content {
+            let text = std::mem::take(&mut self.stream_text);
+            if self.in_reasoning && is_skipped_think_answer(&text) {
+                self.buffer.clear();
+                return (String::new(), clean_content(&text));
+            }
         }
-        let text = std::mem::take(&mut self.stream_text);
-        if self.in_reasoning && is_skipped_think_answer(&text) {
-            self.buffer.clear();
-            return (String::new(), clean_content(&text));
-        }
-        if self.in_reasoning && !self.stream_reasoning && !self.buffer.is_empty() {
-            return (std::mem::take(&mut self.buffer), String::new());
-        }
-        Default::default()
+        self.base_finish()
     }
 
     /// `BaseReasoningFormatDetector.finish` without `force_nonempty_content`.
