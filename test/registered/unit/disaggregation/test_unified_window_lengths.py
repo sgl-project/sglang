@@ -305,6 +305,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
             storage.advance(req, 20, window=_TARGET_WINDOW)
         storage.requests.free(req)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "the paged take runs on CUDA")
     def test_prealloc_binds_each_window_its_own_tail(self):
         storage = _storage(device="cuda")
         allocator = storage.allocator
