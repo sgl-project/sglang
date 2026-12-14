@@ -220,15 +220,16 @@ class SchedulerInternalStateController:
             )
 
     def _validate_accept_threshold(self, key: str, value: Any) -> None:
+        from sglang.srt.sampling.watermarking.runtime import (
+            watermark_requires_exact_acceptance,
+        )
+
         # A relaxed threshold stops acceptance from sampling exactly from the
         # target policy, which is what a captured sampling mask describes.
         algorithm = self.scheduler.spec_algorithm
-        if (
-            not (algorithm.is_dflash() or algorithm.supports_watermark_block_verify())
-            or float(value) == 1.0
-        ):
+        if float(value) == 1.0:
             return
-        if get_exec().features.enable_watermark:
+        if watermark_requires_exact_acceptance(algorithm):
             raise UpdateRejected(
                 f"Updating {key} is rejected because {algorithm.name} watermarking requires "
                 "acceptance thresholds of 1."

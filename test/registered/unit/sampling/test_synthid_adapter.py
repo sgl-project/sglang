@@ -139,13 +139,17 @@ class TestSynthIDConfig(CustomTestCase):
             "speculative_eagle_topk": 1,
             "speculative_num_steps": 3,
             "speculative_num_draft_tokens": 4,
-            "speculative_use_rejection_sampling": True,
         }
         _resolve({"keys": _KEYS, "default_enabled": True}, **eagle)
+        _resolve({"keys": _KEYS}, **eagle, speculative_use_rejection_sampling=True)
         refused = {
-            "requires --speculative-use-rejection-sampling": (
+            "requires --speculative-eagle-topk 1": (
                 {"keys": _KEYS},
-                {**eagle, "speculative_use_rejection_sampling": False},
+                {**eagle, "speculative_eagle_topk": 2},
+            ),
+            "acceptance thresholds of 1": (
+                {"keys": _KEYS},
+                {**eagle, "speculative_accept_threshold_single": 0.5},
             ),
             r"\['key'\] are not supported with --watermark-algorithm synthid": (
                 {"keys": _KEYS, "key": "abcd"},
@@ -161,6 +165,23 @@ class TestSynthIDConfig(CustomTestCase):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
                     _resolve(config, **kwargs)
+
+    def test_eagle_live_acceptance_threshold(self):
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.managers.io_struct import SetInternalStateReq
+        from sglang.srt.managers.scheduler_components import internal_state
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        self.addCleanup(rc.reset_context)
+        args = ServerArgs(
+            model_path="dummy", enable_watermark=True, watermark_algorithm="synthid"
+        )
+        rc.publish(args, role="test")
+        scheduler = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        controller = internal_state.SchedulerInternalStateController(scheduler, False)
+        req = SetInternalStateReq(server_args={"speculative_accept_threshold_acc": 0.5})
+        self.assertFalse(controller.set_internal_state(req).updated)
+        self.assertEqual(rc.get_spec().speculative_accept_threshold_acc, 1.0)
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):

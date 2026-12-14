@@ -386,10 +386,14 @@ def check_server_args(cfg: ResolvingConfig) -> None:
 
     algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
     if cfg.speculative_algorithm in ("EAGLE", "EAGLE3"):
-        if not cfg.speculative_use_rejection_sampling:
+        if (
+            cfg.speculative_eagle_topk != 1
+            or cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
             raise ValueError(
-                "--watermark-algorithm synthid with EAGLE or EAGLE3 requires "
-                "--speculative-use-rejection-sampling"
+                "SynthID with EAGLE or EAGLE3 requires --speculative-eagle-topk 1 "
+                "and acceptance thresholds of 1"
             )
     elif not algorithm.supports_watermark_block_verify():
         raise ValueError(
