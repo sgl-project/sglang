@@ -71,6 +71,9 @@ on:
 
 # Mirrors _pr-test-stage.yml's env, so a rerun validates what CI actually ran.
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
   SGLANG_ENABLE_ASYNC_ASSERT: true
   SGLANG_CUDA_COREDUMP: "1"
@@ -383,8 +386,8 @@ jobs:
       - uses: ./trusted-ci/.github/actions/download-rust-ext
         id: rust_ext
 
-      # Needed by setuptools-rust to build the bundled native gRPC extension
-      # (rust/sglang-grpc) when installing the main `sglang` wheel from source.
+      # Needed by setuptools-rust to build the bundled Rust extensions
+      # (rust/sglang-mm, rust/sglang-server) when installing the main `sglang` wheel from source.
       - name: Install protoc + Rust toolchain
         if: ${{ steps.rust_ext.outputs.hit != 'true' }}
         timeout-minutes: 10

@@ -24,6 +24,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_rmsnorm_mean_square,
+    rmsnorm_cast_before_weight_bitexact,
     rmsnorm_mean_square_bitexact,
 )
 from sglang.multimodal_gen.configs.models.vaes.nomas import NomasVAEConfig
@@ -44,6 +45,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _QK_MROPE_FUSION = BitExactFusionGate("Nomas VAE Q/K norm + MRoPE", per_signature=True)
+_TOKEN_NORM_FUSION = BitExactFusionGate("Nomas VAE token RMSNorm", per_signature=True)
 _MEAN_SQUARE_FUSION = BitExactFusionGate("Nomas VAE mean-square", per_signature=True)
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
@@ -273,13 +275,31 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
-        if _fused_ok(x):
+        if not _fused_ok(x):
+            x = x.float()
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return self.weight * x.to(dtype)
+
+        def reference():
             return _compiled_rms_scale()(
                 x, _mean_square(x), self.eps, self.weight, dtype
             )
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
+
+        if (
+            x.shape[-1] == 4096
+            and current_arch().is_sm(12, 0)
+            and self.weight.dtype == dtype
+            and self.weight.is_contiguous()
+            and self.eps in (1e-6, 1e-5)
+            and can_use_rmsnorm_mean_square(x)
+        ):
+            return _TOKEN_NORM_FUSION.run(
+                lambda: rmsnorm_cast_before_weight_bitexact(x, self.weight, self.eps),
+                reference,
+                sig=(x.shape, x.device, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class GenAttention(nn.Module):
@@ -401,7 +421,11 @@ class GenMLP(nn.Module):
         self.down_proj = nn.Linear(arch.intermediate_size, arch.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_proj(x), self.up_proj(x)
+        project_pair = getattr(self.gate_proj, "project_pair", None)
+        if project_pair is None:
+            gate, up = self.gate_proj(x), self.up_proj(x)
+        else:
+            gate, up = project_pair(x, self.up_proj)
         fused = _compiled_silu_mul() if _fused_ok(x) else _silu_mul
         return self.down_proj(fused(gate, up))
 
@@ -516,9 +540,16 @@ def window_starts(length, window, stride):
     return starts
 
 
-def merge_windows(parts, starts):
-    result = parts[0]
-    for part, start in zip(parts[1:], starts[1:]):
+def merge_windows(parts, starts, on_frames=None):
+    parts = iter(parts)
+    result = next(parts)
+    emitted = 0
+    for start in starts[1:]:
+        if on_frames is not None:
+            # Later windows cannot change frames before their first position.
+            on_frames(result[:, :, emitted:start])
+            emitted = start
+        part = next(parts)
         overlap = result.shape[2] - start
         if overlap == 0:
             result = torch.cat((result, part), dim=2)
@@ -536,6 +567,8 @@ def merge_windows(parts, starts):
             ),
             dim=2,
         )
+    if on_frames is not None:
+        on_frames(result[:, :, emitted:])
     return result
 
 
@@ -673,6 +706,8 @@ class NomasStreamingDecoder:
 
 
 class NomasPixelUMMDecoder(nn.Module):
+    supports_decode_on_frames = True
+
     @staticmethod
     def prepare_checkpoint_load(weight_files, dtype):
         """Return a meta-model configurator when loading serialized FP8 weights."""
@@ -750,7 +785,7 @@ class NomasPixelUMMDecoder(nn.Module):
         )
 
     @staticmethod
-    def _decode_windows(decode_window, starts):
+    def _decode_windows(decode_window, starts, *, lazy=False):
         """Decode independent windows, spread over the decode-parallel group.
 
         Every window depends only on its own latents and frame-indexed noise, so
@@ -761,7 +796,8 @@ class NomasPixelUMMDecoder(nn.Module):
         if model_parallel_is_initialized() and get_decode_parallel_world_size() > 1:
             group = get_decode_parallel_group_coordinator()
         if group is None or len(starts) < group.world_size:
-            return [decode_window(start) for start in starts]
+            windows = map(decode_window, starts)
+            return windows if lazy else list(windows)
         world, rank = group.world_size, group.rank_in_group
         mine = [decode_window(start) for start in starts[rank::world]]
         per_rank = -(-len(starts) // world)
@@ -772,7 +808,7 @@ class NomasPixelUMMDecoder(nn.Module):
         ]
 
     @torch.inference_mode()
-    def decode(self, latent, return_dict=True, generator=None):
+    def decode(self, latent, return_dict=True, generator=None, on_frames=None):
         if latent.ndim != 5 or latent.shape[1] != 32:
             raise ValueError("PixelUMM expects [B,32,T,H,W] latents")
         arch = self.config.arch_config
@@ -797,8 +833,11 @@ class NomasPixelUMMDecoder(nn.Module):
                 )
                 return self.decoder(latent[:, :, start:end], noise)
 
-            parts = self._decode_windows(decode_window, starts)
-            video = merge_windows(parts, [s * 4 for s in starts])
+            emit = on_frames if not t_next else None
+            parts = self._decode_windows(
+                decode_window, starts, lazy=emit is not None and len(steps) == 1
+            )
+            video = merge_windows(parts, [s * 4 for s in starts], emit)
             if t_next:
                 state = video.float() + (t_next / t_cur) * (state - video.float())
         return NomasDecodeOutput(video) if return_dict else (video,)
