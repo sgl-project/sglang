@@ -430,6 +430,9 @@ class ModelSlimConfig(QuantizationConfig):
 
         return mapped_entries
 
+    def quantizes_vision_encoder(self) -> bool:
+        return True
+
     def apply_weight_name_mapper(self, hf_to_sglang_mapper):
         """Add renamed keys to quant_description; keep the original keys.
 
