@@ -55,7 +55,7 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
 
     x, residual, post, comb, pre, weight = _post_inputs(m)
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "0")
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "0")
     ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
         x, residual, post, comb, pre, weight, EPS, quant=quant
     )
@@ -95,7 +95,7 @@ def test_post_combine_sm103_dispatch(m, use_sm103, monkeypatch):
         mhc_post_combine_norm_decode,
     )
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "1")
     with patch.object(
         mhc_post_combine_norm_sm103,
         "mhc_post_combine_norm_decode_sm103",
@@ -202,11 +202,11 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
 
     # 4-byte-aligned contiguous post falls back to the generic scalar-ldg kernel,
     # while SM103 itself requires 16-byte alignment on post/comb/pre.
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "0")
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "0")
     ref_fb_upd, ref_fb_y, _, _ = mhc_post_combine_norm_decode(
         x, residual, post, comb, pre, weight, EPS
     )
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
+    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "1")
     post_buf = torch.empty(m * 4 + 1, device="cuda", dtype=torch.float32)
     post_unaligned = post_buf[1:].view(m, 4).copy_(post)
     assert post_unaligned.is_contiguous() and (post_unaligned.data_ptr() & 15) == 4

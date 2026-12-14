@@ -140,7 +140,7 @@ def mhc_post_combine_norm_decode(
     # SM103a-tuned cluster split/PDL/32-bit-scale kernel; kept isolated so SM100/SM80 schedules stay unchanged.
     if (
         current_arch().is_sm(10, 3)
-        and envs.SGLANG_ENABLE_SM103_MHC_POST.get()
+        and envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.get()
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and x.ndim == 2
