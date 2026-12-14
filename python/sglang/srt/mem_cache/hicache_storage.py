@@ -1089,7 +1089,6 @@ class HiCacheFile(HiCacheStorage):
         self.config_suffix = f"_{self._unified_pool_plans[PoolName.KV].suffixes[0]}"
         self.tp_config_suffix = self.config_suffix
 
-
     def __init__(
         self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"
     ):
