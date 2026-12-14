@@ -780,13 +780,12 @@ class SchedulerMetricsReporter:
             msg += f"#optimistic-req: {num_optimistic}, "
 
         if (
-            self.scheduler.mm_receiver is not None
-            and get_disagg().language_only
+            get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
+            and (mm_receiver := getattr(self.scheduler, "mm_receiver", None))
+            is not None
         ):
-            msg += (
-                f"waiting-image-req: {len(self.scheduler.mm_receiver.waiting_list)}, "
-            )
+            msg += f"waiting-image-req: {len(mm_receiver.waiting_list)}, "
 
         msg += f"{self._graph_backend_label}: {can_run_cuda_graph}, "
         msg += f"input throughput (token/s): {self.last_input_throughput:.2f}"
@@ -1036,13 +1035,12 @@ class SchedulerMetricsReporter:
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
 
         if (
-            self.scheduler.mm_receiver is not None
-            and get_disagg().language_only
+            get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
+            and (mm_receiver := getattr(self.scheduler, "mm_receiver", None))
+            is not None
         ):
-            msg += (
-                f"waiting-image-req: {len(self.scheduler.mm_receiver.waiting_list)}, "
-            )
+            msg += f"waiting-image-req: {len(mm_receiver.waiting_list)}, "
 
         msg += (
             f"{self._graph_backend_label}: {can_run_cuda_graph}, "

@@ -1991,7 +1991,8 @@ class Scheduler(
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
         # Init mm receiver for EPD disaggregation mode (only PP stage 0 receives
-        # multimodal embeddings; higher PP stages consume hidden states only).
+        # embeddings directly from the encoder; later stages receive requests
+        # through the PP relay).
         if (
             get_parallel().pp_rank == 0
             and get_disagg().language_only

@@ -2099,14 +2099,11 @@ class MMReceiverBase(ABC):
         if parallel.attn_dp_enabled:
             self.tp_size = parallel.attn_tp_size * parallel.attn_cp_size
             if scheduler is not None:
-                self._sync_groups = [
-                    grp
-                    for sz, grp in (
-                        (parallel.attn_tp_size, parallel.attn_tp_group),
-                        (parallel.attn_cp_size, parallel.attn_cp_group),
-                    )
-                    if sz > 1 and grp is not None
-                ]
+                self._sync_groups = []
+                if parallel.attn_tp_size > 1 and parallel.attn_tp_group is not None:
+                    self._sync_groups.append(parallel.attn_tp_group)
+                if parallel.attn_cp_size > 1 and parallel.attn_cp_group is not None:
+                    self._sync_groups.append(parallel.attn_cp_group)
                 self.tp_group = (
                     self._sync_groups[0] if len(self._sync_groups) == 1 else None
                 )
@@ -2489,13 +2486,18 @@ class MMReceiverBase(ABC):
             gathered = [item for chunk in nested for item in chunk]
         return gathered
 
-    def _all_reduce_shard_min(self, tensor: torch.Tensor) -> None:
-        for grp in self._get_sync_groups():
+    def _reduce_shard_min_statuses(self, local_status: List[int]) -> List[int]:
+        groups = self._get_sync_groups()
+        if not groups:
+            return local_status
+        status_tensor = torch.tensor(local_status, device="cpu", dtype=torch.int32)
+        for grp in groups:
             torch.distributed.all_reduce(
-                tensor,
+                status_tensor,
                 op=torch.distributed.ReduceOp.MIN,
                 group=grp.cpu_group,
             )
+        return status_tensor.tolist()
 
     def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
         """Share encoder error fields across the DP shard's ranks before abort.
@@ -2503,10 +2505,11 @@ class MMReceiverBase(ABC):
         The encoder sends ZMQ error signals to each rank's receive socket,
         but they can arrive at different times. ``all_reduce`` on status makes
         every rank enter FAIL together while only some ranks have populated
-        ``error_msg`` / ``error_code``. attn_tp_rank 0 streams the abort to the
-        client, so merge the best-known payload from all ranks first.
+        ``error_msg`` / ``error_code``. The shard's scheduler IO rank
+        (``attn_tp_rank == 0`` and ``attn_cp_rank == 0``) streams the abort to
+        the client, so merge the best-known payload from all ranks first.
         """
-        if self.tp_size <= 1 or not self._get_sync_groups():
+        if not self._get_sync_groups():
             return
 
         gathered = self._all_gather_shard_errors(
@@ -2617,11 +2620,7 @@ class MMReceiverBase(ABC):
 
                 # The status all-reduce below requires every rank in the DP
                 # shard to append the same requests. Agree on startup first.
-                rank_errors = (
-                    [local_error]
-                    if self.tp_size <= 1
-                    else self._all_gather_shard_errors(local_error)
-                )
+                rank_errors = self._all_gather_shard_errors(local_error)
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None
                 ]
@@ -2680,13 +2679,10 @@ class MMReceiverBase(ABC):
                 waiting_req.close_recv_socket()
             local_status.append(waiting_req.status)
 
-        local_status = torch.tensor(local_status, device="cpu", dtype=torch.int32)
-
-        self._all_reduce_shard_min(local_status)
+        statuses = self._reduce_shard_min_statuses(local_status)
 
         new_waiting = []
-        for i, waiting_req in enumerate(self.waiting_list):
-            status_value = local_status[i].item()
+        for waiting_req, status_value in zip(self.waiting_list, statuses):
             if status_value == WaitingMMRequestStatus.SUCCESS:
                 # Ownership has transferred to the scheduler; revoke early release on waiting_req.
                 if hasattr(waiting_req, "_mm_finalizer"):
