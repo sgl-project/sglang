@@ -63,7 +63,7 @@ select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<S
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
 ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8, StepFun
-ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError>  // MiniMax-M3
+ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String, Vec<serde_json::Value>), TemplateError>  // MiniMax-M3
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
@@ -133,8 +133,9 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 `input_image` parts) in message then part order, any role, as Python's
 `process_content_for_template_format` collects `image_data`, so a host can hand
 them to `mm` in the order the rendered placeholders appear. MiniMax-M3 sorts tool
-results before it collects them, so take its sources from
-`render_request_with_images` instead.
+results before it collects them, so take its images from
+`render_request_with_images` instead: it returns each image part's `image_url`
+object, the `url` with its options such as `max_long_side_pixel`.
 
 `stop_strs` returns the legacy template's stop strings; Jinja and native
 formatters have none, as in Python.

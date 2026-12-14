@@ -117,7 +117,15 @@ fn check_case(
     for (key, urls) in [
         (
             "image_data",
-            images.map_or_else(|| extract_images(messages), Ok),
+            images.map_or_else(
+                || extract_images(messages),
+                |images| {
+                    Ok(images
+                        .iter()
+                        .filter_map(|image| image["url"].as_str().map(str::to_owned))
+                        .collect())
+                },
+            ),
         ),
         ("video_data", extract_videos(messages)),
     ] {

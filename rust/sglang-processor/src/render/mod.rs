@@ -273,7 +273,7 @@ impl ChatFormatter {
         &self,
         request: Value,
         default_kwargs: &HashMap<String, Value>,
-    ) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError> {
+    ) -> Result<(RenderedPrompt, String, Vec<Value>), TemplateError> {
         let ChatFormatter::MiniMaxM3 {
             formatter,
             xml_arguments,

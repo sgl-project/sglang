@@ -40,7 +40,13 @@ const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
 /// `serving_chat._M3_REASONING_EFFORTS`.
 const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-const MEDIA_PARTS: &[&str] = &["image_url", "input_image", "video_url", "audio_url"];
+const MEDIA_PARTS: &[&str] = &[
+    "image_url",
+    "input_image",
+    "video_url",
+    "audio_url",
+    "input_audio",
+];
 
 const IMAGE_PLACEHOLDER: &str = "]<]image[>[";
 
@@ -64,11 +70,19 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
-    mut images: Option<&mut Vec<String>>,
+    mut images: Option<&mut Vec<Value>>,
 ) -> Result<(String, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
+    if images.is_some()
+        && (messages.iter().any(spells_image_placeholder)
+            || spells_image_placeholder(&request["tools"]))
+    {
+        return Err(RenderError::Declined(
+            "text that spells the image placeholder".into(),
+        ));
+    }
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
     let mut args = template_args(&request, defaults)?;
@@ -393,10 +407,21 @@ fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
 /// The message SGLang's Jinja path hands the template: content as
 /// `process_content_for_template_format` (the selected template's format) and
 /// `normalize_tool_content` leave it.
+fn spells_image_placeholder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
+        Value::Array(items) => items.iter().any(spells_image_placeholder),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)),
+        _ => false,
+    }
+}
+
 fn template_message(
     mut message: Value,
     content_parts: Option<bool>,
-    mut images: Option<&mut Vec<String>>,
+    mut images: Option<&mut Vec<Value>>,
 ) -> Result<Value, RenderError> {
     if let Some(fields) = message.as_object_mut() {
         // M3's templates read only the request's tools.
@@ -418,11 +443,11 @@ fn template_message(
                 kept.push(json!({"type": "text", "text": part["text"]}));
             }
             Some("image_url") if images.is_some() => {
-                let Some(url) = part["image_url"]["url"].as_str() else {
+                if !part["image_url"]["url"].is_string() {
                     return Err(RenderError::Declined("an image part with no url".into()));
-                };
+                }
                 if let Some(images) = images.as_deref_mut() {
-                    images.push(url.to_owned());
+                    images.push(part["image_url"].clone());
                 }
                 kept.push(json!({"type": "image"}));
             }
@@ -432,6 +457,12 @@ fn template_message(
             Some("tool_reference") => references = true,
             _ => {}
         }
+    }
+    let joined: String = texts.iter().filter_map(Value::as_str).collect();
+    if images.is_some() && joined.contains(IMAGE_PLACEHOLDER) {
+        return Err(RenderError::Declined(
+            "text that spells the image placeholder".into(),
+        ));
     }
     let has_images = kept.len() > texts.len();
     if has_images {
@@ -611,7 +642,7 @@ mod tests {
     fn render_images(
         formatter: &ChatFormatter,
         request: Value,
-    ) -> Result<(String, Vec<String>), TemplateError> {
+    ) -> Result<(String, Vec<Value>), TemplateError> {
         formatter
             .render_request_with_images(request, &HashMap::new())
             .map(|(prompt, _, images)| (prompt.into_text(), images))
@@ -629,7 +660,11 @@ mod tests {
             render_images(&formatter, request.clone()).unwrap(),
             (
                 "]<]image[>[x]<]image[>[|y|z]<]image[>[|".to_owned(),
-                vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+                vec![
+                    json!({"url": "a"}),
+                    json!({"url": "b"}),
+                    json!({"url": "c"})
+                ]
             )
         );
         assert!(matches!(
@@ -651,6 +686,11 @@ mod tests {
             user(json!([image("a"), text("]<]image[>[")])),
             user(json!([text("]<]image[>[")])),
             user(json!([image("a"), {"type": "tool_reference", "tool_name": "f"}])),
+            user(json!([
+                image("a"),
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+            ])),
+            user(json!([image("a"), text("]<]ima"), text("ge[>[")])),
             json!({
                 "messages": [
                     {"role": "user", "content": [image("a")]},
@@ -677,6 +717,64 @@ mod tests {
             .unwrap();
         assert!(matches!(
             render_images(&other, user(json!([image("a")]))),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+    }
+
+    #[test]
+    fn images_come_back_with_their_options() {
+        let formatter = checkpoint(IMAGE_TEMPLATE);
+        let capped = json!({"url": "a", "max_long_side_pixel": 448, "detail": "high"});
+        let request = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": capped},
+            image("b"),
+        ]}]});
+        assert_eq!(
+            render_images(&formatter, request).unwrap().1,
+            vec![capped, json!({"url": "b"})]
+        );
+    }
+
+    #[test]
+    fn typed_placeholder_falls_back_when_the_template_drops_an_image() {
+        let skips_later_system_turns = "{% for m in messages %}\
+            {% if m.role != 'system' or loop.first %}\
+            {% if m.content is string %}{{ m.content }}\
+            {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+            {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endif %}{% endfor %}";
+        let formatter = checkpoint(skips_later_system_turns);
+        let dropped = json!({"messages": [
+            {"role": "user", "content": "x"},
+            {"role": "system", "content": [image("a")]},
+        ]});
+        assert!(matches!(
+            render_images(&formatter, dropped),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+        for quote in [
+            json!("the token ]<]image[>[ is text"),
+            json!([{"type": "text", "text": "the token ]<]image[>[ is text"}]),
+        ] {
+            let request = json!({"messages": [
+                {"role": "user", "content": quote},
+                {"role": "system", "content": [image("a")]},
+            ]});
+            assert!(
+                matches!(
+                    render_images(&formatter, request.clone()),
+                    Err(TemplateError::NeedsRenderFallback { .. })
+                ),
+                "{request}"
+            );
+        }
+        let in_a_tool = json!({
+            "messages": [{"role": "user", "content": [image("a")]}],
+            "tools": [{"type": "function", "function": {
+                "name": "f", "description": "prints ]<]image[>[", "parameters": {"type": "object"}
+            }}],
+        });
+        assert!(matches!(
+            render_images(&formatter, in_a_tool),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
     }
