@@ -638,13 +638,6 @@ class PageInterleaveKVPoolMixin:
 
     # ---- write plan (owner filter), cached per (loc tensor, epoch) --------------
 
-    def _local_write_rows(self, loc: torch.Tensor, skip_index: int) -> torch.Tensor:
-        return torch.where(
-            self.placement.local_mask(loc, self.shard_rank),
-            self.placement.local_index(loc),
-            skip_index,
-        )
-
     def _get_write_plan(self, loc: torch.Tensor) -> torch.Tensor:
         """Local row per token, with the reserved skip index 0 for other ranks.
 
@@ -654,7 +647,11 @@ class PageInterleaveKVPoolMixin:
         """
         key = (loc.data_ptr(), loc.numel(), self._epoch)
         if not self._shard_extend_active or self._write_plan_key != key:
-            self._write_plan = self._local_write_rows(loc, skip_index=0)
+            self._write_plan = torch.where(
+                self.placement.local_mask(loc, self.shard_rank),
+                self.placement.local_index(loc),
+                0,
+            )
             self._write_plan_key = key
         return self._write_plan
 
@@ -976,8 +973,13 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
             )
         # Indexer callers may reuse or mutate their location tensors. Compute
         # fresh indices instead of memoizing only their pointer and length.
-        # Indexer writers skip negative locations, including on the FP4 path.
-        targets.append((local, pool._local_write_rows(loc, skip_index=-1), None))
+        owned_idx = torch.nonzero(
+            pool.placement.local_mask(loc, pool.shard_rank)
+        ).squeeze(1)
+        if owned_idx.numel():
+            targets.append(
+                (local, pool.placement.local_index(loc[owned_idx]), owned_idx)
+            )
         return targets
 
     def store_quantized(
@@ -987,13 +989,17 @@ class _PageInterleaveIndexKeyCache(IndexKeyCache):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
-        for buf, slots, _ in self.write_targets(layer_id, loc):
+        for buf, slots, rows in self.write_targets(layer_id, loc):
             dsa_index_k_cache.SetKAndS.execute(
                 pool=self.pool,
                 buf=buf,
                 loc=slots,
-                index_k=index_k,
-                index_k_scale=index_k_scale,
+                index_k=index_k if rows is None else index_k.index_select(0, rows),
+                index_k_scale=(
+                    index_k_scale
+                    if rows is None
+                    else index_k_scale.index_select(0, rows)
+                ),
             )
 
 

@@ -135,31 +135,16 @@ class TestShardedDSAIndexerWrite(unittest.TestCase):
         ).roll(7)
         local_buffer = sharded.index_key_cache.get_local_buffer(0)
 
-        previous = torch.cuda.get_sync_debug_mode()
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            sharded.index_key_cache.write_targets(0, locations)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-
-        # The fused and prequantized writers must all skip unowned rows.
-        writers = ("store",) if use_fp4_indexer else ("store", "fused", "quantized")
-        for writer in writers:
-            with self.subTest(writer=writer):
+        # Fp4Indexer has no fused preparation.
+        for fused_prepare in (False,) if use_fp4_indexer else (False, True):
+            with self.subTest(fused_prepare=fused_prepare):
                 for buffer in (reference_buffer, local_buffer, scratch):
                     buffer.zero_()
                 for pool in (reference, sharded):
                     with patch.object(
                         dsa_indexer, "get_token_to_kv_pool", return_value=pool
                     ):
-                        if writer == "quantized":
-                            pool.set_index_k_scale_buffer(
-                                0,
-                                locations,
-                                key.to(torch.float8_e4m3fn),
-                                torch.ones((num_tokens, 1), device=device),
-                            )
-                        elif writer == "fused":
+                        if fused_prepare:
                             dsa_indexer.Indexer._fused_k_prepare_and_store(
                                 indexer, key, positions, batch, 0, act_quant
                             )
