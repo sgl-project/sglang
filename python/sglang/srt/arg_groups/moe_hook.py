@@ -115,15 +115,28 @@ def handle_moe_kernel_config(server_args: Any):
         # modelopt_mixed with non-NVFP4 MoE layers is rejected at load time.
         assert (
             view.quantization
-            in ["modelopt_fp4", "modelopt_mixed", "nvfp4_online", "mxfp8"]
+            in [
+                "modelopt_fp4",
+                "modelopt_mixed",
+                "nvfp4_online",
+                "mxfp8",
+                "minimax_m3_nvfp4",
+            ]
             or model_config_of(server_args).nvfp4_moe_meta is not None
         ), (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', or hybrid NVFP4 models."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
         )
-        assert view.ep_size in [
-            1,
-            cfg.tp_size,
-        ], "The expert parallel size must be 1 or the same as the tensor parallel size"
+        if view.moe_a2a_backend == "none":
+            # The standard runner uses both the local expert range and the
+            # per-partition intermediate size for tensor-sharded experts.
+            assert view.ep_size > 0 and cfg.tp_size % view.ep_size == 0, (
+                f"flashinfer_cutedsl requires --ep-size ({view.ep_size}) to be "
+                f"a positive divisor of --tp-size ({cfg.tp_size})."
+            )
+        else:
+            assert view.ep_size in (1, cfg.tp_size), (
+                "The expert parallel size must be 1 or the same as the tensor parallel size"
+            )
         assert view.moe_a2a_backend in [
             "none",
             "deepep",
@@ -141,6 +154,18 @@ def handle_moe_kernel_config(server_args: Any):
                 "flashinfer_cutedsl per-token NVFP4 activation requires "
                 "moe_a2a_backend='none' or 'flashinfer_nvlink_one_sided'."
             )
+        if view.quantization == "minimax_m3_nvfp4":
+            if view.moe_a2a_backend != "deepep":
+                raise ValueError(
+                    "MiniMax-M3 NVFP4 on flashinfer_cutedsl requires "
+                    "--moe-a2a-backend deepep."
+                )
+            if cfg.deepep_dispatcher_output_dtype not in ("auto", "nvfp4"):
+                raise ValueError(
+                    "MiniMax-M3 NVFP4 on flashinfer_cutedsl dispatches per-token "
+                    "NVFP4 activations; --deepep-dispatcher-output-dtype must be "
+                    "auto or nvfp4."
+                )
 
     if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
         assert view.quantization in [
