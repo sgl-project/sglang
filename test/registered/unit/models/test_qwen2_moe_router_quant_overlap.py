@@ -558,6 +558,21 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 )
             )
 
+    def test_fp8_deferred_finalize_is_limited_to_qwen4_35b(self):
+        for hidden, experts, top_k, expected in (
+            (2048, 256, 8, True),
+            (2560, 512, 10, False),
+        ):
+            config = SimpleNamespace(
+                model_type="qwen4_exp_text",
+                hidden_size=hidden,
+                num_experts=experts,
+                num_experts_per_tok=top_k,
+            )
+            self.assertEqual(
+                qwen2_moe._supports_qwen4_fp8_deferred_finalize(config), expected
+            )
+
     def test_forward_checks_finalize_gate_mode_before_eligibility(self):
         from sglang.srt.environ import QwenMoeFinalizeGateMode
 
@@ -609,8 +624,10 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             )
         )
         moe._forward_shared_experts = lambda *a, **k: None
-        hs = torch.zeros(2, 2560, dtype=torch.bfloat16)
-        for enabled in (True, False):
+        hs = torch.zeros(1, 2560, dtype=torch.bfloat16)
+
+        def check(*, expected, enabled=True, a2a=False, capture=False, compiling=False):
+            moe.moe_a2a_backend.is_none = lambda: not a2a
             observed = []
 
             def routed(hidden_states, *, defer_finalize):
@@ -625,10 +642,24 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     "get",
                     return_value=enabled,
                 ),
+                patch.object(
+                    qwen2_moe,
+                    "get_flags",
+                    return_value=SimpleNamespace(
+                        capture=SimpleNamespace(enable_torch_compile=capture)
+                    ),
+                ),
+                patch.object(torch.compiler, "is_compiling", return_value=compiling),
                 self.assertRaises(_Stop),
             ):
                 qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
-            self.assertEqual(observed, [enabled])
+            self.assertEqual(observed, [expected])
+
+        check(expected=True)
+        check(enabled=False, expected=False)
+        check(a2a=True, expected=False)
+        check(capture=True, expected=False)
+        check(compiling=True, expected=False)
 
     def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)

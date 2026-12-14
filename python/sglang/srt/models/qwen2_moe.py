@@ -338,6 +338,15 @@ def _smallm_router_topk_output(block, hidden_states):
     return StandardTopKOutput(out[0], out[1], None)
 
 
+def _supports_qwen4_fp8_deferred_finalize(config) -> bool:
+    return (
+        config.model_type in ("qwen4_exp_text", "qwen4_moe_text")
+        and config.hidden_size == 2048
+        and config.num_experts == 256
+        and config.num_experts_per_tok == 8
+    )
+
+
 def _requires_reference_router(config, quant_config) -> bool:
     # On Qwen4 NVFP4, tiny GEMM changes routing enough to shift multimodal
     # decode logits even with the SIMT schedule fixed across batch sizes.
@@ -426,7 +435,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     _is_cuda
                     and not _is_hip
                     and not self.enable_shared_expert_fusion
-                    and config.model_type in ("qwen4_exp_text", "qwen4_moe_text")
+                    and _supports_qwen4_fp8_deferred_finalize(config)
                 )
             ),
         )
@@ -1203,6 +1212,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
             and not defer_finalize
             and num_tokens > 0
+            and self.moe_a2a_backend.is_none()
+            and not get_flags().capture.enable_torch_compile
+            and not torch.compiler.is_compiling()
             and self.supports_deferred_finalize
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )
