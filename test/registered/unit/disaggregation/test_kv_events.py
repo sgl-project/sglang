@@ -259,8 +259,10 @@ class TestRustServerDecodedFields(CustomTestCase):
                     "session_id",
                     "lora_name",
                     "mm_routing_spans",
+                    "request_cache_salt",
+                    "ownership",
                 ),
-                "BlockRemoved": ("block_hashes", "medium"),
+                "BlockRemoved": ("block_hashes", "medium", "ownership"),
                 "AllBlocksCleared": (),
             },
         )
@@ -279,6 +281,8 @@ class TestRustServerDecodedFields(CustomTestCase):
                     session_id="session",
                     lora_name="adapter",
                     mm_routing_spans=[[(0, 1, "image")], []],
+                    request_cache_salt="request",
+                    ownership="kvcr",
                 ),
                 # An EAGLE page: (token, next token) pairs.
                 BlockStored(
@@ -287,8 +291,11 @@ class TestRustServerDecodedFields(CustomTestCase):
                     token_ids=[(1, 2), (2, 3)],
                     block_size=2,
                     lora_id=None,
+                    request_cache_salt=None,
                 ),
-                BlockRemoved(block_hashes=[-7], medium=StorageMedium.GPU),
+                BlockRemoved(
+                    block_hashes=[-7], medium=StorageMedium.GPU, ownership="kvcr"
+                ),
                 AllBlocksCleared(),
             ],
         )

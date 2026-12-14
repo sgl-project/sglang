@@ -125,6 +125,9 @@ fn batch_with_every_field() -> (Bytes, pb::KvEventBatch) {
             cache_salt: Some("salt".into()),
             session_id: Some("session".into()),
             lora_name: Some("adapter".into()),
+            request_cache_salt: Some("request".into()),
+            request_unsalted: false,
+            ownership: Some("kvcr".into()),
             mm_routing_spans: vec![
                 pb::BlockMmRoutingSpans { spans: vec![image] },
                 pb::BlockMmRoutingSpans { spans: vec![] },
@@ -137,11 +140,13 @@ fn batch_with_every_field() -> (Bytes, pb::KvEventBatch) {
                 token_ids: vec![1, 2, 2, 3],
             })),
             block_size: 2,
+            request_unsalted: true,
             ..Default::default()
         }),
         Event::BlockRemoved(pb::BlockRemoved {
             block_hashes: vec![-7],
             medium: Some("GPU".into()),
+            ownership: Some("kvcr".into()),
         }),
         Event::AllBlocksCleared(pb::AllBlocksCleared {}),
     ];

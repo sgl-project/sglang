@@ -1744,6 +1744,17 @@ pub struct BlockStored {
     /// one per block
     #[prost(message, repeated, tag = "11")]
     pub mm_routing_spans: ::prost::alloc::vec::Vec<BlockMmRoutingSpans>,
+    /// The namespace the request supplied, when it differs from cache_salt;
+    /// never set together with request_unsalted.
+    #[prost(string, optional, tag = "12")]
+    pub request_cache_salt: ::core::option::Option<::prost::alloc::string::String>,
+    /// The request supplied no namespace, whatever cache_salt is.
+    #[prost(bool, tag = "13")]
+    pub request_unsalted: bool,
+    /// Unset for the server's own GPU/host memory; a storage backend that owns
+    /// the blocks names itself. Skip events whose owner you do not know.
+    #[prost(string, optional, tag = "14")]
+    pub ownership: ::core::option::Option<::prost::alloc::string::String>,
     /// flat across all blocks in the event
     #[prost(oneof = "block_stored::TokenIds", tags = "3, 4")]
     pub token_ids: ::core::option::Option<block_stored::TokenIds>,
@@ -1778,6 +1789,9 @@ pub struct BlockRemoved {
     pub block_hashes: ::prost::alloc::vec::Vec<i64>,
     #[prost(string, optional, tag = "2")]
     pub medium: ::core::option::Option<::prost::alloc::string::String>,
+    /// as in BlockStored
+    #[prost(string, optional, tag = "3")]
+    pub ownership: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AllBlocksCleared {}

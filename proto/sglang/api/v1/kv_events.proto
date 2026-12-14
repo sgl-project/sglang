@@ -40,6 +40,14 @@ message BlockStored {
   optional string session_id = 9;
   optional string lora_name = 10;
   repeated BlockMmRoutingSpans mm_routing_spans = 11;  // one per block
+  // The namespace the request supplied, when it differs from cache_salt;
+  // never set together with request_unsalted.
+  optional string request_cache_salt = 12;
+  // The request supplied no namespace, whatever cache_salt is.
+  bool request_unsalted = 13;
+  // Unset for the server's own GPU/host memory; a storage backend that owns
+  // the blocks names itself. Skip events whose owner you do not know.
+  optional string ownership = 14;
 }
 message TokenIdList { repeated uint64 token_ids = 1; }
 // [token, next token] pairs flattened: token_ids[2i], token_ids[2i + 1].
@@ -48,6 +56,7 @@ message TokenIdPairList { repeated uint64 token_ids = 1; }
 message BlockRemoved {
   repeated sfixed64 block_hashes = 1;  // fixed width, as in BlockStored
   optional string medium = 2;
+  optional string ownership = 3;       // as in BlockStored
 }
 
 message AllBlocksCleared {}

@@ -92,6 +92,16 @@ struct BlockStored {
     session_id: Option<String>,
     lora_name: Option<String>,
     mm_routing_spans: Option<Vec<Option<BlockSpans>>>,
+    /// Outer `None`: the key is omitted; `Some(None)`: explicit nil, unsalted.
+    #[serde(default, deserialize_with = "present")]
+    request_cache_salt: Option<Option<String>>,
+    ownership: Option<String>,
+}
+
+/// Wraps a present value, nil included, so `#[serde(default)]` alone means
+/// the key was omitted.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// One block's `[start, length, label]` runs of labeled multimodal tokens.
@@ -101,6 +111,7 @@ type BlockSpans = Vec<(u64, u64, String)>;
 struct BlockRemoved {
     block_hashes: Vec<i64>,
     medium: Option<String>,
+    ownership: Option<String>,
 }
 
 /// Token IDs, or `[token, next token]` pairs on EAGLE pages, flattened as
@@ -191,6 +202,7 @@ impl Event {
             Event::BlockRemoved(removed) => Proto::BlockRemoved(pb::BlockRemoved {
                 block_hashes: removed.block_hashes,
                 medium: removed.medium,
+                ownership: removed.ownership,
             }),
             Event::AllBlocksCleared => Proto::AllBlocksCleared(pb::AllBlocksCleared {}),
         };
@@ -209,6 +221,11 @@ impl BlockStored {
             }
         };
         let mm_routing_spans = self.mm_routing_spans.unwrap_or_default().into_iter();
+        let (request_cache_salt, request_unsalted) = match self.request_cache_salt {
+            None => (None, false),
+            Some(None) => (None, true),
+            Some(Some(salt)) => (Some(salt), false),
+        };
         pb::BlockStored {
             block_hashes: self.block_hashes,
             parent_block_hash: self.parent_block_hash,
@@ -218,6 +235,9 @@ impl BlockStored {
             cache_salt: self.cache_salt,
             session_id: self.session_id,
             lora_name: self.lora_name,
+            request_cache_salt,
+            request_unsalted,
+            ownership: self.ownership,
             mm_routing_spans: mm_routing_spans
                 .map(|spans| pb::BlockMmRoutingSpans {
                     spans: spans
@@ -246,5 +266,44 @@ mod tests {
         let event = serde_json::json!({"block_hashes": [1], "type": "BlockRemoved"});
         let payload = rmp_serde::to_vec(&(1.5, [event], 0)).unwrap();
         assert!(decode_batch(0, &payload).is_err());
+    }
+
+    /// An omitted `request_cache_salt` falls back to `cache_salt`; an explicit
+    /// nil means unsalted.
+    #[test]
+    fn an_omitted_request_cache_salt_is_not_unsalted() {
+        let stored = |event: serde_json::Value| {
+            let payload = rmp_serde::to_vec(&(1.5, [event], 0)).unwrap();
+            let batch = decode_batch(0, &payload).unwrap();
+            match batch.events.into_iter().next().unwrap().event {
+                Some(pb::kv_cache_event::Event::BlockStored(stored)) => stored,
+                other => panic!("{other:?}"),
+            }
+        };
+        let event = |salt: Option<serde_json::Value>| {
+            let mut event = serde_json::json!({
+                "type": "BlockStored",
+                "block_hashes": [1],
+                "parent_block_hash": null,
+                "token_ids": [1],
+                "block_size": 1,
+                "cache_salt": "engine",
+            });
+            if let Some(salt) = salt {
+                event["request_cache_salt"] = salt;
+            }
+            event
+        };
+
+        let omitted = stored(event(None));
+        assert_eq!(
+            (omitted.request_cache_salt, omitted.request_unsalted),
+            (None, false)
+        );
+        let unsalted = stored(event(Some(serde_json::Value::Null)));
+        assert_eq!(
+            (unsalted.request_cache_salt, unsalted.request_unsalted),
+            (None, true)
+        );
     }
 }
