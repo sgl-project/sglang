@@ -31,6 +31,11 @@ class RankSyncError(RuntimeError):
     """A rank sync failed. Every rank that gathered the messages raises the same text."""
 
 
+def syncs_alone(group: Optional[GroupCoordinator]) -> bool:
+    """Whether a rank sync over ``group`` involves this rank only."""
+    return group is None or group.world_size == 1
+
+
 class _Wire(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """A RankMessage as it travels: every field is sent, and no other is read."""
 

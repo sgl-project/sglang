@@ -1,8 +1,15 @@
 """CPU tests for rank synchronization in snapshot loading (weight_cache/coordinator.py)."""
 
+import datetime
+import multiprocessing as mp
+import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
 
 import msgspec
+import torch.distributed as dist
 
 from sglang.srt.weight_cache import coordinator
 from sglang.srt.weight_cache.coordinator import (
@@ -265,6 +272,143 @@ class TestSyncRanks(CustomTestCase):
         for rank in range(8):
             self.assertIn(f"rank {rank}: {rank} zzz", report)
         self.assertLess(len(report), coordinator._MAX_REPORT_CHARS + 400)
+
+
+class TestLoadOutcomeVote(CustomTestCase):
+    def test_run_and_vote_votes_on_one_step(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        votes = []
+
+        def fake_vote(load_group, error):
+            votes.append((load_group, error))
+            if error is not None:
+                raise RankSyncError(f"rank 0: {error!r}")
+
+        with mock.patch.object(load_model_utils, "vote_load_outcome", fake_vote):
+            done = []
+            load_model_utils.run_and_vote("g", lambda: done.append("commit"))
+            self.assertEqual((done, votes), (["commit"], [("g", None)]))
+            with self.assertRaises(RankSyncError):
+                load_model_utils.run_and_vote("g", lambda: 1 / 0)
+
+
+class TestNaiveDistributedTimeout(CustomTestCase):
+    """A missing replica in NaiveDistributed times out instead of polling forever."""
+
+    def test_a_missing_replica_times_out(self):
+        from sglang.srt.distributed.naive_distributed import NaiveDistributed
+
+        with tempfile.TemporaryDirectory() as rendezvous:
+            ranks = {}
+
+            def make(rank):
+                ranks[rank] = NaiveDistributed(
+                    rank=rank, world_size=2, rendezvous=rendezvous, timeout_s=0.1
+                )
+
+            makers = [threading.Thread(target=make, args=(r,)) for r in (0, 1)]
+            for t in makers:
+                t.start()
+            for t in makers:
+                t.join(timeout=30)
+            with self.assertRaises(TimeoutError):
+                ranks[1].all_gather_object("mine")
+
+
+class _GlooGroup:
+    """A real Gloo process group behind the methods of GroupCoordinator a sync uses."""
+
+    def __init__(self, group):
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        self.cpu_group = group
+        self.rank_in_group = dist.get_rank(group)
+        self.world_size = dist.get_world_size(group)
+        self.ranks = list(range(self.world_size))
+        self.barrier = types.MethodType(GroupCoordinator.barrier, self)
+        self.all_gather_object = types.MethodType(
+            GroupCoordinator.all_gather_object, self
+        )
+
+
+def _load_on_a_real_rank(rank, loads, store, outcomes):
+    from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    group = _GlooGroup(dist.group.WORLD)
+    execution = types.SimpleNamespace(
+        moe=types.SimpleNamespace(elastic_ep_backend=None, is_ep_joiner=False)
+    )
+    try:
+        for fails in loads:
+
+            def load_model(*, model_config, device_config):
+                if rank in fails:
+                    raise RuntimeError(f"shard of rank {rank} is unreadable")
+                return "model"
+
+            try:
+                with (
+                    mock.patch.object(
+                        load_model_utils, "get_exec", return_value=execution
+                    ),
+                    mock.patch(
+                        "sglang.srt.weight_cache.utils.resolve_load_group",
+                        lambda requested: group,
+                    ),
+                ):
+                    loaded = load_model_utils._load_and_vote(
+                        types.SimpleNamespace(load_model=load_model),
+                        load_config=types.SimpleNamespace(load_group=None),
+                        model_config=None,
+                        device_config=None,
+                    )
+                outcomes.put((rank, "loaded", loaded))
+            except Exception as e:
+                outcomes.put((rank, type(e).__name__, str(e)))
+    finally:
+        dist.destroy_process_group()
+
+
+class TestTheVoteOnTwoRealRanks(CustomTestCase):
+    """Two processes and a Gloo group: a failed rank stops both with one report."""
+
+    def test_a_failed_rank_stops_both_with_the_same_report(self):
+        loads = [(), (1,)]
+        context = mp.get_context("spawn")
+        outcomes = context.Queue()
+        with tempfile.TemporaryDirectory() as directory:
+            ranks = [
+                context.Process(
+                    target=_load_on_a_real_rank,
+                    args=(rank, loads, f"{directory}/store", outcomes),
+                )
+                for rank in range(2)
+            ]
+            for rank in ranks:
+                rank.start()
+            try:
+                got = [outcomes.get(timeout=240) for _ in range(2 * len(loads))]
+            finally:
+                for rank in ranks:
+                    rank.join(timeout=30)
+                    if rank.is_alive():
+                        rank.kill()
+        by_rank = {r: [o[1:] for o in got if o[0] == r] for r in range(2)}
+        self.assertEqual(by_rank[0][0], ("loaded", "model"))
+        self.assertEqual(by_rank[1][0], ("loaded", "model"))
+        (kind0, report0), (kind1, report1) = by_rank[0][1], by_rank[1][1]
+        self.assertEqual((kind0, kind1), ("RankSyncError", "RankSyncError"))
+        self.assertEqual(report0, report1)
+        self.assertIn("shard of rank 1 is unreadable", report0)
+        self.assertIn("rank 1", report0)
 
 
 if __name__ == "__main__":
