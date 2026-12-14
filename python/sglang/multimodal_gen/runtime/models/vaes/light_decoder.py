@@ -112,6 +112,15 @@ class LightDecoder(nn.Module):
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
+    @property
+    def spatial_upscale(self) -> int:
+        """Output pixels per latent position along each side."""
+        net = self.net
+        if self.is_video:
+            return 8 * net.patch_size
+        # F16 decoders (64 channels) and FLUX.2's 2x2-patchified latents
+        return 16 if net.latent_channels in (64, 128) else 8
+
     @torch.no_grad()
     def decode(
         self, latents: torch.Tensor, *, chunk_bytes: int = _VIDEO_CHUNK_BYTES
