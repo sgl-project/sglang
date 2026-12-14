@@ -220,6 +220,17 @@ class TestResolveBackendXPU(CustomTestCase):
                 self.assertIsInstance(decode_full, FullXPUGraphBackend)
                 decode_full.cleanup()
 
+            # 5b. Explicit construction with a disabled config preserves the
+            # public resolver contract and uses the full backend.
+            with mock.patch.object(
+                backend_utils,
+                "get_exec",
+                return_value=_make_exec_config(backend=Backend.DISABLED),
+            ):
+                decode_disabled = backend_utils.resolve_decode_backend(runner)
+                self.assertIsInstance(decode_disabled, FullXPUGraphBackend)
+                decode_disabled.cleanup()
+
             # 6. Decode unsupported backend rejected without touching FullCudaGraphBackend
             with (
                 mock.patch.object(

@@ -1,4 +1,5 @@
 import gc
+import inspect
 import os
 import sys
 import unittest
@@ -1192,6 +1193,66 @@ class TestXPUGraphMetadata(CustomTestCase):
                 save_kv_cache=False,
             )
 
+    def test_mla_decode_workspace_is_not_reallocated_after_graph_capture(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.device = torch.device("cpu")
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.num_local_heads = 4
+        backend.use_mla = True
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.attention_chunk_size = None
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.zeros((4, 256), dtype=torch.int32)
+        )
+
+        decode_splits = []
+        prefill_splits = []
+
+        def decode_workspace_size(**kwargs):
+            num_kv_splits = kwargs["num_kv_splits"]
+            decode_splits.append(num_kv_splits)
+            return 64 if num_kv_splits == 1 else 128
+
+        def prefill_workspace_size(**kwargs):
+            prefill_splits.append(kwargs["num_kv_splits"])
+            return 32
+
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([8], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([8], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0], dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_decode_get_workspace_size",
+                side_effect=decode_workspace_size,
+            ),
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_prefill_get_workspace_size",
+                side_effect=prefill_workspace_size,
+            ),
+        ):
+            backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+            self.assertIsNotNone(backend.workspace_decode)
+            captured_workspace_ptr = backend.workspace_decode.data_ptr()
+
+            backend.init_forward_metadata(forward_batch)
+
+        self.assertEqual(backend.workspace_decode.data_ptr(), captured_workspace_ptr)
+        self.assertEqual(decode_splits, [1, 1])
+        self.assertEqual(prefill_splits, [-1])
+
     def test_decode_metadata_rejects_topk_gt_1_and_handles_variable_draft_extend(self):
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.device = "cpu"
@@ -1582,10 +1643,27 @@ class TestXPUGraphMetadata(CustomTestCase):
         if not torch.xpu.is_available():
             self.skipTest("torch.xpu not available")
 
+        import sgl_kernel  # noqa: F401
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            fake_fwd,
             register_fake_ops,
+        )
+
+        schema = torch.ops.sgl_kernel.fwd.default._schema
+        drift_msg = (
+            "sgl_kernel::fwd schema drifted; update fake_fwd in xpu_graph_runner.py"
+        )
+        self.assertEqual(
+            list(inspect.signature(fake_fwd).parameters),
+            [arg.name for arg in schema.arguments],
+            drift_msg,
+        )
+        self.assertEqual(
+            [str(r.type) for r in schema.returns],
+            ["Tensor", "Optional[Tensor]"],
+            drift_msg,
         )
 
         register_fake_ops()
@@ -1631,7 +1709,11 @@ class TestXPUGraphMetadata(CustomTestCase):
                 True,
             )
             self.assertEqual(out.shape, (2, 8, 128))
+            self.assertEqual(out.stride(), (1024, 128, 1))
+            self.assertEqual(out.dtype, q.dtype)
             self.assertEqual(lse.shape, (8, 2))
+            self.assertEqual(lse.stride(), (2, 1))
+            self.assertEqual(lse.dtype, torch.float32)
 
             # 4D non-varlen Q: LSE shape should be (batch, num_heads, seqlen_q)
             q_4d = torch.empty((2, 5, 8, 128), dtype=torch.bfloat16, device=device)
@@ -1668,24 +1750,31 @@ class TestXPUGraphMetadata(CustomTestCase):
                 True,
             )
             self.assertEqual(out_4d.shape, (2, 5, 8, 128))
+            self.assertEqual(out_4d.stride(), (5120, 1024, 128, 1))
+            self.assertEqual(out_4d.dtype, q_4d.dtype)
             self.assertEqual(lse_4d.shape, (2, 8, 5))
+            self.assertEqual(lse_4d.stride(), (40, 5, 1))
+            self.assertEqual(lse_4d.dtype, torch.float32)
 
-            if hasattr(torch.ops.sgl_kernel, "weak_ref_tensor"):
-                wr_in = torch.empty((3, 4), dtype=torch.bfloat16, device=device)
-                wr_out = torch.ops.sgl_kernel.weak_ref_tensor.default(wr_in)
-                self.assertEqual(wr_out.shape, wr_in.shape)
-                self.assertEqual(wr_out.stride(), wr_in.stride())
-                self.assertEqual(wr_out.dtype, wr_in.dtype)
+            wr_in = torch.empty_strided(
+                (3, 4), (7, 1), dtype=torch.bfloat16, device=device
+            )
+            wr_out = torch.ops.sgl_kernel.weak_ref_tensor.default(wr_in)
+            self.assertEqual(wr_out.shape, wr_in.shape)
+            self.assertEqual(wr_out.stride(), wr_in.stride())
+            self.assertEqual(wr_out.dtype, wr_in.dtype)
 
-            if hasattr(torch.ops.sgl_kernel, "flash_mla_decode"):
-                mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
-                q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
-                q_pe = torch.empty((2, 16, 64), dtype=torch.bfloat16, device=device)
-                kv = torch.empty((4, 64, 576), dtype=torch.bfloat16, device=device)
-                ws = torch.empty((1024,), dtype=torch.uint8, device=device)
-                torch.ops.sgl_kernel.flash_mla_decode.default(
-                    mla_out, None, q_nope, q_pe, kv, sk, pt, ws, 0.1, 1
-                )
+            mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+            q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+            q_pe = torch.empty((2, 16, 64), dtype=torch.bfloat16, device=device)
+            kv = torch.empty((4, 64, 576), dtype=torch.bfloat16, device=device)
+            ws = torch.empty((1024,), dtype=torch.uint8, device=device)
+            torch.ops.sgl_kernel.flash_mla_decode.default(
+                mla_out, None, q_nope, q_pe, kv, sk, pt, ws, 0.1, 1
+            )
+            self.assertEqual(mla_out.shape, (2, 16, 512))
+            self.assertEqual(mla_out.stride(), (8192, 512, 1))
+            self.assertEqual(mla_out.dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

@@ -116,7 +116,7 @@ def resolve_decode_backend(
             cuda_graph_runner, enable_memory_saver=enable_memory_saver
         )
     elif model_runner.device == "xpu":
-        if backend_name != Backend.FULL:
+        if backend_name not in (Backend.FULL, Backend.DISABLED):
             raise ValueError(
                 f"XPU decode graph only supports 'full', got '{backend_name}'"
             )

@@ -39,6 +39,59 @@ logger = logging.getLogger(__name__)
 _fake_ops_registered = False
 
 
+def fake_fwd(
+    q,
+    k,
+    v,
+    q_v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    page_table,
+    kv_batch_idx,
+    leftpad_k,
+    rotary_cos,
+    rotary_sin,
+    seqlens_rotary,
+    q_descale,
+    k_descale,
+    v_descale,
+    softmax_scale,
+    sinks,
+    is_causal,
+    window_size_left,
+    window_size_right,
+    softcap,
+    is_rotary_interleaved,
+    scheduler_metadata,
+    num_kv_splits,
+    pack_gqa,
+    sm_margin,
+    out,
+    return_softmax_lse,
+    rel_bias=None,
+    rel_bias_is_sheared=False,
+    bidirectional_block_ids=None,
+    alibi_slopes=None,
+):
+    if out is None:
+        v_dim = v.shape[-1] if v is not None and v.ndim >= 3 else q.shape[-1]
+        out_tensor = q.new_empty((*q.shape[:-1], v_dim))
+    else:
+        out_tensor = out
+    if return_softmax_lse:
+        lse_shape = (
+            (q.shape[0], q.shape[2], q.shape[1])
+            if q.ndim == 4
+            else (q.shape[-2], q.shape[0])
+        )
+        lse = q.new_empty(lse_shape, dtype=torch.float32)
+    else:
+        lse = None
+    return out_tensor, lse
+
+
 def register_fake_ops() -> None:
     """Register fake/abstract implementations for XPU ``sgl_kernel`` ops so that
     ``torch.compile`` (Dynamo) can trace through them using FakeTensors for
@@ -80,69 +133,7 @@ def register_fake_ops() -> None:
     def fake_inplace(*args, **kwargs):
         return None
 
-    # Support both sgl_kernel::fwd schemas across sgl-kernel-xpu versions:
-    # - tuple-return schema: (..., out, return_softmax_lse, ...) -> (Tensor(a!), Tensor?)
-    # - void-return schema:  (..., out, softmax_lse) -> ()
-    fwd_op = getattr(getattr(torch.ops, "sgl_kernel", None), "fwd", None)
-    fwd_default = getattr(fwd_op, "default", None)
-    fwd_schema = (
-        str(getattr(fwd_default, "_schema", "")) if fwd_default is not None else ""
-    )
-    if "-> (Tensor" in fwd_schema:
-
-        def fake_fwd(
-            q,
-            k,
-            v,
-            q_v,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            page_table,
-            kv_batch_idx,
-            leftpad_k,
-            rotary_cos,
-            rotary_sin,
-            seqlens_rotary,
-            q_descale,
-            k_descale,
-            v_descale,
-            softmax_scale,
-            sinks,
-            is_causal,
-            window_size_left,
-            window_size_right,
-            softcap,
-            is_rotary_interleaved,
-            scheduler_metadata,
-            num_kv_splits,
-            pack_gqa,
-            sm_margin,
-            out,
-            return_softmax_lse,
-            *args,
-            **kwargs,
-        ):
-            if out is None:
-                v_dim = v.shape[-1] if v is not None and v.ndim >= 3 else q.shape[-1]
-                out_tensor = q.new_empty((*q.shape[:-1], v_dim))
-            else:
-                out_tensor = out
-            if return_softmax_lse:
-                lse_shape = (
-                    (q.shape[0], q.shape[2], q.shape[1])
-                    if q.ndim == 4
-                    else (q.shape[-2], q.shape[0])
-                )
-                lse = q.new_empty(lse_shape, dtype=torch.float32)
-            else:
-                lse = None
-            return out_tensor, lse
-
-        register_fake("fwd", fake_fwd)
-    else:
-        register_fake("fwd", fake_inplace, require_void_return=True)
+    register_fake("fwd", fake_fwd)
 
     # Automatically discover and register fake_inplace for all void-return sgl_kernel ops
     sgl_op_names = {

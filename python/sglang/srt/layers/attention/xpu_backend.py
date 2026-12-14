@@ -808,11 +808,10 @@ class XPUAttentionBackend(AttentionBackend):
                 num_batches=batch_size,
                 num_heads=self.num_local_heads,
                 page_size=self.page_size,
-                num_kv_splits=-1,
             )
 
             workspace_decode_size = flash_mla_decode_get_workspace_size(
-                **workspace_kwargs
+                **workspace_kwargs, num_kv_splits=1
             )
             if (
                 not hasattr(self, "workspace_decode")
@@ -824,7 +823,7 @@ class XPUAttentionBackend(AttentionBackend):
                 )
 
             workspace_prefill_size = flash_mla_prefill_get_workspace_size(
-                **workspace_kwargs
+                **workspace_kwargs, num_kv_splits=-1
             )
             if (
                 not hasattr(self, "workspace_prefill")
