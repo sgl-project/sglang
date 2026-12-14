@@ -242,6 +242,8 @@ def _set_k_and_s_triton_kernel(
     token_id = tl.program_id(0)
 
     loc = tl.load(loc_ptr + token_id)
+    if loc < 0:
+        return
 
     in_k_offsets = token_id * index_k_ptr_stride_0 + tl.arange(0, NUM_K_ELEMS_PER_TOKEN)
 
