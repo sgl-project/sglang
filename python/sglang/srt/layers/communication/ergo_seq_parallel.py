@@ -18,7 +18,9 @@ rows (``W`` = attention TP size) instead of all ``T`` rows on every rank:
   and the partial sums are reduce-scattered; an all-to-all backend (MegaMoE)
   routes this rank's rows and returns this rank's rows;
 * after the last block one all-gather of the final hidden states and of the
-  packed aux captures (``SeqShard.gather_outputs``).
+  packed aux captures (``SeqShard.gather_outputs``), or of the DSpark draft's
+  context projection of this rank's rows (``SeqShard.gather_projected_outputs``,
+  ``SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS``).
 
 Padding rows stay zero through every block (each branch maps a zero row to a zero
 row) and are dropped by the final gather. Decode, target verify, mixed and idle
@@ -422,6 +424,23 @@ class SeqShard:
             pack_aux_hidden_states(aux_hidden_states), group=self.group
         )
         return hidden_states, packed[: self.num_tokens]
+
+    def gather_projected_outputs(
+        self,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor],
+        projector: Callable[[torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`gather_outputs` with the DSpark draft's context projection run on this
+        rank's rows before the gather (SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS): one
+        hidden-wide gather instead of the K x hidden one, and the fc on this rank's
+        rows instead of every token on every rank."""
+        hidden_states = layernorm_sp.all_gather_token_rows(
+            hidden_states, group=self.group
+        )[: self.num_tokens]
+        projected = projector(pack_aux_hidden_states(aux_hidden_states))
+        gathered = layernorm_sp.all_gather_token_rows(projected, group=self.group)
+        return hidden_states, gathered[: self.num_tokens]
 
 
 def prefill_seq_shard(

@@ -167,6 +167,161 @@ class TestSeqShardCollectives(CustomTestCase):
             self.assertIsNone(packed)
 
 
+def _draft_projector(fc: torch.Tensor):
+    """A DSpark context projection: fc [hidden, K * hidden] + a row RMSNorm."""
+
+    def project(packed: torch.Tensor) -> torch.Tensor:
+        y = packed @ fc.t()
+        return y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+    return project
+
+
+class TestDraftFcRows(CustomTestCase):
+    """SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: the DSpark draft's context fc on
+    each rank's rows, then one hidden-wide gather."""
+
+    def test_gather_projected_outputs_matches_projecting_every_token(self):
+        torch.manual_seed(0)
+        num_tokens, world_size, hidden = 13, 4, 8
+        full = torch.randn(num_tokens, hidden)
+        aux = [torch.randn(num_tokens, hidden) for _ in range(3)]
+        project = _draft_projector(torch.randn(hidden, 3 * hidden))
+        seen_rows = []
+
+        def projector(packed):
+            seen_rows.append(packed.shape)
+            return project(packed)
+
+        def rank_fn(group):
+            shard = sp.SeqShard(num_tokens, group, hidden_size=hidden)
+            return shard.gather_projected_outputs(
+                shard.shard(full), [shard.shard(a) for a in aux], projector
+            )
+
+        expected = project(torch.cat(aux, dim=-1))
+        for hidden_out, projected in _run_ranks(world_size, rank_fn):
+            torch.testing.assert_close(hidden_out, full)
+            self.assertEqual(projected.shape, (num_tokens, hidden))
+            torch.testing.assert_close(projected, expected, rtol=1e-5, atol=1e-5)
+        # Each rank projects its own (padded) rows only.
+        self.assertEqual(seen_rows, [torch.Size((4, 3 * hidden))] * world_size)
+
+    def test_projects_only_full_capture_extends(self):
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+        from sglang.srt.models import ergo
+
+        full, last = CaptureHiddenMode.FULL, CaptureHiddenMode.LAST
+        fn = ergo._projects_draft_hidden
+        self.assertTrue(fn(len, ForwardMode.EXTEND, full))
+        self.assertFalse(fn(None, ForwardMode.EXTEND, full))
+        self.assertFalse(fn(len, ForwardMode.EXTEND, last))
+        self.assertFalse(fn(len, ForwardMode.EXTEND, None))
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY, ForwardMode.MIXED):
+            self.assertFalse(fn(len, mode, full), mode)
+
+    def test_set_projector_follows_the_knob(self):
+        from sglang.srt.models import ergo
+
+        def install(value, num_features=3, dp=False):
+            target = SimpleNamespace(
+                model=SimpleNamespace(aux_capture_layer_ids=(1, 5, 9))
+            )
+            target.model.draft_projector = None
+            with (
+                envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.override(value),
+                patch.object(ergo, "is_dp_attention_enabled", return_value=dp),
+                patch.object(
+                    ergo, "get_parallel", return_value=SimpleNamespace(tp_rank=0)
+                ),
+            ):
+                ok = ergo.ErgoForCausalLM.set_dspark_target_hidden_projector(
+                    target, len, num_context_features=num_features
+                )
+            return ok, target.model.draft_projector
+
+        self.assertEqual(install(0), (False, None))
+        self.assertEqual(install(1), (True, len))
+        self.assertEqual(install(1, num_features=2), (False, None))
+        self.assertEqual(install(1, dp=True), (False, None))
+        with self.assertRaises(ValueError):
+            install(2)
+
+    def _forward(self, projector, mode, shard=None, num_tokens=6, hidden=4):
+        """ErgoModel.forward's output tail over stand-in layers that each add
+        their index to the residual stream; layers 0 and 2 are captured."""
+        from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+        from sglang.srt.models import ergo
+
+        def identity(x):
+            return x
+
+        class _Layer:
+            def __init__(self, index):
+                self.index, self.attention_norm = index, identity
+
+            def __call__(self, res, hidden_states, next_norm, pos, fb, sp_):
+                res = res + self.index
+                return res, res.to(torch.bfloat16)
+
+        rows = shard.rows if shard is not None else num_tokens
+        model = SimpleNamespace(
+            layers=[_Layer(i) for i in range(3)],
+            norm=identity,
+            compute_dtype=torch.bfloat16,
+            aux_capture_layer_ids=(0, 2),
+            draft_projector=projector,
+            _seq_shard=lambda fb, n: shard,
+            _embed=lambda ids, embeds, fb, sp_: torch.zeros(rows, hidden),
+        )
+        batch = SimpleNamespace(
+            forward_mode=mode, capture_hidden_mode=CaptureHiddenMode.FULL
+        )
+        ids = torch.zeros(num_tokens, dtype=torch.int64)
+        return ergo.ErgoModel.forward(model, ids, None, batch)
+
+    def test_replicated_extend_returns_projected_rows(self):
+        def project(packed):
+            return packed[:, :4] * 10
+
+        hidden, aux = self._forward(project, ForwardMode.EXTEND)
+        self.assertEqual(aux.shape, (6, 4))
+        self.assertTrue(torch.all(aux == 0))  # layer 0 adds 0
+        hidden, aux = self._forward(None, ForwardMode.EXTEND)
+        self.assertEqual([a.shape for a in aux], [(6, 4), (6, 4)])
+        hidden, aux = self._forward(project, ForwardMode.DECODE)
+        self.assertIsInstance(aux, list)
+
+    def test_seq_parallel_extend_projects_rows_before_the_gather(self):
+        num_tokens, world_size, hidden = 7, 2, 4
+        fc = torch.zeros(hidden, 2 * hidden)
+        fc[:, hidden:] = torch.eye(hidden)  # picks the second capture (layer 2)
+
+        def rank_fn(group):
+            shard = sp.SeqShard(num_tokens, group, hidden_size=hidden)
+            calls = []
+
+            def projector(packed):
+                calls.append(packed.shape[0])
+                return (packed.float() @ fc.t()).to(packed.dtype)
+
+            out = self._forward(
+                projector,
+                ForwardMode.EXTEND,
+                shard=shard,
+                num_tokens=num_tokens,
+                hidden=hidden,
+            )
+            return out, calls
+
+        for (hidden_out, projected), calls in _run_ranks(world_size, rank_fn):
+            self.assertEqual(calls, [4])
+            self.assertEqual(hidden_out.shape, (num_tokens, hidden))
+            self.assertEqual(projected.shape, (num_tokens, hidden))
+            # Layers 0..2 add 0 + 1 + 2 to a zero residual stream.
+            self.assertTrue(torch.all(projected == 3))
+
+
 class _ThreadPlane(sp.MultimemPlane):
     """A MultimemPlane over CPU buffers whose two kernels are emulated across
     the thread ranks (the data path into and out of the buffers is the real

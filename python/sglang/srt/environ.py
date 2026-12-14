@@ -3162,6 +3162,11 @@ class Envs:
     # shards move into a symmetric allocation after loading; no collective per
     # pass; bit-identical). 0 = off.
     SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER = EnvInt(0)
+    # DSpark prefill: the draft's context fc (5H -> H) + hidden norm on each rank's
+    # rows of a sequence-parallel extend, then one NCCL all-gather of the H-wide
+    # result, instead of an all-gather of the 5H-wide aux captures and the fc on
+    # every token on every rank. 0 = off, 1 = on.
+    SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS = EnvInt(0)
     # In sequence-parallel extends: the MoE output norm (shared-expert norm plus
     # the routed sum) and the post-FFN norm-blend-norm in one launch on each
     # rank's rows (two today); bit-identical (same per-row reductions and

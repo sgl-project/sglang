@@ -37,6 +37,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
+from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication import ergo_seq_parallel as _sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -117,6 +118,27 @@ _FUSED_MOE_FINALIZE_COL_SPLITS = (
 _PREFILL_FUSE_FFN_OUT_NORMS = envs.SGLANG_OPT_ERGO_PREFILL_FUSE_FFN_OUT_NORMS.get()
 
 
+def _draft_fc_rows_mode() -> int:
+    """SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS, checked: 0 (off) or 1 (the DSpark
+    draft's context fc on each rank's rows, one NCCL gather)."""
+    mode = envs.SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS.get()
+    if mode not in (0, 1):
+        raise ValueError(f"SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS={mode}: 0 or 1")
+    return mode
+
+
+def _projects_draft_hidden(projector, forward_mode, capture_hidden_mode) -> bool:
+    """Whether a forward returns the DSpark draft's projected context rows in place
+    of the packed aux captures (SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS). The model
+    and `should_project_dspark_target_hidden` both decide with this."""
+    return (
+        projector is not None
+        and forward_mode == ForwardMode.EXTEND
+        and capture_hidden_mode is not None
+        and capture_hidden_mode.is_full()
+    )
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -145,6 +167,9 @@ class ErgoModel(nn.Module):
             _sp.init_head_parallel_peer(n, k, w.wqkv.weight.dtype)
         # SGLANG_OPT_ERGO_PREFILL_EMBED_GATHER=2: set after loading.
         self.peer_embedding = None
+        # SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: the DSpark draft's context
+        # projection (set by the DSpark worker through ErgoForCausalLM).
+        self.draft_projector = None
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -160,9 +185,19 @@ class ErgoModel(nn.Module):
             )
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
+        project = bool(aux) and _projects_draft_hidden(
+            self.draft_projector,
+            forward_batch.forward_mode,
+            forward_batch.capture_hidden_mode,
+        )
         if sp is not None:
+            if project:
+                return sp.gather_projected_outputs(hidden, aux, self.draft_projector)
             # Every token's outputs: the LM head and the draft read all of them.
             return sp.gather_outputs(hidden, aux)
+        if project:
+            # A replicated extend projects every row here, as the draft would.
+            return hidden, self.draft_projector(pack_aux_hidden_states(aux))
         return hidden, aux or None
 
     def _seq_shard(self, forward_batch, num_tokens: int) -> _sp.SeqShard | None:
@@ -310,6 +345,42 @@ class ErgoForCausalLM(nn.Module):
     capture_aux_hidden_states = property(lambda s: bool(s.model.aux_capture_layer_ids))
     get_embed_and_head = lambda s: (s.model.tok_embeddings.weight, s.output.weight)
     get_attention_sliding_window_size = lambda s: s.config.local_attention_window - 1
+
+    def set_dspark_target_hidden_projector(
+        self, projector, *, num_context_features: int
+    ) -> bool:
+        """SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS: run the DSpark draft's context
+        projection inside the extend forward, on each rank's rows, and return its
+        result in place of the packed aux captures."""
+        mode = _draft_fc_rows_mode()
+        if not mode:
+            return False
+        if is_dp_attention_enabled() or num_context_features != len(
+            self.model.aux_capture_layer_ids
+        ):
+            logger.warning(
+                "SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS is set but not used: DP "
+                "attention %s, %d draft context features vs %d captured layers",
+                is_dp_attention_enabled(),
+                num_context_features,
+                len(self.model.aux_capture_layer_ids),
+            )
+            return False
+        self.model.draft_projector = projector
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Ergo DSpark prefill context fc on each rank's rows + one NCCL gather "
+                "(SGLANG_OPT_ERGO_PREFILL_DRAFT_FC_ROWS=%d)",
+                mode,
+            )
+        return True
+
+    def should_project_dspark_target_hidden(
+        self, *, forward_mode, capture_hidden_mode
+    ) -> bool:
+        return _projects_draft_hidden(
+            self.model.draft_projector, forward_mode, capture_hidden_mode
+        )
 
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         if not all(0 <= lid < len(self.model.layers) for lid in layer_ids):
