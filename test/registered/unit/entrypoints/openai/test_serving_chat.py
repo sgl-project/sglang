@@ -69,9 +69,15 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
 )
-from sglang.srt.parser.template_detection import ReasoningToggleConfig
+from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
+    detect_reasoning_pattern,
+)
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_OFF,
+    get_request_answer_frame,
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
 )
@@ -175,6 +181,7 @@ class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
+        self.mm_processor = None
         self.model_config = Mock(is_multimodal=False, vocab_size=32000)
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
@@ -417,6 +424,24 @@ class TestPythonChatTemplateSegments(CustomTestCase):
 
 
 class ServingChatTestCase(CustomTestCase):
+    def test_gemma4_text_disables_skipping_special_tokens(self):
+        for model_type, skip_special_tokens in (
+            ("gemma4_text", False),
+            ("gemma4", False),
+            ("llama", True),
+        ):
+            with self.subTest(model_type=model_type):
+                self.tm.model_config.hf_config.model_type = model_type
+                chat = OpenAIServingChat(self.tm, self.template_manager)
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    input_ids=[1],
+                    skip_special_tokens=True,
+                )
+                chat._process_messages(request, is_multimodal=False)
+                self.assertEqual(request.skip_special_tokens, skip_special_tokens)
+
     # ------------- common fixtures -------------
     @classmethod
     def setUpClass(cls):
@@ -569,6 +594,129 @@ class ServingChatTestCase(CustomTestCase):
             ],
             ["call-a", "call-b", "call-c", "call-d"],
         )
+
+    def _install_qwen4_processor(self, normalize):
+        from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+        class Qwen4VLProcessor:
+            chat_template = None
+
+        processor = Qwen4VLProcessor()
+        processor.tokenizer = self.tm.tokenizer
+        if normalize is not None:
+            processor.normalize_messages = normalize
+        self.tm.processor = processor
+        self.tm.mm_processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        self.tm.mm_processor._processor = processor
+
+    def _qwen4_media_chat(self, normalize):
+        # Render in call order independently of the processor's normalization.
+        render = self._render_tool_results_in_call_order
+
+        class Qwen4Tokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, messages, **kwargs):
+                return list(render(messages).encode())
+
+            def decode(self, ids):
+                return bytes(ids).decode()
+
+        self.tm.tokenizer = Qwen4Tokenizer()
+        self._install_qwen4_processor(normalize)
+        self.tm.model_config.hf_config.model_type = "qwen4_exp"
+        template = TemplateManager()
+        template.load_chat_template(self.tm, None, "dummy")
+        return OpenAIServingChat(self.tm, template)
+
+    def test_qwen4_tool_media_follows_prompt_order_across_turns(self):
+        """Native Qwen4 renders in call order even when results arrive reversed."""
+
+        def normalize(messages, *, preserve_thinking):
+            return [messages[i] for i in (0, 2, 1, 3, 5, 4)]
+
+        normalizer = Mock(side_effect=normalize)
+        chat = self._qwen4_media_chat(normalizer)
+        first = self._tool_round(["a", "b"], ["b", "a"])
+        second = self._tool_round(["b", "a"], ["a", "b"], "video_url")
+        for tool in first[1:] + second[1:]:
+            label = tool["tool_call_id"]
+            tool["content"].insert(0, {"type": "text", "text": label})
+        for tool in first[1:]:
+            tool["content"].append(
+                {"type": "audio_url", "audio_url": {"url": tool["tool_call_id"]}}
+            )
+        first[2]["content"].append({"type": "image_url", "image_url": {"url": "a2"}})
+        for preserve in (True, False):
+            with self.subTest(preserve=preserve):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=first + second,
+                    chat_template_kwargs={"preserve_thinking": preserve},
+                )
+                original = request.model_dump()
+                result = chat._apply_jinja_template(request, None, is_multimodal=True)
+
+                self.assertEqual(
+                    normalizer.call_args.kwargs,
+                    request.chat_template_kwargs,
+                )
+                self.assertEqual(
+                    result.prompt,
+                    "a<image><audio><image>b<image><audio>b<video>a<video>",
+                )
+                self.assertEqual(
+                    [image.url for image in result.image_data], ["a", "a2", "b"]
+                )
+                self.assertEqual(result.audio_data, ["a", "b"])
+                self.assertEqual(result.video_data, ["b", "a"])
+                self.assertEqual(request.model_dump(), original)
+
+    def test_qwen4_without_processor_normalizer(self):
+        request = ChatCompletionRequest(
+            model="x", messages=self._tool_round(["a"], ["a"])
+        )
+        chat = self._qwen4_media_chat(None)
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(result.prompt, "<image>")
+        self.assertEqual(result.image_data[0].url, "a")
+
+    def test_qwen4_compat_jinja_uses_detected_tool_order(self):
+        self.tm.server_args.reasoning_parser = "qwen4"
+        self.tm.model_config.hf_config.model_type = "qwen4_moe"
+        normalizer = Mock()
+        self._install_qwen4_processor(normalizer)
+        tokenizer = self.tm.tokenizer
+        tokenizer.get_vocab.return_value = {}
+        tokenizer.encode.side_effect = lambda text: list(text.encode())
+        tokenizer.decode.side_effect = lambda ids: bytes(ids).decode()
+
+        def render(messages, *, tokenize, **kwargs):
+            prompt = _compile_jinja_template(tokenizer.chat_template).render(
+                messages=messages
+            )
+            return tokenizer.encode(prompt) if tokenize else prompt
+
+        tokenizer.apply_chat_template.side_effect = render
+        messages = self._tool_round(["a", "b"], ["b", "a"])
+        for tool in messages[1:]:
+            tool["content"].insert(0, {"type": "text", "text": tool["tool_call_id"]})
+        request = ChatCompletionRequest(model="x", messages=messages)
+        for field, order in (("m.content[0].text", "ba"), ("m.tool_call_id", "ab")):
+            with self.subTest(field=field):
+                tokenizer.chat_template = (
+                    "{% for m in messages if m.role == 'tool' %}"
+                    "{{ " + field + " }}<image>{% endfor %}"
+                )
+                template = TemplateManager()
+                template.load_chat_template(self.tm, None, "dummy")
+                chat = OpenAIServingChat(self.tm, template)
+                result = chat._apply_jinja_template(request, None, is_multimodal=True)
+                self.assertEqual(result.prompt, "".join(c + "<image>" for c in order))
+                self.assertEqual(
+                    [image.url for image in result.image_data], list(order)
+                )
+                normalizer.assert_not_called()
 
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
@@ -1895,6 +2043,35 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertIs(
                         _is_grammar_accept_string(grammar, text), expected, text
                     )
+
+    def test_muse_template_states_the_json_format_or_the_answer_goes_unframed(self):
+        """Only Muse's frame, which leaves the model to learn the format from the
+        template, passes response_format to it; a template that does not read it
+        keeps main's unframed grammar instead of a frame the model was not told."""
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "hi"}],
+            response_format={"type": "json_object"},
+        )
+        for parser, template, passes_format, frame in (
+            ("muse", "{{ response_format }}", True, None),
+            ("muse", "{{ messages }}", True, ANSWER_FRAME_OFF),
+            ("qwen3", "{{ response_format }}", False, None),
+        ):
+            with self.subTest(parser=parser, template=template):
+                self.tm._config_overrides["reasoning_parser"] = parser
+                self.tm.tokenizer.chat_template = template
+                self.chat = OpenAIServingChat(self.tm, self.template_manager)
+
+                self.chat._process_messages(req, is_multimodal=False)
+                kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
+                self.assertIs("response_format" in kwargs, passes_format)
+
+                adapted, _ = self._convert_rendered_as("<|start|>assistant", req)
+                custom_params = adapted.sampling_params.get("custom_params")
+                self.assertEqual(get_request_answer_frame(custom_params), frame)
 
     def test_template_turn_grammar_frames_unconstrained_turns(self):
         """Beam holds every turn nothing else constrains to the template's framing,
@@ -4488,12 +4665,80 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
+    def test_guarded_thinking_default_streaming(self):
+        self._setup_fallback("ling3")
+        cases = [
+            (False, None, True),
+            (True, None, False),
+            (False, True, True),
+            (True, False, False),
+        ]
+        for default, override, stream_reasoning in cases:
+            with self.subTest(default=default, override=override):
+                template = (
+                    "{%- if enable_thinking is not defined -%}"
+                    "{%- set enable_thinking = " + str(default).lower() + " -%}"
+                    "{%- endif -%}"
+                )
+                force, config = detect_reasoning_pattern(template)
+                self.template_manager.force_reasoning = force
+                self.template_manager.reasoning_config = config
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stream=True,
+                    stream_reasoning=stream_reasoning,
+                    chat_template_kwargs=None
+                    if override is None
+                    else {"enable_thinking": override},
+                )
+                enabled = default if override is None else override
+                self.assertEqual(
+                    self.chat._get_reasoning_from_request(request), enabled
+                )
+                chunks = (["Let me think.", "</think>"] if enabled else []) + [
+                    "The answer ",
+                    "is 42.",
+                ]
+                parsers = {}
+                reasoning_parts, content_parts = [], []
+                for chunk in chunks + [""]:
+                    reasoning, content = self.chat._process_reasoning_stream(
+                        0,
+                        chunk,
+                        parsers,
+                        {},
+                        request,
+                        finish_reason_type="stop" if chunk == "" else None,
+                    )
+                    reasoning_parts.append(reasoning or "")
+                    content_parts.append(content or "")
+                self.assertEqual("".join(content_parts), "The answer is 42.")
+                self.assertEqual(
+                    "".join(reasoning_parts), "Let me think." if enabled else ""
+                )
+
     def _setup_mistral_reasoning(self):
         self.tm.server_args.reasoning_parser = "mistral"
         self.chat.reasoning_parser = "mistral"
         self.template_manager.reasoning_config = ReasoningToggleConfig(
             special_case="mistral"
         )
+
+    def test_mistral_common_thinking_capability(self):
+        self._setup_mistral_reasoning()
+        self.chat._uses_mistral_common_tokenizer = True
+        setting = self.tm.tokenizer.tokenizer.instruct_tokenizer.tokenizer.model_settings_builder.reasoning_effort
+        for values, supported in [
+            (None, False),
+            (["none"], False),
+            (["none", "high"], True),
+        ]:
+            with self.subTest(values=values):
+                setting.values = values
+                self.assertIs(self.chat.supports_mistral_common_thinking, supported)
+        self.chat._uses_mistral_common_tokenizer = False
+        self.assertFalse(self.chat.supports_mistral_common_thinking)
 
     def test_continued_open_reasoning_reaches_the_grammar(self):
         self._setup_mistral_reasoning()
@@ -4607,6 +4852,46 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(self.chat._get_reasoning_from_request(req))
 
     # --- poolside_v1 (Laguna-XS.2) regression tests ---
+
+    def test_qwen4_serving_contracts(self):
+        sa = ServerArgs(model_path="dummy", trust_request_chat_template=True)
+        sa.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        reset_context(), publish(sa, role="tokenizer")
+        tm, tpl, act = self.tm, self.template_manager, Mock(return_value=[1, 3])
+        tm.server_args.tool_call_parser = tm.server_args.reasoning_parser = "qwen4"
+        tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+        ns = {"chat_template": None, "bos_token_id": None, "apply_chat_template": act}
+        ns["convert_tokens_to_ids"] = lambda _, t: tids.get(t)
+        tm.tokenizer, tpl.chat_template_name = type("Qwen4Tokenizer", (), ns)(), None
+        chat, msg = OpenAIServingChat(tm, tpl), [{"role": "user", "content": "hi"}]
+        nat, tpl.chat_template_name = chat.supports_native_reasoning_history(), "chatml"
+        named, tpl.chat_template_name = chat.supports_native_reasoning_history(), None
+        for b in (True, False):
+            kw = {"enable_thinking": b, "reasoning_effort": "off" if b else "high"}
+            r = ChatCompletionRequest(model="m", messages=msg, chat_template_kwargs=kw)
+            self.assertRaises(ValueError, chat._convert_to_internal_request, r)
+        p = {"model": "m", "messages": msg, "reasoning_effort": "none"}
+        p["chat_template_kwargs"] = {"enable_thinking": True}
+        chat._convert_to_internal_request(ChatCompletionRequest.model_validate(p))
+        p["chat_template_kwargs"] = {"chat_template": "x"}
+        err = chat._validate_request(ChatCompletionRequest.model_validate(p))
+        ts = [Tool(type="function", function=Function(name="f", parameters={}))]
+        cut = "<tool_call>\n<function=f>\n<parameter=a>\nx"
+        q, call = cut + "</think>ok", cut + "\n</parameter>\n</function>\n</tool_call>"
+        out, c = [], [1, 3, 4]
+        cs = ((q, 2, [1, 3], None), (call, 2, c, None))
+        for t, mid, pids, st in (*cs, (cut, 9, c, [9]), (cut, 2, c, [9])):
+            rq = ChatCompletionRequest(model="m", messages=msg, tools=ts)
+            rq.separate_reasoning, rq.input_ids, rq.stop_token_ids = False, pids, st
+            m = {"id": "r", "prompt_tokens": 1, "completion_tokens": 1}
+            m.update(finish_reason={"type": "stop", "matched": mid}, weight_version="0")
+            out.append(chat._build_chat_response(rq, [{"text": t, "meta_info": m}], 0))
+        mm = MessageProcessingResult("", [1], ["x"], None, None, [], [])
+        got = (nat, named, act.call_args.kwargs["reasoning_effort"], "Qwen4" in err)
+        got += (out[0].choices[0].message.content, out[1].choices[0].finish_reason)
+        got += (out[2].choices[0].finish_reason, out[3].status_code)
+        self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
+        self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
 
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
