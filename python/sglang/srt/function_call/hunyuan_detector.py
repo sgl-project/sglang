@@ -330,9 +330,12 @@ class HunyuanDetector(BaseFormatDetector):
             re.DOTALL,
         )
 
+        self._markers = (self.bot_token, self.eot_token, self.tool_call_start_token)
+        self._marker_regex = re.compile("|".join(map(re.escape, self._markers)))
+
         # Streaming state
-        self._in_tool_calls: bool = False
-        self._bare_tool_call: bool = False
+        self._in_wrapper = False
+        self._after_bare_call = False
         self._streaming_tool_name: Optional[str] = None
         self._completed_args: Dict[str, Any] = {}
         self._completed_arg_pairs: List[tuple[str, Any]] = []
@@ -494,26 +497,30 @@ class HunyuanDetector(BaseFormatDetector):
         return self.bot_token in text or self.tool_call_start_token in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        outer = text.find(self.bot_token)
-        bare_end = len(text) if outer == -1 else outer
-        first = text.find(self.tool_call_start_token, 0, bare_end)
-        if first == -1 and outer == -1:
+        if not self.has_tool_call(text):
             return StreamingParseResult(normal_text=text, calls=[])
-
-        cursor = bare_end if first == -1 else first
-        normal = [text[:cursor].strip()]
 
         tool_indices = self._get_tool_indices(tools)
         forward_unknown = envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
-
         calls: List[ToolCallItem] = []
+        normal = []
+        cursor = 0
+        in_wrapper = False
+        has_bare_call = False
         try:
-            for match in self.tool_call_regex.finditer(text):
-                if match.start() < bare_end:
-                    normal.append(
-                        text[cursor : match.start()].replace(self.eot_token, "")
-                    )
-                    cursor = match.end()
+            while marker := self._marker_regex.search(text, cursor):
+                if not in_wrapper:
+                    normal.append(text[cursor : marker.start()])
+                if marker[0] != self.tool_call_start_token:
+                    in_wrapper = marker[0] == self.bot_token
+                    cursor = marker.end()
+                    continue
+
+                match = self.tool_call_regex.match(text, marker.start())
+                if match is None:
+                    break  # Do not expose an incomplete call as text.
+                has_bare_call = has_bare_call or not in_wrapper
+                cursor = match.end()
                 function_name, function_args = match.groups()
                 function_name = function_name.strip()
                 if function_name not in tool_indices and not forward_unknown:
@@ -534,10 +541,13 @@ class HunyuanDetector(BaseFormatDetector):
                         parameters=json.dumps(arg_dict, ensure_ascii=False),
                     )
                 )
-            # A bare call can end with an optional outer closer or more prose.
-            tail = text[cursor:bare_end].partition(self.tool_call_start_token)[0]
-            normal.append(tail.replace(self.eot_token, ""))
-            return StreamingParseResult(normal_text="".join(normal), calls=calls)
+            else:
+                if not in_wrapper:
+                    normal.append(text[cursor:])
+
+            # Preserve the trimmed prefix for wrapped-only responses.
+            normal_text = "".join(normal) if has_bare_call else normal[0].strip()
+            return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
             return StreamingParseResult(normal_text=text)
@@ -556,137 +566,47 @@ class HunyuanDetector(BaseFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         try:
-            return self._parse_streaming_increment_impl(new_text, tools)
+            if not hasattr(self, "_tool_indices"):
+                self._tool_indices = self._get_tool_indices(tools)
+            self._buffer += new_text
+            return self._continue_streaming(tools)
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
             return StreamingParseResult()
 
-    def _parse_streaming_increment_impl(
-        self, new_text: str, tools: List[Tool]
-    ) -> StreamingParseResult:
-        if not hasattr(self, "_tool_indices"):
-            self._tool_indices = self._get_tool_indices(tools)
-
-        # Not yet inside <tool_calls>: emit normal text or buffer partial markers.
-        if not self._in_tool_calls:
-            combined = self._buffer + new_text
-            candidates = [
-                (pos, bare)
-                for pos, bare in (
-                    (combined.find(self.bot_token), False),
-                    (combined.find(self.tool_call_start_token), True),
-                )
-                if pos != -1
-            ]
-            if candidates:
-                marker_pos, self._bare_tool_call = min(
-                    candidates, key=lambda candidate: candidate[0]
-                )
-                normal_text = combined[:marker_pos]
-                self._buffer = (
-                    combined[marker_pos:]
-                    if self._bare_tool_call
-                    else combined[marker_pos + len(self.bot_token) :]
-                )
-                self._in_tool_calls = True
-                return self._continue_streaming(tools, leading_normal=normal_text)
-
-            partial_len = max(
-                self._ends_with_partial_token(combined, self.bot_token),
-                self._ends_with_partial_token(combined, self.tool_call_start_token),
-            )
-            if partial_len:
-                self._buffer = combined[-partial_len:]
-                return StreamingParseResult(normal_text=combined[:-partial_len])
-            self._buffer = ""
-            return StreamingParseResult(normal_text=combined)
-
-        self._buffer += new_text
-        return self._continue_streaming(tools)
-
-    def _continue_streaming(
-        self, tools: List[Tool], leading_normal: str = ""
-    ) -> StreamingParseResult:
-        """Drive the state machine after <tool_calls> is open."""
+    def _continue_streaming(self, tools: List[Tool]) -> StreamingParseResult:
         calls: List[ToolCallItem] = []
-
+        normal = []
         while True:
             if self._streaming_tool_name is None:
-                # Phase 1: wait for <tool_call>..<tool_sep>.
-                tc_start = self._buffer.find(self.tool_call_start_token)
-                if self._bare_tool_call:
-                    outer_pos = self._buffer.find(self.bot_token)
-                    eot_pos = self._buffer.find(self.eot_token)
-                    if eot_pos != -1 and (
-                        (outer_pos == -1 or eot_pos < outer_pos)
-                        and (tc_start == -1 or eot_pos < tc_start)
-                    ):
-                        trailing = self._buffer[eot_pos + len(self.eot_token) :]
-                        next_positions = [
-                            pos
-                            for pos in (
-                                trailing.find(self.bot_token),
-                                trailing.find(self.tool_call_start_token),
-                            )
-                            if pos != -1
-                        ]
-                        if next_positions:
-                            next_pos = min(next_positions)
-                            leading_normal += trailing[:next_pos]
-                            next_is_outer = trailing[next_pos:].startswith(
-                                self.bot_token
-                            )
-                            if next_is_outer:
-                                next_pos += len(self.bot_token)
-                            self._buffer = trailing[next_pos:]
-                            self._in_tool_calls = True
-                            self._bare_tool_call = not next_is_outer
-                            continue
-                        partial_len = max(
-                            self._ends_with_partial_token(trailing, self.bot_token),
-                            self._ends_with_partial_token(
-                                trailing, self.tool_call_start_token
-                            ),
-                        )
-                        if partial_len:
-                            safe_end = len(trailing) - partial_len
-                            leading_normal += trailing[:safe_end]
-                            self._buffer = trailing[safe_end:]
-                        else:
-                            leading_normal += trailing
-                            self._buffer = ""
-                        self._in_tool_calls = False
-                        self._bare_tool_call = False
-                        break
-                    if outer_pos != -1 and (tc_start == -1 or outer_pos < tc_start):
-                        leading_normal += self._buffer[:outer_pos]
-                        self._buffer = self._buffer[outer_pos + len(self.bot_token) :]
-                        self._bare_tool_call = False
-                        continue
-                if tc_start == -1:
-                    if self._bare_tool_call:
-                        partial_len = max(
-                            self._ends_with_partial_token(self._buffer, self.bot_token),
-                            self._ends_with_partial_token(self._buffer, self.eot_token),
-                            self._ends_with_partial_token(
-                                self._buffer, self.tool_call_start_token
-                            ),
-                        )
-                        if partial_len:
-                            safe_end = len(self._buffer) - partial_len
-                            leading_normal += self._buffer[:safe_end]
-                            self._buffer = self._buffer[safe_end:]
-                        elif self._buffer:
-                            leading_normal += self._buffer
-                            self._buffer = ""
-                        break
-                    if self.eot_token in self._buffer:
-                        eot_pos = self._buffer.find(self.eot_token)
-                        self._buffer = self._buffer[eot_pos + len(self.eot_token) :]
-                        self._in_tool_calls = False
+                marker = self._marker_regex.search(self._buffer)
+                if marker is None:
+                    partial = max(
+                        self._ends_with_partial_token(self._buffer, token)
+                        for token in self._markers
+                    )
+                    end = len(self._buffer) - partial
+                    if not self._in_wrapper:
+                        normal.append(self._buffer[:end])
+                    self._buffer = self._buffer[end:]
                     break
 
-                name_start = tc_start + len(self.tool_call_start_token)
+                if not self._in_wrapper:
+                    normal.append(self._buffer[: marker.start()])
+                if marker[0] != self.tool_call_start_token:
+                    if marker[0] == self.eot_token and not (
+                        self._in_wrapper or self._after_bare_call
+                    ):
+                        normal.append(self.eot_token)
+                    self._after_bare_call = False
+                    self._in_wrapper = marker[0] == self.bot_token
+                    self._buffer = self._buffer[marker.end() :]
+                    continue
+
+                # Keep only the call if its name or closing tag spans chunks.
+                self._after_bare_call = not self._in_wrapper
+                self._buffer = self._buffer[marker.start() :]
+                name_start = len(self.tool_call_start_token)
                 boundaries = [
                     (self._buffer.find(token, name_start), token)
                     for token in (
@@ -697,7 +617,6 @@ class HunyuanDetector(BaseFormatDetector):
                 ]
                 boundaries = [(pos, token) for pos, token in boundaries if pos != -1]
                 if not boundaries:
-                    self._buffer = self._buffer[tc_start:]
                     break
                 boundary_pos, boundary_token = min(boundaries, key=lambda item: item[0])
 
@@ -709,7 +628,6 @@ class HunyuanDetector(BaseFormatDetector):
                 ):
                     end = self._buffer.find(self.tool_call_end_token, boundary_pos)
                     if end == -1:
-                        self._buffer = self._buffer[tc_start:]
                         break
                     logger.warning(
                         "Model attempted to call undefined function: %s", tool_name
@@ -739,7 +657,7 @@ class HunyuanDetector(BaseFormatDetector):
             if self._streaming_tool_name is not None:
                 break  # current tool still open; need more data.
 
-        return StreamingParseResult(normal_text=leading_normal, calls=calls)
+        return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
     def _stream_args(self, tools: List[Tool]) -> List[ToolCallItem]:
         """Emit argument-JSON deltas for the currently-open tool call."""
@@ -860,11 +778,12 @@ class HunyuanDetector(BaseFormatDetector):
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         result = self._continue_streaming(tools)
         if self._buffer and self._streaming_tool_name is None:
-            normal_text = self._buffer.partition(self.tool_call_start_token)[0]
+            if not self._in_wrapper and not self._buffer.startswith(
+                self.tool_call_start_token
+            ):
+                result.normal_text += self._buffer
             self._buffer = ""
-            self._in_tool_calls = False
-            self._bare_tool_call = False
-            result.normal_text += normal_text
+            self._in_wrapper = False
         return result
 
     def structure_info(self) -> _GetInfoFunc:

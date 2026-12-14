@@ -532,11 +532,11 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         )
 
     def test_bare_tool_call_non_streaming(self):
-        text = "Checking.<tool_call>get_current_date<tool_sep></tool_call>Done."
+        text = "Checking. <tool_call>get_current_date<tool_sep></tool_call>Done."
         detector = HunyuanDetector()
         self.assertTrue(detector.has_tool_call(text))
         result = detector.detect_and_parse(text, self.tools)
-        self.assertEqual(result.normal_text, "Checking.Done.")
+        self.assertEqual(result.normal_text, "Checking. Done.")
         self.assertEqual(result.calls[0].name, "get_current_date")
         self.assertEqual(json.loads(result.calls[0].parameters), {})
 
@@ -578,8 +578,9 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
                 detector.parse_streaming_increment(unknown, self.tools).calls
             )
             result = detector.parse_streaming_increment(
-                "</tool_call>" + known, self.tools
+                "</tool_call>Between." + known, self.tools
             )
+            self.assertEqual(result.normal_text, "Between.")
             self.assertEqual(
                 [(c.tool_index, c.name) for c in result.calls if c.name],
                 [(0, "get_current_date")],
@@ -660,7 +661,7 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         )
         self.assertEqual("".join(normal_parts), "\n")
 
-    def test_bare_call_then_wrapped_call(self):
+    def test_text_between_bare_and_wrapped_calls(self):
         for suffix in ("", _S):
             call = (
                 _hy4_call("get_current_date")
@@ -668,15 +669,19 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
                 else "<tool_call>get_current_date<tool_sep></tool_call>"
             )
             wrapped = f"<tool_calls{suffix}>{call}</tool_calls{suffix}>"
-            for closer in ("", f"</tool_calls{suffix}>"):
-                bare = call + closer + "Done."
-                text = bare + wrapped
+            for first, second, expected in (
+                (call + "Done.", wrapped, "Done."),
+                (call + f"</tool_calls{suffix}>Done.", wrapped, "Done."),
+                (wrapped, call + "Done.", "Done."),
+                (call + "Between.", call + "Done.", "Between.Done."),
+            ):
+                text = first + second
                 tokenizer = _Hy4Tokenizer() if suffix else None
                 result = HunyuanDetector(tokenizer).detect_and_parse(text, self.tools)
-                self.assertEqual(result.normal_text, "Done.")
+                self.assertEqual(result.normal_text, expected)
                 self.assertEqual(len(result.calls), 2)
-                for chunks in ([text], [bare, wrapped], list(text)):
-                    with self.subTest(suffix=suffix, closer=closer, chunks=len(chunks)):
+                for chunks in ([text], [first, second], list(text)):
+                    with self.subTest(text=text, chunks=len(chunks)):
                         detector = HunyuanDetector(tokenizer)
                         results = [
                             detector.parse_streaming_increment(chunk, self.tools)
@@ -684,7 +689,7 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
                         ]
                         results.append(detector.finish(self.tools))
                         self.assertEqual(
-                            "".join(r.normal_text for r in results), "Done."
+                            "".join(r.normal_text for r in results), expected
                         )
                         calls = _collect_streamed_tool_calls(
                             [c for r in results for c in r.calls]

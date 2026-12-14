@@ -1,6 +1,6 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
 a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
-bidirectional and input-embeds requests."""
+token IDs and supplied embeddings."""
 
 import unittest
 from types import SimpleNamespace
@@ -213,36 +213,32 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
 
-    def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
-        for first_embeds in (True, False):
-            with self.subTest(first_embeds=first_embeds):
-                first = _Req(
-                    holds_row=False,
-                    rid="first",
-                    input_len=0 if first_embeds else 4,
-                    input_embeds=[[0.1, 0.2]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
-                )
-                second = _Req(
-                    holds_row=False,
-                    rid="second",
-                    input_len=4 if first_embeds else 0,
-                    input_embeds=None if first_embeds else [[0.3, 0.4]],
-                    bidir_prefix_len=2 if first_embeds else -1,
-                )
-                third = _Req(
-                    holds_row=False,
-                    rid="third",
-                    input_len=0 if first_embeds else 4,
-                    input_embeds=[[0.5, 0.6]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
-                )
-                s = self._scheduler(
-                    running=[],
-                    final_chunk=first,
-                    waiting=[second, third],
-                )
-                move(items=[first], dst=s.waiting_queue, at=0)
+    def test_prefill_keeps_input_embeds_separate_from_token_ids(self):
+        for first_embeds, bidir_len, resumed in (
+            (True, 2, False),
+            (False, 2, False),
+            (True, -1, False),
+            (False, -1, True),
+        ):
+            with self.subTest(
+                first_embeds=first_embeds, bidir_len=bidir_len, resumed=resumed
+            ):
+
+                def request(rid, embeds):
+                    return _Req(
+                        holds_row=resumed and rid == "first",
+                        rid=rid,
+                        input_len=2 if embeds else 3,
+                        input_embeds=[[0.1, 0.2]] * 2 if embeds else None,
+                        bidir_prefix_len=-1 if embeds else bidir_len,
+                    )
+
+                first = request("first", first_embeds)
+                second = request("second", not first_embeds)
+                third = request("third", first_embeds)
+                s = self._scheduler([], first, [second, third])
+                if not resumed:
+                    move(items=[first], dst=s.waiting_queue, at=0)
 
                 def capture(can_run_list, *_args, **_kwargs):
                     raise _BatchBuilt([r.rid for r in can_run_list])
@@ -260,6 +256,7 @@ class TestHeldRowAdmission(CustomTestCase):
                             running_batch=ScheduleBatch(reqs=[]),
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
+                self.assertEqual(list(s.waiting_queue), [second])
 
 
 if __name__ == "__main__":
