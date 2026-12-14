@@ -38,7 +38,6 @@ from sglang.srt.mem_cache.kv.decl import (
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -108,9 +107,9 @@ def _draft_window(window):
     """A fused draft whose window layers get a band of their own."""
     return FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
             )
         },
         lifetimes={"draft_swa": WindowLifetime(window=window)},
