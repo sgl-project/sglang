@@ -612,5 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "metrics_server_port",
 )
 # fmt: on

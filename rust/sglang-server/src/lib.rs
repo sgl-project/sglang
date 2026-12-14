@@ -563,7 +563,10 @@ impl Server {
                 from_scheduler_cap,
                 stage_channel_cap,
                 cores,
-                metrics_listener: port_offset.unwrap_or(0) == 0,
+                metrics_listener: crate::message::config::should_mount_metrics_listener(
+                    port_offset,
+                    server_args.metrics.as_ref(),
+                ),
                 ..Default::default()
             },
             server_args: std::sync::Arc::new(server_args),
