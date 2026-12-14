@@ -55,8 +55,10 @@ class ClippableRowParallelLinear(nn.Module):
         bias: bool = True,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        use_clipped_linears: bool = True,
     ):
         super().__init__()
+        self.use_clipped_linears = use_clipped_linears
         self.linear = RowParallelLinear(
             input_size=input_size,
             output_size=output_size,
@@ -70,9 +72,11 @@ class ClippableRowParallelLinear(nn.Module):
         self.output_max = nn.parameter.Buffer(torch.tensor(_INF), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = torch.clamp(x, self.input_min, self.input_max)
+        if self.use_clipped_linears:
+            x = torch.clamp(x, self.input_min, self.input_max)
         x, _ = self.linear(x)
-        x = torch.clamp(x, self.output_min, self.output_max)
+        if self.use_clipped_linears:
+            x = torch.clamp(x, self.output_min, self.output_max)
         return x
 
 
@@ -126,8 +130,10 @@ class ClippableQKVParallelLinear(nn.Module):
         bias: bool = False,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        use_clipped_linears: bool = True,
     ):
         super().__init__()
+        self.use_clipped_linears = use_clipped_linears
         tp_size = get_parallel().attn_tp_size
         self.q_size = (total_num_heads // tp_size) * head_size
         self.kv_size = (total_num_kv_heads // tp_size) * head_size
@@ -153,12 +159,14 @@ class ClippableQKVParallelLinear(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = torch.clamp(hidden_states, self.input_min, self.input_max)
-        qkv, _ = self.qkv_proj(x)
+        if self.use_clipped_linears:
+            hidden_states = torch.clamp(hidden_states, self.input_min, self.input_max)
+        qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q = torch.clamp(q, self.q_output_min, self.q_output_max)
-        k = torch.clamp(k, self.k_output_min, self.k_output_max)
-        v = torch.clamp(v, self.v_output_min, self.v_output_max)
+        if self.use_clipped_linears:
+            q = torch.clamp(q, self.q_output_min, self.q_output_max)
+            k = torch.clamp(k, self.k_output_min, self.k_output_max)
+            v = torch.clamp(v, self.v_output_min, self.v_output_max)
         return q, k, v
 
 
@@ -253,8 +261,10 @@ class ClippableGateUpParallelLinear(nn.Module):
         bias: bool = False,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        use_clipped_linears: bool = True,
     ):
         super().__init__()
+        self.use_clipped_linears = use_clipped_linears
         tp_size = get_parallel().attn_tp_size
         self.proj_size = intermediate_size // tp_size
 
@@ -275,9 +285,11 @@ class ClippableGateUpParallelLinear(nn.Module):
         self.up_output_max = nn.parameter.Buffer(torch.tensor(_INF), persistent=False)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        x = torch.clamp(x, self.input_min, self.input_max)
+        if self.use_clipped_linears:
+            x = torch.clamp(x, self.input_min, self.input_max)
         gate_up, _ = self.gate_up_proj(x)
         gate, up = gate_up.split([self.proj_size, self.proj_size], dim=-1)
-        gate = torch.clamp(gate, self.gate_output_min, self.gate_output_max)
-        up = torch.clamp(up, self.up_output_min, self.up_output_max)
+        if self.use_clipped_linears:
+            gate = torch.clamp(gate, self.gate_output_min, self.gate_output_max)
+            up = torch.clamp(up, self.up_output_min, self.up_output_max)
         return gate, up
