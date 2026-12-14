@@ -700,14 +700,13 @@ def sparse_mla_fwd_decode_partial(
     num_stages=1,
     threads=256,
     use_topk_lengths=False,
+    use_group_first=False,
 ):
-    """
-    grid: (seq_len * REPLICATE_H, top_k / block_I / inner_iter)
-    Each GPU block processes `inner_iter` consecutive KV tiles and writes one (partial_o, partial_lse) entry.
-    """
+    """Each CTA processes `inner_iter` consecutive KV tiles and writes one split."""
 
     assert is_causal == True, "non-causal is not supported"
     assert kv_group == 1
+    assert not use_group_first or use_topk_lengths
     if use_topk_lengths:
         assert (heads, dim, tail_dim, inner_iter) == (8, 512, 0, 1)
     assert topk % block_I == 0
@@ -749,7 +748,13 @@ def sparse_mla_fwd_decode_partial(
 
     @T.macro
     def split(Q, KV, Indices, Partial_O, Partial_Lse, Lengths=None):
-        with T.Kernel(seq_len * REPLICATE_H, N_GROUPS, threads=threads) as (bx, by):
+        with T.Kernel(
+            N_GROUPS if use_group_first else seq_len * REPLICATE_H,
+            seq_len * REPLICATE_H if use_group_first else N_GROUPS,
+            threads=threads,
+        ) as (block_x, block_y):
+            bx = block_y if use_group_first else block_x
+            by = block_x if use_group_first else block_y
             if _q_in_shared:
                 Q_buf = T.alloc_shared([H_per_block, D], dtype)
                 if has_tail:
@@ -773,31 +778,46 @@ def sparse_mla_fwd_decode_partial(
             m_i = T.alloc_fragment([H_per_block], accum_dtype)
             m_i_prev = T.alloc_fragment([H_per_block], accum_dtype)
 
-            T.fill(acc_o, 0)
-            T.fill(sumexp, 0)
-            T.fill(m_i, -(2**30))
-
             b_i, g_i = 0, 0
             s_i = bx if REPLICATE_H == 1 else (bx // REPLICATE_H)
             group_i = by
             H0 = 0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 64
             H1 = H0 + H_per_block
 
+            if not use_group_first:
+                T.fill(acc_o, 0)
+                T.fill(sumexp, 0)
+                T.fill(m_i, -(2**30))
+
             if use_topk_lengths:
                 if group_i * BI >= Lengths[s_i]:
-                    # The whole CTA skips compute and still provides the empty
-                    # split values read by the fixed-size combine kernel.
-                    T.fill(sumexp, -(2**30))
-                    T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
-                    T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
+                    # The fixed-size combine kernel reads every split.
+                    if use_group_first:
+                        for h_i, d_i in T.Parallel(heads, D):
+                            Partial_O[b_i, s_i, group_i, h_i, d_i] = 0
+                        for h_i in T.Parallel(heads):
+                            Partial_Lse[b_i, s_i, group_i, h_i] = -(2**30)
+                    else:
+                        T.fill(sumexp, -(2**30))
+                        T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
+                        T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
                     T.thread_return()
 
-            T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
+            if use_group_first:
+                T.fill(acc_o, 0)
+                T.fill(sumexp, 0)
+                T.fill(m_i, -(2**30))
+
+            if not use_group_first:
+                T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
             if has_tail:
                 T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_buf)
 
             for k_i in T.Pipelined(inner_iter, num_stages=num_stages):
                 topk_block_i = group_i * inner_iter + k_i
+
+                if use_group_first:
+                    T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
 
                 for bi_i in T.Parallel(BI):
                     mask[bi_i] = Indices[b_i, s_i, g_i, topk_block_i * BI + bi_i] >= 0
@@ -1368,6 +1388,10 @@ def tilelang_sparse_fwd(
                 inner_iter=inner_iter,
                 threads=threads,
                 use_topk_lengths=split_lengths is not None,
+                # These Hopper buckets benefit from scheduling each query's splits
+                # together and putting its Q load into the KV pipeline.
+                use_group_first=split_lengths is not None
+                and num_tokens in (32, 48, 64),
             )
         partial_inputs = (q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))
         if split_lengths is not None:

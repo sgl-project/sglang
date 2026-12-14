@@ -202,9 +202,14 @@ class TestTileLangDSAZeroRope(CustomTestCase):
 
     @unittest.skipUnless(is_sm90_supported(), "TileLang bounded top-k path uses SM90")
     def test_cuda_bf16_bounded_split_matches_fixed_on_graph_replay(self):
+        for tokens, group_first in ((32, True), (40, False), (48, True), (64, True)):
+            with self.subTest(tokens=tokens):
+                self._assert_cuda_bf16_bounded_split_matches_fixed(tokens, group_first)
+
+    def _assert_cuda_bf16_bounded_split_matches_fixed(self, tokens, group_first):
         from sglang.kernels.ops.attention.dsa import tilelang_kernel
 
-        tokens, heads, d_v, topk, kv_len = 64, 8, 512, 2112, 4096
+        heads, d_v, topk, kv_len = 8, 512, 2112, 4096
         torch.manual_seed(42)
         q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
         kv = torch.randn(kv_len, 1, d_v, device="cuda", dtype=torch.bfloat16)
@@ -218,7 +223,13 @@ class TestTileLangDSAZeroRope(CustomTestCase):
             heads, d_v, 0, topk, sm_scale=scale
         )
         bounded_partial = tilelang_kernel.sparse_mla_fwd_decode_partial(
-            heads, d_v, 0, topk, sm_scale=scale, use_topk_lengths=True
+            heads,
+            d_v,
+            0,
+            topk,
+            sm_scale=scale,
+            use_topk_lengths=True,
+            use_group_first=group_first,
         )
 
         def write_indices(values):
@@ -239,6 +250,9 @@ class TestTileLangDSAZeroRope(CustomTestCase):
         ) as partial_factory:
             bounded()
             self.assertTrue(partial_factory.call_args.kwargs["use_topk_lengths"])
+            self.assertEqual(
+                partial_factory.call_args.kwargs["use_group_first"], group_first
+            )
             tilelang_kernel.tilelang_sparse_fwd(
                 q[-1:],
                 kv,
