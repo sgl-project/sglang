@@ -59,6 +59,11 @@ Hugging Face's effective added vocabulary for both encoders. Decoding stays
 on Hugging Face, which also handles unsupported tokenizers or inputs. A
 checkpoint resolved to a tiktoken file uses its native tiktoken backend.
 
+`DynamoTokenizer::load` also reads `tokenizer_config.json`. For the classes whose
+`add_bos_token` Python's `_fix_v5_add_bos_eos_token` restores (Llama, CodeLlama,
+Gemma, Cohere; a missing flag means true), an encode with specials is the BOS
+plus the encode without them, whatever `tokenizer.json`'s post-processor adds.
+
 ## render
 
 ```rust
