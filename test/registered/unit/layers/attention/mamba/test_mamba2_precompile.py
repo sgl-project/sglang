@@ -3,10 +3,8 @@
 The sweep in ``mamba2_precompile`` only removes live-traffic compiles
 (issue #51628) if its batch layouts reach every Triton specialization the
 prefill kernels can see. These tests check that coverage on the layouts
-alone. The GPU check that nothing compiles after the sweep lives in
-``test/registered/kernels/ops/mamba/test_mamba2_prefill_precompile.py``.
-It also checks which conv caches need their own causal conv1d compiles, and
-that Nano VL encoder-only workers skip the precompile hooks.
+alone. They also check which conv caches need their own causal conv1d
+compiles, and that Nano VL encoder-only workers skip the precompile hooks.
 """
 
 import itertools
