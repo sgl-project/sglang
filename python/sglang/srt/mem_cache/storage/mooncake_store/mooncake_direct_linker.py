@@ -174,6 +174,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         self.storage_hint_owner = self.offload_owner
+        if self.storage_hint_owner:
+            self.storage_hint_page_bytes = {}
+            for pool in self.pools.values():
+                source = pool.indices_from_pool
+                size = sum(n for group in pool.buffer_meta for _, _, n in group)
+                self.storage_hint_page_bytes[source] = (
+                    self.storage_hint_page_bytes.get(source, 0) + size
+                )
         extra_config = deepcopy(extra_config or {})
         self.load_layer_group = max(
             1,

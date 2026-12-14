@@ -2862,10 +2862,20 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.linker_storage_hints = Counter(
             name="sglang:linker_storage_hints_total",
             documentation="Storage promotion hints submitted or shared on this rank.",
-            labelnames=list(labels.keys()) + ["outcome"],
+            labelnames=list(labels.keys()) + ["source", "outcome"],
         )
-        for outcome in ("submitted", "shared"):
-            self.linker_storage_hints.labels(**labels, outcome=outcome)
+        self.linker_hint_bytes = Counter(
+            name="sglang:linker_hint_bytes_total",
+            documentation="Payload bytes covered by a storage hint or seen in a subsequent successful layer-wise load.",
+            labelnames=list(labels.keys()) + ["source", "stage"],
+        )
+        for source in ("control", "queue"):
+            for outcome in ("submitted", "shared"):
+                self.linker_storage_hints.labels(
+                    **labels, source=source, outcome=outcome
+                )
+            for stage in ("hinted", "loaded"):
+                self.linker_hint_bytes.labels(**labels, source=source, stage=stage)
         self.linker_prefetch_requests = Counter(
             name="sglang:linker_prefetch_requests_total",
             documentation="Prefetch-mode reads that ended, by outcome: published "
@@ -2927,8 +2937,15 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
     def increment_linker_failures(self, stage: str, count: int = 1) -> None:
         self.linker_failures.labels(**self.labels, stage=stage).inc(count)
 
-    def increment_linker_storage_hints(self, outcome: str) -> None:
-        self.linker_storage_hints.labels(**self.labels, outcome=outcome).inc()
+    def increment_linker_storage_hints(self, outcome: str, source: str) -> None:
+        self.linker_storage_hints.labels(
+            **self.labels, source=source, outcome=outcome
+        ).inc()
+
+    def increment_linker_hint_bytes(self, source: str, stage: str, size: int) -> None:
+        self.linker_hint_bytes.labels(**self.labels, source=source, stage=stage).inc(
+            size
+        )
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()

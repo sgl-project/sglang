@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -239,6 +239,7 @@ class UnifiedCacheLinker(ABC):
 
     storage_backend: str | None = None
     storage_hint_owner = True
+    storage_hint_page_bytes = None
 
     def supports_storage_memory_prefetch(self) -> bool:
         return False
@@ -453,7 +454,9 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         self._storage_hint_worker: ThreadPoolExecutor | None = None
         self._recent_storage_hints = OrderedDict()
-        self._active_hints = set()
+        self._active_hints = {}
+        self._hinted_pages = OrderedDict()
+        self._hinted_loads = {}
         # PP: ACKs popped from the backend but not yet committed, oldest first.
         self.acked_offloads: list[bool] = []
         self.next_offload_seq = 0
@@ -825,6 +828,8 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def check_prefetch_events(self) -> None:
+        if self._active_hints:
+            self._collect_hints()
         if not self.prefetches:
             return
         if self.prefetch_async_lookup:
@@ -1141,50 +1146,119 @@ class UnifiedCacheLinkerWrapper:
             return None
         hashes = tuple(hit.tail_hashes[:max_pages])
         if self.hint_available(hashes, limit):
-            return self.submit_storage_hint(hashes)
+            return self.submit_storage_hint(hashes, source="queue")
         return None
 
+    def _collect_hints(self):
+        for future in tuple(self._active_hints):
+            if not future.done():
+                continue
+            source, hashes = self._active_hints.pop(future)
+            sizes = self.cache_linker.storage_hint_page_bytes
+            if (
+                not sizes
+                or self.metrics is None
+                or future.cancelled()
+                or future.exception()
+            ):
+                continue
+            end = max(future.result() or (), default=0)
+            if not end:
+                continue
+            # Attribute only the actual restore prefix, including each
+            # trailing component's final window. No per-key metric labels.
+            size = 0
+            spans = {w.pool_name: w.full_window_pages for w in self._windows}
+            spans[PoolName.MAMBA] = 1
+            for name, page_bytes in sizes.items():
+                span = spans.get(name, end)
+                for digest in hashes[max(0, end - span) : end]:
+                    key = (name, digest)
+                    self._hinted_pages[key] = source
+                    self._hinted_pages.move_to_end(key)
+                    size += page_bytes
+            while len(self._hinted_pages) > 65536:
+                self._hinted_pages.popitem(last=False)
+            self.metrics.increment_linker_hint_bytes(source, "hinted", size)
+
+    def _match_hints(self, rid, component_transfers):
+        # Credit the first subsequent layer-wise read, and only on success.
+        matched = Counter()
+        for _, transfer in component_transfers:
+            for digest in transfer.keys:
+                source = self._hinted_pages.pop((transfer.name, digest), None)
+                if source is not None:
+                    matched[source] += self.cache_linker.storage_hint_page_bytes[
+                        transfer.name
+                    ]
+        if matched:
+            self._hinted_loads[rid] = matched
+
     def hint_available(self, hashes, limit):
-        self._active_hints = {f for f in self._active_hints if not f.done()}
+        self._collect_hints()
         if not self.cache_linker.storage_hint_owner or len(self._active_hints) < limit:
             return True
         return self._cached_hint(hashes) is not None
 
     def _cached_hint(self, hashes):
-        entry = self._recent_storage_hints.get(hashes)
+        if not hashes:
+            return None
+        # A later device match can shorten the same uncached suffix.
+        # Require the same endpoint so the SWA restore windows also match.
+        entry = self._recent_storage_hints.get(hashes[-1])
         if entry:
-            expires, future = entry
-            if not future.done() or (
-                time.monotonic() < expires
-                and not future.cancelled()
-                and future.exception() is None
-                and future.result()
+            expires, previous, future = entry
+            offset = len(previous) - len(hashes)
+            if offset < 0 or previous[offset:] != hashes:
+                return None
+            if future.done() and (
+                time.monotonic() >= expires
+                or future.cancelled()
+                or future.exception() is not None
+                or max(future.result() or (), default=0) <= offset
             ):
-                return future
+                return None
+            return future, offset
         return None
 
-    def submit_storage_hint(self, hashes):
+    def submit_storage_hint(self, hashes, *, source="control"):
         if not self.cache_linker.storage_hint_owner:
             future = Future()
             future.set_result(None)
             return future
-        if (future := self._cached_hint(hashes)) is not None:
+        if (cached := self._cached_hint(hashes)) is not None:
+            future, offset = cached
             if self.metrics is not None:
-                self.metrics.increment_linker_storage_hints("shared")
-            return future
+                self.metrics.increment_linker_storage_hints("shared", source)
+            if not offset:
+                return future
+            relative = Future()
+
+            def complete(job):
+                if job.cancelled():
+                    relative.cancel()
+                elif job.exception() is not None:
+                    relative.set_exception(job.exception())
+                else:
+                    relative.set_result(
+                        [n - offset for n in job.result() or () if n > offset]
+                    )
+
+            future.add_done_callback(complete)
+            return relative
         if self._storage_hint_worker is None:
             self._storage_hint_worker = ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix="kv-storage-hint"
             )
         future = self._storage_hint_worker.submit(self._run_storage_hit_hint, hashes)
         if self.metrics is not None:
-            self.metrics.increment_linker_storage_hints("submitted")
-        self._active_hints.add(future)
+            self.metrics.increment_linker_storage_hints("submitted", source)
+        self._active_hints[future] = (source, hashes)
         recent = self._recent_storage_hints
-        recent[hashes] = (time.monotonic() + 2.0, future)
-        recent.move_to_end(hashes)
+        recent[hashes[-1]] = (time.monotonic() + 2.0, hashes, future)
+        recent.move_to_end(hashes[-1])
         if len(recent) > 256:
-            oldest = next(key for key, (_, job) in recent.items() if job.done())
+            oldest = next(key for key, (_, _, job) in recent.items() if job.done())
             del recent[oldest]
         return future
 
@@ -1241,6 +1315,8 @@ class UnifiedCacheLinkerWrapper:
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
+        if self._active_hints:
+            self._collect_hints()
         # Queue before PREPARE touches the request, so a refused load only has
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
@@ -1271,6 +1347,8 @@ class UnifiedCacheLinkerWrapper:
                 )
                 return 0, req.last_node
             self.rejected_pp_loads.add(req.rid)
+        if self._hinted_pages:
+            self._match_hints(req.rid, component_transfers)
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
             req,
@@ -1593,8 +1671,12 @@ class UnifiedCacheLinkerWrapper:
         loaded_tokens = 0
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)
+            hinted = self._hinted_loads.pop(rid, None)
             if indices is not None and rid not in failures:
                 loaded_tokens += len(indices)
+                if hinted:
+                    for source, size in hinted.items():
+                        self.metrics.increment_linker_hint_bytes(source, "loaded", size)
         if self.metrics is not None:
             if loaded_tokens:
                 self.metrics.increment_linker_load_tokens(loaded_tokens, "layer_wise")
@@ -1648,6 +1730,7 @@ class UnifiedCacheLinkerWrapper:
         ):
             self.rejected_pp_loads.discard(rid)
             self.inflight_load_rids.remove(rid)
+            self._hinted_loads.pop(rid, None)
             self.private_load_indices.pop(rid, None)
 
     def _stop_storage_hints(self) -> None:
@@ -1656,6 +1739,8 @@ class UnifiedCacheLinkerWrapper:
             self._storage_hint_worker = None
         self._recent_storage_hints.clear()
         self._active_hints.clear()
+        self._hinted_loads.clear()
+        self._hinted_pages.clear()
 
     def close(self) -> None:
         self._stop_storage_hints()

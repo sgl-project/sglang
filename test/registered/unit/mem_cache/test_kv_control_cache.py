@@ -353,6 +353,7 @@ class TestKVControlCache(CustomTestCase):
         linker = self.cache.linker
         owner = self.control.executor
         linker.metrics = Mock()
+        store.storage_hint_page_bytes = {PoolName.KV: 32}
         owner.max_hints = 1
         keys = get_storage_hash_str(RadixKey(array("q", TOKENS)), page_size=2)
         linker.hit_markers["r"] = ucl.ExternalCacheHitMarker(keys, 0)
@@ -364,13 +365,32 @@ class TestKVControlCache(CustomTestCase):
             assert self.submit("prefetch").status == "running"
             assert self.submit("prefetch", [7, 8]).update.code == "capacity"
             pool.return_value.submit.assert_called_once()
+            suffix = linker.submit_storage_hint(tuple(keys[1:]))
+            assert not suffix.done()
             pending.set_result([1, 2])
+            assert suffix.result() == [1]
+            assert linker.submit_storage_hint(tuple(keys[1:])).result() == [1]
+            pool.return_value.submit.assert_called_once()
             self.service.progress()
+            linker._collect_hints()
+            byte_counts = linker.metrics.increment_linker_hint_bytes
+            byte_counts.assert_called_once_with("queue", "hinted", 64)
+            for i, rid in enumerate(("fail", "ok")):
+                transfer = PoolTransfer(name=PoolName.KV, keys=keys[i : i + 1])
+                linker._match_hints(rid, [(None, transfer)])
+                linker.inflight_load_rids.append(rid)
+                linker.private_load_indices[rid] = [1, 2]
+            linker.rejected_pp_loads.add("fail")
+            assert linker.finish_loads() == ["fail"]
+            byte_counts.assert_called_with("queue", "loaded", 32)
+            assert byte_counts.call_count == 2
             store.storage_hint_owner = False
             assert linker.prefetch_hit_to_storage_memory("r") is None
             assert linker.submit_storage_hint(tuple(keys)).result() is None
             calls = linker.metrics.increment_linker_storage_hints.call_args_list
-            assert [c.args[0] for c in calls] == ["submitted", "shared"]
+            assert [c.args for c in calls] == [("submitted", "queue")] + [
+                ("shared", "control")
+            ] * 3
 
     def test_lookahead_caps_whole_pages(self):
         store = self.link()
