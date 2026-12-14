@@ -2809,8 +2809,9 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state);
+    # None resets a knob that takes it, such as max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[int, float]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
