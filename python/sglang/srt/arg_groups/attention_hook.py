@@ -294,6 +294,77 @@ def _uses_kda_backend(server_args: Any) -> bool:
     )
 
 
+def _handle_npu_gdn_speculative_ssm_dtype(cfg: Any, server_args: Any) -> None:
+    """Ensure GDN speculative verify on Ascend NPU uses bfloat16 SSM states.
+
+    ``AscendGDNAttnBackend`` routes target verification through
+    ``recurrent_gated_delta_rule``, which requires ``bfloat16`` for both the
+    persistent and intermediate SSM states across supported Ascend generations.
+    Default ``mamba_ssm_dtype`` to ``bfloat16`` when the user did not
+    explicitly request an incompatible dtype, and fail fast otherwise.
+    """
+    if not get_platform().is_npu:
+        return
+    algo = (cfg.speculative_algorithm or "").upper()
+    if not algo or algo == "NONE":
+        return
+
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+
+    model_config = model_config_of(server_args)
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None or not hasattr(hf_config, "get_text_config"):
+        return
+    gdn_config = hybrid_gdn_config(model_config)
+    if gdn_config is None:
+        return
+
+    if cfg.mamba_ssm_dtype is not None:
+        if cfg.mamba_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "--mamba-ssm-dtype bfloat16 (recurrent_gated_delta_rule only "
+                f"supports bfloat16 SSM states), got {cfg.mamba_ssm_dtype!r}."
+            )
+        return
+
+    env_ssm_dtype = envs.SGLANG_MAMBA_SSM_DTYPE.get()
+    if env_ssm_dtype:
+        if env_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "bfloat16 SSM states (recurrent_gated_delta_rule only "
+                f"supports bfloat16), got SGLANG_MAMBA_SSM_DTYPE={env_ssm_dtype!r}. "
+                "Pass --mamba-ssm-dtype bfloat16 or set "
+                "SGLANG_MAMBA_SSM_DTYPE=bfloat16."
+            )
+        return
+
+    if ssm_state_dtype(server_args) == "bfloat16":
+        return
+
+    checkpoint_dtype = getattr(gdn_config, "mamba_ssm_dtype", None)
+    if checkpoint_dtype is not None:
+        logger.warning(
+            "Checkpoint configures mamba_ssm_dtype=%r, which is not "
+            "supported by Ascend NPU GDN speculative verify "
+            "(recurrent_gated_delta_rule requires bfloat16); "
+            "using --mamba-ssm-dtype bfloat16 instead.",
+            checkpoint_dtype,
+        )
+    else:
+        logger.info(
+            "Ascend NPU detected with GDN speculative decoding; "
+            "defaulting --mamba-ssm-dtype to bfloat16 "
+            "(recurrent_gated_delta_rule requires bfloat16 SSM states)."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_linear_attn_backend",
+        mamba_ssm_dtype="bfloat16",
+    )
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
@@ -311,6 +382,8 @@ def handle_linear_attn_backend(server_args: Any):
             "_handle_linear_attn_backend",
             mamba_ssm_dtype="float32",
         )
+
+    _handle_npu_gdn_speculative_ssm_dtype(cfg, server_args)
 
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
