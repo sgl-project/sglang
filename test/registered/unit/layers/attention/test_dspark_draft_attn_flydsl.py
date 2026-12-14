@@ -413,8 +413,11 @@ def test_forward_extend_calls_the_hook_as_served(fresh_partials, monkeypatch):
         dcp_size=1,
         enable_deterministic=False,
         use_verify_gfx115=False,
+        _use_dflash_draft_verify=False,  # DFlash drafts only, not DSpark
         req_to_token_pool=SimpleNamespace(size=pool_size),
-        forward_metadata=SimpleNamespace(qo_indptr=qo, max_extend_len=rows),
+        forward_metadata=SimpleNamespace(
+            qo_indptr=qo, max_extend_len=rows, block_boundaries=None
+        ),
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(
                 read=lambda i: SimpleNamespace(key=lambda: kb8, value=lambda: vb8)
