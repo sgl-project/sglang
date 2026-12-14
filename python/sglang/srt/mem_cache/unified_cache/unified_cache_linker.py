@@ -1164,12 +1164,16 @@ class UnifiedCacheLinkerWrapper:
             future.set_result(None)
             return future
         if (future := self._cached_hint(hashes)) is not None:
+            if self.metrics is not None:
+                self.metrics.increment_linker_storage_hints("shared")
             return future
         if self._storage_hint_worker is None:
             self._storage_hint_worker = ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix="kv-storage-hint"
             )
         future = self._storage_hint_worker.submit(self._run_storage_hit_hint, hashes)
+        if self.metrics is not None:
+            self.metrics.increment_linker_storage_hints("submitted")
         self._active_hints.add(future)
         recent = self._recent_storage_hints
         recent[hashes] = (time.monotonic() + 2.0, future)

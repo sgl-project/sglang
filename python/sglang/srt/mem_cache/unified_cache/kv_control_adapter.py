@@ -169,18 +169,10 @@ class UnifiedCacheExecutor:
             array("q", target.content.token_ids[:end]), cache_salt=compat.cache_salt
         )
 
-    def _match_hash(self, target):
+    def _hash_salt(self, target):
         self._check(target)
-        content = target.content
-        salt = content.compatibility.cache_salt or None
-        if self.cache_salt_transform is not None:
-            salt = self.cache_salt_transform(salt)
-        return self.control_state.match(
-            content.page_hashes[-1],
-            target.requested.end_token,
-            salt,
-            self.core.page_size,
-        )
+        salt = target.content.compatibility.cache_salt or None
+        return self.cache_salt_transform(salt) if self.cache_salt_transform else salt
 
     def _gpu_kv_capacity_tokens(self) -> int:
         allocator = self.cache.token_to_kv_pool_allocator
@@ -203,7 +195,12 @@ class UnifiedCacheExecutor:
         def prepare():
             matched = scope.requested.end_token
             if isinstance(scope.content, PrefixTarget):
-                hit = self._match_hash(scope)
+                hit = self.control_state.match(
+                    scope.content.page_hashes[-1],
+                    matched,
+                    self._hash_salt(scope),
+                    self.core.page_size,
+                )
                 if hit is None:
                     raise ControlError("missing", "PIN page is not resident on the GPU")
                 leaf, trim = hit
@@ -313,12 +310,9 @@ class UnifiedCacheExecutor:
                 target, clip=target.allow_clip and work.payload.allow_partial
             )
             return self.cache.linker.storage_hint_suffix(key)
-        self._check(target)
+        salt = self._hash_salt(target)
         page = self.core.page_size
         hashes = target.content.page_hashes
-        salt = target.content.compatibility.cache_salt or None
-        if self.cache_salt_transform is not None:
-            salt = self.cache_salt_transform(salt)
         pages = len(hashes)
         while (
             pages

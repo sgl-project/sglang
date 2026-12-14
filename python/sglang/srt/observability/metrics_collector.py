@@ -2859,6 +2859,13 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for stage in ("lookup", "load", "offload"):
             self.linker_failures.labels(**labels, stage=stage)
+        self.linker_storage_hints = Counter(
+            name="sglang:linker_storage_hints_total",
+            documentation="Storage promotion hints submitted or shared on this rank.",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("submitted", "shared"):
+            self.linker_storage_hints.labels(**labels, outcome=outcome)
         self.linker_prefetch_requests = Counter(
             name="sglang:linker_prefetch_requests_total",
             documentation="Prefetch-mode reads that ended, by outcome: published "
@@ -2919,6 +2926,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_failures(self, stage: str, count: int = 1) -> None:
         self.linker_failures.labels(**self.labels, stage=stage).inc(count)
+
+    def increment_linker_storage_hints(self, outcome: str) -> None:
+        self.linker_storage_hints.labels(**self.labels, outcome=outcome).inc()
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()

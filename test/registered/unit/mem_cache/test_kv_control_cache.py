@@ -238,6 +238,7 @@ class TestKVControlCache(CustomTestCase):
         store = self.link()
         linker = self.cache.linker
         owner = self.control.executor
+        linker.metrics = Mock()
         owner.max_hints = 1
         keys = get_storage_hash_str(RadixKey(array("q", TOKENS)), page_size=2)
         linker.hit_markers["r"] = ucl.ExternalCacheHitMarker(keys, 0)
@@ -254,6 +255,8 @@ class TestKVControlCache(CustomTestCase):
             store.storage_hint_owner = False
             assert linker.prefetch_hit_to_storage_memory("r") is None
             assert linker.submit_storage_hint(tuple(keys)).result() is None
+            calls = linker.metrics.increment_linker_storage_hints.call_args_list
+            assert [c.args[0] for c in calls] == ["submitted", "shared"]
 
     def test_lookahead_caps_whole_pages(self):
         store = self.link()
