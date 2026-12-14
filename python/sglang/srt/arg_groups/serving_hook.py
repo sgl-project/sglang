@@ -171,11 +171,18 @@ def handle_multimodal(server_args: Any):
             validate_video_worker_devices,
         )
 
-        validate_video_worker_devices(
+        worker_gpu_ids = validate_video_worker_devices(
             cfg.mm_process_config.get("video_worker_gpu_ids"),
             cfg.tokenizer_worker_num,
             http2=cfg.enable_http2,
         )
+        if worker_gpu_ids is not None and cfg.mm_feature_transport not in (
+            None,
+            "cpu",
+        ):
+            raise ValueError(
+                "video_worker_gpu_ids requires CPU multimodal feature transport"
+            )
 
 
 def handle_crash_dump_env(server_args: Any):
