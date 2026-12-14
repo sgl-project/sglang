@@ -272,6 +272,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # cumulative number of controller binds this count already includes.
     num_decode_bound_reqs: int = 0
     num_late_bound_reqs: int = 0
+    # With SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT > 0, 0 otherwise: the
+    # KV tokens of those bound requests (in use, plus the prompts of the bound
+    # ones still waiting for memory or retracted).
+    num_decode_bound_tokens: int = 0
 
     memory: Optional[MemoryMetrics] = None
     speculative: Optional[SpeculativeMetrics] = None
@@ -314,7 +318,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
 
 # Flat scalar fields returned under "core": every struct field but the sections.
 # The late-bind counters are for the DP controller only and stay out of /v1/loads.
-_INTERNAL_FIELDS = frozenset({"num_decode_bound_reqs", "num_late_bound_reqs"})
+_INTERNAL_FIELDS = frozenset(
+    {"num_decode_bound_reqs", "num_late_bound_reqs", "num_decode_bound_tokens"}
+)
 _CORE_KEYS = tuple(
     f
     for f in LoadSnapshot.__struct_fields__

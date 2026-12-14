@@ -275,6 +275,7 @@ class DataParallelController:
                 get_parallel().num_dp_ranks,
                 stay_slack=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK.get(),
                 pin_cap=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP.get(),
+                token_unit=envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT.get(),
             )
             if not get_parallel().attn_dp_enabled:
                 # Plain DP: an ipc name every scheduler's PortArgs carries. With
@@ -289,6 +290,12 @@ class DataParallelController:
                 self.rank_binder.stay_slack,
                 self.rank_binder.pin_cap,
             )
+            if self.rank_binder.token_unit > 0:
+                logger.info(
+                    "Late decode-rank binding weights KV tokens: score = bound "
+                    "requests + bound tokens / %d.",
+                    self.rank_binder.token_unit,
+                )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()

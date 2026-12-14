@@ -114,8 +114,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
     def get_full_loads(self, prealloc=(), host_pool_blocked=False, **overrides):
         """A decode inquirer's whole snapshot, with ``prealloc`` queued."""
         prealloc = decode_queue(ListKind.PD_PREALLOC, list(prealloc))
-        inquirer = replace(
-            self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
+        fields = dict(
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     get_kv_token_stats=lambda: (0, 0.0)
@@ -138,7 +137,11 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
             get_decode_moment_totals=lambda: (0,),
-            **overrides,
+        )
+        fields.update(overrides)
+        inquirer = replace(
+            self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
+            **fields,
         )
         module = "sglang.srt.managers.scheduler_components.load_inquirer"
         with (
@@ -173,6 +176,58 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
     def test_decode_loads_report_a_full_host_pool_holding_a_ready_request(self):
         loads = self.decode_loads(host_pool_blocked=True)
         self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
+
+    def late_bind_loads(self, env):
+        """A late-binding decode rank with 50 tokens in use, one request ready,
+        one moved in, one still waiting for its prefill, one retracted."""
+        prealloc = decode_queue(
+            ListKind.PD_PREALLOC,
+            [
+                DecodeRequest(
+                    req=FakeReq(seqlen=30), kv_receiver=None, waiting_for_input=True
+                ),
+                DecodeRequest(
+                    req=FakeReq(seqlen=40), kv_receiver=None, late_bound=True
+                ),
+                DecodeRequest(req=FakeReq(seqlen=70), kv_receiver=None),
+            ],
+        )
+        queue = SimpleNamespace(
+            queue=prealloc,
+            host_pool_blocked=False,
+            transfer_queue=SimpleNamespace(num_host_staged_landed=0),
+            late_rank_bind=True,
+            num_bound_waiting=2,
+            num_late_bound_reqs=3,
+        )
+        with patch.dict("os.environ", env):
+            return self.get_full_loads(
+                pool_stats_observer=SimpleNamespace(
+                    get_pool_stats=lambda: SimpleNamespace(
+                        get_kv_token_stats=lambda: (50, 0.05)
+                    )
+                ),
+                get_disagg_decode_prealloc_queue=lambda: queue,
+                get_request_lists=lambda: {
+                    ListKind.WAITING: [],
+                    ListKind.PD_PREALLOC: prealloc,
+                    ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
+                    ListKind.PD_RETRACTED: [FakeReq(seqlen=200)],
+                },
+            )
+
+    def test_late_bind_reports_bound_tokens_only_when_weighted(self):
+        key = "SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT"
+        off = self.late_bind_loads({key: "0"})
+        # Running 0 + waiting 1 + retracted 1 + bound in the prealloc queue 2.
+        self.assertEqual(off.num_decode_bound_reqs, 4)
+        self.assertEqual(off.num_late_bound_reqs, 3)
+        self.assertEqual(off.num_decode_bound_tokens, 0)
+        on = self.late_bind_loads({key: "100000"})
+        self.assertEqual(on.num_decode_bound_reqs, 4)
+        # In use, plus the bound prompts waiting for memory and the retracted one;
+        # not the prompt still waiting for its prefill.
+        self.assertEqual(on.num_decode_bound_tokens, 50 + 30 + 40 + 200)
 
     def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
         inquirer = replace(

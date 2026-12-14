@@ -25,7 +25,12 @@ requests that rank will be decoding when this one starts. With
    id is then a routing identity with no state on the arrival rank.
 
 Every decode request occupies the same number of batch rows, so the fewest
-requests is also the fewest rows.
+requests is also the fewest rows. Requests differ in KV tokens by orders of
+magnitude (agentic contexts), so with
+``SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT=T`` (> 0) the rule compares
+``requests + (bound KV tokens + prompts of unconfirmed binds + this prompt) / T``
+instead: a rank that just took a few long contexts stops looking light while
+its load report still shows few requests.
 
 This module holds the controller-side state and rule. It does no I/O.
 """
@@ -163,9 +168,12 @@ class DecodeRankBinder:
         pin_cap: int = 16,
         inflight_ttl: float = INFLIGHT_TTL_S,
         parked_ttl: Optional[float] = None,
+        token_unit: int = 0,
     ):
         self.num_ranks = num_ranks
         self.stay_slack = stay_slack
+        # Tokens worth one bound request in the score; 0: requests only.
+        self.token_unit = max(0, int(token_unit))
         self.pin_cap = max(1, pin_cap)
         self.inflight_ttl = inflight_ttl
         if parked_ttl is None:
@@ -177,12 +185,16 @@ class DecodeRankBinder:
         self.bound = [0] * num_ranks
         self.applied = [0] * num_ranks
         self.tokens = [0] * num_ranks
+        # KV tokens of the bound requests (token_unit > 0 only).
+        self.bound_tokens = [0] * num_ranks
         self.capacity = [0] * num_ranks
         self.last_timestamp = [0.0] * num_ranks
         # Binds sent per rank (cumulative) and the send times of the ones the
         # rank's report does not cover yet.
         self.sent = [0] * num_ranks
         self._unconfirmed: list[deque[float]] = [deque() for _ in range(num_ranks)]
+        # Prompt tokens of those binds, in the same order.
+        self._unconfirmed_tokens: list[deque[int]] = [deque() for _ in range(num_ranks)]
         self.parked: dict[str, _Parked] = {}
         self._next_sweep = 0.0
         # Counters for the log line.
@@ -196,6 +208,9 @@ class DecodeRankBinder:
         self.num_released = 0
         self.num_skipped: dict[str, int] = {}
         self.num_stay_by_reason: dict[str, int] = {}
+        # Decisions where weighting tokens picked another rank than the
+        # request count alone would have (token_unit > 0 only).
+        self.num_token_overrides = 0
 
     def note_skipped(self, reason: str) -> None:
         self.num_skipped[reason] = self.num_skipped.get(reason, 0) + 1
@@ -214,6 +229,8 @@ class DecodeRankBinder:
             out[f"stay_{reason}"] = n
         for reason, n in sorted(self.num_skipped.items()):
             out[f"skip_{reason}"] = n
+        if self.token_unit > 0:
+            out["token_overrides"] = self.num_token_overrides
         return out
 
     # -- parked copies -----------------------------------------------------
@@ -276,23 +293,34 @@ class DecodeRankBinder:
                 # prompts of requests still waiting for their prefill, which
                 # are not bound to the rank that happens to hold them.
                 self.tokens[rank] = load.num_used_tokens
+                self.bound_tokens[rank] = load.num_decode_bound_tokens
                 self.capacity[rank] = load.max_total_num_tokens
         for rank in range(self.num_ranks):
             self._settle(rank, now)
 
     def _settle(self, rank: int, now: float) -> None:
         pending = self._unconfirmed[rank]
+        pending_tokens = self._unconfirmed_tokens[rank]
         # A restarted or out-of-step counter never makes the load negative.
         if self.applied[rank] > self.sent[rank]:
             self.sent[rank] = self.applied[rank]
         while len(pending) > self.sent[rank] - self.applied[rank]:
             pending.popleft()
+            if pending_tokens:
+                pending_tokens.popleft()
         while pending and now - pending[0] > self.inflight_ttl:
             pending.popleft()
+            if pending_tokens:
+                pending_tokens.popleft()
             self.sent[rank] -= 1
 
     def load(self, rank: int) -> int:
         return self.bound[rank] + len(self._unconfirmed[rank])
+
+    def token_load(self, rank: int) -> int:
+        """KV tokens bound to a rank: its last report plus the prompts of the
+        binds that report does not show yet."""
+        return self.bound_tokens[rank] + sum(self._unconfirmed_tokens[rank])
 
     # -- the rule ----------------------------------------------------------
 
@@ -309,6 +337,42 @@ class DecodeRankBinder:
         if home not in active:
             active.append(home)
         loads = {r: self.load(r) for r in active}
+        if self.token_unit > 0 and not pinned:
+            weighted = self._choose_weighted(home, active, loads, tokens)
+            by_count = self._choose_by_count(home, active, loads, False, tokens)
+            if weighted[0] != by_count[0]:
+                self.num_token_overrides += 1
+            return weighted
+        return self._choose_by_count(home, active, loads, pinned, tokens)
+
+    def _fits(self, rank: int, tokens: int) -> bool:
+        cap = self.capacity[rank]
+        return cap <= 0 or self.tokens[rank] + tokens <= cap
+
+    def _choose_weighted(
+        self, home: int, active: list[int], loads: dict[int, int], tokens: int
+    ) -> tuple[int, str]:
+        """Like the request-count rule, on requests + tokens / token_unit."""
+        unit = float(self.token_unit)
+        scores = {r: loads[r] + (self.token_load(r) + tokens) / unit for r in active}
+        if scores[home] <= min(scores.values()) + self.stay_slack:
+            return home, "load"
+        candidates = [r for r in active if r != home and self._fits(r, tokens)]
+        if not candidates:
+            return home, "nofit"
+        target = min(candidates, key=lambda r: (scores[r], loads[r], r))
+        if scores[target] < scores[home]:
+            return target, ""
+        return home, "load"
+
+    def _choose_by_count(
+        self,
+        home: int,
+        active: list[int],
+        loads: dict[int, int],
+        pinned: bool,
+        tokens: int,
+    ) -> tuple[int, str]:
         least = min(loads.values())
         if pinned:
             if loads[home] < self.pin_cap or least >= loads[home]:
@@ -316,11 +380,7 @@ class DecodeRankBinder:
         elif loads[home] <= least + self.stay_slack:
             return home, "load"
 
-        def fits(rank: int) -> bool:
-            cap = self.capacity[rank]
-            return cap <= 0 or self.tokens[rank] + tokens <= cap
-
-        candidates = [r for r in active if r != home and fits(r)]
+        candidates = [r for r in active if r != home and self._fits(r, tokens)]
         if not candidates:
             return home, "nofit"
         target = min(candidates, key=lambda r: (loads[r], self.tokens[r], r))
@@ -361,6 +421,9 @@ class DecodeRankBinder:
             )
         self.sent[target] += 1
         self._unconfirmed[target].append(now)
+        self._unconfirmed_tokens[target].append(
+            parked.tokens if parked is not None else 0
+        )
         if target == home:
             self.num_stay += 1
             self.num_stay_by_reason[reason] = self.num_stay_by_reason.get(reason, 0) + 1

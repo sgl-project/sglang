@@ -39,6 +39,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
 )
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
 from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
+from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -78,12 +79,13 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
 
 
-def _load(rank, bound=0, applied=0, tokens=0, capacity=0, ts=1.0):
+def _load(rank, bound=0, applied=0, tokens=0, capacity=0, ts=1.0, bound_tokens=0):
     return LoadSnapshot(
         dp_rank=rank,
         timestamp=ts,
         num_decode_bound_reqs=bound,
         num_late_bound_reqs=applied,
+        num_decode_bound_tokens=bound_tokens,
         num_used_tokens=tokens,
         # Prompts still waiting for their prefill must not count against a rank.
         num_total_tokens=tokens + 10**9,
@@ -256,6 +258,139 @@ class TestInFlightAccounting(CustomTestCase):
         self.assertEqual(binder.decide("r", 0, range(2), room=11, now=0.0), (0, None))
         self.assertIn("r", binder.parked)
         self.assertEqual(binder.decide("r", 0, range(2), room=22, now=0.0), (1, retry))
+
+
+class TestTokenWeighted(CustomTestCase):
+    """SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT: requests + tokens / unit."""
+
+    def req(self, rid, tokens):
+        return SimpleNamespace(
+            rid=rid, input_ids=[0] * tokens, routed_dp_rank=None, time_stats=None
+        )
+
+    def binder(self, loads, **kwargs):
+        binder = DecodeRankBinder(len(loads), **kwargs)
+        binder.update(
+            [
+                _load(r, bound=b, bound_tokens=t, tokens=t)
+                for r, (b, t) in enumerate(loads)
+            ],
+            now=0.0,
+        )
+        return binder
+
+    # Rank 1 has the fewest requests but holds long contexts.
+    LOADS = [(4, 400), (2, 2000), (3, 300)]
+
+    def test_off_by_default_the_rule_counts_requests_only(self):
+        binder = self.binder(self.LOADS)
+        self.assertEqual(binder.token_unit, 0)
+        self.assertEqual(binder.choose(0, range(3), tokens=100), 1)
+        self.assertNotIn("token_overrides", binder.counters())
+
+    def test_a_rank_holding_long_contexts_is_not_the_lightest(self):
+        binder = self.binder(self.LOADS, token_unit=100)
+        # Scores 4 + 5, 2 + 21, 3 + 4.
+        self.assertEqual(binder.choose(0, range(3), tokens=100), 2)
+        self.assertEqual(binder.counters()["token_overrides"], 1)
+
+    def test_home_stays_when_its_score_is_least(self):
+        binder = self.binder([(2, 1000), (5, 100)], token_unit=100)
+        self.assertEqual(binder._choose(1, range(2), tokens=100), (1, "load"))
+        self.assertEqual(binder.counters()["token_overrides"], 1)
+
+    def test_a_rank_without_room_is_still_skipped(self):
+        binder = DecodeRankBinder(3, token_unit=100)
+        binder.update(
+            [
+                _load(0, bound=8, tokens=900, bound_tokens=900, capacity=1000),
+                _load(1, bound=1, tokens=950, bound_tokens=950, capacity=1000),
+                _load(2, bound=6, tokens=600, bound_tokens=600, capacity=1000),
+            ],
+            now=0.0,
+        )
+        # Scores 8 + 11, 1 + 11.5, 6 + 8: rank 1 is least but has no room.
+        self.assertEqual(binder._choose(0, range(3), tokens=200), (2, ""))
+        binder.update(
+            [_load(2, bound=6, tokens=900, bound_tokens=900, capacity=1000, ts=2.0)],
+            now=0.1,
+        )
+        self.assertEqual(binder._choose(0, range(3), tokens=200), (0, "nofit"))
+
+    def test_pinned_requests_keep_the_request_count_rule(self):
+        binder = self.binder([(15, 10), (2, 5000)], token_unit=100, pin_cap=16)
+        self.assertEqual(binder.choose(0, range(2), pinned=True), 0)
+        binder.update([_load(0, bound=16, tokens=10, bound_tokens=10, ts=2.0)], now=0.1)
+        self.assertEqual(binder.choose(0, range(2), pinned=True), 1)
+        self.assertEqual(binder.counters()["token_overrides"], 0)
+
+    def test_binds_not_yet_reported_count_with_their_prompts(self):
+        binder = self.binder([(0, 0)] * 4, token_unit=100)
+        binder.park(self.req("long", 800), 0, now=0.0)
+        self.assertEqual(binder.decide("long", 0, range(4), now=0.0)[0], 0)
+        self.assertEqual(binder.token_load(0), 800)
+        targets = []
+        for i in range(6):
+            binder.park(self.req(f"r{i}", 1), 0, now=0.0)
+            targets.append(binder.decide(f"r{i}", 0, range(4), now=0.0)[0])
+        # Requests alone would spread them 2/2/2/1 from home 0.
+        self.assertEqual(targets, [1, 2, 3, 1, 2, 3])
+        self.assertEqual([binder.load(r) for r in range(4)], [1, 2, 2, 2])
+        self.assertEqual([binder.token_load(r) for r in range(4)], [800, 2, 2, 2])
+
+    def test_a_report_takes_over_the_tokens_of_the_binds_it_includes(self):
+        binder = self.binder([(0, 0), (0, 0)], token_unit=100)
+        for rid, tokens in (("a", 300), ("b", 500)):
+            binder.park(self.req(rid, tokens), 0, now=0.0)
+            binder.decide(rid, 0, [0], now=0.0)
+        self.assertEqual(binder.token_load(0), 800)
+        # The first bind is in the report (its prompt waits for memory).
+        binder.update([_load(0, bound=1, applied=1, bound_tokens=300, ts=2.0)], now=0.1)
+        self.assertEqual(binder.token_load(0), 800)
+        self.assertEqual(list(binder._unconfirmed_tokens[0]), [500])
+        binder.update([_load(0, bound=2, applied=2, bound_tokens=820, ts=3.0)], now=0.2)
+        self.assertEqual(binder.token_load(0), 820)
+        # Both finished.
+        binder.update([_load(0, bound=0, applied=2, bound_tokens=0, ts=4.0)], now=0.3)
+        self.assertEqual(binder.token_load(0), 0)
+
+    def test_an_expired_bind_takes_its_tokens_with_it(self):
+        binder = self.binder([(0, 0), (0, 0)], token_unit=100, inflight_ttl=10.0)
+        binder.park(self.req("lost", 500), 0, now=0.0)
+        binder.decide("lost", 0, [0], now=0.0)
+        binder.update([], now=5.0)
+        self.assertEqual(binder.token_load(0), 500)
+        binder.update([], now=11.0)
+        self.assertEqual((binder.load(0), binder.token_load(0)), (0, 0))
+
+    def test_an_unknown_rid_adds_no_tokens(self):
+        binder = self.binder([(0, 0), (0, 0)], token_unit=100)
+        self.assertEqual(binder.decide("never-parked", 0, range(2), now=0.0), (0, None))
+        self.assertEqual((binder.load(0), binder.token_load(0)), (1, 0))
+
+    def test_bound_tokens_stay_out_of_the_public_load_report(self):
+        base = msgspec.msgpack.encode(LoadSnapshot(dp_rank=1))
+        self.assertEqual(
+            msgspec.msgpack.encode(LoadSnapshot(dp_rank=1, num_decode_bound_tokens=0)),
+            base,
+        )
+        self.assertNotIn(
+            "num_decode_bound_tokens",
+            LoadSnapshot(num_decode_bound_tokens=5).to_dict(),
+        )
+        self.assertNotIn(
+            "num_decode_bound_tokens",
+            LoadSnapshot(num_decode_bound_tokens=5).to_dict().get("core", {}),
+        )
+
+    def test_the_unit_comes_from_the_environment_and_is_off_by_default(self):
+        key = "SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT"
+        with patch.dict("os.environ"):
+            os.environ.pop(key, None)
+            unit = envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT
+            self.assertEqual(unit.get(), 0)
+            os.environ[key] = "100000"
+            self.assertEqual(unit.get(), 100000)
 
 
 class TestSwitch(CustomTestCase):

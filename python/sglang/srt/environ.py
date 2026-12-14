@@ -915,6 +915,11 @@ class Envs:
     # when this server keeps no per-session KV (no --enable-session-radix-cache).
     # Off: such requests stay on their arrival rank and are never asked about.
     SGLANG_DISAGG_DECODE_LATE_RANK_BIND_MOVE_SESSION_ID = EnvBool(False)
+    # Weight late decode-rank binding by KV tokens: a rank's score is its bound
+    # requests plus (its bound KV tokens from its load report, the prompts of
+    # binds sent to it that the report does not show yet, and this request's
+    # prompt) divided by this many tokens. 0 (default): bound requests only.
+    SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT = EnvInt(0)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)

@@ -9,6 +9,7 @@ from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
     IntakeCounter,
@@ -201,7 +202,7 @@ class SchedulerLoadInquirer:
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
         decode_host_pool_blocked = decode_host_staged_landed = 0
-        num_decode_bound_reqs = num_late_bound_reqs = 0
+        num_decode_bound_reqs = num_late_bound_reqs = num_decode_bound_tokens = 0
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
@@ -239,6 +240,19 @@ class SchedulerLoadInquirer:
                     + prealloc_queue.num_bound_waiting
                 )
                 num_late_bound_reqs = prealloc_queue.num_late_bound_reqs
+                if envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND_TOKEN_UNIT.get() > 0:
+                    # The same requests' KV: allocated ones are in use; bound
+                    # ones still waiting for memory (or retracted) will need
+                    # their prompt here.
+                    num_decode_bound_tokens = (
+                        num_used_tokens
+                        + sum(
+                            decode_req.req.seqlen
+                            for decode_req in prealloc_queue.queue.items()
+                            if decode_req.waiting_for_input or decode_req.late_bound
+                        )
+                        + sum(req.seqlen for req in lists[ListKind.PD_RETRACTED])
+                    )
         disaggregation = DisaggregationMetrics(
             mode=mode_str,
             prefill_bootstrap_queue_reqs=prefill_bootstrap,
@@ -318,4 +332,5 @@ class SchedulerLoadInquirer:
             decode_moments=decode_moments,
             num_decode_bound_reqs=num_decode_bound_reqs,
             num_late_bound_reqs=num_late_bound_reqs,
+            num_decode_bound_tokens=num_decode_bound_tokens,
         )
