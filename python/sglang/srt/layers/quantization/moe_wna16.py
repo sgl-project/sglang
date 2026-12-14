@@ -24,7 +24,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_device_capability
+from sglang.srt.utils import get_device_capability, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ class MoeWNA16Config(QuantizationConfig):
                 else capability_tuple[0] * 10 + capability_tuple[1]
             )
             awq_min_capability = AWQConfig.get_min_capability()
-            if device_capability < awq_min_capability:
+            if not is_xpu() and device_capability < awq_min_capability:
                 raise ValueError(
                     "The quantization method moe_wna16 + awq is not supported "
                     "for the current GPU. "
@@ -465,11 +465,11 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 tensor = tensor[1::2, :] * 16 + tensor[::2, :]
             return tensor
 
-        def convert_gptq_int4_qzeros(tensor):
+        def convert_gptq_int4_qzeros(tensor, offset):
             tensor = tensor.view(torch.uint8)
             shifter = torch.tensor([0, 4], dtype=torch.uint8, device=tensor.device)
             tensor = (tensor[:, :, None] >> shifter) & 0xF
-            tensor = tensor + 1
+            tensor = (tensor + offset) & 0xF
             tensor = tensor[:, :, 0] + tensor[:, :, 1] * 16
             return tensor
 
@@ -508,10 +508,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 elif "zeros" in weight_name:
                     # add 1 to gptq qzeros to align with awq
                     loaded_weight = loaded_weight.view(torch.uint8)
+                    full_config = getattr(layer.quant_config, "full_config", None) or {}
+                    offset = int(full_config.get("checkpoint_format") != "gptq_v2")
                     if layer.quant_config.weight_bits == 4:
-                        loaded_weight = convert_gptq_int4_qzeros(loaded_weight).T
+                        loaded_weight = convert_gptq_int4_qzeros(
+                            loaded_weight, offset
+                        ).T
                     else:
-                        loaded_weight = loaded_weight.T + 1
+                        loaded_weight = loaded_weight.T + offset
                 else:
                     loaded_weight = loaded_weight.T
 
@@ -529,11 +533,12 @@ class MoeWNA16Method(FusedMoEMethodBase):
                 tensor = loaded_weight.view(
                     layer.moe_tp_size, -1, loaded_weight.size(1)
                 )[moe_tp_rank]
+                rows = shard_size * layer.quant_config.weight_bits // 8
                 for local_expert_id in _local_expert_ids(layer, expert_id):
                     if shard_id == "w1":
-                        param.data[local_expert_id, : shard_size // 2] = tensor
+                        param.data[local_expert_id, :rows] = tensor
                     else:
-                        param.data[local_expert_id, shard_size // 2 :] = tensor
+                        param.data[local_expert_id, rows:] = tensor
             elif "w2_qzeros" in weight_name:
                 tensor = loaded_weight.view(
                     loaded_weight.size(0), layer.moe_tp_size, -1

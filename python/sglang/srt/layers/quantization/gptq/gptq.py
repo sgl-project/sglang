@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Union
 
@@ -18,6 +19,7 @@ from sglang.srt.layers.quantization.utils import (
     get_dynamic_override,
     get_linear_quant_method,
     get_scalar_types,
+    override_config,
     resolve_dynamic_fused_shards,
 )
 from sglang.srt.utils import is_hip
@@ -51,6 +53,30 @@ def check_marlin_format(hf_quant_cfg: Dict[str, Any]) -> bool:
     return hf_quant_cfg.get("checkpoint_format") == "marlin" or hf_quant_cfg.get(
         "is_marlin_format", False
     )
+
+
+_MOE_EXPERT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+
+
+def _moe_expert_modules(quant_config, layer: torch.nn.Module, prefix: str) -> List[str]:
+    manifest = getattr(quant_config, "_checkpoint_tensor_manifest", None)
+    if manifest is not None:
+        head = prefix.lstrip(".") + "."
+        modules = manifest.weight_modules | manifest.qweight_modules
+        found = sorted(m for m in modules if m.startswith(head))
+        if found:
+            return found
+        canon_head = _canonicalize_gptq_module_prefix(prefix) + "."
+        canon = manifest.canon_weight_modules | manifest.canon_qweight_modules
+        found = sorted(m for m in canon if m.startswith(canon_head))
+        if found:
+            return [prefix + m[len(canon_head) - 1 :] for m in found]
+    num_experts = getattr(layer, "num_experts", None) or 1
+    return [
+        f"{prefix}.{expert}.{proj}"
+        for expert in range(num_experts)
+        for proj in _MOE_EXPERT_PROJECTIONS
+    ]
 
 
 def _canonicalize_gptq_module_prefix(name: str) -> str:
@@ -468,9 +494,14 @@ class GPTQXPUConfig(GPTQConfig):
     """Config class for GPTQ on Intel XPU.
 
     Dense int4 GPTQ lowers to torch's native
-    ``_weight_int4pack_mm_with_scales_and_zeros`` op (no Marlin on XPU). MoE is
-    out of scope for the dense phase.
+    ``_weight_int4pack_mm_with_scales_and_zeros`` op (no Marlin on XPU).
     """
+
+    @classmethod
+    def from_config(cls, config):
+        obj = super().from_config(config)
+        obj.full_config = config
+        return obj
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -482,15 +513,79 @@ class GPTQXPUConfig(GPTQConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            raise NotImplementedError(
-                "GPTQ MoE is not yet supported on XPU (dense-only phase)."
-            )
+            return self._get_moe_quant_method(layer, prefix)
         handled, unquant_method = self._resolve_unquantized_linear_method(layer, prefix)
         if handled:
             return unquant_method
         return get_linear_quant_method(
             self, layer, prefix=prefix, linear_method_cls=GPTQLinearMethod
         )
+
+    def _get_moe_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        experts = _moe_expert_modules(self, layer, prefix)
+        layer_dense = self.is_linear_unquantized(prefix)
+        overrides = [get_dynamic_override(self, layer_name=name) for name in experts]
+        dense = [
+            layer_dense
+            or override is False
+            or self.is_checkpoint_module_unquantized(name)
+            for name, override in zip(experts, overrides)
+        ]
+        if all(dense):
+            return UnquantizedFusedMoEMethod()
+        if any(dense):
+            raise NotImplementedError(
+                f"GPTQ MoE layer '{prefix}' mixes quantized and unquantized "
+                "experts, which is not supported on XPU."
+            )
+        defaults = (
+            ("bits", self.weight_bits),
+            ("group_size", self.group_size),
+            ("sym", self.is_sym),
+            ("desc_act", self.desc_act),
+        )
+        settings = {
+            tuple((override or {}).get(key, value) for key, value in defaults)
+            for override in overrides
+        }
+        if len(settings) > 1:
+            raise NotImplementedError(
+                f"GPTQ MoE layer '{prefix}' uses different quantization settings "
+                f"across its experts ({sorted(settings)}), which is not supported "
+                "on XPU."
+            )
+        config = deepcopy(self)
+        override_config(config, prefix=experts[0])
+        if config.weight_bits != 4 or config.group_size <= 0:
+            raise NotImplementedError(
+                f"GPTQ MoE with bits={config.weight_bits}, "
+                f"group_size={config.group_size} is not supported on XPU."
+            )
+        if config.desc_act:
+            raise NotImplementedError(
+                "GPTQ MoE checkpoints with desc_act=True are not supported on XPU."
+            )
+        moe_config = {
+            **self.full_config,
+            "bits": config.weight_bits,
+            "group_size": config.group_size,
+            "sym": config.is_sym,
+            "desc_act": False,
+        }
+        return MoeWNA16Config(
+            "gptq",
+            config.weight_bits,
+            config.group_size,
+            not config.is_sym,
+            config.lm_head_quantized,
+            [],
+            moe_config,
+        ).get_quant_method(layer, prefix)
 
     def get_linear_scheme(self, layer: torch.nn.Module):
         return GPTQXPULinearScheme(self)
