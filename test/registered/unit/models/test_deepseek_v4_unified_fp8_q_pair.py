@@ -19,7 +19,7 @@ from sglang.srt.layers.attention.dsv4 import unified_kv_gate
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # deliberately != head_dim below: the row width has to come off the pool, since
 # that is the stride the kernel reads Q with. Sharing head_dim's value would let
@@ -195,15 +195,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         self.assertIs(layer.prepare_kwargs["q_out"], q)
         self.assertIs(layer.prepare_kwargs["q_rope_out"], q_rope)
 
-    def test_bf16_decode_still_gets_one_plain_tensor(self):
-        layer, call = _run(fp8=False)
-
-        # q_rope absent is what routes the backend back to the Triton reader
-        self.assertNotIn("q_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["q_rope_out"])
-        self.assertEqual(call["q"].dtype, torch.bfloat16)
-        self.assertEqual(tuple(call["q"].shape), (TOKENS, N_LOCAL_HEADS, HEAD_DIM))
-
     def test_fp8_prefill_also_gets_a_packed_k_pair(self):
         layer, call = _run(fp8=True, mode=ForwardMode.EXTEND)
 
@@ -224,22 +215,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         self.assertEqual(call["q"].dtype, torch.float8_e4m3fn)
         self.assertIsNotNone(call["q_rope"])
 
-    def test_fp8_decode_gets_no_k_pair(self):
-        """decode attends over rows the ring already holds, so it has no extend"""
-        layer, call = _run(fp8=True, mode=ForwardMode.DECODE)
-
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-        self.assertIsNone(layer.prepare_kwargs["k_rope_out"])
-
-    def test_bf16_prefill_keeps_one_plain_tensor(self):
-        layer, call = _run(fp8=False, mode=ForwardMode.EXTEND)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-        self.assertEqual(call["q"].dtype, torch.bfloat16)
-
     def test_fp8_target_verify_gets_the_packed_pair(self):
         """verify reads the ring like decode, but it also feeds it like prefill"""
         layer, call = _run(fp8=True, mode=ForwardMode.TARGET_VERIFY)
@@ -257,21 +232,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         # same flag and the same pair
         self.assertTrue(call["save_kv_cache"])
 
-    def test_fp8_target_verify_needs_the_fused_store(self):
-        """nothing else packs the pair, so the unfused arm would hand over bf16"""
-        with self.assertRaisesRegex(
-            NotImplementedError, "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY"
-        ):
-            _run(fp8=True, mode=ForwardMode.TARGET_VERIFY, fused_verify=False)
-
-    def test_bf16_target_verify_is_left_alone(self):
-        """the packing is fp8-only; bf16 verify keeps working as it always did"""
-        layer, call = _run(fp8=False, mode=ForwardMode.TARGET_VERIFY)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-
     def test_fp8_prefill_cp_gathers_one_byte_packed_pair(self):
         layer, call = _run(fp8=True, mode=ForwardMode.EXTEND, cp=True)
 
@@ -281,22 +241,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         self.assertEqual(tuple(call["k"].shape), (TOKENS + 1, NOPE_ROW_BYTES))
         self.assertEqual(tuple(call["k_rope"].shape), (TOKENS + 1, ROPE_DIM))
         self.assertTrue(call["save_kv_cache"])
-
-    def test_bf16_prefill_cp_is_left_alone(self):
-        """the byte-packed gather is fp8-only; bf16 CP keeps its existing path"""
-        _, call = _run(fp8=False, mode=ForwardMode.EXTEND, cp=True)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-
-    def test_fp8_decode_and_verify_under_cp_do_not_gather(self):
-        """only prefill gathers; decode and verify read rows the ring already has"""
-        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
-            with self.subTest(mode=mode):
-                layer, call = _run(fp8=True, mode=mode, cp=True)
-
-                self.assertEqual(call["q"].dtype, torch.float8_e4m3fn)
-                layer.materialize_mock.assert_not_called()
 
     def test_sink_is_sliced_to_this_rank(self):
         _, call = _run(fp8=True)

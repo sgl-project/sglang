@@ -5,14 +5,18 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
+use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
+pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
+use crate::tokenizer::prompt::{
+    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -20,8 +24,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    lower_chat, lower_completion, GenerateRequest, OpenAiHeaders, OpenAiSettings, Responder,
-    ROUTING_KEY_HEADER,
+    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
+    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,6 +78,7 @@ impl Preprocessor {
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
         let settings = settings.ok_or("engine_settings_unknown")?;
+        let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
             routing_key: header_str(headers, ROUTING_KEY_HEADER),
@@ -103,28 +108,23 @@ impl Preprocessor {
         {
             return Err("default_chat_template_kwargs_differ");
         }
-        let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
+        let render = |request: &Value| {
+            self.tokenizers.encode_chat_for_worker(
+                &model.0,
+                request,
+                false,
+                settings.supports_mistral_common_thinking,
+            )
+        };
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
-            .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
+            .map(|(body, mut responder)| {
+                if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
+                    responder.use_kimi_messages_stream();
+                }
+                (body, Responder::Chat(Box::new(responder)))
+            })
             .map_err(|unsupported| unsupported.0)
-    }
-
-    /// A text prompt as the ids `path` forwards in its place over HTTP: `/generate`
-    /// forwards any text, embeddings and classify only a non-blank prompt.
-    pub(super) fn forwarded_prompt_ids(
-        &self,
-        model: &ModelId,
-        path: &str,
-        text: &str,
-    ) -> Option<Vec<u32>> {
-        if self.disable_input_ids_forwarding {
-            return None;
-        }
-        if path == GENERATE_PATH {
-            return self.tokenizers.encode_prompt(&model.0, text);
-        }
-        self.tokenize_input_text(model, &Value::from(text))?.pop()
     }
 
     /// `text` as the engine's `input_ids`, of the same shape; `None` when the caller sent ids.
@@ -299,10 +299,7 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
-    /// A non-streaming, single-sample native `/generate` asking for logprobs:
-    /// under PD only prefill computes the prompt, so its input logprobs go into
-    /// decode's response.
-    pub(super) merges_input_logprobs: bool,
+    pub(super) prefill_metadata: PrefillMetadata,
 }
 
 impl Preprocessor {
@@ -312,57 +309,14 @@ impl Preprocessor {
     pub(super) fn openai(
         &self,
         openai_settings: Option<&OpenAiSettings>,
-        path: &'static str,
-        model: ModelId,
-        fields: RoutingFields,
-        headers: &HeaderMap,
-        body: Bytes,
-        needs_request_tokens: bool,
-    ) -> Result<PreparedRequest, ApiError> {
-        self.openai_inner(
-            openai_settings,
-            path,
-            model,
-            fields,
-            headers,
-            body,
-            needs_request_tokens,
-            true,
-        )
-    }
-
-    pub(super) fn openai_grpc(
-        &self,
-        path: &'static str,
-        model: ModelId,
-        fields: RoutingFields,
-        headers: &HeaderMap,
-        body: Bytes,
-        needs_request_tokens: bool,
-    ) -> Result<PreparedRequest, ApiError> {
-        self.openai_inner(
-            None,
-            path,
-            model,
-            fields,
-            headers,
-            body,
-            needs_request_tokens,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn openai_inner(
-        &self,
-        openai_settings: Option<&OpenAiSettings>,
+        mistral_common: bool,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
-        lower: bool,
+        strict_lowering: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -381,18 +335,18 @@ impl Preprocessor {
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
-        let lowered = if lower {
-            self.lower_openai(openai_settings, path, &model, headers, &with_defaults)
-                .and_then(|(generate, responder)| {
-                    let generate =
-                        serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
-                    Ok((generate, responder))
-                })
-        } else {
-            Err("native_grpc")
-        };
+        let lowered = self
+            .lower_openai(openai_settings, path, &model, headers, &with_defaults)
+            .and_then(|(generate, responder)| {
+                let generate =
+                    serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
+                Ok((generate, responder))
+            });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        if let (true, Err(reason)) = (strict_lowering, &lowered) {
+            return Err(ApiError::OpenAiLowering(reason));
+        }
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -419,18 +373,26 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
+        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
+            request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
+        });
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
+        let streaming = fields.stream.unwrap_or(false);
+        let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
+            || (path == COMPLETIONS_PATH && fields.prompt_batch);
+        // The engine keeps one sample's tensor and sums `usage` over all of them.
+        let merges_routed_experts = fields.return_routed_experts
+            && !fields.routed_experts_start_unusable
+            && !streaming
+            && !fans_out;
         Ok(PreparedRequest {
             path,
             model,
-            streaming: fields.stream.unwrap_or(false),
+            streaming,
             output_tokens,
             input_token_count: input_tokens,
             sequence_token_count: input_tokens,
@@ -443,74 +405,23 @@ impl Preprocessor {
                 .map(|body| cache_namespace(path, body))
                 .unwrap_or_default(),
             caller_set_rid: fields.caller_set_rid,
-            fans_out: requests_multiple_samples(&fields, &sampling_defaults)
-                || (path == COMPLETIONS_PATH && fields.prompt_batch),
+            fans_out,
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             parsed_body,
             sampling_defaults,
             responder: None,
-            merges_input_logprobs: false,
-        })
-    }
-
-    /// OpenAI completions: chat's sampling contract, with prompts counted as
-    /// `/generate` counts them (a prompt list is a batch the engine fans out).
-    /// The body is forwarded as sent.
-    pub(super) fn completion(
-        &self,
-        model: ModelId,
-        fields: RoutingFields,
-        body: Bytes,
-        needs_request_tokens: bool,
-    ) -> Result<PreparedRequest, ApiError> {
-        let sampling_defaults =
-            resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
-        let value: Value = serde_json::from_slice(&body).map_err(|_| invalid_request())?;
-        let prompts = completion_prompts(&value);
-        let needs_tokens = should_tokenize_request(false, needs_request_tokens);
-        // Text is tokenized per prompt, as `/generate` does, but only for routing.
-        let text_ids = needs_tokens
-            .then(|| self.tokenize_text(&model, &prompts))
-            .flatten();
-        let routed = text_ids.map_or(prompts, |ids| json!({ "input_ids": ids }));
-        let batch = batch_prompt_tokens(&routed);
-        let tokens = (batch.is_none() && has_caller_input_ids(&routed))
-            .then(|| request_tokens_for(&self.tokenizers, &model, &routed))
-            .flatten();
-        let lengths = batch
-            .clone()
-            .unwrap_or_else(|| vec![input_token_count(tokens.as_ref(), &body)]);
-        let samples = sample_count(&fields, &sampling_defaults);
-        let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
-        let output = fields.requested_max_output_tokens();
-        Ok(PreparedRequest {
-            path: COMPLETIONS_PATH,
-            model,
-            streaming: fields.stream.unwrap_or(false),
-            output_tokens: output
-                .map(|output| output.saturating_mul(lengths.len() as u64 * samples)),
-            body,
-            tokens,
-            input_token_count: lengths
-                .iter()
-                .sum::<usize>()
-                .max(1)
-                .saturating_mul(samples as usize),
-            sequence_token_count: sequence_tokens,
-            expected_peak_sequence_tokens: output
-                .map(|output| (sequence_tokens as u64).saturating_add(output)),
-            caller_set_rid: fields.caller_set_rid,
-            fans_out: batch.is_some() || requests_multiple_samples(&fields, &sampling_defaults),
-            media: MediaCounts::default(),
-            input_ids_forwarding: None,
-            forwarding_booked: false,
-            responder: None,
-            merges_input_logprobs: false,
-            cache_namespace: cache_namespace(COMPLETIONS_PATH, &value),
-            parsed_body: Some(value),
-            sampling_defaults,
+            prefill_metadata: PrefillMetadata {
+                routed_experts_start: merges_routed_experts
+                    .then(|| fields.routed_experts_start_len.unwrap_or(0)),
+                layout: if path == CHAT_PATH && fields.return_meta_info {
+                    Layout::OPENAI_META_INFO
+                } else {
+                    Layout::OPENAI
+                },
+                ..PrefillMetadata::default()
+            },
         })
     }
 
@@ -522,9 +433,18 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        let return_logprob = value["return_logprob"] == true;
+        let input_logprobs = value["return_logprob"] == true;
+        let routed_experts_start = (value["return_routed_experts"] == true)
+            .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
+            .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
-        request.merges_input_logprobs = return_logprob && !request.streaming && !request.fans_out;
+        if !request.streaming {
+            request.prefill_metadata = PrefillMetadata {
+                input_logprobs: input_logprobs && !request.fans_out,
+                routed_experts_start,
+                layout: Layout::NATIVE,
+            };
+        }
         Ok(request)
     }
 
@@ -608,7 +528,7 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
         })
     }
 
@@ -682,17 +602,25 @@ impl PreparedRequest {
 }
 
 impl Preprocessor {
-    /// A typed gRPC request, prepared from its fields as `path` prepares its body.
-    /// It has no body: the router's additions travel as fields.
+    /// A single native gRPC prompt; additions travel as typed fields.
     pub(super) fn typed(
         &self,
-        path: &'static str,
         model: ModelId,
         view: &RoutingView,
     ) -> Result<PreparedRequest, ApiError> {
         let tokens = match (view.input_ids, view.text) {
-            ([], Some(text)) => self.tokenizers.encode_prompt(&model.0, text),
-            (ids, _) => Some(ids.iter().map(|&id| id as u32).collect()),
+            (Some(ids), _) => Some(
+                ids.iter()
+                    .map(|&id| u32::try_from(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| {
+                        ApiError::BadRequest(
+                            "input_ids must contain unsigned 32-bit token IDs".into(),
+                        )
+                    })?,
+            ),
+            (None, Some(text)) => self.tokenizers.encode_prompt(&model.0, text),
+            _ => None,
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
@@ -701,14 +629,6 @@ impl Preprocessor {
             rendered_from_chat: false,
         });
         let caller_set_rid = view.rid.is_some();
-        if path != GENERATE_PATH {
-            let request = PreparedRequest::no_output(path, model, Bytes::new(), &[input]);
-            return Ok(PreparedRequest {
-                tokens,
-                caller_set_rid,
-                ..request
-            });
-        }
         let fields = RoutingFields::typed(view);
         let sampling_defaults =
             resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
@@ -719,7 +639,7 @@ impl Preprocessor {
             .and_then(|params| params.max_new_tokens);
         let output = output.and_then(|output| u64::try_from(output).ok());
         Ok(PreparedRequest {
-            path,
+            path: GENERATE_PATH,
             model,
             streaming: view.stream,
             output_tokens: output.map(|output| output.saturating_mul(samples)),
@@ -735,7 +655,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
@@ -754,6 +674,23 @@ impl PreparedRequest {
 
     /// A request of `lengths` prompts that generates nothing. No PD serves it,
     /// so it keeps no parsed body for bootstrap fields.
+    /// A single-prompt, single-sample text generation whose whole output is the
+    /// at most one token a PD prefill samples itself.
+    pub(super) fn wants_at_most_one_token(&self) -> bool {
+        matches!(self.path, CHAT_PATH | COMPLETIONS_PATH | GENERATE_PATH)
+            && !self.fans_out
+            && matches!(self.output_tokens, Some(0 | 1))
+    }
+
+    /// A one-prompt `/generate` with this output budget, for dispatch tests.
+    #[cfg(test)]
+    pub(super) fn test_generate(output_tokens: Option<u64>) -> Self {
+        Self {
+            output_tokens,
+            ..Self::no_output(GENERATE_PATH, ModelId("m".into()), Bytes::new(), &[4])
+        }
+    }
+
     fn no_output(path: &'static str, model: ModelId, body: Bytes, lengths: &[usize]) -> Self {
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         Self {
@@ -775,7 +712,7 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
-            merges_input_logprobs: false,
+            prefill_metadata: PrefillMetadata::default(),
         }
     }
 
@@ -787,7 +724,7 @@ impl PreparedRequest {
 
     pub(super) fn engine_rid(&self) -> Option<String> {
         // Caller IDs are unsafe for prefix aborts; fan-out regenerates IDs.
-        // PD shares the minted ID, but only decode arms abort-on-drop.
+        // PD shares the minted ID; prefill and decode both arm abort-on-drop.
         if self.caller_set_rid || self.fans_out {
             return None;
         }
@@ -931,6 +868,12 @@ pub(super) struct RoutingFields {
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
+    return_routed_experts: bool,
+    routed_experts_start_len: Option<i64>,
+    /// The engine may still coerce a value serde cannot read as an integer.
+    routed_experts_start_unusable: bool,
+    /// Chat only: the engine moves the tensor into `choices[].meta_info`.
+    return_meta_info: bool,
 }
 
 impl RoutingFields {
@@ -1084,6 +1027,9 @@ enum RequestKey {
     Rid,
     Prompt,
     Messages,
+    ReturnRoutedExperts,
+    RoutedExpertsStartLen,
+    ReturnMetaInfo,
     Other,
 }
 
@@ -1106,6 +1052,9 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "rid" => RequestKey::Rid,
                     "prompt" => RequestKey::Prompt,
                     "messages" => RequestKey::Messages,
+                    "return_routed_experts" => RequestKey::ReturnRoutedExperts,
+                    "routed_experts_start_len" => RequestKey::RoutedExpertsStartLen,
+                    "return_meta_info" => RequestKey::ReturnMetaInfo,
                     other => match SamplingField::from_wire_name(other) {
                         Some(field) => RequestKey::Sampling(field),
                         None => RequestKey::Other,
@@ -1174,6 +1123,17 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
                 }
+                RequestKey::ReturnRoutedExperts => {
+                    fields.return_routed_experts = map.next_value::<Value>()? == true;
+                }
+                RequestKey::RoutedExpertsStartLen => {
+                    let start = routed_experts_start_len(&map.next_value()?);
+                    fields.routed_experts_start_unusable = start.is_none();
+                    fields.routed_experts_start_len = start;
+                }
+                RequestKey::ReturnMetaInfo => {
+                    fields.return_meta_info = map.next_value::<Value>()? == true;
+                }
                 RequestKey::Other => {
                     // Validate unrelated JSON without retaining its contents.
                     map.next_value::<IgnoredAny>()?;
@@ -1220,6 +1180,15 @@ fn should_tokenize_request(can_forward_input_ids: bool, needs_request_tokens: bo
     can_forward_input_ids || needs_request_tokens
 }
 
+/// Null is 0, as on the engine. A value serde cannot read as an integer is
+/// None: the engine may still coerce it, so decode's response goes back as is.
+fn routed_experts_start_len(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        value => value.as_i64(),
+    }
+}
+
 // Use the effective n, including injected defaults; unreadable values opt out.
 fn requests_multiple_samples(
     fields: &RoutingFields,
@@ -1249,17 +1218,6 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
     n.filter(|n| *n >= 1.0).map_or(1, |n| n as u64)
 }
 
-/// A completions `prompt` in `/generate`'s shape: text or token ids, one or a batch.
-fn completion_prompts(value: &Value) -> Value {
-    let prompt = &value["prompt"];
-    let first = prompt.as_array().and_then(|items| items.first());
-    if first.is_some_and(|first| first.is_number() || first.is_array()) {
-        json!({ "input_ids": prompt })
-    } else {
-        json!({ "text": prompt })
-    }
-}
-
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
@@ -1281,12 +1239,6 @@ pub(super) fn generate_room_id() -> u64 {
 pub(super) fn generate_room_id_for_rank(rank: u32, dp_ranks: u32) -> u64 {
     let dp_ranks = u64::from(dp_ranks);
     (generate_room_id() >> 1) / dp_ranks * dp_ranks + u64::from(rank)
-}
-
-pub(super) struct BootstrapFields {
-    pub(super) host: String,
-    pub(super) port: Option<u16>,
-    pub(super) room: u64,
 }
 
 /// Append JSON-encoded `fields` before the closing brace, so they win over
@@ -1378,7 +1330,8 @@ fn build_outgoing_body(
 /// Preserve caller-provided IDs. Exclude requests that may render differently
 /// with dynamo-render:
 /// - Non-leading system turns or consecutive users, which strict templates rewrite.
-/// - Historical `reasoning_content`, which may be injected into message content.
+/// - Historical `reasoning_content` or its `reasoning` alias, which may be
+///   injected into message content.
 /// - Tools and tool-call history, which the engine merges and normalizes
 ///   before rendering.
 /// - Non-string or missing content, which the engine flattens or blanks.
@@ -1424,7 +1377,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Only chats with forwarding enabled that pass the forwarding guard are
 /// eligible; an eligible chat without chat-rendered tokens is a failed offload.
 /// Multimodal chats are reported apart from other guard exclusions;
-/// `AllText` models skip the guard.
+/// `AllText` models skip the guard except for reasoning the engine folds
+/// into `reasoning_content`.
 fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
@@ -1439,7 +1393,9 @@ fn input_ids_forwarding(
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
             && match scope {
-                ForwardingScope::AllText => !has_caller_input_ids(v),
+                ForwardingScope::AllText => {
+                    !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
+                }
                 _ => can_forward_chat_tokens(v),
             }
     });
@@ -1499,9 +1455,27 @@ fn request_has_reasoning_content(value: &Value) -> bool {
         .and_then(|messages| messages.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message
-                    .get("reasoning_content")
-                    .is_some_and(|v| !v.is_null())
+                ["reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| message.get(key).is_some_and(|v| !v.is_null()))
+            })
+        })
+}
+
+/// Prior-turn reasoning the engine folds into `reasoning_content` and no
+/// renderer does: the assistant `reasoning` alias and thinking content parts.
+fn request_has_reasoning_alias_or_thinking_parts(value: &Value) -> bool {
+    let thinking_part =
+        |part: &Value| matches!(part["type"].as_str(), Some("thinking" | "reasoning"));
+    value
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                has_reasoning_alias(message)
+                    || message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(thinking_part))
             })
         })
 }
@@ -2032,39 +2006,25 @@ mod tests {
         (r, input)
     }
 
+    /// Only a whole output of at most one token may skip decode: a second
+    /// token, a second sample or prompt, an unknown budget, or a route that
+    /// generates nothing must keep the PD path.
     #[test]
-    fn completions_count_prompts_as_generate_does() {
-        let ctx = tokenizer_ctx();
-        let ids: Vec<u32> = (0..100).collect();
-        // (prompt, fans out, (input total, longest prompt))
-        for (prompt, fans_out, counts) in [
-            (json!(ids), false, (100, 100)),
-            (json!([[1, 2, 3], [4]]), true, (4, 3)),
-            (json!(["abcdefgh", "abcd"]), true, (3, 2)),
-        ] {
-            let body = json!({"model": "stub-model", "prompt": prompt, "max_tokens": 2});
-            let body = Bytes::from(body.to_string());
-            let fields = parse_routing_fields(&body).unwrap();
-            let model = ModelId("stub-model".into());
-            let r = ctx.completion(model, fields, body, false).unwrap();
-            let got = (r.input_token_count, r.sequence_token_count);
-            assert_eq!((r.fans_out, got), (fans_out, counts), "{prompt}");
-        }
-        // With routing on tokens, text is counted by the tokenizer, batched or not.
-        let text = "hi ".repeat(40);
-        let n = ctx
-            .tokenizers
-            .encode_prompt("stub-model", &text)
-            .unwrap()
-            .len();
-        for prompt in [json!(text), json!([text])] {
-            let body = json!({"model": "stub-model", "prompt": prompt});
-            let body = Bytes::from(body.to_string());
-            let fields = parse_routing_fields(&body).unwrap();
-            let model = ModelId("stub-model".into());
-            let r = ctx.completion(model, fields, body, true).unwrap();
-            assert_eq!(r.sequence_token_count, n, "{prompt}");
-        }
+    fn at_most_one_token_needs_one_prompt_one_sample_and_a_known_budget() {
+        let generate = |params: Value, text: Value| {
+            prepare_generate(json!({"text": text, "sampling_params": params}))
+                .wants_at_most_one_token()
+        };
+        assert!(generate(json!({"max_new_tokens": 1}), json!("hi")));
+        assert!(generate(json!({"max_new_tokens": 0}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 2}), json!("hi")));
+        assert!(!generate(json!({}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1, "n": 2}), json!("hi")));
+        assert!(!generate(json!({"max_new_tokens": 1}), json!(["a", "b"])));
+
+        let (embeddings, _) = prepare_embeddings(&tokenizer_ctx(), json!("hi"));
+        assert_eq!(embeddings.output_tokens, Some(0));
+        assert!(!embeddings.wants_at_most_one_token());
     }
 
     #[test]
@@ -2072,9 +2032,9 @@ mod tests {
         let mut ctx = crate::server::app_context::AppContext::stub().preprocessor;
         ctx.sampling_overrides = overrides_of(ConflictPolicy::Allow, r#"{"n": 4}"#);
         let view = RoutingView {
-            input_ids: &[1, 2, 3],
+            input_ids: Some(&[1, 2, 3]),
             text: None,
-            sampling_params: Some(&sglang_runtime_v1_types::SamplingParams {
+            sampling_params: Some(&sglang_api_types::api::v1::SamplingParams {
                 max_new_tokens: Some(10),
                 ..Default::default()
             }),
@@ -2083,7 +2043,7 @@ mod tests {
             media: MediaCounts::default(),
         };
         let model = ModelId("stub-model".into());
-        let r = ctx.typed(GENERATE_PATH, model, &view).unwrap();
+        let r = ctx.typed(model, &view).unwrap();
         assert_eq!((r.input_token_count, r.output_tokens), (12, Some(40)));
         assert!(r.fans_out);
     }
@@ -2413,6 +2373,8 @@ mod tests {
             .unwrap()
             .remove("reasoning_content");
         assert!(can_forward_chat_tokens(&value));
+        value["messages"][1]["reasoning"] = "prior reasoning".into();
+        assert!(!can_forward_chat_tokens(&value));
     }
 
     #[test]
@@ -2496,6 +2458,14 @@ mod tests {
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
+        let reasoning_content =
+            history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
+        let reasoning_alias = history(json!({"role":"assistant","content":"a","reasoning":"r"}));
+        let thinking_part = history(json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"r"},
+            {"type":"text","text":"a"}
+        ]}));
         let (never, guarded, all) = (
             ForwardingScope::Never,
             ForwardingScope::Guarded,
@@ -2516,6 +2486,9 @@ mod tests {
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&reasoning_content), Some(true), Forwarded),
+            (all, Some(&reasoning_alias), Some(true), Ineligible),
+            (all, Some(&thinking_part), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],

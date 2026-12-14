@@ -91,6 +91,12 @@ class CustomSpecAlgo:
     def is_dflash_family(self) -> bool:
         return False
 
+    def is_dfly(self) -> bool:
+        return False
+
+    def uses_block_verify(self) -> bool:
+        return False
+
     def is_standalone(self) -> bool:
         return False
 
@@ -104,12 +110,14 @@ class CustomSpecAlgo:
         # Whether target EXTEND has no later speculative shared-buffer reader.
         return False
 
+    def supports_decode_radix_cache(self) -> bool:
+        # Opt in once the draft's KV is known to stay inside the target pool.
+        return False
+
     def supports_ragged_verify(self) -> bool:
         return False
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
+    def supports_sampling_barrier(self) -> bool:
         return False
 
     def has_draft_kv(self) -> bool:
@@ -118,6 +126,39 @@ class CustomSpecAlgo:
 
     def carries_draft_hidden_states(self) -> bool:
         return False
+
+    def has_draft_model(self) -> bool:
+        """Whether this algorithm's worker builds a draft model runner.
+
+        Default: a draft model path is set, or a trait says the worker builds a
+        draft (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash, DSpark, which
+        may use the target's checkpoint). Override when that is wrong.
+        """
+        from sglang.srt.runtime_context import get_spec as get_spec_config
+
+        return get_spec_config().speculative_draft_model_path is not None or (
+            self.is_eagle()
+            or self.is_eagle3()
+            or self.is_frozen_kv_mtp()
+            or self.is_standalone()
+            or self.is_dflash()
+            or self.is_dspark()
+            or self.is_dflash_family()
+        )
+
+    def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
+        """(own runner, own all-to-all): whether this algorithm's worker builds
+        its draft with the draft's own MoE runner and all-to-all backend.
+
+        The draft's MoE choices and shared-expert layout are resolved from this
+        answer, and a draft built in ``draft_model_scope()`` (or its runner's
+        model scope) builds with them. Default: the EAGLE-family rule applied to
+        this class's ``is_*()`` answers; override for a worker that builds
+        otherwise.
+        """
+        from sglang.srt.speculative.spec_info import eagle_family_draft_moe_backends
+
+        return eagle_family_draft_moe_backends(self)
 
     def need_topk(self) -> bool:
         return False
