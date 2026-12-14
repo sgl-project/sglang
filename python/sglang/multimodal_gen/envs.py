@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     # model loading
     SGLANG_USE_RUNAI_MODEL_STREAMER: bool = True
     SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY: bool = True
+    SGLANG_DIFFUSION_PARALLEL_SAFETENSORS: bool = False
     SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW: bool = False
     SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES: int | None = None
     SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND: str | None = None
@@ -574,6 +575,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank plus an all-gather; 0 has every rank copy the whole checkpoint
     "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY": _lazy_bool(
         "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY", "true"
+    ),
+    "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS": _lazy_bool(
+        "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS"
     ),
     "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW": _lazy_bool(
         "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW"
