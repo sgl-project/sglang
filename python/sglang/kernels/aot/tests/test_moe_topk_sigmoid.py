@@ -125,9 +125,6 @@ def test_topk_sigmoid_renormalize(num_tokens, num_experts, topk):
         (num_tokens, topk), dtype=torch.float32, device="cuda"
     )
     topk_indices_ref = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
-    token_expert_indices_ref = torch.empty(
-        (num_tokens, topk), dtype=torch.int32, device="cuda"
-    )
 
     topk_sigmoid(
         topk_weights_ref,
