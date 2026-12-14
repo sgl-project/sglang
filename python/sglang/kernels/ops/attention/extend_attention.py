@@ -1389,10 +1389,11 @@ def _fwd_kernel_unified(
     # XAI temperature handling
     if xai_temperature_len > 0:
         offs_qidx = cur_seq_prefix_len + cur_block_m * BLOCK_M + offs_m
+        xai_temperature_scale = 1.0 / tl.log2(float(xai_temperature_len))
         xai_temperature_reg = tl.where(
-            offs_qidx < xai_temperature_len,
+            offs_qidx > xai_temperature_len,
+            tl.log2(offs_qidx.to(tl.float32)) * xai_temperature_scale,
             1.0,
-            xai_temperature_len / (offs_qidx + 1.0),
         )
 
     # Load Q
@@ -1625,11 +1626,12 @@ def _fwd_kernel_unified(
         cur_sink = tl.load(sink_ptr + cur_head)
         deno += tl.exp(cur_sink - e_max)
 
+    no_kv = deno == 0.0
     if STORE_LSE:
         offs_lse = (
             cur_seq_q_start_idx + cur_block_m * BLOCK_M + offs_m
         ) * stride_lse_bs + cur_head * stride_lse_h
-        lse = tl.where(deno == 0.0, float("-inf"), tl.log(deno) + e_max)
+        lse = tl.where(no_kv, float("-inf"), tl.log(deno) + e_max)
         tl.store(LSE + offs_lse, lse, mask=mask_m)
 
     # Store output
@@ -1638,9 +1640,10 @@ def _fwd_kernel_unified(
         + cur_head * stride_oh
         + offs_dv[None, :]
     )
+    deno_safe = tl.where(no_kv, 1.0, deno)
     tl.store(
         O + offs_o,
-        acc / deno[:, None] * v_scale,
+        acc / deno_safe[:, None] * v_scale,
         mask=mask_m[:, None] & mask_dv[None, :],
     )
 
