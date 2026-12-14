@@ -138,7 +138,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -438,7 +439,7 @@ def chunk_gated_delta_rule_fwd_h(
         kernel, launch_kwargs = chunk_gated_delta_rule_fwd_kernel_h_blockdim64, {}
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (N * H, triton.cdiv(V, meta["BV"]))
 
     kernel[grid](
         k=k,

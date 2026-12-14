@@ -1201,10 +1201,10 @@ export const agentx = {
          "--dsa-decode-backend": ["prims_ts"],
          "--dsa-prefill-backend": ["prims_ts"],
          "--enable-dp-lm-head": [],
-         "--enable-shared-experts-attn-tp": [],
          "--expert-parallel-size": ["32"],
          "--max-running-requests": ["512"],
          "--moe-a2a-backend": ["megamoe"],
+         "--shared-experts-tp-size": ["8"],
          "--speculative-num-draft-tokens": ["8"],
          "--stream-interval": ["20"],
          "--tensor-parallel-size": ["32"],
@@ -1563,7 +1563,7 @@ export const agentx = {
          "--max-running-requests": ["1120"],
          "--speculative-num-draft-tokens": ["6"],
          "--tensor-parallel-size": ["28"],
-         "--enable-shared-experts-attn-tp": null
+         "--shared-experts-tp-size": null
         },
         "env": {
          "SGLANG_K3_SHARED_TP_OFFCRIT": null
