@@ -1,13 +1,4 @@
 name: Run CI Reply
-# Writes the results of runs that /run-ci, /run-extra-ci or /run-full-ci
-# re-ran, or found in flight, into the commands' reply comments, so a reply
-# does not stay at the hourglass (scripts/ci/utils/update_run_ci_reply.py).
-#
-# workflow_run runs this file from the default branch with a write token, fork
-# PRs included; it checks out only scripts/ci and never runs PR code.
-# The list holds the workflows of the label-gated tiers in
-# scripts/ci/opt_in_ci_tiers.json; scripts/lint/check_opt_in_ci_tiers.py keeps
-# it in sync.
 
 on:
   workflow_run:
@@ -23,19 +14,14 @@ on:
       - "PR Test (Arm64)"
       - "PR Test (MLX)"
     types: [completed]
-  # The slash-command handler dispatches this after posting a reply, for runs
-  # that completed before the reply existed.
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      pr:
-        description: PR number whose replies to fill in
+      head_sha:
         required: true
-      head_repo:
-        description: The PR's head repository (owner/name), for the concurrency group
+        type: string
+      reply_id:
         required: true
-      head_branch:
-        description: The PR's head branch, for the concurrency group
-        required: true
+        type: string
 
 permissions:
   actions: read
@@ -45,22 +31,22 @@ permissions:
 
 jobs:
   write-back:
-    # The handler's re-runs are attempt 2 or later; a first attempt has no reply waiting.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.run_attempt > 1
-    # One writer at a time per PR branch, so two writers never overwrite each
-    # other's edit of a reply. GitHub drops all but the newest pending writer;
-    # that one finishes every completed line, the dropped writers' included.
+    if: inputs.reply_id || github.event.workflow_run.run_attempt > 1
+    # All lines in a reply are for one commit. Serialize edits and keep
+    # every completion, even when several tiers finish together.
     concurrency:
-      group: run-ci-reply-${{ github.event.workflow_run.head_repository.full_name || inputs.head_repo }}-${{ github.event.workflow_run.head_branch || inputs.head_branch }}
-      cancel-in-progress: false
+      group: run-ci-reply-${{ inputs.head_sha || github.event.workflow_run.head_sha }}
+      queue: max
     runs-on: ubuntu-latest
     steps:
+      # Both workflow_run and the issue_comment caller use the default branch.
       - uses: actions/checkout@v4
         with:
           sparse-checkout: scripts/ci
           persist-credentials: false
-
+      - run: pip install PyGithub
       - name: Write the result into the reply
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/utils/update_run_ci_reply.py --repo "${{ github.repository }}"
+          REPLY_ID: ${{ inputs.reply_id }}
+        run: python3 scripts/ci/utils/update_run_ci_reply.py

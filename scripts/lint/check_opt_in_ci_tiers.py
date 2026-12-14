@@ -79,27 +79,6 @@ def refires_on_labeled(workflow: dict) -> bool:
     return False
 
 
-def reply_workflow_errors(tiers: dict, workflows: dict) -> list[str]:
-    """Label-gated tier workflows that run-ci-reply.yml does or does not follow."""
-    expected = {
-        workflows[path].get("name")
-        for tier in tiers.values()
-        if tier["label"] is not None
-        for path in tier["workflows"]
-        if path in workflows
-    }
-    triggers = workflows[REPLY_WORKFLOW].get("on", workflows[REPLY_WORKFLOW].get(True))
-    followed = set((triggers.get("workflow_run") or {}).get("workflows") or [])
-    return [
-        f"{REPLY_WORKFLOW}: workflow_run does not list `{name}`, so its "
-        "/run-extra-ci reply never gets the result"
-        for name in sorted(expected - followed)
-    ] + [
-        f"{REPLY_WORKFLOW}: workflow_run lists `{name}`, which is no label-gated tier's workflow"
-        for name in sorted(followed - expected)
-    ]
-
-
 def main() -> int:
     with open(TIERS_FILE, encoding="utf-8") as f:
         tiers = json.load(f)
@@ -110,6 +89,7 @@ def main() -> int:
             workflows[path] = yaml.safe_load(f) or {}
 
     errors = []
+    expected_replies = set()
     for name, tier in tiers.items():
         label = tier["label"]
         listed = tier["workflows"]
@@ -133,6 +113,7 @@ def main() -> int:
                         "but the selection has label: null"
                     )
                 continue
+            expected_replies.add(workflows[path]["name"])
             if label not in gate_labels(workflows[path]):
                 errors.append(
                     f"tier `{name}`: {path} does not call pr-gate.yml "
@@ -162,7 +143,13 @@ def main() -> int:
             "handler and pr-states.yml look for"
         )
 
-    errors += reply_workflow_errors(tiers, workflows)
+    reply = workflows.get(REPLY_WORKFLOW, {})
+    triggers = reply.get("on", reply.get(True, {}))
+    followed = set(triggers.get("workflow_run", {}).get("workflows", []))
+    for name in sorted(expected_replies - followed):
+        errors.append(f"{REPLY_WORKFLOW}: missing opt-in workflow `{name}`")
+    for name in sorted(followed - expected_replies):
+        errors.append(f"{REPLY_WORKFLOW}: unexpected workflow `{name}`")
 
     for path, workflow in workflows.items():
         for job in jobs_ignoring_opt_in(workflow):

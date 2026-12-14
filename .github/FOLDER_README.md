@@ -30,10 +30,9 @@ without `run-ci`, or on a draft PR, the gate passes with `opted-in=false` and
 the caller's test jobs skip. `pr-test-finish` then fails, so a PR cannot merge
 without running Base CI.
 
-The reply to a hardware command shows a waiting mark on each opt-in tier run it
-re-ran or found in flight. When that run finishes, `run-ci-reply.yml` writes
-its result into the reply. The workflow follows every opt-in tier workflow by
-name, and the lint above checks that its list covers them.
+For opt-in tiers, `run-ci-reply.yml` replaces ⏳ in each command reply with
+the result of that specific run attempt. It checks once after posting and
+again when the run finishes. The lint above keeps its workflow list in sync.
 
 The workflows in `run_ci_approval.APPROVAL_WORKFLOWS` (`pr-test.yml`, `pr-test-extra.yml`,
 `pr-test-sgl-router.yml`, `pr-test-mlu.yml`, `pr-test-xpu.yml`, `pr-test-xeon.yml`) call the gate with `approval-mode: commit`:
