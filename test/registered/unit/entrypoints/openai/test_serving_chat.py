@@ -4330,7 +4330,10 @@ class ServingChatTestCase(CustomTestCase):
     def test_streaming_abort_of_a_queued_token_id_request(self):
         """--skip-tokenizer-init: a request aborted before the client read any
         chunk ends with the abort chunk alone, which must still carry "text"
-        (the empty string) for the stream to read it."""
+        (the empty string) for the stream to read it.
+
+        This only guards the abort chunk's text key. Chat needs a tokenizer,
+        so it does not show that chat works under --skip-tokenizer-init."""
         req = ChatCompletionRequest(
             model="x",
             messages=[{"role": "user", "content": "Hi?"}],

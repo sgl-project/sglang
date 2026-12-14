@@ -998,7 +998,7 @@ class TestAbortOutputPayload(CustomTestCase):
 
     def test_abort_output_matches_the_streaming_mode(self):
         """Cumulative and non-stream aborts carry the whole generation; an
-        incremental abort carries no ids and no text, as every row was already
+        incremental abort carries no ids and empty text, as every row was already
         queued with its text and ids.
         """
         cases = [
