@@ -84,10 +84,8 @@ def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     `weight_scale_inv` and must use [128, 128] blocks; other quant methods keep it
     as `weight_scale`. Per-channel ([N, 1]) and MXFP8 ([1, 32] blocks) scales are
     rejected."""
-    if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
-        return False
-    weight = proj.weight
-    if weight.dim() != 2:
+    weight = getattr(proj, "weight", None)
+    if weight is None or weight.dtype != torch.float8_e4m3fn or weight.dim() != 2:
         return False
     weight_scale = getattr(proj, "weight_scale_inv", None)
     if weight_scale is not None:
