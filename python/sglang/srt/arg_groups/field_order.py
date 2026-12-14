@@ -608,6 +608,8 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "shared_experts_dwdp_size",
+    "max_running_requests_cap",
     "elastic_ep_live_scale",
 )
 # fmt: on
