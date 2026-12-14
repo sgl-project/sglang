@@ -430,3 +430,118 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+@pytest.mark.parametrize("reuse_source", [False, True])
+def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch, reuse_source):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
+
+    class TinyBackbone(mini.ViduS3DenseBackbone):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.device = torch.device("cuda")
+            self.dtype = torch.float32
+            self.timesteps = (0.0, 0.5, 1.0)
+            self.reuse_editing_source_kv = reuse_source
+
+        def editing_step(
+            self, video, source, step, pos, cache, *, step_kv, conditions, **kwargs
+        ):
+            # The second step must see the first step's input, even though
+            # the Euler update has already changed video.
+            assert (source is None) == (reuse_source and step == 1)
+            if not step_kv:
+                step_kv.append(mini.StepKV(video + conditions[0], source, 0, 1))
+            kv = step_kv[0]
+            return kv.key, [mini.KV(kv.key, kv.value)]
+
+    monkeypatch.setattr(mini, "graphs_enabled", lambda device: True)
+    model = TinyBackbone()
+    calls, saved = [], []
+    # First call runs eager, second captures, third replays with fresh inputs.
+    for i in (1, 2, 3):
+        video = torch.tensor([float(i)], device=model.device)
+        model.static_conditions = (video * 2,)
+        result, history = model.editing_denoise(
+            video,
+            video,
+            None,
+            (),
+            cache_sink=False,
+            on_step=lambda i=i: calls.append(i),
+        )
+        torch.testing.assert_close(result, -2 * video)
+        saved.append(history[0].key)
+
+    assert calls == [1, 2, 3]
+    assert any(r.entries for r in model._vidu_s3_graph_runners.values())
+    assert torch.cat(saved).tolist() == [3.0, 6.0, 9.0]
+
+    def cancel():
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        model.editing_denoise(video, video, None, (), cache_sink=False, on_step=cancel)
+    retry, _ = model.editing_denoise(video, video, None, (), cache_sink=False)
+    torch.testing.assert_close(retry, -2 * video)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+@pytest.mark.parametrize("sinks,window", [(1, 0), (2, 1), (2, 3)])
+def test_editing_graph_packs_history_and_refreshes_fixed_kv(sinks, window):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import (
+        KV,
+        EditingConditions,
+        EditingGraphRunner,
+        EditingPositions,
+    )
+
+    def kv(i):
+        key = torch.tensor([i], device="cuda")
+        return KV(key, -key)
+
+    def chunk(i):
+        return [kv(i), kv(i + 100)]
+
+    # Read K and V independently so packing multiple chunks into one per
+    # layer must preserve chronological order in both buffers.
+    def forward(cache, conditions, pos):
+        return [
+            torch.cat(
+                [part[i].key for part in cache]
+                + [part[i].value for part in cache]
+                + list(cond.reference)
+                + list(cond.caption)
+            )
+            for i, cond in enumerate(conditions)
+        ]
+
+    runner = EditingGraphRunner(forward, torch.device("cuda"))
+    pos = EditingPositions(None, None, None, sinks)
+    prefix = tuple(chunk(i) for i in range(sinks))
+    conditions = (EditingConditions(kv(40), kv(41)), EditingConditions(kv(50), kv(51)))
+
+    def check(offset):
+        cache = prefix + tuple(chunk(offset + i) for i in range(window))
+        actual = runner(cache=cache, conditions=conditions, pos=pos)
+        torch.testing.assert_close(
+            actual, forward(cache, conditions, pos), rtol=0, atol=0
+        )
+
+    check(10)
+    check(11)
+    (entry,) = runner.entries.values()
+    assert len(entry.static_kwargs["cache"]) == sinks + int(window > 0)
+    # Replaying with the same fixed inputs must not even copy them onto themselves.
+    caption = entry.static_kwargs["conditions"][-1].caption.key
+    version = caption._version
+    check(12)
+    assert caption._version == version
+    # Same signature, but only the last caption or sink changed.
+    conditions = (conditions[0], conditions[1]._replace(caption=kv(52)))
+    check(13)
+    prefix = (*prefix[:-1], chunk(70))
+    check(14)
+    runner.reset()
+    check(15)

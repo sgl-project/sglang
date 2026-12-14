@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +36,7 @@ from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
     rms_norm_scale_bitexact,
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import _flatten_kwargs
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
     load_weights,
@@ -52,12 +54,17 @@ from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 
 from .layers import (
     AdaLN,
     CaptionEmbedding,
     GatedMLP,
     Int8Linear,
+    RollingWindowGraphRunner,
     TimestepEmbedding,
     ViduS3AvatarBackboneRequest,
     ViduS3BackboneBlock,
@@ -130,10 +137,63 @@ def fused_ops(module: nn.Module, *tensors: Tensor | None) -> bool:
     )
 
 
-def concat_kv(blocks: list[KV]) -> KV:
+def concat_kv(blocks: Sequence[KV], *, out: KV | None = None) -> KV:
     return KV(
-        torch.cat([kv.key for kv in blocks]), torch.cat([kv.value for kv in blocks])
+        torch.cat([kv.key for kv in blocks], out=out.key if out else None),
+        torch.cat([kv.value for kv in blocks], out=out.value if out else None),
     )
+
+
+class EditingGraphRunner(RollingWindowGraphRunner):
+    """Keep the live cache signature but capture one contiguous window per layer."""
+
+    _fixed_inputs: tuple[weakref.ReferenceType, ...] = ()
+
+    @staticmethod
+    def _split_cache(kwargs):
+        cache = kwargs["cache"]
+        n = kwargs["pos"].sink_chunks if cache else 0
+        return cache[:n], tuple(zip(*cache[n:], strict=True))
+
+    def _make_static_kwargs(self, kwargs):
+        sink, layers = self._split_cache(kwargs)
+        static = super()._make_static_kwargs(dict(kwargs, cache=sink))
+        if layers:
+            packed = [concat_kv(layer) for layer in layers]
+            static["cache"] += (packed,)
+        return static
+
+    def replay(self, entry, kwargs):
+        if not kwargs["cache"]:
+            return super().replay(entry, kwargs)
+
+        sink, layers = self._split_cache(kwargs)
+        static = entry.static_kwargs
+        if layers:
+            # Preserve chronological order before applying the window's RoPE.
+            for layer, dest in zip(layers, static["cache"][-1], strict=True):
+                concat_kv(layer, out=dest)
+
+        # Sink and prefill tensors are immutable. Match every tensor by identity
+        # without keeping a completed request alive.
+        fixed = _flatten_kwargs({"cache": sink, "conditions": kwargs["conditions"]})
+        previous = self._fixed_inputs
+        if (
+            previous
+            and previous[0]() is entry
+            and all(ref() is t for ref, t in zip(previous[1:], fixed, strict=True))
+        ):
+            return super().replay(
+                entry,
+                dict(kwargs, cache=static["cache"], conditions=static["conditions"]),
+            )
+
+        # Invalidate before copying so a cancelled replay cannot leave a stale hit.
+        self._fixed_inputs = ()
+        live = dict(kwargs, cache=sink + static["cache"][len(sink) :])
+        result = super().replay(entry, live)
+        self._fixed_inputs = (weakref.ref(entry), *(weakref.ref(t) for t in fixed))
+        return result
 
 
 def rotated_history(history: list[KV], phases: RotaryPhases) -> KV:
@@ -142,7 +202,7 @@ def rotated_history(history: list[KV], phases: RotaryPhases) -> KV:
     RoPE is per token, so one rotation over the concatenated chunks gives the
     same values as one per chunk.
     """
-    history = concat_kv(history)
+    history = history[0] if len(history) == 1 else concat_kv(history)
     return KV(apply_rotary(history.key, phases), history.value)
 
 
@@ -468,11 +528,10 @@ class DenseAttention(nn.Module):
         pos: EditingPositions,
         *,
         cache_sink: bool,
-        source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
     ):
-        """Returns (target out, source out, current video KV, source KV, step KV).
+        """Returns (target out, source out, current video KV, step KV).
 
         Pass the returned ``step_kv`` back on the window's later steps: only the
         target rows (and the source rows when the source is recomputed) change.
@@ -484,7 +543,7 @@ class DenseAttention(nn.Module):
         )
         fused = fused_ops(self, xqkv)
 
-        if source_kv is None:
+        if source is not None:
             nqkv = sequence_to_heads(
                 self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group
             )
@@ -504,12 +563,16 @@ class DenseAttention(nn.Module):
             # R1 uses a full-head segment rotation in the activation dtype.
             nq = apply_rotary(nq, pos.source_segment, low_precision=True)
             nk = apply_rotary(nk, pos.source_segment, low_precision=True)
-            source_kv = KV(nk, nv)
+            if step_kv is not None:
+                step_kv.key[step_kv.end :].copy_(nk)
+                step_kv.value[step_kv.end :].copy_(nv)
             source_out = self.attn(nq[None], nk[None], nv[None])[0]
             source_out = self.x_proj(
                 heads_to_sequence(source_out, counts, self.cp_group).flatten(1)
             )
         else:
+            # Later steps can read the source rows already stored after the target.
+            assert step_kv is not None
             source_out = None
 
         def build(current: KV) -> StepKV:
@@ -520,16 +583,13 @@ class DenseAttention(nn.Module):
                 + [conditions.reference, conditions.caption]
             )
             start = sum(kv.key.shape[0] for kv in blocks)
-            key, value = concat_kv(blocks + [current, source_kv])
+            key, value = concat_kv(blocks + [current, KV(nk, nv)])
             return StepKV(key, value, start, start + current.key.shape[0])
 
         if fused:
             if step_kv is None:
                 empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
                 step_kv = build(KV(empty, empty))
-            elif source_out is not None:
-                step_kv.key[step_kv.end :].copy_(source_kv.key)
-                step_kv.value[step_kv.end :].copy_(source_kv.value)
             raw = return_kv and not cache_sink
             xq, raw_k = self._fused_qkv(xqkv, pos.video, step_kv, raw_k=raw)
             rows = slice(step_kv.start, step_kv.end)
@@ -550,16 +610,13 @@ class DenseAttention(nn.Module):
             else:
                 step_kv.key[step_kv.start : step_kv.end].copy_(xk)
                 step_kv.value[step_kv.start : step_kv.end].copy_(xv)
-                if source_out is not None:
-                    step_kv.key[step_kv.end :].copy_(source_kv.key)
-                    step_kv.value[step_kv.end :].copy_(source_kv.value)
             # Sink positions stay fixed; rolling keys are re-rotated after eviction.
             current_video = KV(xk, xv) if cache_sink else raw_video
         out = self.attn(xq[None], step_kv.key[None], step_kv.value[None])[0]
         target_out = self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
         )
-        return target_out, source_out, current_video, source_kv, step_kv
+        return target_out, source_out, current_video, step_kv
 
 
 class DenseBlock(ViduS3BackboneBlock):
@@ -738,20 +795,18 @@ class DenseBlock(ViduS3BackboneBlock):
         pos,
         *,
         cache_sink: bool,
-        source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
-        vx, nx, video_kv, source_kv, step_kv = self.self_attention.forward_editing(
+        vx, nx, video_kv, step_kv = self.self_attention.forward_editing(
             self._scaled(target, xs),
             self._scaled(source, ns) if source is not None else None,
             conditions,
             history,
             pos,
             cache_sink=cache_sink,
-            source_kv=source_kv,
             step_kv=step_kv,
             return_kv=return_kv,
         )
@@ -765,7 +820,7 @@ class DenseBlock(ViduS3BackboneBlock):
             ).split((len(target), len(source)))
             source = self._scaled(source_out, nmg, source)
         target = self._scaled(target_out, xmg, target)
-        return target, source, video_kv, source_kv, step_kv
+        return target, source, video_kv, step_kv
 
 
 class FinalLayer(nn.Module):
@@ -1368,39 +1423,28 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         *,
         cache_sink,
         write,
-        source_cache,
-        step_kv: list[StepKV] | None = None,
+        conditions,
+        step_kv: list[StepKV],
     ):
         video = self.patch_embed(split_sequence(video, self.cp_group))
         reuse_step_kv = bool(step_kv)
-        reuse_source = bool(source_cache)
-        source = (
-            None
-            if reuse_source
-            else self.patch_embed(split_sequence(source, self.cp_group))
-        )
+        if source is not None:
+            source = self.patch_embed(split_sequence(source, self.cp_group))
         saved = []
         for i, block in enumerate(self.vidu_blocks):
-            conditions, history = (
-                self.static_conditions[i],
-                [part[i] for part in cache],
-            )
-            video, source, video_kv, source_kv, layer_kv = block(
+            video, source, video_kv, layer_kv = block(
                 block.forward_editing,
                 video,
                 source,
                 step,
-                conditions,
-                history,
+                conditions[i],
+                [part[i] for part in cache],
                 pos,
                 cache_sink=cache_sink,
-                source_kv=source_cache[i] if reuse_source else None,
                 step_kv=step_kv[i] if reuse_step_kv else None,
                 return_kv=write,
             )
-            if source_cache is not None and not reuse_source:
-                source_cache.append(source_kv)
-            if step_kv is not None and not reuse_step_kv:
+            if not reuse_step_kv:
                 step_kv.append(layer_kv)
             if write:
                 saved.append(video_kv)
@@ -1409,80 +1453,52 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         return self.final_layer(video, step).float(), saved
 
-    def _editing_step_graphed(
-        self,
-        *,
-        video,
-        source,
-        step,
-        pos,
-        cache,
-        cache_sink,
-        write,
-        conditions,
-        source_kv,
-    ):
-        """editing_step with every tensor it reads or produces as an argument or result.
+    @eager_on_graph
+    def _editing_step_boundary(self):
+        # Capture warmups must not notify the caller. Replay reads the live
+        # callback so a cached graph never holds onto an earlier request.
+        if not is_in_breakable_cuda_graph() and self._editing_on_step is not None:
+            self._editing_on_step()
 
-        A captured graph replays fixed addresses, so the prefill conditions and the
-        reused source KV come in as inputs and fresh source KV goes out as a result.
-        """
-        collect = source_kv == ()
-        source_cache = list(source_kv) if source_kv is not None else None
-        held, self.static_conditions = self.static_conditions, conditions
+    def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
+        # Capture the whole window so StepKV stays in the graph pool across
+        # steps. Only the final video and history KV escape the replay.
+        run = self._editing_window
+        if graphs_enabled(video.device):
+            run = graph_runner(self, "_bcg_editing", run, EditingGraphRunner)
+        self._editing_on_step = on_step
         try:
-            velocity, saved = self.editing_step(
-                video,
-                source,
+            return run(
+                video=video,
+                source=source,
+                pos=pos,
+                cache=cache,
+                cache_sink=cache_sink,
+                conditions=self.static_conditions,
+                reuse_source=self.reuse_editing_source_kv,
+            )
+        finally:
+            self._editing_on_step = None
+
+    def _editing_window(
+        self, *, video, source, pos, cache, cache_sink, conditions, reuse_source
+    ):
+        step_kv: list[StepKV] = []
+        for step in range(len(self.timesteps) - 1, 0, -1):
+            if step < len(self.timesteps) - 1:
+                self._editing_step_boundary()
+            s, t = self.timesteps[step - 1], self.timesteps[step]
+            velocity, current = self.editing_step(
+                video.to(self.dtype),
+                None if reuse_source and step_kv else source,
                 step,
                 pos,
                 cache,
                 cache_sink=cache_sink,
-                write=write,
-                source_cache=source_cache,
+                write=step == 1,
+                conditions=conditions,
+                step_kv=step_kv,
             )
-        finally:
-            self.static_conditions = held
-        return velocity, saved, tuple(source_cache) if collect else None
-
-    def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
-        # Source frames attend only to themselves and use modulation at t=0.
-        # Keep their per-layer keys and values for this single denoising window.
-        source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
-        # Eager steps also keep each layer's attention KV for the window; graph
-        # replays rebuild it from their captured inputs.
-        step_kv: list[StepKV] = []
-        for step in range(len(self.timesteps) - 1, 0, -1):
-            if on_step is not None and step < len(self.timesteps) - 1:
-                on_step()
-            s, t = self.timesteps[step - 1], self.timesteps[step]
-            if graphs_enabled(video.device):
-                runner = graph_runner(self, "_bcg_editing", self._editing_step_graphed)
-                velocity, current, fresh = runner(
-                    video=video.to(self.dtype),
-                    source=source,
-                    step=step,
-                    pos=pos,
-                    cache=cache,
-                    cache_sink=cache_sink,
-                    write=step == 1,
-                    conditions=self.static_conditions,
-                    source_kv=None if source_cache is None else tuple(source_cache),
-                )
-                if fresh is not None:
-                    source_cache.extend(fresh)
-            else:
-                velocity, current = self.editing_step(
-                    video.to(self.dtype),
-                    source,
-                    step,
-                    pos,
-                    cache,
-                    cache_sink=cache_sink,
-                    write=step == 1,
-                    source_cache=source_cache,
-                    step_kv=step_kv,
-                )
             video = video + velocity * (s - t)
         return video, current
 
