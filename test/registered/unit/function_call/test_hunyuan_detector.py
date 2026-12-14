@@ -532,13 +532,23 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         )
 
     def test_bare_tool_call_non_streaming(self):
-        text = "Checking. <tool_call>get_current_date<tool_sep></tool_call>Done."
+        call = "<tool_call>get_current_date<tool_sep></tool_call>"
+        text = f"Checking. {call}Done."
         detector = HunyuanDetector()
         self.assertTrue(detector.has_tool_call(text))
         result = detector.detect_and_parse(text, self.tools)
         self.assertEqual(result.normal_text, "Checking. Done.")
         self.assertEqual(result.calls[0].name, "get_current_date")
         self.assertEqual(json.loads(result.calls[0].parameters), {})
+
+        wrapped = f"<tool_calls>{call}</tool_calls>"
+        prefix = "The closing tag is </tool_calls>. Checking now."
+        result = detector.detect_and_parse(f"{prefix} {wrapped}", self.tools)
+        self.assertEqual(result.normal_text, prefix)
+        result = detector.detect_and_parse(
+            f"{wrapped}Between. <tool_call>u", self.tools
+        )
+        self.assertEqual(result.normal_text, "Between. ")
 
     def test_bare_tool_call_streaming(self):
         detector = HunyuanDetector()

@@ -507,19 +507,26 @@ class HunyuanDetector(BaseFormatDetector):
         cursor = 0
         in_wrapper = False
         has_bare_call = False
+        after_bare_call = False
         try:
-            while marker := self._marker_regex.search(text, cursor):
+            for marker in self._marker_regex.finditer(text):
+                if marker.start() < cursor:
+                    continue  # Inside an already parsed call.
+                if marker[0] == self.eot_token and not (in_wrapper or after_bare_call):
+                    continue  # A literal closer belongs to the surrounding text.
                 if not in_wrapper:
                     normal.append(text[cursor : marker.start()])
                 if marker[0] != self.tool_call_start_token:
+                    after_bare_call = False
                     in_wrapper = marker[0] == self.bot_token
                     cursor = marker.end()
                     continue
 
+                after_bare_call = not in_wrapper
+                has_bare_call = has_bare_call or after_bare_call
                 match = self.tool_call_regex.match(text, marker.start())
                 if match is None:
                     break  # Do not expose an incomplete call as text.
-                has_bare_call = has_bare_call or not in_wrapper
                 cursor = match.end()
                 function_name, function_args = match.groups()
                 function_name = function_name.strip()
