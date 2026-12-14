@@ -1,9 +1,8 @@
-"""Arm64 MoE test.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 
-Tests fused_experts_cpu with W8A8 INT8 quantization, which is supported
-on Arm64 via aarch64/moe.cpp (PR #16045). Additional quantization paths
-(BF16, INT4) will be added here as Arm kernels land.
-"""
+"""Tests for Arm64 dynamic INT8 and unquantized BF16 experts."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -13,12 +12,24 @@ import itertools
 import math
 import platform
 import unittest
+from unittest.mock import patch
 
 import sgl_kernel  # noqa: F401
 import torch
 
 from sglang.srt.layers.amx_utils import CPUQuantMethod
-from sglang.test.cpu_test_utils import precision, torch_w8a8_per_column_fused_moe
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import use_arm_neon_backend
+from sglang.test.cpu_test_utils import (
+    precision,
+    torch_naive_moe,
+    torch_w8a8_per_column_fused_moe,
+)
 from sglang.test.test_utils import CustomTestCase
 
 kernel = torch.ops.sgl_kernel
@@ -108,6 +119,249 @@ class TestFusedExpertsInt8(CustomTestCase):
                 topk=params[4],
             ):
                 self._int8_moe(*params)
+
+
+@unittest.skipUnless(
+    IS_ARM64 and torch.cpu.get_capabilities().get("bf16"),
+    "requires an Arm CPU with BF16 instructions",
+)
+class TestFusedExpertsBF16(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            get_context().override_server_args(model_path="dummy", device="cpu")
+        )
+
+    def make_layer(self, dtype=torch.bfloat16, intermediate=96, activation="silu"):
+        layer = torch.nn.Module()
+        layer.num_experts = 4
+        layer.moe_ep_size = 1
+        layer.moe_runner_config = MoeRunnerConfig(top_k=2, activation=activation)
+        method = UnquantizedFusedMoEMethod()
+        method.moe_runner_config = layer.moe_runner_config
+        method.create_weights(layer, layer.num_experts, 64, intermediate, dtype)
+        rng = torch.Generator().manual_seed(17)
+        for weight in layer.parameters():
+            weight.normal_(std=0.1, generator=rng)
+        return layer, method
+
+    def make_dispatch(self, num_tokens):
+        rng = torch.Generator().manual_seed(42)
+        x = torch.randn(num_tokens, 64, dtype=torch.bfloat16, generator=rng)
+        logits = torch.randn(num_tokens, 4, generator=rng)
+        weights, ids = logits.softmax(-1).topk(2)
+        weights /= weights.sum(-1, keepdim=True)
+        if num_tokens > 1:
+            # One fully dropped token and one token with a remaining local expert.
+            ids[0, :] = -1
+            ids[1, 0] = -1
+        return StandardDispatchOutput(
+            x, None, StandardTopKOutput(weights, ids.to(torch.int32), logits)
+        )
+
+    def reference(self, dispatch, w13, w2):
+        x = dispatch.hidden_states
+        weights, ids, _ = dispatch.topk_output
+        result = torch.zeros_like(x, dtype=torch.float32)
+        for expert in range(w13.shape[0]):
+            rows, slots = torch.where(ids == expert)
+            partial = torch_naive_moe(
+                x[rows], w13[expert], w2[expert], None, None, torch.float32
+            )
+            result.index_add_(0, rows, partial * weights[rows, slots, None])
+        return result.to(x.dtype)
+
+    def test_forward(self):
+        layer, method = self.make_layer()
+        w13, w2 = layer.w13_weight.clone(), layer.w2_weight.clone()
+        self.assertFalse(use_arm_neon_backend(layer))
+        method.process_weights_after_loading(layer)
+        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertEqual(layer.neon_moe_activation, "silu")
+
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as prof:
+            for tokens in (0, 1, 7):
+                with self.subTest(tokens=tokens):
+                    dispatch = self.make_dispatch(tokens)
+                    expected = self.reference(dispatch, w13, w2)
+                    out = method.forward_cpu(layer, dispatch).hidden_states
+                    torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+        calls = sum(
+            event.count
+            for event in prof.key_averages()
+            if event.key == "sgl_kernel::fused_experts_cpu"
+        )
+        self.assertEqual(calls, 3)
+
+    def test_dispatch_with_unpacked_weights(self):
+        layer, _ = self.make_layer()
+        dispatch = self.make_dispatch(7)
+        weights, ids, _ = dispatch.topk_output
+        x = dispatch.hidden_states
+        original_input = x.clone()
+        expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
+
+        def run(mode, *, inplace=False):
+            return kernel.fused_experts_cpu(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                weights,
+                ids.long(),
+                inplace=inplace,
+                moe_comp_method=mode,
+                w1_scale=None,
+                w2_scale=None,
+                w1_zero=None,
+                w2_zero=None,
+                block_size=None,
+                w1_bias=None,
+                w2_bias=None,
+                alpha=None,
+                limit=None,
+                is_vnni=False,
+            )
+
+        out = run(CPUQuantMethod.UNQUANT)
+        self.assertNotEqual(out.data_ptr(), x.data_ptr())
+        self.assertTrue(torch.equal(x, original_input))
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+        out = run(CPUQuantMethod.UNQUANT, inplace=True)
+        self.assertEqual(out.data_ptr(), x.data_ptr())
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+        with self.assertRaisesRegex(
+            RuntimeError, "Unsupported Arm MoE computation method"
+        ):
+            run(CPUQuantMethod.FP8_W8A16)
+
+    def test_apply_top1_router_weight_on_input(self):
+        layer, method = self.make_layer()
+        layer.moe_runner_config.top_k = 1
+        layer.moe_runner_config.apply_router_weight_on_input = True
+        dispatch = self.make_dispatch(1)
+        x = dispatch.hidden_states
+        logits = dispatch.topk_output.router_logits
+        weights, ids = logits.softmax(-1).topk(1)
+        dispatch = StandardDispatchOutput(
+            x, None, StandardTopKOutput(weights, ids.int(), logits)
+        )
+
+        # The single expert receives a scaled input and has unit output weight.
+        expert = ids.item()
+        expected = torch_naive_moe(
+            x * weights.to(x.dtype),
+            layer.w13_weight[expert],
+            layer.w2_weight[expert],
+            None,
+            None,
+        )
+        method.process_weights_after_loading(layer)
+        self.assertTrue(use_arm_neon_backend(layer))
+        out = method.forward_cpu(layer, dispatch).hidden_states
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+
+    def test_compile_single_token(self):
+        layer, method = self.make_layer()
+        dispatch = self.make_dispatch(1)
+        expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
+        method.process_weights_after_loading(layer)
+        self.assertTrue(use_arm_neon_backend(layer))
+        method.enter_torch_compile(num_tokens=1)
+        self.addCleanup(method.leave_torch_compile)
+        register_fake_ops(tp_size=1)
+        compiled = torch.compile(method, backend="eager", fullgraph=True)
+        torch.testing.assert_close(
+            compiled(layer, dispatch).hidden_states, expected, atol=0.03, rtol=0.03
+        )
+
+    @patch("sglang.srt.layers.neon_utils._WEIGHT_BLOCK_BYTES", 1)
+    def test_restore_before_partial_reload(self):
+        layer, method = self.make_layer()
+        original_params = [(w, w.data_ptr()) for w in layer.parameters()]
+        for weight, _ in original_params:
+            weight.weight_loader = torch.Tensor.copy_
+        canonical = [w.clone() for w in layer.parameters()]
+        with patch.object(
+            kernel, "prepack_moe_weight", wraps=kernel.prepack_moe_weight
+        ) as prepack:
+            method.process_weights_after_loading(layer)
+            packed = [w.clone() for w in layer.parameters()]
+            method.process_weights_after_loading(layer)
+        packed_experts = []
+        for call in prepack.call_args_list:
+            block, _, isa = call.args
+            self.assertEqual(isa, "neon")
+            self.assertLess(block.shape[0], layer.num_experts)
+            packed_experts.extend(expert.data_ptr() for expert in block)
+        self.assertCountEqual(
+            packed_experts,
+            [expert.data_ptr() for weight, _ in original_params for expert in weight],
+        )
+        for weight, expected in zip(layer.parameters(), packed):
+            self.assertTrue(torch.equal(weight, expected))
+        method.restore_weights_before_loading(layer)
+        for weight, expected in zip(layer.parameters(), canonical):
+            self.assertTrue(torch.equal(weight, expected))
+
+        self.assertFalse(use_arm_neon_backend(layer))
+        self.assertIsNotNone(method._torch_compile_forward(num_tokens=1))
+        dispatch = self.make_dispatch(1)
+        expected = self.reference(dispatch, *canonical)
+        out = method.forward_cpu(layer, dispatch).hidden_states
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+
+        layer.w2_weight[0].zero_()
+        dispatch = self.make_dispatch(7)
+        expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
+        method.process_weights_after_loading(layer)
+        self.assertTrue(use_arm_neon_backend(layer))
+        for weight, (original, ptr) in zip(layer.parameters(), original_params):
+            self.assertIs(weight, original)
+            self.assertEqual(weight.data_ptr(), ptr)
+            self.assertIs(weight.weight_loader, torch.Tensor.copy_)
+        out = method.forward_cpu(layer, dispatch).hidden_states
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+
+    @patch("sglang.srt.layers.neon_utils._WEIGHT_BLOCK_BYTES", 1)
+    def test_prepack_failure_allows_retry(self):
+        layer, method = self.make_layer()
+        canonical = [w.clone() for w in layer.parameters()]
+        prepack = kernel.prepack_moe_weight
+
+        def fail_in_w2(block, output, isa):
+            if block.shape[1:] == layer.w2_weight.shape[1:] and block.storage_offset():
+                raise RuntimeError("injected W2 packing failure")
+            return prepack(block, output, isa)
+
+        with patch.object(kernel, "prepack_moe_weight", side_effect=fail_in_w2):
+            with self.assertRaisesRegex(RuntimeError, "injected W2 packing failure"):
+                method.process_weights_after_loading(layer)
+        self.assertFalse(use_arm_neon_backend(layer))
+        for weight, original in zip(layer.parameters(), canonical):
+            self.assertTrue(torch.equal(weight, original))
+
+        method.process_weights_after_loading(layer)
+        self.assertTrue(use_arm_neon_backend(layer))
+        dispatch = self.make_dispatch(7)
+        actual = method.forward_cpu(layer, dispatch).hidden_states
+        expected = self.reference(dispatch, *canonical)
+        torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
+
+    def test_unsupported_layers_keep_canonical_weights(self):
+        for options in (
+            {"dtype": torch.float32},
+            {"intermediate": 31},
+            {"activation": "situ"},
+        ):
+            with self.subTest(**options):
+                layer, method = self.make_layer(**options)
+                canonical = [w.clone() for w in layer.parameters()]
+                method.process_weights_after_loading(layer)
+                self.assertFalse(use_arm_neon_backend(layer))
+                for weight, expected in zip(layer.parameters(), canonical):
+                    self.assertTrue(torch.equal(weight, expected))
 
 
 if __name__ == "__main__":
