@@ -1980,13 +1980,9 @@ def _set_envs_and_config(server_args: ServerArgs):
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
         os.environ["TRTLLM_ENABLE_PDL"] = "1"
 
-    if os.environ.get("CUTE_DSL_LOG_LEVEL") is None:
-        # Default to warning level, to avoid too many logs
-        os.environ["CUTE_DSL_LOG_LEVEL"] = "30"
-
-    if os.environ.get("CUTE_DSL_LOG_TO_CONSOLE") is None:
-        # Need to set log to console, otherwise the log level won't take effect
-        os.environ["CUTE_DSL_LOG_TO_CONSOLE"] = "1"
+    # CuTe DSL needs console logging for the warning level to take effect.
+    os.environ.setdefault("CUTE_DSL_LOG_LEVEL", "30")
+    os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # Can also be passed as argument
     os.environ["SGLANG_RUN_ID"] = (
