@@ -1222,13 +1222,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and _is_cuda
             and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
             and hidden_states.dtype == torch.bfloat16
+            and self.supports_deferred_finalize
             and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
             and not defer_finalize
             and num_tokens > 0
             and self.moe_a2a_backend.is_none()
             # TopK selects the capture path before DP gathers the MoE rows.
             and not self.topk.uses_native_compile_routing
-            and self.supports_deferred_finalize
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )
         qwen4_finalize_gate = self._finalize_gate_mode in (
