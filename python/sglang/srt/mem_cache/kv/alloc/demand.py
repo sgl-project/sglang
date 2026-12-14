@@ -118,6 +118,117 @@ def _decode_rows_past_the_cursor(
     return own
 
 
+def decode_window_cap(
+    window: int,
+    page_size: int,
+    *,
+    eviction_interval: int,
+    checkpoint_interval: int = 0,
+    decode_retire_lag: int = 0,
+    headroom: int = 0,
+    shares_prefixes: bool = False,
+    reprefill_tail_tokens: int = 0,
+    retire_by_forward: bool = False,
+) -> int:
+    """Upper bound on live rows a decoding request holds in one finite window
+    sub-pool: `_decode_rows_past_the_cursor` (plus forward-cadence residue when
+    ``retire_by_forward`` is set) and speculative headroom."""
+    if (
+        window <= 0
+        or page_size < 1
+        or decode_retire_lag < 0
+        or eviction_interval < 1
+        or checkpoint_interval < 0
+        or headroom < 0
+        or reprefill_tail_tokens < 0
+    ):
+        raise ValueError(
+            f"window {window}, page size {page_size}, retirement lag "
+            f"{decode_retire_lag}, interval {eviction_interval}, "
+            f"checkpoint interval {checkpoint_interval}, headroom {headroom} "
+            f"and reprefill tail {reprefill_tail_tokens}"
+        )
+    retention = max(eviction_interval, checkpoint_interval)
+    own = _decode_rows_past_the_cursor(
+        window,
+        page_size,
+        retention=retention,
+        checkpoint_interval=checkpoint_interval,
+        ahead=decode_retire_lag,
+        shares_prefixes=shares_prefixes,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+    )
+    if retire_by_forward:
+        # Forward-cadence retirement leaves up to a page-floor remainder behind
+        # the kept tail (or checkpoint floor) after a retirement, then commits
+        # up to `eviction_interval` rows before the next retiring forward.
+        kept = retained_window_tokens(
+            window,
+            page_size,
+            supports_prefix_sharing=shares_prefixes,
+            reprefill_tail_tokens=reprefill_tail_tokens,
+        )
+        post_retire = kept
+        if checkpoint_interval:
+            post_retire = max(post_retire, window + checkpoint_interval)
+        own = max(
+            own,
+            ceil_align(
+                post_retire + page_size + eviction_interval + decode_retire_lag,
+                page_size,
+            ),
+        )
+    return own + headroom
+
+
+def decode_window_peak_tokens(
+    tail: int,
+    max_new_tokens: int,
+    *,
+    window: Optional[int],
+    page_size: int,
+    eviction_interval: int,
+    checkpoint_interval: int = 0,
+    decode_retire_lag: int = 0,
+    headroom: int = 0,
+    shares_prefixes: bool = False,
+    reprefill_tail_tokens: int = 0,
+    retire_by_forward: bool = False,
+) -> int:
+    """Peak rows a decode request can hold in one window sub-pool.
+
+    A request enters decode with ``tail`` live window tokens and may generate
+    up to ``max_new_tokens`` tokens. Without a finite sliding window, every
+    token stays live (``tail + max_new_tokens``). With a finite window, decode
+    retirement (`ScheduleBatch.maybe_evict_swa`) caps the live rows past the
+    retirement cursor to `decode_window_cap`.
+    """
+    tail = max(0, tail)
+    max_new_tokens = max(0, max_new_tokens)
+    if page_size < 1:
+        raise ValueError(f"page size {page_size}")
+    if window is None or window <= 0:
+        return tail + max_new_tokens
+    initial = ceil_align(tail, page_size)
+    if max_new_tokens == 0:
+        return initial
+    own_cap = decode_window_cap(
+        window,
+        page_size,
+        eviction_interval=eviction_interval,
+        checkpoint_interval=checkpoint_interval,
+        decode_retire_lag=decode_retire_lag,
+        headroom=headroom,
+        shares_prefixes=shares_prefixes,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+        retire_by_forward=retire_by_forward,
+    )
+    unbounded = (
+        ceil_align(tail + max_new_tokens + decode_retire_lag, page_size) + headroom
+    )
+    return max(initial, min(unbounded, own_cap))
+
+
 def _decode_window_rows(
     window: int,
     page_size: int,
@@ -527,6 +638,8 @@ class WindowRetirement(NamedTuple):
     # Whether the cache shares prefixes: its tree then locks a prompt's rows,
     # and retirement keeps the window in whole pages.
     shares_prefixes: bool = True
+    # Whether decode retires on a fixed forward cadence instead of token rows.
+    retire_by_forward: bool = False
 
 
 def windows_retire_by_forward() -> bool:
@@ -559,7 +672,8 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     prefill_lag = chunk if overlap and not shares_prefixes and chunk > 0 else 0
     decode_lag = get_decode_ahead()
     interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
-    if windows_retire_by_forward():
+    retire_by_forward = windows_retire_by_forward()
+    if retire_by_forward:
         # Between two retirements every forward but the retiring one commits
         # its rows past the window, up to all of its draft tokens each.
         from sglang.srt.runtime_context import max_speculative_num_draft_tokens
@@ -570,7 +684,9 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
             else 1
         )
         interval *= per_forward
-    return WindowRetirement(prefill_lag, decode_lag, interval, shares_prefixes)
+    return WindowRetirement(
+        prefill_lag, decode_lag, interval, shares_prefixes, retire_by_forward
+    )
 
 
 class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
