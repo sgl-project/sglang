@@ -68,6 +68,7 @@ from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
 )
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
+from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ class FunctionCallParser:
         "inkling2": Inkling2Detector,
         "iquest_q1": IQuestQ1Detector,
         "response_template": ResponseTemplateToolDetector,
+        "zyphra_xml": ZyphraXmlDetector,
     }
 
     def __init__(
