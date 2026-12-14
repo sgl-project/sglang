@@ -14,6 +14,7 @@ from sglang.kernels.jit.utils import parallel_compile
 from sglang.kernels.ops.sampling.top_p_renorm_multi_cta import (
     _jit_module,
     air_top_p_renorm_multi_cta,
+    applies,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -86,6 +87,51 @@ def test_unaligned_rows():
     probs = storage[1:].view(rows, VOCAB)
     probs.copy_(_probs(rows, VOCAB, "dense", seed=3))
     _assert_bitwise(probs, torch.full((rows,), 0.95, device="cuda"))
+
+
+_SM10 = torch.cuda.get_device_capability()[0] == 10
+
+
+@pytest.mark.skipif(not _SM10, reason="the split apply step is gated to SM 10.x")
+def test_applies():
+    """Taken on fp32 rows from 128000 entries up whose partial-sum slice fits in shared
+    memory; FlashInfer's one-CTA apply step everywhere else."""
+    probs = _probs(7, VOCAB, "dense", seed=5)
+    assert applies(probs)
+    assert applies(_probs(7, 128_000, "dense", seed=5))
+    assert not applies(_probs(7, 127_999, "dense", seed=5))
+    assert not applies(_probs(7, 32_000, "dense", seed=5))
+    assert not applies(probs.to(torch.bfloat16))
+    # 1024 stripes x 64 floats = 256 KiB of shared memory per partial-sum CTA
+    assert not applies(_probs(1, 1 << 20, "dense", seed=5))
+
+
+@pytest.mark.skipif(not _SM10, reason="the split apply step is gated to SM 10.x")
+def test_cuda_graph_replay():
+    """As in the EAGLE post-verify graphs: an eager round builds the kernels, then a
+    thread-local capture into a shared pool (the workspace is a pool temporary), whose
+    replays renormalize new rows in the captured buffers bit for bit."""
+    rows = 28
+    probs = _probs(rows, VOCAB, "peaked", seed=11)
+    top_p = torch.full((rows,), 0.9, device="cuda")
+    air_top_p_renorm_multi_cta(probs, top_p, deterministic=True)
+    pool = torch.cuda.graph_pool_handle()
+    graphs, outputs = [], []
+    # two graphs in one pool, the second captured over the first's freed temporaries
+    for _ in range(2):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
+            assert applies(probs)
+            outputs.append(air_top_p_renorm_multi_cta(probs, top_p, deterministic=True))
+        graphs.append(graph)
+    for seed, kind in ((12, "dense"), (13, "peaked"), (14, "peaked")):
+        probs.copy_(_probs(rows, VOCAB, kind, seed=seed))
+        top_p.uniform_(0.3, 1.0)
+        expected = top_p_renorm_probs(probs, top_p, is_deterministic=True)
+        for graph, out in zip(graphs, outputs):
+            out.zero_()
+            graph.replay()
+            assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
 
 
 if __name__ == "__main__":
