@@ -632,6 +632,11 @@ class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
     _default_sampling_params_logged = False
+    # Whether the reasoning parser splits the output at the think-end token ids.
+    # It splits the text, so a spelled </think> ends the reasoning there, as the
+    # whole-turn glm47 grammar does; the post-reasoning variant ends it only at
+    # the token ids. Until output ids reach the parser, the variant stays off.
+    _reasoning_parser_splits_at_token_ids = False
 
     async def handle_request(self, request, raw_request):
         if self._doc_splitter is not None:
@@ -2489,12 +2494,16 @@ class OpenAIServingChat(OpenAIServingBase):
             parallel_tool_calls=request.parallel_tool_calls,
             thinking_mode=grammar_thinking,
         )
-        # Only a reasoning parser sets up the token-id gate, and only output
-        # that the grammar and require_reasoning both open in the reasoning
-        # reaches it; otherwise the grammar alone stays in charge.
+        # The variant needs all of these; otherwise the whole-turn grammar
+        # stays in charge:
+        # - a reasoning parser, which sets up the token-id gate, and that
+        #   splits the output where the gate does (at the token ids);
+        # - output that the grammar and require_reasoning both open in the
+        #   reasoning.
         if (
             constraint is None
             or self.reasoning_parser is None
+            or not self._reasoning_parser_splits_at_token_ids
             or not (grammar_thinking and thinking_mode)
         ):
             return constraint, None

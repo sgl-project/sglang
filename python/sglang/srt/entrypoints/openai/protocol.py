@@ -2699,8 +2699,11 @@ class MessageProcessingResult:
     require_reasoning: bool = False
     reasoning_end_token_ids: Optional[List[int]] = None
     # Builds the full_assistant_ebnf tool-call constraint without its
-    # reasoning, so that only a request that reaches the engine pays for it.
-    # Only chat completions uses it: its reasoning parser is fed output ids.
+    # reasoning. _convert_to_internal_request calls it when it assembles the
+    # engine request, so callers of _process_messages alone (/tokenize,
+    # count_tokens) do not build it. Set only when the reasoning parser splits
+    # at the think-end token ids (_glm47_tool_constraint); /v1/responses never
+    # attaches it.
     reasoning_gated_ebnf: Optional[Callable[[], Optional[str]]] = None
     # The tool-call constraint is the response template's own grammar.
     template_tool_call_grammar: bool = False

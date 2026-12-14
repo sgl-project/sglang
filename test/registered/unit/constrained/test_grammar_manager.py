@@ -1188,6 +1188,9 @@ class TestGlm47ToolGrammarReasoningEnd(unittest.TestCase):
         chat = OpenAIServingChat.__new__(OpenAIServingChat)
         chat.tool_call_parser = "glm47"
         chat.reasoning_parser = "glm45"
+        chat._reasoning_detector = None
+        # As with a reasoning parser that splits at the token ids too.
+        chat._reasoning_parser_splits_at_token_ids = True
         constraint, build_gated = chat._glm47_tool_constraint(
             request, [Tool.model_validate(tool)], thinking_mode=True
         )
