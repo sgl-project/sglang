@@ -832,15 +832,21 @@ class LoRAManager:
                         f"Failed to load LoRA adapter {lora_ref.lora_name}: {result.error_message}"
                     )
 
-    def _detect_routed_moe_loras(self) -> bool:
-        for adapter in self.loras.values():
-            for layer in adapter.layers:
-                for name, weight in layer.weights.items():
-                    if weight.dim() == 3 and "shared_experts." not in name:
-                        return True
-                    if re.search(r"(?:^|\.)experts\.", name):
-                        return True
+    @staticmethod
+    def _adapter_has_routed_moe_weights(adapter: LoRAAdapter) -> bool:
+        for layer in adapter.layers:
+            for name, weight in layer.weights.items():
+                if weight.dim() == 3 and "shared_experts." not in name:
+                    return True
+                if re.search(r"(?:^|\.)experts\.", name):
+                    return True
         return False
+
+    def _detect_routed_moe_loras(self) -> bool:
+        return any(
+            self._adapter_has_routed_moe_weights(adapter)
+            for adapter in self.loras.values()
+        )
 
     def _detect_shared_outer_loras(self) -> bool:
         """Auto-detect shared outer LoRA format from loaded adapter weights.
@@ -1008,6 +1014,14 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights()
+        if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
+            lora_adapter
+        ):
+            self.configs.pop(lora_ref.lora_id, None)
+            raise ValueError(
+                f"LoRA adapter '{lora_ref.lora_name}' targets routed MoE experts, "
+                "which were not wrapped at startup."
+            )
 
         warn_if_adapter_targets_embeddings(
             lora_name=lora_ref.lora_name,
@@ -1032,6 +1046,14 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
+        if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
+            lora_adapter
+        ):
+            self.configs.pop(lora_ref.lora_id, None)
+            raise ValueError(
+                f"LoRA adapter '{lora_ref.lora_name}' targets routed MoE experts, "
+                "which were not wrapped at startup."
+            )
 
         warn_if_adapter_targets_embeddings(
             lora_name=lora_ref.lora_name,

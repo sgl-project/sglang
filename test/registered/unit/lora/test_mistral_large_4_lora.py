@@ -140,6 +140,16 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         }
         self.assertTrue(mgr._detect_routed_moe_loras())
 
+        # Dynamic load of a routed-expert adapter is rejected when routed MoE was not wrapped.
+        mgr.target_routed_moe = False
+        mgr.configs = {"dyn": SimpleNamespace()}
+        mgr.base_hf_config = mgr.load_config = mgr.lora_backend = mgr.base_model = None
+        ref = SimpleNamespace(lora_id="dyn", lora_name="dyn_routed")
+        with patch("sglang.srt.lora.lora_manager.LoRAAdapter", return_value=SimpleNamespace(initialize_weights_from_tensors=lambda t: None, layers=mgr.loras["b"].layers, embedding_layers={})):
+            with self.assertRaisesRegex(ValueError, "routed MoE experts"):
+                mgr.load_lora_weights_from_tensors(ref, {})
+        self.assertNotIn("dyn", mgr.configs)
+
     def test_lora_hook_regex_targets_routed_experts(self):
         cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
         with patch("sglang.srt.arg_groups.lora_hook.load_adapter_config", return_value={"target_modules": TRL_REGEX}):

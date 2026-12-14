@@ -1045,6 +1045,11 @@ class LoRAMemoryPool:
                 elif expert_match:
                     # Per-expert MoE weight — 2D tensors, one per expert
                     target_module = target_module + "_moe"
+                    if target_module not in temp_A_buffer:
+                        raise ValueError(
+                            f"Cannot load LoRA weight {name!r}: layer {layer_id} has no "
+                            f"routed-MoE buffer for '{target_module}'."
+                        )
                     if temp_A_buffer[target_module] is None:
                         temp_A_buffer[target_module] = {}
                         temp_B_buffer[target_module] = {}
@@ -1061,6 +1066,11 @@ class LoRAMemoryPool:
                 elif "experts" in name and weights.dim() == 3:
                     # Shared outer MoE weight — 3D tensor [expert_dim, rank, hidden]
                     target_module = target_module + "_moe"
+                    if target_module not in temp_A_buffer:
+                        raise ValueError(
+                            f"Cannot load LoRA weight {name!r}: layer {layer_id} has no "
+                            f"routed-MoE buffer for '{target_module}'."
+                        )
                     if "lora_A" in name:
                         temp_A_buffer[target_module] = weights
                         temp_A_cache_keys[target_module] = name
