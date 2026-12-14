@@ -568,13 +568,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             list(transfer.keys), transfer
         )
         keys = self.storage._tag_keys(keys)
-        ptrs, sizes = self.storage._build_pool_buffer_meta(
-            self.pools[transfer.name],
-            transfer.host_indices,
-            keys,
-            multiplier,
-            None,
-        )
+        pool = self.pools[transfer.name]
+        if pool.packed and multiplier == 1 and len(pool.kv_buffer) > 1:
+            ptrs, sizes = pool.get_prefetch_buffer_meta(
+                transfer.host_indices, len(keys)
+            )
+        else:
+            ptrs, sizes = self.storage._build_pool_buffer_meta(
+                pool, transfer.host_indices, keys, multiplier, None
+            )
         return keys, ptrs, sizes
 
     _last_prefetch_end = 0.0

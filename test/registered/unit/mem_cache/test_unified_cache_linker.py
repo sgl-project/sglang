@@ -317,6 +317,38 @@ class TestMooncakePrefetch(CustomTestCase):
         with patch.object(linker, "record_transfer_ready", return_value=ready):
             return linker.prefetch([transfer])
 
+    def test_prefetch_reuses_page_addresses_in_request_order(self):
+        linker, _ = self._linker(None)
+        for rows_are_pages in (False, True):
+            pool = DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[[torch.zeros(8, 2)], [torch.zeros(8, 3)]],
+                layer_mapping={0: 0},
+                page_size=2,
+                rows_are_pages=rows_are_pages,
+            )
+            linker.pools[PoolName.KV] = pool
+            transfer = PoolTransfer(
+                name=PoolName.KV,
+                keys=["a", "b", "a"],
+                host_indices=torch.tensor([4, 5, 0, 1, 4, 5]),
+            )
+            keys, ptrs, sizes = linker._prepare_pool_get(transfer)
+            assert (ptrs, sizes) == linker.storage._build_pool_buffer_meta(
+                pool, transfer.host_indices, keys, 1, None
+            )
+            assert ptrs[0] is ptrs[2]
+            transfer.host_indices = torch.tensor([0, 1, 4, 5, 0, 1])
+            _, reordered, _ = linker._prepare_pool_get(transfer)
+            assert reordered[0] is ptrs[1]
+            assert reordered[1] is ptrs[0]
+            with pytest.raises(ValueError):
+                pool.get_prefetch_buffer_meta(torch.tensor([1, 2]), 1)
+            with pytest.raises(ValueError):
+                pool.get_prefetch_buffer_meta(torch.tensor([0, 1]), 2)
+
     def test_all_layers_and_queued_cancellation_quiesce_before_reset(self):
         """Neither publication nor reset may overtake the final device write."""
         ready, waiting, last_layer, release = (threading.Event() for _ in range(4))

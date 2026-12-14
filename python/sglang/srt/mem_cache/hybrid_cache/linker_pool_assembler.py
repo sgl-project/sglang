@@ -84,6 +84,7 @@ class DevicePoolEntry:
             for component in self.components
         ]
 
+        self._prefetch_ptrs: dict[int, list[int]] = {}
         self._component_offsets = []
         offset = 0
         for component in self.buffer_meta:
@@ -172,6 +173,25 @@ class DevicePoolEntry:
             for _, _, size in component
         ]
         return ptrs, sizes
+
+    def get_prefetch_buffer_meta(self, indices: torch.Tensor, num_keys: int):
+        rows = self._rows(indices)
+        if len(rows) != num_keys:
+            raise ValueError(
+                f"Pool {self.name} got {num_keys} keys for {len(rows)} pages."
+            )
+
+        # Physical addresses stay valid for the pool's lifetime, even on page reuse.
+        buffers = [buf for component in self.buffer_meta for buf in component]
+        sizes = [size for _, _, size in buffers]
+        ptrs = []
+        for row in rows:
+            if row not in self._prefetch_ptrs:
+                self._prefetch_ptrs[row] = [
+                    base + row * stride for base, stride, _ in buffers
+                ]
+            ptrs.append(self._prefetch_ptrs[row])
+        return ptrs, [sizes.copy() for _ in rows]
 
     def prepare_locations(self, indices: torch.Tensor) -> list[int]:
         return self._rows(indices)
