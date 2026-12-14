@@ -525,6 +525,43 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 self.assertEqual(req.extend_len, 100)
 
+    def test_continuation_cut_by_free_memory_lands_on_the_alignment(self):
+        # The next chunk's prefix starts where a continuation is cut, so a cut
+        # at the free-memory cap lands on the alignment too (compressed QSA
+        # asserts it), and one the floor empties waits. A running decode
+        # reserves 27 tokens of the free pages (page size 4).
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=27)]
+        cases = (
+            # (alignment, free tokens, shortest-prefill-first limit,
+            #  prompt tokens after the prefix, chunk or None to wait)
+            (4, 132, None, 300, 104),  # budget 105: floored onto the grid
+            (4, 132, None, 103, 103),  # the last chunk may end anywhere
+            (4, 28, None, 300, None),  # budget 1: floored to nothing, so it waits
+            # The room kept for shorter requests still leaves one unit; waiting
+            # would keep them out too.
+            (8, 4096, 4, 300, 8),
+        )
+        for align, available, limit, rest, expected in cases:
+            with self.subTest(align=align, available=available, limit=limit):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    page_size=4,
+                    rem_chunk_tokens=16384,
+                )
+                adder.chunked_req_limit = limit
+                req = self.create_shared_req("continuation")
+                req.prefix_len = 128
+                req.full_untruncated_fill_ids = list(range(128 + rest))
+                adder.add_chunked_req(req, truncation_align_size=align)
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_len, expected)
+
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;
         skip the cut when it leaves no later state boundary to preserve."""
