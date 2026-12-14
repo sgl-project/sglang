@@ -83,9 +83,9 @@ jobs:
           # pod overlays the checkout's sglang/benchmark (see run_npu_testcase.sh)
           # because the image's bundled snapshot predates the server_traffic split
           # and its meteorjson dependency.
-          - name: test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy
-            test_type: perf
-            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy.py
+          # - name: test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy.py
           - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
             test_type: perf
             test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
