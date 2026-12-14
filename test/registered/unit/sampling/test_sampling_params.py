@@ -381,6 +381,18 @@ class TestSamplingParamsVerify(CustomTestCase):
         sp = self._make(logit_bias={"0": 1.0, "31999": -0.5})
         sp.verify(self.VOCAB_SIZE)
 
+    def test_logit_bias_token_id_types(self):
+        for key in (1.9, -0.5, True, False, None, "1.5", "token"):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "logit_bias"),
+            ):
+                self._make(logit_bias={key: 0.25}).verify(self.VOCAB_SIZE)
+
+        for key in (1, "1", "01"):
+            with self.subTest(key=key):
+                self._make(logit_bias={key: 0.25}).verify(self.VOCAB_SIZE)
+
     def test_logit_bias_value_types(self):
         """Non-finite, non-numeric and bool bias values must fail admission."""
         for value in (
