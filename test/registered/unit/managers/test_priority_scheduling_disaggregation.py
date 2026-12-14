@@ -961,6 +961,63 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         self.assertIsInstance(pool, _RebootstrapHTTPConnectionPool)
         self.assertEqual(pool.connected_timeout, mgr.waiting_timeout)
 
+    def test_socks_proxy_keeps_its_connection_class(self):
+        # With ALL_PROXY=socks5h://..., requests routes through urllib3's
+        # SOCKSProxyManager, whose connections take ``_socks_options`` and dial
+        # the proxy. The rebootstrap pool must keep that connection class and
+        # only add the write-timeout handling. A stand-in manager with the same
+        # shape keeps the test independent of PySocks.
+        from urllib3.connection import HTTPConnection
+        from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+        from urllib3.poolmanager import PoolManager
+
+        from sglang.srt.disaggregation.common.conn import (
+            _RebootstrapConnectionMixin,
+            _RebootstrapConnectionPoolMixin,
+        )
+
+        class FakeSOCKSConnection(HTTPConnection):
+            def __init__(self, _socks_options, *args, **kwargs):
+                self._socks_options = _socks_options
+                super().__init__(*args, **kwargs)
+
+        class FakeSOCKSPool(HTTPConnectionPool):
+            ConnectionCls = FakeSOCKSConnection
+
+        class FakeSOCKSProxyManager(PoolManager):
+            def __init__(
+                self, proxy_url, username=None, password=None, num_pools=10, **kw
+            ):
+                kw["_socks_options"] = {"proxy_url": proxy_url}
+                super().__init__(num_pools, **kw)
+                self.pool_classes_by_scheme = {
+                    "http": FakeSOCKSPool,
+                    "https": HTTPSConnectionPool,
+                }
+
+        mgr = self._new_manager()
+        session = mgr._get_prefill_recompute_session()
+        self.addCleanup(session.close)
+        adapter = session.get_adapter("http://prefill/generate")
+        proxy = "socks5h://127.0.0.1:1080"
+
+        with patch("requests.adapters.SOCKSProxyManager", FakeSOCKSProxyManager):
+            manager = adapter.proxy_manager_for(proxy)
+            # requests caches the manager per proxy URL and configures it again.
+            self.assertIs(adapter.proxy_manager_for(proxy), manager)
+
+        pool = manager.connection_from_host("prefill", 80, scheme="http")
+        self.addCleanup(pool.close)
+        self.assertIsInstance(pool, FakeSOCKSPool)
+        self.assertIsInstance(pool, _RebootstrapConnectionPoolMixin)
+        self.assertEqual(pool.connected_timeout, mgr.waiting_timeout)
+
+        connection = pool._new_conn()
+        self.assertIsInstance(connection, FakeSOCKSConnection)
+        self.assertIsInstance(connection, _RebootstrapConnectionMixin)
+        self.assertEqual(connection._socks_options, {"proxy_url": proxy})
+        self.assertEqual(connection.connected_timeout, mgr.waiting_timeout)
+
     def test_connection_restores_waiting_timeout_before_writes(self):
         from urllib3.connection import HTTPConnection
 

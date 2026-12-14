@@ -8,7 +8,7 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from functools import partial
+from functools import lru_cache, partial
 from typing import (
     Dict,
     List,
@@ -26,7 +26,6 @@ import requests
 import torch.distributed as dist
 import zmq
 from aiohttp import web
-from urllib3.connection import HTTPConnection
 from urllib3.connectionpool import HTTPConnectionPool
 
 from sglang.srt.disaggregation.base.conn import (
@@ -131,7 +130,7 @@ logger = logging.getLogger(__name__)
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
 
 
-class _RebootstrapHTTPConnection(HTTPConnection):
+class _RebootstrapConnectionMixin:
     """Use the short timeout for dialing, not for request body writes."""
 
     connected_timeout: Optional[float] = None
@@ -148,9 +147,7 @@ class _RebootstrapHTTPConnection(HTTPConnection):
         return super().request(*args, **kwargs)
 
 
-class _RebootstrapHTTPConnectionPool(HTTPConnectionPool):
-    ConnectionCls = _RebootstrapHTTPConnection
-
+class _RebootstrapConnectionPoolMixin:
     def __init__(self, *args, connected_timeout=None, **kwargs):
         self.connected_timeout = connected_timeout
         super().__init__(*args, **kwargs)
@@ -161,17 +158,51 @@ class _RebootstrapHTTPConnectionPool(HTTPConnectionPool):
         return conn
 
 
+@lru_cache(maxsize=None)
+def _rebootstrap_pool_cls(base_pool_cls: type) -> type:
+    """Add the rebootstrap timeout handling to a pool manager's http pool class.
+
+    The pool class depends on how the request is routed: plain HTTP or an HTTP
+    proxy uses ``HTTPConnectionPool``, while a SOCKS proxy uses urllib3's SOCKS
+    pool, whose connection takes ``_socks_options`` and dials the proxy.
+    Deriving from whatever class the manager already holds keeps that
+    connection logic and only changes when the write timeout takes effect.
+    """
+    if issubclass(base_pool_cls, _RebootstrapConnectionPoolMixin):
+        return base_pool_cls
+    base_conn_cls = base_pool_cls.ConnectionCls
+    conn_cls = type(
+        f"_Rebootstrap{base_conn_cls.__name__}",
+        (_RebootstrapConnectionMixin, base_conn_cls),
+        {},
+    )
+    return type(
+        f"_Rebootstrap{base_pool_cls.__name__}",
+        (_RebootstrapConnectionPoolMixin, base_pool_cls),
+        {"ConnectionCls": conn_cls},
+    )
+
+
+_RebootstrapHTTPConnectionPool = _rebootstrap_pool_cls(HTTPConnectionPool)
+_RebootstrapHTTPConnection = _RebootstrapHTTPConnectionPool.ConnectionCls
+
+
 class _RebootstrapHTTPAdapter(requests.adapters.HTTPAdapter):
     def __init__(self, connected_timeout, *args, **kwargs):
         self.connected_timeout = connected_timeout
         super().__init__(*args, **kwargs)
 
     def _configure_pool_manager(self, manager):
+        base_pool_cls = manager.pool_classes_by_scheme["http"]
+        # requests caches proxy managers, so a manager may already carry the
+        # partial installed by an earlier call.
+        if isinstance(base_pool_cls, partial):
+            base_pool_cls = base_pool_cls.func
         # Copy the scheme map rather than mutating urllib3's global default.
         manager.pool_classes_by_scheme = {
             **manager.pool_classes_by_scheme,
             "http": partial(
-                _RebootstrapHTTPConnectionPool,
+                _rebootstrap_pool_cls(base_pool_cls),
                 connected_timeout=self.connected_timeout,
             ),
         }
