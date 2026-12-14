@@ -159,7 +159,7 @@ class WeightUpdater:
         """Stage one version on every TP rank, then install it only if all staged it."""
         generator = staged = None
         try:
-            self._assert_weight_cache_inactive("update_weights_from_modelexpress")
+            assert_weight_cache_inactive("update_weights_from_modelexpress")
             error = _unsupported_derived_weight_cache_error(self.get_model())
             if error is not None:
                 raise RuntimeError(error)

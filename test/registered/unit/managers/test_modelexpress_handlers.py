@@ -49,8 +49,7 @@ def modelexpress_modules(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, integration.__name__, integration)
     monkeypatch.setattr(
-        weight_updater_module,
-        "get_model",
+        "sglang.srt.weight_cache.utils.get_model",
         lambda: SimpleNamespace(weight_cache_mode="off"),
     )
     monkeypatch.setattr(
@@ -316,8 +315,7 @@ def test_model_updater_honors_native_weight_cache_restrictions(monkeypatch, cach
     updater = model_updater(generator)
     if cache == "shared":
         monkeypatch.setattr(
-            weight_updater_module,
-            "get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             lambda: SimpleNamespace(weight_cache_mode="client"),
         )
     else:
