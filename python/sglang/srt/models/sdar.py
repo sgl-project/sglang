@@ -12,10 +12,6 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -169,6 +165,13 @@ class SDARAttention(nn.Module):
             layer_id=layer_id,
             attn_type=AttentionType.ENCODER_ONLY,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
+            # On-policy attention takes bfloat16 q/k, cast after RoPE.
+            rope_output_dtype=(
+                torch.bfloat16
+                if get_exec().deterministic.rl_on_policy_target is not None
+                else None
+            ),
         )
         self.alt_stream = alt_stream
 
@@ -191,32 +194,7 @@ class SDARAttention(nn.Module):
             head_dim=self.head_dim,
             alt_stream=self.alt_stream,
         )
-        q, k = self.rotary_emb(
-            positions,
-            q,
-            k,
-            fused_set_kv_buffer_arg=(
-                create_fused_set_kv_buffer_arg(
-                    value=v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                if enable_fused_set_kv_buffer(forward_batch)
-                else None
-            ),
-        )
-
-        if get_exec().deterministic.rl_on_policy_target is not None:
-            q = q.to(torch.bfloat16)
-            k = k.to(torch.bfloat16)
-
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
-        )
+        context_layer = self.attn(q, k, v, forward_batch, positions=positions)
         out, _ = self.o_proj(context_layer)
         return out
 
