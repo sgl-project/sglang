@@ -133,9 +133,13 @@ class TestKVControlCache(CustomTestCase):
 
         cfg = ServiceConfig(namespace="ns")
         req = self.params.req_to_token_pool
-        opts = dict(
-            size=64, size_swa=16, page_size=1, dtype=torch.float16, device="cpu"
-        )
+        opts = {
+            "size": 64,
+            "size_swa": 16,
+            "page_size": 1,
+            "dtype": torch.float16,
+            "device": "cpu",
+        }
         pool = SWAKVPool(
             **opts,
             head_num=1,
@@ -183,13 +187,13 @@ class TestKVControlCache(CustomTestCase):
         compat = dict(self.service.capabilities()["public_protocol"]["prefix"])
         compat.pop("token_material")
         compat.update(hash_scheme=PAGE_HASH_SCHEME, cache_salt=None)
-        target = dict(
-            kind="prefix",
-            compatibility=compat,
-            start_token=0,
-            end_token=4,
-            page_hashes=hashes,
-        )
+        target = {
+            "kind": "prefix",
+            "compatibility": compat,
+            "start_token": 0,
+            "end_token": 4,
+            "page_hashes": hashes,
+        }
         for params in ({"target": target}, {}):
             assert self.submit("prefetch", tokens, **params).status == "running"
         self.cache.linker._storage_hint_worker.shutdown()
@@ -453,7 +457,7 @@ class TestKVControlCache(CustomTestCase):
                 name=PoolName.SWA, keys=["c"], hit_policy=PoolHitPolicy.TRAILING_PAGES
             ),
         ]
-        assert linker.prefetch_to_storage_memory(transfers) == [1, 2]
+        assert linker.prefetch_to_storage_memory(transfers) == [2]
         assert store.store.batch_is_exist.call_args.args[0] == store._tag_keys(
             ["a_kv", "b_kv", "b_swa"]
         )
@@ -461,6 +465,13 @@ class TestKVControlCache(CustomTestCase):
         assert isinstance(options, ExistOptions) and options.prefetch_to_memory
         store.store.batch_is_exist.return_value = [1, 1, 0]
         assert linker.prefetch_to_storage_memory(transfers) == []
+
+        store.use_probe_key = False
+        store.store.batch_is_exist = Mock(side_effect=[[1, 1, 0, 1, 1, 1], [1, 1, 1]])
+        assert linker.prefetch_to_storage_memory(transfers) == [2]
+        probe, promote = store.store.batch_is_exist.call_args_list
+        assert not probe.kwargs and promote.kwargs["options"].prefetch_to_memory
+        assert promote.args[0] == store._tag_keys(["a_kv", "b_kv", "b_swa"])
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ from sglang.srt.managers.kv_control.contracts import (
     Identifier,
     validated,
 )
-from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
+from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 
 class CacheControlState:

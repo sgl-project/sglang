@@ -472,7 +472,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         result = self.storage.batch_exists_v2(
             list(kv.keys), expanded, exist_options=options
         )
-        return result.restorable_prefix_pages or []
+        pages = result.restorable_prefix_pages or []
+        # TP intersects the reported endpoints. Earlier candidates can need
+        # different window keys, which were probed but never promoted.
+        if any(t.hit_policy == PoolHitPolicy.TRAILING_PAGES for t in expanded):
+            return pages[-1:]
+        return pages
 
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]
