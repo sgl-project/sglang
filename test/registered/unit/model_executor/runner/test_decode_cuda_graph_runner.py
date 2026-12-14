@@ -3,10 +3,9 @@
 Two capture-trace modes plus their precedence:
 
   * **Original single-trace** (``SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE``):
-    ``create_cuda_capture_profile`` builds an *unscheduled* profiler
+    ``create_capture_profile`` builds an *unscheduled* profiler
     (``record_shapes`` only, no schedule / no ``on_trace_ready``); the combined
-    trace is exported in ``finish_cuda_capture_profile`` via
-    ``export_cuda_graph_capture_trace``.
+    trace is exported when the graph adapter finalizes the session.
   * **Per-batch-size traces** (``SGLANG_GRAPH_BATCH_CAPTURE``): a *scheduled*
     profiler (``wait=2, warmup=0, active=1, repeat=0``) with the trace-export
     knobs (record_shapes / with_stack / with_flops / profile_memory) and an
@@ -31,11 +30,13 @@ from unittest import mock
 
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner_backend import capture_profile as profile_mod
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -47,7 +48,7 @@ _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
 
 def _make_fake_self(capture_bs):
     """Stand-in ``self`` with the real precedence helper bound so the env-var
-    gating in ``create_cuda_capture_profile`` applies."""
+    gating in ``create_capture_profile`` applies."""
     fake_self = SimpleNamespace(capture_bs=list(capture_bs))
     fake_self._graph_batch_capture_active = (
         DecodeCudaGraphRunner._graph_batch_capture_active.__get__(fake_self)
@@ -89,14 +90,17 @@ class TestOnTraceReadyNaming(CustomTestCase):
             mock.patch.object(
                 profile_mod, "get_parallel", return_value=SimpleNamespace(tp_rank=rank)
             ),
-            mock.patch.object(profile_mod, "profile") as mock_profile,
+            mock.patch.object(platforms, "_current_platform", CudaSRTPlatform()),
+            mock.patch("torch.profiler.profile") as mock_profile,
             mock.patch("torch.profiler.schedule"),
-            mock.patch("torch.cuda.memory._record_memory_history"),
+            mock.patch.object(CudaSRTPlatform, "memory_history", return_value=None),
         ):
             os.environ.pop(_CAPTURE_TRACE, None)
-            profile_mod.create_cuda_capture_profile(
+            session = profile_mod.create_capture_profile(
                 fake_self._capture_profile_options()
             )
+            session.start()
+            session.stop()
         on_trace_ready = mock_profile.call_args.kwargs["on_trace_ready"]
         return fake_self, on_trace_ready
 

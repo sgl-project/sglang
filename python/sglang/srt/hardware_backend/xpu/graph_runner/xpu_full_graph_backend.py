@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
-from torch.profiler import ProfilerActivity, profile
 
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     arc_allreduce_graph_capture,
@@ -137,30 +136,6 @@ class FullXPUGraphBackend(BaseGraphBackend):
         self._capture_stream: Optional[torch.xpu.Stream] = None
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
-
-    def capture_profile_context(self, options):
-        profile_context = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.XPU],
-            record_shapes=True,
-        )
-        torch.xpu.memory._record_memory_history()
-        return profile_context
-
-    def finish_capture_profile(self, options, prof_context):
-        torch.xpu.memory._dump_snapshot("xpu_graph_runner_memory_usage.pickle")
-        torch.xpu.memory._record_memory_history(enabled=None)
-        log_message = (
-            "Sorted by XPU Time:\n"
-            + prof_context.key_averages(group_by_input_shape=True).table(
-                sort_by="self_xpu_time_total"
-            )
-            + "\n\nSorted by CPU Time:\n"
-            + prof_context.key_averages(group_by_input_shape=True).table(
-                sort_by="self_cpu_time_total"
-            )
-            + "\n\nMemory Usage is saved to xpu_graph_runner_memory_usage.pickle\n"
-        )
-        logger.info(log_message)
 
     @contextmanager
     def capture_session(self, stream: torch.xpu.Stream):

@@ -1,4 +1,4 @@
-"""Serving profiling uses the out-of-tree platform contract."""
+"""Serving and graph profiling share the out-of-tree platform contract."""
 
 import gzip
 import json
@@ -15,6 +15,11 @@ from sglang.srt import platforms
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend.capture_profile import (
+    CaptureProfileOptions,
+    GraphCaptureProfileConfig,
+    create_capture_profile,
+)
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.observability.profile_utils import (
     ProfileManager,
@@ -61,6 +66,11 @@ class CustomProfilerPlatform(ActivityOnlyPlatform):
 
     def export_torch_profiler_trace(self, profiler, path):
         Path(path).write_text("plugin trace")
+
+    def get_graph_capture_profile_config(self):
+        return GraphCaptureProfileConfig(
+            snapshot="graph-memory.pickle", snapshot_in_trace_dir=True
+        )
 
     @contextmanager
     def _history(self):
@@ -165,6 +175,60 @@ class TestProfilingSession(CustomTestCase):
             rpd_start.assert_called_once()
             torch_profile.assert_not_called()
         rpd_stop.assert_called_once_with(export=True)
+
+    def test_activity_only_plugin_has_one_graph_profiler(self):
+        with (
+            tempfile.TemporaryDirectory() as output,
+            patch.object(platforms, "_current_platform", ActivityOnlyPlatform()),
+            patch.object(torch.profiler, "profile", return_value=Mock()) as profile,
+            envs.SGLANG_TORCH_PROFILER_DIR.override(output),
+            envs.SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE.override(True),
+            get_parallel().override(tp_rank=3),
+        ):
+            options = CaptureProfileOptions("Runner", False, lambda: None)
+            with create_capture_profile(options) as session:
+                pass
+            session.finish()
+            self.assertEqual(profile.call_count, 1)
+            self.assertEqual(
+                profile.call_args.kwargs["activities"],
+                [
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ],
+            )
+            profile.return_value.export_chrome_trace.assert_called_once_with(
+                str(
+                    Path(output)
+                    / "graph_capture_profile/cuda_graph_capture-Runner-TP-3.json.gz"
+                )
+            )
+
+    def test_plugin_exports_per_shape_and_cleans_up_on_capture_failure(self):
+        platform = CustomProfilerPlatform()
+        tag = "bs_8"
+        with (
+            tempfile.TemporaryDirectory() as output,
+            patch.object(platforms, "_current_platform", platform),
+            envs.SGLANG_TORCH_PROFILER_DIR.override(output),
+            envs.SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE.override(False),
+            get_parallel().override(tp_rank=1),
+        ):
+            directory = Path(output) / "graph_capture_profile"
+            options = CaptureProfileOptions("Runner", True, lambda: tag)
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                with create_capture_profile(options) as session:
+                    session.step()
+                    tag = "bs_4"
+                    session.step()
+                    tag = "incomplete"
+                    raise RuntimeError("capture failed")
+            self.assertEqual(
+                sorted(path.name for path in directory.iterdir()),
+                ["Runner_bs_4_rank1.json.gz", "Runner_bs_8_rank1.json.gz"],
+            )
+            self.assertIn("stop", platform.events)
+            self.assertEqual(platform.events.count("disable history"), 1)
 
     def test_failed_trace_export_disables_allocator_history(self):
         platform = CustomProfilerPlatform()

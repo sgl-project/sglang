@@ -34,6 +34,16 @@ class CudaDeviceMixin(DeviceMixin):
     def memory_history(self, *, max_entries: int | None = None):
         return record_allocator_history(torch.cuda.memory, max_entries)
 
+    def get_graph_capture_profile_config(self):
+        from sglang.srt.model_executor.runner_backend.capture_profile import (
+            GraphCaptureProfileConfig,
+        )
+
+        return GraphCaptureProfileConfig(
+            snapshot="cuda_graph_runner_memory_usage.pickle",
+            device_time_key="cuda_time_total",
+        )
+
     def get_device_total_memory(self, device_id: int = 0) -> int:
         return int(torch.cuda.get_device_properties(device_id).total_memory)
 
