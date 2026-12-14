@@ -2216,6 +2216,57 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertFalse(_is_grammar_accept_string(whole, "plan"))
                 self.assertFalse(_is_grammar_accept_string(whole, "plan</think>"))
 
+    def test_glm47_post_reasoning_grammar_guards(self):
+        """The variant is attached only when the parser runs, the output opens in
+        the reasoning, and the constraint is the whole-turn EBNF."""
+        self._glm47_chat(splits_at_token_ids=True)
+        tool = Tool.model_validate(_GLM47_ALPHA_TOOL)
+
+        def build(constraint=None, **request_kwargs):
+            request_kwargs.setdefault(
+                "messages", [{"role": "user", "content": "Call alpha."}]
+            )
+            request = ChatCompletionRequest(
+                model="x", tools=[_GLM47_ALPHA_TOOL], **request_kwargs
+            )
+            if constraint is None:
+                return self.chat._glm47_tool_constraint(
+                    request, [tool], thinking_mode=True
+                )[1]
+            with patch.object(
+                FunctionCallParser, "get_structure_constraint", return_value=constraint
+            ):
+                return self.chat._glm47_tool_constraint(
+                    request, [tool], thinking_mode=True
+                )[1]
+
+        def continued(prefix):
+            return [
+                {"role": "user", "content": "Call alpha."},
+                {"role": "assistant", "content": prefix},
+            ]
+
+        self.assertIsNotNone(build())
+        self.assertIsNotNone(
+            build(messages=continued("still thinking"), continue_final_message=True)
+        )
+        for name, kwargs in (
+            # Nothing would split the output where the gate ends the reasoning.
+            ("separate_reasoning=False", {"separate_reasoning": False}),
+            # The prefix closed the reasoning, so the output opens in the answer.
+            (
+                "continued prefix closed the reasoning",
+                {
+                    "messages": continued("done</think>Calling"),
+                    "continue_final_message": True,
+                },
+            ),
+            # Not the whole-turn EBNF: there is no reasoning to take out.
+            ("not full_assistant_ebnf", {"constraint": ("ebnf", 'root ::= "x"')}),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(build(**kwargs))
+
     def test_glm47_request_carries_the_post_reasoning_grammar(self):
         """With reasoning on and a reasoning parser that splits at the token
         ids, the whole-turn glm47 grammar travels with its post-reasoning

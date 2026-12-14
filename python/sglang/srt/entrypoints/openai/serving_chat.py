@@ -2498,16 +2498,20 @@ class OpenAIServingChat(OpenAIServingBase):
         # stays in charge:
         # - a reasoning parser, which sets up the token-id gate, and that
         #   splits the output where the gate does (at the token ids);
+        # - a parser that runs (separate_reasoning), or nothing would split there;
         # - tool_choice "auto": the gated reasoning phase is unconstrained, so a
         #   forced tool call ("required" or named) would no longer be guaranteed;
-        # - output that the grammar and require_reasoning both open in the
-        #   reasoning.
+        # - output that the grammar, require_reasoning and the parser all open in
+        #   the reasoning: a continued prefix that holds the think end does not.
         if (
             constraint is None
+            or constraint[0] != "full_assistant_ebnf"
             or self.reasoning_parser is None
             or not self._reasoning_parser_splits_at_token_ids
+            or not request.separate_reasoning
             or request.tool_choice != "auto"
             or not (grammar_thinking and thinking_mode)
+            or self._continued_prefix_closed_reasoning(request)
         ):
             return constraint, None
 
@@ -2520,6 +2524,23 @@ class OpenAIServingChat(OpenAIServingBase):
             return gated[1] if gated is not None else None
 
         return constraint, reasoning_gated_ebnf
+
+    def _continued_prefix_closed_reasoning(
+        self, request: ChatCompletionRequest
+    ) -> bool:
+        """Whether a continue_final_message prefix already holds the think end,
+        so the output does not open in the reasoning: the reasoning parser reads
+        the prefix that way, while require_reasoning may still say it is open."""
+        if not (
+            request.continue_final_message
+            and request.messages
+            and request.messages[-1].role == "assistant"
+        ):
+            return False
+        think_end = (
+            getattr(self._reasoning_detector, "think_end_token", None) or "</think>"
+        )
+        return think_end in request.continuation_prefix()
 
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
         """Settle the thinking and effort that rendering reads; repeating it
