@@ -1593,7 +1593,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         ragged_layout = forward_batch.ragged_verify_layout
         step0_inplace = (
             replayssm_on
-            and self.state_pool.replayssm_spec_fold
+            and getattr(self.state_pool, "replayssm_spec_fold", False)
             and kda_replayssm_verify_commits_in_place(draft_token_num)
         )
         if step0_inplace:
