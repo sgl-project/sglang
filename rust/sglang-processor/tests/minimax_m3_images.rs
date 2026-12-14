@@ -1,3 +1,6 @@
+//! MiniMax-M3 image chats render as SGLang does for reasoning history, and fall
+//! back when a text input spells the image placeholder.
+
 #![cfg(feature = "render")]
 
 use std::collections::HashMap;
