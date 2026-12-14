@@ -62,6 +62,7 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_gfx95_supported,
     is_hip,
+    is_rdna_supported,
     is_sail,
     is_xpu,
     round_up,
@@ -219,6 +220,9 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
 _use_aiter = use_aiter()
+# Consumer RDNA has no FP4 matrix units or FP4 MoE kernel; MXFP4 experts run as W4A16
+# in triton_kernels' matmul, which upcasts the packed weights with their E8M0 scales.
+_use_rdna_triton_w4a16 = _is_hip and is_rdna_supported()
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -326,7 +330,7 @@ class Mxfp4Config(QuantizationConfig):
         is_checkpoint_mxfp4_serialized = "mxfp4" in quant_method
 
         if _is_hip:
-            if is_gfx95_supported():
+            if is_gfx95_supported() or _use_rdna_triton_w4a16:
                 return cls(
                     is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized
                 )
@@ -468,6 +472,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.use_deepgemm_mxfp4_w4a16_valu,
             self.use_deepgemm_mxfp4_w4a16_mma,
         ) = self._sail_w4a16_modes()
+        self.use_triton_w4a16 = _use_rdna_triton_w4a16
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -559,7 +564,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # pad the intermediate size to be a multiple of 2 * mxfp4_block
         # for to hold non-uniform sharded tensor as well as swizzling
         intermediate_size_per_partition_after_pad = intermediate_size_per_partition
-        if (self.use_marlin and not self.use_mega_moe) or (
+        if self.use_triton_w4a16:
+            # The loader shards whole MX blocks, so a rank's slice is the per-rank
+            # intermediate rounded up to the block; the matmul takes those dims as-is.
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, mxfp4_block
+            )
+        elif (self.use_marlin and not self.use_mega_moe) or (
             self.use_deepgemm_mxfp4_w4a16_valu
         ):
             intermediate_size_per_partition_after_pad = round_up(
@@ -801,6 +812,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             del scale, weight
             layer._mxfp4_backend = "deep_gemm"
+            torch.cuda.empty_cache()
+            return
+
+        if self.use_triton_w4a16:
+            from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                prepare_triton_w4a16_experts,
+            )
+
+            self.triton_w4a16_experts = prepare_triton_w4a16_experts(
+                w13_weight=layer.w13_weight.data,
+                w2_weight=layer.w2_weight.data,
+                w13_scale=layer.w13_weight_scale.data,
+                w2_scale=layer.w2_weight_scale.data,
+                w13_bias=layer.w13_weight_bias.data if self.with_bias else None,
+                w2_bias=layer.w2_weight_bias.data if self.with_bias else None,
+            )
+            # The swizzled experts own the data now; free the loaded tensors before
+            # KV cache sizing.
+            del layer.w13_weight, layer.w2_weight
+            del layer.w13_weight_scale, layer.w2_weight_scale
+            if self.with_bias:
+                del layer.w13_weight_bias, layer.w2_weight_bias
             torch.cuda.empty_cache()
             return
 
@@ -1720,6 +1753,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        # apply() calls triton_kernels directly; there is no MoeRunner.
+        if self.use_triton_w4a16:
+            from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                check_triton_w4a16_supported,
+            )
+
+            check_triton_w4a16_supported(moe_runner_config, allow_alpha_swiglu=True)
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
         if self.use_mega_moe and moe_runner_backend.is_flashinfer_mxfp4():
             # MegaMoE uses this method for weight preparation only and calls
@@ -1906,6 +1948,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self.use_triton_w4a16:
+            from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+                apply_triton_w4a16_experts,
+            )
+
+            cfg = self.moe_runner_config
+            return apply_triton_w4a16_experts(
+                self.triton_w4a16_experts,
+                dispatch_output=dispatch_output,
+                swiglu_limit=cfg.swiglu_limit,
+                gemm1_alpha=cfg.gemm1_alpha,
+                gemm1_clamp_limit=cfg.gemm1_clamp_limit,
+            )
 
         if self.use_deep_gemm:
             # Covers every DeepGEMM flavor: NVIDIA's W4A8 and SAIL's W4A16 /
