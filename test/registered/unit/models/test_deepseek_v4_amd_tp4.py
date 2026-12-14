@@ -475,11 +475,18 @@ def test_engram_dp_shard_reconstruction(group, scatter):
         )
 
 
+@pytest.mark.parametrize("backend", ["breakable", "full"])
 @pytest.mark.parametrize("tokens", [1, 4099], ids=["1", "4099"])
-def test_engram_all_gather_matches_all_reduce(group, tokens):
-    """Eager prefill's all-gather of each rank's own hash columns, sent as fp8, must
-    rebuild the all-reduce's rows bit for bit."""
+def test_engram_all_gather_matches_all_reduce(group, tokens, backend):
+    """Prefill's all-gather of each rank's own hash columns, sent as fp8, must
+    rebuild the all-reduce's rows bit for bit, eager and replayed with new ids from a
+    graph captured as the breakable or the full prefill backend captures it."""
     from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
 
     per_column, columns = 50, 24
     bounds = tuple(range(0, per_column * columns + 1, per_column))
@@ -501,9 +508,30 @@ def test_engram_all_gather_matches_all_reduce(group, tokens):
     # each column's ids inside its own segment, as the hash makes them
     ids = torch.tensor(bounds[:-1]) + torch.randint(0, per_column, (tokens, columns))
     ids = ids.cuda()
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
     reduced = embed._lookup(ids)
-    gathered = embed(ids, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+    gathered = embed(ids, batch)
     assert torch.equal(gathered.view(torch.int16), reduced.view(torch.int16))
+    full = backend == "full"
+    graph = torch.cuda.CUDAGraph() if full else BreakableCUDAGraph()
+    capture_graph = torch.cuda.graph if full else BreakableCUDAGraphCapture
+    with (
+        patch.object(embed, "_reduce_owned_rows", side_effect=AssertionError),
+        group.graph_capture() as capture,
+        nullcontext() if full else enable_breakable_cuda_graph(),
+    ):
+        embed(ids, batch)
+        with capture_graph(
+            graph, stream=capture.stream, capture_error_mode="thread_local"
+        ):
+            output = embed(ids, batch)
+    for _ in range(2):
+        ids.copy_(
+            torch.tensor(bounds[:-1]) + torch.randint(0, per_column, (tokens, columns))
+        )
+        graph.replay()
+        reduced = embed._lookup(ids)
+        assert torch.equal(output.view(torch.int16), reduced.view(torch.int16))
 
 
 if __name__ == "__main__":

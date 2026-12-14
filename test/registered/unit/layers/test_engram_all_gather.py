@@ -2,7 +2,6 @@
 all-reduce lookup, TP ranks emulated in one process on one GPU: bitwise equal."""
 
 import unittest
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,7 +9,6 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.engram import EngramEmbedding, shard_range
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_cuda, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -145,49 +143,6 @@ class TestEngramAllGatherLookup(CustomTestCase):
         for world in (2, 3, 4, 8):
             with self.subTest(world=world):
                 self._check(world, 9, seed=world, edges=True)
-
-    def _takes_all_gather(self, mode, *guards):
-        weight, scale = _table([60] * COLUMNS, 1)
-        bounds = tuple(range(0, 60 * COLUMNS + 1, 60))
-        shard = _shard(weight, scale, bounds, 0, 4)
-        ids = _ids(bounds, 3, 1).cuda()
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch(
-                    "sglang.srt.layers.engram.get_parallel",
-                    return_value=_layout(0, None),
-                )
-            )
-            for guard in guards:
-                stack.enter_context(patch(guard, return_value=True))
-            gathered = stack.enter_context(patch.object(shard, "_all_gather_lookup"))
-            reduced = stack.enter_context(patch.object(shard, "_lookup"))
-            shard(ids, SimpleNamespace(forward_mode=mode))
-        self.assertNotEqual(gathered.called, reduced.called)
-        return gathered.called
-
-    def test_only_eager_prefill_takes_the_all_gather(self):
-        modes = (
-            ForwardMode.EXTEND,
-            ForwardMode.MIXED,
-            ForwardMode.DECODE,
-            ForwardMode.TARGET_VERIFY,
-        )
-        for mode in modes:
-            with self.subTest(mode=mode):
-                self.assertEqual(
-                    self._takes_all_gather(mode),
-                    mode in (ForwardMode.EXTEND, ForwardMode.MIXED),
-                )
-
-    def test_graph_capture_keeps_the_all_reduce(self):
-        guards = (
-            "torch.cuda.is_current_stream_capturing",
-            "sglang.srt.layers.engram.is_in_breakable_cuda_graph",
-        )
-        for guard in guards:
-            with self.subTest(guard=guard):
-                self.assertFalse(self._takes_all_gather(ForwardMode.EXTEND, guard))
 
 
 if __name__ == "__main__":

@@ -145,8 +145,9 @@ Otherwise (host tables, or GPUs without NVLink between them) it picks a collecti
 
 On ROCm, `all_gather` is an explicit option; `auto` never picks it. Each rank sends the stored FP8
 rows and scales of the hash columns it holds, and every rank dequantizes all of them: the same bits
-as the all-reduce. It applies to eager prefill; decode, CUDA graphs and prefill chunks that context
-parallelism splits keep the all-reduce. For one 16K-token chunk at TP4 it moves 26 MB per Engram
+as the all-reduce. It applies to prefill, eager or in a prefill CUDA graph; decode, target verify and
+prefill chunks that context parallelism splits keep the all-reduce.
+For one 16K-token chunk at TP4 it moves 26 MB per Engram
 layer instead of 201 MB. On MI355X at TP4 with 16 users and 60K-128K input tokens it lowered mean
 TTFT by 2-10 % and raised throughput by 1-5 % (two runs per arm, both orders). With 4 users there
 was no repeatable change (TPOT moves 10-20 % between runs of the same setting), so `auto` does not

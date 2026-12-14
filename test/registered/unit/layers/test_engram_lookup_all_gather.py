@@ -1,6 +1,8 @@
 """Engram lookup `all_gather`: the --engram-config value, which `auto` never picks,
-its start-up checks, and the hash property its shard indexing relies on. CPU only."""
+its start-up checks, which batches take it, and the hash property its shard
+indexing relies on. CPU only."""
 
+import itertools
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from sglang.srt.layers.engram import (
     EngramLayout,
     resolve_engram_config,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -116,6 +119,42 @@ class TestEngramAllGatherStartup(CustomTestCase):
                 column_bounds=bounds,
                 mxfp4=True,
             )
+
+
+class TestEngramAllGatherRouting(CustomTestCase):
+    def test_prefill_takes_it_in_and_out_of_graphs(self):
+        """A 16K-chunk DeepSeek-V4.1 server runs every prefill batch inside the
+        breakable prefill graph, so a capture or graph guard leaves the all-gather
+        unused. Decode and target verify keep the all-reduce."""
+        bounds = tuple(range(0, 10 * COLUMNS + 1, 10))
+        ids = torch.tensor(bounds[:-1]).repeat(3, 1)
+        prefill = (ForwardMode.EXTEND, ForwardMode.MIXED)
+        modes = (*prefill, ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+        states = itertools.product(modes, (False, True), (False, True))
+        with _all_gather_rank0():
+            embed = EngramEmbedding(
+                num_embeddings=bounds[-1], dim=256, layer_id=1, column_bounds=bounds
+            )
+            for mode, capturing, breakable in states:
+                with (
+                    self.subTest(mode=mode, capturing=capturing, breakable=breakable),
+                    patch(
+                        "torch.cuda.is_current_stream_capturing",
+                        return_value=capturing,
+                    ),
+                    patch(
+                        "sglang.srt.layers.engram.is_in_breakable_cuda_graph",
+                        return_value=breakable,
+                    ),
+                    patch.object(
+                        embed, "_all_gather_lookup", return_value="all_gather"
+                    ),
+                    patch.object(embed, "_lookup", return_value="all_reduce"),
+                ):
+                    self.assertEqual(
+                        embed(ids, SimpleNamespace(forward_mode=mode)),
+                        "all_gather" if mode in prefill else "all_reduce",
+                    )
 
 
 class TestEngramHashColumns(CustomTestCase):

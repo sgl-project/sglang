@@ -1555,7 +1555,7 @@ class EngramEmbedding(nn.Module):
         if self._all_gather_columns:
             log_info_on_rank0(
                 logger,
-                f"Engram layer {layer_id}: eager prefill all-gathers the fp8 rows of "
+                f"Engram layer {layer_id}: prefill all-gathers the fp8 rows of "
                 f"{self._cols_per_rank} hash columns per rank",
             )
 
@@ -1713,8 +1713,6 @@ class EngramEmbedding(nn.Module):
             self._all_gather_columns
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
-            and not torch.cuda.is_current_stream_capturing()
-            and not is_in_breakable_cuda_graph()
         ):
             return self._all_gather_lookup(indices)
         return self._lookup(indices)
@@ -1771,6 +1769,7 @@ class EngramEmbedding(nn.Module):
     def _all_gather_lookup(self, indices: torch.Tensor) -> torch.Tensor:
         # Every rank all-gathers its own columns' stored fp8 rows and scales, then
         # dequantizes all of them with the all-reduce lookup's kernel: bitwise the same.
+        # Prefill CUDA graphs capture it, so it reads no device value on the host.
         if indices.shape[0] == 0:
             return self.new_rows(indices)
         parallel = get_parallel()
