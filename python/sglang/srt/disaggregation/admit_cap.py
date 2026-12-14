@@ -6,20 +6,20 @@ extra co-runner raises the per-token cost of every co-runner, while the time a
 request waits before it is admitted is not part of its inter-token latency: its
 first token is streamed with its first decode output, after admission.
 
-With ``SGLANG_PD_DECODE_ADMIT_CAP=k`` on a PD decode server:
+With ``--disaggregation-decode-admission-cap k`` on a PD decode server:
 
 * a waiting request is admitted at once only while fewer than ``k`` unfinished
   requests run, and never past ``max_running_requests``;
-* ``SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS=W`` admits the queue head anyway once it
-  has waited ``W`` ms (unset: no guard);
+* ``--disaggregation-decode-admission-max-wait-ms W`` admits the queue head
+  anyway once it has waited ``W`` ms (unset: no guard);
 * health-check requests are never held.
 
 Every rank of a decode engine must admit the same requests. The queue order and
 the running set are the same on all ranks, but the guard's clock is not, so the
 number of expired head requests is MAX-reduced over the attention TP and
 attention CP CPU groups. That reduction runs only while the cap holds a request
-back and a guard is set. The cap is off under pipeline parallelism, where a
-collective at batch selection could deadlock.
+back and a guard is set. Server-arg validation refuses the cap under pipeline
+parallelism, where a collective at batch selection could deadlock.
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.checksum import is_health_check_req
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -181,26 +180,15 @@ class DecodeAdmitCap:
 
 def maybe_create_decode_admit_cap(
     *,
-    pp_size: int,
+    k: int,
+    max_wait_ms: Optional[float],
     sync_groups: Sequence[Optional[dist.ProcessGroup]],
     log_stats: bool,
 ) -> Optional[DecodeAdmitCap]:
-    """The decode admission cap from the environment; None when it is off."""
-    # TODO(nvpohanh): replace the two env vars with server args.
-    k = envs.SGLANG_PD_DECODE_ADMIT_CAP.get()
+    """The decode admission cap; None when it is off (``k`` is 0)."""
     if k <= 0:
         return None
-    if pp_size > 1:
-        logger.warning(
-            "PD decode admit cap off: not supported with pipeline parallelism "
-            "(pp_size=%d)",
-            pp_size,
-        )
-        return None
-    max_wait_ms = envs.SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS.get()
-    max_wait_s = (
-        math.inf if max_wait_ms is None or max_wait_ms < 0 else max_wait_ms / 1000.0
-    )
+    max_wait_s = math.inf if max_wait_ms is None else max_wait_ms / 1000.0
     cap = DecodeAdmitCap(
         k=k,
         max_wait_s=max_wait_s,

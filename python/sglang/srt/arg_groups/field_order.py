@@ -610,5 +610,7 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    "disaggregation_decode_admission_cap",
+    "disaggregation_decode_admission_max_wait_ms",
 )
 # fmt: on

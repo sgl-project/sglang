@@ -1936,7 +1936,8 @@ class Scheduler(
             )
 
             self.disagg_decode_admit_cap = maybe_create_decode_admit_cap(
-                pp_size=get_parallel().pp_size,
+                k=get_disagg().disaggregation_decode_admission_cap,
+                max_wait_ms=get_disagg().disaggregation_decode_admission_max_wait_ms,
                 sync_groups=[self.attn_tp_cpu_group, self.attn_cp_cpu_group],
                 log_stats=get_parallel().tp_rank == 0,
             )

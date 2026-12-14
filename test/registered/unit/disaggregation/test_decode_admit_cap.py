@@ -2,13 +2,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.admit_cap import (
     DecodeAdmitCap,
     maybe_create_decode_admit_cap,
 )
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
-from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -133,36 +133,77 @@ class TestDecodeAdmitCap(CustomTestCase):
 
 
 class TestMaybeCreateDecodeAdmitCap(CustomTestCase):
-    def test_off_unless_set_and_off_under_pp(self):
-        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(0):
-            self.assertIsNone(
-                maybe_create_decode_admit_cap(
-                    pp_size=1, sync_groups=[], log_stats=False
-                )
+    def test_off_when_cap_is_zero(self):
+        self.assertIsNone(
+            maybe_create_decode_admit_cap(
+                k=0, max_wait_ms=None, sync_groups=[], log_stats=False
             )
-        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1):
-            self.assertIsNone(
-                maybe_create_decode_admit_cap(
-                    pp_size=2, sync_groups=[], log_stats=False
-                )
-            )
+        )
 
     def test_reads_cap_and_max_wait_in_ms(self):
-        with (
-            envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1),
-            envs.SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS.override(1500),
-        ):
-            cap = maybe_create_decode_admit_cap(
-                pp_size=1, sync_groups=[None], log_stats=False
-            )
+        cap = maybe_create_decode_admit_cap(
+            k=1, max_wait_ms=1500, sync_groups=[None], log_stats=False
+        )
         self.assertEqual(cap.k, 1)
         self.assertAlmostEqual(cap.max_wait_s, 1.5)
 
-        with envs.SGLANG_PD_DECODE_ADMIT_CAP.override(1):
-            cap = maybe_create_decode_admit_cap(
-                pp_size=1, sync_groups=[], log_stats=False
-            )
+        cap = maybe_create_decode_admit_cap(
+            k=1, max_wait_ms=None, sync_groups=[], log_stats=False
+        )
         self.assertEqual(cap.max_wait_s, float("inf"))
+
+
+class TestDecodeAdmissionCapServerArgs(CustomTestCase):
+    def _validate(self, **kwargs):
+        kwargs.setdefault("disaggregation_mode", "decode")
+        server_args = ServerArgs(
+            model_path="dummy", disaggregation_transfer_backend="nixl", **kwargs
+        )
+        handle_pd_disaggregation(server_args)
+
+    def test_accepts_cap_on_a_decode_server(self):
+        self._validate(disaggregation_decode_admission_cap=1)
+        self._validate(
+            disaggregation_decode_admission_cap=1,
+            disaggregation_decode_admission_max_wait_ms=1500,
+        )
+        self._validate(
+            disaggregation_mode="prefill",
+            enable_pd_role_switch=True,
+            moe_a2a_backend="none",
+            disaggregation_decode_admission_cap=1,
+        )
+
+    def test_rejects_invalid_values(self):
+        cases = [
+            (dict(disaggregation_decode_admission_cap=-1), "must be >= 0"),
+            (
+                dict(disaggregation_decode_admission_max_wait_ms=1500),
+                "requires --disaggregation-decode-admission-cap > 0",
+            ),
+            (
+                dict(
+                    disaggregation_decode_admission_cap=1,
+                    disaggregation_decode_admission_max_wait_ms=-1,
+                ),
+                "must be >= 0",
+            ),
+        ]
+        for kwargs, msg in cases:
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, msg):
+                self._validate(**kwargs)
+
+    def test_rejects_cap_outside_decode_and_under_pp(self):
+        for mode in ("prefill", "null"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "requires --disaggregation-mode"),
+            ):
+                self._validate(
+                    disaggregation_mode=mode, disaggregation_decode_admission_cap=1
+                )
+        with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+            self._validate(disaggregation_decode_admission_cap=1, pp_size=2)
 
 
 class TestPrebuiltBatchHonoursCap(CustomTestCase):
@@ -182,6 +223,7 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
             enable_priority_scheduling=False,
             req_to_token_pool=SimpleNamespace(size=8),
             max_running_requests=8,
+            get_max_running_requests=lambda: 8,
             token_to_kv_pool_allocator=None,
             tree_cache=None,
             model_config=None,
