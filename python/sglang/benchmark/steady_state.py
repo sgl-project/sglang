@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -72,7 +74,9 @@ def find_steady_state_window(
             intervals.append((event_time, next_time, concurrency))
 
     peak_concurrency = max((item[2] for item in intervals), default=0)
-    threshold = max(1, int(np.ceil(peak_concurrency * concurrency_ratio)))
+    # Avoid rounding an exact occupancy boundary up a whole request, e.g.
+    # 100 * 0.55 evaluates to 55.00000000000001 in binary floating point.
+    threshold = max(1, math.ceil(peak_concurrency * Decimal(str(concurrency_ratio))))
 
     spans: List[Tuple[float, float]] = []
     span_start: Optional[float] = None
