@@ -196,7 +196,9 @@ def prepare_host_pool_config(
         if not 0 <= device_id < root.layer_num:
             raise ValueError(f"device layer {device_id} outside [0, {root.layer_num})")
     for pool, pools in zip(packed_draft_device_pools, drafts):
-        if set(pools) != set(targets):
+        # A draft may lack a target sidecar (a dense draft beside SDSA's index
+        # keys); it may not carry one the target lacks.
+        if PoolName.KV not in pools or not set(pools) <= set(targets):
             raise ValueError(
                 f"packed draft pools {tuple(pools)} differ from target {tuple(targets)}"
             )
@@ -218,7 +220,7 @@ def prepare_host_pool_config(
     sidecars = tuple(
         _prepare_sidecar(
             info,
-            tuple(pools[name] for pools in drafts),
+            tuple(pools[name] for pools in drafts if name in pools),
             model_layer_ids=root.model_layer_ids,
             owned_layer_range=owned_range,
             layer_mapping=mapping,

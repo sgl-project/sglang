@@ -15,8 +15,9 @@
 Every full-attention layer keeps one BF16 index key per KV slot, so a key's
 cache row is its KV slot and its lifecycle rides the KV allocator and radix
 tree. With a KV page of 64 tokens the cache reads as FlashInfer SDSA's
-``[pages, 64, index_head_dim]`` key layout. PD transfer and HiCache offload do
-not carry these keys (create_sdsa_backend rejects both).
+``[pages, 64, index_head_dim]`` key layout. HiCache offload carries the keys as
+an INDEXER sidecar of the KV host pool, one 64-key page row per KV page. PD
+transfer does not (create_sdsa_backend rejects it).
 """
 
 from __future__ import annotations
@@ -27,6 +28,12 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 
 SDSA_INDEX_DTYPE = torch.bfloat16
@@ -105,6 +112,23 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
+
+    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
+        # Full KV is supplied by full_kv_pool. The index keys ride its slots and
+        # page rows, one key per token (compress_ratio 1), as [slots, 1, dim] rows.
+        return (
+            DevicePoolInfo(
+                pool_name=PoolName.INDEXER,
+                indices_from_pool=PoolName.KV,
+                layer_ids=tuple(self.full_attention_layer_id_mapping),
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=self.page_size,
+                    compress_ratio=1,
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    buffers=tuple(b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool),
+                ),
+            ),
+        )
 
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         """``[num_slots, index_head_dim]``, indexed by KV slot."""

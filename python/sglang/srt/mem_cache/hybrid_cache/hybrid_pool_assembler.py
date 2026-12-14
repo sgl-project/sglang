@@ -1957,11 +1957,10 @@ def _build_qsa_indexer_host_pool(
     *, config: HostPoolConfig, root_host_pool: Any
 ) -> QSAIndexerPoolHost:
     info = config.buffer_info
-    # Compressed rows span several tokens, so the host moves whole KV pages
-    # and indexes buffers by device layer.
+    # Compressed rows span several tokens (SDSA's ratio 1 is one key per token),
+    # so the host moves whole KV pages and indexes buffers by device layer.
     if (
-        info.compress_ratio == 1
-        or info.page_size != root_host_pool.page_size
+        info.page_size != root_host_pool.page_size
         or any(host != device for device, host in config.device_to_host_layer.items())
     ):
         raise ValueError(

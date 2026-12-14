@@ -145,7 +145,7 @@ def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1):
     )
 
 
-def _create(*, disagg="null", hicache=False, full_backend=None, index_head_dim=128):
+def _create(*, disagg="null", full_backend=None, index_head_dim=128):
     full_backend = full_backend or TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     with (
         patch(
@@ -155,10 +155,6 @@ def _create(*, disagg="null", hicache=False, full_backend=None, index_head_dim=1
         patch(
             f"{_MODULE}.get_disagg",
             return_value=SimpleNamespace(disaggregation_mode=disagg),
-        ),
-        patch(
-            f"{_MODULE}.get_memory",
-            return_value=SimpleNamespace(enable_hierarchical_cache=hicache),
         ),
         patch(f"{_MODULE}.SdsaAttnBackend", return_value="sdsa"),
     ):
@@ -176,11 +172,35 @@ class TestCreateSdsaBackend(CustomTestCase):
     def test_unsupported_setups_are_rejected(self):
         with self.assertRaises(ValueError):
             _create(full_backend=object())
-        # The index-key cache is not part of PD transfer or HiCache offload.
+        # The index-key cache is not part of PD transfer.
         with self.assertRaises(NotImplementedError):
             _create(disagg="decode")
-        with self.assertRaises(NotImplementedError):
-            _create(hicache=True)
+
+
+class TestSdsaIndexKeySidecar(CustomTestCase):
+    def test_index_keys_are_an_indexer_sidecar_of_the_kv_pool(self):
+        from sglang.srt.mem_cache.device_pool_info import (
+            IndexKeyBufferInfo,
+            IndexKeyLayout,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        pool = SdsaTokenToKVPool.__new__(SdsaTokenToKVPool)
+        pool.page_size = 64
+        pool.full_attention_layer_id_mapping = {0: 0, 3: 1, 7: 2}
+        pool.sdsa_index_k_buffer_pool = list(torch.zeros(3, 128, 16).unbind(0))
+        (info,) = pool.get_device_pool_infos()
+        self.assertIs(info.pool_name, PoolName.INDEXER)
+        self.assertIs(info.indices_from_pool, PoolName.KV)
+        self.assertEqual(info.layer_ids, (0, 3, 7))
+        buffer_info = info.buffer_info
+        self.assertIsInstance(buffer_info, IndexKeyBufferInfo)
+        self.assertIs(buffer_info.key_layout, IndexKeyLayout.KEY_ROWS)
+        self.assertEqual(buffer_info.compress_ratio, 1)
+        # One key per KV slot, viewed as [slots, 1, dim] rows without a copy.
+        for buffer, source in zip(buffer_info.buffers, pool.sdsa_index_k_buffer_pool):
+            self.assertEqual(tuple(buffer.shape), (128, 1, 16))
+            self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
 
 class TestSdsaAttnBackendInit(CustomTestCase):
