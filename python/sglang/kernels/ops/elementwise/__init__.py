@@ -29,6 +29,7 @@ del _fn
 for _op in (
     "elementwise.fused_qwen4_gate_value",
     "elementwise.fused_qwen4_gate_reduce",
+    "elementwise.fused_qwen4_norm_gate_norm",
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_gate")
 del _op
