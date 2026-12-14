@@ -643,6 +643,12 @@ class HiCacheStorage(ABC):
         """
         pass
 
+    def batch_set_counted(self, keys: List[str], values: Optional[Any] = None) -> int:
+        """Pages stored before the first failure. The default is all-or-nothing;
+        a backend that commits pages incrementally (e.g. HiCacheFile) overrides
+        this to report the pages that landed before a rejection."""
+        return len(keys) if self.batch_set(keys, values) else 0
+
     @abstractmethod
     def exists(self, key: str) -> bool:
         """

@@ -2167,6 +2167,9 @@ class HybridCacheController(BaseHiCacheController):
             # Sidecar backup also carries caller + trace ids so its mooncake
             # spans correlate to the backup root; no request_id (per-node).
             results = {}
+            # Pools the success scan already cleared, keyed to their known hit
+            # length, so the final tally need not re-scan them.
+            full_hits: dict[str, int] = {}
             stopped = False
             # The failure metrics and the non-writer success check below read
             # the same per-page scan; skip it when neither does.
@@ -2190,8 +2193,17 @@ class HybridCacheController(BaseHiCacheController):
                 if scan_outcomes:
                     # Record this group's outcome before the next backend
                     # call: a later group's exception must not lose it.
-                    self._record_sidecar_unwritten(operation, transfers, group_results)
-            pool_hits = count_pool_hits(results)
+                    self._record_sidecar_unwritten(
+                        operation, transfers, group_results, full_hits
+                    )
+            # Pool names are unique across groups, so a name cleared by the
+            # success scan maps to exactly one result; reuse that length and
+            # re-scan only the pools the scan left (all of them when it was
+            # skipped), keeping every hit count identical to count_pool_hits.
+            pool_hits = count_pool_hits(
+                {name: rs for name, rs in results.items() if name not in full_hits}
+            )
+            pool_hits.update(full_hits)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
             if operation.sidecar_unwritten_by_pool:
                 operation.failed = True
@@ -2235,11 +2247,14 @@ class HybridCacheController(BaseHiCacheController):
         operation,
         transfers: list[PoolTransfer],
         group_results: dict,
+        full_hits: Optional[dict] = None,
     ) -> None:
         """Count the pages a chain group's returned results left unwritten.
 
         A malformed or short per-pool result credits nothing: the pages it
         does not vouch for are not on storage as far as the ack can tell.
+        When full_hits is given, a fully written pool records its hit length
+        there so the caller can skip re-scanning it.
         """
         for transfer in transfers:
             expected = self._transfer_expected_pages(transfer)
@@ -2247,6 +2262,9 @@ class HybridCacheController(BaseHiCacheController):
             if isinstance(result, (list, tuple)) and len(result) == expected:
                 if all(result):
                     # The common case: one native scan, no per-page counting.
+                    # Every page is a hit; reuse that length downstream.
+                    if full_hits is not None:
+                        full_hits[transfer.name] = expected
                     continue
                 written = sum(bool(ok) for ok in result)
             else:

@@ -1791,17 +1791,12 @@ class HiCacheController:
         """Returns the number of pages written. A backend that commits pages
         one at a time reports its progress through batch_set_counted (the
         file backend's earlier pages are already on disk when a later one
-        fails); the plain batch_set interface stays all-or-nothing."""
+        fails); the base batch_set_counted stays all-or-nothing."""
         data = [
             self.storage_host_pool.get_data_page(host_indices[i * self.page_size])
             for i in range(len(hash_values))
         ]
-        counted = getattr(self.storage_backend, "batch_set_counted", None)
-        if counted is not None:
-            return counted(hash_values, data)
-        if self.storage_backend.batch_set(hash_values, data):
-            return len(hash_values)
-        return 0
+        return self.storage_backend.batch_set_counted(hash_values, data)
 
     def _kv_sharded_page_set(
         self, hash_values, host_indices, extra_info=None, *, zero_copy=False
@@ -1856,10 +1851,9 @@ class HiCacheController:
             return 0
         if not self.kv_sharded_page_io:
             return total
-        positions, _ = self.storage_host_pool.owned_storage_pages(
+        return self.storage_host_pool.owned_storage_page_count(
             operation.host_indices[tail_start * self.page_size :]
         )
-        return len(positions)
 
     # Backup batch by batch
     def _page_backup(self, operation):

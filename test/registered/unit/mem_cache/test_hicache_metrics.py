@@ -11,7 +11,12 @@ import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from sglang.srt.managers.cache_controller import HiCacheController, StorageOperation
-from sglang.srt.mem_cache.hicache_storage import HiCacheFile, PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorage,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -210,7 +215,7 @@ class TestBackupOutcome(CustomTestCase):
         controller = self._base_controller(mock.Mock(side_effect=[2, 1]))
         controller.kv_sharded_page_io = True
         controller.storage_host_pool = mock.Mock()
-        controller.storage_host_pool.owned_storage_pages.return_value = ([0], None)
+        controller.storage_host_pool.owned_storage_page_count.return_value = 1
         operation = _storage_operation(StorageOperation, 6, self.page_size)
 
         with mock.patch("sglang.srt.managers.cache_controller.STORAGE_BATCH_SIZE", 2):
@@ -220,7 +225,9 @@ class TestBackupOutcome(CustomTestCase):
         # One page the backend rejected in the batch, plus the one owned
         # page of the two-page tail.
         self.assertEqual(operation.unwritten_pages, 2)
-        (tail_indices,), _ = controller.storage_host_pool.owned_storage_pages.call_args
+        (tail_indices,), _ = (
+            controller.storage_host_pool.owned_storage_page_count.call_args
+        )
         self.assertEqual(int(tail_indices[0]), 4 * self.page_size)
 
     def test_component_results_fold_to_pages(self):
@@ -240,17 +247,25 @@ class TestBackupOutcome(CustomTestCase):
         self.assertEqual(written, 1)
 
     def test_generic_page_set_uses_counted_progress(self):
-        # The file backend commits pages one at a time and reports how many
-        # landed; a backend without the hook stays all-or-nothing.
+        # The backup path reports progress through batch_set_counted: a backend
+        # that commits pages one at a time counts how many landed.
         controller = self._base_controller(None)
         controller.storage_host_pool = mock.Mock()
         counting = SimpleNamespace(batch_set_counted=lambda keys, values: 1)
         controller.storage_backend = counting
         self.assertEqual(controller._generic_page_set(["h0", "h1"], torch.arange(8)), 1)
 
-        plain = SimpleNamespace(batch_set=lambda keys, values: False)
-        controller.storage_backend = plain
-        self.assertEqual(controller._generic_page_set(["h0", "h1"], torch.arange(8)), 0)
+    def test_base_batch_set_counted_is_all_or_nothing(self):
+        # A backend that implements only batch_set inherits the base default,
+        # so a batch either fully lands or counts as zero pages written.
+        failing = SimpleNamespace(batch_set=lambda keys, values=None: False)
+        self.assertEqual(
+            HiCacheStorage.batch_set_counted(failing, ["h0", "h1"], [0, 0]), 0
+        )
+        succeeding = SimpleNamespace(batch_set=lambda keys, values=None: True)
+        self.assertEqual(
+            HiCacheStorage.batch_set_counted(succeeding, ["h0", "h1"], [0, 0]), 2
+        )
 
     def test_file_backend_counts_pages_before_the_failure(self):
         backend = HiCacheFile.__new__(HiCacheFile)
