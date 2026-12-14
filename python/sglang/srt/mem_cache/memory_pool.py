@@ -5058,6 +5058,10 @@ class HybridLinearKVPool(KVCache):
             )
 
     def get_v_head_dim(self):
+        if getattr(self.full_kv_pool, "layer_num", None) == 0 and hasattr(
+            self.full_kv_pool, "get_v_head_dim"
+        ):
+            return self.full_kv_pool.get_v_head_dim()
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
         return self.full_kv_pool.get_value_buffer(self.full_kv_pool.start_layer).shape[
@@ -5498,6 +5502,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             yield
         finally:
             self._backed_view_rows = None
+
+    def get_v_head_dim(self):
+        return self.kv_lora_rank
 
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
@@ -7189,6 +7196,10 @@ class MiniMaxSparseKVPool(KVCache):
         )
 
     def get_v_head_dim(self):
+        if getattr(self.main_pool, "layer_num", None) == 0 and hasattr(
+            self.main_pool, "get_v_head_dim"
+        ):
+            return self.main_pool.get_v_head_dim()
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
         return self.main_pool.get_value_buffer(self.main_pool.start_layer).shape[-1]
