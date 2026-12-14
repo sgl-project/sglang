@@ -51,8 +51,10 @@ def forward_mla_attention_npu(
         )
         if backend.use_dsa:
             mode = forward_batch.forward_mode
-            if module._dcp_v_weights is not None and (
-                mode.is_decode() or mode.is_target_verify()
+            if (
+                module._dcp_v_weights is not None
+                and attn_output.shape[0] >= 512
+                and (mode.is_decode() or mode.is_target_verify())
             ):
                 from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
 

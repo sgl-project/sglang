@@ -503,14 +503,13 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
         )
 
     def test_dsa_projects_each_head_before_dcp_merge(self):
-        out = torch.arange(24.0).view(3, 2, 4)
-        lse = torch.arange(6.0).view(3, 2)
+        out = torch.arange(512 * 2 * 4, dtype=torch.float32).view(512, 2, 4)
         weights = torch.arange(16.0).view(2, 4, 2)
         module = SimpleNamespace(
             num_local_heads=1,
             kv_lora_rank=4,
             _dcp_v_weights=weights,
-            attn_mqa_for_dcp_decode=lambda *a, **kw: (out, lse),
+            attn_mqa_for_dcp_decode=lambda q, *a, **kw: (q, q[..., 0]),
         )
         backend = SimpleNamespace(
             use_dsa=True, dcp_size=2, uses_dcp_partial_attention=lambda _: True
@@ -524,16 +523,18 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
             patch.object(_dcp, "cp_lse_ag_out_rs_mla_npu", lambda x, *_: x[:, 1:]),
             rc.get_parallel().override(dcp_group=_FakeGroup(2)),
         ):
-            for mode, expected in (
-                (ForwardMode.DECODE, projected),
-                (ForwardMode.TARGET_VERIFY, projected),
-                (ForwardMode.EXTEND, out),
+            for mode, rows, expected in (
+                (ForwardMode.DECODE, 511, out),
+                (ForwardMode.DECODE, 512, projected),
+                (ForwardMode.TARGET_VERIFY, 512, projected),
+                (ForwardMode.EXTEND, 512, out),
             ):
                 batch = SimpleNamespace(forward_mode=mode)
+                q = out[:rows]
                 result = _dcp.forward_mla_attention_npu(
-                    module, backend, batch, out, out, out, out
+                    module, backend, batch, q, q, q, q
                 )
-                torch.testing.assert_close(result, expected[:, 1:])
+                torch.testing.assert_close(result, expected[:rows, 1:])
 
     def test_lse_merge_world_size_one_is_identity(self):
         group = _FakeGroup(world_size=1)
