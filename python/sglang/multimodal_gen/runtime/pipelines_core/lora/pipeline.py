@@ -366,6 +366,8 @@ class LoRAPipeline(ComposedPipelineBase):
     # Adapters the layers carry for the current batch; None is the server's own.
     _request_lora: tuple[LoRAAdapterRequest, ...] | None = None
     _request_nicknames: tuple[str, ...] = ()
+    # module -> the request adapters' nicknames; replaced, never mutated in place
+    _request_module_nicknames: dict[str, tuple[str, ...]] = {}
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -1323,7 +1325,10 @@ class LoRAPipeline(ComposedPipelineBase):
 
         Returns copies, so callers can modify them without touching the cache.
         """
-        nicknames, _ = self.cur_adapter_config.get(module_name, ([], []))
+        if self._request_lora is not None:
+            nicknames = self._request_module_nicknames.get(module_name, ())
+        else:
+            nicknames, _ = self.cur_adapter_config.get(module_name, ([], []))
         return [dict(self.loaded_adapter_metadata.get(n, {})) for n in nicknames]
 
     def _invalidate_lora_conditioning(self):
@@ -1903,6 +1908,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 for layer in layers.values()
             ]
         self._request_lora = _REQUEST_LORA_UNKNOWN
+        self._request_module_nicknames = {}
         set_request_lora_graph_key(_REQUEST_LORA_UNKNOWN)
         if plan is None:
             self._switch_lora_layers(self._restore_server_lora_state)
@@ -1912,6 +1918,9 @@ class LoRAPipeline(ComposedPipelineBase):
             self._request_nicknames = tuple(
                 {n: None for _, _, names, _, _ in plan for n in names}
             )
+            self._request_module_nicknames = {
+                module_name: tuple(names) for module_name, _, names, _, _ in plan
+            }
         self._request_lora = adapters
         set_request_lora_graph_key(adapters)
 
@@ -2115,6 +2124,11 @@ class LoRAPipeline(ComposedPipelineBase):
             self.loaded_adapter_alphas,
         ):
             cache.pop(nickname, None)
+        self.loaded_adapter_metadata = {
+            name: metadata
+            for name, metadata in self.loaded_adapter_metadata.items()
+            if name != nickname
+        }
         self._request_registry.forget(nickname)
 
     def get_lora_status(self) -> dict[str, Any]:
