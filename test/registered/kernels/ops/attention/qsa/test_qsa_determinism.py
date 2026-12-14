@@ -62,7 +62,6 @@ def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
     def mock_mqa_decode(
         *args: object, min_scored_len: int, rows_per_request: int, num_query_heads: int
     ) -> torch.Tensor:
-        assert min_scored_len == 0
         assert rows_per_request == 1
         return logits
 

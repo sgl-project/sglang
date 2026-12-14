@@ -48,6 +48,17 @@ def qsa_fast_topk(
 
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
+            from sglang.kernels.ops.attention.fast_topk import (
+                _FAST_TOPK_SUPPORTED_K,
+                fast_topk,
+            )
+
+            if topk in _FAST_TOPK_SUPPORTED_K:
+                # Bitwise equal to the FlashInfer call below (order and ties) and faster
+                # on H200; FlashInfer serves the other k.
+                return fast_topk(
+                    logits, lengths, topk=topk, row_starts=starts, deterministic=True
+                )
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
