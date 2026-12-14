@@ -485,3 +485,63 @@ def test_editing_graph_reuses_kv_only_within_one_window(monkeypatch, reuse_sourc
         model.editing_denoise(video, video, None, (), cache_sink=False, on_step=cancel)
     retry, _ = model.editing_denoise(video, video, None, (), cache_sink=False)
     torch.testing.assert_close(retry, -2 * video)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+@pytest.mark.parametrize("sinks,window", [(1, 0), (2, 1), (2, 3)])
+def test_editing_graph_packs_history_and_refreshes_fixed_kv(sinks, window):
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import (
+        KV,
+        EditingConditions,
+        EditingGraphRunner,
+        EditingPositions,
+    )
+
+    def kv(i):
+        key = torch.tensor([i], device="cuda")
+        return KV(key, -key)
+
+    def chunk(i):
+        return [kv(i), kv(i + 100)]
+
+    # Read K and V independently so packing multiple chunks into one per
+    # layer must preserve chronological order in both buffers.
+    def forward(cache, conditions, pos):
+        return [
+            torch.cat(
+                [part[i].key for part in cache]
+                + [part[i].value for part in cache]
+                + list(cond.reference)
+                + list(cond.caption)
+            )
+            for i, cond in enumerate(conditions)
+        ]
+
+    runner = EditingGraphRunner(forward, torch.device("cuda"))
+    pos = EditingPositions(None, None, None, sinks)
+    prefix = tuple(chunk(i) for i in range(sinks))
+    conditions = (EditingConditions(kv(40), kv(41)), EditingConditions(kv(50), kv(51)))
+
+    def check(offset):
+        cache = prefix + tuple(chunk(offset + i) for i in range(window))
+        actual = runner(cache=cache, conditions=conditions, pos=pos)
+        torch.testing.assert_close(
+            actual, forward(cache, conditions, pos), rtol=0, atol=0
+        )
+
+    check(10)
+    check(11)
+    (entry,) = runner.entries.values()
+    assert len(entry.static_kwargs["cache"]) == sinks + int(window > 0)
+    # Replaying with the same fixed inputs must not even copy them onto themselves.
+    caption = entry.static_kwargs["conditions"][-1].caption.key
+    version = caption._version
+    check(12)
+    assert caption._version == version
+    # Same signature, but only the last caption or sink changed.
+    conditions = (conditions[0], conditions[1]._replace(caption=kv(52)))
+    check(13)
+    prefix = (*prefix[:-1], chunk(70))
+    check(14)
+    runner.reset()
+    check(15)

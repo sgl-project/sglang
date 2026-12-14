@@ -471,7 +471,9 @@ def _request_quality() -> str | None:
     return getattr(getattr(forward_batch, "sampling_params", None), "quality", None)
 
 
-def graph_runner(module, name: str, forward: Callable) -> RollingWindowGraphRunner:
+def graph_runner(
+    module, name: str, forward: Callable, runner_cls=RollingWindowGraphRunner
+) -> RollingWindowGraphRunner:
     """The runner for ``name`` at this request's quality level.
 
     A graph bakes in the fast paths its quality level selected at capture, and
@@ -482,7 +484,7 @@ def graph_runner(module, name: str, forward: Callable) -> RollingWindowGraphRunn
     key = (name, _request_quality())
     runner = runners.get(key)
     if runner is None:
-        runner = runners[key] = RollingWindowGraphRunner(forward, module.device)
+        runner = runners[key] = runner_cls(forward, module.device)
     return runner
 
 

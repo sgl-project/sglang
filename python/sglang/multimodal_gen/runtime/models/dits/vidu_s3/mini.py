@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +36,7 @@ from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
     rms_norm_scale_bitexact,
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import _flatten_kwargs
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
     load_weights,
@@ -62,6 +64,7 @@ from .layers import (
     CaptionEmbedding,
     GatedMLP,
     Int8Linear,
+    RollingWindowGraphRunner,
     TimestepEmbedding,
     ViduS3AvatarBackboneRequest,
     ViduS3BackboneBlock,
@@ -134,10 +137,63 @@ def fused_ops(module: nn.Module, *tensors: Tensor | None) -> bool:
     )
 
 
-def concat_kv(blocks: list[KV]) -> KV:
+def concat_kv(blocks: Sequence[KV], *, out: KV | None = None) -> KV:
     return KV(
-        torch.cat([kv.key for kv in blocks]), torch.cat([kv.value for kv in blocks])
+        torch.cat([kv.key for kv in blocks], out=out.key if out else None),
+        torch.cat([kv.value for kv in blocks], out=out.value if out else None),
     )
+
+
+class EditingGraphRunner(RollingWindowGraphRunner):
+    """Keep the live cache signature but capture one contiguous window per layer."""
+
+    _fixed_inputs: tuple[weakref.ReferenceType, ...] = ()
+
+    @staticmethod
+    def _split_cache(kwargs):
+        cache = kwargs["cache"]
+        n = kwargs["pos"].sink_chunks if cache else 0
+        return cache[:n], tuple(zip(*cache[n:], strict=True))
+
+    def _make_static_kwargs(self, kwargs):
+        sink, layers = self._split_cache(kwargs)
+        static = super()._make_static_kwargs(dict(kwargs, cache=sink))
+        if layers:
+            packed = [concat_kv(layer) for layer in layers]
+            static["cache"] += (packed,)
+        return static
+
+    def replay(self, entry, kwargs):
+        if not kwargs["cache"]:
+            return super().replay(entry, kwargs)
+
+        sink, layers = self._split_cache(kwargs)
+        static = entry.static_kwargs
+        if layers:
+            # Preserve chronological order before applying the window's RoPE.
+            for layer, dest in zip(layers, static["cache"][-1], strict=True):
+                concat_kv(layer, out=dest)
+
+        # Sink and prefill tensors are immutable. Match every tensor by identity
+        # without keeping a completed request alive.
+        fixed = _flatten_kwargs({"cache": sink, "conditions": kwargs["conditions"]})
+        previous = self._fixed_inputs
+        if (
+            previous
+            and previous[0]() is entry
+            and all(ref() is t for ref, t in zip(previous[1:], fixed, strict=True))
+        ):
+            return super().replay(
+                entry,
+                dict(kwargs, cache=static["cache"], conditions=static["conditions"]),
+            )
+
+        # Invalidate before copying so a cancelled replay cannot leave a stale hit.
+        self._fixed_inputs = ()
+        live = dict(kwargs, cache=sink + static["cache"][len(sink) :])
+        result = super().replay(entry, live)
+        self._fixed_inputs = (weakref.ref(entry), *(weakref.ref(t) for t in fixed))
+        return result
 
 
 def rotated_history(history: list[KV], phases: RotaryPhases) -> KV:
@@ -146,7 +202,7 @@ def rotated_history(history: list[KV], phases: RotaryPhases) -> KV:
     RoPE is per token, so one rotation over the concatenated chunks gives the
     same values as one per chunk.
     """
-    history = concat_kv(history)
+    history = history[0] if len(history) == 1 else concat_kv(history)
     return KV(apply_rotary(history.key, phases), history.value)
 
 
@@ -1409,7 +1465,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         # steps. Only the final video and history KV escape the replay.
         run = self._editing_window
         if graphs_enabled(video.device):
-            run = graph_runner(self, "_bcg_editing", run)
+            run = graph_runner(self, "_bcg_editing", run, EditingGraphRunner)
         self._editing_on_step = on_step
         try:
             return run(

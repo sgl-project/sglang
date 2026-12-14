@@ -431,7 +431,9 @@ class BaseBreakableCudaGraphRunner:
             # fall back to eager rather than copy mismatched buffers.
             return self.transformer(**kwargs)
         for buf, live in zip(entry.static_leaves, live_leaves):
-            buf.copy_(live, non_blocking=True)
+            # A model may have already written directly into the static input.
+            if buf is not live:
+                buf.copy_(live, non_blocking=True)
         with replay_token_scope():
             entry.graph.replay()
         # Clone so the caller can hold the result across the next replay / the
@@ -521,11 +523,9 @@ class BaseBreakableCudaGraphRunner:
             )
         self._empty_cache()
 
-    def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:
-        if self._pool is None:
-            self._pool = self.device_module.graph_pool_handle()
+    def _make_static_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Allocate the input buffers shared by capture and replay."""
 
-        # Persistent static buffers at every tensor leaf; bake non-tensors.
         def _to_static(t: torch.Tensor) -> torch.Tensor:
             # Static buffers live on the capture device. A CPU input (e.g. a
             # scalar timestep/sigma or an index tensor built on the host)
@@ -540,9 +540,13 @@ class BaseBreakableCudaGraphRunner:
             buf.copy_(t)
             return buf
 
-        static_kwargs = {
-            name: _map_tensors(v, _to_static) for name, v in kwargs.items()
-        }
+        return {name: _map_tensors(v, _to_static) for name, v in kwargs.items()}
+
+    def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:
+        if self._pool is None:
+            self._pool = self.device_module.graph_pool_handle()
+
+        static_kwargs = self._make_static_kwargs(kwargs)
         static_leaves = _flatten_kwargs(static_kwargs)
 
         # Warm up on the capture stream so cuBLAS/cuDNN/Triton workspaces and
