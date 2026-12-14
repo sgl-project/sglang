@@ -236,7 +236,8 @@ def _effective_transfer_chunks(size_bytes: np.ndarray, io_backend: str) -> np.nd
 
     Only io_backend == 'direct' issues a separate host-device DMA copy per
     contiguous segment; kernel backends launch a single gather/scatter kernel
-    per layer regardless of index fragmentation.
+    per layer regardless of index fragmentation. Multi-tensor state pools
+    (e.g. MambaPoolHost) are approximated as one launch per pool call.
     """
     if io_backend == "direct":
         return size_bytes

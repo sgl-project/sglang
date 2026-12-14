@@ -1,9 +1,12 @@
 """Unit tests for L2 HiCache load-back overhead, pipelining, and physical hooks."""
 
+import importlib.util
+import json
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -12,6 +15,7 @@ from sglang_simulator.simulation.sglang import forward_timing
 from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.forward_timing import (
     AttentionDPTimingCoordinator,
+    ForwardTiming,
     compute_pipelined_step_timing,
 )
 from sglang_simulator.simulation.sglang.mem_pool_host import (
@@ -21,7 +25,11 @@ from sglang_simulator.simulation.sglang.mem_pool_host import (
     _sim_load_to_device_per_layer,
     _sim_load_to_device_per_layer_physical,
 )
-from sglang_simulator.simulation.types import PlatformConfig
+from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
+from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
+from sglang_simulator.simulation.types import PlatformConfig, SimulationMode
+from sglang_simulator.simulation.utils import calc_iteration_metrics
+from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
 @pytest.fixture(autouse=True)
@@ -535,3 +543,147 @@ def test_compute_pipelined_step_timing_attn_dp_sync(monkeypatch):
     assert seen[0][1] is forward_timing.dist.ReduceOp.MAX
     assert seen[0][2] is cpu_group
     assert (synced_base, synced_ready) == pytest.approx((10.020, 10.035))
+
+
+@pytest.mark.parametrize(
+    ("fwd_s", "load_s", "layers", "exp_ms"),
+    [
+        (0.020, 0.007, 28, 20.25),
+        (0.015, 0.022, 28, 22.0 + 15.0 / 28),
+        (0.020, 0.007, 1, 27.0),
+        (0.020, 0.0, 1, 20.0),
+    ],
+)
+def test_profile_metrics_use_visible_l2_load_latency(
+    tmp_path, monkeypatch, fwd_s, load_s, layers, exp_ms
+):
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        ConfigManager, "ignore_cpu_overhead", classmethod(lambda cls: True)
+    )
+    monkeypatch.setattr(
+        "sglang_simulator.simulation.sglang.scheduler.is_pp_rank_zero",
+        lambda: True,
+    )
+
+    if importlib.util.find_spec("sglang") is None:
+        for name in (
+            "sglang",
+            "sglang.srt",
+            "sglang.srt.disaggregation",
+            "sglang.srt.disaggregation.mode",
+            "sglang.srt.managers",
+            "sglang.srt.managers.io_struct",
+        ):
+            mod = ModuleType(name)
+            mod.__path__ = []
+            if name.endswith("mode"):
+                mod.DisaggregationMode = SimpleNamespace(
+                    PREFILL="prefill", DECODE="decode", NULL="null"
+                )
+            elif name.endswith("io_struct"):
+                mod.ProfileReqOutput = lambda success, message: SimpleNamespace(
+                    success=success, message=message
+                )
+            monkeypatch.setitem(sys.modules, name, mod)
+
+    class ProfileReq:
+        req_type = SimpleNamespace(name="STOP_PROFILE")
+
+    class _FakeScheduler:
+        def _create_generation_req(self, *args, **kwargs):
+            return None
+
+        def init_req_max_new_tokens(self, *args, **kwargs):
+            return None
+
+        def get_new_batch_prefill(self):
+            return None
+
+        def get_new_prebuilt_batch(self):
+            return None
+
+        def run_batch(self, batch):
+            return None
+
+        def process_batch_result(self, batch, result):
+            if result.copy_done is not None:
+                result.copy_done.synchronize()
+            batch.reqs[0].output_ids.append(1)
+
+        def _prefetch_kvcache(self, *args, **kwargs):
+            return None
+
+        def init_request_dispatcher(self):
+            self._request_dispatcher = SimpleNamespace(
+                _mapping={ProfileReq: lambda req: None}
+            )
+
+    monkeypatch.setattr(C_SchedulerHook, "SIM_MODE", SimulationMode.OFFLINE)
+    C_SchedulerHook.hook(_FakeScheduler)
+    C_SchedulerHook.ITERATION_STATS.clear()
+    request_stats_manager.reset()
+
+    sched = _FakeScheduler.__new__(_FakeScheduler)
+    sched.server_args = SimpleNamespace(disaggregation_mode="null")
+    sched.sim_draft_distribution = SimpleNamespace(enabled=False)
+    sched.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(simulation_predictor=None, simulation_ready_at=0.0)
+    )
+    sched.init_request_dispatcher()
+
+    req_stats = request_stats_manager.get_req_stats("r0")
+    req_stats.rid = "r0"
+    req_stats.input_length = 128
+    req_stats.output_length = 1
+    req_stats.created_time = 0.0
+    req_stats.queue_start = 0.0
+    req_stats.queue_end = 0.0
+    req_stats.last_event_time = 0.0
+
+    ready_at, visible_load = compute_pipelined_step_timing(
+        now=0.0,
+        prev_ready_at=0.0,
+        upstream_ready_at=0.0,
+        stage_duration=fwd_s,
+        load_duration=load_s,
+        load_layers=layers,
+    )
+    timing = ForwardTiming(
+        batch=ScheduleBatch([ScheduleRequest(128, 0)], prefill=True, prefill_count=1),
+        duration=fwd_s,
+        ready_at=ready_at,
+        prediction_cost=0.0,
+        mode=SimulationMode.OFFLINE,
+        load_duration=load_s,
+        visible_load=visible_load,
+        ignore_cpu_overhead=True,
+    )
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(rid="r0", output_ids=[])],
+        forward_mode=SimpleNamespace(is_decode=lambda: False),
+    )
+    result = SimpleNamespace(
+        simulation_timing=timing,
+        copy_done=None,
+        simulation_l2_stats={},
+        simulation_preprocess=0.0,
+    )
+    sched.process_batch_result(batch, result)
+    out = sched._request_dispatcher._mapping[ProfileReq](ProfileReq())
+    assert out.success
+
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    iter_row = json.loads((tmp_path / "iteration.jsonl").read_text().splitlines()[0])
+
+    assert iter_row["l2_load_latency"] == pytest.approx(load_s)
+    assert iter_row["l2_visible_load_latency"] == pytest.approx(visible_load)
+    assert metrics["mean_ttft_ms"] == pytest.approx(exp_ms)
+    assert metrics["avg_iter_latency_ms"] == pytest.approx(exp_ms)
+    assert metrics["avg_iters_per_req"] == pytest.approx(1.0)
+
+    # Legacy iteration records without l2_visible_load_latency fall back to l2_load_latency.
+    legacy = calc_iteration_metrics(
+        [{"forward_latency": 0.020, "l2_load_latency": 0.007, "cpu_overhead": 0.0}]
+    )
+    assert legacy["avg_iter_latency_ms"] == pytest.approx(27.0)
