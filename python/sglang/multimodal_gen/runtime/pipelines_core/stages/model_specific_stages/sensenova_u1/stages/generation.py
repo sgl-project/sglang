@@ -67,7 +67,7 @@ class SenseNovaU1GenerationStage(PipelineStage):
         if (
             not getattr(server_args, "enable_breakable_cuda_graph", False)
             or server_args.warmup_mode != "server"
-            or batch_size != 1
+            or batch_size not in (1, 2)
             or options.think_mode
             or batch.sampling_params.quality != "lossless"
             or batch.sampling_params.enable_cache_dit
@@ -108,8 +108,12 @@ class SenseNovaU1GenerationStage(PipelineStage):
 
         dynamic_seeds = batch.extra.get("dynamic_batch_seeds")
         if dynamic_seeds is None:
-            dynamic_seeds = batch.seed if isinstance(batch.seed, list) else [batch.seed]
-        elif not isinstance(dynamic_seeds, list):
+            # A pair warmup skips the scheduler merge. Input validation already
+            # expanded the scalar seed to one seed per prompt.
+            dynamic_seeds = (
+                batch.seeds if batch_size == 2 and batch.is_warmup else batch.seed
+            )
+        if not isinstance(dynamic_seeds, list):
             dynamic_seeds = [dynamic_seeds]
         seeds = []
         for seed in dynamic_seeds:

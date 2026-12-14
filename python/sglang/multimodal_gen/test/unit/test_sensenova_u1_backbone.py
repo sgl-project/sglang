@@ -88,6 +88,68 @@ def test_sensenova_backbone_prefix_cache_and_generation(moe, dtype):
         model.model(**kwargs)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_prefix_graph_replays_current_inputs_and_owns_its_cache():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        NEOChatModel,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    config = NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    chat = SimpleNamespace(language_model=model)
+    runner = model.model.generation_graph_for_request(warmup=True)
+
+    def prefill(tokens, graph):
+        t = torch.arange(len(tokens), device="cuda")
+        zeros = torch.zeros_like(t)
+        cache, hidden = NEOChatModel._t2i_prefix_forward(
+            chat,
+            torch.tensor([tokens], device="cuda"),
+            torch.stack((t, zeros, zeros)),
+            {"full_attention": create_block_causal_mask(t[None])},
+            graph=graph,
+        )
+        return hidden, [(layer.keys, layer.values) for layer in cache.layers]
+
+    live = (runner, False)
+    first = [1, 2, 3]
+    saved = prefill(first, (runner, True))
+    (entry,) = runner.prefix.entries.values()
+    assert entry.num_segments == 1
+    with patch.object(runner.prefix, "replay", wraps=runner.prefix.replay) as replay:
+        for tokens in ([3, 2, 1], [8, 9, 7, 4, 1]):
+            torch.testing.assert_close(
+                prefill(tokens, live), prefill(tokens, None), rtol=0, atol=0
+            )
+        chat._layer_offload_phase_callback = lambda phase: None
+        prefill(first, live)
+        assert replay.call_count == 1
+    torch.testing.assert_close(saved, prefill(first, None), rtol=0, atol=0)
+    model.model.release_cuda_graphs()
+    assert not runner.prefix.entries
+
+
 @torch.inference_mode()
 def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     """Checkpoints with fm_head_layers > 2 build FlowMatchingHead, which must
@@ -111,6 +173,7 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
 @torch.inference_mode()
 def test_dense_generation_graph_uses_each_requests_prefix():
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
         MemoryOccupationController,
@@ -119,6 +182,7 @@ def test_dense_generation_graph_uses_each_requests_prefix():
         generation_graph,
     )
     from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        NEOChatModel,
         prepare_flash_kv_cache,
     )
     from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
@@ -138,30 +202,40 @@ def test_dense_generation_graph_uses_each_requests_prefix():
     )
     config._attn_implementation = "eager"
     model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
-    image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    image = torch.randn(2, 4, 128, device="cuda", dtype=torch.bfloat16)
     runner = model.model.generation_graph_for_request(warmup=True)
 
-    def predict(tokens, graph):
-        positions = torch.arange(len(tokens), device="cuda")
+    def predict(tokens, graph, batch_size=1):
+        ids = torch.atleast_2d(torch.tensor(tokens, device="cuda"))
+        valid = ids != 0
+        lengths = valid.sum(1)
+        positions = torch.arange(ids.size(1), device="cuda").expand_as(ids)
         zeros = torch.zeros_like(positions)
         cache = model.model(
-            input_ids=torch.tensor([tokens], device="cuda"),
-            indexes=torch.stack((positions, zeros, zeros)),
+            input_ids=ids,
+            indexes=torch.stack((positions, zeros, zeros), dim=1).squeeze(0),
             attention_mask={
-                "full_attention": create_block_causal_mask(positions[None])
+                "full_attention": create_block_causal_mask(positions, valid)
             },
             use_cache=True,
         ).past_key_values
-        prepare_flash_kv_cache(cache, current_len=4, batch_size=1)
-        indexes = torch.tensor(
-            [[len(tokens)] * 4, [0, 0, 1, 1], [0, 1, 0, 1]], device="cuda"
+        prepare_flash_kv_cache(
+            cache,
+            current_len=4,
+            batch_size=batch_size,
+            prefix_lengths=lengths if batch_size > 1 else None,
+        )
+        indexes = NEOChatModel._build_t2i_image_indexes(
+            model, 2, 2, lengths if ids.size(0) > 1 else ids.size(1), image.device
         )
         context = generation_graph.set(graph)
         try:
             result = model.model(
-                inputs_embeds=image,
+                inputs_embeds=image[:batch_size],
                 indexes=indexes,
-                image_gen_indicators=torch.ones(1, 4, dtype=torch.bool, device="cuda"),
+                image_gen_indicators=torch.ones(
+                    batch_size, 4, dtype=torch.bool, device="cuda"
+                ),
                 attention_mask={"full_attention": None},
                 past_key_values=cache,
                 use_cache=True,
@@ -184,6 +258,28 @@ def test_dense_generation_graph_uses_each_requests_prefix():
         results.append(actual[0])
     assert torch.equal(results[0], results[2])
     assert not torch.equal(results[0], results[1])
+
+    def check_pair(tokens, warmup):
+        expected = predict(tokens, None, batch_size=2)
+        actual = predict(tokens, (runner, warmup), batch_size=2)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # A singleton warmup leaves pairs on the eager path until a pair warmup.
+    pair = [[1, 2, 0], [3, 4, 5]]
+    shared = [6, 7]
+    check_pair(pair, False)
+    assert len(runner.entries) == 1
+
+    # Per-prompt and shared CFG indexes have distinct ranks. Swap the short
+    # lane and change the padded width without capturing another graph.
+    check_pair(pair, True)
+    check_pair(shared, True)
+    assert len(runner.entries) == 3
+    image.neg_()
+    with patch.object(runner, "replay", wraps=runner.replay) as replay:
+        check_pair([[9, 8, 7, 6], [5, 0, 0, 0]], False)
+        check_pair(shared, False)
+        assert replay.call_count == 2
 
     controller = MemoryOccupationController(
         SimpleNamespace(modules={"model": model}), rank=0, use_fsdp_inference=False
