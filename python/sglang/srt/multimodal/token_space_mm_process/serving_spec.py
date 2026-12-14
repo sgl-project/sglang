@@ -23,6 +23,9 @@ class TokenSpaceServingSpec:
     # Set only where every served vision tower casts pixel values to the model
     # dtype before any arithmetic, as BaseMultimodalProcessor's flag of that name.
     pixel_values_in_model_dtype: bool = False
+    # False for a model without M-RoPE: the scheduler's fallback then gets none
+    # without rebuilding the items.
+    uses_mrope_positions: bool = True
 
     def __init__(self, hf_config):
         self.hf_config = hf_config
