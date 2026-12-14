@@ -57,7 +57,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
+)
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -1348,7 +1351,7 @@ def compute_swa_request_cap(
         # and its second decode step still holds up to two chunks; the in-flight
         # term below covers one batch of them, the others borrow these rows.
         draft_tokens = get_spec().speculative_num_draft_tokens or 1
-        retention = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get()) * draft_tokens
+        retention = window_retire_interval() * draft_tokens
         headroom = 0
 
     # __________[padding][retention][window]
