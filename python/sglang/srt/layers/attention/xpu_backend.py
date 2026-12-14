@@ -61,6 +61,7 @@ _DCP_SINKS_MSG = "DCP with attention sinks is not supported on intel_xpu."
 _DCP_SWA_MSG = (
     "DCP with sliding-window layers is not supported on intel_xpu. Drop --dcp-size."
 )
+_DCP_ALIBI_MSG = "DCP with ALiBi slopes is not supported on intel_xpu. Drop --dcp-size."
 
 
 def _dcp_shard_page_table(
@@ -827,6 +828,7 @@ class XPUAttentionBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        slopes: Optional[torch.Tensor] = None,
     ):
         if k is None and v is None:
             # Shared-KV RadixAttention uses kv_shared_layer_index as layer_id,
@@ -892,6 +894,7 @@ class XPUAttentionBackend(AttentionBackend):
 
         if self.dcp_size > 1:
             assert not is_hybrid_swa, _DCP_SWA_MSG
+            assert slopes is None, _DCP_ALIBI_MSG
             return self._forward_extend_dcp(
                 q, k, v, layer, forward_batch, causal, sinks
             )
@@ -927,6 +930,8 @@ class XPUAttentionBackend(AttentionBackend):
         kwargs = {}
         if sinks is not None:
             kwargs["sinks"] = sinks
+        if slopes is not None:
+            kwargs["alibi_slopes"] = slopes
 
         # Get the appropriate page table based on whether we're using local attention
         if use_local_attn:
@@ -1510,6 +1515,7 @@ class XPUAttentionBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        slopes: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if k is None and v is None:
             # Cross-layer KV sharing (Gemma 4): see forward_extend for details.
@@ -1567,12 +1573,15 @@ class XPUAttentionBackend(AttentionBackend):
 
         if self.dcp_size > 1:
             assert window_size == (-1, -1), _DCP_SWA_MSG
+            assert slopes is None, _DCP_ALIBI_MSG
             return self._forward_decode_dcp(q, layer, sinks)
 
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
             kwargs["sinks"] = sinks
+        if slopes is not None:
+            kwargs["alibi_slopes"] = slopes
 
         k_descale, v_descale = None, None
         # only use kv scaling if: 1) fp8 kv is explicitly enabled, 2) RadixAttention
