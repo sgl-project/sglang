@@ -21,6 +21,7 @@ tokenizer processes can import this without pulling the scheduler graph.
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
@@ -206,6 +207,23 @@ def try_build_beam_search_out_dict(
     return _build_beam_search_out_dict(beam_search_output, meta_info, recv_obj)
 
 
+def _finish_reason_copier(finish_reason: Any) -> Callable[[], Any]:
+    """Return a per-beam copier so public beam dicts never alias on finish_reason."""
+    if isinstance(finish_reason, dict):
+        if any(isinstance(v, (dict, list)) for v in finish_reason.values()):
+
+            def _deepcopy_fr() -> Any:
+                return copy.deepcopy(finish_reason)
+
+            return _deepcopy_fr
+        return finish_reason.copy
+
+    def _identity() -> Any:
+        return finish_reason
+
+    return _identity
+
+
 def _build_beam_search_out_dict(
     beam_search_output: BeamSearchOutputItem,
     meta_info: Dict[str, Any],
@@ -225,10 +243,10 @@ def _build_beam_search_out_dict(
         scores = np.frombuffer(
             beam_search_output.scores_bytes, dtype=PACKED_SCORE_DTYPE
         ).tolist()
-        shared_fr = beam_search_output.finish_reason
+        copy_fr = _finish_reason_copier(beam_search_output.finish_reason)
         first_meta = meta_info.copy()
         first_meta["completion_tokens"] = total_completion_tokens
-        first_meta["finish_reason"] = shared_fr
+        first_meta["finish_reason"] = copy_fr()
         first_meta["sequence_score"] = scores[0]
         if include_text:
             texts = (
@@ -246,7 +264,10 @@ def _build_beam_search_out_dict(
                     {
                         "output_ids": toks,
                         "text": txt or "",
-                        "meta_info": {"finish_reason": shared_fr, "sequence_score": sc},
+                        "meta_info": {
+                            "finish_reason": copy_fr(),
+                            "sequence_score": sc,
+                        },
                     }
                     for toks, txt, sc in zip(tokens[1:], texts[1:], scores[1:])
                 ),
@@ -257,7 +278,10 @@ def _build_beam_search_out_dict(
                 *(
                     {
                         "output_ids": toks,
-                        "meta_info": {"finish_reason": shared_fr, "sequence_score": sc},
+                        "meta_info": {
+                            "finish_reason": copy_fr(),
+                            "sequence_score": sc,
+                        },
                     }
                     for toks, sc in zip(tokens[1:], scores[1:])
                 ),
