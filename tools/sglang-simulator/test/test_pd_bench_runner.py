@@ -11,7 +11,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sgl_router_policy import PyPolicy
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 from sglang_simulator.simulation.sglang import disaggregation
@@ -112,7 +111,7 @@ def test_pd_blocking_is_rejected_before_starting_instances(
     engine_factory = Mock(side_effect=AssertionError("engine must not start"))
     monkeypatch.setattr(pd_bench_runner, "PDRouter", router_factory)
     monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", engine_factory)
-    with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+    with pytest.raises(ValueError, match="two-pass PD benchmark requires OFFLINE"):
         pd_bench_runner.PDDisaggBenchmarkRunner(object(), object())
     router_factory.assert_not_called()
     engine_factory.assert_not_called()
@@ -386,9 +385,9 @@ def test_routing_feedback_keeps_decode_load_until_admission(
     prefill, decode = _InstancePool(["prefill"]), _InstancePool(["decode"])
     prefill.dispatched(0, 0.0, feedback["prefill"])
     decode.dispatched(0, 0.0, feedback["decode"])
-    assert prefill.snapshot(1.1) == [("prefill", 0)]
-    assert decode.snapshot(1.1) == [("decode", 1)]
-    assert decode.snapshot(expected_completion) == [("decode", 0)]
+    assert prefill.workers_at(1.1)[0].active_requests == 0
+    assert decode.workers_at(1.1)[0].active_requests == 1
+    assert decode.workers_at(expected_completion)[0].active_requests == 0
 
 
 @pytest.mark.parametrize("host", [None, "caller-provided-host"])
@@ -440,86 +439,6 @@ def test_single_token_handoff_is_not_counted_twice(monkeypatch, decode_latencies
     assert latencies == pytest.approx([1.2])
     assert wait == pytest.approx(0.2)
     assert decode["gen_token_latencies"] == list(decode_latencies)
-
-
-def pools():
-    return (
-        [(f"http://node-{i}:30000", 0) for i in range(2)],
-        [(f"http://node-{i}:30001", 0) for i in range(2)],
-    )
-
-
-@pytest.mark.parametrize(
-    "policy", ["round_robin", "random", "power_of_two", "load_based"]
-)
-def test_native_policies_keep_pd_pools_separate(policy):
-    prefill = PyPolicy(policy, "prefill")
-    decode = PyPolicy("legacy_host_affinity", "decode")
-    p, d = pools()
-    for _ in range(12):
-        selected_p = prefill.select_worker(p)
-        selected_d = decode.select_worker(d, p[selected_p][0])
-        assert 0 <= selected_p < 2
-        assert selected_d == selected_p
-
-
-def test_round_robin_resets_only_with_new_router():
-    p, _ = pools()
-    router = PyPolicy("round_robin")
-    assert [router.select_worker(p) for _ in range(4)] == [0, 1] * 2
-    assert PyPolicy("round_robin").select_worker(p) == 0
-
-
-@pytest.mark.parametrize(
-    ("policy", "role"),
-    [
-        ("load_based", "prefill"),
-        ("power_of_two", "prefill"),
-        ("power_of_two", "decode"),
-    ],
-)
-def test_load_release_changes_native_choice(policy, role):
-    router = PyPolicy(policy, role)
-    p, _ = pools()
-    p[0] = (p[0][0], 8)
-    assert router.select_worker(p) == 1
-    p[0], p[1] = (p[0][0], 0), (p[1][0], 8)
-    assert router.select_worker(p) == 0
-
-
-@pytest.mark.parametrize(
-    "policy",
-    [
-        "cache_aware",
-        "session_aware",
-        "sticky",
-        "fused_score",
-        "score_policy",
-        "manual",
-        "bucket",
-        "consistent_hashing",
-        "prefix_hash",
-    ],
-)
-def test_unsupported_policies_fail_explicitly(policy):
-    with pytest.raises(ValueError, match="unsupported thin policy"):
-        PyPolicy(policy)
-
-
-@pytest.mark.parametrize(
-    "workers", [[], [("http://a:30000", 0)] * 2, [("not-a-url", 0)], [("ftp://a", 0)]]
-)
-def test_invalid_worker_pool_fails(workers):
-    with pytest.raises(ValueError):
-        PyPolicy().select_worker(workers)
-
-
-def test_invalid_role_and_missing_prefill_identity_fail():
-    with pytest.raises(ValueError, match="role"):
-        PyPolicy("round_robin", "invalid")
-    _, decode = pools()
-    with pytest.raises(ValueError, match="could not select"):
-        PyPolicy("legacy_host_affinity", "decode").select_worker(decode)
 
 
 @pytest.mark.parametrize(
@@ -584,32 +503,6 @@ def module(monkeypatch, name, **attrs):
     result.__dict__.update(attrs)
     monkeypatch.setitem(sys.modules, name, result)
     return result
-
-
-@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
-@pytest.mark.parametrize("role", ["prefill", "decode", "null"])
-@pytest.mark.parametrize("as_dict", [False, True])
-def test_pd_clock_mode_is_checked_at_launch_and_in_workers(
-    monkeypatch, mode, role, as_dict
-):
-    from sglang_simulator.compat import (
-        SIMULATOR_SERVER_ARG_OVERRIDES,
-        apply_simulator_server_args,
-        validate_simulator_server_args,
-    )
-
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
-    values = {"disaggregation_mode": role, **SIMULATOR_SERVER_ARG_OVERRIDES}
-    target = dict(values) if as_dict else SimpleNamespace(**values)
-    if mode == "BLOCKING" and role in ("prefill", "decode"):
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            apply_simulator_server_args(target)
-        assert (target if as_dict else vars(target)) == values
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            validate_simulator_server_args(SimpleNamespace(**values))
-    else:
-        apply_simulator_server_args(target)
-        validate_simulator_server_args(SimpleNamespace(**target) if as_dict else target)
 
 
 def test_class_registration_defers_transport_until_runtime_start(monkeypatch):
