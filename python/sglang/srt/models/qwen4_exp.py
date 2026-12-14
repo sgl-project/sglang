@@ -17,6 +17,10 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.mamba.qwen4_short_conv import (
+    can_fuse_qwen4_verify_conv,
+    fused_qwen4_verify_conv,
+)
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -1620,39 +1624,6 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-        ):
-            from sglang.kernels.ops.mamba.qwen4_short_conv import (
-                can_fuse_qwen4_verify_conv,
-                fused_qwen4_verify_conv,
-            )
-
-            short_conv = get_token_to_kv_pool().layer_router.read(
-                self.layer_id, SHORT_CONV_PART
-            )
-            intermediate_cache = short_conv.view.layer_intermediate_cache(
-                short_conv.view_layer_id
-            )
-            conv_args = (
-                gated_value_normed,
-                gated_value,
-                self.conv1d.weight,
-                short_conv.view.layer_cache(short_conv.view_layer_id),
-                batch.state_indices,
-                batch.valid_tokens,
-                batch.tokens_per_seq,
-                self.short_conv_dilation,
-                intermediate_cache,
-            )
-            if can_fuse_qwen4_verify_conv(*conv_args):
-                output = fused_qwen4_verify_conv(
-                    *conv_args,
-                    intermediate_state_indices=batch.intermediate_state_indices,
-                )
-                return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:
             full_conv_input = layernorm_sp.all_gather_token_rows(
                 gated_value_normed,
@@ -1678,6 +1649,38 @@ class Qwen4ExpPLELayer(nn.Module):
                     torch.zeros_like(output),
                 )
             return output
+        if (
+            _is_cuda
+            and self.ple_embedding.enable_ple_fusion
+            and batch.mode.is_target_verify()
+            and gated_value_normed.shape[0]
+        ):
+            short_conv = get_token_to_kv_pool().layer_router.read(
+                self.layer_id, SHORT_CONV_PART
+            )
+            intermediate_cache = short_conv.view.layer_intermediate_cache(
+                short_conv.view_layer_id
+            )
+            conv_args = (
+                gated_value_normed,
+                gated_value,
+                self.conv1d.weight,
+                short_conv.view.layer_cache(short_conv.view_layer_id),
+                batch.state_indices,
+                batch.valid_tokens,
+                batch.tokens_per_seq,
+                self.short_conv_dilation,
+                intermediate_cache,
+            )
+            if can_fuse_qwen4_verify_conv(
+                *conv_args,
+                intermediate_state_indices=batch.intermediate_state_indices,
+            ):
+                output = fused_qwen4_verify_conv(
+                    *conv_args,
+                    intermediate_state_indices=batch.intermediate_state_indices,
+                )
+                return _pad_token_rows(output, batch.physical_tokens)
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
