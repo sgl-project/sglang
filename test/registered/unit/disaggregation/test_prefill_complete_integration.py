@@ -672,6 +672,7 @@ class TestAllocationIntegration(CustomTestCase):
         puts = []
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.sends_in_flight = {}
         mgr.transfer_queues = [
             SimpleNamespace(
                 put=lambda chunk: puts.append((chunk, threading.current_thread()))

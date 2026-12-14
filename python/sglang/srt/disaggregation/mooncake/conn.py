@@ -158,7 +158,7 @@ _UINT64_MASK = (1 << 64) - 1
 
 # Only MC_TRANSFER_TIMEOUT (30 s) reveals a dead decode. A send past MIN_S and
 # FACTOR x its chunk's KV index count x its worker's healthy time per index keeps
-# its session to that worker until it ends.
+# its session to that worker, and new rooms off that worker's queue, until it ends.
 _STALLED_SEND_FACTOR = 4
 _STALLED_SEND_MIN_S = 0.05
 # Wait of a worker whose queue holds only chunks deferred by a stalled send.
@@ -4150,9 +4150,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        # DP attention routes a room to rank bootstrap_room % dp_size,
-        # so rooms on one rank share a residue; mix all bits first.
-        shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        # A room's chunks all take its first chunk's queue, so one worker sends
+        # them in order; the room's send record lives as long as the room.
+        record = kv_chunk.send_record
+        shard_idx = record.queue
+        if shard_idx is None:
+            # DP attention routes a room to rank bootstrap_room % dp_size,
+            # so rooms on one rank share a residue; mix all bits first.
+            mixed = _mix_room_id(kv_chunk.room)
+            count = len(self.transfer_queues)
+            shard_idx = mixed % count
+            # A worker past its send deadline (on a dead decode, until the
+            # transfer times out) would hold the room. No session_lock: held sends
+            # queue under _status_lock, which workers take while holding it.
+            now = time.perf_counter()
+
+            def stuck(index):
+                send = self.sends_in_flight.get(index)
+                return send is not None and now > send[1]
+
+            if stuck(shard_idx):
+                free = [index for index in range(count) if not stuck(index)]
+                if free:
+                    shard_idx = free[mixed // count % len(free)]
+            record.queue = shard_idx
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):

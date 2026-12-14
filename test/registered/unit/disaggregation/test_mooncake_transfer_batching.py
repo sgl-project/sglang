@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
@@ -21,7 +22,11 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    _mix_room_id,
+)
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
@@ -55,11 +60,12 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             request_status={room: KVPoll.WaitingForInput for room in rooms},
             transfer_infos={room: sessions for room in rooms},
             transfer_queues=queues,
-            send_record=MagicMock(),
             _send_records={},
             note_send_enqueued=MagicMock(),
+            sends_in_flight={},
         )
         manager.check_status = lambda room: manager.request_status[room]
+        manager.send_record = partial(MooncakeKVManager.send_record, manager)
         manager._hold_until_transfer_info = partial(
             MooncakeKVManager._hold_until_transfer_info, manager
         )
@@ -1510,6 +1516,165 @@ class TestMooncakeStalledSession(CustomTestCase):
         self._start(manager, 1, self._room(manager, 11, ("b", "a")))
         self.assertTrue(self._wait(lambda: status[11] == KVPoll.Failed, 5))
         self.assertNotIn(("b", 1100), self.sends)
+
+    def _router(self, manager, count=4):
+        """Queue chunks as the scheduler does, onto count queues that record
+        the rooms put on them (worker i serves queue i). Returns those lists,
+        a function queueing one chunk and one building a room's sender."""
+        routed = [[] for _ in range(count)]
+        vars(manager).update(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            pp_rank=0,
+            pp_size=1,
+            deferred_bootstrap=None,
+            failure_lock=Lock(),
+            failure_records={},
+            _send_records=None,
+            _staging_ctx=None,
+            _status_lock=Lock(),
+            transfer_queues=[
+                SimpleNamespace(put=lambda chunk, i=i: routed[i].append(chunk.room))
+                for i in range(count)
+            ],
+        )
+        for name in (
+            "send_record",
+            "note_send_enqueued",
+            "_forget_sends",
+            "_hold_until_transfer_info",
+            "_notify_bootstrap",
+            "_queue_held_sends",
+            "_queue_transfer_chunk",
+        ):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+
+        def queue(chunk):
+            MooncakeKVManager.add_transfer_request(
+                manager,
+                chunk.room,
+                chunk.prefill_kv_indices,
+                chunk.index_slice,
+                chunk.is_last_chunk,
+                chunk.prefill_aux_index,
+            )
+
+        def sender(room):
+            sender = CommonKVSender.__new__(CommonKVSender)
+            vars(sender).update(
+                kv_mgr=manager, bootstrap_room=room, conclude_state=None
+            )
+            return sender
+
+        return routed, queue, sender
+
+    @staticmethod
+    def _rooms_on(index, count=4):
+        """Rooms (from 100 up) whose hash picks queue index of count."""
+        return [room for room in range(100, 200) if _mix_room_id(room) % count == index]
+
+    @staticmethod
+    def _queue_of(routed, room):
+        (index,) = {i for i, rooms in enumerate(routed) if room in rooms}
+        return index
+
+    def _routing_stall(self):
+        """A harness whose worker 0 is stuck in a send past its deadline;
+        routed rooms are bound for another session."""
+        release = Event()
+        manager = self._harness({"slow": lambda index: int(not release.wait(10))})
+        routed, queue, sender = self._router(manager)
+        return manager, release, routed, queue, sender
+
+    def test_new_room_avoids_a_stuck_workers_queue(self):
+        """A new room hashed to a stuck worker's queue takes another worker's;
+        those rooms spread over the other queues, whose own rooms stay."""
+        manager, release, routed, queue, _ = self._routing_stall()
+        self._stall_worker_zero(manager, "slow", release)
+        moved = self._rooms_on(0)[:6]
+        kept = [self._rooms_on(i)[0] for i in (1, 2, 3)]
+        for room in moved + kept:
+            queue(self._room(manager, room, "live")[0])
+        self.assertEqual(routed[0], [])
+        for index, room in zip((1, 2, 3), kept):
+            self.assertIn(room, routed[index])
+            self.assertTrue(set(routed[index]) & set(moved))
+
+    def test_rerouted_room_keeps_its_queue_after_the_stall(self):
+        """A rerouted room's later chunks follow its first, after the stall
+        ends too; a room started after it takes its hash again."""
+        manager, release, routed, queue, _ = self._routing_stall()
+        self._stall_worker_zero(manager, "slow", release)
+        room, fresh = self._rooms_on(0)[:2]
+        first, *rest = self._room(manager, room, "live", chunks=3)
+        queue(first)
+        taken = self._queue_of(routed, room)
+        self.assertNotEqual(taken, 0)
+        release.set()
+        self.assertTrue(self._wait(lambda: 0 not in manager.sends_in_flight))
+        for chunk in rest:
+            queue(chunk)
+        queue(self._room(manager, fresh, "live")[0])
+        self.assertEqual(routed[taken], [room] * 3)
+        self.assertEqual(routed[0], [fresh])
+
+    def test_room_started_before_the_stall_keeps_its_queue(self):
+        manager, release, routed, queue, _ = self._routing_stall()
+        room = self._rooms_on(0)[0]
+        first, second = self._room(manager, room, "live", chunks=2)
+        queue(first)
+        self._stall_worker_zero(manager, "slow", release)
+        queue(second)
+        self.assertEqual(routed[0], [room, room])
+
+    def test_rooms_keep_their_hash_when_every_worker_is_stuck(self):
+        manager, release, routed, queue, _ = self._routing_stall()
+        for index in range(4):
+            self._start(manager, index, self._room(manager, 10 + index, "slow"))
+        self.addCleanup(release.set)
+        self.assertTrue(self._wait(lambda: self.active["slow"] == 4))
+        self.clock.now += 1
+        rooms = [self._rooms_on(index)[0] for index in range(4)]
+        for room in rooms:
+            queue(self._room(manager, room, "live")[0])
+        self.assertEqual(routed, [[room] for room in rooms])
+
+    def test_held_send_avoids_a_stuck_workers_queue(self):
+        """A send held while its room bootstraps is the room's first: queued
+        once decode's transfer info is complete, it is rerouted as well."""
+        manager, release, routed, queue, _ = self._routing_stall()
+        self._stall_worker_zero(manager, "slow", release)
+        room = self._rooms_on(0)[0]
+        (chunk,) = self._room(manager, room, "live")
+        manager.request_status[room] = KVPoll.Bootstrapping
+        queue(chunk)
+        self.assertEqual(routed, [[], [], [], []])
+        manager.request_status[room] = KVPoll.WaitingForInput
+        manager._queue_held_sends(room)
+        self.assertNotEqual(self._queue_of(routed, room), 0)
+
+    def test_room_cleanup_drops_its_queue(self):
+        """The queue a room took lives on its send record, which the sender
+        drops when the room ends (cleared after its last chunk, or aborted):
+        the room's next lifecycle picks its queue afresh."""
+        manager, release, routed, queue, sender = self._routing_stall()
+        self._stall_worker_zero(manager, "slow", release)
+        done, aborted = self._rooms_on(0)[:2]
+        for chunk in self._room(manager, done, "live", chunks=2):
+            queue(chunk)
+        queue(self._room(manager, aborted, "live", chunks=2)[0])
+        self.assertNotIn(done, routed[0])
+        self.assertNotIn(aborted, routed[0])
+        manager.request_status[done] = KVPoll.Success
+        sender(done).clear()
+        manager.request_status[aborted] = KVPoll.Failed
+        # What abort() runs, for the paths that never clear the sender.
+        sender(aborted)._retire_sends()
+        self.assertEqual(manager._send_records, {})
+        release.set()
+        self.assertTrue(self._wait(lambda: 0 not in manager.sends_in_flight))
+        for room in (done, aborted):
+            queue(self._room(manager, room, "live")[0])
+        self.assertEqual(routed[0], [done, aborted])
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):

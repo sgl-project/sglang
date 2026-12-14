@@ -20,7 +20,11 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    SendRecord,
+)
 from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import FastQueue, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -295,7 +299,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.pp_size = 2
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.transfer_queues = [MagicMock()]
-        manager.send_record = MagicMock()
+        manager.send_record = MagicMock(return_value=SendRecord())
         manager.note_send_enqueued = MagicMock()
         (info,) = manager.transfer_infos[ROOM].values()
         manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
@@ -369,7 +373,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 TestMooncakeAbortNotification._prepare_worker(self, manager)
                 manager.disaggregation_mode = DisaggregationMode.PREFILL
                 manager.transfer_queues = [MagicMock()]
-                manager.send_record = MagicMock()
+                manager.send_record = MagicMock(return_value=SendRecord())
                 manager.note_send_enqueued = MagicMock()
                 (info,) = manager.transfer_infos[ROOM].values()
                 manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
