@@ -324,6 +324,15 @@ def _resolve_dflash_sampling_head(
     return lm_head
 
 
+def _vocab_token_id(tokenizer, token: str) -> Optional[int]:
+    """The vocabulary id of ``token`` (added tokens included) or None; a fast
+    tokenizer answers without building the whole vocabulary as get_vocab() does."""
+    token_to_id = getattr(getattr(tokenizer, "_tokenizer", None), "token_to_id", None)
+    if callable(token_to_id):
+        return token_to_id(token)
+    return tokenizer.get_vocab().get(token, None)
+
+
 def _draft_rows(draft_model, block_hidden):
     # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
     return block_hidden[:, :-1] if draft_model.shift_label else block_hidden[:, 1:]
@@ -2127,7 +2136,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             tokenizer = getattr(self.target_worker, "tokenizer", None)
             if tokenizer is not None:
-                token_id_from_vocab = tokenizer.get_vocab().get(mask_token, None)
+                token_id_from_vocab = _vocab_token_id(tokenizer, mask_token)
                 if (
                     token_id_from_vocab is not None
                     and int(token_id_from_vocab) != resolved_id
@@ -2152,8 +2161,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if resolved_id is None:
             # Prefer checking the explicit vocab mapping first.
-            vocab = tokenizer.get_vocab()
-            resolved_id = vocab.get(mask_token, None)
+            resolved_id = _vocab_token_id(tokenizer, mask_token)
 
         if resolved_id is None:
             # Mirror the reference DFlash HF demo by adding the mask token to the tokenizer.
