@@ -3988,7 +3988,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return False
         for info in list(infos.values()):
             if info.is_dummy:
-                continue
+                return False
             peer = self.decode_kv_args_table.get(info.mooncake_session_id)
             if peer is None:
                 return False

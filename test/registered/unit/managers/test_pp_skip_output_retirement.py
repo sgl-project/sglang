@@ -615,6 +615,32 @@ class TestLocalResult(CustomTestCase):
 
 
 class TestLocalResultBootstrap(CustomTestCase):
+    def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
+        for enabled in (False, True):
+            for policy in ("immediate", "prefill_complete"):
+                with self.subTest(enabled=enabled, policy=policy):
+                    stage = Scheduler.__new__(Scheduler)
+                    stage._pp_pd_local_result_on = enabled
+                    stage.waiting_queue = []
+                    stage.disagg_prefill_bootstrap_queue = mock.Mock()
+                    stage.move_bootstrapped_and_resolve_parked_pp = mock.Mock()
+                    with mock.patch.object(
+                        scheduler_pp_mixin,
+                        "get_disagg",
+                        return_value=SimpleNamespace(
+                            disaggregation_decode_allocation_policy=policy
+                        ),
+                    ):
+                        stage.process_bootstrapped_queue()
+                    consensus = enabled or policy == "prefill_complete"
+                    self.assertEqual(
+                        stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
+                    )
+                    self.assertEqual(
+                        stage.disagg_prefill_bootstrap_queue.move_bootstrapped.called,
+                        not consensus,
+                    )
+
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
         store = PPConsensusStore.__new__(PPConsensusStore)
         store._pp_size, store._pp_rank = len(votes), 0
@@ -685,6 +711,25 @@ class TestLocalResultBootstrap(CustomTestCase):
 
     def test_unknown_registration_and_dummy_rank_keep_ring(self):
         self.assertEqual(self._decisions([None, True, True]), [False] * 3)
+
+    def test_decode_registration_must_prove_it_pulls_last_stage(self):
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.is_mla_backend = False
+        manager.decode_kv_args_table = {
+            "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
+        }
+        info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
+        manager.transfer_infos = {7: {"decode": info}}
+        self.assertTrue(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        info.is_dummy = True
+        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        info.is_dummy = False
+        manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
+        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        manager.decode_kv_args_table.clear()
+        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
+        manager.transfer_infos.clear()
+        self.assertFalse(manager.decode_pulls_last_pp_stage(7, range(4, 8)))
 
     def test_pending_admission_keeps_ring(self):
         self.assertEqual(self._decisions([True, True], pending=True), [False] * 2)
