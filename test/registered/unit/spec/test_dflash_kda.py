@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.unified_draft_pool import runner_state_layer_ids
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.dflash_kda_forward import FusedKDAForwardHelper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
@@ -119,7 +120,8 @@ class TestDFlashKDA(CustomTestCase):
 
     def test_loads_specforge_kda_weights(self):
         """Every SpecForge tensor has to land where the K3 KDA layer reads it,
-        for both gate layouts, including the flat A_log and conv weights."""
+        for both gate layouts, including the flat A_log and conv weights. One
+        stacked projection over all KDA layers has to match each layer's own."""
         for full_rank_gate in (True, False):
             with self.subTest(full_rank_gate=full_rank_gate):
                 torch.manual_seed(0)
@@ -134,8 +136,10 @@ class TestDFlashKDA(CustomTestCase):
                 model.load_weights(checkpoint.items())
 
                 hidden = torch.randn(5, HIDDEN)
-                for layer_id in KDA_LAYERS:
-                    attn = model.layers[layer_id].self_attn
+                attns = [model.layers[layer_id].self_attn for layer_id in KDA_LAYERS]
+                with torch.no_grad():
+                    stacked = FusedKDAForwardHelper(attns).project(hidden)
+                for i, (layer_id, attn) in enumerate(zip(KDA_LAYERS, attns)):
                     weights = {
                         name.rsplit("self_attn.", 1)[1]: weight
                         for name, weight in checkpoint.items()
@@ -169,6 +173,10 @@ class TestDFlashKDA(CustomTestCase):
                     ):
                         torch.testing.assert_close(
                             actual, expected, atol=1e-5, rtol=1e-5
+                        )
+                    for actual, expected in zip(stacked, (qkv, decay_gate, beta)):
+                        torch.testing.assert_close(
+                            actual[i], expected, atol=1e-5, rtol=1e-5
                         )
                     torch.testing.assert_close(
                         attn.qkv_conv1d.weight.squeeze(1),

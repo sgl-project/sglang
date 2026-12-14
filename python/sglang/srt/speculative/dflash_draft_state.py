@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.speculative.dflash_kda_forward import FusedKDAForwardHelper
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.models.dflash import DFlashDecoderLayer, DFlashDraftModel
+    from sglang.srt.models.dflash import DFlashDecoderLayer
 
 
 class DFlashDraftState:
@@ -20,12 +21,11 @@ class DFlashDraftState:
         self,
         *,
         draft_runner: ModelRunner,
-        draft_model: DFlashDraftModel,
         kda_layers: List[DFlashDecoderLayer],
     ) -> None:
         self._runner = draft_runner
-        self._model = draft_model
         self._kda_layers = kda_layers
+        self._helper: Optional[FusedKDAForwardHelper] = None
 
     def prepare_prefill_state_forward(
         self, batch: ScheduleBatch, iteration_ids: IterationIds
@@ -48,20 +48,21 @@ class DFlashDraftState:
         return block_batch
 
     def forward_update_state(
-        self,
-        *,
-        ctx_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        forward_batch: ForwardBatch,
+        self, *, ctx_hidden: torch.Tensor, forward_batch: ForwardBatch
     ) -> None:
+        if self._helper is None:
+            self._helper = FusedKDAForwardHelper(
+                [layer.self_attn for layer in self._kda_layers]
+            )
         with forward_context(ForwardContext(attn_backend=self._runner.attn_backend)):
-            for layer in self._kda_layers:
+            for layer, mixed_qkv, forget_gate, beta in zip(
+                self._kda_layers, *self._helper.project(ctx_hidden)
+            ):
                 layer.self_attn.update_state(
-                    positions=positions,
-                    hidden_states=self._model.prepare_context_hidden_for_kv(
-                        layer, ctx_hidden
-                    ),
-                    forward_batch=forward_batch,
+                    forward_batch,
+                    mixed_qkv=mixed_qkv,
+                    forget_gate=forget_gate,
+                    beta=beta,
                 )
 
     def _init_state_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -96,5 +97,5 @@ class NoDraftState:
     def prepare_verify_state_forward(self, block_batch, batch) -> None:
         return None
 
-    def forward_update_state(self, *, ctx_hidden, positions, forward_batch) -> None:
+    def forward_update_state(self, *, ctx_hidden, forward_batch) -> None:
         pass

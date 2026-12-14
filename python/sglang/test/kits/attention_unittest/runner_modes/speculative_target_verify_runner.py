@@ -1054,7 +1054,7 @@ def run_kda_dflash_draft_round_case(
     runner = fixture.runner
     runner.attn_backend, runner.model = fixture.backend, None
     fixture.backend.linear_attn_backend._is_dflash_draft = True
-    draft_state = DFlashDraftState(draft_runner=runner, draft_model=None, kda_layers=[])
+    draft_state = DFlashDraftState(draft_runner=runner, kda_layers=[])
     schedule_batch = SimpleNamespace(
         req_pool_indices=batch.req_pool_indices, mamba_track_indices=None
     )

@@ -663,15 +663,12 @@ class DFlashKDAAttention(KimiK3DeltaAttention):
 
     def update_state(
         self,
-        *,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        mixed_qkv: torch.Tensor,
+        forget_gate: torch.Tensor,
+        beta: torch.Tensor,
     ) -> None:
-        if self.do_fuse_qkvbfg or self.use_full_rank_gate:
-            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg_fused(hidden_states)
-        else:
-            mixed_qkv, beta, forget_gate, _ = self.forward_qkvbfg(hidden_states)
         forget_gate = forget_gate.unflatten(-1, (-1, self.head_dim)).unsqueeze(0)
         self.attn(
             forward_batch, mixed_qkv=mixed_qkv, a=forget_gate, b=beta.unsqueeze(0)
