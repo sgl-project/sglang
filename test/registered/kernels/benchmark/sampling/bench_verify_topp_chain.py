@@ -1,7 +1,8 @@
 """Sampled top-k 1 chain verify, MTP5 rows (6 per request), GLM-5-class vocabulary:
 verify_topp_chain + the fused chain acceptance against the reference path (JIT softmax,
-deterministic AIR top-p renorm, coins, target-only tree sampler). The reference's
-rank-0 broadcast of the result is not included."""
+deterministic AIR top-p renorm, coins, the target-only tree sampler the verify picks,
+multi-CTA where it applies). The reference's rank-0 broadcast of the result is not
+included."""
 
 import torch
 
@@ -58,6 +59,7 @@ def reference(logits, temperatures, top_ps, candidates, index, nxt, sibling, sta
     from flashinfer.sampling import top_p_renorm_probs
 
     from sglang.kernels.ops.sampling import softmax
+    from sglang.kernels.ops.speculative import multi_cta_verify_sampling
     from sglang.kernels.ops.speculative.sampling import (
         tree_speculative_sampling_target_only,
     )
@@ -67,7 +69,13 @@ def reference(logits, temperatures, top_ps, candidates, index, nxt, sibling, sta
     row_top_ps = top_ps.repeat_interleave(NUM_DRAFT, dim=0)
     probs = top_p_renorm_probs(probs, row_top_ps, is_deterministic=True)
     target_probs = probs.view(bs, NUM_DRAFT, -1)
-    tree_speculative_sampling_target_only(
+    # The tree sampler the sampled verify picks (eagle_utils._tree_accept).
+    sampling_fn = (
+        multi_cta_verify_sampling.tree_speculative_sampling_target_only
+        if multi_cta_verify_sampling.applies(target_probs)
+        else tree_speculative_sampling_target_only
+    )
+    sampling_fn(
         torch.zeros((bs * NUM_DRAFT,), dtype=torch.int32, device=logits.device),
         torch.full((bs, NUM_DRAFT), -1, dtype=torch.int32, device=logits.device),
         torch.empty((bs,), dtype=torch.int32, device=logits.device),

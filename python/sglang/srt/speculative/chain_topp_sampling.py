@@ -94,8 +94,13 @@ def chain_topp_applies(
 ) -> bool:
     """Whether a sampled (not greedy) full-logits verify takes this path; the same on
     every rank of an attention-TP group."""
-    from sglang.kernels.ops.sampling.verify_topp_chain import MAX_ROWS, MAX_VOCAB
+    from sglang.kernels.ops.sampling.verify_topp_chain import (
+        MAX_ROWS,
+        MAX_VOCAB,
+        platform_supported,
+    )
 
+    arch_ok = logits.is_cuda and platform_supported()
     ok = (
         chain
         and simulate_token_mode_ok
@@ -104,7 +109,7 @@ def chain_topp_applies(
         and not has_seed
         and threshold_single == 1.0
         and threshold_acc == 1.0
-        and logits.is_cuda
+        and arch_ok
         and logits.dim() == 2
         and logits.dtype == torch.float32
         and logits.stride(-1) == 1
@@ -117,13 +122,15 @@ def chain_topp_applies(
         _log_once(
             "skip",
             "Chain top-p verify sampling: a batch took the reference path "
-            "(chain=%s top_k=%s min_p=%s seed=%s thresholds=%s/%s logits=%s %s).",
+            "(chain=%s top_k=%s min_p=%s seed=%s thresholds=%s/%s cuda_sm90+=%s "
+            "logits=%s %s).",
             chain,
             need_top_k,
             need_min_p,
             has_seed,
             threshold_single,
             threshold_acc,
+            arch_ok,
             tuple(logits.shape),
             logits.dtype,
         )
