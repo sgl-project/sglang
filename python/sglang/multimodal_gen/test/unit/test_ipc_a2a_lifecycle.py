@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IpcA2AMultiState,
     _PipelinePool,
+    ipc_a2a_multi_ready,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
     TpPeerPartials,
@@ -279,6 +280,117 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
             with pytest.raises(_Unsupported, match="never arrived"):
                 state.init(object())
             assert not state.inited
+
+
+@pytest.mark.parametrize(
+    "visible,nvml,peer_pcie,want_pcie,expected_groups,pairs",
+    [
+        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True, 1, 2, ((1, 3),)),
+        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, False, 1, None, ((1, 3),)),
+        ("3,1", pynvml.NVML_P2P_STATUS_OK, True, 0, None, ((1, 3),)),
+        ("3,1", pynvml.NVML_P2P_STATUS_UNKNOWN, True, 0, None, ((1, 3),)),
+        ("3,1", pynvml.NVMLError_NotSupported, True, 0, None, ((1, 3),)),
+        ("3,1", pynvml.NVMLError_LibraryNotFound, True, 0, None, ()),
+        ("MIG-0,MIG-1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True, 0, None, ()),
+        (
+            "3,1,2,0",
+            (
+                pynvml.NVML_P2P_STATUS_OK,
+                pynvml.NVML_P2P_STATUS_UNKNOWN,
+                pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
+            ),
+            True,
+            1,
+            2,
+            ((0, 1), (0, 2), (0, 3)),
+        ),
+        (
+            "3,1,2,0",
+            (
+                pynvml.NVML_P2P_STATUS_OK,
+                pynvml.NVML_P2P_STATUS_UNKNOWN,
+                *(pynvml.NVML_P2P_STATUS_OK,) * 4,
+            ),
+            True,
+            0,
+            None,
+            ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)),
+        ),
+    ],
+)
+def test_multi_rank_min_waves_follows_nvlink_topology(
+    monkeypatch, visible, nvml, peer_pcie, want_pcie, expected_groups, pairs
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    state, world, reduces = IpcA2AMultiState(), len(visible.split(",")), []
+
+    def reduce_min(tensor, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        reduces.append(tensor.tolist())
+        if tensor.numel() == 2:
+            tensor[1] = min(int(tensor[1]), int(peer_pcie))
+
+    init_err = nvml is pynvml.NVMLError_LibraryNotFound
+    with (
+        patch.multiple(
+            _MULTI,
+            IPC_A2A_MULTI=state,
+            ipc_shareable_zeros=MagicMock(),
+            _member_devices=MagicMock(return_value=list(range(world))),
+            _StreamMemOps=MagicMock(),
+            load_ipc_a2a_sync=MagicMock(),
+            _sm_count=MagicMock(return_value=188),
+        ),
+        patch.multiple(
+            f"{_MULTI}.torch",
+            zeros=MagicMock(),
+            tensor=MagicMock(side_effect=lambda v, **_: torch.as_tensor(v)),
+        ),
+        patch.multiple(
+            f"{_MULTI}.torch.cuda",
+            current_device=MagicMock(return_value=0),
+            can_device_access_peer=MagicMock(return_value=True),
+            is_current_stream_capturing=MagicMock(return_value=False),
+        ),
+        patch.multiple(
+            f"{_MULTI}.dist",
+            get_rank=MagicMock(return_value=0),
+            get_world_size=MagicMock(return_value=world),
+            all_reduce=MagicMock(side_effect=reduce_min),
+        ),
+        patch("ctypes.CDLL"),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
+            return_value=True,
+        ),
+        patch.object(state, "_share"),
+        patch.object(state, "_peer_writes_delivered", return_value=True),
+        patch.object(state, "_prebuild_group_copies"),
+        patch.object(
+            pynvml, "nvmlInit", side_effect=nvml if init_err else None
+        ) as nvml_init,
+        patch.object(pynvml, "nvmlShutdown") as nvml_shutdown,
+        patch.object(pynvml, "nvmlDeviceGetHandleByIndex", side_effect=lambda i: i),
+        patch.object(
+            pynvml,
+            "nvmlDeviceGetP2PStatus",
+            side_effect=nvml if isinstance(nvml, (type, tuple)) else None,
+            return_value=nvml,
+        ) as get_p2p,
+    ):
+        assert ipc_a2a_multi_ready(object(), enabled=True) is True
+        q = SimpleNamespace(
+            shape=(1, 4128 // world, 14 * world, 128), dtype=torch.bfloat16
+        )
+        plan = state._plan(q, q, q, (None, None, None), True, -1, False)
+        assert (None if plan is None else plan.groups) == expected_groups
+
+    assert nvml_init.call_count == (1 if init_err else len(pairs))
+    assert nvml_shutdown.call_count == len(pairs)
+    assert get_p2p.call_args_list == [
+        call(a, b, pynvml.NVML_P2P_CAPS_INDEX_NVLINK) for a, b in pairs
+    ]
+    assert reduces == [[1], [1, want_pcie]]
 
 
 @pytest.mark.parametrize(
