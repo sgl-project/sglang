@@ -127,24 +127,43 @@ def select_verify_intermediate_state_indices(
     return torch.where(valid, req_rows, torch.zeros_like(req_rows)).to(torch.int32)
 
 
+def request_scratch_rows(units, request_ids, out=None):
+    """Each request unit's verify scratch row: the unit itself, and for a padded
+    request (unit -1) the request sub-pool's padding unit, which request row 0
+    names. Never the sink's unit 0, whose bytes other sub-pools' padded rows
+    read. Recordable: one gather through the request table."""
+    import torch
+
+    row0 = torch.zeros(1, dtype=torch.int64, device=units.device)
+    padding = request_ids.ids(row0).to(units.dtype)
+    return torch.where(units < 0, padding, units, out=out)
+
+
 def verify_scratch_source_rows(
     *,
     by_request_unit: bool,
     state_slots: Optional[ForwardStateSlots],
     request_rows: Optional[torch.Tensor],
     num_requests: int,
+    request_ids=None,
 ) -> Optional[torch.Tensor]:
     """The verify scratch row each committed request reads; None: its batch position.
 
-    Request-unit scratch: the units ``state_slots`` carries, padding on the sink
-    unit 0, since the conv-window scatter does not skip a negative source row.
-    A static pool's scratch: stable request rows under PP spec, else batch
-    positions."""
+    Request-unit scratch: the units ``state_slots`` carries, padding on the
+    request sub-pool's padding unit (`request_scratch_rows`, through
+    ``request_ids``), since the conv-window scatter does not skip a negative
+    source row. A static pool's scratch: stable request rows under PP spec, else
+    batch positions."""
     if by_request_unit:
         assert state_slots is not None and state_slots.request_units is not None, (
             "request-unit verify scratch needs the request units its verify resolved"
         )
-        return state_slots.request_units[:num_requests].clamp(min=0)
+        assert request_ids is not None, (
+            "request-unit verify scratch pads on the request sub-pool's padding unit"
+        )
+        return request_scratch_rows(
+            state_slots.request_units[:num_requests], request_ids
+        )
     if pp_spec_stable_rows_enabled() and request_rows is not None:
         return request_rows[:num_requests]
     return None
