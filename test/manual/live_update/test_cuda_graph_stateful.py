@@ -10,6 +10,8 @@ from pathlib import Path
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
 import torch  # noqa: E402
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
 
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     StatefulSample,
@@ -106,8 +108,61 @@ class _Cache:
         )
 
 
+@triton.jit
+def _shift(src, dst, OFFSET: tl.constexpr):
+    i = tl.arange(0, 64)
+    tl.store(dst + i, tl.load(src + i) + OFFSET)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestStatefulSwap(unittest.TestCase):
+    def test_same_symbol_requires_every_specialization(self):
+        x = torch.arange(64, device="cuda", dtype=torch.float32)
+
+        def run(offset):
+            y = torch.empty_like(x)
+            _shift[(1,)](x, y, offset)
+            return y
+
+        def checked(offset):
+            def old():
+                return run(offset)
+
+            def new():
+                return run(offset + 2)
+
+            old()
+            new()
+            sample = StatefulSample(
+                str(offset), old, new, lambda: None, lambda: (x,), allocated_output=True
+            )
+            swap = verify_stateful_swap(swap_from_probes([old], [new]), [sample])
+            self.assertFalse(swap.mismatches, swap.mismatches)
+            return swap
+
+        swaps = [checked(1), checked(2)]
+        self.assertEqual(swaps[0].old.name, swaps[1].old.name)
+        self.assertNotEqual(swaps[0].old.func, swaps[1].old.func)
+        step = GraphStep()
+        g = torch.cuda.CUDAGraph()
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            a, b = run(1), run(2)
+        base = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,))
+        partial = step.decide(plan=base, swaps=swaps[:1])
+        self.assertIs(partial.action, GraphAction.RECAPTURE)
+        plan = step.decide(plan=base, swaps=swaps)
+        self.assertIs(plan.action, GraphAction.PATCH, plan.reasons)
+        step.rebuild()
+        try:
+            g.replay()
+            self.assertTrue(torch.equal(a, x + 3) and torch.equal(b, x + 4))
+            with self.assertRaisesRegex(GraphUpdateRefused, "specialization"):
+                step.rebuild()
+        finally:
+            step.undo()
+        g.replay()
+        self.assertTrue(torch.equal(a, x + 1) and torch.equal(b, x + 2))
+
     def test_restore_and_compare_side_effects(self):
         x = torch.full((32,), 7.0, device="cuda")
         unchanged = torch.ones_like(x)

@@ -65,7 +65,7 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   in-place state by positional index with ``mutable_inputs=(0, 1)`` to compare its final bytes too.
   Use ``unordered_rows=(i, k, v)`` only if downstream consumers allow a common permutation of
   unique indices and their associated K/V rows. Padding must be a suffix of -1 indices. Different
-  selected indices, including at ties, fail verification. See ``test_cuda_graph_qsa.py``.
+  selected indices, including at ties, fail verification.
 - Set ``RegionSwap(..., preserve_internal_pdl=True)`` only for a trusted launcher with matching
   producer/consumer synchronization. This reproduces its verified internal kernel dependencies,
   never promotes an external edge, and does not prove the kernels synchronize correctly.
@@ -75,8 +75,8 @@ Replacing a static region (e.g. two ReLUs followed by RoPE):
   gives each site its own ``scratch=`` uint8 vector of N bytes (multiple of 256). Use views only:
   no allocations, escapes or cross-replay state. The canary tries two different initial fills and
   binds offsets and remaining argument bytes. It does not prove arbitrary kernels stay in bounds.
-  Budget N times the site count per live generation, including rollback generations. See
-  ``test_cuda_graph_marlin.py``. With zero bytes the original out-only API is unchanged.
+  Budget N times the site count per live generation, including rollback generations.
+  With zero bytes the original out-only API is unchanged.
 - Pass the verified swap to ``GraphStep.decide(region_swaps=[swap], plan=plan)``. If REINSTANTIATE,
   ``step.rebuild(op_impls={"relu_rope": fused})`` replaces the chains on cloned templates, with full
   dependencies at both boundaries. The old graph pool stays live. Use normal undo/retire semantics.
@@ -94,5 +94,5 @@ Removing redundant stream waits (single rank only):
   captured launches, argument bytes and CUDA dependency ports, then replays the new, original
   and pruned scratch graphs. The new graph must be exactly the original consecutive chain.
   Pass this swap to ``decide`` as above but omit it from ``op_impls``: rebuild removes only
-  the verified extra edges on a clone. See ``test/manual/live_update/test_cuda_graph_mega.py``.
+  the verified extra edges on a clone. See ``test/manual/live_update/test_cuda_graph_region.py``.
 """

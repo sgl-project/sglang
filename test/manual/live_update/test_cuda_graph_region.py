@@ -210,6 +210,98 @@ class TestRegionSwap(unittest.TestCase):
         check(3)
         self.assertIs(e.sites[0], original)
 
+    def test_private_switch_requires_complete_module_coverage(self):
+        # Two private Triton specializations, with deliberately different outputs.
+        def run(x, negate):
+            y = torch.empty_like(x)
+            _unary[(1,)](x, y, negate)
+            return y
+
+        def old(x):
+            return run(x, True)
+
+        def target(x):
+            return run(x, False)
+
+        def launch(x, *, out):
+            _unary[(1,)](x, out[0], False)
+
+        x = self.x.abs() + 1
+        before, after = old(x), target(x)
+        swap = verify_region_swap(
+            RegionSwap(region="private"), old, launch, [(x,)], private_target=target
+        )
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        self.assertIsNotNone(swap.private_modules)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("private", old, x)
+        plan = self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+        impls = {"private": launch}
+        for fn in (old, target):
+            # Neither an unrecorded source nor a mixed target may slip in after planning.
+            extra = torch.cuda.CUDAGraph()
+            with self.reg.scope("missed"), torch.cuda.graph(extra):
+                fn(x)
+            with self.assertRaisesRegex(GraphUpdateRefused, "incomplete private"):
+                self.step.rebuild(op_impls=impls)
+            rejected = self.step.updater.plan(plan=PLAN, region_swaps=[swap])
+            self.assertIs(rejected.action, GraphAction.RECAPTURE)
+            extra.reset()
+        self.step.rebuild(op_impls=impls)
+        try:
+            g.replay()
+            self.assertTrue(torch.equal(y, after))
+        finally:
+            self.step.undo()
+        g.replay()
+        self.assertTrue(torch.equal(y, before))
+
+    def test_pdl_preserved_inside_but_not_between_adjacent_regions(self):
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+        from sglang.kernels.ops.activation.activation import silu_and_mul
+
+        if not is_arch_support_pdl():
+            self.skipTest("requires programmatic dependent launch")
+
+        def old(x):
+            mid = silu_and_mul(x)
+            return mid, silu_and_mul(mid)
+
+        def launch(x, *, out):
+            silu_and_mul(x, out[0])
+            silu_and_mul(out[0], out[1])
+
+        x = torch.randn(8, 512, dtype=torch.bfloat16, device="cuda")
+        expected = old(x)
+        swap = verify_region_swap(
+            RegionSwap(region="pair", preserve_internal_pdl=True), old, launch, [(x,)]
+        )
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            outputs = [self.reg.record_region("pair", old, x) for _ in range(2)]
+        plan = self.step.decide(plan=PLAN, region_swaps=[swap])
+        self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+        self.step.rebuild(op_impls={"pair": launch})
+        try:
+            entry = next(e for e in self.reg.entries() if e.graph() is g)
+            first, second = (tuple(map(int, site.nodes)) for site in entry.sites)
+            self.assertEqual(
+                {
+                    (int(a), int(b)): driver.is_programmatic(edge)
+                    for a, b, edge in driver.edges(entry.template)
+                },
+                {first: True, second: True, (first[-1], second[0]): False},
+            )
+            g.replay()
+            for pair in outputs:
+                for actual, want in zip(pair, expected, strict=True):
+                    self.assertTrue(torch.equal(actual, want))
+        finally:
+            self.step.undo()
+
     def test_adjacent_regions_share_edge_scans_across_capture_chunks(self):
         g = torch.cuda.CUDAGraph()
         with self.reg.scope("decode"), torch.cuda.graph(g):
