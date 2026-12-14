@@ -141,6 +141,29 @@ class MistralDetector(BaseFormatDetector):
 
         # No marker: either flush as normal text or keep buffering a partial marker.
         if self._tool_calls_marker not in current_text:
+            # Inside a JSON array after a completed call, the buffer holds the
+            # separator and the next element (", {...}"), which contains no
+            # marker. Delegate to the base separator handling instead of
+            # flushing the remaining parallel calls as normal text.
+            if self._array_close_pending:
+                stripped = current_text.lstrip()
+                if stripped.startswith(","):
+                    rest = stripped[1:].lstrip()
+                    if not rest:
+                        # Separator only so far; wait for the next element.
+                        return StreamingParseResult()
+                    if rest.startswith("{"):
+                        self._buffer = self.tool_call_separator + rest
+                        tool_id_before = self.current_tool_id
+                        result = super().parse_streaming_increment(
+                            new_text="", tools=tools
+                        )
+                        if (
+                            tool_id_before >= 0
+                            and self.current_tool_id > tool_id_before
+                        ):
+                            self._array_close_pending = True
+                        return result
             if not self._ends_with_partial_token(self._buffer, self._tool_calls_marker):
                 normal_text = self._buffer
                 self._buffer = ""

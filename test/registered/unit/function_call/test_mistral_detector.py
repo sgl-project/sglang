@@ -278,6 +278,39 @@ class TestMistralDetector(CustomTestCase):
         params = json.loads("".join(c.parameters for c in all_calls))
         self.assertEqual(params, {"city": "Beijing"})
 
+    def test_streaming_json_array_parallel_tool_calls(self):
+        """Parallel calls in one JSON array all stream out, matching batch
+        mode; the second element must not flush as normal text."""
+        text = (
+            "Let me help."
+            '[TOOL_CALLS] [{"name": "get_weather", '
+            '"arguments": {"city": "NYC"}}, '
+            '{"name": "search", "arguments": {"query": "sglang"}}]'
+        )
+        for chunks in ([text], list(text)):
+            detector = MistralDetector()
+            all_calls = []
+            normal_text = ""
+            for chunk in chunks:
+                for result in detector.parse_streaming_segments(chunk, self.tools):
+                    all_calls.extend(result.calls)
+                    normal_text += result.normal_text
+
+            self.assertEqual(normal_text, "Let me help.")
+            self.assertEqual(
+                [c.name for c in all_calls if c.name], ["get_weather", "search"]
+            )
+            params_by_index = {}
+            for call in all_calls:
+                if call.parameters:
+                    params_by_index[call.tool_index] = (
+                        params_by_index.get(call.tool_index, "") + call.parameters
+                    )
+            self.assertEqual(
+                {i: json.loads(v) for i, v in params_by_index.items()},
+                {0: {"city": "NYC"}, 1: {"query": "sglang"}},
+            )
+
 
 if __name__ == "__main__":
     import unittest
