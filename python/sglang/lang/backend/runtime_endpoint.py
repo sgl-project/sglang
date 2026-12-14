@@ -382,7 +382,6 @@ class Runtime:
         # We delay the import of any `sglang.srt` components in `sglang.lang`, so users can run
         # client code without installing SRT server and its dependency if they want.
         from sglang.srt.entrypoints.http_server import launch_server
-        from sglang.srt.plugins import load_plugins
         from sglang.srt.server_args import ServerArgs
         from sglang.srt.utils.network import is_port_available
 
@@ -399,7 +398,6 @@ class Runtime:
         for port in range(requested_port, 40000):
             if is_port_available(port):
                 break
-        load_plugins()
         self.server_args = ServerArgs(*args, log_level=log_level, port=port, **kwargs)
         # The spawned server gets a copy of this record, and this object keeps
         # reading it afterwards -- `get_tokenizer` wants the downloaded GGUF
