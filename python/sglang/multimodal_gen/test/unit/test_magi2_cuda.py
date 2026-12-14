@@ -207,6 +207,32 @@ class TestMhcMixOutputKernel(unittest.TestCase):
             atol=0.07,
         )
 
+    def test_token_offset_past_int32(self):
+        """(tokens - 1) * NUM_STREAM * hidden = 131087 * 16384 passes INT32_MAX:
+        the last tokens' streams are read, and outputs written, at int64 offsets."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            mhc_mix_output,
+        )
+
+        free, _ = torch.cuda.mem_get_info()
+        if free < 14e9:
+            self.skipTest(f"needs 14 GB of free GPU memory, {free / 1e9:.1f} GB free")
+        tokens, hidden = 131088, 4096
+        dev = torch.device("cuda")
+        torch.manual_seed(0)
+        streams = torch.randn(
+            tokens, NUM_STREAM, hidden, device=dev, dtype=torch.bfloat16
+        )
+        block_out = torch.randn(tokens, hidden, device=dev, dtype=torch.bfloat16)
+        post = torch.rand(tokens, NUM_STREAM, device=dev) * 2.0
+        res = torch.rand(tokens, NUM_STREAM, NUM_STREAM, device=dev)
+        res = res / res.sum(-1, keepdim=True)
+
+        got = mhc_mix_output(streams, block_out, post, res)
+        last = slice(tokens - 2, tokens)
+        expected = _reference(streams[last], block_out[last], post[last], res[last])
+        torch.testing.assert_close(got[last].float(), expected, rtol=0, atol=0.07)
+
     def test_registered_as_an_op_so_compile_emits_an_opaque_call(self):
         # A raw Triton launch inside a compiled region breaks the graph and pays
         # Triton's JIT per block: measured as +330s on the first clip.
