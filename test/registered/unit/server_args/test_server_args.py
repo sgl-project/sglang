@@ -6825,5 +6825,45 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestMixedChunkPageSizeValidation(CustomTestCase):
+    def _args(self, **kwargs):
+        return ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            device="cpu",
+            **kwargs,
+        )
+
+    def test_rejects_mixed_chunk_when_chunk_size_equals_page_size(self):
+        for page_size in (1, 16, 64):
+            with self.subTest(page_size=page_size):
+                args = self._args(
+                    page_size=page_size,
+                    chunked_prefill_size=page_size,
+                    enable_mixed_chunk=True,
+                )
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    "chunked_prefill_size must be greater than page_size",
+                ):
+                    args.check_server_args()
+
+    def test_allows_valid_mixed_chunk_and_non_mixed_equal_page_size(self):
+        for kwargs in (
+            {"page_size": 64, "chunked_prefill_size": 128, "enable_mixed_chunk": True},
+            {"page_size": 1, "chunked_prefill_size": 32, "enable_mixed_chunk": True},
+            {"page_size": 64, "chunked_prefill_size": 64, "enable_mixed_chunk": False},
+            {"page_size": 64, "chunked_prefill_size": -1, "enable_mixed_chunk": True},
+            {
+                "page_size": 64,
+                "chunked_prefill_size": 64,
+                "enable_mixed_chunk": True,
+                "disaggregation_mode": "decode",
+            },
+        ):
+            with self.subTest(**kwargs):
+                self._args(**kwargs).check_server_args()
+
+
 if __name__ == "__main__":
     unittest.main()

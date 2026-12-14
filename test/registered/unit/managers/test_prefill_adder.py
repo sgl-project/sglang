@@ -2127,6 +2127,233 @@ class TestPrefillAdder(CustomTestCase):
 
                 trace.trace_event.assert_not_called()
 
+    def test_mixed_chunk_sub_page_budget_admits_short_prompt_whole(self):
+        """When running decodes leave 0 < rem_chunk_tokens < page_size, a prompt
+        whose raw extend fits the remaining chunk budget must be admitted whole
+        rather than rounded up to a full page and floored to a 0-token chunk."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_token_allocator.available_size.return_value = 32768
+
+        with patch.object(
+            prefill_admission, "_use_exact_chunk_fill", return_value=False
+        ):
+            for chunk_tokens, mixed_decodes, prompt_len, should_admit in (
+                (128, 65, 1, True),
+                (128, 65, 32, True),
+                (128, 65, 63, True),
+                # Prompt longer than sub-page remaining budget defers cleanly
+                # instead of cutting a 0-token chunk.
+                (128, 65, 64, False),
+                (128, 65, 200, False),
+                # Non-positive remaining chunk budget refuses admission cleanly.
+                (128, 128, 1, False),
+                (128, 130, 1, False),
+            ):
+                with self.subTest(
+                    exact_chunk_fill=False,
+                    chunk_tokens=chunk_tokens,
+                    mixed_decodes=mixed_decodes,
+                    prompt_len=prompt_len,
+                ):
+                    adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=64,
+                        rem_chunk_tokens=chunk_tokens,
+                        num_mixed_decode_tokens=mixed_decodes,
+                    )
+                    req = self._create_delayer_req(
+                        prompt_len, rid=f"req_{prompt_len}", max_new_tokens=16
+                    )
+                    result = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    if should_admit:
+                        self.assertEqual(adder.can_run_list, [req])
+                        self.assertEqual(req.extend_len, prompt_len)
+                        self.assertIsNone(adder.new_chunked_req)
+                        self.assertEqual(result, AddReqResult.OTHER)
+                        self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
+                    else:
+                        self.assertEqual(adder.can_run_list, [])
+                        self.assertEqual(result, AddReqResult.OTHER)
+
+        # Under exact_chunk_fill=True (gfx95), a short prompt deducts its raw
+        # extend length and non-positive chunk budgets still refuse cleanly.
+        with patch.object(
+            prefill_admission, "_use_exact_chunk_fill", return_value=True
+        ):
+            adder_exact = self.create_adder(
+                self.create_running_batch(),
+                page_size=64,
+                rem_chunk_tokens=128,
+                num_mixed_decode_tokens=65,
+            )
+            req_exact = self._create_delayer_req(32, rid="exact_32", max_new_tokens=16)
+            res_exact = adder_exact.add_one_req(
+                req_exact, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertEqual(adder_exact.can_run_list, [req_exact])
+            self.assertEqual(req_exact.extend_len, 32)
+            self.assertIsNone(adder_exact.new_chunked_req)
+            self.assertEqual(adder_exact.rem_chunk_tokens, 31)
+            self.assertEqual(res_exact, AddReqResult.CONTINUE)
+
+            for mixed_decodes in (128, 130):
+                with self.subTest(exact_chunk_fill=True, mixed_decodes=mixed_decodes):
+                    adder_zero = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=64,
+                        rem_chunk_tokens=128,
+                        num_mixed_decode_tokens=mixed_decodes,
+                    )
+                    req_zero = self._create_delayer_req(
+                        1, rid=f"exact_zero_{mixed_decodes}", max_new_tokens=16
+                    )
+                    self.assertEqual(
+                        adder_zero.add_one_req(
+                            req_zero, has_chunked_req=False, truncation_align_size=None
+                        ),
+                        AddReqResult.OTHER,
+                    )
+                    self.assertEqual(adder_zero.can_run_list, [])
+
+    def test_mixed_chunk_admits_unaligned_prompt_whole_without_splitting(self):
+        """A prompt whose raw extend fits inside a non-page-aligned remaining
+        chunk budget (e.g. 70 <= 127) runs whole instead of splitting into
+        [64, 6], while prompts exceeding the budget still split on page_size."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_token_allocator.available_size.return_value = 32768
+
+        with patch.object(
+            prefill_admission, "_use_exact_chunk_fill", return_value=False
+        ):
+            adder_short = self.create_adder(
+                self.create_running_batch(),
+                page_size=64,
+                rem_chunk_tokens=128,
+                num_mixed_decode_tokens=1,
+            )
+            req_short = self._create_delayer_req(70, rid="short_70", max_new_tokens=16)
+            adder_short.add_one_req(
+                req_short, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertEqual(adder_short.can_run_list, [req_short])
+            self.assertEqual(req_short.extend_len, 70)
+            self.assertIsNone(adder_short.new_chunked_req)
+            self.assertEqual(adder_short.rem_chunk_tokens, 0)
+
+            adder_long = self.create_adder(
+                self.create_running_batch(),
+                page_size=64,
+                rem_chunk_tokens=128,
+                num_mixed_decode_tokens=1,
+            )
+            req_long = self._create_delayer_req(200, rid="long_200", max_new_tokens=16)
+            adder_long.add_one_req(
+                req_long, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertEqual(adder_long.can_run_list, [req_long])
+            self.assertEqual(req_long.extend_len, 64)
+            self.assertIs(adder_long.new_chunked_req, req_long)
+            self.assertGreaterEqual(adder_long.rem_chunk_tokens, 0)
+
+    def test_dllm_admission_ignores_non_positive_rem_chunk_tokens(self):
+        """dLLM admission uses rem_dllm_tokens rather than rem_chunk_tokens, so
+        a non-positive rem_chunk_tokens must not block a dLLM prefill."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        dllm = SimpleNamespace(
+            block_size=4,
+            max_running_requests=2,
+            requires_separate_context_encoding=False,
+        )
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=2,
+            rem_chunk_tokens=0,
+            dllm_config=dllm,
+        )
+        req = self._create_delayer_req(8, rid="dllm_req", max_new_tokens=4)
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_len, 4)
+
+    def test_skipped_continuation_preserves_negative_and_sub_page_chunk_budget(self):
+        """A 0-token skipped continuation must leave negative rem_chunk_tokens
+        unchanged (not clamped up to 0) and still let a short waiting prompt
+        admit whole when 0 < rem_chunk_tokens < page_size."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_token_allocator.available_size.return_value = 32768
+
+        for exact_fill in (False, True):
+            with self.subTest(exact_chunk_fill=exact_fill):
+                with patch.object(
+                    prefill_admission, "_use_exact_chunk_fill", return_value=exact_fill
+                ):
+                    # Negative rem_chunk_tokens stays negative after a 0-token skip.
+                    neg_adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=64,
+                        rem_chunk_tokens=128,
+                        num_mixed_decode_tokens=130,
+                    )
+                    continuation = self._create_delayer_req(
+                        200, rid="cont_neg", max_new_tokens=16
+                    )
+                    continuation.prefix_len = 64
+                    self.assertIs(
+                        neg_adder.add_chunked_req(continuation, 0), continuation
+                    )
+                    self.assertEqual(neg_adder.rem_chunk_tokens, -2)
+                    self.assertEqual(neg_adder.can_run_list, [])
+                    blocked = self._create_delayer_req(
+                        1, rid="wait_blocked", max_new_tokens=16
+                    )
+                    self.assertEqual(
+                        neg_adder.add_one_req(
+                            blocked, has_chunked_req=True, truncation_align_size=None
+                        ),
+                        AddReqResult.OTHER,
+                    )
+                    self.assertEqual(neg_adder.can_run_list, [])
+
+                    # Sub-page remaining budget after a 0-token skip admits a
+                    # short waiting prompt whole while keeping the continuation.
+                    sub_adder = self.create_adder(
+                        self.create_running_batch(),
+                        page_size=64,
+                        rem_chunk_tokens=128,
+                        num_mixed_decode_tokens=65,
+                    )
+                    skipped = self._create_delayer_req(
+                        200, rid="cont_sub", max_new_tokens=16
+                    )
+                    skipped.prefix_len = 64
+                    self.assertIs(sub_adder.add_chunked_req(skipped, 0), skipped)
+                    self.assertFalse(sub_adder.chunked_req_waits)
+                    self.assertEqual(sub_adder.rem_chunk_tokens, 63)
+
+                    waiting = self._create_delayer_req(
+                        32, rid="wait_short", max_new_tokens=16
+                    )
+                    result = sub_adder.add_one_req(
+                        waiting, has_chunked_req=True, truncation_align_size=None
+                    )
+                    self.assertEqual(sub_adder.can_run_list, [waiting])
+                    self.assertEqual(waiting.extend_len, 32)
+                    self.assertIsNone(sub_adder.new_chunked_req)
+                    self.assertEqual(
+                        sub_adder.rem_chunk_tokens, 31 if exact_fill else 0
+                    )
+                    self.assertEqual(
+                        result,
+                        AddReqResult.CONTINUE if exact_fill else AddReqResult.OTHER,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
