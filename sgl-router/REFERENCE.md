@@ -288,10 +288,27 @@ Set the initial backoff to 0 to retry immediately. A backoff never waits past
 the request's stale deadline, and none is taken when no untried worker is
 registered: the last failure returns at once.
 
-Separately, a send whose pooled HTTP/1.1 connection the worker closed before
-answering (reset, broken pipe or EOF) is repeated once, immediately, on the same
-worker: an engine closing an idle connection never read the request. Idle
+Separately, a plain send whose pooled HTTP/1.1 connection the worker closed
+before answering (reset, broken pipe or EOF) is repeated once, immediately, on
+the same worker: an engine closing an idle connection never read the request. A
+PD leg is never repeated as is: the engine may have taken the request in before
+its HTTP worker died, and a second copy with the same bootstrap room would
+register a second receiver on the decode, which crashes its scheduler once the
+KV arrives. Instead the pair is sent again at once, to the same workers, with a
+new bootstrap room and rid, and the closed copy is aborted; this costs no retry
+attempt and does not count against the circuit breaker. A second closed
+connection on that pair is an ordinary failure for the retries above, and so is
+the first when the caller set `rid`: the other side may still hold that rid,
+which an engine refuses twice and the router cannot abort, so the retry avoids
+the whole pair as above. Once decode's 2xx has reached the client no pair can
+be re-sent, so a prefill connection closed after that fails the request as any
+prefill failure does; `--pd-stream-after-prefill` holds the response until
+prefill completes. Every closed connection logs a warning and counts in
+`sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
+`resent`, `redispatched` or `failed`. All of this is HTTP/1.1 only: on h2c one
+connection carries many requests, so a closed one is an ordinary failure. Idle
 connections leave the pool after 3 s, under SGLang's default 5 s keep-alive.
+
 
 ### Circuit breaker
 
@@ -708,10 +725,12 @@ supporting it, and a request that ends with a system turn is never a prefill.
 template, without calling an engine. Image tokens are not counted, and a model
 without a chat template answers 500 rather than a raw-text estimate.
 
-`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. The
-engine's own `/v1/messages` also adapts it per reasoning parser (for example
-`reasoning_effort` for Hunyuan), which the router cannot see; on such models
-use `output_config.effort` or `chat_template_kwargs` directly.
+`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. When
+every worker for the model reports `supports_mistral_common_thinking` in
+`/server_info`, the router also maps `enabled` and `adaptive` to
+`reasoning_effort: high` and `disabled` to `none`, unless `output_config.effort`
+or `chat_template_kwargs.reasoning_effort` is non-null. For other parsers that
+need an effort, such as Hunyuan, set it explicitly.
 
 ## DeepSeek V4 and V4.1
 
