@@ -4,11 +4,12 @@ description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model 
 metatags:
     description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model with text rendering, character consistency, and geometric reasoning."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
+highlights: ["text replacement", "character consistency", "multi-person", "20B"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image editing", "text replacement", "character consistency", "multi-person", "20B"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>text replacement</span><span>character consistency</span><span>multi-person</span><span>20B</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image-edit.jsx';
@@ -28,6 +29,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) is the 20B editing counterpart to Qwen-Image. It is strongest at changing text, materials, lighting, viewpoint, or composition while reducing drift in regions that were not requested to change.
 
 Choose it for identity-sensitive portrait edits, multi-person composition, typography replacement, and geometry-aware design work. It is substantially heavier than small specialist editors, and consistency is improved rather than guaranteed; evaluate untouched-region drift on the actual editing workload.
+
+The registry also recognizes `Qwen/Qwen-Image-Edit` and
+`Qwen/Qwen-Image-Edit-2509`. The examples below target 2511.
 
 ## 3. Model Deployment
 

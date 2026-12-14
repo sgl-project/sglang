@@ -726,6 +726,7 @@ class TestRunningReqsHooks(CustomTestCase):
         already admitted: one row for each of those, the beam width for a beam
         candidate, beside the rows promised to beam members."""
         s = _scheduler()
+        s.max_running_requests = 64
         running_bs = 4
         leader = SimpleNamespace(member_rows=2)  # the members of a width of three
         for case in (
