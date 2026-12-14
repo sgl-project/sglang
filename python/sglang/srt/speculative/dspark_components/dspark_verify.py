@@ -1198,7 +1198,7 @@ def _accepts_on_shards(
 
 def _whole_vocab_logits(draft_block: DraftBlockResult, vocab_size: int) -> torch.Tensor:
     logits = draft_block.corrected_logits
-    shard = getattr(draft_block, "vocab_shard", None)
+    shard = draft_block.vocab_shard
     if shard is None:
         return logits
     # Kept on the shards, but this batch needs the whole vocab.
@@ -1318,7 +1318,9 @@ def accept_draft_tokens(
             candidates=candidates,
             target_logits=target_logits,
             draft_logits=(
-                None if draft_block.greedy_draft else draft_block.corrected_logits
+                None
+                if draft_block.greedy_draft
+                else _whole_vocab_logits(draft_block, target_logits.shape[-1])
             ),
             target_temperatures=sampling_info.temperatures,
             draft_temperatures=draft_block.temperatures,

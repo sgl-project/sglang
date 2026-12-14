@@ -11,12 +11,65 @@ from sglang.srt.speculative.dspark_components.dspark_vp_metadata import (
     vp_group_verify_plan,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 
-class TestDsparkVpShardedAccept(unittest.TestCase):
+class TestDsparkVpShardedAccept(CustomTestCase):
+    def test_seeded_blockwise_accept_gathers_draft_vocab(self):
+        """Identical target and draft laws must accept the whole draft block."""
+        from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+            make_rejection_noise,
+        )
+        from sglang.srt.models.dspark import VocabShard
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftBlockResult,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            accept_draft_tokens,
+        )
+
+        target_logits = torch.tensor([[-20.0, -20.0, 0.0, 0.0]]).repeat(3, 1)
+        candidates = torch.tensor([[0, 0, 1]])
+        draft_logits = target_logits[:2].unsqueeze(0)
+        temperatures = torch.ones(1)
+        sampling_info = SimpleNamespace(
+            facts=SamplingFacts(seeded=True), temperatures=temperatures
+        )
+
+        def gather(local):
+            return torch.cat((local, draft_logits[0, :, 2:]), dim=-1)
+
+        def run(logits, shard):
+            return accept_draft_tokens(
+                candidates=candidates,
+                target_logits=target_logits,
+                draft_block=DraftBlockResult(
+                    draft_tokens=candidates[:, 1:],
+                    corrected_logits=logits,
+                    greedy_mask=torch.zeros(1, dtype=torch.bool),
+                    temperatures=temperatures,
+                    greedy_draft=False,
+                    vocab_shard=shard,
+                ),
+                sampling_info=sampling_info,
+                draft_input=None,
+                gamma=2,
+                verify_num_draft_tokens=3,
+                rejection_noise=make_rejection_noise(11, "cpu"),
+            )
+
+        full = run(draft_logits, None)
+        sharded = run(
+            draft_logits[..., :2], VocabShard(start=0, width=2, gather=gather)
+        )
+        self.assertEqual(full[0].tolist(), [2])
+        for actual, expected in zip(sharded, full):
+            torch.testing.assert_close(actual, expected)
+
     def test_pack_and_gather_meta_alignment_and_lamport_strip(self):
         anchor = torch.tensor([0, -1, 128000], dtype=torch.int64)
         temps = torch.tensor([0.0, 0.7, 1.0], dtype=torch.float32)
