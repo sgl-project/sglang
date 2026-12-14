@@ -609,6 +609,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "max_running_requests_cap",
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",

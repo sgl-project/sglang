@@ -9,7 +9,6 @@ import torchvision
 from torchvision.transforms import InterpolationMode
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cpu
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -42,6 +41,28 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
         "resized_width",
     }
 )
+
+
+def is_qwen4_vl_processor(processor) -> bool:
+    return type(processor).__name__ == "Qwen4VLProcessor"
+
+
+def normalize_qwen_chat_messages(processor, messages, template_kwargs):
+    # Native Qwen4 renders results in tool call order. Jinja templates set their own order.
+    if (
+        not is_qwen4_vl_processor(processor)
+        or processor.tokenizer.chat_template is not None
+    ):
+        return None
+    try:
+        normalize = processor.normalize_messages
+    except AttributeError:
+        return None
+    if not callable(normalize):
+        return None
+    return normalize(
+        messages, preserve_thinking=template_kwargs.get("preserve_thinking", True)
+    )
 
 
 def _get_processor_video_config(video_config, video_metadata):
@@ -213,8 +234,6 @@ def preprocess_video_sync(
         [resized_height, resized_width],
         interpolation=InterpolationMode.BILINEAR,
     )
-    if not is_cpu() and video.device.type == "cpu":
-        video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,
         "duration": total_frames / video_fps,
