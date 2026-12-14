@@ -1449,8 +1449,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             all_exists = (
-                self._batch_exist(all_component_keys, exist_options=exist_options)
-                if exist_options is not None and all_component_keys
+                self.store.batch_probe_key(all_component_keys)
+                if exist_options is not None and probe and all_component_keys
                 else self._batch_exist_pool_pages(
                     all_component_keys, prepared, kv_pages, probe
                 )
@@ -1509,18 +1509,31 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             restorable = [p for p in restorable if p in pool_restorable_set]
 
         final_pages = restorable[-1] if restorable else 0
-        if final_pages and probe:
-            window = []
-            for transfer, key_multiplier, start, _ in prepared:
+        if final_pages and (probe or exist_options is not None):
+            # Promotion follows the actual restore boundary. Candidate windows
+            # at earlier stop points were only needed to determine that boundary.
+            selected = []
+            for transfer, multiplier, start, _ in prepared:
                 if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                     first = max(0, final_pages - len(transfer.keys or ()))
-                    stop = start + final_pages * key_multiplier
-                    window += all_component_keys[start + first * key_multiplier : stop]
-            if window:
+                elif exist_options is not None:
+                    first = 0
+                else:
+                    continue
+                selected.extend(
+                    all_component_keys[
+                        start + first * multiplier : start + final_pages * multiplier
+                    ]
+                )
+            if selected:
                 with self.request_context(
                     **self._request_context_from_extra_info(extra_info)
                 ):
-                    leased = self._batch_exist(window)
+                    leased = self._batch_exist(selected, exist_options=exist_options)
+                if exist_options is not None and (
+                    len(leased) != len(selected) or any(r != 1 for r in leased)
+                ):
+                    return PoolTransferResult(0, {}, [])
                 # Evicted since the probe: look up again, leasing every page.
                 if any(r != 1 for r in leased):
                     return self.batch_exists_v2(

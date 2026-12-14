@@ -15,7 +15,7 @@ from sglang.srt.managers.scheduler_components import request_receiver
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker as direct
@@ -296,16 +296,31 @@ class TestKVControlCache(CustomTestCase):
         modules["mooncake.store"].ExistOptions = ExistOptions
         with patch.dict("sys.modules", modules):
             store = MooncakeStore(config)
-        store._get_hybrid_page_component_keys = lambda keys, transfer: (keys, 1)
+        store._get_hybrid_page_component_keys = lambda keys, transfer: (
+            [f"{k}_{transfer.name}" for k in keys],
+            1,
+        )
         store.mem_pool_host = SimpleNamespace(kv_buffer=None)
-        store.store.batch_is_exist = Mock(return_value=[1, 0])
+        store.use_probe_key = True
+        store.store.batch_probe_key = Mock(return_value=[1, 1, 0, 1, 1, 1])
+        store.store.batch_is_exist = Mock(return_value=[1, 1, 1])
         linker = object.__new__(direct.MooncakeDirectLinker)
         linker.storage = store
         linker.pool_group = SimpleNamespace(resolve_transfers=list)
-        transfer = PoolTransfer(name=PoolName.KV, keys=["a", "b"])
-        assert linker.prefetch_to_storage_memory([transfer]) == [1]
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=["a", "b", "c"]),
+            PoolTransfer(
+                name=PoolName.SWA, keys=["c"], hit_policy=PoolHitPolicy.TRAILING_PAGES
+            ),
+        ]
+        assert linker.prefetch_to_storage_memory(transfers) == [1, 2]
+        assert store.store.batch_is_exist.call_args.args[0] == store._tag_keys(
+            ["a_kv", "b_kv", "b_swa"]
+        )
         options = store.store.batch_is_exist.call_args.kwargs["options"]
         assert isinstance(options, ExistOptions) and options.prefetch_to_memory
+        store.store.batch_is_exist.return_value = [1, 1, 0]
+        assert linker.prefetch_to_storage_memory(transfers) == []
 
 
 if __name__ == "__main__":
