@@ -17,6 +17,11 @@ from sglang.srt.layers.quantization.dequantization import (
     dequantize_nvfp4,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.layers.quantization.mxfp4_triton_kernels_moe import (
+    apply_triton_w4a16_experts,
+    check_triton_w4a16_supported,
+    prepare_triton_w4a16_experts,
+)
 from sglang.srt.layers.quantization.mxfp4 import (
     _aiter_situ_uses_gu_interleaved_weights,
 )
@@ -120,28 +125,6 @@ _arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] if _is_hip
 # gfx120, not gfx12: gfx1250 (MI455) also starts with gfx12 and must stay on AITER.
 _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 _use_triton_w4a16 = _is_consumer_rdna
-_TRITON_W4A16_NUM_WARPS = 8
-
-
-def _swizzle_mxfp4(quant_tensor, scale, num_warps):
-    """Convert packed MXFP4 weights and their scales to the triton_kernels matmul
-    layouts. triton_kernels comes from the ROCm image, not the sglang-kernel wheel."""
-    from triton_kernels.numerics import InFlexData
-    from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
-    from triton_kernels.tensor_details import layout
-
-    value_layout = layout.make_default_matmul_mxfp4_w_layout(mx_axis=-2)
-    scale_layout = layout.make_default_matmul_mxfp4_w_scale_layout(
-        mx_axis=-2, num_warps=num_warps
-    )
-    # transpose the tensor so that the quantization axis is on dim1
-    quant_tensor = quant_tensor.transpose(-2, -1)
-    scale = scale.transpose(-2, -1)
-    quant_tensor = convert_layout(
-        wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout
-    )
-    scale = convert_layout(wrap_torch_tensor(scale), scale_layout)
-    return quant_tensor, InFlexData(), scale
 
 
 class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
@@ -1108,6 +1091,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._owns_moe_runner = False
         self._owns_moe_weight_layout = False
         if _use_triton_w4a16:
+            check_triton_w4a16_supported(moe_runner_config)
             return
         moe_runner_backend = get_moe_runner_backend()
         if moe_runner_backend.is_auto() and get_moe_a2a_backend().supports_aiter():
@@ -1186,113 +1170,31 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         return self.runner.run(dispatch_output, quant_info)
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
-        from triton_kernels.matmul import FlexCtx, PrecisionConfig
-
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
         ), "The W4A16 triton path only supports serialized MXFP4 checkpoints."
-        assert self.moe_runner_config.activation == "silu", (
-            f"The W4A16 triton path only supports silu, got {self.moe_runner_config.activation}"
-        )
-        # silu_and_mul below is plain SwiGLU on split gate/up halves; the clamped /
-        # alpha-scaled variants (e.g. gpt-oss, DeepSeek-V4) would be silently wrong.
-        cfg = self.moe_runner_config
-        unsupported = {
-            name: value
-            for name, value in (
-                ("gemm1_alpha", cfg.gemm1_alpha),
-                ("gemm1_beta", cfg.gemm1_beta),
-                ("gemm1_clamp_limit", cfg.gemm1_clamp_limit),
-                ("swiglu_limit", cfg.swiglu_limit or None),
-            )
-            if value is not None
-        }
-        if unsupported:
-            raise NotImplementedError(
-                f"The W4A16 triton path does not support SwiGLU variants: {unsupported}"
-            )
         logger.info_once(
             "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
             "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
             "triton_kernels)."
         )
-        self.num_experts = layer.w13_weight.shape[0]
-        self.intermediate_size = layer.w13_weight.shape[1] // 2
-        precision_configs = []
-        for name in ("w13", "w2"):
-            weight, flex, scale = _swizzle_mxfp4(
-                getattr(layer, f"{name}_weight").data,
-                getattr(layer, f"{name}_weight_scale").data,
-                _TRITON_W4A16_NUM_WARPS,
-            )
-            setattr(self, f"{name}_triton_weight", weight)
-            precision_configs.append(
-                PrecisionConfig(
-                    b_mx_scale=scale,
-                    b_microblock_size=OCP_MX_BLOCK_SIZE,
-                    flex_ctx=FlexCtx(rhs_data=flex),
-                    # w2's scattered rows are summed over top_k below; keep them
-                    # in fp32 until then.
-                    out_dtype=torch.float32 if name == "w2" else None,
-                )
-            )
-        self.w13_precision_config, self.w2_precision_config = precision_configs
-        # The swizzled copies above own the data now; drop the loaded tensors.
-        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
-            delattr(layer, name)
+        self.triton_w4a16_experts = prepare_triton_w4a16_experts(
+            w13_weight=layer.w13_weight.data,
+            w2_weight=layer.w2_weight.data,
+            w13_scale=layer.w13_weight_scale.data,
+            w2_scale=layer.w2_weight_scale.data,
+        )
+        # The swizzled experts own the data now; free the loaded tensors before
+        # KV cache sizing.
+        del layer.w13_weight, layer.w2_weight
+        del layer.w13_weight_scale, layer.w2_weight_scale
         torch.cuda.empty_cache()
 
     def _apply_triton_w4a16(
         self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
-        from sgl_kernel import silu_and_mul
-        from triton_kernels.matmul import matmul
-        from triton_kernels.tensor import make_ragged_tensor_metadata
-
-        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
-
-        x = dispatch_output.hidden_states
-        topk_weights, topk_ids, _ = dispatch_output.topk_output
-        num_tokens, top_k = topk_ids.shape
-
-        # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
-        # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
-        # stays on device (no bincount) so this is CUDA-graph capturable.
-        # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
-        # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
-        ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
-
-        gate_up = matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
+        return apply_triton_w4a16_experts(
+            self.triton_w4a16_experts,
+            dispatch_output=dispatch_output,
+            swiglu_limit=self.moe_runner_config.swiglu_limit,
         )
-        act = torch.empty(
-            (gate_up.shape[0], self.intermediate_size), dtype=x.dtype, device=x.device
-        )
-        silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
-        )
-        # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
-        out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
