@@ -26,6 +26,17 @@ def parse_linker_load_options(
         raise ValueError(f"Invalid linker load_mode: {load_mode!r}.")
     if prefetch_policy not in ("best_effort", "wait_complete", "timeout"):
         raise ValueError(f"Invalid linker prefetch_policy: {prefetch_policy!r}.")
+    # Mooncake backend: keep draft KV in the store for the last N tokens of a
+    # prompt only (0: every page). Needs request-owned loads.
+    draft_tail_tokens = backend_config.get("draft_tail_tokens", 0)
+    if (
+        isinstance(draft_tail_tokens, bool)
+        or not isinstance(draft_tail_tokens, int)
+        or draft_tail_tokens < 0
+    ):
+        raise ValueError("Linker draft_tail_tokens must be a non-negative integer.")
+    if draft_tail_tokens and load_mode != "owned":
+        raise ValueError("Linker draft_tail_tokens needs load_mode 'owned'.")
     if not isinstance(prefetch_async_lookup, bool):
         raise ValueError("Linker prefetch_async_lookup must be a boolean.")
     return load_mode, prefetch_policy, prefetch_async_lookup, backend_config

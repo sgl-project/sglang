@@ -129,6 +129,10 @@ class OwnedLoads:
         # why, and when the memory gate first refused them (None: never).
         self.waiting: dict[CacheRequestHandle, tuple[str, float | None]] = {}
         self.lookups: dict[CacheRequestHandle, _Lookup] = {}
+        # Draft tail: the device prefix length each request was last checked
+        # at, and the prompt length behind each lookup in flight.
+        self.tail_checked: dict[CacheRequestHandle, int] = {}
+        self.prompt_lens: dict[str, int] = {}
         # Linker option prefetch_async_lookup: the store is asked on the
         # linker's lookup thread; (future, device prefix it starts from, page
         # hashes, submit time) until every rank has its answer.
@@ -193,6 +197,8 @@ class OwnedLoads:
     def release(self, request: CacheRequestHandle) -> None:
         """The request left (finished, aborted, or its attempt was abandoned)."""
         self._end_drain(request)
+        self.tail_checked.pop(request, None)
+        self.prompt_lens.pop(request.rid, None)
         lookup = self.pending_lookups.pop(request, None)
         if lookup is not None:
             # A lookup writes no device memory: nothing to wait for.
@@ -232,6 +238,8 @@ class OwnedLoads:
         for future, _, _, _ in self.pending_lookups.values():
             future.cancel()
         self.pending_lookups.clear()
+        self.tail_checked.clear()
+        self.prompt_lens.clear()
         self.lookups.clear()
         self.arrival.clear()
         self.adopted.clear()
@@ -407,6 +415,25 @@ class OwnedLoads:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
         page = cache.page_size
+        if (
+            self.wrapper.draft_tail is not None
+            and self.tail_checked.get(request, -1) < start
+        ):
+            # The device prefix must carry the draft KV of the request's last
+            # window. A page read without it caps the prefix there, on every
+            # rank alike; the cap holds for the request's later matches too,
+            # and the request computes from there. Checked again only when
+            # the prefix has grown.
+            self.tail_checked[request] = start
+            cap = self.wrapper.draft_tail_device_cap(req, start)
+            agreed = torch.tensor([start if cap is None else cap], dtype=torch.int)
+            cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+            if agreed.item() < start:
+                req.draft_tail_prefix_cap = int(agreed.item())
+                self.counters["draft_tail_device_caps"] += 1
+                self.counters["draft_tail_capped_tokens"] += start - agreed.item()
+                req.init_next_round_input(cache, cow_mamba=False)
+                start = req.prefix_len
         fill_ids = req.full_untruncated_fill_ids
         # The match key's own cap: a SWA re-prefill tail is never read.
         limit = storage_prefetch_end(
@@ -454,6 +481,9 @@ class OwnedLoads:
         ]
         if any(t is None for t in lookups):
             return _Lookup(start, start, [])
+        prompt_len = len(req.full_untruncated_fill_ids)
+        wrapper.set_draft_tail(lookups, prompt_len, start)
+        self.prompt_lens[req.rid] = prompt_len
         if self.async_lookup:
             future = None
             try:
@@ -499,7 +529,12 @@ class OwnedLoads:
             leased = False
             try:
                 leased = wrapper._lease_agreed_prefix(
-                    rid=rid, hashes=hashes, restorable=restorable, pages=pages
+                    rid=rid,
+                    hashes=hashes,
+                    restorable=restorable,
+                    pages=pages,
+                    prompt_len=self.prompt_lens.get(rid),
+                    first_token=start,
                 )
             except Exception:
                 logger.warning("External linker owned lookup failed", exc_info=True)
@@ -595,9 +630,16 @@ class OwnedLoads:
                     break
                 load.component_transfers.append((component, transfer))
             if len(load.component_transfers) == len(wrapper._components):
-                load.future = wrapper.cache_linker.prefetch(
-                    [t for _, t in load.component_transfers]
+                transfers = [t for _, t in load.component_transfers]
+                first = wrapper.set_draft_tail(
+                    transfers, len(req.full_untruncated_fill_ids), start
                 )
+                if wrapper.draft_tail is not None:
+                    kv = next(t for t in transfers if t.name == PoolName.KV)
+                    wrapper.draft_tail.mark_loaded(
+                        wrapper._kv_pages(kv.device_indices), first
+                    )
+                load.future = wrapper.cache_linker.prefetch(transfers)
         except Exception:
             logger.warning("External linker owned submission failed", exc_info=True)
         accepted = torch.tensor([load.future is not None], dtype=torch.int)
@@ -893,6 +935,16 @@ class OwnedLoads:
             "plain": len(self.plain),
             "known": len(self.arrival),
             **dict(sorted(self.counters.items())),
+            **self._draft_tail_state(),
+        }
+
+    def _draft_tail_state(self) -> dict[str, int]:
+        tail = self.wrapper.draft_tail
+        if tail is None:
+            return {}
+        return {
+            "draft_tail_pages_without_draft": len(tail.missing),
+            **{f"draft_tail_{k}": v for k, v in sorted(tail.stats.items())},
         }
 
     def _maybe_log(self) -> None:
