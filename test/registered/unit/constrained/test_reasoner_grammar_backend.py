@@ -1191,8 +1191,10 @@ class TestRespelledImplicitEnd(CustomTestCase):
 
     _OPEN, _TOOLS, _RESPONSE, _SEP, _CLOSE, _THINK = 3, 4, 5, 6, 7, 8
     _RES, _PONSE, _OTHER = 11, 12, 20
-    # Ordinary tokens that write out the marker tokens.
+    # Ordinary tokens that write out the marker tokens, plus mid-token starters.
     _BAR, _SEP_TEXT, _OPEN_TEXT = 13, 14, 15
+    _SPACE_LT, _CLOSE_REST = 16, 17
+    _SINGLE_MID_CLOSE = 18
     _PIECES = {
         3: "<|open|>",
         4: "tools",
@@ -1205,6 +1207,9 @@ class TestRespelledImplicitEnd(CustomTestCase):
         13: "<|",
         14: "sep|>",
         15: "open|>",
+        16: " <",
+        17: "|close|>response<|sep|>",
+        18: " {}" + RESPONSE_CLOSE,
         20: "x",
     }
 
@@ -1230,6 +1235,7 @@ class TestRespelledImplicitEnd(CustomTestCase):
                 "x" + RESPONSE_CLOSE: self._UNCHECKED_ANSWER,
                 "<|sep|>": [self._SEP],
                 "sep|>": [self._SEP_TEXT],
+                "|close|>response<|sep|>": [self._CLOSE_REST],
             },
             self._PIECES,
         )
@@ -1301,6 +1307,11 @@ class TestRespelledImplicitEnd(CustomTestCase):
             (self._OTHER, [self._CLOSE, self._THINK], []),
             (None, [self._CLOSE, self._RESPONSE], []),
             (None, self._UNCHECKED_ANSWER, []),
+            # An unchecked closer that starts partway through a token (` <` then
+            # `|close|>response<|sep|>`) must still be masked when the grammar
+            # rejects free text.
+            (self._OTHER, [self._SPACE_LT], [self._CLOSE_REST]),
+            (None, [self._SPACE_LT], []),
         ):
             with self.subTest(rejected=rejected, prefix=prefix):
                 obj = self._make_object()
@@ -1319,7 +1330,15 @@ class TestRespelledImplicitEnd(CustomTestCase):
     def test_rollback_matches_fresh_replay(self):
         """Every sequence over the marker tokens, rolled back by any amount,
         leaves the state a fresh replay of the kept tokens reaches."""
-        alphabet = (self._OPEN, self._RESPONSE, self._BAR, self._SEP_TEXT, self._SEP)
+        alphabet = (
+            self._OPEN,
+            self._RESPONSE,
+            self._BAR,
+            self._SEP_TEXT,
+            self._SEP,
+            self._SPACE_LT,
+            self._CLOSE_REST,
+        )
         fields = (
             "tokens_in_think",
             "tokens_after_end",
@@ -1433,6 +1452,69 @@ class TestRespelledImplicitEnd(CustomTestCase):
         mask3 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
         obj.fill_vocab_mask(mask3, 0)
         self.assertEqual(_allowed_token_ids(mask3, [11, 13]), [13])
+
+    def test_precomputed_vocab_masks_mid_token_closer(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        vocab = {
+            "<eos>": 0,
+            THINK_CLOSE: 1,
+            TOOLS_OPEN: 2,
+            RESPONSE_OPEN: 3,
+            RESPONSE_CLOSE: 4,
+            " <": 5,
+            "|close|>response<|sep|>": 6,
+            " {}<|close|>response<|sep|>": 7,
+            "{}": 8,
+            "<|close|>": 9,
+            "response": 10,
+            "<|sep|>": 11,
+            "x": 12,
+        }
+        bt = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<eos>"))
+        bt.pre_tokenizer = pre_tokenizers.ByteLevel(
+            add_prefix_space=False, use_regex=False
+        )
+        bt.decoder = decoders.ByteLevel()
+        tok = PreTrainedTokenizerFast(
+            tokenizer_object=bt, eos_token="<eos>", pad_token="<eos>"
+        )
+        reasoner = ReasonerGrammarBackend(
+            XGrammarGrammarBackend(tok, len(vocab)),
+            SimpleNamespace(detector=KimiK3ReasoningDetector()),
+            tok,
+        )
+        tag = get_kimik3_answer_structural_tag(
+            [
+                Tool(
+                    type="function",
+                    function=Function(
+                        name="ping", parameters={"type": "object", "properties": {}}
+                    ),
+                )
+            ],
+            {
+                "type": "object",
+                "properties": {"word": {"type": "string"}},
+                "required": ["word"],
+            },
+        )
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps(tag.model_dump(by_alias=True))), True
+        )
+        # Single-token mid-token closer is masked from idle while thinking.
+        mask0 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask0, 0)
+        self.assertEqual(_allowed_token_ids(mask0, [5, 7, 8]), [5, 8])
+
+        # After `{} <`, `|close|>response<|sep|>` is masked instead of closing
+        # an unvalidated `{}` answer.
+        obj.accept_token(8)
+        obj.accept_token(5)
+        mask1 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask1, 0)
+        self.assertEqual(_allowed_token_ids(mask1, [6, 8, 12]), [8, 12])
 
 
 class TestImplicitToolStartOnRealBackends(CustomTestCase):
