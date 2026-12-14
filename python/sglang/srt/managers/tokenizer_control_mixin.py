@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
@@ -197,6 +198,17 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
         result.success or lora_name in (result.loaded_adapters or {})
         for result in results
     )
+
+
+def _check_lora_update_supported() -> None:
+    if not get_lora().enable_lora:
+        raise ValueError(
+            "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
+        )
+    if get_parallel().dp_size != 1:
+        raise ValueError(
+            "data-parallel replicas are not supported for dynamic lora loading"
+        )
 
 
 def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
@@ -807,7 +819,7 @@ class TokenizerControlMixin:
                         f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
                         f"{unload_result.error_message}"
                     )
-                del result.loaded_adapters[lru_lora_name]
+                result.loaded_adapters.pop(lru_lora_name, None)
 
         return result
 
@@ -819,14 +831,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start load Lora adapter. Lora name=%s, path=%s",
                 obj.lora_name,
@@ -851,14 +856,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start load Lora adapter from tensors. Lora name=%s",
                 obj.lora_name,
@@ -870,7 +868,9 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
-                return await self._load_lora_adapter_locked(obj, lora_path="__tensor__")
+                return await self._load_lora_adapter_locked(
+                    obj, lora_path=TENSOR_LORA_PATH
+                )
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
@@ -885,18 +885,7 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
 
         try:
-            if not get_lora().enable_lora:
-                raise ValueError(
-                    "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
-                )
-
-            assert obj.lora_name is not None, (
-                "lora_name must be provided to unload LoRA adapter"
-            )
-
-            assert get_parallel().dp_size == 1, (
-                "data-parallel replicas are not supported for dynamic lora loading"
-            )
+            _check_lora_update_supported()
             logger.info(
                 "Start unload Lora adapter. Lora name=%s",
                 obj.lora_name,
@@ -1152,12 +1141,15 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        # Each snapshot plus what was sent to its rank that it has not taken
-        # in: the requests that sit in the scheduler's input while it is busy.
+        # Each snapshot plus what was accepted toward its rank that it has not
+        # taken in: the requests that sit in the scheduler's input while it is
+        # busy, and those not sent to it yet.
         pushed = self.all_pushed_to_ranks
         if pushed is None:
             return results
-        return [pushed.fill(load) for load in results]
+        unsent = self.unsent_to_ranks
+        unsent_totals = None if unsent is None else unsent.totals()
+        return [pushed.fill(load, unsent_totals) for load in results]
 
     async def open_session(
         self: TokenizerManager,

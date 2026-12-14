@@ -13,6 +13,7 @@ export const LLaDA21Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
+        { id: 'xeon', label: 'XEON', default: false },
         { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
@@ -39,7 +40,9 @@ export const LLaDA21Deployment = () => {
     const modelPath = `${modelFamily}/${modelName}`;
 
     let tpSize;
-    if (hardware === 'arc_b') {
+    if (hardware === 'xeon') {
+      tpSize = 6;
+    } else if (hardware === 'arc_b') {
       tpSize = 2;
     } else if (modelsize === 'mini') {
       tpSize = 1;
@@ -53,7 +56,10 @@ export const LLaDA21Deployment = () => {
 
     const args = [];
     args.push(`--model-path ${modelPath}`);
-    if (hardware === 'arc_b') {
+    if (hardware === 'xeon') {
+      args.push(`--device cpu`);
+      args.push(`--disable-overlap-schedule`);
+    } else if (hardware === 'arc_b') {
       args.push(`--device xpu`);
       args.push(`--attention-backend intel_xpu`);
     }
