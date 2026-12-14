@@ -206,7 +206,12 @@ def custom_hier_ring_reduce_scatter(
     output: torch.Tensor,
     pair_ranks: List[int],
 ) -> None:
-    """Reduce-scatter ``input`` into ``output`` over the hier ``ring``."""
+    """Reduce-scatter ``input`` into ``output`` over the hier ``ring``.
+
+    Launches on the same ``HierRingPlane`` must be serialized, including with
+    ``custom_hier_ring_simple``, because they share scratch slots and credit
+    counters.
+    """
     _check_no_conj_or_neg(input, output)
     get_hier_ring_rs_module(input.dtype, ring.num_accels).run(
         ring, input, output, pair_ranks
@@ -220,6 +225,11 @@ def custom_hier_ring_all_gather(
     output: torch.Tensor,
     pair_ranks: List[int],
 ) -> None:
-    """All-gather ``input`` into ``output`` over the hier ``ring``."""
+    """All-gather ``input`` into ``output`` over the hier ``ring``.
+
+    Launches on the same ``HierRingPlane`` must be serialized, including with
+    ``custom_hier_ring_simple``, because they share scratch slots and credit
+    counters.
+    """
     _check_no_conj_or_neg(input, output)
     get_hier_ring_ag_module(ring.num_accels).run(ring, input, output, pair_ranks)
