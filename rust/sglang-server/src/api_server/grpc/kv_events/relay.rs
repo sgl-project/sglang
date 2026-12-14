@@ -4,11 +4,12 @@
 //! and its client sees the gap in the sequence numbers.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use sglang_api_types::api::v1 as pb;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use zeromq::{Socket, SocketRecv, SubSocket};
 
 use super::wire::decode_batch;
@@ -71,7 +72,7 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
             // `recv` reads a stream, so dropping it at the deadline loses nothing.
             Some(deadline) => tokio::select! {
                 published = next_published(&mut socket) => published,
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     dropped.report_if_due();
                     continue;
                 }
@@ -214,4 +215,31 @@ fn published_batch(frames: &[Bytes]) -> Option<(u64, Bytes)> {
     };
     let sequence_number = u64::from_be_bytes(sequence_number.as_ref().try_into().ok()?);
     Some((sequence_number, payload.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_burst_of_drops_is_reported_at_the_deadline() {
+        let mut dropped = DroppedBatches::default();
+        dropped.record(Some(1), "bad".into());
+        assert_eq!(dropped.unreported, 0, "the first drop is reported at once");
+
+        dropped.record(Some(2), "bad".into());
+        dropped.record(Some(3), "bad".into());
+        assert_eq!(dropped.unreported, 2);
+        let due = Instant::now() + DROP_WARN_INTERVAL;
+        assert_eq!(dropped.next_report(), Some(due));
+
+        tokio::time::advance(DROP_WARN_INTERVAL - Duration::from_millis(1)).await;
+        dropped.report_if_due();
+        assert_eq!(dropped.unreported, 2);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        dropped.report_if_due();
+        assert_eq!(dropped.unreported, 0);
+        assert_eq!(dropped.next_report(), None);
+    }
 }

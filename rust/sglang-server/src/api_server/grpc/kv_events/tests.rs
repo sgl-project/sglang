@@ -246,6 +246,21 @@ async fn an_undecodable_batch_is_a_gap() {
 }
 
 #[tokio::test]
+async fn a_batch_received_while_a_drop_report_is_pending_is_kept() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut stream = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut stream).await;
+
+    // The second drop leaves a report pending, so batch 3 is received under its deadline.
+    publisher.publish(1, Bytes::from_static(b"\xc1")).await;
+    publisher.publish(2, Bytes::from_static(b"\xc1")).await;
+    publisher.publish(3, empty_batch()).await;
+    let batch = next_batch(&mut stream).await.unwrap();
+    assert_eq!(batch.sequence_number, 3);
+}
+
+#[tokio::test]
 async fn a_batch_decoded_off_the_runtime_keeps_its_place() {
     #[derive(serde::Serialize)]
     struct BlockStored {

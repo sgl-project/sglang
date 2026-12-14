@@ -1744,6 +1744,8 @@ pub struct BlockStored {
     /// one per block
     #[prost(message, repeated, tag = "11")]
     pub mm_routing_spans: ::prost::alloc::vec::Vec<BlockMmRoutingSpans>,
+    /// Neither request_cache_salt nor request_unsalted set: the request's
+    /// namespace is cache_salt.
     /// The namespace the request supplied, when it differs from cache_salt;
     /// never set together with request_unsalted.
     #[prost(string, optional, tag = "12")]
