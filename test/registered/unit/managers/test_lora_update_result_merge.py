@@ -12,12 +12,19 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Unit tests for merging per-rank LoRA update replies from the control fan-out."""
+"""Unit tests for LoRA update replies: the failures ranks and the tokenizer
+answer with, and how the control fan-out merges per-rank replies."""
 
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+
+from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqInput,
@@ -25,11 +32,12 @@ from sglang.srt.managers.io_struct import (
     LoRAUpdateOutput,
     UnloadLoRAAdapterReqInput,
 )
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_control_mixin import (
     TokenizerControlMixin,
     _merge_lora_update_results,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -123,6 +131,76 @@ class TestMergeLoRAUpdateResults(CustomTestCase):
                 for duplicate in (True, False):
                     with self.subTest(from_tensors=from_tensors, duplicate=duplicate):
                         asyncio.run(scenario(from_tensors, duplicate))
+
+
+class TestLoRAUpdateFailureReplies(CustomTestCase):
+    def test_unsupported_setup_fails_every_update(self):
+        """An unsupported setup is a failure reply (HTTP 400), not an
+        AssertionError that escapes as HTTP 500 or vanishes under -O."""
+        requests = {
+            "load_lora_adapter": LoadLoRAAdapterReqInput(lora_name="a", lora_path="p"),
+            "load_lora_adapter_from_tensors": LoadLoRAAdapterFromTensorsReqInput(
+                lora_name="a", config_dict={}, serialized_named_tensors=[b""]
+            ),
+            "unload_lora_adapter": UnloadLoRAAdapterReqInput(lora_name="a"),
+        }
+        manager = TokenizerControlMixin()
+        manager.auto_create_handle_loop = Mock()
+        manager.update_lora_adapter_communicator = AsyncMock()
+        for enable_lora, dp_size, expected in (
+            (False, 1, "not enabled"),
+            (True, 2, "data-parallel"),
+        ):
+            with (
+                get_context().override_server_args(enable_lora=enable_lora),
+                get_parallel().override(dp_size=dp_size),
+            ):
+                for method, request in requests.items():
+                    with self.subTest(method=method, dp_size=dp_size):
+                        result = asyncio.run(getattr(manager, method)(request))
+                        self.assertFalse(result.success)
+                        self.assertIn(expected, result.error_message)
+        manager.update_lora_adapter_communicator.assert_not_awaited()
+
+    def test_scheduler_turns_worker_exception_into_failure(self):
+        """A worker exception fails the one request instead of escaping into
+        the scheduler event loop and killing it."""
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.tp_worker = Mock()
+        scheduler.tp_worker.load_lora_adapter.side_effect = RuntimeError("boom")
+        scheduler.kv_event_lora_names = Mock()
+
+        result = scheduler.load_lora_adapter(
+            LoadLoRAAdapterReqInput(lora_name="a", lora_path="p", lora_id="a-id")
+        )
+
+        self.assertFalse(result.success)
+        self.assertIn("boom", result.error_message)
+        scheduler.kv_event_lora_names.register.assert_not_called()
+
+    def test_failed_weight_load_drops_adapter_config(self):
+        """A config left behind by a failed load would outlive the adapter."""
+        for from_tensors in (False, True):
+            with self.subTest(from_tensors=from_tensors):
+                manager = LoRAManager.__new__(LoRAManager)
+                manager.init_lora_adapters()
+                manager.base_hf_config = Mock(vocab_size=8)
+                manager.validate_new_adapter = Mock()
+                error = RuntimeError("bad weights")
+                lora_ref = LoRARef(lora_name="a", lora_path="p")
+                with patch("sglang.srt.lora.lora_manager.LoRAConfig"):
+                    if from_tensors:
+                        manager.load_lora_weights_from_tensors = Mock(side_effect=error)
+                        result = manager._load_lora_adapter_from_tensors(
+                            lora_ref, {}, {}
+                        )
+                    else:
+                        manager.load_lora_weights = Mock(side_effect=error)
+                        result = manager._load_lora_adapter(lora_ref)
+
+                self.assertFalse(result.success)
+                self.assertIn("bad weights", result.error_message)
+                self.assertEqual(manager.configs, {})
 
 
 if __name__ == "__main__":

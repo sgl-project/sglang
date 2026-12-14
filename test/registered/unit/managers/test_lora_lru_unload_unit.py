@@ -16,10 +16,12 @@
 adapter, a pinned one, or none at all leaves the registry and the ranks
 disagreeing about which adapters are resident, with no error; an unload that
 reaches the ranks while a request still holds the adapter, or before a launched
-step that ran it is done, frees weights that request is reading."""
+step that ran it is done, frees weights that request is reading. A request may
+reload an evicted adapter, but not one the user unloaded."""
 
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -28,13 +30,14 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_registry import LoRARegistry
 from sglang.srt.managers.io_struct import (
+    TENSOR_LORA_PATH,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     LoRAUpdateOutput,
     UnloadLoRAAdapterReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -62,12 +65,12 @@ class _Ranks:
             self.unloaded.append(obj.lora_name)
             self.unloaded_ids.append(obj.lora_id)
         else:
-            self.adapters[obj.lora_name] = getattr(obj, "lora_path", "__tensor__")
+            self.adapters[obj.lora_name] = getattr(obj, "lora_path", TENSOR_LORA_PATH)
         return [LoRAUpdateOutput(success=True, loaded_adapters=dict(self.adapters))]
 
 
 def _manager(ranks):
-    manager = TokenizerControlMixin()
+    manager = TokenizerManager.__new__(TokenizerManager)
     manager.auto_create_handle_loop = Mock()
     manager.lora_update_lock = asyncio.Lock()
     manager.lora_registry = LoRARegistry([])
@@ -196,6 +199,39 @@ class TestLoRALRUUnload(CustomTestCase):
             self.assertTrue(result.success, result.error_message)
             self.assertEqual(ranks.unloaded_ids, [lora_id])
             self.assertEqual(manager.pending_lora_unloads, {})
+
+        self._run(scenario)
+
+
+class TestLoRAImplicitReload(CustomTestCase):
+    def _run(self, scenario):
+        with get_context().override_server_args(
+            enable_lora=True, dp_size=1, max_loaded_loras=MAX_LOADED_LORAS
+        ):
+            for from_tensors in (False, True):
+                with self.subTest(from_tensors=from_tensors):
+                    asyncio.run(scenario(from_tensors))
+
+    def test_evicted_adapter_is_reloaded_unless_loaded_from_tensors(self):
+        async def scenario(from_tensors):
+            ranks = _Ranks()
+            manager = _manager(ranks)
+            for name in ("a", "b", "c"):
+                self.assertTrue((await _load(manager, name, from_tensors)).success)
+            self.assertEqual(ranks.unloaded, ["a"])
+            request = SimpleNamespace(lora_path="a")
+
+            if from_tensors:
+                with self.assertRaisesRegex(ValueError, "loaded from tensors"):
+                    await manager._resolve_lora_path(request)
+                self.assertNotIn("a", ranks.adapters)
+            else:
+                await manager._resolve_lora_path(request)
+                self.assertIn("a", ranks.adapters)
+                self.assertEqual(
+                    request.lora_id,
+                    manager.lora_registry.get_all_adapters()["a"].lora_id,
+                )
 
         self._run(scenario)
 
