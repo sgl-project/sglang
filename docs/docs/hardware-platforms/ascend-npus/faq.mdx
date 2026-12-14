@@ -277,7 +277,7 @@ The machine cannot directly access the HuggingFace server due to network restric
 - **Download the dataset manually** — use a machine with network access to download the file, then transfer it to the target machine. Use `--dataset-path` to specify the local file path:
 
   ```bash
-  python -m sglang.benchmark.serving \
+  python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
     ...
@@ -462,3 +462,35 @@ ip route get <your peer ip> | grep -o "dev [^ ]*" | awk '{print $2}'
 <Note>
 `hostname -I` lists this node's IP addresses. Use the one that you set in `P_IP` / `D_IP`.
 </Note>
+
+## 12. `does not support splitting` error with PyTorch 2.13 (CANN 9.2.0 images)
+
+### Error message
+
+```text
+RuntimeError: No backend for the parent process group or its backend does not support splitting
+```
+
+### Cause
+
+The CANN 9.2.0 images upgrade PyTorch from 2.10 to 2.13. Starting from 2.13, `torch.distributed.device_mesh`
+decides whether to create subgroups through `split_group` with `torch.accelerator.is_available()` instead of
+`torch.cuda.is_available()`
+([pytorch/pytorch@e41371c](https://github.com/pytorch/pytorch/commit/e41371ce3a045f4306e0816921d38060e666b697)).
+On NPU this check now passes, so `init_device_mesh` enters `split_group`, but `ProcessGroupHCCL` does not
+implement splitting (`supports_splitting` is `False`) and `split_group` raises. This mainly affects RL scenarios.
+
+### Solution
+
+This has been raised to the TorchNPU team and is being tracked there. Until it is fixed, use one of the following
+workarounds:
+
+1. Roll back to the PyTorch 2.10 component set — `torch` / `torch_npu` 2.10 with the matching CANN version.
+2. Use the `cann9.1.0-a3-B105` image directly:
+
+   ```bash
+   docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-a3-B105
+   ```
+
+For the exact component versions inside each image build, see the
+[image dependency manifest](https://ascend.github.io/sglang/).

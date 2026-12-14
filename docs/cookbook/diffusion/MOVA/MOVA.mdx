@@ -4,6 +4,8 @@ description: "Deploy MOVA with SGLang - simultaneous video and audio generation 
 metatags:
     description: "Deploy MOVA with SGLang - simultaneous video and audio generation with asymmetric dual-tower architecture, precise lip-sync, and environment-aware sound effects."
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [i2v]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
