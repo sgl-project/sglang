@@ -201,6 +201,7 @@ class SchedulerLoadInquirer:
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
         decode_host_pool_blocked = decode_host_staged_landed = 0
+        num_decode_bound_reqs = num_late_bound_reqs = 0
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
@@ -227,6 +228,17 @@ class SchedulerLoadInquirer:
             decode_host_staged_landed = (
                 prealloc_queue.transfer_queue.num_host_staged_landed
             )
+            if getattr(prealloc_queue, "late_rank_bind", False):
+                # What the DP controller balances when it binds at prefill
+                # completion: every request this rank will decode or decodes.
+                num_decode_bound_reqs = (
+                    num_running_reqs
+                    + len(self.get_waiting_queue())
+                    + decode_transfer
+                    + decode_retracted
+                    + prealloc_queue.num_bound_waiting
+                )
+                num_late_bound_reqs = prealloc_queue.num_late_bound_reqs
         disaggregation = DisaggregationMetrics(
             mode=mode_str,
             prefill_bootstrap_queue_reqs=prefill_bootstrap,
@@ -304,4 +316,6 @@ class SchedulerLoadInquirer:
             total_backuped_tokens=backuped_tokens,
             total_backup_dropped_tokens=backup_dropped_tokens,
             decode_moments=decode_moments,
+            num_decode_bound_reqs=num_decode_bound_reqs,
+            num_late_bound_reqs=num_late_bound_reqs,
         )

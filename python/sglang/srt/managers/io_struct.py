@@ -2732,6 +2732,32 @@ class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
 
 
+class DecodeRankBindReq(BaseReq, kw_only=True):
+    """Decode DP rank -> DP controller: this request's prefill is complete;
+    which rank decodes it? (SGLANG_DISAGG_DECODE_LATE_RANK_BIND)"""
+
+    home_rank: int
+    # Tells this attempt from an earlier one that used the same rid.
+    bootstrap_room: Optional[int] = None
+    prefill_dp_rank: Optional[int] = None
+    # Not a question: the rank keeps the request (its prefill cannot hand the
+    # room over), so the controller drops its parked copy and sends no answer.
+    release: bool = False
+
+
+class DecodeRankBindOutput(BaseReq, kw_only=True):
+    """DP controller -> decode DP rank: the answer to a DecodeRankBindReq.
+
+    The arrival rank gets ``target_rank`` (itself: allocate and receive; another
+    rank: drop the request silently). The target of a move gets the same message
+    with ``moved_in`` set, right before the request itself."""
+
+    target_rank: int
+    # The question's room: the answer is for that attempt only.
+    bootstrap_room: Optional[int] = None
+    moved_in: bool = False
+
+
 class ElasticScaleUpdateReq(BaseReq, kw_only=True):
     """Report scale completion in physical EP and logical DP-slot units."""
 

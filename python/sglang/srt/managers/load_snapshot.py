@@ -93,6 +93,12 @@ def should_use_zmq() -> bool:
 _LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
 
 
+def _late_rank_bind_enabled() -> bool:
+    from sglang.srt.managers.decode_rank_binder import late_rank_bind_enabled
+
+    return late_rank_bind_enabled()
+
+
 def _tokenizer_load_snapshot_owner_caller() -> str:
     """The caller that plays the tokenizer-side zmq owner role.
 
@@ -133,14 +139,14 @@ def zmq_reader_owner(caller: str) -> bool:
         return False
     if get_parallel().node_rank != 0:
         return False
-    if caller == "DataParallelController":
-        return (
-            get_parallel().num_dp_ranks > 1
-            and get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
-        )
-    if get_parallel().num_dp_ranks > 1 and (
+    dp_controller_reads_loads = get_parallel().num_dp_ranks > 1 and (
         get_parallel().load_balance_method.lower() in _LOAD_AWARE_METHODS
-    ):
+        # Late decode-rank binding reads the loads whatever the arrival method.
+        or _late_rank_bind_enabled()
+    )
+    if caller == "DataParallelController":
+        return dp_controller_reads_loads
+    if dp_controller_reads_loads:
         return False
     return caller == _tokenizer_load_snapshot_owner_caller()
 
@@ -260,6 +266,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     total_backup_dropped_tokens: Optional[int] = None
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
+    # Late decode-rank binding (SGLANG_DISAGG_DECODE_LATE_RANK_BIND), 0 otherwise:
+    # requests this rank is bound to decode (running, received and waiting,
+    # receiving, retracted, ready or moved in and waiting for memory), and the
+    # cumulative number of controller binds this count already includes.
+    num_decode_bound_reqs: int = 0
+    num_late_bound_reqs: int = 0
 
     memory: Optional[MemoryMetrics] = None
     speculative: Optional[SpeculativeMetrics] = None
@@ -301,8 +313,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
 
 
 # Flat scalar fields returned under "core": every struct field but the sections.
+# The late-bind counters are for the DP controller only and stay out of /v1/loads.
+_INTERNAL_FIELDS = frozenset({"num_decode_bound_reqs", "num_late_bound_reqs"})
 _CORE_KEYS = tuple(
-    f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
+    f
+    for f in LoadSnapshot.__struct_fields__
+    if f not in _SECTION_FIELDS and f not in _INTERNAL_FIELDS
 )
 
 
