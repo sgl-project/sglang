@@ -265,6 +265,18 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            _is_hip
+            and self.mrope_section
+            and fused_set_kv_buffer_arg is None
+            and positions.is_contiguous()
+            and query.ndim == 2
+            and key.ndim == 2
+        ):
+            # Text positions are M-RoPE positions with equal rows: the fused kernel
+            # then rotates every frequency by the token's position, as the native
+            # path does, in one launch instead of ~10.
+            return self.forward_triton(positions.unsqueeze(0).expand(3, -1), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(

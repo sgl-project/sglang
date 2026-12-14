@@ -1,7 +1,7 @@
 ---
 title: Pi0.5
 metatags:
-    description: "Deploy OpenPI / LeRobot Pi0.5 diffusion Vision-Language-Action policies with SGLang's native multimodal_gen runtime."
+    description: "Deploy OpenPI / LeRobot Pi0.5 diffusion Vision-Language-Action (dVLA) policies with SGLang's native multimodal_gen runtime."
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
@@ -65,6 +65,24 @@ sglang serve lerobot/pi05_base \
 Serve the LIBERO checkpoint:
 
 ```bash Command
+sglang serve lerobot/pi05_libero_base \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+On Intel Xeon CPUs:
+
+```bash Command
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+sglang serve lerobot/pi05_base \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+```bash Command
+SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
 sglang serve lerobot/pi05_libero_base \
   --model-type diffusion \
   --host 127.0.0.1 \
