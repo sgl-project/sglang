@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import logging
+import re
+import subprocess
+import threading
 from typing import Any, Callable, Dict, List, Sequence, TypeVar
 
 import torch
 
 F = TypeVar("F", bound=Callable[..., Any])
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 
 def should_run_full_tests() -> bool:
@@ -18,11 +25,21 @@ def should_run_full_tests() -> bool:
 
 
 def get_ci_test_range(full_range: List[Any], ci_range: List[Any]) -> List[Any]:
-    from sglang.utils import is_in_ci
+    from sglang.srt.environ import envs
 
     if should_run_full_tests():
         return full_range
-    return ci_range if is_in_ci() else full_range
+    return ci_range if envs.SGLANG_IS_IN_CI.get() else full_range
+
+
+_NO_GUARD = contextlib.nullcontext()
+
+
+def device_guard(t: torch.Tensor) -> contextlib.AbstractContextManager:
+    """``torch.cuda.device(t.device)``, skipped when ``t`` is already on the current device."""
+    if t.get_device() == torch.cuda.current_device():
+        return _NO_GUARD
+    return torch.cuda.device(t.device)
 
 
 def cache_once(fn: F) -> F:
@@ -42,6 +59,101 @@ def cache_once(fn: F) -> F:
     return wrapper  # type: ignore
 
 
+# The detected target, or the error detection raised. parallel_compile can reach
+# detection from several worker threads.
+_ROCM_GCN_ARCH: str | RuntimeError | None = None
+_ROCM_GCN_ARCH_LOCK = threading.Lock()
+
+
+# About 10x the slowest measured call: 0.26 s alone and 1.8 s with 32 concurrent
+# calls on 8x MI350X. It runs only after the PyTorch query fails, and at most
+# once per process.
+_ROCMINFO_TIMEOUT_S = 20
+
+
+def rocm_gcn_arch_name() -> str:
+    """The local GPU's full target ID, e.g. ``gfx942:sramecc+:xnack-``.
+
+    Detection runs once per process, and both the target and a failure are
+    cached. Every flag therefore comes from the same answer, and a hung
+    ``rocminfo`` delays only the first build; later builds raise at once.
+    """
+    global _ROCM_GCN_ARCH
+    if _ROCM_GCN_ARCH is None:
+        with _ROCM_GCN_ARCH_LOCK:
+            if _ROCM_GCN_ARCH is None:
+                try:
+                    _ROCM_GCN_ARCH = _detect_rocm_gcn_arch_name()
+                except RuntimeError as error:
+                    _ROCM_GCN_ARCH = error
+    if isinstance(_ROCM_GCN_ARCH, RuntimeError):
+        raise _ROCM_GCN_ARCH
+    return _ROCM_GCN_ARCH
+
+
+def _detect_rocm_gcn_arch_name() -> str:
+    try:
+        device = torch.cuda.current_device()
+        name = str(torch.cuda.get_device_properties(device).gcnArchName)
+        # An empty or non-gfx name would become --offload-arch= with no target.
+        if not re.match(r"gfx[0-9a-zA-Z]+", name):
+            raise ValueError(f"gcnArchName is {name!r}")
+        return name
+    except Exception as error:
+        device_error = error
+    try:
+        output = subprocess.check_output(
+            ["rocminfo"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=_ROCMINFO_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as rocminfo_error:
+        raise RuntimeError(
+            "Cannot detect the ROCm architecture with PyTorch "
+            f"({device_error}) or rocminfo ({rocminfo_error})"
+        ) from rocminfo_error
+
+    # rocminfo honors ROCR_VISIBLE_DEVICES but not HIP_VISIBLE_DEVICES or the
+    # current device, so it cannot say which GPU is ours: every one must agree.
+    targets = sorted(set(_rocminfo_gpu_targets(output)))
+    if len(targets) != 1:
+        found = ", ".join(targets) or "no GPU agent"
+        raise RuntimeError(
+            f"Cannot detect the ROCm architecture: PyTorch failed ({device_error}) "
+            f"and rocminfo reports {found}. Restrict ROCR_VISIBLE_DEVICES to "
+            "GPUs of one target, or fix the PyTorch device query."
+        ) from device_error
+    logger.warning(
+        "PyTorch ROCm device query failed (%s); using %s from rocminfo.",
+        device_error,
+        targets[0],
+    )
+    return targets[0]
+
+
+def _rocminfo_gpu_targets(output: str) -> List[str]:
+    """Each GPU agent's target ID, spelled the way PyTorch's ``gcnArchName`` is.
+
+    An agent lists its own ISA (``amdgcn-amd-amdhsa--gfx950:sramecc+:xnack-``)
+    and may add generic ones (``gfx9-4-generic``); only the one named after the
+    agent carries its target.
+    """
+    targets: List[str] = []
+    agent = None
+    for line in output.splitlines():
+        if match := re.fullmatch(r"\s*Name:\s+(gfx[0-9a-zA-Z]+)\s*", line):
+            agent = match.group(1)
+            targets.append(agent)
+        elif agent is not None and (
+            match := re.fullmatch(r"\s*Name:\s+amdgcn-amd-amdhsa--(\S+)\s*", line)
+        ):
+            if match.group(1).split(":")[0] == agent:
+                targets[-1] = match.group(1)
+                agent = None
+    return targets
+
+
 @functools.lru_cache(maxsize=None)
 def empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     """Cached 0-element tensor for optional-tensor FFI slots (the numel-0
@@ -51,14 +163,27 @@ def empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return torch.empty(0, dtype=dtype, device=device)
 
 
-@cache_once
 def is_hip_runtime() -> bool:
-    return bool(torch.version.hip)
+    from sglang.kernels.spec import PlatformInfo
+
+    return PlatformInfo.detect().is_hip
+
+
+def is_musa_runtime() -> bool:
+    from sglang.kernels.spec import PlatformInfo
+
+    return PlatformInfo.detect().is_musa
 
 
 @cache_once
-def is_musa_runtime() -> bool:
-    return getattr(torch.version, "musa", None) is not None
+def is_sail_runtime() -> bool:
+    # T-HEAD SAIL device names carry the "ZW" tag; keep the check aligned with
+    # sglang.srt.utils.is_sail so all layers agree on what "running on SAIL" means.
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and "ZW" in torch.cuda.get_device_name()
+    )
 
 
 _REGISTERED_CLASSES: Dict[type, type] = {}

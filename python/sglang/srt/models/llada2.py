@@ -20,6 +20,7 @@
 """SGLang LLaDA2MoeModelLM model."""
 
 import logging
+from functools import partial
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
@@ -33,7 +34,7 @@ from triton.language.extra import libdevice
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -53,24 +54,21 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import (
-    get_deepep_mode,
-    get_moe_a2a_backend,
-    get_moe_runner_backend,
-)
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     TopK,
-    TritonKernelTopKOutput,
     capture_routed_experts_if_allowed,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -78,23 +76,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
-from sglang.srt.utils import (
-    LazyValue,
-    add_prefix,
-    is_cuda,
-    is_non_idle_and_non_empty,
-    is_npu,
-    make_pp_layers,
-)
-from sglang.srt.utils.hf_transformers_utils import get_rope_config
+from sglang.srt.utils import LazyValue, is_cuda, is_npu
 
-LoraConfig = None
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -126,59 +111,16 @@ def _require_block_routing_simulated_experts_compatibility() -> None:
         )
 
 
-def _get_effective_moe_runner_backend(experts):
-    """Return the runner selected by the quant method, including auto selection."""
-    quant_method = getattr(experts, "quant_method", None)
-
-    # UnquantizedFusedMoEMethod keeps a Triton fallback in ``runner`` but
-    # forward_cuda executes this AITER runner first whenever auto selection
-    # created it. Resolve the runner that actually executes, not the fallback.
-    aiter_runner = getattr(quant_method, "_aiter_runner", None)
-    backend = getattr(aiter_runner, "runner_backend", None)
-    if backend is not None:
-        return backend
-
-    backend = getattr(quant_method, "_moe_runner_backend", None)
-    if backend is not None:
-        return backend
-
-    runner = getattr(quant_method, "runner", None)
-    backend = getattr(runner, "runner_backend", None)
-    if backend is not None:
-        return backend
-
-    runner = getattr(experts, "runner", None)
-    backend = getattr(runner, "runner_backend", None)
-    if backend is not None:
-        return backend
-
-    return get_moe_runner_backend()
-
-
 def _require_block_routing_runner_compatibility(experts) -> None:
-    backend = _get_effective_moe_runner_backend(experts)
+    backend = experts.runner_backend
+    if backend is None:
+        # Direct standard/local-ID kernels consume the block router's materialized output.
+        return
     if backend.is_flashinfer_trtllm():
         raise ValueError(
             "LLaDA2 block routing does not support --moe-runner-backend "
             "flashinfer_trtllm; use a compatible runner instead"
         )
-
-
-def _make_block_routing_triton_output(
-    ragged_metadata,
-    combine_indx: torch.Tensor,
-    gate_scal: torch.Tensor,
-    n_expts_act: int,
-) -> TritonKernelTopKOutput:
-    """Pack block-routing metadata using the current five-field ABI."""
-    gather_indx = torch.div(combine_indx, n_expts_act, rounding_mode="trunc")
-    return TritonKernelTopKOutput(
-        a_ragged_metadata=ragged_metadata,
-        gather_indx=gather_indx,
-        scatter_indx=combine_indx,
-        gate_scal=gate_scal,
-        n_expts_act=n_expts_act,
-    )
 
 
 @triton.jit
@@ -468,7 +410,7 @@ def block_topk_triton(
 split_qkv_rmsnorm_rope_pos_cache_half_npu = None
 if _is_npu:
     try:
-        from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope_pos_cache_half_npu import (
+        from sgl_kernel_npu.operators.norm import (
             split_qkv_rmsnorm_rope_pos_cache_half_npu,
         )
     except (ImportError, OSError):
@@ -566,6 +508,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.tp_size = get_parallel().tp_size
@@ -635,9 +578,13 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         )
 
         if self.use_block_routing:
-            if get_moe_a2a_backend().is_deepep():
+            if (
+                get_moe_a2a_backend().is_deepep()
+                or get_moe_a2a_backend().is_ascend_ops()
+            ):
                 raise ValueError(
-                    "LLaDA2 block routing does not support --moe-a2a-backend deepep"
+                    "LLaDA2 block routing does not support --moe-a2a-backend "
+                    f"{get_moe_a2a_backend().value}"
                 )
             if self.correction_bias is None:
                 raise ValueError(
@@ -666,14 +613,6 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
                     f"expert_capacity={self.expert_capacity}, "
                     f"num_experts={self.num_experts}"
                 )
-            if get_moe_runner_backend().is_triton_kernels() and self.top_k & (
-                self.top_k - 1
-            ):
-                raise ValueError(
-                    "LLaDA2 block routing with --moe-runner-backend "
-                    "triton_kernel requires num_experts_per_tok to be a "
-                    f"power of two, got {self.top_k}"
-                )
 
         if self.score_function is not None:
             assert (
@@ -690,7 +629,6 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             renormalize=self.norm_topk_prob,
             use_grouped_topk=self.use_grouped_topk,
             num_expert_group=self.num_expert_group,
-            # num_fused_shared_experts=self.num_fused_shared_experts,
             topk_group=self.topk_group,
             correction_bias=self.correction_bias,
             scoring_func=self.score_function,
@@ -707,6 +645,13 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
             prefix=add_prefix("experts", prefix),
+        )
+        self.topk.topk_config.apply_routed_scaling_factor_on_output = (
+            _is_npu or self.experts.should_fuse_routed_scaling_factor_in_topk
+        )
+        self.topk.bind_runner_backend(
+            self.experts.runner_backend,
+            routing_method_type=self.experts.routing_method_type,
         )
         if self.use_block_routing:
             _require_block_routing_runner_compatibility(self.experts)
@@ -725,22 +670,11 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
                 reduce_results=False,
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated"
-                if get_moe_a2a_backend().is_deepep()
+                if (
+                    get_moe_a2a_backend().is_deepep()
+                    or get_moe_a2a_backend().is_ascend_ops()
+                )
                 else "tp",
-            )
-        # dispatcher
-        if get_moe_a2a_backend().is_deepep():
-            self.deepep_dispatcher = DeepEPDispatcher(
-                group=get_parallel().tp_group.device_group,
-                router_topk=self.top_k,
-                permute_fusion=True,
-                num_experts=self.num_experts,
-                num_local_experts=config.num_experts // self.tp_size,
-                hidden_size=config.hidden_size,
-                params_dtype=config.torch_dtype,
-                deepep_mode=get_deepep_mode(),
-                async_finish=True,  # TODO
-                return_recv_hook=True,
             )
 
     def forward(
@@ -748,7 +682,10 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
-        if not get_moe_a2a_backend().is_deepep():
+        if (
+            not self.moe_a2a_backend.is_deepep()
+            and not self.moe_a2a_backend.is_ascend_ops()
+        ):
             return self.forward_normal(hidden_states)
         else:
             return self.forward_deepep(hidden_states, forward_batch)
@@ -790,62 +727,17 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         )
         get_global_expert_distribution_recorder().on_select_experts(topk_ids=topk_ids)
 
-        runner_backend = _get_effective_moe_runner_backend(self.experts)
-        if not runner_backend.is_triton_kernels():
-            if (
-                runner_backend.is_aiter()
-                or getattr(
-                    self.experts,
-                    "should_fuse_routed_scaling_factor_in_topk",
-                    False,
-                )
-            ) and self.routed_scaling_factor is not None:
-                topk_weights = topk_weights * self.routed_scaling_factor
-            return StandardTopKOutput(
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                router_logits=router_logits,
-            )
-
-        # triton_kernels needs expert-sorted routing metadata. Reuse the
-        # block router's selected expert ids via y_indx, but do not use the
-        # values produced by triton_kernels_topk: block routing uses sigmoid
-        # scores normalized over its own selected experts, not softmax scores.
-        from triton_kernels.tensor import make_ragged_tensor_metadata
-        from triton_kernels.topk import topk as triton_kernels_topk
-
-        if topk_ids.numel() == 0:
-            # Avoid launching the Triton top-k kernel with a zero-row grid.
-            dispatch_indx = torch.empty((0,), dtype=torch.int32, device=topk_ids.device)
-            combine_indx = torch.empty_like(dispatch_indx)
-            expert_counts = torch.zeros(
-                (self.num_experts,), dtype=torch.int32, device=topk_ids.device
-            )
-        else:
-            sparse_logits = triton_kernels_topk(
-                router_logits,
-                self.top_k,
-                apply_softmax=False,
-                y_indx=topk_ids,
-            )
-            dispatch_indx = sparse_logits.mask_metadata.row_sorted_indx
-            combine_indx = sparse_logits.mask_metadata.col_sorted_indx
-            expert_counts = sparse_logits.mask_metadata.col_sum
-
-        ragged_metadata = make_ragged_tensor_metadata(
-            expert_counts,
-            dispatch_indx.shape[0],
-        )
-
-        # combine_indx maps expert-major entries back to flattened token-major
-        # top-k entries. Preserve block routing's FP32 weights while packing the
-        # five-field triton_kernels output expected by the current MoE runner.
-        gate_scal = topk_weights.flatten()[combine_indx]
-        return _make_block_routing_triton_output(
-            ragged_metadata,
-            combine_indx,
-            gate_scal,
-            self.top_k,
+        runner_backend = self.experts.runner_backend
+        if (
+            runner_backend is not None
+            and runner_backend.is_aiter()
+            or self.experts.should_fuse_routed_scaling_factor_in_topk
+        ) and self.routed_scaling_factor is not None:
+            topk_weights = topk_weights * self.routed_scaling_factor
+        return StandardTopKOutput(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            router_logits=router_logits,
         )
 
     def _forward_router_experts(self, hidden_states: torch.Tensor):
@@ -945,10 +837,6 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
-                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
-                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
-                    layer_id=self.layer_id,
-                ),
             )
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
@@ -1049,6 +937,7 @@ class LLaDA2MoeAttention(nn.Module):
             layer_id=layer_id,
             attn_type=AttentionType.ENCODER_ONLY,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.alt_stream = alt_stream
@@ -1085,7 +974,7 @@ class LLaDA2MoeAttention(nn.Module):
                 ),
                 rope_dim=self.rotary_dim,
             )
-            can_fuse_set_kv = False
+            rope_positions = None
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             if self.use_qk_norm:
@@ -1097,31 +986,8 @@ class LLaDA2MoeAttention(nn.Module):
                     head_dim=self.head_dim,
                     alt_stream=self.alt_stream,
                 )
-            can_fuse_set_kv = (
-                self.head_dim == self.rotary_emb.rotary_dim
-                and enable_fused_set_kv_buffer(forward_batch)
-            )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if can_fuse_set_kv
-                    else None
-                ),
-            )
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not can_fuse_set_kv,
-        )
+            rope_positions = positions
+        context_layer = self.attn(q, k, v, forward_batch, positions=rope_positions)
         attn_output, _ = self.dense(context_layer)
         return attn_output
 
@@ -1150,7 +1016,6 @@ class LLaDA2MoeBlock(nn.Module):
         self.layer_id = layer_id
 
         self.is_layer_sparse = self._is_layer_sparse(config, layer_id=layer_id)
-        is_next_layer_sparse = self._is_layer_sparse(config, layer_id=layer_id + 1)
 
         if self.is_layer_sparse:
             self.mlp = LLaDA2MoeSparseMoeBlock(
@@ -1173,18 +1038,27 @@ class LLaDA2MoeBlock(nn.Module):
 
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
+        attn, ffn = self.stage_facts(config, layer_id)
         self.attn_boundary, self.ffn_boundary = append_stages(
-            (declare_attn(), self.input_layernorm),
-            (
-                declare_ffn(
-                    sparse=self.is_layer_sparse,
-                    next_layer_sparse=is_next_layer_sparse,
-                ),
-                self.post_attention_layernorm,
+            (attn, self.input_layernorm),
+            (ffn, self.post_attention_layernorm),
+        )
+
+    @classmethod
+    def stage_facts(cls, config: PretrainedConfig, layer_id: int):
+        """The stages the layer at ``layer_id`` declares, in order: the model's
+        shared declaration function, which the layer declares with too (see
+        make_layers)."""
+        return (
+            declare_attn(),
+            declare_ffn(
+                sparse=cls._is_layer_sparse(config, layer_id=layer_id),
+                next_layer_sparse=cls._is_layer_sparse(config, layer_id=layer_id + 1),
             ),
         )
 
-    def _is_layer_sparse(self, config: PretrainedConfig, layer_id: int) -> bool:
+    @staticmethod
+    def _is_layer_sparse(config: PretrainedConfig, layer_id: int) -> bool:
         return (
             config.num_experts is not None and layer_id >= config.first_k_dense_replace
         )
@@ -1241,8 +1115,6 @@ class LLaDA2MoeModel(nn.Module):
         else:
             self.word_embeddings = PPMissingLayer()
 
-        self.embedding_dropout = torch.nn.Dropout(config.embedding_dropout)
-
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: LLaDA2MoeBlock(
@@ -1253,6 +1125,7 @@ class LLaDA2MoeModel(nn.Module):
                 alt_stream=alt_stream,
             ),
             prefix=add_prefix("layers", prefix),
+            stage_facts=partial(LLaDA2MoeBlock.stage_facts, config),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(self.embed_dim, eps=config.rms_norm_eps)
@@ -1295,6 +1168,48 @@ class LLaDA2MoeModel(nn.Module):
             return hidden_states
 
 
+_EXPERT_PROJECTION_NAMES = frozenset({"gate_proj", "up_proj", "down_proj"})
+
+
+def _prepare_llada2_language_weights(
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    num_experts: int,
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    """Normalize language-model prefixes and expand fused expert tensors."""
+    for name, loaded_weight in weights:
+        if name.startswith("model.language_model."):
+            name = "model." + name.removeprefix("model.language_model.")
+        elif name.startswith("model.lm_head."):
+            name = "lm_head." + name.removeprefix("model.lm_head.")
+
+        expert_prefix, separator, projection_name = name.rpartition(".")
+        parameter_name = "weight"
+        # Fused FP8 block scales multiply the codes, as weight_scale_inv does.
+        if projection_name.endswith("_scale"):
+            projection_name = projection_name.removesuffix("_scale")
+            parameter_name = "weight_scale_inv"
+        is_fused_expert = (
+            separator
+            and expert_prefix.endswith(".mlp.experts")
+            and projection_name in _EXPERT_PROJECTION_NAMES
+        )
+        if not is_fused_expert:
+            yield name, loaded_weight
+            continue
+
+        if loaded_weight.ndim != 3 or loaded_weight.shape[0] != num_experts:
+            raise ValueError(
+                f"Invalid fused expert weight {name!r}: expected first dimension "
+                f"{num_experts}, got shape={tuple(loaded_weight.shape)}"
+            )
+        for expert_id in range(num_experts):
+            yield (
+                f"{expert_prefix}.{expert_id}.{projection_name}.{parameter_name}",
+                loaded_weight[expert_id],
+            )
+
+
 class LLaDA2MoeModelLM(nn.Module):
     def __init__(
         self,
@@ -1335,6 +1250,9 @@ class LLaDA2MoeModelLM(nn.Module):
     @property
     def end_layer(self):
         return self.model.end_layer
+
+    def get_input_embeddings(self):
+        return self.model.word_embeddings
 
     def get_embed_and_head(self):
         """Used by the eagle_worker."""
@@ -1389,7 +1307,9 @@ class LLaDA2MoeModelLM(nn.Module):
         )
 
         params_dict = dict(self.named_parameters())
-        for name, loaded_weight in weights:
+        for name, loaded_weight in _prepare_llada2_language_weights(
+            weights, num_experts=self.config.num_experts
+        ):
             if (
                 ("v_head" in name)
                 or ("inv_freq" in name)
@@ -1402,8 +1322,6 @@ class LLaDA2MoeModelLM(nn.Module):
                 and self.config.norm_head
                 and "lm_head.weight" in name
             ):
-                import torch.nn.functional as F
-
                 loaded_weight = F.normalize(loaded_weight, dim=0, p=2, eps=1e-7)
 
             for param_name, weight_name, shard_id in stacked_params_mapping:

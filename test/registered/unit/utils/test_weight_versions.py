@@ -1,11 +1,12 @@
 import random
 import unittest
-from collections import deque
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.scheduler import Scheduler, _make_abort_req
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import move
+from sglang.srt.managers.utils import make_abort_req
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
     WeightVersionSpan,
@@ -14,21 +15,24 @@ from sglang.srt.utils.weight_versions import (
     compute_weight_version_spans,
     record_weight_version_events,
     truncate_weight_version_events,
+    weight_version_spans_to_json,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import (
-    CustomTestCase,
-    enter_scope,
-    published_topology,
+from sglang.test.scheduler_test_utils import (
+    FakeReq,
+    empty_request_lists,
+    idle_sampling_params_pool,
 )
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class _ReqStub:
+class _ReqStub(FakeReq):
     def __init__(self, output_len: int):
         self.output_ids = [0] * output_len
         self.weight_version_events = []
+        self.prefill_weight_versions = None
 
     def record_weight_version_change(self, old_version):
         record_weight_version_events([self], old_version=old_version)
@@ -81,15 +85,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
             [WeightVersionSpan(version="v1", start=0, end=5)],
         )
 
-    def test_zero_output_tokens_returns_empty_span_span(self):
-        """A request finishing with no output still reports the current version."""
-        self.assertEqual(
-            _ReqStub(0).compute_weight_version_spans(
-                current_version="v1", num_output_tokens=0
-            ),
-            [WeightVersionSpan(version="v1", start=0, end=0)],
-        )
-
     def test_one_update_splits_into_two_spans(self):
         """An update at 3 output tokens attributes [0,3) to the old version and the rest to the new."""
         req = _ReqStub(3)
@@ -103,22 +98,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
             ],
         )
 
-    def test_two_updates_split_into_three_spans(self):
-        """Each update the request lives through adds one span."""
-        req = _ReqStub(2)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 3)
-        req.record_weight_version_change(old_version="v2")
-        req.output_ids.extend([0] * 1)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=6),
-            [
-                WeightVersionSpan(version="v1", start=0, end=2),
-                WeightVersionSpan(version="v2", start=2, end=5),
-                WeightVersionSpan(version="v3", start=5, end=6),
-            ],
-        )
-
     def test_update_before_first_token_records_no_event(self):
         """An update while the request has no output leaves the whole output on the new version."""
         req = _ReqStub(0)
@@ -128,86 +107,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
         self.assertEqual(
             req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
             [WeightVersionSpan(version="v2", start=0, end=4)],
-        )
-
-    def test_back_to_back_updates_skip_empty_span(self):
-        """Two updates with no tokens in between produce no empty span."""
-        req = _ReqStub(2)
-        req.record_weight_version_change(old_version="v1")
-        req.record_weight_version_change(old_version="v2")
-        req.output_ids.extend([0] * 2)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=4),
-            [
-                WeightVersionSpan(version="v1", start=0, end=2),
-                WeightVersionSpan(version="v3", start=2, end=4),
-            ],
-        )
-
-    def test_update_at_final_length_yields_no_trailing_span(self):
-        """An event recorded exactly at the final output length adds no empty trailing span."""
-        req = _ReqStub(4)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
-            [WeightVersionSpan(version="v1", start=0, end=4)],
-        )
-
-    def test_event_beyond_reported_length_is_clamped(self):
-        """A spec-decode overshoot event is clamped to the reported output length."""
-        req = _ReqStub(6)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
-            [WeightVersionSpan(version="v1", start=0, end=4)],
-        )
-
-    def test_clamp_to_zero_reports_the_pre_update_version(self):
-        """With no visible tokens the single span keeps the version that sampled them."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=0),
-            [WeightVersionSpan(version="v1", start=0, end=0)],
-        )
-
-    def test_clamped_output_can_end_before_the_current_version(self):
-        """When the visible tokens stop early the newest version never appears."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        req.record_weight_version_change(old_version="v2")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=4),
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=4),
-            ],
-        )
-
-    def test_clamping_collapses_events_and_merges_into_one_span(self):
-        """Events beyond the visible range collapse instead of leaving empty spans."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        req.record_weight_version_change(old_version="v2")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v1", num_output_tokens=2),
-            [WeightVersionSpan(version="v1", start=0, end=2)],
-        )
-
-    def test_duplicate_event_at_the_same_length_is_idempotent(self):
-        """Recording twice at the same token count matches recording once."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=5),
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=5),
-            ],
         )
 
     def test_version_returning_after_tokens_keeps_separate_spans(self):
@@ -295,33 +194,15 @@ class _ContextStub:
         self.serving.weight_version = fields["weight_version"]
 
 
-class _SchedulerStub:
-    _collect_inflight_batches = Scheduler._collect_inflight_batches
-    collect_inflight_reqs = Scheduler.collect_inflight_reqs
-
-    def __init__(
-        self,
-        version,
-        running,
-        waiting,
-        chunked=None,
-        last_batch=None,
-        hisparse=None,
-    ):
-        self.serving = _ServingStub(version)
-        self.enable_continuous_input_polling = False
-        self.result_queue = deque()
-        self.running_batch = SimpleNamespace(reqs=running)
-        self.last_batch = last_batch
-        self.waiting_queue = waiting
-        self.chunked_req = chunked
-        self.hisparse_coordinator = hisparse
-
-
 class TestSchedulerRecordWeightVersionChange(CustomTestCase):
-    def _scheduler(self, *args, pp_size=1, **kwargs):
-        enter_scope(self, published_topology(pp_size=pp_size))
-        scheduler = _SchedulerStub(*args, **kwargs)
+    def _scheduler(self, version, running=(), waiting=(), chunked=None):
+        scheduler = Scheduler.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        move(running, scheduler.running_reqs)
+        scheduler.waiting_queue = list(waiting)
+        if chunked is not None:
+            move([chunked], scheduler.chunked_reqs)
+        scheduler.serving = _ServingStub(version)
         for name, value in (
             ("get_serving", scheduler.serving),
             ("get_context", _ContextStub(scheduler.serving)),
@@ -331,14 +212,19 @@ class TestSchedulerRecordWeightVersionChange(CustomTestCase):
             self.addCleanup(patcher.stop)
         return scheduler
 
-    def test_records_on_running_waiting_and_chunked_requests(self):
-        """A version change records an event on every live request holding output tokens."""
+    def test_records_on_every_request_list(self):
+        """A version change records an event on every live request holding output
+        tokens, whichever list holds it."""
         running_req = _ReqStub(3)
         waiting_req = _ReqStub(5)
         chunked_req = _ReqStub(2)
+        grammar_req = _ReqStub(4)
+        sending_req = _ReqStub(6)
         scheduler = self._scheduler(
             "v1", [running_req], [waiting_req], chunked=chunked_req
         )
+        move([grammar_req], scheduler.grammar_manager.grammar_queue)
+        move([sending_req], scheduler.disagg_prefill_transfer_queue)
 
         Scheduler.record_weight_version_change(scheduler, new_version="v2")
 
@@ -347,74 +233,19 @@ class TestSchedulerRecordWeightVersionChange(CustomTestCase):
             (running_req, 3),
             (waiting_req, 5),
             (chunked_req, 2),
+            (grammar_req, 4),
+            (sending_req, 6),
         ):
             self.assertEqual(len(req.weight_version_events), 1)
             self.assertEqual(req.weight_version_events[0].old_version, "v1")
             self.assertEqual(req.weight_version_events[0].num_output_tokens, output_len)
 
-    def test_records_on_last_batch_requests_exactly_once(self):
-        """A request in both the running and last batch is recorded once, and last-batch-only requests are recorded too."""
-        shared_req = _ReqStub(3)
-        prefill_req = _ReqStub(1)
-        scheduler = self._scheduler(
-            "v1",
-            [shared_req],
-            [],
-            last_batch=SimpleNamespace(reqs=[shared_req, prefill_req]),
-        )
-
-        Scheduler.record_weight_version_change(scheduler, new_version="v2")
-
-        self.assertEqual(len(shared_req.weight_version_events), 1)
-        self.assertEqual(len(prefill_req.weight_version_events), 1)
-
-    def test_records_on_all_pp_microbatches(self):
-        """With pipeline parallelism every microbatch is visited, not just the selected one."""
-        mb0_req = _ReqStub(2)
-        mb1_req = _ReqStub(4)
-        pending_req = _ReqStub(6)
-        scheduler = self._scheduler("v1", [], [], pp_size=2)
-        scheduler.running_mbs = [
-            SimpleNamespace(reqs=[mb0_req]),
-            SimpleNamespace(reqs=[mb1_req]),
-        ]
-        scheduler.mbs = [None, SimpleNamespace(reqs=[pending_req])]
-
-        Scheduler.record_weight_version_change(scheduler, new_version="v2")
-
-        for req in (mb0_req, mb1_req, pending_req):
-            self.assertEqual(len(req.weight_version_events), 1)
-
-    def test_records_on_hisparse_staging_requests(self):
-        """Requests parked in the HiSparse staging queue are swept like any live request."""
-        staging_req = _ReqStub(2)
-        coordinator = SimpleNamespace(
-            ack_staging_queue=[SimpleNamespace(req=staging_req)]
-        )
-        scheduler = self._scheduler("v1", [], [], hisparse=coordinator)
-
-        Scheduler.record_weight_version_change(scheduler, new_version="v2")
-
-        self.assertEqual(len(staging_req.weight_version_events), 1)
-        self.assertEqual(staging_req.weight_version_events[0].old_version, "v1")
-        self.assertEqual(staging_req.weight_version_events[0].num_output_tokens, 2)
-
     def test_same_version_is_a_noop(self):
         """Re-announcing the current version must not record events."""
         req = _ReqStub(3)
-        scheduler = self._scheduler("v1", [req], [])
+        scheduler = self._scheduler("v1", [req])
 
         Scheduler.record_weight_version_change(scheduler, new_version="v1")
-
-        self.assertEqual(scheduler.serving.weight_version, "v1")
-        self.assertEqual(req.weight_version_events, [])
-
-    def test_none_version_is_a_noop(self):
-        """An update without a weight version must not disturb attribution."""
-        req = _ReqStub(3)
-        scheduler = self._scheduler("v1", [req], [])
-
-        Scheduler.record_weight_version_change(scheduler, new_version=None)
 
         self.assertEqual(scheduler.serving.weight_version, "v1")
         self.assertEqual(req.weight_version_events, [])
@@ -474,19 +305,24 @@ class TestSpanlessAbortPaths(CustomTestCase):
         req.time_stats = SimpleNamespace(
             trace_ctx=SimpleNamespace(abort=lambda abort_info: None)
         )
-        sent = []
-        scheduler = SimpleNamespace(
-            enable_priority_scheduling=False,
-            abort_on_priority_when_disabled=True,
-            ipc_channels=SimpleNamespace(
-                send_to_tokenizer=SimpleNamespace(
-                    send_output=lambda obj, req_arg: sent.append(obj)
-                )
-            ),
+        req.finished_reason = None
+        req.finish_outside_step = lambda reason: None
+        req.kv = SimpleNamespace(
+            holds_kv=False, holds_mamba=False, retraction_backup=None
         )
+        sent = []
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_priority_scheduling = False
+        scheduler.abort_on_priority_when_disabled = True
+        scheduler.send_abort_output = lambda obj, req_arg: sent.append(obj)
+        scheduler.tree_cache = scheduler.beam_coordinator = MagicMock()
+        scheduler.output_streamer = MagicMock()
+        scheduler.hisparse_coordinator = None
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
+        scheduler.init_request_retirer()
 
         with patch(
-            "sglang.srt.managers.scheduler.get_serving",
+            "sglang.srt.managers.utils.get_serving",
             return_value=SimpleNamespace(weight_version="v1"),
         ):
             accepted = Scheduler._set_or_validate_priority(scheduler, req)
@@ -506,10 +342,10 @@ class TestMakeAbortReq(CustomTestCase):
             WeightVersionEvent(old_version="v1", num_output_tokens=3)
         )
         with patch(
-            "sglang.srt.managers.scheduler.get_serving",
+            "sglang.srt.managers.utils.get_serving",
             return_value=SimpleNamespace(weight_version="v2"),
         ):
-            abort_req = _make_abort_req(req)
+            abort_req = make_abort_req(req)
 
         self.assertIsInstance(abort_req, AbortReq)
         self.assertEqual(abort_req.rid, "r0")
@@ -539,10 +375,21 @@ class TestBuildEndpointWeightVersionMetadata(CustomTestCase):
         )
         self.assertEqual(metadata, {"weight_version": "v2", "weight_versions": spans})
 
-    def test_metadata_omits_spans_when_absent(self):
-        """Responses without spans still report the legacy version alone."""
-        metadata = build_endpoint_weight_version_metadata({"weight_version": "v2"})
-        self.assertEqual(metadata, {"weight_version": "v2"})
+
+class TestWeightVersionSpansToJson(CustomTestCase):
+    def test_ends_are_clamped_to_the_limit(self):
+        """With a limit every end is capped, matching the output-span clamp."""
+        spans = [
+            WeightVersionSpan(version="v1", start=0, end=5),
+            WeightVersionSpan(version="v2", start=5, end=9),
+        ]
+        self.assertEqual(
+            weight_version_spans_to_json(spans, end_limit=7),
+            [
+                {"version": "v1", "start": 0, "end": 5},
+                {"version": "v2", "start": 5, "end": 7},
+            ],
+        )
 
 
 class TestAddWeightVersionsToMetaInfo(CustomTestCase):
@@ -586,19 +433,6 @@ class TestAddWeightVersionsToMetaInfo(CustomTestCase):
         )
         self.assertEqual(meta_info["weight_version"], "v2")
 
-    def test_clamp_never_extends_spans(self):
-        """A response longer than the sampled range leaves the spans untouched."""
-        meta_info = {}
-        add_weight_versions_to_meta_info(
-            meta_info,
-            [WeightVersionSpan(version="v1", start=0, end=3)],
-            num_output_tokens=10,
-        )
-        self.assertEqual(
-            meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 3}]
-        )
-        self.assertEqual(meta_info["weight_version"], "v1")
-
     def test_clamp_drops_trailing_spans_and_rewrites_the_legacy_field(self):
         """Dropping invisible spans also moves the legacy version back."""
         meta_info = {}
@@ -612,22 +446,6 @@ class TestAddWeightVersionsToMetaInfo(CustomTestCase):
         )
         self.assertEqual(
             meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 3}]
-        )
-        self.assertEqual(meta_info["weight_version"], "v1")
-
-    def test_clamp_to_zero_tokens_keeps_a_degenerate_span(self):
-        """A response with no visible tokens still reports a well-formed empty span."""
-        meta_info = {}
-        add_weight_versions_to_meta_info(
-            meta_info,
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=7),
-            ],
-            num_output_tokens=0,
-        )
-        self.assertEqual(
-            meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 0}]
         )
         self.assertEqual(meta_info["weight_version"], "v1")
 

@@ -11,11 +11,6 @@ from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTCon
 
 # NOTE: SpectrumMixin lives in runtime.cache.spectrum
 from sglang.multimodal_gen.runtime.cache.spectrum import SpectrumMixin
-
-# NOTE: TeaCacheContext and TeaCacheMixin have been moved to
-# sglang.multimodal_gen.runtime.cache.teacache
-# For backwards compatibility, re-export from the new location
-from sglang.multimodal_gen.runtime.cache.teacache import TeaCacheContext  # noqa: F401
 from sglang.multimodal_gen.runtime.cache.teacache import TeaCacheMixin
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
@@ -45,7 +40,9 @@ class BaseDiT(nn.Module, ABC):
         AttentionBackendEnum.FA,
         AttentionBackendEnum.AITER,
         AttentionBackendEnum.AITER_SAGE,
+        AttentionBackendEnum.AITER_QUANT,
         AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.AMX_ATTN,
         AttentionBackendEnum.VIDEO_SPARSE_ATTN,
         AttentionBackendEnum.SPARSE_VIDEO_GEN_2_ATTN,
         AttentionBackendEnum.VMOBA_ATTN,
@@ -53,6 +50,7 @@ class BaseDiT(nn.Module, ABC):
         AttentionBackendEnum.LASER_ATTN,
         AttentionBackendEnum.BLOCK_SPARSE_ATTN,
         AttentionBackendEnum.RAIN_FUSION_ATTN,
+        AttentionBackendEnum.ASCEND_SPARSE_ATTN,
     }
 
     def __init_subclass__(cls) -> None:
@@ -109,6 +107,10 @@ class BaseDiT(nn.Module, ABC):
     ) -> dict[str, torch.Tensor]:
         """Apply model-specific LoRA transforms after names are normalized."""
         return adapter
+
+    def lora_wrapping_changes_base_path(self) -> bool:
+        """Whether wrapping linears for LoRA changes the output without LoRA."""
+        return False
 
     def validate_weight_update_source(self, *, weights_path: str | None) -> None:
         """Reject a weight update this model cannot stay coherent under.

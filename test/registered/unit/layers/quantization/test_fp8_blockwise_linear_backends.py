@@ -11,12 +11,19 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from flashinfer import block_scale_interleave
 
-from sglang.srt.layers.quantization import fp8_utils
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
+from sglang.srt.layers.quantization import fp8, fp8_utils, mxfp8_input
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8Config
-from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    deepgemm_mxfp8_linear_input,
+    deepgemm_pair_takes_flashinfer,
+    zero_deepgemm_mxfp8_scale_rows,
+)
 from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import (
@@ -27,9 +34,9 @@ from sglang.test.layer_ut_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=107, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=108, stage="base-b", runner_config="1-gpu-large")
 
 FP8_MAX = 448.0
 
@@ -193,6 +200,46 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
         self._run("deep_gemm")
 
     @unittest.skipUnless(
+        get_device_sm() in (100, 103), "Packed block-FP8 scales on SM100"
+    )
+    def test_deep_gemm_prequantized(self):
+        """Packed activations must skip requantization and preserve the GEMM result."""
+        torch.manual_seed(9)
+        with mock.patch.object(
+            fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend.DEEP_GEMM
+        ):
+            for m, n, k in FP8_BLOCK_SHAPES:
+                with self.subTest(shape=(m, n, k)):
+                    layer, _ = self._build_layer(n, k)
+                    layer.quant_method.process_weights_after_loading(layer)
+                    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+                    q, s = fp8_utils.sglang_per_token_group_quant_fp8(
+                        x,
+                        128,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=True,
+                    )
+                    expected, _ = layer(x)
+                    actual, _ = layer((q, s))
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    linear = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback
+                    for bad_scale in (s.new_empty(s.shape), s[:, :-1], s.cpu()):
+                        with self.assertRaisesRegex(ValueError, "packed UE8M0"):
+                            linear(
+                                q,
+                                layer.weight,
+                                [128, 128],
+                                layer.weight_scale_inv,
+                                bad_scale,
+                            )
+                    # This shape normally takes Triton, which cannot read packed A scales.
+                    with self.assertRaisesRegex(ValueError, "packed UE8M0"):
+                        linear(
+                            q, layer.weight[:65], [128, 128], layer.weight_scale_inv, s
+                        )
+
+    @unittest.skipUnless(
         get_device_sm() == 90, "SM90 UE8M0 activation-scale regression"
     )
     def test_deep_gemm_ue8m0_activation_scales(self):
@@ -202,8 +249,13 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
         weight_scale = torch.ones(1, 1, device="cuda")
         q, scale = fp8_utils.sglang_per_token_group_quant_fp8(x, 128, scale_ue8m0=True)
         ref = (q.float() * scale).to(torch.bfloat16)
+        # The H20 default is pinned by test_auto_takes_swapab_on_h20_only; this
+        # test is about ue8m0 activation scales, which stay on DeepGEMM there.
         for backend in (Fp8GemmRunnerBackend.AUTO, Fp8GemmRunnerBackend.DEEP_GEMM):
-            with mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend):
+            with (
+                mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend),
+                mock.patch.object(fp8_utils, "_is_h20", return_value=False),
+            ):
                 self.assertIs(
                     fp8_utils.dispatch_w8a8_block_fp8_linear([128, 128]),
                     fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback,
@@ -227,6 +279,117 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
 
     def test_cutlass(self):
         self._run("cutlass")
+
+    @unittest.skipUnless(
+        get_device_sm() == 90 and fp8_utils._HAS_FLASHINFER_SM90_SWAPAB,
+        "the swapAB half of flashinfer's SM90 block-FP8 GEMM is SM90-only",
+    )
+    def test_auto_takes_swapab_on_h20_only(self):
+        """`auto` takes the swapAB hybrid on H20 and plain DeepGEMM elsewhere."""
+
+        def _auto():
+            with mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend.AUTO,
+            ):
+                return fp8_utils.dispatch_w8a8_block_fp8_linear(
+                    weight_block_size=[128, 128]
+                )
+
+        with mock.patch.object(fp8_utils, "_is_h20", return_value=True):
+            self.assertIs(
+                _auto(),
+                fp8_utils.flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+        with mock.patch.object(fp8_utils, "_is_h20", return_value=False):
+            self.assertIs(
+                _auto(), fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback
+            )
+
+    @unittest.skipUnless(
+        get_device_sm() == 90 and fp8_utils._HAS_FLASHINFER_SM90_SWAPAB,
+        "the swapAB half of flashinfer's SM90 block-FP8 GEMM is SM90-only",
+    )
+    def test_h20_opt_out_keeps_deep_gemm(self):
+        """A feature that needs one kernel for every M keeps DeepGEMM on H20."""
+        with (
+            mock.patch.object(fp8_utils, "_is_h20", return_value=True),
+            mock.patch.object(fp8_utils, "_h20_swapab_opt_out", return_value=True),
+            mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=Fp8GemmRunnerBackend.AUTO,
+            ),
+        ):
+            fn = fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
+        self.assertIs(fn, fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback)
+
+    @unittest.skipUnless(
+        get_device_sm() == 90 and fp8_utils._HAS_FLASHINFER_SM90_SWAPAB,
+        "the swapAB half of flashinfer's SM90 block-FP8 GEMM is SM90-only",
+    )
+    def test_explicit_deep_gemm_wins_over_h20(self):
+        """An explicit backend flag is not overridden by the H20 default."""
+        with mock.patch.object(
+            fp8_utils,
+            "get_fp8_gemm_runner_backend",
+            return_value=Fp8GemmRunnerBackend.DEEP_GEMM,
+        ):
+            with mock.patch.object(fp8_utils, "_is_h20", return_value=True):
+                fn = fp8_utils.dispatch_w8a8_block_fp8_linear(
+                    weight_block_size=[128, 128]
+                )
+        self.assertIs(fn, fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback)
+
+
+@unittest.skipIf(get_device_sm() < 100, "FlashInfer groupwise FP8 needs Blackwell")
+class TestFp8BlockwisePrequantizedInput(CustomTestCase):
+    """A layer handed ``(fp8 q, scales)`` gives what it gives for the bf16 rows
+    it would have quantized itself into that same pair, bit for bit."""
+
+    @classmethod
+    def setUpClass(cls):
+        init_single_process_dist()
+
+    def _check(self, backend: str):
+        sm = get_device_sm()
+        # FlashInfer's CUTLASS groupwise kernel also serves SM120, where it is
+        # what auto dispatch picks; TRTLLM is SM100/103 only.
+        allowed = ["flashinfer_cutlass"]
+        if 100 <= sm < 110:
+            allowed.append("flashinfer_trtllm")
+        if backend not in allowed:
+            self.skipTest(f"{backend} not supported on SM{sm}")
+        torch.manual_seed(7)
+        for m, n, k in FP8_BLOCK_SHAPES:
+            with (
+                self.subTest(backend=backend, shape=(m, n, k)),
+                mock.patch.object(
+                    fp8_utils,
+                    "FP8_GEMM_RUNNER_BACKEND",
+                    Fp8GemmRunnerBackend(backend),
+                ),
+            ):
+                layer, _ = TestFp8BlockwiseLinearBackends._build_layer(n, k)
+                layer.quant_method.process_weights_after_loading(layer)
+                x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / 10
+                expected, _ = layer(x)
+                q, scales = sglang_per_token_group_quant_fp8(x, 128)
+                for layout, s in (
+                    ("row-major", scales),
+                    ("column-major", scales.t().contiguous().t()),
+                ):
+                    with self.subTest(scales=layout):
+                        out, _ = layer((q, s))
+                        self.assertEqual(out.dtype, torch.bfloat16)
+                        self.assertTrue(torch.equal(out, expected))
+
+    def test_flashinfer_trtllm(self):
+        self._check("flashinfer_trtllm")
+
+    def test_flashinfer_cutlass(self):
+        self._check("flashinfer_cutlass")
 
 
 @unittest.skipIf(get_device_sm() < 90, "FP8 GEMM backends require SM90+")
@@ -362,6 +525,85 @@ class TestBlockFp8AsMxfp8Linear(_LinearBackendCheck):
             with self.assertRaises(ValueError):
                 plain_layer.quant_method.apply(plain_layer, Mxfp8SwizzledInput(q, s))
 
+    def test_deepgemm_producer_flashinfer_layout(self):
+        if "flashinfer_cutedsl" not in _block32_backends():
+            self.skipTest(f"cutedsl not in SM{get_device_sm()} backend set")
+
+        def as_flashinfer_4d(scale):
+            # DeepGEMM-packed [rows, K / 128] int32 -> [ceil(rows / 128), K / 128, 32, 4]
+            rows, k_tiles = scale.shape
+            padded = -(-rows // 128) * 128
+            scale = torch.nn.functional.pad(
+                scale.contiguous(), (0, 0, 0, padded - rows)
+            ).contiguous()
+            return (
+                scale.view(padded // 128, 4, 32, k_tiles)
+                .permute(0, 3, 2, 1)
+                .contiguous()
+            )
+
+        self.assertTrue(deepgemm_pair_takes_flashinfer())
+        with mock.patch.object(
+            mxfp8_input, "batch_invariant_or_deterministic", return_value=True
+        ):
+            self.assertFalse(deepgemm_pair_takes_flashinfer())
+
+        torch.manual_seed(7)
+        with mock.patch.object(
+            fp8_utils,
+            "FP8_GEMM_RUNNER_BACKEND",
+            Fp8GemmRunnerBackend.FLASHINFER_CUTEDSL,
+        ):
+            n, k = 512, 2048
+            layer, w_dequant = self._build_layer(n, k)
+            layer.deepgemm_mxfp8_input = True
+            layer.quant_method.process_weights_after_loading(layer)
+            if not layer.deepgemm_mxfp8_input:
+                self.skipTest("DeepGEMM-packed MXFP8 input is not available")
+
+            for rows in (200, 256):
+                with self.subTest(rows=rows):
+                    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) / 10
+                    q, s = sglang_per_token_group_quant_fp8(
+                        x,
+                        32,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=True,
+                    )
+                    s4 = as_flashinfer_4d(s)
+                    swizzled = deepgemm_mxfp8_linear_input(q, s4)
+                    self.assertIsInstance(swizzled, Mxfp8SwizzledInput)
+                    expected = block_scale_interleave(
+                        s.contiguous().view(torch.uint8).view(rows, k // 32)
+                    )
+                    self.assertTrue(
+                        torch.equal(swizzled.scales.flatten(), expected.flatten())
+                    )
+
+                    outs = {}
+                    for name, inp in (("fi", swizzled), ("dg", (q, s))):
+                        with mock.patch.object(
+                            fp8,
+                            "deepgemm_w8a8_mxfp8_linear_with_fallback",
+                            wraps=fp8.deepgemm_w8a8_mxfp8_linear_with_fallback,
+                        ) as dg:
+                            outs[name] = layer.quant_method.apply(layer, inp)
+                        self.assertEqual(dg.call_count, int(name == "dg"))
+
+                    ref = x.float() @ w_dequant.T
+                    assert_output_close(self, outs["fi"], ref, rtol=5e-2, atol=1e-1)
+                    assert_output_close(
+                        self, outs["fi"], outs["dg"].float(), rtol=1e-2, atol=1e-2
+                    )
+
+                    for start in (0, 33, 100, 129, rows - 1):
+                        zeroed = s.contiguous().clone()
+                        zeroed[start:] = 0
+                        got = s4.clone()
+                        zero_deepgemm_mxfp8_scale_rows(got, start)
+                        self.assertTrue(torch.equal(got, as_flashinfer_4d(zeroed)))
+
 
 @unittest.skipUnless(get_device_sm() == 90, "Native block32 DeepGEMM requires SM90")
 class TestSm90Block32Linear(_LinearBackendCheck):
@@ -487,7 +729,7 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
         self.assertEqual(methods[0].apply.call_args.args[1].shape, (4096, 128))
         methods[1].apply.assert_not_called()
         for method in methods:
-            self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 4096)
+            self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 1)
         self.assertIsNone(fallback.quant_method.mxfp8_prefill_autotune_min_tokens)
 
     def test_block_fp8_dispatch_keeps_decode_and_determinism_pinned(self):
@@ -506,12 +748,14 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
                 rows=rows, invariant=invariant, deterministic=deterministic
             ):
                 with (
-                    mock.patch(
-                        "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                    mock.patch.object(
+                        mxfp8_input,
+                        "is_batch_invariant_mode_enabled",
                         return_value=invariant,
                     ),
-                    mock.patch(
-                        "sglang.srt.runtime_context.get_exec",
+                    mock.patch.object(
+                        mxfp8_input,
+                        "get_exec",
                         return_value=SimpleNamespace(
                             deterministic=SimpleNamespace(
                                 enable_deterministic_inference=deterministic
@@ -522,35 +766,20 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
                     method.apply(layer, torch.empty(rows, 128, device="cuda"))
                 self.assertEqual(call.call_args.kwargs.get("pin_tactic"), expected)
 
-    def test_prefill_tuning_leaves_decode_bit_identical(self):
-        """Tuning the prefill buckets must not move the decode tactic: below the
-        stamped min_tokens the output has to stay bit-for-bit what it was."""
-        from flashinfer.autotuner import autotune
 
-        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
+    """The dense MXFP8 GEMM's route under the deterministic mode (no GPU work):
+    FlashInfer's 128x4-scale backends run the batch-invariant GEMM, the `trtllm`
+    backend keeps its path, and an fp32 output keeps the previous GEMM (the
+    batch-invariant GEMM returns bf16 / fp16 only)."""
 
-        runtime_patch = mock.patch(
-            "sglang.srt.runtime_context.get_exec",
-            return_value=SimpleNamespace(
-                deterministic=SimpleNamespace(enable_deterministic_inference=False)
-            ),
-        )
-        runtime_patch.start()
-        self.addCleanup(runtime_patch.stop)
-        layer = self._ready_layer(1792, 5120)
-        method = layer.quant_method
-        x = torch.randn(6, 5120, device="cuda", dtype=torch.bfloat16)
-        original = method.apply(layer, x)
-        model = SimpleNamespace(
-            config=SimpleNamespace(model_type="deepseek_v41"),
-            model=torch.nn.ModuleList([layer]),
-        )
-        with autotune(True):
-            DeepseekV4ForCausalLM.autotune_prefill_kernels(
-                model, 4096, dtype=torch.bfloat16
-            )
-        self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 4096)
-        torch.testing.assert_close(method.apply(layer, x), original, rtol=0, atol=0)
+    def test_batch_invariant_gemm_route(self):
+        takes = fp8_utils._mxfp8_linear_batch_invariant
+        self.assertTrue(takes(torch.bfloat16, "cute-dsl", device_ok=True))
+        self.assertTrue(takes(torch.float16, "cutlass", device_ok=True))
+        self.assertFalse(takes(torch.bfloat16, "trtllm", device_ok=True))
+        self.assertFalse(takes(torch.float32, "cute-dsl", device_ok=True))
+        self.assertFalse(takes(torch.bfloat16, "cute-dsl", device_ok=False))
 
 
 @unittest.skipIf(get_device_sm() < 90, "FP8 GEMM backends require SM90+")

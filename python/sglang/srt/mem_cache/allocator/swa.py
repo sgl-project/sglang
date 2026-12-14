@@ -1,4 +1,5 @@
 import logging
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -7,9 +8,11 @@ from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.common import get_num_new_pages
+from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect
 
 logger = logging.getLogger(__name__)
@@ -17,7 +20,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
@@ -37,6 +40,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
     # subclasses that bypass this __init__ read False.
     _swa_req_ring = False
+
+    @property
+    def has_window_pool(self) -> bool:
+        return True
 
     def __init__(
         self,
@@ -144,10 +151,60 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         self.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        self._warmup_swa_page_free_kernel()
+
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        self.supports_fused_decode_write = (
+            type(self) is SWATokenToKVPoolAllocator
+            and not self._swa_req_ring
+            and self.full_attn_allocator.supports_fused_decode_write
+            and self.swa_attn_allocator.supports_fused_decode_write
+            and getattr(type(kvcache), "translate_loc_from_full_to_swa", None)
+            is SWAKVPool.translate_loc_from_full_to_swa
+        )
+
+    def _warmup_swa_page_free_kernel(self) -> None:
+        """Compile the segment-free kernel now, not on the scheduler thread
+        mid-serving: req_to_token rows (int32) and radix-tree values (int64)
+        each need their own specialization."""
+        if self._swa_req_ring or _is_npu or not self.full_to_swa_index_mapping.is_cuda:
+            return
+        for dtype in (torch.int32, torch.int64):
+            # Slot 0 is the padding page, which maps to 0, so clearing it is a no-op.
+            get_and_clear_swa_pages(
+                torch.zeros(1, dtype=dtype, device=self.device),
+                self.full_to_swa_index_mapping,
+                self.page_size,
+                check_page_mappings=self.page_size > 1
+                and self.swa_attn_allocator.debug_mode,
+            )
 
     @property
     def swa_req_ring(self) -> bool:
         return self._swa_req_ring
+
+    @property
+    def frees_follow_forward_stream(self) -> bool:
+        # A subclass can add pools or reuse paths, so it answers for itself.
+        return (
+            type(self) is SWATokenToKVPoolAllocator and self._members_follow_forward()
+        )
+
+    @property
+    def frees_act_at_once(self) -> bool:
+        return (
+            self.full_attn_allocator.frees_act_at_once
+            or self.swa_attn_allocator.frees_act_at_once
+        )
+
+    def _members_follow_forward(self) -> bool:
+        """Whether both pools free behind the forward stream, with no request ring."""
+        return (
+            not self._swa_req_ring
+            and self.full_attn_allocator.frees_follow_forward_stream
+            and self.swa_attn_allocator.frees_follow_forward_stream
+        )
 
     @property
     def swa_ring_cost_tokens(self) -> int:
@@ -170,29 +227,36 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
         )
 
-    def reclaim_for_prealloc(
-        self, tree_cache, full_tokens: int, swa_tokens: int
-    ) -> str | None:
+    def window_pool_names(self):
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        return (BaseSWAKVPool.WINDOW_SUB_POOL,)
+
+    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
         """Free room for a decode-node preallocation; None means it is ready.
 
         Returns a description of the shortfall when it cannot be met, for the
-        caller to attach to whichever request it was admitting. Separate
-        buffers make the sliding-window side the only one that needs
-        reclaiming here, since the full side is priced by the caller's budget.
+        caller to attach to whichever request it was admitting. Reclaims the
+        sliding-window side, then the full side, whose evictable pages a decode
+        radix cache also credits to the caller's budget. State slots live in a
+        pool of their own, priced by the caller's state check.
         """
-        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
+        (swa_tokens,) = demand.checked(self.window_pool_names()).window_tokens.values()
         available = self.swa_available_size()
         if available < swa_tokens:
             tree_cache.evict_for_alloc(
-                EvictParams(swa_num_tokens=swa_tokens - available)
+                KVDemand(
+                    window_tokens=dict.fromkeys(self.window_pool_names(), swa_tokens)
+                )
             )
             available = self.swa_available_size()
         if available < swa_tokens:
             return (
                 f"SWA eviction insufficient: needed={swa_tokens}, available={available}"
             )
-        return None
+        return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
         return (
@@ -201,16 +265,19 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
 
     def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> None:
-        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
         if tree_cache is None or not tree_cache.supports_prefix_sharing():
             return
-        full_shortfall = max(0, num_tokens - self.full_available_size())
-        swa_shortfall = max(0, num_tokens - self.swa_available_size())
-        if full_shortfall or swa_shortfall:
-            tree_cache.evict_for_alloc(
-                EvictParams(num_tokens=full_shortfall, swa_num_tokens=swa_shortfall)
-            )
+        if (
+            self.full_available_size() < num_tokens
+            or self.swa_available_size() < num_tokens
+        ):
+            tree_cache.evict_for_alloc(KVDemand.same_tokens(self, num_tokens))
+
+    def owner_available_size(self):
+        """What the token pool can serve now: its full-attention side."""
+        return self.full_available_size()
 
     def full_available_size(self):
         return self.full_attn_allocator.available_size()
@@ -220,15 +287,6 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # Ring-based availability: free request slots * per-slot ring cost.
             return self._req_to_token_pool.available_size() * self._swa_ring_cost
         return self.swa_attn_allocator.available_size()
-
-    # Slot-conservation views for the leak invariant. On the non-shared allocator
-    # the static budget IS physical (conserve == physical); the shared composite
-    # overrides these with the static-cap view.
-    def _conserve_full_available_size(self):
-        return self.full_available_size()
-
-    def _conserve_swa_available_size(self):
-        return self.swa_available_size()
 
     @property
     def size(self):
@@ -256,6 +314,16 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
         assert self._kvcache.full_to_swa_index_mapping is not None
         return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
+
+    def id_spaces(self) -> Dict[str, IdSpace]:
+        """Full ids index the full sub-pool as they are; the window maps them."""
+        return {
+            IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, id(self))),
+            IdSpaceKind.SLIDING_WINDOW: IdSpace(
+                key=(IdSpaceKind.SLIDING_WINDOW, id(self)),
+                write=self.translate_loc_from_full_to_swa,
+            ),
+        }
 
     def translate_swa_indices_for_transfer(
         self, kv_indices: torch.Tensor
@@ -398,9 +466,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         device = self.device
         swa_prefix_lens = torch.zeros((1,), dtype=torch.int64, device=device)
         swa_prefix_lens_cpu = torch.zeros((1,), dtype=torch.int64)
-        swa_seq_lens = torch.tensor([swa_tail_len], dtype=torch.int64, device=device)
+        swa_seq_lens = async_h2d([swa_tail_len], dtype=torch.int64, device=device)
         swa_seq_lens_cpu = torch.tensor([swa_tail_len], dtype=torch.int64)
-        swa_last_loc = torch.tensor([-1], dtype=torch.int64, device=device)
+        swa_last_loc = async_h2d([-1], dtype=torch.int64, device=device)
 
         alloc_swa_indices = self.swa_attn_allocator.alloc_extend(
             swa_prefix_lens,
@@ -424,9 +492,18 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self,
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
-        last_loc: torch.Tensor,  # last_loc for full layers
+        last_loc: Optional[torch.Tensor],  # last_loc for full layers
+        req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         assert self.page_size > 1
+        if req_to_token_write is not None:
+            return self.full_attn_allocator.alloc_decode(
+                seq_lens,
+                seq_lens_cpu,
+                None,
+                req_to_token_write=req_to_token_write,
+                swa=(self.swa_attn_allocator, self.full_to_swa_index_mapping),
+            )
         if self._swa_req_ring:
             # See alloc_extend: slot-addressed ring, so full-attention KV only.
             return self.full_attn_allocator.alloc_decode(
@@ -447,7 +524,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         if _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
-            torch_npu.npu_scatter_nd_update_(
+            scatter_nd_update_(
                 self.full_to_swa_index_mapping,
                 indices_2d,
                 alloc_swa_indices.to(torch.int64),
@@ -774,6 +851,10 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             num_mixed_decode_tokens=num_mixed_decode_tokens,
             all_swa=True,
         )
+
+    def owner_available_size(self):
+        """What the token pool can serve now: its full-attention side."""
+        return self.full_available_size()
 
     def full_available_size(self):
         return self.swa_attn_allocator.available_size()

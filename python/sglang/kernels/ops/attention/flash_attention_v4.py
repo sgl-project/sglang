@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import inspect
-import os
 from functools import cache, lru_cache
 from typing import Callable, Optional, Tuple, Union
 
@@ -11,27 +9,14 @@ import torch.nn.functional as F
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 try:
-    if os.environ.get("SGLANG_INKLING_FA4_USE_PIP") == "1":
-        # A/B debug escape hatch: route through the pip flash-attn-4 package
-        # (dev's stack). rel_bias is vendored-only, so SHEARED must be 0.
-        from flash_attn.cute import flash_attn_varlen_func as _flash_attn_varlen_func
-    else:
-        from sglang.kernels.ops.attention.flash_attn.cute import (
-            flash_attn_varlen_func as _flash_attn_varlen_func,
-        )
+    from sglang.kernels.ops.attention.flash_attn.cute import (
+        flash_attn_varlen_func as _flash_attn_varlen_func,
+    )
 except Exception as _e:  # pragma: no cover
     _flash_attn_varlen_func = None
     _flash_attn_import_error = _e
 else:
     _flash_attn_import_error = None
-
-
-def _takes_out(kernel) -> bool:
-    return kernel is not None and "out" in inspect.signature(kernel).parameters
-
-
-# Released flash-attn-4 builds may lack the vendored kernel's out=.
-_kernel_takes_out = _takes_out(_flash_attn_varlen_func)
 
 
 def is_flash_attention_v4_available() -> bool:
@@ -134,6 +119,16 @@ def flash_attn_gqa_512(
     return out
 
 
+@cache
+def _uses_dedicated_hd256_kernel() -> bool:
+    # Mirrors use_dedicated_hd256_kernel in flash_attn/cute/interface.py.
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _get_device_arch,
+    )
+
+    return _get_device_arch() // 10 in (10, 11)
+
+
 def _maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -234,18 +229,26 @@ def flash_attn_varlen_func(
     return_softmax_lse: bool = False,
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
+    rel_bias_presheared: bool = False,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
         raise ImportError(
-            "FlashAttention-4 CUTE is not available. Install flash-attn-4 with "
-            "its CUDA/CUTE dependencies, or run from a source tree where the "
-            "vendored FA4 package is importable."
+            "The vendored FlashAttention-4 CuTe kernels failed to import; check "
+            "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
-    if qv is None and q.shape[-1] == 256 and k.shape[-1] == 256 and v.shape[-1] == 256:
-        # The vendored hd256 kernel assumes dense Q/K/V strides.
+    if (
+        qv is None
+        and q.shape[-1] == 256
+        and k.shape[-1] == 256
+        and v.shape[-1] == 256
+        and _uses_dedicated_hd256_kernel()
+    ):
+        # The vendored dedicated hd256 kernel assumes dense Q/K/V strides. Other
+        # archs read the real strides, so a strided paged KV cache (e.g. a layer of
+        # the unified-memory pool) must not be copied whole on every call.
         # TODO: Remove this workaround after the FA4 in current environment includes
         # https://github.com/Dao-AILab/flash-attention/pull/2670 (flash-attn-4 >= 4.0.0b20).
         q, k, v = [t.contiguous() for t in (q, k, v)]
@@ -289,15 +292,13 @@ def flash_attn_varlen_func(
     rel_bias_kwargs = {}
     if rel_bias is not None:
         rel_bias_kwargs["rel_bias"] = rel_bias
+        if rel_bias_presheared:
+            rel_bias_kwargs["rel_bias_presheared"] = True
     if rel_bias_prep_cache is not None:
         rel_bias_kwargs["rel_bias_prep_cache"] = rel_bias_prep_cache
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
-    out_kwargs = (
-        {"out": out}
-        if out is not None and mla_head_padding is None and _kernel_takes_out
-        else {}
-    )
+    out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
     result = _flash_attn_varlen_func(
         q=q,
         k=k,
@@ -377,6 +378,7 @@ def flash_attn_with_kvcache(
     return_softmax_lse: bool = False,
     mask_mod: Optional[Callable] = None,
     out: Optional[torch.Tensor] = None,
+    rel_bias_presheared: bool = False,
     **_: object,
 ):
     if k is not None or v is not None:
@@ -418,6 +420,7 @@ def flash_attn_with_kvcache(
         sfk=sfk,
         sfv=sfv,
         rel_bias=rel_bias,
+        rel_bias_presheared=rel_bias_presheared,
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=True,
         out=out,

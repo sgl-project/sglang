@@ -1,43 +1,26 @@
 """GPU-free import / registry / selector tests for ``sglang.kernels`` (RFC #29630)."""
 
 import ast
-import importlib
+import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import sglang.kernels as K
-import sglang.kernels.fused_op as fo
-import sglang.kernels.selector as sel
 from sglang.kernels import KernelBackend, PlatformInfo
 from sglang.kernels.spec import CapabilityRequirement as Cap
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 _CPU = PlatformInfo(device_type="cpu")
 _SM90 = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
 _SM100 = PlatformInfo(device_type="cuda", cuda_arch_major=10, cuda_arch_minor=0)
 _HIP = PlatformInfo(device_type="hip")
-
-
-def test_single_backend_resolves_without_backend():
-    assert (
-        K.select_kernel("kvcache.reshape_and_cache_flash").backend
-        is KernelBackend.TRITON
-    )
-
-
-def test_fp8_scaled_mm_requires_explicit_registry_backend(monkeypatch):
-    monkeypatch.setattr(sel, "_platform", lambda: _SM90)
-    with pytest.raises(ValueError, match="multiple backends"):
-        K.select_kernel("gemm.fp8_scaled_mm")
-    assert (
-        K.select_kernel("gemm.fp8_scaled_mm", backend=KernelBackend.AOT).backend
-        is KernelBackend.AOT
-    )
+_MUSA = PlatformInfo(device_type="musa")
 
 
 def test_unknown_op_or_backend_raises():
@@ -48,67 +31,18 @@ def test_unknown_op_or_backend_raises():
 
 
 @pytest.mark.parametrize(
-    "platform, eligible",
-    [
-        (_SM90, True),
-        (_SM100, True),
-        (PlatformInfo(device_type="cuda", cuda_arch_major=8, cuda_arch_minor=0), False),
-        (_CPU, False),
-        (_HIP, False),
-    ],
-)
-def test_qwen_qkv_registry_accepts_hopper(platform, eligible):
-    spec = K.select_kernel("diffusion.qwen_qkv_epilogue")
-    assert spec.backend is KernelBackend.JIT
-    assert K.capabilities_satisfied(spec.capabilities, platform) is eligible
-
-
-def test_multi_backend_requires_explicit_backend(monkeypatch):
-    # Device is a hard eligibility filter, not a ranking: >1 usable backend on
-    # the current device means selection must name one.
-    monkeypatch.setattr(sel, "_platform", lambda: _SM90)
-    with pytest.raises(ValueError):
-        K.select_kernel("layernorm.rmsnorm")
-    spec = K.select_kernel("layernorm.rmsnorm", backend=KernelBackend.JIT)
-    assert spec.backend is KernelBackend.JIT
-    assert spec.target == "sglang.kernels.ops.layernorm:_RMSNORM.forward_jit"
-
-
-@pytest.mark.parametrize("device, expect", [("cuda", "jit"), ("hip", "aot")])
-def test_activation_default_backend(monkeypatch, device, expect):
-    # silu_and_mul default matches production: jit on CUDA, aot (sgl_kernel) on HIP.
-    from sglang.kernels.ops.activation import _SILU_AND_MUL
-
-    monkeypatch.setattr(fo, "_platform", lambda: PlatformInfo(device_type=device))
-    assert _SILU_AND_MUL.auto_selected_backend().value == expect
-
-
-@pytest.mark.parametrize(
-    "op_attr, device, expect",
-    [
-        ("_RMSNORM", "cuda", "aot"),
-        ("_RMSNORM", "hip", "aiter"),
-        ("_RMSNORM", "npu", "torch_npu"),
-        ("_GEMMA_RMSNORM", "cuda", "aot"),
-        ("_GEMMA_RMSNORM", "hip", "jit"),  # rocm-triton JIT pinned to HIP
-        ("_GEMMA_RMSNORM", "npu", "torch_npu"),
-    ],
-)
-def test_layernorm_default_backend(monkeypatch, op_attr, device, expect):
-    # Same AOT provenance, different device coverage per op: rmsnorm's AOT is
-    # CUDA-only, so HIP falls to aiter and NPU to torch_npu.
-    ln = importlib.import_module("sglang.kernels.ops.layernorm")
-    monkeypatch.setattr(fo, "_platform", lambda: PlatformInfo(device_type=device))
-    assert getattr(ln, op_attr).auto_selected_backend().value == expect
-
-
-@pytest.mark.parametrize(
     "req, plat, ok",
     [
         (Cap.CUDA, _CPU, False),
         (Cap.CUDA, _SM90, True),
         (Cap.CUDA, _HIP, False),
         (Cap.HIP, _HIP, True),
+        (Cap.MUSA, _MUSA, True),
+        (Cap.MUSA, _CPU, False),
+        (Cap.MUSA, _SM90, False),
+        (Cap.MUSA, _HIP, False),
+        (Cap.CUDA, _MUSA, False),
+        (Cap.HIP, _MUSA, False),
         (Cap.cuda(min_sm=(10, 0)), _SM90, False),
         (Cap.cuda(min_sm=(10, 0)), _SM100, True),
         (Cap.cuda(max_sm=(9, 0)), _SM100, False),
@@ -118,51 +52,38 @@ def test_capability_is_satisfied_by(req, plat, ok):
     assert req.is_satisfied_by(plat) is ok
 
 
+@pytest.mark.parametrize(
+    "musa_version, cuda_available, musa_available, expected_device",
+    [
+        ("4.0", True, None, "musa"),
+        (None, True, None, "cuda"),
+        ("4.0", False, None, "cpu"),
+        ("4.0", False, True, "musa"),
+    ],
+)
+def test_platform_detection_distinguishes_musa_cuda_alias(
+    monkeypatch, musa_version, cuda_available, musa_available, expected_device
+):
+    """Native MUSA remains eligible before the CUDA compatibility alias is ready."""
+    torch = SimpleNamespace(
+        version=SimpleNamespace(hip=None, musa=musa_version),
+        cuda=SimpleNamespace(
+            is_available=lambda: cuda_available,
+            get_device_capability=lambda: (9, 0),
+        ),
+    )
+    if musa_available is not None:
+        torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    assert PlatformInfo.detect(use_cache=False).device_type == expected_device
+
+
 def test_capabilities_or_semantics():
     both = {Cap.CUDA, Cap.HIP}
     assert K.capabilities_satisfied(both, _SM90)
     assert K.capabilities_satisfied(both, _HIP)
     assert not K.capabilities_satisfied(both, _CPU)
     assert K.capabilities_satisfied((), _CPU)  # empty = unrestricted
-    assert K.capabilities_satisfied(Cap.CUDA, _SM90)  # single tolerated
-
-
-@pytest.mark.parametrize(
-    "relative_path",
-    (
-        "srt/utils/common.py",
-        "multimodal_gen/runtime/utils/common.py",
-    ),
-)
-def test_amx_backend_probe_is_lazy(relative_path):
-    loader = (
-        "package = importlib.util.find_spec('sglang'); "
-        "path = pathlib.Path(next(iter(package.submodule_search_locations))) / "
-        f"{relative_path!r}; "
-        "spec = importlib.util.spec_from_file_location('_common_under_test', path); "
-        "module = importlib.util.module_from_spec(spec); "
-        "sys.modules[spec.name] = module; "
-        "spec.loader.exec_module(module)"
-    )
-    code = "; ".join(
-        (
-            "import builtins, importlib.util, pathlib, sys",
-            "from unittest import mock",
-            "real_import = builtins.__import__",
-            "import_mock = mock.Mock(wraps=real_import)",
-            "builtins.__import__ = import_mock",
-            loader,
-            "builtins.__import__ = real_import",
-            "attempted = any(call.args and call.args[0] == 'sgl_kernel' "
-            "for call in import_mock.call_args_list)",
-            "print('DIRTY' if attempted else 'CLEAN')",
-        )
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert "CLEAN" in result.stdout
 
 
 def test_import_stays_metadata_only():
@@ -174,8 +95,11 @@ def test_import_stays_metadata_only():
         "('sgl_kernel', 'cutlass', 'flydsl', 'aiter', "
         "'sglang.kernels.ops.gemm.kimi_k3', "
         "'sglang.kernels.ops.activation.softcap', "
+        "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
+        "'sglang.kernels.ops.quantization.sail_mxfp4', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
+        "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
         "'sglang.kernels.ops.attention.gemma_qkv_norm_rope', "
         "'sglang.kernels.ops.layernorm.rmsnorm_fanout', "
         "'sglang.kernels.ops.speculative.row_argmax')) or any("
@@ -186,28 +110,38 @@ def test_import_stays_metadata_only():
     assert "CLEAN" in r.stdout
 
 
-@pytest.mark.parametrize(
-    "op, backend, device",
-    [
-        ("activation.situ_and_mul", KernelBackend.JIT, "cuda"),
-        ("moe.situ_and_mul_masked_post_quant", KernelBackend.JIT, "cuda"),
-        ("attention.attn_res_fused_tma", KernelBackend.JIT, "cuda"),
-        ("attention.attn_res_hip", KernelBackend.TRITON, "hip"),
-        ("attention.kimi_k3_mla_output_gate", KernelBackend.JIT, "cuda"),
-        ("attention.fused_kda_decode_mtp_dspark", KernelBackend.CUTE_DSL, "cuda"),
-        ("attention.flydsl_kimi_k3_kda_decode", KernelBackend.FLYDSL, "hip"),
-        ("attention.flydsl_kimi_k3_kda_decode_with_f_b", KernelBackend.FLYDSL, "hip"),
-        ("communication.all_reduce_push_res", KernelBackend.JIT, "cuda"),
-        ("communication.gemm_ag_up_proj", KernelBackend.JIT, "cuda"),
-        ("communication.reduce_scatter_res", KernelBackend.JIT, "cuda"),
-    ],
-)
-def test_kimi_k3_kernels_are_inventoried_by_operator(op, backend, device):
-    spec = K.select_kernel(op, backend=backend)
-    group = op.split(".")[0]
-    assert spec.target.startswith(f"sglang.kernels.ops.{group}.")
-    assert K.capabilities_satisfied(spec.capabilities, PlatformInfo(device_type=device))
-    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+def test_minicpm_sala_package_exports_the_function_after_its_submodule():
+    """Importing get_block_table from the minicpm_sala package must give the function
+    even when the same-named submodule was imported first."""
+    code = (
+        "import sglang.kernels.ops.attention.minicpm_sala.get_block_table; "
+        "from sglang.kernels.ops.attention.minicpm_sala import get_block_table; "
+        "print(type(get_block_table).__name__)"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "function"
+
+
+def _readme() -> str:
+    return (Path(K.__file__).resolve().parent / "README.md").read_text()
+
+
+def test_readme_operator_groups_match_registry():
+    """The README group list is the documented contract for ``ops._GROUPS``."""
+    paragraph = _readme().split("Operator groups", 1)[1].split("\n\n", 1)[0]
+    documented = re.findall(r"`([a-z_0-9]+)`", paragraph)
+    assert len(documented) == len(set(documented)), documented
+    assert set(documented) == set(K.ops.__all__) == set(K.ops._GROUPS)
+
+
+def test_readme_layout_lists_every_top_level_directory():
+    """A new directory directly under ``kernels/`` must be documented first."""
+    layout = _readme().split("## Layout", 1)[1].split("```", 2)[1]
+    documented = set(re.findall(r"^  ([a-z_0-9]+)/", layout, re.MULTILINE))
+    root = Path(K.__file__).resolve().parent
+    actual = {p.name for p in root.iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert documented == actual
 
 
 def test_operator_and_test_groups_agree():
@@ -223,17 +157,85 @@ def test_operator_and_test_groups_agree():
         assert actual <= groups, actual - groups
 
 
-def test_inventory_targets_survive_module_moves():
-    """Moving a module without its lazy target otherwise breaks only on first call."""
-    root = Path(K.__file__).resolve().parents[3] / "python"
+def test_backend_directories_register_their_backend():
+    """Kernels in a backend directory are listed by backend, so the two must agree."""
+    directory_backends = {
+        "sglang.kernels.kda_kernels.": KernelBackend.KDA,
+        "sglang.kernels.cake_kernels.": KernelBackend.CAKE,
+        "sglang.kernels.plugin_kernels.": KernelBackend.PLUGIN,
+    }
     for spec in K.registry.all_specs():
-        module, _ = spec.target.split(":", 1)
-        if not module.startswith("sglang.kernels.ops."):
-            continue
-        path = root.joinpath(*module.split("."))
-        assert path.with_suffix(".py").is_file() or (path / "__init__.py").is_file(), (
-            spec
+        expected = next(
+            (b for p, b in directory_backends.items() if spec.target.startswith(p)),
+            None,
         )
+        if expected is not None or spec.backend in directory_backends.values():
+            assert spec.backend is expected, spec
+
+
+def test_tlx_kernels_register_the_tlx_backend():
+    """TLX kernels need facebookexperimental/triton or uTLX, so they must not take an op's ``TRITON`` slot."""
+    for spec in K.registry.all_specs():
+        is_tlx = "tlx" in re.split(r"[.:_]", spec.target)
+        assert (spec.backend is KernelBackend.TLX) == is_tlx, spec
+
+
+def _module_file(module: str) -> Path | None:
+    kernels = Path(K.__file__).resolve().parent
+    package, *_ = module.split(".")
+    # sgl_kernel resolves to the in-tree AOT package so the check needs no GPU build.
+    root = kernels / "aot/python" if package == "sgl_kernel" else kernels.parents[1]
+    path = root.joinpath(*module.split("."))
+    for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _module_level_names(module: str) -> dict[str, ast.AST]:
+    """Names a module binds at top level, including under if/try and via `import *`."""
+    names = {}
+    pending = list(ast.parse(_module_file(module).read_text()).body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names[node.name] = node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        names[name.id] = node
+        elif isinstance(node, ast.ImportFrom) and node.names[0].name == "*":
+            names.update(_module_level_names(node.module))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names[(alias.asname or alias.name).split(".")[0]] = node
+        elif isinstance(node, (ast.If, ast.Try)):
+            pending += node.body + node.orelse
+            if isinstance(node, ast.Try):
+                pending += node.finalbody
+                pending += [stmt for handler in node.handlers for stmt in handler.body]
+    return names
+
+
+def test_inventory_targets_resolve():
+    """A lazy target whose module or attribute is gone otherwise breaks only on first call."""
+    for spec in K.registry.all_specs():
+        module, attr = spec.target.split(":", 1)
+        owner, *members = attr.split(".")
+        assert _module_file(module) is not None, spec
+        if _module_file(f"{module}.{owner}") is not None:
+            continue
+        names = _module_level_names(module)
+        assert owner in names, spec
+        if members and isinstance(names[owner], ast.ClassDef):
+            methods = {
+                node.name
+                for node in names[owner].body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            assert members[0] in methods, spec
 
 
 def test_reclassified_public_entry_points_are_inventoried():
@@ -248,28 +250,44 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dsa.kpool_topk_transform",
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",
+        "attention.dsv4.cute_sparse_mla_h16",
+        "attention.helion.kda_replayssm",
+        "attention.helion.kda_verify",
+        "attention.minimax_sparse.common.index",
+        "attention.minimax_sparse.decode.indexer_cp",
+        "attention.minimax_sparse.decode.topk_sparse",
+        "attention.minimax_sparse.prefill.gluon_prefill",
+        "attention.minimax_sparse.prefill.topk_sparse",
         "embeddings.qwen4_ngram",
         "elementwise.qwen4_gate",
         "elementwise.row_scale",
         "elementwise.hc_combine_decode",
         "mamba.qwen4_short_conv",
         "mamba.lfm_short_conv",
+        "mamba.kda_prefill_track",
         "gemm.dsv4_wo_a",
         "gemm.inkling_rel_proj",
         "gemm.hopper_bf16_gemv",
         "gemm.sm120_fp8_gemv",
         "gemm.fp8_blockwise_gemm",
         "gemm.gptq_marlin",
-        "layernorm.rmsnorm_hf",
         "layernorm.rmsnorm_fanout",
         "layernorm.grouped_gemma_rmsnorm",
         "moe.dsv4",
+        "activation.silu_and_mul_clamp",
+        "activation.kimi_k3_situ_and_mul",
+        "quantization.sail_mxfp4",
         "moe.gemma4_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
-        "mm.process.image",
+        "kv_canary.plan.api",
+        "kv_canary.write",
+        "kv_canary.verify",
+        "kv_canary.scatter_req_token_ids",
+        "mm.process.resize",
         "speculative.row_argmax",
+        "sampling.topk",
     )
     for module in modules:
         tree = ast.parse(
@@ -287,38 +305,17 @@ def test_reclassified_public_entry_points_are_inventoried():
 
 
 @pytest.mark.parametrize(
-    "op, sm, expected",
+    "sm, expected",
     [
-        ("gemm.hopper_bf16_gemv", (9, 0), True),
-        ("gemm.hopper_bf16_gemv", (10, 0), False),
-        ("elementwise.hc_combine_apply_norm", (8, 9), False),
-        ("elementwise.hc_combine_apply_norm", (9, 0), True),
-        ("communication.moe_finalize_shared_gate_all_reduce", (8, 9), False),
-        ("communication.moe_finalize_shared_gate_all_reduce", (10, 3), True),
-        ("gemm.fp8_blockwise_scaled_mm", (12, 0), True),
-        ("gemm.fp8_blockwise_scaled_mm", (12, 1), True),
-        ("gemm.fp8_blockwise_scaled_mm", (10, 0), False),
-        ("attention.fused_rope_wo_a_bf16", (9, 0), False),
-        ("attention.fused_rope_wo_a_bf16", (10, 0), True),
-        ("attention.fused_rope_wo_a_bf16", (10, 3), True),
-        ("attention.fused_rope_wo_a_bf16", (12, 0), False),
-        ("attention.deep_select_topk", (8, 0), False),
-        ("attention.deep_select_topk", (9, 0), True),
-        ("attention.deep_select_topk", (10, 0), True),
-        ("attention.deep_select_topk", (10, 1), False),
-        ("attention.deep_select_topk", (10, 3), True),
-        ("attention.deep_select_topk", (12, 0), False),
-        ("gemm.convrot_int8_fused_linear", (8, 9), False),
-        ("gemm.convrot_int8_fused_linear", (9, 0), True),
-        ("gemm.convrot_int8_fused_linear", (10, 0), True),
-        ("gemm.convrot_int8_fused_linear", (10, 3), False),
-        ("gemm.convrot_int8_fused_linear", (12, 0), True),
-        ("gemm.convrot_int8_fused_linear", (12, 1), True),
-        ("gemm.convrot_int8_fused_linear", (12, 2), False),
+        ((9, 0), False),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((10, 7), True),
+        ((12, 0), False),
     ],
 )
-def test_registered_architecture_boundaries(op, sm, expected):
-    spec = K.registry.get_backend(op, KernelBackend.JIT)
+def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
+    spec = K.registry.get_backend("gemm.dsv3_fused_a_gemm_fp8", KernelBackend.JIT)
     platform = PlatformInfo(
         device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
     )
