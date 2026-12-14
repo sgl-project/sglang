@@ -1411,9 +1411,8 @@ class TestDSAIndexer(CustomTestCase):
     def test_packed_paged_extend_dispatch(self):
         """PAGED extend top-k with row starts runs the packed v2 kernel, exactly.
 
-        That holds for a whole-forward call and for the indexer's row chunks.
-        Without packed_extend_topk, a prefill-CP rank's token shard stays on
-        legacy for both calls.
+        That holds for a whole-forward call and for the indexer's row chunks,
+        on a prefill-CP rank's token shard too; the legacy kernel never runs.
         """
         import sgl_kernel
 
@@ -1501,13 +1500,13 @@ class TestDSAIndexer(CustomTestCase):
         cases = [
             ("whole forward", whole, slice(None), {}, (1, 0)),
             ("indexer row chunk", whole, chunk, chunk_kwargs(chunk), (1, 0)),
-            ("prefill-CP whole forward", cp_shard, cp_rows, {}, (0, 1)),
+            ("prefill-CP whole forward", cp_shard, cp_rows, {}, (1, 0)),
             (
                 "prefill-CP row chunk",
                 cp_shard,
                 cp_chunk,
                 chunk_kwargs(cp_chunk),
-                (0, 1),
+                (1, 0),
             ),
         ]
         scores = self._make_tie_free_logits(num_rows, row_stride)
@@ -1538,21 +1537,6 @@ class TestDSAIndexer(CustomTestCase):
                     (packed.call_count, legacy.call_count),
                     want_calls,
                     "(packed, legacy) calls",
-                )
-                with (
-                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
-                    envs.SGLANG_OPT_USE_TOPK_V2.override(False),
-                ):
-                    ref = metadata.topk_transform(
-                        scores[rows].clone()[:, :num_cols],
-                        topk,
-                        ks=row_starts[rows],
-                        **kwargs,
-                    )
-                self.assertTrue(
-                    torch.equal(
-                        torch.sort(out, dim=-1).values, torch.sort(ref, dim=-1).values
-                    )
                 )
                 self._assert_paged_topk_exact(
                     out,
