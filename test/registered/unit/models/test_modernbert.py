@@ -785,6 +785,45 @@ class TestModernBertAttentionDP(CustomTestCase):
             self.assertIn("ModernBERT", message)
             self.assertIn("--attn-dp-size", message)
 
+    def test_attn_cp_above_one_is_refused_at_startup(self):
+        """--attn-cp-size 2 narrows the width the pool sizes by, not the model's."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            refused = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=4, attn_cp_size=2
+            )
+            with self.assertRaises(ValueError) as raised:
+                refused.resolve_once()
+            message = str(raised.exception)
+            self.assertIn("--attn-cp-size", message)
+            self.assertNotIn("--attn-dp-size", message)
+
+    def test_dcp_above_one_is_refused_at_startup(self):
+        """--dcp-size 2 shards the pool over the replicated KV groups only."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            refused = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=4, dcp_size=2
+            )
+            with self.assertRaises(ValueError) as raised:
+                refused.resolve_once()
+            message = str(raised.exception)
+            self.assertIn("--dcp-size", message)
+            self.assertNotIn("--attn-dp-size", message)
+
+    def test_dwdp_is_named_as_the_cause_of_attention_dp(self):
+        """--dwdp-size sets attention DP itself, so its advice must name it."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            refused = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=2, dwdp_size=2
+            )
+            with self.assertRaises(ValueError) as raised:
+                refused.resolve_once()
+            message = str(raised.exception)
+            self.assertIn("--dwdp-size", message)
+            self.assertNotIn("--attn-dp-size", message)
+
     def test_attn_dp_one_keeps_the_pool_and_the_model_in_step(self):
         """At attention DP 1 the pool's head count is the model's per-rank heads."""
         with tempfile.TemporaryDirectory() as model_path:
