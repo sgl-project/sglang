@@ -830,13 +830,23 @@ class LogitsProcessor(nn.Module):
 
     @property
     def logits_gatherer_pending(self) -> bool:
-        return self._logits_gatherer.prebuild_pending
+        return (
+            self._logits_gatherer.prebuild_pending
+            or self._dp_row_gatherer.prebuild_pending
+        )
 
-    def prebuild_logits_gatherer(self, *, shard_width: int, dtype: torch.dtype) -> bool:
-        """Build the TP logits all-gather state; True when built.
-        ``dtype`` is the lm_head output dtype unless _compute_lm_head forces one."""
-        return self._logits_gatherer.prebuild(
+    def prebuild_logits_gatherer(
+        self, *, shard_width: int, hidden_size: int, dtype: torch.dtype
+    ) -> bool:
+        """Build the TP logits all-gather and the DP hidden-row gather state; True when
+        either was built. ``dtype`` is the lm_head output dtype unless _compute_lm_head
+        forces one; the gathered hidden rows are in it too."""
+        built = self._logits_gatherer.prebuild(
             hidden_size=shard_width, dtype=self._logits_dtype(dtype)
+        )
+        return (
+            self._dp_row_gatherer.prebuild(hidden_size=hidden_size, dtype=dtype)
+            or built
         )
 
     def prebuild_lm_head_vp_gather(
@@ -2475,7 +2485,10 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
     if not processors or not heads:
         return 0
     shard_width = max(head.num_embeddings_per_partition for head in heads)
+    hidden_size = max(head.embedding_dim for head in heads)
     return sum(
-        processor.prebuild_logits_gatherer(shard_width=shard_width, dtype=dtype)
+        processor.prebuild_logits_gatherer(
+            shard_width=shard_width, hidden_size=hidden_size, dtype=dtype
+        )
         for processor in processors
     )
