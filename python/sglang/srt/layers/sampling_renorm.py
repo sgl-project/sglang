@@ -75,6 +75,8 @@ def _top_p_renorm_prob(
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
+    if deterministic and probs.device.type == "mlu":
+        return _platform.top_p_renorm_prob(probs, top_p, deterministic=True)
     # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
     # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
@@ -92,6 +94,8 @@ def _top_k_renorm_prob(
         return _flashinfer_sampling.top_k_renorm_probs(
             probs, top_k, is_deterministic=True
         )
+    if deterministic and probs.device.type == "mlu":
+        return _platform.top_k_renorm_prob(probs, top_k, deterministic=True)
     return _platform.top_k_renorm_prob(probs, top_k)
 
 
