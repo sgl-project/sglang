@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.arg_groups.hicache_hook import parse_hicache_size_by_headroom
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
@@ -130,7 +130,9 @@ def _size_hicache_by_headroom() -> None:
         return
     requested = memory.hicache_size
     entries = parse_hicache_size_by_headroom(spec)
-    headroom_gib = host_memory_headroom_bytes() / 1024**3
+    # Like the explicit-size budget, fall back to host memory when cgroup
+    # discovery fails.
+    headroom_gib = available_host_memory_bytes(allow_cgroup_fallback=True) / 1024**3
     size = _hicache_size_for_headroom(
         headroom_gib=headroom_gib, entries=entries, default_size=requested
     )

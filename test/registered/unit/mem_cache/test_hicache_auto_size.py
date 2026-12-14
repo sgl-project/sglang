@@ -10,6 +10,7 @@ import torch
 from sglang.srt.arg_groups.hicache_hook import parse_hicache_size_by_headroom
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
+from sglang.srt.mem_cache import host_memory
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -301,7 +302,16 @@ class TestHiCacheSizeByHeadroom(CustomTestCase):
         )
 
     def test_malformed_spec_fails_naming_the_flag(self):
-        for spec in ("760", "760:x", "-1:170", "760:0", "", "760:185,"):
+        for spec in (
+            "760",
+            "760:x",
+            "-1:170",
+            "760:0",
+            "",
+            "760:185,",
+            "nan:170",
+            "inf:170",
+        ):
             with self.subTest(spec=spec):
                 with self.assertRaisesRegex(ValueError, "--hicache-size-by-headroom"):
                     parse_hicache_size_by_headroom(spec)
@@ -337,7 +347,7 @@ class TestHiCacheSizeByHeadroom(CustomTestCase):
             patch.object(sizing, "get_parallel"),
             patch.object(base, "ranks_per_host", return_value=4),
             patch.object(base, "available_host_memory_bytes", return_value=1 << 40),
-            patch.object(sizing, "host_memory_headroom_bytes", probe),
+            patch.object(sizing, "available_host_memory_bytes", probe),
             sizing.auto_size_hicache(params, None, enabled=True),
         ):
             if peer_size is not None:
@@ -369,6 +379,31 @@ class TestHiCacheSizeByHeadroom(CustomTestCase):
         )
         self.assertEqual(size, 170)
         probe.assert_not_called()
+
+    def test_cgroup_discovery_error_falls_back_to_host_memory(self):
+        """A cgroup that cannot be read (e.g. above the namespace root) falls
+        back to host available memory, as the explicit-size budget does,
+        instead of failing startup."""
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_size=170,
+                hicache_size_by_headroom="760:185,735:180",
+            ),
+            patch.object(torch.distributed, "is_initialized", return_value=False),
+            patch.object(
+                host_memory,
+                "_cgroup_memory_headroom",
+                side_effect=RuntimeError("cgroup is outside the namespace root"),
+            ),
+            patch.object(
+                host_memory.psutil,
+                "virtual_memory",
+                return_value=SimpleNamespace(available=int(812.5 * 1024**3)),
+            ),
+        ):
+            sizing._size_hicache_by_headroom()
+            self.assertEqual(get_memory().hicache_size, 185)
 
     def test_spec_requires_an_explicit_size(self):
         with self.assertRaisesRegex(ValueError, "explicit --hicache-size"):

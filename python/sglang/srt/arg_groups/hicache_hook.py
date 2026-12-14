@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
@@ -194,7 +195,13 @@ def parse_hicache_size_by_headroom(spec: str) -> tuple[tuple[float, int], ...]:
             entry = (float(threshold), int(size))
         except ValueError:
             entry = None
-        if not sep or entry is None or entry[0] < 0 or entry[1] <= 0:
+        if (
+            not sep
+            or entry is None
+            or not math.isfinite(entry[0])
+            or entry[0] < 0
+            or entry[1] <= 0
+        ):
             raise ValueError(
                 f"--hicache-size-by-headroom: bad entry {item!r} in {spec!r}; "
                 "expected comma-separated <headroom GiB>:<size GB> pairs, "
