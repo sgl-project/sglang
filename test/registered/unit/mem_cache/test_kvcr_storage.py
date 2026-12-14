@@ -1103,6 +1103,31 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual(self.backend._wait(12), {"two": True})
         self.assertEqual(self.backend._wait(11), {"one": True})
 
+    def test_wait_raises_after_close_race_instead_of_using_closed_runner(self):
+        """Bug regression: close() sets _closed and tears down the runner
+        between the two locked sections of close(); _wait's condition.wait()
+        releases self._lock, so a backup/prefetch thread can wake up after the
+        runner was closed. On wakeup _wait must check _closed and raise rather
+        than call poll_completed on the closed runner (use-after-close)."""
+        # handle 99 is never completed, so _wait would loop. Simulate the
+        # wakeup-after-close state directly: _closed set, handle still pending.
+        self.backend._closed = True
+        self.transport.completed = {}
+        poll_calls = 0
+        original_poll = self.transport.poll_completed
+
+        def counting_poll():
+            nonlocal poll_calls
+            poll_calls += 1
+            return original_poll()
+
+        self.transport.poll_completed = counting_poll
+        with self.assertRaisesRegex(RuntimeError, "KVCR storage backend is closed"):
+            self.backend._wait(99)
+        # The loop head checks _closed before _drain_completed, so the closed
+        # runner's poll_completed is never reached.
+        self.assertEqual(poll_calls, 0)
+
     def test_peer_hint_validates_hashes_and_retention(self):
         """A high-bit u64 is a hash and a bool is not; false/null carry no
         retention mark, and any other no_retain skips the fetch."""
