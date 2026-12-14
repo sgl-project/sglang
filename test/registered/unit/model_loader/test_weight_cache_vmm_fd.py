@@ -6,7 +6,7 @@ are left to the GPU tests. Everything around them runs here, with host memory
 standing in for the VMM allocations:
 
   - the packing plan: slots, alignment, allocation sizes, aliasing
-  - the daemon's export path (WeightCacheDaemon._export_state ->
+  - the daemon's export path (_IpcTransport.publish ->
     VmmFdTransportBackend.prepare_export): values, ties, and freeing every
     original as its allocation is filled
   - the packing plan's sizes and the free device memory, logged before
@@ -39,7 +39,7 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import ipc_loader, transport
+from sglang.srt.weight_cache import ipc_loader, snapshot_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.transport import (
@@ -184,6 +184,19 @@ def _make_daemon(model, backend) -> WeightCacheDaemon:
     return daemon
 
 
+def _publish(daemon, *, preserve_aiter_shuffle=False):
+    """Exercise the daemon's export and VMM release order without a checkpoint."""
+    publisher = ipc_loader._IpcTransport(backend=daemon.transport_backend)
+    exported = publisher.export_model(
+        daemon.model, preserve_aiter_shuffle=preserve_aiter_shuffle
+    )
+    daemon._release_model_for_packing()
+    meta = snapshot_loader.SnapshotLoader._build_storages_meta(exported)
+    source = publisher.publish(storages=exported.storages, storages_meta=meta)
+    daemon.state_entries = publisher.entries
+    return source
+
+
 def _slot_key(entry):
     return entry["alloc_index"], entry["offset"], entry["storage_nbytes"]
 
@@ -296,6 +309,8 @@ class TestVmmExportAndImport(CustomTestCase):
         model_ref = weakref.ref(model)
         # Model/loader callbacks can create cycles that refcounting cannot free.
         model.python_cycle = [model]
+        model.proj.small_m_w8a16 = False
+        model.head.small_m_w8a16 = True
         names = list(model.state_dict()) + ["cache"]
         tensors = dict(model.named_parameters(remove_duplicate=False))
         tensors.update(model.named_buffers(remove_duplicate=False))
@@ -318,7 +333,9 @@ class TestVmmExportAndImport(CustomTestCase):
             )
             daemon = _make_daemon(model, backend)
             del model
-            daemon._export_state()
+            source = _publish(daemon)
+        self.assertEqual(source["non_persistent"], ["cache"])
+        self.assertEqual(source["small_m_w8a16"], {"proj": False, "head": True})
         self.assertIsNone(model_ref())
         self.assertIsNone(daemon.model)
         entries = daemon.state_entries
@@ -435,7 +452,8 @@ class TestVmmExportAndImport(CustomTestCase):
                 ipc_loader, "_initialize_model", return_value=model_on("meta")
             ),
         ):
-            daemon._export_state(preserve_aiter_shuffle=True)
+            source = _publish(daemon, preserve_aiter_shuffle=True)
+            self.assertEqual(source["shuffled"], ["w13_weight"])
             model = loader._load_zero_copy_mode(
                 SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
             )
@@ -466,7 +484,7 @@ class TestVmmExportAndImport(CustomTestCase):
         )
         del model, cached_layer
         with mock.patch.object(factory, "_ROPE_DICT", cache), _host_vmm():
-            daemon._export_state()
+            _publish(daemon)
         self.assertFalse(cache)
         self.assertIsNone(owner_ref())
         self.assertTrue(original.expired())
@@ -507,7 +525,7 @@ class TestVmmExportAndImport(CustomTestCase):
             ),
             _host_vmm(),
         ):
-            daemon._export_state()
+            _publish(daemon)
         self.assertEqual(
             [name for name, ref in originals.items() if not ref.expired()], []
         )
@@ -527,7 +545,7 @@ class TestVmmExportAndImport(CustomTestCase):
         )
         with _host_vmm():
             daemon = _make_daemon(model, backend)
-            daemon._export_state()
+            _publish(daemon)
         entry = daemon.state_entries["weight"]
         pointer = (
             backend._reservation.base
@@ -817,7 +835,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         self.daemon = _make_daemon(model, backend)
         del model
         with _host_vmm():
-            self.daemon._export_state()
+            _publish(self.daemon)
         self.addCleanup(backend.close)
         self.driver = _FdExportDriver()
         for patcher in (
