@@ -152,9 +152,9 @@ FAILED_SESSION_RECOVERIES = Counter(
 
 _UINT64_MASK = (1 << 64) - 1
 
-# Only MC_TRANSFER_TIMEOUT (30 s) reveals a dead decode. A send running past
-# FACTOR x its worker's mean healthy send time (and MIN_S) keeps its session to
-# that worker; a false positive only holds new sends to it until the send ends.
+# Only MC_TRANSFER_TIMEOUT (30 s) reveals a dead decode. A send past MIN_S and
+# FACTOR x its chunk's KV index count x its worker's mean healthy time per index
+# keeps its session to that worker until it ends.
 _STALLED_SEND_FACTOR = 4
 _STALLED_SEND_MIN_S = 0.05
 # Wait of a worker whose queue holds only chunks deferred by a stalled send.
@@ -3252,8 +3252,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # First chunk re-queued since one was sent or dropped: meeting it again
         # means every queued chunk is deferred.
         first_deferred = None
-        # Running mean of this worker's healthy send times; 0 before the first.
-        send_s = 0.0
+        # This worker's mean healthy send time per KV index; 0 before the first.
+        index_s = 0.0
 
         def stalled(sessions):
             # Caller holds session_lock.
@@ -3399,11 +3399,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     ),
                                 )
                                 break
+                            send_n = len(kv_chunk.prefill_kv_indices)
                             self.sends_in_flight[worker_index] = (
                                 req.mooncake_session_id,
                                 start_ts
                                 + max(
-                                    _STALLED_SEND_MIN_S, _STALLED_SEND_FACTOR * send_s
+                                    _STALLED_SEND_MIN_S,
+                                    _STALLED_SEND_FACTOR * index_s * send_n,
                                 ),
                             )
                             send_start = start_ts
@@ -3470,6 +3472,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or skip_kv
                         ):
                             ret = 0
+                            # Aux / state only: not a per-index sample.
+                            send_n = 0
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3785,12 +3789,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         session, deadline = self.sends_in_flight.pop(worker_index)
                         if now > deadline:
                             self.stalled_send_done.notify_all()
-                        if session not in self.failed_sessions and not staging_deferred:
-                            clipped = min(now, deadline) - send_start
-                            if send_s:
-                                send_s += 0.1 * (clipped - send_s)
+                        if (
+                            send_n
+                            and session not in self.failed_sessions
+                            and not staging_deferred
+                        ):
+                            clipped = (min(now, deadline) - send_start) / send_n
+                            if index_s:
+                                index_s += 0.1 * (clipped - index_s)
                             else:
-                                send_s = now - send_start
+                                index_s = (now - send_start) / send_n
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:

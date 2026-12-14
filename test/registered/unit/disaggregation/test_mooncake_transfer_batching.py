@@ -1131,8 +1131,11 @@ class TestMooncakeStalledSession(CustomTestCase):
         )
         return manager
 
-    def _room(self, manager, room, session, chunks=1):
-        """Register a room bound for session; return its chunks, last one with aux."""
+    def _room(self, manager, room, session, chunks=1, sizes=None):
+        """Register a room bound for session; return its chunks (one KV index
+        each, or sizes[i] indices), the last one with aux."""
+        sizes = sizes or [1] * chunks
+        starts = np.cumsum([0, *sizes]).tolist()
         manager.request_status[room] = KVPoll.WaitingForInput
         manager.decode_kv_args_table[session] = self.registration
         manager.transfer_infos[room] = {
@@ -1142,21 +1145,22 @@ class TestMooncakeStalledSession(CustomTestCase):
                 dst_port=80,
                 mooncake_session_id=session,
                 dst_device_kv_indices=None,
-                dst_kv_indices=list(range(chunks)),
+                dst_kv_indices=list(range(starts[-1])),
                 room=room,
                 required_dst_info_num=1,
             )
         }
+        last = len(sizes) - 1
         return [
             TransferKVChunk(
                 room,
-                [room * 100 + i],
-                slice(i, i + 1),
-                i == chunks - 1,
-                0 if i == chunks - 1 else None,
+                [room * 100 + i] * size,
+                slice(starts[i], starts[i] + size),
+                i == last,
+                0 if i == last else None,
                 None,
             )
-            for i in range(chunks)
+            for i, size in enumerate(sizes)
         ]
 
     def _start(self, manager, index, chunks):
@@ -1317,6 +1321,45 @@ class TestMooncakeStalledSession(CustomTestCase):
                 self._wait(lambda: manager.request_status[10] == KVPoll.Success)
             )
         self.assertEqual(self.peak["slow"], 2)
+
+    def test_deadline_scales_with_the_chunk_size(self):
+        """A healthy send of a chunk 8x larger than the worker's earlier ones
+        is not taken for a stall."""
+        release = Event()
+
+        def send(index):
+            if index == 1002:
+                return int(not release.wait(10))
+            time.sleep(0.06)
+            return 0
+
+        manager = self._harness({"slow": send})
+        # 60 ms per 4-index chunk gives the 32-index chunk a ~1.9 s deadline,
+        # where a per-send mean would give 240 ms.
+        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_MIN_S", 0.02):
+            self._start(manager, 0, self._room(manager, 10, "slow", sizes=[4, 4, 32]))
+            self.assertTrue(self._wait(lambda: ("slow", 1002) in self.sends))
+            time.sleep(0.3)
+            self._start(manager, 1, self._room(manager, 11, "slow"))
+            self.assertTrue(self._wait(lambda: ("slow", 1100) in self.sends, 1))
+            release.set()
+            self.assertTrue(
+                self._wait(lambda: manager.request_status[10] == KVPoll.Success)
+            )
+        self.assertEqual(self.peak["slow"], 2)
+
+    def test_aux_only_chunk_is_not_sampled(self):
+        """An empty last chunk sends aux / state only: no per-index sample."""
+        manager = self._harness({"live": lambda index: 0})
+        self._start(
+            manager,
+            0,
+            self._room(manager, 10, "live", sizes=[1, 0])
+            + self._room(manager, 11, "live"),
+        )
+        status = manager.request_status
+        self.assertTrue(self._wait(lambda: status[10] == status[11] == KVPoll.Success))
+        self.assertIn(("aux", 10), self.sends)
 
     def test_failed_send_does_not_defer_a_recovered_session(self):
         behaviours = {"decode": lambda index: time.sleep(2 * self.STALL) or -1}
