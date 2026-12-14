@@ -47,6 +47,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fp8_rowwise,
     can_use_fused_inplace_qknorm_rope,
+    can_use_fused_packed_swiglu_fp8_rowwise,
     fp8_rowwise,
     fused_inplace_qknorm_rope,
     fused_packed_silu_mul_bitexact,
@@ -79,6 +80,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
@@ -331,21 +333,10 @@ class Flux3Fp8RowwiseLinear(nn.Module):
     def forward_swiglu(self, packed: torch.Tensor):
         """Fuse packed BF16 SwiGLU with this layer's activation quantization."""
         if not (
-            packed.is_cuda
-            and torch.version.hip is None
-            and packed.dtype == torch.bfloat16
-            and packed.ndim == 3
+            self.weight.dtype == torch.float8_e4m3fn
             and packed.shape[-1] == 2 * self.in_features
-            and 0 < self.in_features <= 16384
-            and packed.stride(-1) == 1
-            and packed.stride(1) >= packed.shape[-1]
-            and (
-                packed.shape[0] <= 1
-                or packed.stride(0) == packed.shape[1] * packed.stride(1)
-            )
-            and self.weight.dtype == torch.float8_e4m3fn
-            and torch.cuda.get_device_capability(packed.device) >= (8, 9)
             and not torch.compiler.is_compiling()
+            and can_use_fused_packed_swiglu_fp8_rowwise(packed)
         ):
             return self(_swiglu(packed))
         activation, activation_scale = fused_packed_swiglu_fp8_rowwise(
@@ -381,7 +372,10 @@ class Flux3LastLayer(nn.Module):
             vec = vec[:, None, :]
         x = self.norm_final(x)
         projection = self.adaLN_modulation[1]
-        if isinstance(projection, Flux3Fp8RowwiseLinear):
+        # An active unmerged LoRA adds its delta in the wrapper's forward.
+        if isinstance(projection, Flux3Fp8RowwiseLinear) or (
+            isinstance(projection, BaseLayerWithLoRA) and projection.lora_active
+        ):
             shift, scale = self.adaLN_modulation(vec).chunk(2, dim=-1)
             return self.linear(x * (scale + 1) + shift)
         # BF16: two half projections avoid materializing the (L, 2 * hidden) product.
@@ -507,6 +501,7 @@ class Flux3Block(nn.Module):
         self.pre_norm = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.attn = USPAttention(
             num_heads=self.local_heads,
+            global_num_heads=num_heads,
             head_size=self.head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,

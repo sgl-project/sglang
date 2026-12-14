@@ -13,6 +13,7 @@ from transformers.utils import logging
 
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
+from .generation_graph import generation_graph
 from .modeling_fm_modules import (
     ConvDecoder,
     FlowMatchingHead,
@@ -507,7 +508,14 @@ class NEOChatModel(PreTrainedModel):
         w_image = idx % token_w
         return torch.stack([t_image, h_image, w_image], dim=0)
 
-    def _t2i_prefix_forward(self, input_ids, indexes, attention_mask):
+    def _t2i_prefix_forward(self, input_ids, indexes, attention_mask, *, graph):
+        if (
+            graph is not None
+            and getattr(self, "_layer_offload_phase_callback", None) is None
+            and graph[0].supports_prefix
+        ):
+            runner, warmup = graph
+            return runner.prefill(input_ids, indexes, attention_mask, warmup)
         out = self.language_model.model(
             input_ids=input_ids,
             indexes=indexes,
@@ -713,6 +721,7 @@ class NEOChatModel(PreTrainedModel):
                 "batched SenseNova-U1 generation does not support think_mode"
             )
         self._notify_layer_offload_phase("prefix")
+        prefix_graph = generation_graph.get() if batch_size == 1 else None
         merge_size = int(1 / self.downsample_ratio)
 
         self.config.t_eps = t_eps
@@ -812,7 +821,10 @@ class NEOChatModel(PreTrainedModel):
             del outputs_condition
         else:
             past_key_values_condition, prefix_hidden_states = self._t2i_prefix_forward(
-                input_ids_condition, indexes_condition, attention_mask_condition_prefix
+                input_ids_condition,
+                indexes_condition,
+                attention_mask_condition_prefix,
+                graph=prefix_graph,
             )
             device = prefix_hidden_states.device
             dtype = prefix_hidden_states.dtype
@@ -823,6 +835,7 @@ class NEOChatModel(PreTrainedModel):
                 input_ids_uncondition,
                 indexes_uncondition,
                 attention_mask_uncondition_prefix,
+                graph=prefix_graph,
             )
 
         del input_ids_condition, indexes_condition, attention_mask_condition_prefix
@@ -930,6 +943,10 @@ class NEOChatModel(PreTrainedModel):
                     "noise_scale_embedder"
                 ](noise_level)
 
+        # the CFG window for every step, read to the host once
+        cfg_window = (
+            (timesteps >= cfg_interval[0]) & (timesteps <= cfg_interval[1])
+        ).tolist()
         for step_i in range(num_steps):
             t = timesteps[step_i]
             t_next = timesteps[step_i + 1]
@@ -970,7 +987,7 @@ class NEOChatModel(PreTrainedModel):
                 image_size=image_size,
             )
 
-            if t >= cfg_interval[0] and t <= cfg_interval[1] and cfg_scale > 1:
+            if cfg_window[step_i] and cfg_scale > 1:
                 v_pred_uncondition = self._t2i_predict_v(
                     image_embeds,
                     indexes_image_uncondition,

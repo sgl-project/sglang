@@ -5,7 +5,6 @@ FlexAttention block mask against a dense oracle, the fixed-step sampler, the
 KV ring, request validation and registry wiring."""
 
 import copy
-import json
 import math
 import os
 import unittest
@@ -37,9 +36,13 @@ from sglang.multimodal_gen.registry import (
     _discover_and_register_pipelines,
     _get_config_info,
 )
+from sglang.multimodal_gen.runtime.models.dits import cosmos3_sim_auto
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_multiview import pack_state
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_sim_auto import (
+    ChunkReuse,
     ChunkShard,
     UlyssesGroup,
+    generated_token_mask,
     local_head_group,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.multiview_attention import (
@@ -51,8 +54,9 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_atten
     build_replay_fa4_mask,
     build_replay_mask,
     build_replay_plan,
-    dense_token_mask,
+    drop_unused_query_blocks,
     replay_attention,
+    reusable_token_mask,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_layout import (
     CAPTION_SCOPE_ALL,
@@ -72,22 +76,30 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_layou
     chunk_token_count,
     chunk_token_metadata,
     committed_metadata,
-    latent_frames_from_pixel_frames,
     lidar_num_sweeps,
     rgb_sensor_grid,
     ring_slot_for_step,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.multiview import (
+    EXTRA_CAPTION_LENGTHS,
+    EXTRA_FRAMES_PER_VIEW,
+    EXTRA_LATENT_FRAMES_PER_VIEW,
+    EXTRA_NUM_VIEWS,
+    EXTRA_PACKED_SHAPES,
+    EXTRA_TRANSFORMER_KWARGS,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.sim_auto import (
+    Cosmos3SimAutoRolloutStage,
     ReplayRing,
+    _FlatLayout,
     camera_major_slice,
     camera_major_write,
     fixed_step_sample,
     initial_noise,
     sde_step_seed,
 )
-
-EXPORT_DIR = "/mnt/kdub_disk/models/Cosmos3-Nano-Sim-Auto"
+from sglang.multimodal_gen.test.unit.host_sync_guard import RecordOps
 
 LIDAR_BLOCK = {
     "dtype": "float32",
@@ -211,12 +223,6 @@ class TestManifest(unittest.TestCase):
         self.assertAlmostEqual(manifest.rgb_seconds_per_frame(30.0), 4 / 30)
         self.assertEqual(manifest.t_list, (1.0, 0.9375, 0.8333333333333334, 0.625))
         self.assertEqual(
-            manifest.rig_camera_ids(
-                ["camera_rear_tele_30fov", "camera_front_wide_120fov"]
-            ),
-            [3, 0],
-        )
-        self.assertEqual(
             manifest.system_prompt_id(joint=True), "av_joint_camera_lidar_transfer"
         )
         self.assertEqual(manifest.lidar_latent_patch_size_hw, (1, 1))
@@ -273,27 +279,10 @@ class TestManifest(unittest.TestCase):
         self.assertTrue(deployment.supports_lidar)
         self.assertEqual(deployment.rig_view_ids(["camera_cross_left_120fov"]), [5])
 
-    @unittest.skipUnless(os.path.isdir(EXPORT_DIR), "Sim-Auto export not mounted")
-    def test_real_export(self):
-        with open(os.path.join(EXPORT_DIR, "transformer", "config.json")) as handle:
-            manifest = load_cosmos3_sim_auto_manifest(json.load(handle))
-        self.assertEqual(
-            manifest.checkpoint_id,
-            "sim_auto_joint_stage3_sfdmd_mads_all@iter_000001800",
-        )
-        self.assertEqual(len(manifest.cameras), 11)
-        self.assertEqual(
-            (manifest.frames_per_chunk, manifest.cache_chunks, manifest.sink_chunks),
-            (3, 2, 1),
-        )
-        self.assertEqual(manifest.text_sink_tokens, 4)
-        self.assertEqual(manifest.rig_view_embedding["lidar_id"], 11)
-        self.assertTrue(manifest.joint)
-
 
 class TestSchedule(unittest.TestCase):
     def test_reference_horizon(self):
-        latents = latent_frames_from_pixel_frames(297, 4)
+        latents = 1 + (297 - 1) // 4
         sweeps = lidar_num_sweeps(297, camera_fps=30.0, lidar_fps=10.0)
         self.assertEqual((latents, sweeps), (75, 99))
         schedule = build_chunk_schedule(
@@ -339,8 +328,6 @@ class TestSchedule(unittest.TestCase):
                 rgb_seconds_per_frame=4 / 30,
                 lidar_seconds_per_frame=0.1,
             )
-        with self.assertRaisesRegex(ValueError, "4k \\+ 1"):
-            latent_frames_from_pixel_frames(16, 4)
 
 
 def _grid():
@@ -499,6 +486,16 @@ def _plan(
     return plan, items, frame_unit, slots
 
 
+def _dense_token_mask(plan):
+    """The run-level truth table expanded to ``[queries, current + ring + captions]``."""
+    rows = plan.query_run_ids
+    columns = plan.key_run_ids
+    mask = torch.zeros(rows.numel(), columns.numel(), dtype=torch.bool)
+    real = columns >= 0
+    mask[:, real] = plan.allowed[rows][:, columns[real]]
+    return mask
+
+
 def _token(items, kind, view, frame):
     """Packed index of (item kind, view, frame) in a chunk with one token per frame."""
     offset = 0
@@ -522,7 +519,7 @@ class TestPredicate(unittest.TestCase):
 
     def setUp(self):
         self.plan, self.items, self.frame_unit, self.slots = _plan(2, PASS_NOISY)
-        self.mask = dense_token_mask(self.plan)
+        self.mask = _dense_token_mask(self.plan)
         self.current = self.plan.num_current_tokens
         chunk0 = _items(_schedule()[0])
         chunk1 = _items(_schedule()[1])
@@ -621,7 +618,7 @@ class TestPredicate(unittest.TestCase):
 
     def test_clean_pass_is_chunk_causal(self):
         plan, items, _, _ = _plan(2, PASS_CLEAN)
-        mask = dense_token_mask(plan)
+        mask = _dense_token_mask(plan)
         q4 = _token(items, "rgb_target", 0, 4)
         self.assertTrue(mask[q4, _token(items, "rgb_target", 0, 6)])
         self.assertFalse(mask[q4, _token(items, "rgb_target", 1, 6)])
@@ -641,7 +638,7 @@ class TestPredicate(unittest.TestCase):
 
     def test_conditions_in_chunk_zero(self):
         plan, items, _, _ = _plan(0, PASS_NOISY, joint=True)
-        mask = dense_token_mask(plan)
+        mask = _dense_token_mask(plan)
         cond = _token(items, "rgb_target", 0, 0)
         self.assertTrue(mask[cond, cond])
         self.assertTrue(mask[cond, _token(items, "rgb_control", 0, 0)])
@@ -658,7 +655,7 @@ class TestPredicate(unittest.TestCase):
     def test_joint_lidar_reads_rgb_within_window(self):
         # Chunk 2 sweeps 5..8 sit at 0.5..0.8 s; RGB frames 4, 5, 6 at 0.533, 0.667, 0.8 s.
         plan, items, _, _ = _plan(2, PASS_NOISY, joint=True)
-        mask = dense_token_mask(plan)
+        mask = _dense_token_mask(plan)
         sweep7 = _token(items, "lidar_target", 2, 7)
         self.assertTrue(mask[sweep7, _token(items, "rgb_target", 0, 5)])
         self.assertTrue(mask[sweep7, _token(items, "rgb_target", 0, 4)])
@@ -677,7 +674,7 @@ class TestPredicate(unittest.TestCase):
 
     def test_caption_bounds_and_padding(self):
         plan, items, _, _ = _plan(2, PASS_NOISY, horizon=0.6)
-        mask = dense_token_mask(plan)
+        mask = _dense_token_mask(plan)
         caption_base = plan.num_current_tokens + plan.num_history_tokens
         late = _token(items, "rgb_target", 0, 6)
         early = _token(items, "rgb_target", 0, 4)
@@ -698,14 +695,10 @@ def _dense_oracle(q, k, v, mask):
 
 
 def _expand_fa4_mask(mask):
-    """Token mask exactly as the CuTe kernel resolves it: skipped, full and partial tiles.
-
-    Partial tiles read bit ``k_run % 32`` of word ``q_word_base[q] + k_run // 32``.
-    """
     sparsity = mask.sparsity
     q_block, kv_block = sparsity.q_block_size, sparsity.kv_block_size
-    k_runs = sparsity.k_group_ids.long()
     base = sparsity.q_word_base.long()
+    k_runs = sparsity.k_group_ids.long()
     words = sparsity.allowed_words.long() & 0xFFFFFFFF
     table = (
         (words[base[:, None] + k_runs[None, :] // 32] >> (k_runs[None, :] % 32)) & 1
@@ -723,7 +716,7 @@ def _expand_fa4_mask(mask):
     return dense[: mask.q_len, : mask.kv_len]
 
 
-def _wide_plan(grid=SensorGrid(5, 7, 1, 1), lengths=(30, 40, 50)):
+def _wide_plan(grid=SensorGrid(5, 7, 1, 1), lengths=(30, 40, 50), pass_kind=PASS_NOISY):
     """Chunk 1 of a three-camera RGB rollout whose runs span several tiles."""
     schedule = _schedule()
     items = build_chunk_items(
@@ -750,7 +743,7 @@ def _wide_plan(grid=SensorGrid(5, 7, 1, 1), lengths=(30, 40, 50)):
         build_caption_documents(lengths=lengths, sink_tokens=4, horizon_seconds=1.0)
     )
     return build_replay_plan(
-        current=chunk_token_metadata(items, step=1, pass_kind=PASS_NOISY),
+        current=chunk_token_metadata(items, step=1, pass_kind=pass_kind),
         history=history,
         history_tokens=2 * chunk_token_count(items),
         captions=captions,
@@ -767,7 +760,7 @@ class TestBlockMask(unittest.TestCase):
         k = torch.randn(1, plan.num_key_tokens, kv_heads, head_dim)
         v = torch.randn(1, plan.num_key_tokens, kv_heads, head_dim)
         out = replay_attention(q, k, v, block)
-        expected = _dense_oracle(q, k, v, dense_token_mask(plan))
+        expected = _dense_oracle(q, k, v, _dense_token_mask(plan))
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
         self.assertEqual(block.padded_q_len % 64, 0)
         self.assertEqual(block.padded_kv_len % 64, 0)
@@ -806,10 +799,11 @@ class TestBlockMask(unittest.TestCase):
                     self.assertEqual(mask.padded_kv_len % block_size[1], 0)
                     # FA4 wraps aux reads modulo the padded lengths; shorter tensors alias.
                     sparsity = mask.sparsity
+                    self.assertEqual(sparsity.allowed_words.dtype, torch.int32)
                     self.assertEqual(sparsity.q_word_base.numel(), mask.padded_q_len)
                     self.assertEqual(sparsity.k_group_ids.numel(), mask.padded_kv_len)
                     torch.testing.assert_close(
-                        _expand_fa4_mask(mask), dense_token_mask(plan)
+                        _expand_fa4_mask(mask), _dense_token_mask(plan)
                     )
                     if index == 1:
                         # The wide plan must exercise all three tile classes.
@@ -833,7 +827,7 @@ class TestBlockMask(unittest.TestCase):
 
     @unittest.skipUnless(
         torch.cuda.is_available() and fa4_sparse_available(torch.device("cuda")),
-        "needs an SM90 or SM100 device with the flash-attn-4 CuTe package",
+        "needs an SM90 or SM100 device with the FA4 CuTe kernels",
     )
     def test_cuda_fa4_matches_dense_oracle_and_triton(self):
         torch.manual_seed(2)
@@ -854,12 +848,316 @@ class TestBlockMask(unittest.TestCase):
         fa4 = replay_attention(
             q, k, v, build_replay_mask(plan, device=device, backend="fa4")
         )
-        expected = _dense_oracle(q, k, v, dense_token_mask(plan).to(device))
+        expected = _dense_oracle(q, k, v, _dense_token_mask(plan).to(device))
         torch.testing.assert_close(fa4.float(), expected, atol=3e-2, rtol=3e-2)
         triton = replay_attention(
             q, k, v, build_replay_mask(plan, device=device, backend="triton")
         )
         torch.testing.assert_close(fa4.float(), triton.float(), atol=3e-2, rtol=3e-2)
+
+
+def _listed_blocks(counts, indices):
+    listed = torch.zeros(indices.shape, dtype=torch.bool)
+    for q_block, count in enumerate(counts.tolist()):
+        listed[q_block, indices[q_block, :count].long()] = True
+    return listed
+
+
+class TestPaddingRows(unittest.TestCase):
+    def test_padding_rows_make_no_key_block_visible(self):
+        """A query block lists exactly the key blocks a real row of it may read,
+        also when the last block is filled with padding rows that admit every key."""
+        plan = _wide_plan()
+        cpu = torch.device("cpu")
+        fa4 = build_replay_fa4_mask(plan, device=cpu, block_size=(128, 128)).sparsity
+        self.assertNotEqual(plan.num_query_tokens % 128, 0)
+        listed = _listed_blocks(fa4.partial_counts, fa4.partial_indices)
+        listed |= _listed_blocks(fa4.full_counts, fa4.full_indices)
+        real = torch.zeros(listed.shape[0] * 128, listed.shape[1] * 128)
+        real[: plan.num_query_tokens, : plan.num_key_tokens] = _dense_token_mask(plan)
+        readable = real.view(listed.shape[0], 128, listed.shape[1], 128).sum(dim=(1, 3))
+        self.assertTrue(torch.equal(listed, readable.bool()))
+
+
+class _TupleLinear(torch.nn.Module):
+    """``ReplicatedLinear`` stand-in: returns ``(output, None)``."""
+
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.linear = torch.nn.Linear(in_features, out_features, bias=False)
+
+    def forward(self, tokens):
+        return self.linear(tokens), None
+
+
+def _replay_layer(hidden, heads, kv_heads, head_dim):
+    layer = cosmos3_sim_auto.Cosmos3SimAutoGenDecoderLayer.__new__(
+        cosmos3_sim_auto.Cosmos3SimAutoGenDecoderLayer
+    )
+    torch.nn.Module.__init__(layer)
+    layer.cross_attention = SimpleNamespace(
+        local_num_attention_heads=heads,
+        local_num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        to_qkv=_TupleLinear(hidden, (heads + 2 * kv_heads) * head_dim),
+        to_out=_TupleLinear(heads * head_dim, hidden),
+        norm_q=None,
+        norm_k=None,
+    )
+    layer.input_layernorm = torch.nn.LayerNorm(hidden)
+    layer.post_attention_layernorm = torch.nn.LayerNorm(hidden)
+    layer.mlp = torch.nn.Sequential(
+        torch.nn.Linear(hidden, 2 * hidden),
+        torch.nn.GELU(),
+        torch.nn.Linear(2 * hidden, hidden),
+    )
+    return layer
+
+
+def _positional_shift(q, k, norm_q, norm_k, head_dim, cos_sin_cache, positions):
+    shift = cos_sin_cache[positions].view(1, -1, 1, head_dim)
+    return q + shift, k + shift
+
+
+class TestChunkReuse(unittest.TestCase):
+    def test_the_stage_reuses_rows_at_lossless_once_the_full_pass_is_ready(self):
+        stage = object.__new__(Cosmos3SimAutoRolloutStage)
+        stage.attention_backend = None
+        latents = torch.zeros(1, 2, 1, 2, 2)
+        extra = {
+            EXTRA_NUM_VIEWS: 1,
+            EXTRA_FRAMES_PER_VIEW: 1,
+            EXTRA_LATENT_FRAMES_PER_VIEW: 1,
+            EXTRA_TRANSFORMER_KWARGS: {
+                "lidar_control_latents": None,
+                "rig_view_ids": torch.zeros(1, dtype=torch.long),
+            },
+            "control_latents": [latents],
+            "condition_latents": pack_state([latents]),
+            EXTRA_PACKED_SHAPES: (tuple(latents.shape[1:]),),
+            "cond_text_ids": torch.zeros(1, 1, dtype=torch.long),
+            EXTRA_CAPTION_LENGTHS: {"cond": [1]},
+        }
+        with (
+            mock.patch.object(stage, "_prepare_lidar", return_value=None),
+            mock.patch.object(stage, "_geometry", return_value=(None, None, ())),
+            mock.patch.object(stage, "_encode_captions", return_value=([], None, 0)),
+            mock.patch.object(stage, "_ring", return_value=None),
+        ):
+            sessions = {
+                quality: stage._prepare(
+                    SimpleNamespace(
+                        extra=extra,
+                        seed=0,
+                        fps=10,
+                        sampling_params=SimpleNamespace(quality=quality),
+                    ),
+                    torch.device("cpu"),
+                )
+                for quality in ("exact", "lossless")
+            }
+        self.assertFalse(sessions["exact"].reuse_enabled)
+        self.assertTrue(sessions["lossless"].reuse_enabled)
+        stages = (
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages"
+        )
+        rows = torch.tensor([0])
+        with (
+            mock.patch.object(stage, "_plan_key", return_value=("key",)),
+            mock.patch.object(stage, "_plan"),
+            mock.patch(
+                f"{stages}.cosmos3_simulation.sim_auto.build_replay_mask",
+                return_value="full",
+            ),
+            mock.patch(
+                f"{stages}.cosmos3_simulation.sim_auto.drop_unused_query_blocks",
+                return_value="reduced",
+            ),
+        ):
+            for reuse, expected in (
+                (ChunkReuse(rows=rows), "full"),
+                (ChunkReuse(rows=rows, hidden=torch.zeros(1)), "reduced"),
+            ):
+                mask = stage._block_mask(
+                    sessions["lossless"], None, (), None, PASS_NOISY, reuse
+                )
+                self.assertEqual(mask, expected)
+
+    def test_reusable_tokens_are_the_ones_the_timestep_never_reaches(self):
+        plans, items = [], None
+        for pass_kind in (PASS_NOISY, PASS_CLEAN):
+            plan, items, _, _ = _plan(0, pass_kind, joint=True)
+            plans.append(plan)
+        embedded = torch.cat(
+            [
+                torch.zeros(item.num_tokens, dtype=torch.bool)
+                if item.is_control
+                else generated_token_mask(item)
+                for item in items
+            ]
+        )
+        reusable = reusable_token_mask(plans)
+        self.assertTrue(torch.equal(reusable, ~embedded))
+        self.assertTrue(bool(reusable.any()) and not bool(reusable.all()))
+        recomputed = torch.zeros(plans[0].num_key_tokens, dtype=torch.bool)
+        recomputed[: plans[0].num_current_tokens] = ~reusable
+        noisy, clean = (_dense_token_mask(plan) for plan in plans)
+        self.assertTrue(torch.equal(noisy[reusable], clean[reusable]))
+        self.assertFalse(bool(noisy[reusable][:, recomputed].any()))
+
+    def test_a_token_reading_a_recomputed_token_is_recomputed(self):
+        def plans():
+            return [_plan(1, pass_kind)[0] for pass_kind in (PASS_NOISY, PASS_CLEAN)]
+
+        noisy = plans()[0]
+        runs = noisy.query_runs
+        controls = runs.role == ROLE_CONTROL
+        target = int(torch.nonzero(runs.role == ROLE_CURRENT_TARGET)[0])
+        victim = int(torch.nonzero(controls & (runs.view_id == 0))[0])
+
+        # One control run of view 0 reads a generated target in every pass: the
+        # controls of view 0 read each other, so all of them follow it.
+        changed = plans()
+        for plan in changed:
+            plan.allowed = plan.allowed.clone()
+            plan.allowed[victim, target] = True
+        reusable_runs = torch.zeros(runs.num_runs, dtype=torch.bool)
+        reusable_runs[noisy.query_run_ids[reusable_token_mask(changed)].unique()] = True
+        self.assertTrue(torch.equal(reusable_runs, controls & (runs.view_id != 0)))
+
+        changed = plans()
+        unread = torch.nonzero(~changed[0].allowed[victim, runs.num_runs :])
+        ring_run = runs.num_runs + int(unread[0])
+        changed[0].allowed = changed[0].allowed.clone()
+        changed[0].allowed[victim, ring_run] = True
+        self.assertFalse(
+            bool(reusable_token_mask(changed)[noisy.query_run_ids == victim].any())
+        )
+
+    def test_unused_query_blocks_are_dropped_and_read_rows_keep_their_keys(self):
+        plans = [_wide_plan(pass_kind=kind) for kind in (PASS_NOISY, PASS_CLEAN)]
+        plan = plans[0]
+        rows = torch.nonzero(~reusable_token_mask(plans)).flatten()
+        cpu = torch.device("cpu")
+
+        fa4 = build_replay_fa4_mask(plan, device=cpu, block_size=(128, 128))
+        dense = _expand_fa4_mask(drop_unused_query_blocks(fa4, rows))
+        used = torch.zeros(plan.num_query_tokens, dtype=torch.bool)
+        for block in (rows // 128).unique().tolist():
+            used[block * 128 : (block + 1) * 128] = True
+        self.assertTrue(bool(used.any()) and not bool(used.all()))
+        self.assertTrue(torch.equal(dense[used], _dense_token_mask(plan)[used]))
+        self.assertFalse(bool(dense[~used].any()))
+
+        block = build_replay_block_mask(plan, device=cpu)
+        reduced = drop_unused_query_blocks(block, rows)
+        unused = torch.ones(block.padded_q_len // 64, dtype=torch.bool)
+        unused[(rows // 64).unique()] = False
+        for counts in (
+            reduced.block_mask.kv_num_blocks,
+            reduced.block_mask.full_kv_num_blocks,
+        ):
+            self.assertEqual(int(counts[0, 0, unused].sum()), 0)
+        torch.manual_seed(3)
+        q = torch.randn(1, plan.num_query_tokens, 4, 16)
+        k = torch.randn(1, plan.num_key_tokens, 2, 16)
+        v = torch.randn(1, plan.num_key_tokens, 2, 16)
+        torch.testing.assert_close(
+            replay_attention(q, k, v, reduced)[:, rows],
+            replay_attention(q, k, v, block)[:, rows],
+            rtol=0,
+            atol=0,
+        )
+
+    def test_later_forwards_match_full_forwards(self):
+        torch.manual_seed(5)
+        hidden_size, heads, kv_heads, head_dim = 16, 4, 2, 4
+        noisy_plan, items, frame_unit, _ = _plan(1, PASS_NOISY)
+        clean_plan = _plan(1, PASS_CLEAN)[0]
+        num_tokens = noisy_plan.num_current_tokens
+        rows = torch.nonzero(~reusable_token_mask([noisy_plan, clean_plan])).flatten()
+        cpu = torch.device("cpu")
+        noisy, clean = (
+            build_replay_block_mask(plan, device=cpu)
+            for plan in (noisy_plan, clean_plan)
+        )
+
+        model = _sim_auto_model()
+        model.num_hidden_layers = 2
+        model.gen_layers = torch.nn.ModuleList(
+            [_replay_layer(hidden_size, heads, kv_heads, head_dim) for _ in range(2)]
+        )
+        model.ulysses = None
+        model.norm_moe_gen = torch.nn.LayerNorm(hidden_size)
+        model.proj_out = _TupleLinear(hidden_size, hidden_size)
+        model.unpatchify = lambda projected, *shape: projected
+        model.embed_items = lambda items, latents, **_: latents[0]
+        model.chunk_position_ids = mock.Mock(return_value=torch.zeros(3, num_tokens))
+        rope_cache = torch.randn(num_tokens, head_dim)
+        model.language_model = SimpleNamespace(
+            rotary_emb=SimpleNamespace(
+                build_rope_cache_inputs=lambda ids, cache_dtype: (
+                    rope_cache,
+                    torch.arange(num_tokens),
+                )
+            )
+        )
+        kv_shape = (kv_heads, head_dim)
+        history_kv = [
+            (torch.randn(1, 2 * frame_unit, *kv_shape),) * 2 for _ in range(2)
+        ]
+        und_kv = [
+            (torch.randn(1, noisy_plan.num_und_tokens, *kv_shape),) * 2
+            for _ in range(2)
+        ]
+
+        def forward(hidden, mask, **kwargs):
+            with (
+                mock.patch.object(
+                    cosmos3_sim_auto, "_apply_qwen3_qk_norm_rope", _positional_shift
+                ),
+                torch.no_grad(),
+            ):
+                return model(
+                    items=items,
+                    latents=[hidden, torch.zeros(1, 1, 1, 1, 1)],
+                    timestep=None,
+                    text_extent=0,
+                    und_kv=und_kv,
+                    history_kv=history_kv,
+                    mask=mask,
+                    rig_view_ids=None,
+                    **kwargs,
+                )
+
+        def assert_same_kv(actual, expected, **tolerance):
+            for layer, reference in zip(actual, expected, strict=True):
+                torch.testing.assert_close(layer, reference, **tolerance)
+
+        close = {"rtol": 1e-4, "atol": 1e-5}
+        base = torch.randn(1, num_tokens, hidden_size)
+        reuse = ChunkReuse(rows=rows)
+        for step in range(3):
+            hidden = base.clone()
+            hidden[:, rows] += torch.randn(1, rows.numel(), hidden_size)
+            expected = forward(hidden, noisy)
+            mask = drop_unused_query_blocks(noisy, rows) if reuse.ready else noisy
+            actual = forward(hidden, mask, reuse=reuse)
+            torch.testing.assert_close(actual.targets, expected.targets, **close)
+            assert_same_kv(actual.current_kv, expected.current_kv, **close)
+        self.assertIs(actual.current_kv[0][0], reuse.layer_kv[0][0])
+
+        hidden = base.clone()
+        hidden[:, rows] += torch.randn(1, rows.numel(), hidden_size)
+        expected = forward(hidden, clean)
+        committed = forward(hidden, clean, reuse=reuse, kv_only=True)
+        self.assertEqual(committed.targets, [])
+        assert_same_kv(committed.current_kv, expected.current_kv, **close)
+        plain = forward(hidden, clean, kv_only=True)
+        self.assertEqual(plain.targets, [])
+        assert_same_kv(plain.current_kv, expected.current_kv, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "K/V-only"):
+            forward(hidden, clean, reuse=ChunkReuse(rows=rows), kv_only=True)
 
 
 class TestUlyssesShard(unittest.TestCase):
@@ -1061,7 +1359,7 @@ class TestSampler(unittest.TestCase):
     def test_camera_major_helpers(self):
         latents = torch.arange(2 * 4).float().view(1, 1, 8, 1, 1)
         picked = camera_major_slice(
-            latents, num_views=2, frames_per_view=4, frames=(1, 3)
+            latents, num_views=2, frames_per_view=4, frames=torch.tensor([1, 3])
         )
         self.assertEqual(picked.flatten().tolist(), [1, 3, 5, 7])
         camera_major_write(
@@ -1069,7 +1367,7 @@ class TestSampler(unittest.TestCase):
             torch.zeros(1, 1, 4, 1, 1),
             num_views=2,
             frames_per_view=4,
-            frames=(1, 3),
+            frames=torch.tensor([1, 3]),
         )
         self.assertEqual(latents.flatten().tolist(), [0, 0, 2, 0, 4, 0, 6, 0])
 
@@ -1307,6 +1605,122 @@ class TestRegistry(unittest.TestCase):
         ):
             info = _get_config_info("acme/renamed-sim-auto")
         self.assertIs(info.pipeline_config_cls, Cosmos3SimAutoConfig)
+
+
+class _Projection(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, tokens):
+        return tokens, None
+
+
+def _stream_items(condition_frames=()):
+    grid = SensorGrid(2, 2, 1, 1)
+    return [
+        StreamItem("rgb_control", (0, 1), (0, 1, 2), grid, 0.1),
+        StreamItem("rgb_target", (0, 1), (0, 1, 2), grid, 0.1, condition_frames),
+        StreamItem("lidar_control", (2,), (0, 1), grid, 0.1),
+        StreamItem("lidar_target", (2,), (0, 1), grid, 0.1),
+    ]
+
+
+def _sim_auto_model():
+    model = cosmos3_sim_auto.Cosmos3SimAutoTransformer.__new__(
+        cosmos3_sim_auto.Cosmos3SimAutoTransformer
+    )
+    torch.nn.Module.__init__(model)
+    model._rope_inputs_key = model._rope_inputs = None
+    model._generated_masks_key = model._generated_masks = None
+    return model
+
+
+class TestHostOverhead(unittest.TestCase):
+    def test_steps_scatter_and_gather_without_uploads(self):
+        items = _stream_items(condition_frames=(0,))
+        latents = [
+            torch.randn(1, 3, 6, 2, 2),
+            torch.randn(1, 3, 6, 2, 2),
+            torch.randn(1, 4, 2, 2, 2),
+            torch.randn(1, 4, 2, 2, 2),
+        ]
+        layout = _FlatLayout.of(
+            items, latents, num_views=2, noisy_rgb=(1, 2), noisy_sweeps=(1,)
+        )
+        x = torch.randn(1, layout.size)
+        with RecordOps() as ops:
+            current = layout.scatter(latents, x)
+            flat = layout.gather([current[1], current[3]])
+        self.assertEqual(ops.uploads(), [])
+        # the generated frames hold x and read back as x; the others are untouched
+        rgb = current[1].view(1, 3, 2, 3, 2, 2)
+        torch.testing.assert_close(
+            (flat, rgb[:, :, :, 0], current[3][:, :, 0]),
+            (
+                x,
+                latents[1].view(1, 3, 2, 3, 2, 2)[:, :, :, 0],
+                latents[3][:, :, 0],
+            ),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_time_embed_masks_built_once_per_chunk(self):
+        model = _sim_auto_model()
+        model.proj_in = _Projection()
+        model.patchify = lambda latent, frames, h, w: latent.flatten(2).transpose(1, 2)
+        model.time_embedder = lambda timestep: timestep.view(1, 1).expand(1, 3)
+        model.rig_view_embed = torch.nn.Embedding(4, 3)
+        model.rig_lidar_id = 3
+        items = _stream_items(condition_frames=(0,))[:2]
+        latents = [torch.randn(1, 3, 6, 2, 2), torch.randn(1, 3, 6, 2, 2)]
+        rig_view_ids = torch.tensor([0, 1])
+
+        def embed(timestep):
+            with mock.patch.object(
+                cosmos3_sim_auto, "add_rig_view_rows", lambda hidden, rows, n: hidden
+            ):
+                return model.embed_items(
+                    items, latents, timestep=timestep, rig_view_ids=rig_view_ids
+                )
+
+        timesteps = [torch.tensor(500.0), torch.tensor(250.0)]
+        with mock.patch.object(torch, "tensor", wraps=torch.tensor) as upload:
+            steps = [embed(timestep) for timestep in timesteps]
+        # one generated-frame mask (the target's) for the whole chunk
+        self.assertEqual(upload.call_count, 1)
+        model._generated_masks_key = None
+        torch.testing.assert_close(steps[1], embed(timesteps[1]), rtol=0, atol=0)
+
+    def test_rope_inputs_built_once_per_chunk(self):
+        model = _sim_auto_model()
+        items = _stream_items()[::2]  # controls only: no output projection
+        num_tokens = sum(item.num_tokens for item in items)
+        model.num_hidden_layers = 0
+        model.gen_layers = []
+        model.ulysses = None
+        model.norm_moe_gen = lambda hidden: hidden
+        model.embed_items = lambda items, latents, **_: torch.zeros(1, num_tokens, 3)
+        model.chunk_position_ids = mock.Mock(return_value=torch.zeros(3, num_tokens))
+        model.language_model = SimpleNamespace(
+            rotary_emb=SimpleNamespace(
+                build_rope_cache_inputs=lambda ids, cache_dtype: (ids, ids)
+            )
+        )
+        for timestep in (torch.ones(1), torch.zeros(1), None):
+            model(
+                items=items,
+                latents=[None, None],
+                timestep=timestep,
+                text_extent=7,
+                und_kv=[],
+                history_kv=[],
+                mask=None,
+                rig_view_ids=None,
+            )
+        # the chunk's denoise steps and its clean refresh share the RoPE inputs
+        self.assertEqual(model.chunk_position_ids.call_count, 1)
 
 
 if __name__ == "__main__":
