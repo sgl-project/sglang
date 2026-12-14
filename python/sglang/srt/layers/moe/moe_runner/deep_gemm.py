@@ -21,6 +21,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.moe.moe_runner.deep_gemm_mxfp8_ll import (
+    is_pr823_mxfp8_scale,
+    repack_pr823_mxfp8_scale,
+)
 from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
@@ -967,6 +971,16 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         scale_block_size = quant_info.block_shape[1] if quant_info.block_shape else 128
         if quant_info.w2_block_shape is not None:
             scale_block_size = quant_info.w2_block_shape[1]
+
+        if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and is_pr823_mxfp8_scale(
+            hidden_states_scale
+        ):
+            # In-kernel MXFP8 dispatch (DeepEP PR #823) hands over swizzled
+            # uint8 UE8M0 bytes; DeepGEMM wants the same packs as int32,
+            # MN-major. Repack before scale_recipes reads the packed width.
+            hidden_states_scale = repack_pr823_mxfp8_scale(
+                hidden_states_scale, num_tokens=hidden_states.shape[1]
+            )
 
         recipe_a, recipe_b = quant_info.scale_recipes(
             activation_block_size=runner_input.activation_scale_block_size,
