@@ -152,6 +152,28 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
                 attention_registry.ATTENTION_BACKENDS.pop(name, None)
                 attention_registry.FULL_PREFILL_CUDA_GRAPH_BACKENDS.discard(name)
 
+    def test_reregistering_without_flags_drops_them(self):
+        """Registering a name again without the flags replaces the old factory's
+        declarations, so FULL falls back for the new one."""
+        from sglang.srt.layers.attention import attention_registry
+
+        name = "external_reregistered"
+        try:
+            attention_registry.register_attention_backend(
+                name, page_major_kv_layout=True, full_prefill_cuda_graph=True
+            )(object)
+            attention_registry.register_attention_backend(name)(object)
+            self.assertNotIn(name, attention_registry.FULL_PREFILL_CUDA_GRAPH_BACKENDS)
+            self.assertNotIn(name, attention_registry.PAGE_MAJOR_KV_LAYOUT_BACKENDS)
+            cg = _run_handler(
+                prefill_backend=Backend.FULL, attention_backends=(name, "triton")
+            )
+            self.assertEqual(cg.prefill.backend, Backend.DISABLED)
+        finally:
+            attention_registry.ATTENTION_BACKENDS.pop(name, None)
+            attention_registry.FULL_PREFILL_CUDA_GRAPH_BACKENDS.discard(name)
+            attention_registry.PAGE_MAJOR_KV_LAYOUT_BACKENDS.discard(name)
+
 
 if __name__ == "__main__":
     unittest.main()
