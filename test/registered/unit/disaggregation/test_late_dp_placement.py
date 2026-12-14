@@ -377,8 +377,15 @@ class TestDecodeReadinessHandBack(CustomTestCase):
 
 class TestHandOff(CustomTestCase):
     def test_hand_off_owes_no_output_here_and_holds_no_kv(self):
-        retirer = RequestRetirer.__new__(RequestRetirer)
-        retirer.penalty_status_pool = MagicMock()
+        retirer = RequestRetirer(
+            tree_cache=MagicMock(),
+            beam_coordinator=MagicMock(),
+            hisparse_coordinator=None,
+            uocr_runtime=None,
+            sampling_params_pool=MagicMock(),
+            send_abort_output=MagicMock(),
+            stream_output=MagicMock(),
+        )
         req = SimpleNamespace(
             rid="r",
             exit_via=None,
@@ -392,6 +399,7 @@ class TestHandOff(CustomTestCase):
             retirer.hand_off(req)
             self.assertEqual((req.exit_via, req.send_via), ("hand_off", "hand_off"))
             leave.assert_called_once_with(req)
+            retirer.sampling_params_pool.release.assert_called_once_with(req)
             req.kv.holds_kv, req.exit_via, req.send_via = True, None, None
             with self.assertRaises(AssertionError):
                 retirer.hand_off(req)
