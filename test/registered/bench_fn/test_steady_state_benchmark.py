@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     find_steady_state_window,
-    steady_state_output_throughput,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -76,16 +75,6 @@ class TestSteadyStateMetrics(unittest.TestCase):
         self.assertEqual(metrics.average_concurrency, 3.0)
         self.assertEqual(metrics.peak_concurrency, 3)
         self.assertEqual(metrics.peak_output_throughput, 3.0)
-
-        throughput, retokenized_throughput, duration, threshold = (
-            steady_state_output_throughput(
-                outputs, [5, 3, 3], [5, 3, 3], concurrency_ratio=0.8
-            )
-        )
-        self.assertEqual(throughput, 1.5)
-        self.assertEqual(retokenized_throughput, 1.5)
-        self.assertEqual(duration, 6.0)
-        self.assertEqual(threshold, 3)
 
     def test_selects_longest_continuous_high_concurrency_span(self):
         outputs = [

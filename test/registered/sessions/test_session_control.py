@@ -8,6 +8,7 @@ python3 -m unittest test_session_control.TestSessionControlVision.test_session_c
 import base64
 import io
 import json
+import time
 import unittest
 import uuid
 
@@ -25,7 +26,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=229, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=260, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=87, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -692,25 +693,33 @@ class TestSessionControlMrope(CustomTestCase):
         response.raise_for_status()
         return response.json() if response.content else None
 
-    def test_image_append(self):
+    @staticmethod
+    def _images(size=112):
         images = []
         for color in ("red", "blue"):
             buffer = io.BytesIO()
-            Image.new("RGB", (112, 112), color).save(buffer, format="PNG")
+            Image.new("RGB", (size, size), color).save(buffer, format="PNG")
             images.append(
                 "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
             )
-        prompt = (
-            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
-            "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
-        )
-        sampling = dict(
-            temperature=0,
-            max_new_tokens=8,
-            ignore_eos=True,
-            skip_special_tokens=False,
-            no_stop_trim=True,
-        )
+        return images
+
+    PROMPT = (
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
+    )
+    SAMPLING = dict(
+        temperature=0,
+        max_new_tokens=8,
+        ignore_eos=True,
+        skip_special_tokens=False,
+        no_stop_trim=True,
+    )
+
+    def test_image_append(self):
+        images = self._images()
+        prompt = self.PROMPT
+        sampling = self.SAMPLING
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
                 salt = uuid.uuid4().hex
@@ -772,6 +781,134 @@ class TestSessionControlMrope(CustomTestCase):
                 self.assertEqual(
                     requests.get(self.base_url + "/health", timeout=10).status_code, 200
                 )
+
+    def test_fork_after_an_image_turn(self):
+        """Forks of an image session, from its latest turn, from an earlier one,
+        and with an image of their own, answer as the context sent in full."""
+        images = self._images()
+        suffix = "<|im_end|>\n<|im_start|>user\nAnd its shape?<|im_end|>\n<|im_start|>assistant\n"
+        salt = uuid.uuid4().hex
+        sid = self.post("/open_session", capacity_of_str_len=4096, streaming=True)
+        try:
+            first = self.post(
+                "/generate",
+                text=self.PROMPT,
+                image_data=images[:1],
+                session_params={"id": sid},
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            second = self.post(
+                "/generate",
+                text="<|im_end|>\n" + self.PROMPT,
+                image_data=images[1:],
+                session_params={"id": sid, "rid": first["meta_info"]["id"]},
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            # Each fork drops its turn's whole output, so it continues the prompt.
+            with_image = "<|im_end|>\n" + self.PROMPT
+            for label, turn, context, context_images, text, own_images in (
+                (
+                    "latest turn",
+                    second,
+                    self.PROMPT + first["text"] + "<|im_end|>\n" + self.PROMPT,
+                    images,
+                    suffix,
+                    None,
+                ),
+                ("earlier turn", first, self.PROMPT, images[:1], suffix, None),
+                (
+                    "its own image",
+                    first,
+                    self.PROMPT,
+                    images[:1],
+                    with_image,
+                    images[1:],
+                ),
+            ):
+                fork = self.post(
+                    "/generate",
+                    text=text,
+                    image_data=own_images,
+                    session_params={
+                        "id": sid,
+                        "rid": turn["meta_info"]["id"],
+                        "offset": -len(turn["output_ids"]),
+                    },
+                    cache_salt=salt,
+                    sampling_params=self.SAMPLING,
+                )
+                reference = self.post(
+                    "/generate",
+                    text=context + text,
+                    image_data=context_images + (own_images or []),
+                    cache_salt=uuid.uuid4().hex,
+                    sampling_params=self.SAMPLING,
+                )
+                self.assertEqual(
+                    fork["meta_info"]["prompt_tokens"],
+                    reference["meta_info"]["prompt_tokens"],
+                    label,
+                )
+                self.assertEqual(fork["output_ids"], reference["output_ids"], label)
+        finally:
+            self.post("/close_session", session_id=sid)
+        self.assertEqual(
+            requests.get(self.base_url + "/health", timeout=10).status_code, 200
+        )
+
+    def test_share_history_across_a_new_image(self):
+        """A new image moves a streaming session to another cache namespace; its
+        turns must not publish KV a second tree path would own again. A fork is
+        keyed like its session, so it finds what the session shared."""
+        # Turns span several pages even at a page size of 64.
+        images = self._images(size=448)
+        more = "Describe it in detail. " * 30 + "<|im_end|>\n<|im_start|>assistant\n"
+        salt = uuid.uuid4().hex
+        sid = self.post("/open_session", capacity_of_str_len=4096, streaming=True)
+        try:
+            turns, rid = [], None
+            for text, turn_images in (
+                (self.PROMPT, images[:1]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+                ("<|im_end|>\n" + self.PROMPT, images[1:]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+            ):
+                turn = self.post(
+                    "/generate",
+                    text=text,
+                    image_data=turn_images or None,
+                    session_params={"id": sid, "rid": rid, "share_history": True},
+                    cache_salt=salt,
+                    sampling_params=self.SAMPLING,
+                )
+                turns.append(turn)
+                rid = turn["meta_info"]["id"]
+            # The second turn ran under the first image alone, so it shared.
+            fork = self.post(
+                "/generate",
+                text="<|im_end|>\n<|im_start|>user\n" + more,
+                session_params={
+                    "id": sid,
+                    "rid": turns[1]["meta_info"]["id"],
+                    "offset": -len(turns[1]["output_ids"]),
+                },
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            # Without share_history only the first prompt is in the tree.
+            self.assertGreater(
+                fork["meta_info"]["cached_tokens"],
+                turns[0]["meta_info"]["prompt_tokens"],
+            )
+        finally:
+            self.post("/close_session", session_id=sid)
+        # Strict memory checking runs when the scheduler goes idle.
+        time.sleep(2)
+        self.assertEqual(
+            requests.get(self.base_url + "/health", timeout=10).status_code, 200
+        )
 
 
 if __name__ == "__main__":
