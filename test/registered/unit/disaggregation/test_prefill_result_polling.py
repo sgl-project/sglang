@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -188,7 +189,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.last_batch = None
-        self.result_queue = deque()
+        self.inflight_steps = InflightSteps()
         self.deferred_responses = DeferredResponses(
             output_streamer=None,
             request_retirer=None,
@@ -261,7 +262,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.iteration += 1
         if self.iteration == len(self.arrivals):
             raise _StopLoop
-        self.depths.append(len(self.result_queue))
+        self.depths.append(len(self.inflight_steps))
         for name, iteration in self.ready_at.items():
             event = self.copy_events[name]
             event.ready = event.ready or self.iteration >= iteration
@@ -300,7 +301,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             if isinstance(req, TokenizedGenerateReqInput):
                 self.ready_batches.append(self.batches[int(req.rid)])
             elif isinstance(req, PauseGenerationReqInput):
-                assert len(self.result_queue) <= 1, "Pause bypassed a result wait"
+                assert len(self.inflight_steps) <= 1, "Pause bypassed a result wait"
                 self.pause_generation(req)
             elif isinstance(req, ContinueGenerationReqInput):
                 self.continue_generation(req)
@@ -311,7 +312,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     def _record_scheduler_state_for_paused_engine(self):
         self.actions.append((self.iteration, "pause", None))
-        self.paused_states.append((self.last_batch, tuple(self.result_queue)))
+        self.paused_states.append((self.last_batch, tuple(self.inflight_steps)))
 
     def process_prefill_chunk(self, last_batch, running_batch):
         if last_batch is not None:
@@ -337,7 +338,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
 
     def run_batch(self, batch):
-        assert len(self.result_queue) < 2, "Overwrote a live forward's keep-alive slot"
+        assert len(self.inflight_steps) < 2, (
+            "Overwrote a live forward's keep-alive slot"
+        )
         self.actions.append((self.iteration, "launch", batch.forward_iter))
         batch.add_inflight_step()
         return self.results[batch.forward_iter]
@@ -351,7 +354,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.actions.append((self.iteration, "barrier", None))
 
     def process_batch_result(self, batch, result):
-        assert all(pending is not result for _, pending in self.result_queue)
+        assert all(step.result is not result for step in self.inflight_steps)
         self.result_processes[batch.forward_iter] += 1
         self.actions.append((self.iteration, "process_result", batch.forward_iter))
         Scheduler.process_batch_result(self, batch, result)
@@ -525,7 +528,7 @@ class TestPrefillResultPolling(CustomTestCase):
                         scheduler.result_processes,
                         {name: 1 for name in range(1, shutdown_at + 1)},
                     )
-                    self.assertFalse(scheduler.result_queue)
+                    self.assertFalse(scheduler.inflight_steps)
 
     def test_transfers_are_polled_during_result_waits_only_when_enabled(self):
         for poll_transfers, expected in (
@@ -1287,7 +1290,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, state_types=(), tree_cache=None):
+        def enabled(is_mla=False, is_hybrid_mla=False, state_types=(), tree_cache=None):
             stage = _PPEarlySendScheduler(is_last_rank=False)
             stage.tree_cache = (
                 UnifiedRadixCache.__new__(UnifiedRadixCache)
@@ -1297,6 +1300,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=SimpleNamespace(
                     is_mla_backend=is_mla,
+                    is_hybrid_mla_backend=is_hybrid_mla,
                     kv_args=SimpleNamespace(state_types=list(state_types)),
                 )
             )
@@ -1321,14 +1325,20 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ):
             with self.subTest(cache_type=type(cache).__name__):
                 self.assertFalse(enabled(tree_cache=cache))
-        # Layouts no token-exact check covered keep the result path.
+        # Layouts no token-exact check covered keep the result path: MLA KV, also
+        # beside Mamba state, and of the transferred state all but Mamba's.
         self.assertFalse(enabled(is_mla=True))
-        for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
-            with self.subTest(state_type=state_type):
-                self.assertEqual(
-                    enabled(state_types=[state_type]),
-                    state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
-                )
+        self.assertFalse(enabled(is_hybrid_mla=True, state_types=[StateType.MAMBA]))
+        self.assertEqual(_PP_PD_EARLY_SEND_STATE_TYPES, {StateType.MAMBA})
+        for state_types, expected in (
+            ([StateType.MAMBA], True),
+            ([StateType.SWA], False),
+            ([StateType.DSA], False),
+            ([StateType.MAMBA, StateType.SWA], False),
+            ([StateType.MAMBA, StateType.DSA], False),
+        ):
+            with self.subTest(state_types=state_types):
+                self.assertEqual(enabled(state_types=state_types), expected)
 
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
