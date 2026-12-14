@@ -8,6 +8,7 @@ import zlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
@@ -16,40 +17,41 @@ from sglang.kernels.ops.memory.adler32 import (
     adler32_items_checksum,
     adler32_strided_checksum,
 )
-from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     _ItemTable,
     _pieces,
-    _state_indices,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
+    state_entry_rows,
 )
+from sglang.srt.disaggregation.common.utils import contiguous_runs
 from sglang.srt.disaggregation.decode import (
+    DecodePreallocQueue,
+    DecodeRequest,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
 )
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import MetadataBuffers, kv_layout_signature
+from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
+    TransferBackend,
+    build_dsa_tail_transfer_blocks,
+    kv_layout_signature,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
-from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
-from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -222,29 +224,332 @@ class TestKvChecksumStateIndices(unittest.TestCase):
                 )
                 self.assertEqual(result.tolist(), pages[1:3])
 
-    def test_mamba_checksum_uses_physical_state_slots(self):
-        # Unified memory moves state independently of its stable request ID.
-        # The checksum must read the same physical slot as the PD payload.
-        for slots in ([0, 7, 3], [0, 2, 9]):
-            with self.subTest(slots=slots):
-                ids = SimpleNamespace(ids=lambda idx: torch.tensor(slots)[idx])
-                allocator = SimpleNamespace(
-                    get_kvcache=lambda: SimpleNamespace(
-                        layer_router=SimpleNamespace(wrapped_view=lambda: object())
-                    ),
-                    state_ids=Mock(return_value=ids),
+
+# Rows of each registered state entry, on both peers.
+_E2E_ROWS = 8
+_E2E_PAGES = 40
+_E2E_PAGE = 2
+# DSA tail ring: 4-token compression groups, one speculative slot.
+_E2E_GROUP, _E2E_TAIL = 4, 5
+# (state type, item lens): Mamba conv and temporal state, QSA pending ring row,
+# QSA compressed pages (K and RoPE), a DSA tail ring row (K and score) and a
+# request row.
+_E2E_ENTRIES = [
+    (StateType.MAMBA, [96, 160]),
+    (StateType.QSA_PENDING, [256]),
+    (StateType.QSA_COMPRESSED, [64, 32]),
+    (StateType.DSA_TAIL, [48 * _E2E_TAIL, 16 * _E2E_TAIL]),
+    (StateType.REQUEST_ROW, [8]),
+]
+_E2E_KV_LENS = [128, 128]
+
+
+class _Peer:
+    """One side's device buffers, request row and Mamba slot."""
+
+    def __init__(self, gen, *, req_row, mamba_slot, pages):
+        def buffers(lens, rows):
+            return [
+                torch.randint(
+                    0, 256, (rows * n,), dtype=torch.uint8, generator=gen
+                ).cuda()
+                for n in lens
+            ]
+
+        self.kv = buffers(_E2E_KV_LENS, _E2E_PAGES)
+        self.state = [
+            buffers(lens, _E2E_PAGES if t == StateType.QSA_COMPRESSED else _E2E_ROWS)
+            for t, lens in _E2E_ENTRIES
+        ]
+        self.kv_args = SimpleNamespace(
+            kv_data_ptrs=[t.data_ptr() for t in self.kv],
+            kv_item_lens=_E2E_KV_LENS,
+            state_types=[t for t, _ in _E2E_ENTRIES],
+            state_sub_pools=[None] * len(_E2E_ENTRIES),
+            state_data_ptrs=[[t.data_ptr() for t in entry] for entry in self.state],
+            state_item_lens=[lens for _, lens in _E2E_ENTRIES],
+        )
+        req_to_token = torch.zeros((_E2E_ROWS, 64), dtype=torch.int64)
+        tokens = torch.tensor(pages)[:, None] * _E2E_PAGE + torch.arange(_E2E_PAGE)
+        req_to_token[req_row, : tokens.numel()] = tokens.reshape(-1)
+        mapping = torch.zeros((_E2E_ROWS, 1), dtype=torch.int64)
+        mapping[req_row] = mamba_slot
+        self.kvcache = SimpleNamespace(
+            page_size=_E2E_PAGE,
+            kpool_use_compress=True,
+            index_kpool=_E2E_GROUP,
+            tail_extra_slots=_E2E_TAIL - _E2E_GROUP,
+        )
+        self.allocator = SimpleNamespace(
+            page_size=_E2E_PAGE,
+            state_ids=lambda sub_pool: SimpleNamespace(ids=lambda idx: idx),
+            get_kvcache=lambda: self.kvcache,
+            translate_kv_indices_for_transfer=lambda ids: ids,
+            storage=None,
+        )
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=req_to_token.cuda(),
+            state_sub_pool="mamba",
+            req_index_to_mamba_index_mapping=mapping,
+        )
+        self.req_row = req_row
+        self.computer = KvChecksumComputer.for_kv_args(
+            self.kv_args, torch.device("cuda")
+        )
+
+
+def _publishing_queue(peer, computer, sent):
+    """A decode queue running the real `_publish_destination` over peer's
+    pools; the metadata send records the state payloads it would ship."""
+    queue = object.__new__(DecodePreallocQueue)
+    queue.req_to_token_pool = peer.req_to_token_pool
+    queue.token_to_kv_pool_allocator = peer.allocator
+    queue.token_to_kv_pool = peer.kvcache
+    queue.draft_token_to_kv_pool = None
+    queue.scheduler = SimpleNamespace(
+        enable_hisparse=False, kv_checksum_computer=computer
+    )
+    queue.transfer_queue = SimpleNamespace(enable_staging=False)
+    queue.kv_manager = SimpleNamespace(kv_args=peer.kv_args)
+    queue._send_kv_metadata = lambda decode_req, kv, page_size, states, **kw: (
+        sent.append(states)
+    )
+    return queue
+
+
+def _flat(payload):
+    if isinstance(payload, list):
+        return np.concatenate([np.asarray(part).reshape(-1) for part in payload])
+    return np.asarray(payload).reshape(-1)
+
+
+def _transfer_ranges(state_type, item_len, src, dst):
+    """(source offset, destination offset, bytes) the transfer copies for one
+    buffer of an entry, from the two peers' payloads, as the transfer builds them."""
+    if state_type == StateType.DSA_TAIL:
+        return build_dsa_tail_transfer_blocks([0], [item_len], [0], src, dst)
+    if state_type == StateType.MAMBA:
+        (s,), (d,) = _flat(src), _flat(dst)
+        return [(int(s) * item_len, int(d) * item_len, item_len)]
+    starts_s, starts_d, lengths = contiguous_runs(_flat(src), _flat(dst))
+    return [
+        (int(a) * item_len, int(b) * item_len, int(n) * item_len)
+        for a, b, n in zip(starts_s, starts_d, lengths)
+    ]
+
+
+def _move(src_bufs, dst_bufs, item_lens, state_type, src, dst) -> bytes:
+    """Copy what the transfer copies; return the bytes it moved, buffer by buffer."""
+    moved = []
+    for src_buf, dst_buf, item_len in zip(src_bufs, dst_bufs, item_lens):
+        for s, d, n in _transfer_ranges(state_type, item_len, src, dst):
+            dst_buf[d : d + n] = src_buf[s : s + n]
+            moved.append(src_buf[s : s + n].cpu().numpy().tobytes())
+    return b"".join(moved)
+
+
+class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
+    """BUG REGRESSION. Prefill digests the state payloads its last send ships,
+    decode those its publish ships, so both digest exactly the bytes the
+    transfer copies: a DSA tail's live slots (not its descriptor read as rows),
+    and Mamba and each QSA entry at its own rows, on peers holding them in
+    different rows."""
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        gen = torch.Generator().manual_seed(7)
+        self.prefill = _Peer(gen, req_row=1, mamba_slot=5, pages=list(range(3, 17)))
+        self.decode = _Peer(
+            gen, req_row=6, mamba_slot=2, pages=[30 - p for p in range(14)]
+        )
+
+    def _handoff(self, seq_len, computers=True):
+        """Prefill's last send and decode's publish of one request; returns
+        the prefill scheduler, the decode request and both payload lists."""
+        prefill, decode = self.prefill, self.decode
+        src_req = SimpleNamespace(
+            rid="r",
+            bootstrap_host="10.0.0.1",
+            kv=SimpleNamespace(req_pool_idx=prefill.req_row),
+            origin_input_ids=list(range(seq_len)),
+            extend_end=seq_len,
+            disagg_decode_prefix_len=0,
+        )
+        sched = _FakePrefillScheduler(prefill.computer, peer=prefill)
+        if not computers:
+            sched.kv_checksum_computer = None
+        src_req.start_send_idx = 0
+        src_req.disagg_kv_sender = sched.sender
+        with patch("sglang.srt.disaggregation.prefill.record_network_transfer"):
+            sched._send_kv(src_req, seq_len)
+        src = sched.sender.send.call_args.args[1]
+        dst_req = FakeReq(
+            rid="r",
+            bootstrap_host="10.0.0.1",
+            bootstrap_port=8998,
+            bootstrap_room=1,
+            kv=SimpleNamespace(req_pool_idx=decode.req_row, cache_protected_len=0),
+            origin_input_ids=list(range(seq_len)),
+            output_ids=[],
+            expected_kv_checksum=0,
+            kv_checksum_state_payloads=None,
+        )
+        decode_req = object.__new__(DecodeRequest)
+        decode_req.req = dst_req
+        sent = []
+        _publishing_queue(
+            decode, decode.computer if computers else None, sent
+        )._publish_destination(
+            decode_req,
+            dst_kv_indices=torch.empty(0),
+            prefix_len=0,
+            total_prefix_len=0,
+            fill_len=seq_len,
+        )
+        (dst,) = sent
+        return sched, dst_req, src, dst
+
+    def _transfer(self, seq_len, src, dst) -> bytes:
+        prefill, decode = self.prefill, self.decode
+        src_pages = _flat(sched_pages(prefill, seq_len))
+        dst_pages = _flat(sched_pages(decode, seq_len))
+        moved = _move(prefill.kv, decode.kv, _E2E_KV_LENS, None, src_pages, dst_pages)
+        for i, (state_type, lens) in enumerate(_E2E_ENTRIES):
+            moved += _move(
+                prefill.state[i], decode.state[i], lens, state_type, src[i], dst[i]
+            )
+        return moved
+
+    def _verify(self, dst_req, expected) -> bool:
+        """The real `_verify_kv_checksums`; whether it found a mismatch."""
+        decode = self.decode
+        sched = _FakeScheduler(decode.computer, decode.req_to_token_pool.req_to_token)
+        sched.token_to_kv_pool_allocator = decode.allocator
+        sched._handle_kv_checksum_mismatch = Mock()
+        dst_req.expected_kv_checksum = expected
+        with patch(
+            "sglang.srt.disaggregation.decode.all_reduce_flags",
+            lambda flags, group, op: flags,
+        ):
+            sched._verify_kv_checksums(Mock(reqs=[dst_req]))
+        self.assertIsNone(dst_req.kv_checksum_state_payloads)
+        return sched._handle_kv_checksum_mismatch.called
+
+    def test_both_peers_digest_the_moved_bytes(self):
+        # A wrapping partial tail, a partial tail and a full last group.
+        for seq_len in (27, 25, 28):
+            with self.subTest(seq_len=seq_len):
+                self.setUp()
+                sched, dst_req, src, dst = self._handoff(seq_len)
+                if seq_len == 27:
+                    self.assertEqual(src[3], [1, 4, 1, 0, 2, _E2E_TAIL])
+                moved = self._transfer(seq_len, src, dst)
+                (_, digest, signature), _ = (
+                    sched.disagg_metadata_buffers.set_kv_checksum.call_args
                 )
-                scheduler = SimpleNamespace(
-                    token_to_kv_pool_allocator=allocator,
-                    req_to_token_pool=SimpleNamespace(
-                        state_sub_pool="mamba",
-                        req_index_to_mamba_index_mapping=torch.tensor([0, 1, 2]),
-                    ),
-                )
-                req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1))
-                result = _state_indices(scheduler, req, seq_len=32, start_idx=0)
-                self.assertEqual(result.tolist(), [slots[1]])
-                allocator.state_ids.assert_called_once_with("mamba")
+                self.assertEqual(signature, 0x1234)
+                self.assertEqual(digest, zlib.adler32(moved))
+                self.assertFalse(self._verify(dst_req, digest))
+
+    def test_rows_the_transfer_does_not_move_are_not_digested(self):
+        sched, dst_req, src, dst = self._handoff(27)
+        self._transfer(27, src, dst)
+        digest = sched.disagg_metadata_buffers.set_kv_checksum.call_args.args[1]
+        decode = self.decode
+        slot_bytes = _E2E_ENTRIES[3][1][0] // _E2E_TAIL
+        # Live slots 4, 0 and 1 of the ring row; slots 2 and 3 are stale.
+        stale = (decode.req_row * _E2E_TAIL + 2) * slot_bytes
+        decode.state[3][0][stale : stale + 2 * slot_bytes] += 1
+        # Another request's Mamba slot and pending ring row.
+        decode.state[0][0][0] += 1
+        decode.state[1][0][0] += 1
+        self.assertFalse(self._verify(dst_req, digest))
+
+    def test_a_corrupt_moved_byte_of_any_entry_is_caught(self):
+        # (entry, buffer, byte offset of a moved byte), on the decode side.
+        def targets(decode, dst):
+            row = decode.req_row
+            return {
+                "kv": (decode.kv[1], 17 * _E2E_KV_LENS[1]),
+                "mamba temporal": (decode.state[0][1], 2 * 160 + 159),
+                "qsa pending": (decode.state[1][0], row * 256),
+                "qsa compressed": (decode.state[2][1], int(_flat(dst[2])[5]) * 32),
+                "dsa tail score": (decode.state[3][1], (row * _E2E_TAIL + 1) * 16 + 3),
+                "request row": (decode.state[4][0], row * 8 + 7),
+            }
+
+        for name in targets(self.decode, [None, None, [0] * 6]):
+            with self.subTest(entry=name):
+                self.setUp()
+                sched, dst_req, src, dst = self._handoff(27)
+                self._transfer(27, src, dst)
+                digest = sched.disagg_metadata_buffers.set_kv_checksum.call_args.args[1]
+                buf, offset = targets(self.decode, dst)[name]
+                buf[offset] += 1
+                self.assertTrue(self._verify(dst_req, digest))
+
+    def test_without_the_checksum_the_same_payloads_ship_and_none_is_kept(self):
+        _, on_req, on_src, on_dst = self._handoff(27)
+        self.setUp()
+        sched, off_req, off_src, off_dst = self._handoff(27, computers=False)
+        sched.disagg_metadata_buffers.set_kv_checksum.assert_not_called()
+        self.assertIsNone(off_req.kv_checksum_state_payloads)
+        for on, off in ((on_src, off_src), (on_dst, off_dst)):
+            self.assertEqual(
+                [_flat(p).tolist() for p in on], [_flat(p).tolist() for p in off]
+            )
+
+
+def sched_pages(peer, seq_len):
+    """The KV pages a peer's row holds for the request, as the transfer names them."""
+    scheduler = SimpleNamespace(
+        token_to_kv_pool_allocator=peer.allocator,
+        req_to_token_pool=peer.req_to_token_pool,
+    )
+    req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=peer.req_row))
+    return page_indices_for_request(scheduler, req, seq_len).cpu()
+
+
+class TestStateEntryRows(unittest.TestCase):
+    """Each state type's payload as the rows the digest reads."""
+
+    def test_row_payloads_name_whole_items_in_payload_order(self):
+        cases = {
+            StateType.MAMBA: ([np.array([5])], [5]),
+            StateType.QSA_PENDING: (np.array([3], dtype=np.int32), [3]),
+            StateType.QSA_COMPRESSED: (np.array([9, 2, 4]), [9, 2, 4]),
+            StateType.SWA: (np.array([7, 8]), [7, 8]),
+            StateType.BLOCK_SCALE_SWA: (np.array([7, 8]), [7, 8]),
+            StateType.BLOCK_SCALE: (np.array([4, 5]), [4, 5]),
+            StateType.DSA: (np.array([11, 3]), [11, 3]),
+            StateType.MINIMAX_INDEX_K: (np.array([1]), [1]),
+            StateType.MINIMAX_DENSE_KV: (np.array([1, 0]), [1, 0]),
+            StateType.SWA_RING: (np.array([13, 14, 10], dtype=np.int32), [13, 14, 10]),
+            StateType.DSV4_REQUEST_STATE: ([6, 2], [6, 2]),
+            StateType.REQUEST_ROW: (np.array([2], dtype=np.int32), [2]),
+        }
+        for state_type, (payload, rows) in cases.items():
+            with self.subTest(state_type=state_type):
+                got, rows_per_item = state_entry_rows(state_type, payload)
+                self.assertEqual((list(got), rows_per_item), (rows, 1))
+        # A Mamba payload whose slot stays on the device.
+        got, _ = state_entry_rows(StateType.MAMBA, [torch.tensor([4])])
+        self.assertEqual(got.tolist(), [4])
+
+    def test_a_dsa_tail_payload_names_its_live_slots_in_token_order(self):
+        cases = [
+            ([3, 4, 1, 0, 2, 5], [19, 15, 16]),  # wraps the ring
+            ([0, 1, 3, 0, 0, 5], [1, 2, 3]),
+            ([], []),
+        ]
+        for payload, slots in cases:
+            with self.subTest(payload=payload):
+                got, rows_per_item = state_entry_rows(StateType.DSA_TAIL, payload)
+                self.assertEqual(got.tolist(), slots)
+                self.assertEqual(rows_per_item, 5 if payload else 1)
+        with self.assertRaisesRegex(ValueError, "exceeds ring size"):
+            state_entry_rows(StateType.DSA_TAIL, [0, 4, 2, 0, 0, 5])
 
 
 class TestKvChecksumHealthCheck(unittest.TestCase):
@@ -914,12 +1219,60 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
 
 
 class _FakePrefillScheduler(SchedulerDisaggregationPrefillMixin):
-    def __init__(self, computer=None):
+    """Runs the real `_send_kv` over a request's row, with no state entries
+    unless a peer's pools are given."""
+
+    def __init__(self, computer=None, peer=None):
         self.kv_checksum_computer = computer or object()
-        self.disagg_metadata_buffers = SimpleNamespace(set_kv_checksum=Mock())
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            kv_checksum_signature=0x1234
+        self.disagg_metadata_buffers = Mock()
+        kv_args = (
+            peer.kv_args
+            if peer is not None
+            else SimpleNamespace(state_types=[], state_sub_pools=[])
         )
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False, kv_shard_size=1, kv_args=kv_args
+        )
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_checksum_signature=0x1234, kv_manager=manager
+        )
+        self.sender = SimpleNamespace(
+            supports_host_tensor_indices=False, kv_mgr=manager, send=Mock()
+        )
+        self.enable_staging = False
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.transfer_backend = TransferBackend.NIXL
+        if peer is not None:
+            self.token_to_kv_pool_allocator = peer.allocator
+            self.req_to_token_pool = peer.req_to_token_pool
+        else:
+            self.token_to_kv_pool_allocator = SimpleNamespace(
+                page_size=1,
+                translate_kv_indices_for_transfer=lambda ids: ids,
+                storage=None,
+            )
+            self.req_to_token_pool = SimpleNamespace(
+                req_to_token=torch.arange(16).reshape(1, -1)
+            )
+
+    def last_send(self, req, end_idx=None):
+        """send_kv's last send of req; returns the page-index mock it digested."""
+        req.start_send_idx = 0
+        req.disagg_kv_sender = self.sender
+        page_indices = Mock(return_value=None)
+        with (
+            patch(
+                "sglang.srt.disaggregation.prefill.page_indices_for_request",
+                page_indices,
+            ),
+            # The page-move ledger is not under test.
+            patch("sglang.srt.disaggregation.prefill.record_network_transfer"),
+        ):
+            if end_idx is None:
+                self.send_kv(req)
+            else:
+                self._send_kv(req, end_idx)
+        return page_indices
 
 
 def _make_req(
@@ -928,6 +1281,7 @@ def _make_req(
     rid="r0",
     bootstrap_host="127.0.0.1",
     start_idx=0,
+    output_ids=(),
 ):
     return FakeReq(
         rid=rid,
@@ -937,6 +1291,8 @@ def _make_req(
         # start_idx: the decode-cached prefix, as each role records it.
         kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=start_idx),
         origin_input_ids=list(range(num_input_tokens)),
+        output_ids=list(output_ids),
+        kv_checksum_state_payloads=None,
         fill_ids=list(range(num_input_tokens)),
         extend_end=num_input_tokens,
         expected_kv_checksum=expected_chksum,
@@ -947,24 +1303,7 @@ def _make_req(
 
 class TestPrefillChecksum(unittest.TestCase):
     def _send_last(self, sched, req):
-        page_indices = Mock(return_value=None)
-        with (
-            patch.object(
-                SchedulerDisaggregationPrefillMixin,
-                "_send_kv",
-                lambda *args, **kwargs: None,
-            ),
-            patch(
-                "sglang.srt.disaggregation.prefill.page_indices_for_request",
-                page_indices,
-            ),
-            patch(
-                "sglang.srt.disaggregation.prefill.state_indices_for_request",
-                lambda *args, **kwargs: None,
-            ),
-        ):
-            sched.send_kv(req)
-        return page_indices
+        return sched.last_send(req)
 
     def test_health_check_clears_metadata_checksum(self):
         sched = _FakePrefillScheduler()
@@ -987,6 +1326,33 @@ class TestPrefillChecksum(unittest.TestCase):
         req = _make_req(0, 7, start_idx=4)
         page_indices = self._send_last(sched, req)
         page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
+
+    def test_digest_is_set_before_the_send_that_carries_it(self):
+        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
+        order = []
+        sched.disagg_metadata_buffers.set_kv_checksum.side_effect = lambda *args: (
+            order.append("digest")
+        )
+        sched.sender.send.side_effect = lambda *args, **kwargs: order.append("send")
+        self._send_last(sched, _make_req(0, 7))
+        self.assertEqual(order, ["digest", "send"])
+
+    def test_a_last_chunk_sent_at_forward_end_carries_the_digest(self):
+        """A PP last stage sends the last chunk from `_send_kv` directly."""
+        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
+        req = _make_req(0, 7)
+        sched.last_send(req, end_idx=7)
+        sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
+            req, 0x55, 0x1234
+        )
+
+    def test_without_the_checksum_nothing_is_digested(self):
+        sched = _FakePrefillScheduler()
+        sched.kv_checksum_computer = None
+        page_indices = self._send_last(sched, _make_req(0, 7))
+        page_indices.assert_not_called()
+        sched.disagg_metadata_buffers.set_kv_checksum.assert_not_called()
+        sched.sender.send.assert_called_once()
 
 
 class TestKvChecksumComparable(unittest.TestCase):
@@ -1180,6 +1546,25 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         self.assertEqual(self._run_once(sched).reqs, [req])
         self.assertEqual(sched.streamed_aborts, [])
 
+    def test_a_rebootstrapped_request_digests_its_kept_outputs(self):
+        """BUG REGRESSION. A request rebootstrapped with outputs kept receives
+        them past its input; the digest covers every row decode published,
+        up to the pending decode input."""
+        start = 2
+        sched = self._make_sched(_SENTINEL)
+        rows = torch.arange(
+            start, self.num_pages, dtype=torch.int64, device=self.device
+        )
+        expected = _ref_strided_adler32(
+            self.kv, [rows] * len(self.kv), [self.item_len] * len(self.kv)
+        )
+        # 5 input tokens and 4 outputs: the last output is the next decode
+        # input, so rows [start, 8) were filled.
+        req = _make_req(expected, 5, start_idx=start, output_ids=range(4))
+        sched.waiting_queue = [req]
+        with envs.SGLANG_IS_IN_CI.override(True):
+            self.assertEqual(self._run_once(sched).reqs, [req])
+
     def test_disabled_delegates_to_batch_builder(self):
         sched = self._make_sched(computer=None)
         sched.waiting_queue = [_make_req(0xABCD, 4)]
@@ -1245,87 +1630,6 @@ class TestKvChecksumMismatchHiSparse(unittest.TestCase):
         ):
             sched._handle_kv_checksum_mismatch(req, "KV checksum mismatch")
         self.assertEqual(calls, [("hisparse", req), ("kv", req)])
-
-
-class TestStaticWindowAndMambaChecksumUnits(CustomTestCase):
-    """BUG REGRESSION: on real static pools, a window pool beside a Mamba state
-    pool digests the Mamba entry at the request's slot, not at window pages."""
-
-    def setUp(self):
-        setup_allocator_context()
-
-    def tearDown(self):
-        reset_context()
-
-    def test_each_registered_entry_is_digested_at_its_own_units(self):
-        shape = Mamba2StateShape.create(
-            tp_world_size=1,
-            intermediate_size=256,
-            n_groups=1,
-            num_heads=2,
-            head_dim=16,
-            state_size=16,
-            conv_kernel=4,
-        )
-        table = HybridReqToTokenPool(
-            size=4,
-            mamba_size=16,
-            mamba_spec_state_size=4,
-            row_width=64,
-            device="cpu",
-            enable_memory_saver=False,
-            cache_params=Mamba2CacheParams(shape=shape, layers=[2]),
-            mamba_layer_ids=[2],
-            enable_mamba_extra_buffer=False,
-            speculative_num_draft_tokens=3,
-        )
-        pool = SWAKVPool(
-            size=64,
-            size_swa=64,
-            page_size=1,
-            dtype=torch.bfloat16,
-            head_num=1,
-            head_dim=8,
-            swa_attention_layer_ids=[1],
-            full_attention_layer_ids=[0],
-            device="cpu",
-        )
-        allocator = SWATokenToKVPoolAllocator(
-            size=64,
-            size_swa=64,
-            page_size=1,
-            dtype=torch.bfloat16,
-            device="cpu",
-            kvcache=pool,
-            need_sort=False,
-        )
-        allocator.state = table.state
-        storage = kv_storage_of(table, allocator)
-        storage.bind_window_retention(2, None)
-        tokens = allocator.alloc(4)
-        table.req_to_token[0, :4] = tokens
-        slot = allocator.state_slots.alloc(1)
-        table.req_index_to_mamba_index_mapping[0] = slot
-        sched = SimpleNamespace(
-            req_to_token_pool=table, token_to_kv_pool_allocator=allocator
-        )
-        self.assertEqual(
-            [entry.state_type for entry in storage.wire_entries()],
-            [StateType.SWA, StateType.MAMBA],
-        )
-
-        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
-        rows = state_indices_for_request(sched, req, 4)
-
-        self.assertIsInstance(rows, list, "one window vector serves both entries")
-        window_space = allocator.id_spaces()[
-            pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW).name
-        ]
-        self.assertEqual(
-            [entry.tolist() for entry in rows],
-            [window_space.ids(tokens[-2:]).tolist(), slot.reshape(-1).tolist()],
-        )
-        self.assertNotEqual(rows[0].tolist(), rows[1].tolist())
 
 
 _SENTINEL = object()

@@ -54,7 +54,6 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.decode_hicache_mixin import (
@@ -2411,6 +2410,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.kv_manager.kv_args, state_types, payloads, _swa_payload
             )
 
+        if self.scheduler.kv_checksum_computer is not None:
+            # The digest reads the state rows this publish ships, built again
+            # at verify so that rows a page move has moved since are read
+            # at their new ids.
+            decode_req.req.kv_checksum_state_payloads = partial(
+                state_indices_per_entry,
+                self.kv_manager.kv_args,
+                state_types,
+                payloads,
+                _swa_payload,
+            )
+
         reset_state = None
         if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
@@ -4465,7 +4476,9 @@ class SchedulerDisaggregationDecodeMixin:
             # written its own tokens into the last page, so the handoff digest
             # no longer describes it.
             req.expected_kv_checksum = 0
-            seq_len = len(req.origin_input_ids)
+            # The rows this decode published: a request rebootstrapped with
+            # its outputs kept receives them past its input.
+            seq_len = pre_alloc_fill_len(req)
             # The tree cache owns [0, cache_protected_len): the prefix this
             # decode promised at bootstrap, so prefill sent and digested only
             # what follows it.
@@ -4473,10 +4486,11 @@ class SchedulerDisaggregationDecodeMixin:
             page_indices_gpu = page_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
-            state_indices = state_indices_for_request(
-                self, req, seq_len, start_idx=start_idx
+            state_payloads = req.kv_checksum_state_payloads
+            req.kv_checksum_state_payloads = None
+            actual = computer.compute(
+                page_indices_gpu, state_payloads() if state_payloads else None
             )
-            actual = computer.compute(page_indices_gpu, state_indices)
             if (
                 mismatch_prob > 0
                 and prealloc_queue.kv_checksum_mismatch_injector.random()
