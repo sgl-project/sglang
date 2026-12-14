@@ -276,7 +276,11 @@ class AscendRunnerCore(MoeRunnerCore):
                         beta=beta,
                         linear_beta=config.gemm1_clamp_limit,
                     )
-            elif config.activation == "relu2" and not config.is_gated:
+            elif (
+                not is_quant_kernel
+                and config.activation == "relu2"
+                and not config.is_gated
+            ):
                 self.activation = NPURelu2()
             else:
                 self.activation = NPUSwigluDeepEPKernel(

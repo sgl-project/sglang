@@ -277,6 +277,11 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 0  # Matches the Ascend full-attention graph padding.
 
+    def init_forward_metadata(self, forward_batch):
+        if forward_batch.ragged_verify_layout is not None:
+            raise NotImplementedError("Ascend Mamba2 does not support ragged verify")
+        super().init_forward_metadata(forward_batch)
+
     def init_forward_metadata_out_graph(self, forward_batch, in_capture: bool = False):
         if forward_batch.ragged_verify_layout is not None:
             raise NotImplementedError("Ascend Mamba2 does not support ragged verify")
@@ -296,14 +301,15 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
             weight = conv.weight
             weight_t = weight.data.squeeze(1).T.contiguous()
             conv._ascend_verify_weight = weight_t
-            weight_loader = weight.weight_loader
+            weight_loader = getattr(weight, "weight_loader", None)
+            if weight_loader is not None:
 
-            def load_weight(param, loaded_weight, *args, **kwargs):
-                weight_loader(param, loaded_weight, *args, **kwargs)
-                # Keep the storage used by previously captured verify graphs.
-                weight_t.copy_(param.data.squeeze(1).T)
+                def load_weight(param, loaded_weight, *args, **kwargs):
+                    weight_loader(param, loaded_weight, *args, **kwargs)
+                    # Keep the storage used by previously captured verify graphs.
+                    weight_t.copy_(param.data.squeeze(1).T)
 
-            weight.weight_loader = load_weight
+                weight.weight_loader = load_weight
         return partial(self.verify_causal_conv, weight_t=weight_t)
 
     def verify_causal_conv(
@@ -337,10 +343,7 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
                 f"Verify draft length {metadata.draft_token_num} does not match "
                 f"the convolution state pool draft length {pool_draft_tokens}"
             )
-        start = metadata.num_prefills
-        cache_indices = metadata.mamba_cache_indices[
-            start : start + metadata.num_decodes
-        ]
+        cache_indices = metadata.mamba_cache_indices[: metadata.num_decodes]
         if weight_t is None:
             weight_t = weight.T.contiguous()
         accepted_buffer = getattr(self, "_verify_accepted_tokens", None)
@@ -368,15 +371,12 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
             run_mode=1,
         )
 
-    def _should_use_triton_causal_conv(self, requested: bool) -> bool:
-        return False
-
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
     def __init__(
         self,
         full_attn_backend: AttentionBackend,
-        linear_attn_backend: AscendMambaAttnBackendBase,
+        linear_attn_backend: MambaAttnBackendBase,
         full_attn_layers: list[int],
     ):
         super().__init__(full_attn_backend, linear_attn_backend, full_attn_layers)
@@ -472,13 +472,14 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 mamba_steps_to_track,
             )
 
+        active_tail = getattr(self.linear_attn_backend, "conv_history_len", None)
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
                 conv_states,
                 dst_indices_tensor,
                 last_steps,
                 draft_token_num,
-                active_tail=self.linear_attn_backend.conv_history_len,
+                active_tail=active_tail,
             )
 
         if mamba_track_indices is not None and mamba_track_indices.numel() > 0:
@@ -487,7 +488,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 mamba_track_indices,
                 mamba_steps_to_track,
                 draft_token_num,
-                active_tail=self.linear_attn_backend.conv_history_len,
+                active_tail=active_tail,
             )
 
         return

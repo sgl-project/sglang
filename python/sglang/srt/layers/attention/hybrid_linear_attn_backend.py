@@ -1295,10 +1295,6 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
     def _mixer_conv_state(self, conv_state: torch.Tensor) -> torch.Tensor:
         return conv_state
 
-    def _should_use_triton_causal_conv(self, requested: bool) -> bool:
-        # Only the stride-aware Triton convolution supports page-major state.
-        return requested or get_memory().enable_page_major_kv_layout
-
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -1349,8 +1345,10 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
         use_triton_causal_conv: bool = False,
     ):
         assert isinstance(self.forward_metadata, Mamba2Metadata)
-        use_triton_causal_conv = self._should_use_triton_causal_conv(
-            use_triton_causal_conv
+        # Page-major stores state strided; only the stride-aware Triton causal-conv
+        # reads it (CUDA causal_conv1d garbles it). A model may also force Triton.
+        use_triton_causal_conv = (
+            use_triton_causal_conv or get_memory().enable_page_major_kv_layout
         )
         layer_cache = self.state_layer_cache(layer_id)
         metadata = self.forward_metadata

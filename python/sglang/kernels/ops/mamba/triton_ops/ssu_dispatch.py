@@ -189,6 +189,10 @@ class SGLKernelNPUSSUBackend(MambaSSUBackend):
         enable_stochastic_rounding: bool = False,
         cache_philox_rounds: int = 0,
     ) -> None:
+        from sglang.srt.utils.device import is_npu
+
+        if not is_npu():
+            raise ValueError("Mamba backend 'sgl_kernel_npu' requires an Ascend NPU")
         if enable_stochastic_rounding:
             raise ValueError("sgl_kernel_npu does not support stochastic rounding")
 
@@ -247,7 +251,6 @@ class SGLKernelNPUSSUBackend(MambaSSUBackend):
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
             intermediate_state_indices=intermediate_state_indices,
-            impl="torch_native" if retrieve_parent_token is not None else "auto",
         )
         if snapshots is not intermediate_states_buffer:
             intermediate_states_buffer.copy_(snapshots)
@@ -280,13 +283,6 @@ def initialize_mamba_selective_state_update_backend(server_args: ServerArgs) -> 
 
     server_args = resolved_view(server_args)
     requested = server_args.mamba_backend or "triton"
-    if str(server_args.device).split(":")[0] == "npu":
-        if requested not in ("triton", "sgl_kernel_npu"):
-            raise ValueError("Ascend Mamba requires the 'sgl_kernel_npu' backend")
-        requested = "sgl_kernel_npu"
-    elif requested == "sgl_kernel_npu":
-        raise ValueError("Mamba backend 'sgl_kernel_npu' requires an Ascend NPU")
-
     backend_cls = _BACKEND_REGISTRY.get(requested)
     if backend_cls is None:
         raise ValueError(

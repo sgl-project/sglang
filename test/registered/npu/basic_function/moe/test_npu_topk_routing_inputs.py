@@ -1,4 +1,4 @@
-"""NPU routing coverage requiring the registered MoE operator API."""
+"""NPU MoE routing, Nemotron expert scaling and non-gated ReLU² activation."""
 
 import unittest
 from types import SimpleNamespace
@@ -44,6 +44,9 @@ def _placement(num_layers=1):
     )
 
 
+@unittest.skipUnless(
+    hasattr(torch, "npu") and torch.npu.is_available(), "Ascend NPU required"
+)
 class TestNemotronRouting(CustomTestCase):
     def test_bf16_routed_scale_applied_once(self):
         from sglang.srt.models import nemotron_h
@@ -91,6 +94,9 @@ class TestNemotronRouting(CustomTestCase):
         )
 
 
+@unittest.skipUnless(
+    hasattr(torch, "npu") and torch.npu.is_available(), "Ascend NPU required"
+)
 class TestNPURelu2(CustomTestCase):
     def test_runner_selects_relu2_for_each_transport(self):
         from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2

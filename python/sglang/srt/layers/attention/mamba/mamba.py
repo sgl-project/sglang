@@ -52,6 +52,9 @@ if is_cuda() or is_hip():
     )
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    causal_conv1d_fn_triton = causal_conv1d_fn
+    causal_conv1d_update_triton = causal_conv1d_update
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -666,42 +669,40 @@ class MambaMixer2(torch.nn.Module):
                         device=state_indices_tensor_d.device,
                     )
 
-                if verify_causal_conv is not None:
-                    hidden_states_B_C_d = verify_causal_conv(
-                        hidden_states_B_C_d,
-                        layer_cache.conv[0],
-                        conv_weights,
-                        self.conv1d.bias,
-                        self.activation,
-                        metadata,
-                    )
-                else:
-                    assert use_triton_causal_conv, (
-                        "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
-                    )
-                    # Reshape for batch processing
-                    hidden_states_B_C_d_reshaped = hidden_states_B_C_d.view(
-                        num_decodes, draft_token_num, -1
-                    ).transpose(1, 2)
+            if is_target_verify and verify_causal_conv is not None:
+                hidden_states_B_C_d = verify_causal_conv(
+                    hidden_states_B_C_d,
+                    layer_cache.conv[0],
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    metadata,
+                )
+            elif is_target_verify:
+                assert use_triton_causal_conv, (
+                    "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
+                )
+                # Reshape for batch processing
+                hidden_states_B_C_d_reshaped = hidden_states_B_C_d.view(
+                    num_decodes, draft_token_num, -1
+                ).transpose(1, 2)
 
-                    hidden_states_B_C_d_processed = causal_conv1d_update_triton(
-                        hidden_states_B_C_d_reshaped,
-                        conv_state,
-                        conv_weights,
-                        self.conv1d.bias,
-                        self.activation,
-                        conv_state_indices=state_indices_tensor_d[:num_decodes],
-                        intermediate_conv_window=layer_cache.intermediate_conv_window[
-                            0
-                        ],
-                        intermediate_state_indices=intermediate_state_indices,
-                        retrieve_next_token=metadata.retrieve_next_token,
-                        retrieve_next_sibling=metadata.retrieve_next_sibling,
-                        retrieve_parent_token=metadata.retrieve_parent_token,
-                    )
-                    hidden_states_B_C_d = hidden_states_B_C_d_processed.transpose(
-                        1, 2
-                    ).view(num_decode_tokens, -1)
+                hidden_states_B_C_d_processed = causal_conv1d_update_triton(
+                    hidden_states_B_C_d_reshaped,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=state_indices_tensor_d[:num_decodes],
+                    intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                    intermediate_state_indices=intermediate_state_indices,
+                    retrieve_next_token=metadata.retrieve_next_token,
+                    retrieve_next_sibling=metadata.retrieve_next_sibling,
+                    retrieve_parent_token=metadata.retrieve_parent_token,
+                )
+                hidden_states_B_C_d = hidden_states_B_C_d_processed.transpose(
+                    1, 2
+                ).view(num_decode_tokens, -1)
             else:
                 ccu = (
                     causal_conv1d_update
