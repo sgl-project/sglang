@@ -33,25 +33,6 @@ robot action policies included, are in [Diffusion Models](/cookbook/diffusion/in
   />
 </CardGroup>
 
-## Browse
-
-Every cookbook model, listed by the modality it outputs or by the application it serves.
-
-<CardGroup cols={2}>
-  <Card
-    title="By Modality"
-    mode="card"
-    href="./browse/by-modality"
-    img="/cards/By-Modality-card.png"
-  />
-  <Card
-    title="By Use Case"
-    mode="card"
-    href="./browse/by-use-case"
-    img="/cards/By-Use-Case-card.png"
-  />
-</CardGroup>
-
 ## Benchmarks
 
 <CardGroup cols={2}>
@@ -66,5 +47,28 @@ Every cookbook model, listed by the modality it outputs or by the application it
     mode="card"
     href="./base/benchmarks/diffusion_model_benchmark"
     img="/cards/Diffusion-benchmark-card.png"
+  />
+</CardGroup>
+
+<div className="sgc-anchor-targets" aria-hidden="true">
+  <div id="browse" />
+</div>
+
+## Browse Models
+
+Search and filter every cookbook model by output modality or application.
+
+<CardGroup cols={2}>
+  <Card
+    title="By Modality"
+    mode="card"
+    href="./browse/by-modality"
+    img="/cards/By-Modality-card.png"
+  />
+  <Card
+    title="By Use Case"
+    mode="card"
+    href="./browse/by-use-case"
+    img="/cards/By-Use-Case-card.png"
   />
 </CardGroup>
