@@ -54,8 +54,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
     LAYERWISE_OFFLOAD_VAE_GROUP,
-    RESIDENCY_LIFETIME_FORWARD,
+    RESIDENCY_LIFETIME_ALIASES,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_LIFETIMES,
     RESIDENCY_POLICIES,
     RESIDENCY_POLICY_LEADING,
@@ -430,7 +431,7 @@ class ServerArgs(DisaggServerArgsMixin):
     dit_layerwise_residency_policy: str = RESIDENCY_POLICY_LEADING
     # How long they stay: while the DiT runs for a request, or for the life of
     # the server.
-    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_FORWARD
+    dit_layerwise_residency_lifetime: str = RESIDENCY_LIFETIME_STAGE
     # Per-component overrides of the four knobs above; an entry wins for that
     # component.
     layerwise_prefetch_size: dict[str, float] | str | None = field(default_factory=dict)
@@ -564,6 +565,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Client-supplied media URL policy, as in the LLM server; the default size
     # limit is larger because requests carry videos.
+    allowed_local_media_paths: list[str] | None = None
+    allow_local_media_files: bool = True
     allowed_media_domains: list[str] = field(default_factory=list)
     allow_private_media_hosts: bool = False
     media_url_max_file_size_mb: int = 512
@@ -1455,9 +1458,16 @@ class ServerArgs(DisaggServerArgsMixin):
             _pick(
                 lifetime_map,
                 self.dit_layerwise_residency_lifetime,
-                RESIDENCY_LIFETIME_FORWARD,
+                RESIDENCY_LIFETIME_STAGE,
             )
         )
+        if lifetime in RESIDENCY_LIFETIME_ALIASES:
+            logger.warning_once(
+                "Residency lifetime %r is now called %r; the old name still works.",
+                lifetime,
+                RESIDENCY_LIFETIME_ALIASES[lifetime],
+            )
+            lifetime = RESIDENCY_LIFETIME_ALIASES[lifetime]
         if lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"unknown residency lifetime {lifetime!r} for component "
@@ -2980,7 +2990,7 @@ class ServerArgs(DisaggServerArgsMixin):
             "once per request rather than once per step, so this trades VRAM for "
             "lower denoise latency when memory is available. How long they stay on "
             "the GPU is --dit-layerwise-residency-lifetime: released when the "
-            "request finishes by default, or kept for the life of the server.",
+            "denoise stage finishes by default, or kept for the life of the server.",
         )
         parser.add_argument(
             "--layerwise-prefetch-size",
@@ -3022,8 +3032,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=None,
             help="Per-component override of --dit-layerwise-residency-lifetime, as "
             "component=value entries, e.g. --layerwise-residency-lifetime "
-            "transformer=permanent,video_vae=forward. 'forward' releases a "
-            "component's resident layers when it finishes running for a request; "
+            "transformer=permanent,video_vae=stage. 'stage' releases a "
+            "component's resident layers when its stage finishes for a request; "
             "'permanent' places them on the GPU at load time and never releases "
             "them.",
         )
@@ -3044,16 +3054,17 @@ class ServerArgs(DisaggServerArgsMixin):
         parser.add_argument(
             "--dit-layerwise-residency-lifetime",
             type=str,
-            choices=RESIDENCY_LIFETIMES,
+            choices=(*RESIDENCY_LIFETIMES, *RESIDENCY_LIFETIME_ALIASES),
+            metavar="{" + ",".join(RESIDENCY_LIFETIMES) + "}",
             default=ServerArgs.dit_layerwise_residency_lifetime,
             help="How long the DiT layers kept by --dit-layerwise-resident-layers "
-            "stay on the GPU. 'forward' (default): placed when the DiT starts its "
+            "stay on the GPU. 'stage' (default): placed when the DiT starts its "
             "denoise steps for a request and released when they finish, so they "
             "are transferred once per request and keep a copy in host memory. "
             "'permanent': placed at load time, no host copy, never released -- "
             "one transfer for the life of the server. Choose 'permanent' when the "
             "resident layers of every component fit on the GPU together; with "
-            "'forward' only the running component holds its set, so the peak is "
+            "'stage' only the running component holds its set, so the peak is "
             "the largest set rather than their sum.",
         )
 
@@ -3378,6 +3389,17 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.input_save_path,
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
+        )
+        parser.add_argument(
+            "--allowed-local-media-paths",
+            nargs="*",
+            help="Allow client media files only under these directories or at these exact paths. An empty list denies all client files.",
+        )
+        parser.add_argument(
+            "--allow-local-media-files",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Allow local media named by clients, subject to the local path allowlist.",
         )
         parser.add_argument(
             "--allowed-media-domains",
@@ -4318,6 +4340,15 @@ class ServerArgs(DisaggServerArgsMixin):
                     "so there is no resident set to place."
                 )
 
+        if self.dit_layerwise_residency_lifetime in RESIDENCY_LIFETIME_ALIASES:
+            renamed = RESIDENCY_LIFETIME_ALIASES[self.dit_layerwise_residency_lifetime]
+            logger.warning(
+                "--dit-layerwise-residency-lifetime %r is now called %r; the old "
+                "name still works.",
+                self.dit_layerwise_residency_lifetime,
+                renamed,
+            )
+            self.dit_layerwise_residency_lifetime = renamed
         if self.dit_layerwise_residency_lifetime not in RESIDENCY_LIFETIMES:
             raise ValueError(
                 f"Invalid --dit-layerwise-residency-lifetime "
@@ -4586,10 +4617,19 @@ def set_global_server_args(server_args: ServerArgs):
 
 def configure_media_url_policy(server_args: ServerArgs) -> None:
     """Apply the client media URL policy to this process's media loaders."""
+    if not isinstance(server_args.allow_local_media_files, bool):
+        raise ValueError("allow_local_media_files must be a boolean")
+    paths = server_args.allowed_local_media_paths
+    if paths is not None and (
+        not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("allowed_local_media_paths must be a list of paths")
     configure_media_url_security(
         server_args.allowed_media_domains,
         server_args.media_url_max_file_size_mb,
         server_args.media_url_timeout,
+        allow_local_files=server_args.allow_local_media_files,
+        allowed_local_media_paths=server_args.allowed_local_media_paths,
         allow_private_media_hosts=server_args.allow_private_media_hosts,
     )
 
