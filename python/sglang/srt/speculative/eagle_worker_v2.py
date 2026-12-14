@@ -107,7 +107,10 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
-from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.pp_draft_embedding import (
+    resolve_draft_embed_and_head,
+    resolve_target_embed_and_head,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -186,6 +189,9 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
+    # A class default: StandaloneDraftWorker skips this __init__.
+    draft_lm_head_nvfp4: bool = False
+
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -451,6 +457,43 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._maybe_quantize_draft_lm_head()
+
+    def _maybe_quantize_draft_lm_head(self):
+        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+        from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+        draft_model = self.draft_runner.model
+        head = draft_model.lm_head
+        if (
+            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
+            or sm120_qwen_request_rows() == 0
+            or not isinstance(head, ParallelLMHead)
+            or head.weight.dtype != torch.bfloat16
+        ):
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_draft_lm_head,
+        )
+
+        draft_model.lm_head = make_nvfp4_draft_lm_head(head)
+        self.draft_lm_head_nvfp4 = True
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        if not self.draft_lm_head_nvfp4:
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            refresh_nvfp4_draft_lm_head,
+        )
+
+        # The target getter only: the draft resolver may reload the draft's
+        # embedding from the checkpoint on a PP stage without one.
+        _, head = resolve_target_embed_and_head(self.target_worker.model_runner.model)
+        if self.hot_token_id is not None:
+            head = head[self.hot_token_id]
+        refresh_nvfp4_draft_lm_head(self.draft_runner.model.lm_head, head)
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1649,6 +1692,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._draft_worker.draft_extend_attn_backend
             or self._draft_worker.draft_runner.attn_backend,
         )
+
+    def refresh_weight_copies(self) -> None:
+        if self._draft_worker is not None:
+            self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()
