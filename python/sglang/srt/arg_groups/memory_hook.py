@@ -391,7 +391,11 @@ def handle_mem_fraction_static(server_args: Any):
                 draft_tokens = cfg.speculative_num_draft_tokens or 1
                 activation_tokens = max(running_requests * draft_tokens, 2048)
             elif cfg.chunked_prefill_size > 0:
-                activation_tokens = max(cfg.chunked_prefill_size, 2048)
+                # Attention schedules per-rank chunks, but the FFN sees the
+                # combined batch across attention DP ranks.
+                activation_tokens = max(
+                    cfg.chunked_prefill_size * cfg.attn_dp_size, 2048
+                )
             else:
                 activation_tokens = max(cfg.max_prefill_tokens, 2048)
             # Constant meta data (e.g., from attention backend) + activation slack.

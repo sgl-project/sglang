@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import array
-import hashlib
 import logging
 import os
 import socket
@@ -19,7 +18,8 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
-from .protocol import UnsupportedQuantForIPCError, hash_quant_config, send_msg
+from .protocol import UnsupportedQuantForIPCError, send_msg
+from .schema import SnapshotManifest, StorageMeta
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
@@ -129,6 +129,82 @@ def _prefix_offsets(sizes: Sequence[int]) -> List[int]:
         offsets.append(total)
         total += size
     return offsets
+
+
+class WeightTransport(ABC):
+    """Moves one rank's storages from an owner to a reader, and withdraws them.
+
+    It knows nothing about models or other ranks. A reader's transport is made by
+    the loader's lookup for one load, so it may hold that load's session, such as
+    the daemon connection that vmm_fd sends its file descriptors over.
+    """
+
+    @abstractmethod
+    def publish(
+        self,
+        *,
+        storages: Dict[str, torch.Tensor],
+        storages_meta: Dict[str, StorageMeta],
+    ) -> Dict[str, Any]:
+        """Owner: make ``storages`` readable; returns the manifest's ``source``.
+
+        ``storages_meta`` describes each storage (including ``sharing``:
+        ``"shared_ro"`` vs ``"private"``) so zero-copy transports can pack
+        read-only shared allocations separately from private ones. It may
+        consume ``storages`` (vmm_fd repacks them), so nothing reads them after.
+        """
+
+    @abstractmethod
+    def fetch(
+        self, *, manifest: SnapshotManifest, device: torch.device
+    ) -> Dict[str, torch.Tensor]:
+        """Reader: every storage of ``manifest`` as uint8 bytes, all or nothing.
+
+        Returns once the bytes are visible on the current stream; raises otherwise,
+        leaving no mapped tensors exposed and the transport safe to close. Maps a
+        storage only if it is "shared_ro" and on this GPU (``device_uuid``), and
+        then read-only; copies the rest.
+        """
+
+    def drain(self) -> bool:
+        """Owner: wait for in-flight readers to finish after retraction and
+        before withdrawing or closing exported memory.
+
+        Returns True only when no reader can still touch exported or staged
+        memory. Defaults conservatively to False so every transport must
+        explicitly confirm drain before post-commit rollback withdraws data.
+        """
+        return False
+
+    @abstractmethod
+    def close(self) -> None:
+        """Withdraw what publish or fetch set up. Idempotent."""
+
+    @property
+    @abstractmethod
+    def zero_copy(self) -> bool:
+        """Reader, after fetch: whether any storage maps memory another process holds.
+
+        Such weights must not be written in place.
+        """
+
+    @property
+    def owner_shares(self) -> bool:
+        """Owner, after publish: whether readers may map this owner's live
+        memory directly. Defaults conservatively to True; copy-out transports
+        (e.g. object stores) override this to False."""
+        return True
+
+    @property
+    def preloaded_weights_bytes(self) -> Optional[int]:
+        """Reader, after fetch: rank-local device weight memory already
+        resident before load_model (e.g. mapped from a co-resident daemon).
+
+        Return an exact byte count (such as VMM allocation bytes), or None to
+        let SnapshotLoader estimate it from the manifest's mapped storages.
+        Ignored when ``zero_copy`` is False.
+        """
+        return None
 
 
 class WeightCacheTransportBackend(ABC):
@@ -587,37 +663,6 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
         f"--weight-cache-transport {requested}, or start the engine with "
         f"--weight-cache-transport auto."
     )
-
-
-def weight_cache_quant_hash(
-    quant_method: str,
-    quant_config: Any,
-    *,
-    transport: Optional[str],
-    moe_runner_backend: str,
-) -> str:
-    """Fingerprint HIP VMM's same-shape unquantized expert weight layouts."""
-    from sglang.srt.platforms import current_platform
-
-    config_hash = hash_quant_config(quant_config)
-    if transport != VMM_FD_BACKEND or quant_method or not current_platform.is_rocm():
-        return config_hash
-
-    from sglang.srt.layers.moe.utils import resolve_moe_runner_backend
-    from sglang.srt.layers.quantization.unquant import (
-        aiter_unquantized_moe_preshuffle_enabled,
-    )
-
-    # AUTO can choose either layout. Per-layer CK eligibility is determined by
-    # the model, but this packing switch can differ between the two processes.
-    # Use the configured runner: the scheduler skips MoE flag init for dense models.
-    runner = resolve_moe_runner_backend(moe_runner_backend)
-    layout = (
-        "aiter_16x16"
-        if aiter_unquantized_moe_preshuffle_enabled(runner)
-        else "row_major"
-    )
-    return hashlib.sha256(f"{config_hash}:{layout}".encode()).hexdigest()
 
 
 def check_hip_vmm_support(transport: str, quant_method: str) -> None:
