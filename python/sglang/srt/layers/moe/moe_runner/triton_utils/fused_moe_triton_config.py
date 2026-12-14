@@ -10,10 +10,11 @@ import torch
 import triton
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_hip, is_xpu
+from sglang.srt.utils import get_device_name, is_hip, is_sm90_supported, is_xpu
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
+_is_sm90 = is_sm90_supported()
 _is_xpu = is_xpu()
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
 
@@ -71,12 +72,6 @@ def get_moe_configs(
     kernel on a given batch size bs, the closest batch size in the grid should
     be picked and the associated configuration chosen to invoke the kernel.
     """
-    if get_exec().deterministic.enable_deterministic_inference:
-        logger.warning(
-            "Deterministic inference is enabled, using default MoE kernel config."
-        )
-        return None
-
     # First look up if an optimized configuration is available in the configs
     # directory
     json_file_name = get_config_file_name(
@@ -181,6 +176,56 @@ def get_moe_configs(
     return None
 
 
+# Deterministic mode keeps one config for every M, since a token's result must
+# not depend on how many tokens share its batch.
+_DETERMINISTIC_CONFIG = {
+    "BLOCK_SIZE_M": 64,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 8,
+}
+# Used by unquantized MoE on SM90 when no tuned file matches the device.
+_DETERMINISTIC_CONFIG_SM90_SMALL_M = {
+    "BLOCK_SIZE_M": 32,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 4,
+    "num_stages": 3,
+}
+_DETERMINISTIC_CONFIG_SM90_LARGE_M = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 8,
+    "num_stages": 4,
+}
+# Measured on a Hopper GPU (E = 64-256, top-k 6-8); re-tune with the kernel.
+_DETERMINISTIC_SM90_SMALL_M = 256
+
+
+def _is_config_invariant(
+    dtype: Optional[str], is_marlin: bool, block_shape: Optional[List[int]]
+) -> bool:
+    # Unquantized MoE on SM90 gives the same bits under every kernel config, which
+    # is what lets deterministic mode pick one by M; shown for nothing else.
+    return _is_sm90 and dtype is None and block_shape is None and not is_marlin
+
+
+def _deterministic_config(
+    M: int,
+    dtype: Optional[str],
+    is_marlin: bool,
+    block_shape: Optional[List[int]],
+) -> Dict[str, int]:
+    if _is_config_invariant(dtype=dtype, is_marlin=is_marlin, block_shape=block_shape):
+        if M > _DETERMINISTIC_SM90_SMALL_M:
+            return dict(_DETERMINISTIC_CONFIG_SM90_LARGE_M)
+        return dict(_DETERMINISTIC_CONFIG_SM90_SMALL_M)
+    return dict(_DETERMINISTIC_CONFIG)
+
+
 def get_default_config(
     M: int,
     E: int,
@@ -192,13 +237,9 @@ def get_default_config(
     block_shape: Optional[List[int]] = None,
 ) -> Dict[str, int]:
     if get_exec().deterministic.enable_deterministic_inference:
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": 64,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
-        }
-        return config
+        return _deterministic_config(
+            M=M, dtype=dtype, is_marlin=is_marlin, block_shape=block_shape
+        )
     if dtype == "fp8_w8a8":
         if block_shape is None:
             if _use_low_smem_fp8_default():
@@ -303,15 +344,29 @@ def try_get_optimal_moe_config(
         E, _, N = w2_shape
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
-        configs = get_moe_configs(
-            E,
-            N,
-            dtype,
-            block_n,
-            block_k,
-            per_channel_quant=per_channel_quant,
-            down_moe=False,
+        # Tuned files pick a config by M; deterministic mode reads them only
+        # where the config cannot change the result.
+        use_tuned = (
+            not get_exec().deterministic.enable_deterministic_inference
+            or _is_config_invariant(
+                dtype=dtype, is_marlin=is_marlin, block_shape=block_shape
+            )
         )
+        configs = None
+        if use_tuned:
+            configs = get_moe_configs(
+                E,
+                N,
+                dtype,
+                block_n,
+                block_k,
+                per_channel_quant=per_channel_quant,
+                down_moe=False,
+            )
+        else:
+            logger.warning_once(
+                "Deterministic inference is enabled, using default MoE kernel config."
+            )
 
         if configs:
             # If an optimal configuration map has been found, look up the
@@ -322,7 +377,7 @@ def try_get_optimal_moe_config(
             config = get_default_config(
                 M, E, N, w1_shape[2], top_k, dtype, is_marlin, block_shape
             )
-        if return_down_config:
+        if return_down_config and use_tuned:
             down_configs = get_moe_configs(
                 E,
                 N,
