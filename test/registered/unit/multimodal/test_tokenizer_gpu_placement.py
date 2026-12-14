@@ -3,7 +3,7 @@
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.srt.multimodal import tokenizer_gpu_placement as placement
 
@@ -17,6 +17,12 @@ class VideoWorkerGPUPlacementTests(unittest.TestCase):
         cuda = Mock()
         self.assertIsNone(placement.assign_video_worker_device(None, cuda))
         cuda.set_device.assert_not_called()
+
+    def test_resolve_device_prefers_lease_including_zero(self):
+        for lease, default, expected in [(None, 3, 3), (2, 0, 2), (0, 3, 0)]:
+            with self.subTest(lease=lease, default=default):
+                with patch.object(placement, "get_video_worker_device", return_value=lease):
+                    self.assertEqual(placement.resolve_video_worker_device(default), expected)
 
     def test_validation_rejects_invalid_device_mappings(self):
         cases = [
