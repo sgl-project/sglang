@@ -201,16 +201,41 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
+def _regex_matches_routed_experts(pattern: str) -> bool:
+    import re
+
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return False
+    probes = (
+        "model.layers.1.mlp.experts.0.gate_proj",
+        "model.layers.1.mlp.experts.0.down_proj",
+        "model.layers.1.mlp.experts.0.w1",
+        "model.layers.1.mlp.experts.gate_up_proj",
+        "language_model.model.layers.1.mlp.experts.0.gate_proj",
+        "language_model.model.layers.1.mlp.experts.0.down_proj",
+    )
+    return any(rx.search(p) for p in probes)
+
+
 def _targets_routed_experts(cfg: Any) -> bool:
     if cfg.lora_target_modules:
-        names = get_normalized_target_modules(cfg.lora_target_modules)
-    else:
-        names = set()
-        for path in _adapter_paths(cfg.lora_paths):
-            # The LoRA manager reports an adapter without a target list.
-            names |= get_normalized_target_modules(
-                load_adapter_config(path).get("target_modules") or []
-            )
+        target = cfg.lora_target_modules
+        if isinstance(target, str) and target not in ("all", "all-linear"):
+            return _regex_matches_routed_experts(target)
+        names = get_normalized_target_modules(target)
+        return "all" in names or {"gate_up_proj", "down_proj"} <= names
+
+    names: set[str] = set()
+    for path in _adapter_paths(cfg.lora_paths):
+        # The LoRA manager reports an adapter without a target list.
+        target = load_adapter_config(path).get("target_modules") or []
+        if isinstance(target, str) and target not in ("all", "all-linear"):
+            if _regex_matches_routed_experts(target):
+                return True
+            continue
+        names |= get_normalized_target_modules(target)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
