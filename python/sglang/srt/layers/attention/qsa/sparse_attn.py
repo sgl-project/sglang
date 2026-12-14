@@ -821,12 +821,21 @@ def qwen_sparse_kv_extraction_compact_triton(
     the front (``expand_qsa_block_indices`` sorts them that way): ``valid_count`` is a
     count, not a mask, so a ``-1`` in the middle of a row would shift the packing.
     """
-    fp4 = k_scales is not None
+    # Detect FP4 from the payload dtype: callers may not pass the scales even
+    # though the pool stores an FP4 (packed E2M1) KV cache.
+    fp4 = k.dtype == torch.float4_e2m1fn_x2
     _, heads, dim = k.shape
     if fp4:
         assert k.is_contiguous() and v.is_contiguous()
+        assert k_scales is not None and v_scales is not None
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
-        dim *= 2
+        # FP4 KV is packed two elements per byte. Triton has no FP4 pointer type
+        # (BITWIDTH_DICT stops at fp8), so hand the kernel the packed uint8 view.
+        # The kernel already addresses the pool in bytes -- `code = row * (dim // 2)
+        # + dims // 2` and `high = dims % 2` select the nibble -- so `dim` stays the
+        # number of FP4 elements and must NOT be doubled here.
+        k = k.view(torch.uint8)
+        v = v.view(torch.uint8)
     block_topk = 16
     zero_fill = zero_fill_cols > 0
     num_cols = zero_fill_cols if zero_fill else topk
