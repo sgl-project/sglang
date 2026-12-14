@@ -1,0 +1,99 @@
+name: Release Docker Images Nightly (CUDA 13.4 Ergo GB300)
+#
+# nvidia/ergo-optimization-gb300 side branch: builds docker/Dockerfile with CUDA 13.4.1
+# (aarch64) and pushes lmsysorg/sglang:ergo-optimization-gb300-{sha} only.
+#
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_repo:
+        description: "Docker Hub repo to push to. Use lmsysorg/sglang-staging for testing."
+        required: false
+        default: "lmsysorg/sglang"
+      build_only:
+        description: "Build and validate without logging in or pushing."
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-arm64:
+    if: github.repository == 'sgl-project/sglang'
+    # Use kernel builder node since we need to build wheels from source.
+    runs-on: arm-kernel-build-node
+    environment: ${{ !inputs.build_only && 'prod' || null }}
+    timeout-minutes: 360
+
+    steps:
+      - name: Delete huge unnecessary tools folder
+        run: rm -rf /opt/hostedtoolcache
+
+      - name: Cleanup workspace (remove root-owned files from prior runs)
+        run: sudo rm -rf "$GITHUB_WORKSPACE"/* || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          commit_hash="$(git rev-parse --short=7 HEAD)"
+          image_repo="${{ inputs.image_repo || 'lmsysorg/sglang' }}"
+          echo "image_repo=${image_repo}"                        >> "$GITHUB_OUTPUT"
+          echo "tag=ergo-optimization-gb300-${commit_hash}"      >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)"                    >> "$GITHUB_OUTPUT"
+          echo "mega_ref=$(cat docker/mega-release-ref.txt)"     >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Hub
+        if: ${{ !inputs.build_only }}
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --builder default \
+            --progress=plain \
+            --platform linux/arm64 \
+            --target framework_final \
+            --build-arg CUDA_VERSION=13.4.1 \
+            --build-arg BRANCH_TYPE=local \
+            --build-arg BUILD_TYPE=all \
+            --build-arg INSTALL_FLASHINFER_JIT_CACHE=1 \
+            --build-arg CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+            --build-arg SGL_NVIDIA_MEGA_REF="${{ steps.meta.outputs.mega_ref }}" \
+            --build-arg SGLANG_BUILD_COMMIT="${{ steps.meta.outputs.commit }}" \
+            --build-arg SGLANG_BUILD_URL="https://github.com/sgl-project/sglang/commit/${{ steps.meta.outputs.commit }}" \
+            --build-arg SGLANG_IMAGE_TAG="${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" \
+            -f docker/Dockerfile \
+            -t "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" \
+            .
+
+      - name: Push image
+        if: ${{ !inputs.build_only }}
+        run: |
+          set -euo pipefail
+          push_with_retry() {
+            for i in 1 2 3 4 5; do
+              docker push "$1" && return 0
+              echo "push failed (attempt $i), retrying in 30s"
+              sleep 30
+            done
+            return 1
+          }
+          push_with_retry "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}"
+          docker buildx imagetools inspect "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" || true
+
+      - name: Cleanup local images
+        if: always()
+        run: |
+          docker rmi -f "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" || true
