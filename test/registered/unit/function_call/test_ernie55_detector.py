@@ -19,6 +19,7 @@ import unittest
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.function_call.utils import extract_types_from_schema
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -53,6 +54,88 @@ class TestErnie5_5ToolCallParser(CustomTestCase):
                 )
                 _, calls = FunctionCallParser(tools, "ernie55").parse_non_stream(call)
                 self.assertEqual(json.loads(calls[0].parameters), {"arg": expected})
+
+    def test_union_and_allof_schemas_coerce_correctly(self):
+        cases = (
+            ({"type": ["integer", "string"]}, "42", 42),
+            ({"type": ["integer", "string"]}, "hello", "hello"),
+            ({"type": ["integer", "string"]}, "null", "null"),
+            ({"type": ["boolean", "string"]}, "true", True),
+            ({"anyOf": [{"type": "object"}, {"type": "string"}]}, '{"a": 1}', {"a": 1}),
+            ({"anyOf": [{"type": "object"}, {"type": "string"}]}, "123", "123"),
+            ({"anyOf": [{"type": "object"}, {"type": "string"}]}, "[1, 2]", "[1, 2]"),
+            (
+                {"anyOf": [{"type": "object"}, {"type": "string"}, {"type": "null"}]},
+                "123",
+                "123",
+            ),
+            ({"anyOf": [{"type": "array"}, {"type": "string"}]}, "[1, 2]", [1, 2]),
+            (
+                {"anyOf": [{"type": "array"}, {"type": "string"}]},
+                '{"a": 1}',
+                '{"a": 1}',
+            ),
+            ({"anyOf": [{"type": "array"}, {"type": "string"}]}, "123", "123"),
+            ({"allOf": [{"type": "integer"}, {"minimum": 1}]}, "42", 42),
+            (
+                {"allOf": [{"type": "object"}, {"required": ["a"]}]},
+                '{"a": 1}',
+                {"a": 1},
+            ),
+        )
+        for schema, raw, expected in cases:
+            with self.subTest(schema=schema, raw=raw):
+                tools = [
+                    Tool(
+                        type="function",
+                        function=Function(
+                            name="run",
+                            parameters={
+                                "type": "object",
+                                "properties": {"arg": schema},
+                            },
+                        ),
+                    )
+                ]
+                call = (
+                    '<ernie:tool_call>\n<invoke name="run">\n'
+                    f'<parameter name="arg">{raw}</parameter>\n'
+                    "</invoke>\n</ernie:tool_call>"
+                )
+                _, calls = FunctionCallParser(tools, "ernie55").parse_non_stream(call)
+                actual = json.loads(calls[0].parameters)["arg"]
+                self.assertEqual(actual, expected)
+                self.assertIs(type(actual), type(expected))
+
+                detector, args = Ernie5_5Detector(), ""
+                for chunk in _chunks(call, 3):
+                    for item in detector.parse_streaming_increment(chunk, tools).calls:
+                        args += item.parameters
+                streamed = json.loads(args)["arg"]
+                self.assertEqual(streamed, expected)
+                self.assertIs(type(streamed), type(expected))
+
+    def test_extract_types_from_schema_ignores_untyped_combinator_branches(self):
+        self.assertEqual(
+            set(
+                extract_types_from_schema(
+                    {"allOf": [{"type": "integer"}, {"minimum": 1}]}
+                )
+            ),
+            {"integer"},
+        )
+        self.assertEqual(
+            set(
+                extract_types_from_schema(
+                    {"type": "object", "allOf": [{"required": ["id"]}]}
+                )
+            ),
+            {"object"},
+        )
+        self.assertEqual(
+            extract_types_from_schema({"allOf": [{"minimum": 1}]}),
+            ["string"],
+        )
 
 
 _S, _E = "<ernie:tool_call>", "</ernie:tool_call>"
