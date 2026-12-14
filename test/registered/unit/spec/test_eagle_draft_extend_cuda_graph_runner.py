@@ -168,12 +168,37 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
     def test_top1_in_graph_is_off_under_pp(self):
         # The last PP stage sends a round's draft rows after later microbatches
         # replay the graph, which would have overwritten graph-owned rows.
+        spec = SimpleNamespace(speculative_use_rejection_sampling=False)
         for pp_size, active in ((1, True), (2, False)):
             with self.subTest(pp_size=pp_size):
-                with mock.patch.object(mod, "_is_cuda", True):
-                    runner = self._runner(pp_size=pp_size)
-                self.assertIs(runner.top1_in_graph, active)
-                self.assertEqual(runner.top1_index is not None, active)
+                runner = self._runner(pp_size=pp_size)
+                with (
+                    mock.patch.object(mod, "_is_cuda", True),
+                    mock.patch.object(mod, "get_spec", return_value=spec),
+                ):
+                    self.assertIs(runner.captures_top1(), active)
+
+    def test_captured_top1_matches_eager_ops(self):
+        # bs 4 of width 6; the seed capture holds one indexer top-k row per token.
+        runner = self._runner()
+        runner.buffers.dsa_seed_topk_capture = torch.arange(24 * 3).view(24, 3)
+        logits = torch.randn(4, 8)
+        hidden = torch.randn(4, 5)
+        out = runner._capture_top1(
+            mod.LogitsProcessorOutput(next_token_logits=logits, hidden_states=hidden),
+            bs=4,
+            num_tokens=24,
+        )
+        self.assertIs(out.next_token_logits, logits)
+        self.assertIs(out.hidden_states, hidden)
+        self.assertTrue(torch.equal(out.topk_index, logits.argmax(-1, keepdim=True)))
+        self.assertTrue(torch.equal(out.topk_p, torch.ones(4, 1)))
+        select_index = runner.buffers.select_index[:4]
+        self.assertTrue(
+            torch.equal(
+                out.dsa_seed_topk, runner.buffers.dsa_seed_topk_capture[select_index]
+            )
+        )
 
 
 if __name__ == "__main__":
