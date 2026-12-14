@@ -10,13 +10,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
 from sglang.kernels.ops.quantization.per_token_group_quant import per_token_group_quant
-
-logger = logging.getLogger(__name__)
-
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -48,6 +46,8 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
@@ -96,6 +96,26 @@ def _silu_and_mul_clamp(
 
 _masked_standard_layout_memory_budget_bytes: Optional[int] = None
 _masked_standard_layout_budget_is_all_rank = False
+
+
+def _is_fused_activation_quant_shape(num_rows: int, intermediate_size: int) -> bool:
+    """Enable the fused tail only over the measured prefill shape range.
+
+    Small/decode batches and unmeasured widths keep the original path. Width
+    is local to this MoE rank, after SwiGLU, rather than the model hidden size.
+    """
+    max_rows = 294912 if intermediate_size in (512, 2048) else 65536
+    return 8192 <= num_rows <= max_rows and intermediate_size in (
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        8192,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -164,7 +184,8 @@ def _estimate_masked_standard_layout_peak_bytes(
     gateup_row_bytes = gateup_size * torch.bfloat16.itemsize
     down_output_row_bytes = quant_info.w2_weight.shape[1] * torch.bfloat16.itemsize
     input_row_bytes = hidden_size * activation_dtype.itemsize
-    down_input_row_bytes = gateup_size // 2 * activation_dtype.itemsize
+    down_input_size = gateup_size // 2 if runner_config.is_gated else gateup_size
+    down_input_row_bytes = down_input_size * activation_dtype.itemsize
 
     if activation_dtype == torch.bfloat16:
         input_scale_row_bytes = 0
@@ -176,7 +197,7 @@ def _estimate_masked_standard_layout_peak_bytes(
             torch.uint8.itemsize if packed_scales else torch.float32.itemsize
         )
         input_scale_row_bytes = ceil_div(hidden_size, block_k) * scale_item_bytes
-        down_scale_row_bytes = ceil_div(gateup_size // 2, block_k) * scale_item_bytes
+        down_scale_row_bytes = ceil_div(down_input_size, block_k) * scale_item_bytes
 
     # Graph capture skips dispose_tensor, so the runner input remains live
     # through activation and the down GEMM. Use the same bound during warmup
@@ -423,8 +444,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 "silu_mul_keep_fp32 requires gated SiLU without gemm1_alpha"
             )
         # SiTU is applied outside the GEMMs in each activation path.
-        assert self.config.activation in ("silu", "situ")
-        assert self.config.is_gated
+        if self.config.is_gated:
+            assert self.config.activation in ("silu", "situ")
+        else:
+            assert self.config.activation == "relu2"
         self.swiglu_limit = self.config.swiglu_limit
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
@@ -552,7 +575,58 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
-        if self.config.activation == "situ":
+        fused_bf16_quant = (
+            self.config.is_gated
+            and _is_cuda
+            and self.config.activation == "silu"
+            and self.swiglu_limit == 10.0
+            and not self.config.silu_mul_keep_fp32
+            and not self.use_swizzle
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.use_mxfp8
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and scale_block_size == 128
+            and _is_fused_activation_quant_shape(all_tokens, N // 2)
+        )
+        if not self.config.is_gated:
+            from sglang.kernels.ops.quantization import fp8_kernel as _fk
+
+            relu2(gateup_output, gateup_output, fast_math=False)
+            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
+            down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
+                gateup_output, scale_block_size, **kw
+            )
+            del gateup_output
+        elif fused_bf16_quant:
+            half_n = N // 2
+            # A row uses half_n / 8 threads. Keep every CTA within 1024
+            # threads even when another model has wider intermediate states.
+            rows_per_cta = 4 if half_n <= 2048 else 2 if half_n <= 4096 else 1
+            down_input_fp8 = torch.empty(
+                (all_tokens, half_n),
+                device=gateup_output.device,
+                dtype=torch.float8_e4m3fn,
+            )
+            down_input_scale = create_per_token_group_quant_fp8_output_scale(
+                (all_tokens, half_n),
+                gateup_output.device,
+                scale_block_size,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+            )
+            silu_and_mul_contig_post_quant(
+                gateup_output,
+                down_input_fp8,
+                down_input_scale,
+                scale_block_size,
+                swiglu_limit=self.swiglu_limit,
+                round_to_bf16=True,
+                rows_per_cta=rows_per_cta,
+            )
+            del gateup_output
+        elif self.config.activation == "situ":
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
             assert situ_beta is not None and situ_linear_beta is not None
@@ -729,7 +803,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES and not fused_bf16_quant:
             down_input_scale = tma_align_input_scale(down_input_scale)
 
         # The down activation is quantized here, independently of dispatch.
@@ -787,8 +861,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
         dispose_tensor(hidden_states)
 
-        # Act: (M, N) -> (M, N/2)
-        if (
+        # Act: (M, N) -> (M, N/2), or in place for non-gated experts.
+        if not self.config.is_gated:
+            down_input = relu2(gateup_output, gateup_output, fast_math=False)
+        elif (
             not _is_musa
             or self.config.activation == "situ"
             or self.config.gemm1_clamp_limit is not None
@@ -949,7 +1025,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             swiglu_limit_arg = self.swiglu_limit
 
         # Act.
-        if self.config.activation == "situ":
+        if not self.config.is_gated:
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_post_quant
+
+            tma = deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            kw = dict(masked_m=masked_m, group_size=scale_block_size)
+            kw |= dict(scale_tma_aligned=tma, scale_ue8m0=u)
+            down_input, down_input_scale = relu2_masked_post_quant(gateup_output, **kw)
+        elif self.config.activation == "situ":
             scale_block_size = 128
             down_input, down_input_scale = _varlen_deep_gemm_situ_mul_quant(
                 gateup_output,
@@ -1087,44 +1171,38 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
         dispose_tensor(hidden_states)
 
-        down_input = torch.empty(
-            (
-                gateup_output.shape[0],
-                gateup_output.shape[1],
-                gateup_output.shape[2] // 2,
-            ),
-            device=hidden_states_device,
-            dtype=torch.bfloat16,
-        )
-
         # Act
-        if self.config.activation == "situ":
-            from sglang.kernels.ops.activation import situ_and_mul_masked
+        if self.config.is_gated:
+            cfg, shape = self.config, (num_groups, m, n // 2)
+            down_input = torch.empty(
+                shape, device=hidden_states_device, dtype=torch.bfloat16
+            )
+            if cfg.activation == "situ":
+                from sglang.kernels.ops.activation import situ_and_mul_masked
 
-            situ_and_mul_masked(
-                gateup_output,
-                down_input,
-                masked_m,
-                beta=self.config.gemm1_alpha,
-                linear_beta=self.config.gemm1_clamp_limit,
-                topk=self.config.top_k,
-                expected_m=expected_m,
-            )
+                situ_and_mul_masked(
+                    gateup_output,
+                    down_input,
+                    masked_m,
+                    beta=cfg.gemm1_alpha,
+                    linear_beta=cfg.gemm1_clamp_limit,
+                    topk=cfg.top_k,
+                    expected_m=expected_m,
+                )
+            else:
+                limit_only = (
+                    cfg.activation == "silu"
+                    and cfg.gemm1_alpha is None
+                    and self.swiglu_limit is None
+                )
+                clamp = cfg.gemm1_clamp_limit if limit_only else None
+                silu_and_mul_masked_fwd(
+                    gateup_output, down_input, masked_m, gemm1_clamp_limit=clamp
+                )
         else:
-            limit_only = (
-                self.config.activation == "silu"
-                and self.config.gemm1_alpha is None
-                and self.config.gemm1_clamp_limit is not None
-                and self.swiglu_limit is None
-            )
-            silu_and_mul_masked_fwd(
-                gateup_output,
-                down_input,
-                masked_m,
-                gemm1_clamp_limit=(
-                    self.config.gemm1_clamp_limit if limit_only else None
-                ),
-            )
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_fwd_
+
+            down_input = relu2_masked_fwd_(gateup_output, masked_m)
         del gateup_output
 
         # GroupGemm-1
@@ -1441,6 +1519,15 @@ def post_permute_deep_gemm_to_standard(
 
     src2dst = running_state["src2dst"]
 
+    if runner_config.no_combine:
+        # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.
+        rows = runner_output.hidden_states.view(-1, hidden_states_shape[1])
+        route_out = rows[src2dst.view(-1).clamp_min(0).to(torch.int64)].view(
+            *topk_ids.shape, hidden_states_shape[1]
+        )
+        route_out.masked_fill_((topk_ids < 0).unsqueeze(-1), 0)
+        return StandardCombineInput(hidden_states=route_out)
+
     with use_symmetric_memory(
         get_parallel().tp_group, disabled=not is_allocation_symmetric()
     ):
@@ -1500,21 +1587,18 @@ def pre_permute_deepep_ll_to_deep_gemm(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> DeepGemmRunnerInput:
-    hidden_states, hidden_states_scale, topk_ids, topk_weights, masked_m, expected_m = (
-        dispatch_output
-    )
-
-    running_state["topk_ids"] = topk_ids
-    running_state["topk_weights"] = topk_weights
+    hidden_states = dispatch_output.hidden_states
+    running_state["topk_ids"] = dispatch_output.topk_ids
+    running_state["topk_weights"] = dispatch_output.topk_weights
     running_state["hidden_states_shape"] = hidden_states.shape
     running_state["hidden_states_dtype"] = hidden_states.dtype
     running_state["hidden_states_device"] = hidden_states.device
     return DeepGemmRunnerInput(
         hidden_states=hidden_states,
-        hidden_states_scale=hidden_states_scale,
+        hidden_states_scale=dispatch_output.hidden_states_scale,
         use_masked_gemm=True,
-        masked_m=masked_m,
-        expected_m=expected_m,
+        masked_m=dispatch_output.masked_m,
+        expected_m=dispatch_output.expected_m,
         activation_scale_block_size=128,
     )
 
@@ -1920,7 +2004,7 @@ def pre_permute_deepep_v2_to_deep_gemm(
             "activation scales or BF16 dispatch output, but the dispatch "
             f"output carried {hidden_states.dtype} without scales."
         )
-    assert runner_config.activation == "silu"
+    assert runner_config.activation in ("silu", "relu2")
 
     if is_expanded:
         if psum_num_recv_tokens_per_expert is None:
