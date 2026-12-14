@@ -430,6 +430,26 @@ class TestV41KVPoolLayouts(CustomTestCase):
                     ),
                 )
 
+    def test_hicache_restores_pp_shared_sources_before_their_readers(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+        pool = self.make_pool(
+            [1, 2, 0, 1, 2, 1, 2],
+            [0, 1, 5, 6],
+            KVLayout.V41,
+            start_layer=2,
+            end_layer=7,
+        )
+        infos = assembler._dsv4_pool_infos(pool)
+        regions = assembler._dsv4_low_ratio_regions(pool, infos, PAGE_SIZE)
+        expected = {
+            PoolName.DEEPSEEK_V4_C1: {0: 0, 3: 1},
+            PoolName.DEEPSEEK_V4_C1_INDEXER: {0: 0, 3: 1},
+            PoolName.DEEPSEEK_V4_C2: {0: 0, 4: 1},
+            PoolName.DEEPSEEK_V4_C2_INDEXER: {0: 0, 4: 1},
+        }
+        self.assertEqual({name: mapping for name, _, _, mapping in regions}, expected)
+
     def test_host_swa_appends_all_draft_layers_after_pp_target(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler

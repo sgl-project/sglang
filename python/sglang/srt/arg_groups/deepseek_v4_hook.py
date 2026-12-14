@@ -348,7 +348,8 @@ def _validate_deepseek_v41_pp_prefill(cfg) -> None:
             cfg.enable_encoder_swa_bounded_replay
             or cfg.enable_decoder_swa_bounded_replay,
         ),
-        ("prefix caching", not cfg.disable_radix_cache),
+        ("HiCache storage backends", cfg.hicache_storage_backend is not None),
+        ("external cache linking", cfg.enable_unified_cache_external_linker),
         (
             "prefill CUDA graphs",
             cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
