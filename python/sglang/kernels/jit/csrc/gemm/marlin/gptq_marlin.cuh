@@ -974,6 +974,9 @@ void gptq_marlin_gemm(
     }
   }
 
+  RuntimeCheck(
+      !batch_invariant || (b_q_type == kFE2M1f && group_size == 16), "batch_invariant is only supported for NVFP4.");
+
   // Verify global_scale (Optional unwrap done in Python).
   // Only NVFP4 (group_size 16) carries one; MXFP4 folds its scale into the E8M0
   // group scales.

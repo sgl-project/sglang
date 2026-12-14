@@ -108,6 +108,7 @@ def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
     not is_sm90_supported(), reason="Deterministic NVFP4 Marlin is exercised on Hopper"
 )
 def test_nvfp4_marlin_batch_invariant_rows():
+    """The same input rows must give identical outputs at any batch size or offset."""
     torch.manual_seed(42)
     size_n, size_k = 3072, 4096
     layer, _ = _make_marlin_layer(size_n, size_k, torch.bfloat16)
@@ -122,6 +123,24 @@ def test_nvfp4_marlin_batch_invariant_rows():
         torch.testing.assert_close(
             output[offset : offset + len(target)], reference, rtol=0, atol=0
         )
+
+
+@pytest.mark.skipif(
+    not is_sm90_supported(), reason="Deterministic NVFP4 Marlin is exercised on Hopper"
+)
+def test_nvfp4_marlin_batch_invariant_across_launches():
+    """Check output across the row limit for a wide projection."""
+    torch.manual_seed(42)
+    # With N > 4096, one launch can cover at most 1024 rows.
+    size_m, size_n, size_k = 1041, 4352, 256
+    layer, weight_ref = _make_marlin_layer(size_n, size_k, torch.bfloat16)
+    inputs = torch.randn((size_m, size_k), dtype=torch.bfloat16, device="cuda") / 10
+
+    output = _apply_marlin(layer, inputs, batch_invariant=True)
+    torch.testing.assert_close(output, inputs @ weight_ref.T, rtol=0.04, atol=0.04)
+
+    tail = _apply_marlin(layer, inputs[1024:], batch_invariant=True)
+    torch.testing.assert_close(output[1024:], tail, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
