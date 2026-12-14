@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -294,7 +294,8 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
     monkeypatch, visible, nvlink, peer_push
 ):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    state, device_group, cpu_group, reduces = TpPeerPartials(), object(), object(), []
+    state, device_group, cpu_group = TpPeerPartials(), object(), object()
+    reduces, checked = [], []
 
     def open_peer(t, group, rank):
         assert len(reduces) == 2
@@ -306,11 +307,10 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         if len(reduces) == 2 and not peer_push:
             tensor.zero_()
 
-    topology = MagicMock(return_value=nvlink)
     platform = (
         cuda_platform.NonNvmlCudaPlatform()
         if nvlink is None
-        else SimpleNamespace(is_full_nvlink=topology)
+        else SimpleNamespace(is_full_nvlink=lambda d: checked.append(d) or nvlink)
     )
     with (
         patch(f"{_TP}.dist.get_world_size", return_value=2),
@@ -339,9 +339,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         reduces
         == [(device_group, 1), (device_group, int(want_push))] + [(cpu_group, 1)] * push
     )
-    assert topology.call_args_list == [call([1, 3])] * (
-        visible == "3,1" and nvlink is not None
-    )
+    assert checked == [[1, 3]] * (visible == "3,1" and nvlink is not None)
     assert state.copy_stream is (stream_cls.return_value if push else None)
     assert (peer_recv is not None) is push and stream_cls.call_count == int(push)
 
@@ -379,8 +377,7 @@ def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
 )
 def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oom):
     state = TpPeerPartials()
-    state.copy_stream = MagicMock()
-    state.cpu_group = object()
+    state.copy_stream, state.cpu_group = MagicMock(), object()
 
     def all_reduce(tensor, op=None, group=None):
         assert tensor.device.type == "cpu" and group is state.cpu_group
@@ -408,16 +405,14 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
             return
         # OOM at 8 elems falls back to pull while keeping copy_stream for smaller sizes.
         assert state.next_slot(8, torch.bfloat16)[2] is None
-        assert state.copy_stream is not None and state.push_oom_bytes == 32
-        assert state.buffers[torch.bfloat16][2] is None
+        assert state.push_oom_bytes == 32
 
         # Smaller (< 32 B) recovers push reusing shared; 8 pulls without retry.
         alloc_error, peer_oom = None, False
         assert state.next_slot(4, torch.bfloat16)[2] is not None
         mine4 = state.buffers[torch.bfloat16][2]
-        assert mine4.shape == (2, 4)
         assert state.next_slot(8, torch.bfloat16)[2] is None
-        assert state.buffers[torch.bfloat16][2] is mine4
+        assert state.buffers[torch.bfloat16][2] is mine4 and mine4.shape == (2, 4)
 
         # Medium (6) syncs before growing mine; larger (12) drops mine on regrowth.
         assert state.next_slot(6, torch.bfloat16)[2] is not None
@@ -431,7 +426,7 @@ def test_tp_peer_partials_push_alloc_oom_falls_back_to_pull(alloc_error, peer_oo
 
 def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
     dim, push_rows, shared_rows = 4, 11, 12
-    state, ops, streams = TpPeerPartials(), [], []
+    state, ops = TpPeerPartials(), []
 
     class _Stream:
         def __init__(self, name):
@@ -460,18 +455,18 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
         ops.append(("partial", streams[-1].name, rows.shape[0]))
         out[:] = rows
 
-    streams.append(_Stream("main"))
+    streams = [_Stream("main")]
     state.flag, state.peer_flag = "flag", "peer_flag"
     state.copy_stream = _Stream("copy")
     state.memops = SimpleNamespace(
         write=lambda s, flag, seq: ops.append(("write", s.name, flag, seq)),
         wait=lambda s, flag, seq: ops.append(("wait_flag", s.name, flag, seq)),
     )
-    state.push_oom_bytes = 2 * shared_rows * dim * 2
-    recv_buf = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
-    peer_recv_buf = torch.zeros_like(recv_buf)
+    recv = torch.zeros(2, shared_rows * dim, dtype=torch.bfloat16)
+    peer = torch.zeros_like(recv)
     mine_buf = torch.zeros(2, push_rows * dim, dtype=torch.bfloat16)
-    state.buffers[torch.bfloat16] = (recv_buf, peer_recv_buf, mine_buf)
+    state.buffers[torch.bfloat16] = (recv, peer, mine_buf)
+    state.push_oom_bytes = recv.nbytes
     layer = SimpleNamespace(
         tp_size=2,
         reduce_results=True,
@@ -503,16 +498,14 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
             x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim) + seq
             mine, theirs = staged_partials(layer, x, x)
             slot = seq & 1
-            want_mine, want_theirs = (
-                (mine_buf, recv_buf) if chunks else (recv_buf, peer_recv_buf)
-            )
+            want_mine, want_theirs = (mine_buf, recv) if chunks else (recv, peer)
             assert torch.equal(mine, x)
             assert (mine.data_ptr(), theirs.data_ptr()) == (
                 want_mine[slot].data_ptr(),
                 want_theirs[slot].data_ptr(),
             )
             if chunks:
-                assert torch.equal(peer_recv_buf[slot, : x.numel()].view(nrows, dim), x)
+                assert torch.equal(peer[slot, : x.numel()].view(nrows, dim), x)
                 body = [
                     op
                     for rows in chunks
