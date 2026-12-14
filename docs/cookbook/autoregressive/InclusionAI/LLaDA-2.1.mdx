@@ -3,6 +3,7 @@ title: LLaDA 2.1
 metatags:
     description: "Deploy LLaDA 2.1 with SGLang - large-scale discrete diffusion language model with parallel token generation, iterative denoising, MoE architecture, and reinforcement learning for reasoning."
 modalities: [text]
+capabilities: [dllm]
 ---
 
 import { LLaDA21Deployment } from '/src/snippets/autoregressive/llada-21-deployment.jsx';
@@ -461,7 +462,7 @@ python -m sglang.launch_server \
 - Latency Benchmark
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model inclusionAI/LLaDA2.1-mini \
   --dataset-name random \
@@ -517,7 +518,7 @@ Max ITL (ms):                            26.59
 - Throughput Benchmark
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model inclusionAI/LLaDA2.1-mini \
   --dataset-name random \
@@ -588,7 +589,7 @@ python -m sglang.launch_server \
 - Latency Benchmark
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model inclusionAI/LLaDA2.1-flash \
   --dataset-name random \
@@ -644,7 +645,7 @@ Max ITL (ms):                            29.27
 - Throughput Benchmark
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model inclusionAI/LLaDA2.1-flash \
   --dataset-name random \
