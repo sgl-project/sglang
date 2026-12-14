@@ -16,7 +16,93 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=60, stage="base-b", runner_config="2-gpu-large")
 
 
-def _worker(rank, store, isolated, unsafe_ipc=False):
+@torch.inference_mode()
+def _check_interleaved_forward(rank, parallel):
+    from sglang.kernels.ops.attention.fla.kda import chunk_kda
+    from sglang.srt.layers.cp import async_projection as ap
+    from sglang.srt.layers.cp import interleave
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models import glm5_next as glm
+
+    tokens, width, heads, dim = 8191, 128, 8, 32
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        logical_forward_mode=ForwardMode.EXTEND,
+        attn_cp_metadata=interleave.InterleaveContextParallelMetadata(
+            total_seq_lens=tokens
+        ),
+    )
+    torch.manual_seed(176)
+    rows = torch.randn(tokens + 1, width, device="cuda", dtype=torch.bfloat16)
+    rows[-1].zero_()
+    shard = rows[rank::2].contiguous()
+    layer = glm.Glm5NextLinearAttention.__new__(glm.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.hidden_size, layer.head_dim = width, dim
+    layer.kda_cp_async_input_gather = layer.do_fuse_qkvbfg = True
+    layer.split_sizes = (3 * heads * dim, heads, 2 * dim)
+    proj = torch.nn.Linear(
+        width, sum(layer.split_sizes), bias=False, device="cuda", dtype=rows.dtype
+    )
+    # Selecting individual features makes the projection exact in either GEMM.
+    proj.weight.zero_()
+    idx = torch.arange(proj.out_features, device="cuda")
+    proj.weight[idx, idx % width] = 1
+    layer.fused_qkvbfg_a_proj = proj
+    layer.fused_fg_b_proj = lambda gates: tuple(x.repeat(1, heads) for x in gates)
+    seen = []
+
+    def attention(batch, mixed_qkv, a, b):
+        seen.append((mixed_qkv, a, b))
+        q, k, v = mixed_qkv.reshape(1, tokens, 3, heads, dim).unbind(2)
+        return chunk_kda(
+            q,
+            k,
+            v,
+            -torch.nn.functional.softplus(a.float()).reshape_as(q),
+            b.float().sigmoid(),
+            initial_state=torch.zeros((1, heads, dim, dim), device="cuda"),
+            initial_state_indices=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    layer.attn = attention
+    layer.o_norm = lambda x, gate: x * gate.sigmoid()
+    layer.o_proj = lambda x: (x, None)
+
+    def require_async(shard, weight):
+        result = ap.try_kda_cp_async_projection(shard, weight)
+        assert result is not None
+        return result
+
+    # Supply the ordinary single-node NCCL collective without a serving coordinator.
+    def ordinary_gather(local):
+        out = local.new_empty(rows.shape)
+        dist.all_gather_into_tensor(out, local)
+        return out
+
+    with (
+        patch.object(glm, "get_parallel", return_value=parallel),
+        patch.object(interleave, "get_parallel", return_value=parallel),
+        patch.object(
+            interleave, "attn_cp_interleave_gather", side_effect=ordinary_gather
+        ),
+    ):
+        with patch.object(glm, "try_kda_cp_async_projection", return_value=None):
+            reference = layer(shard, batch)
+        with patch.object(
+            glm, "try_kda_cp_async_projection", side_effect=require_async
+        ) as fused:
+            actual = layer(shard, batch)
+            fused.assert_called_once()
+    assert actual.shape == reference.shape == (tokens + 1, heads * dim)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert actual[-1].count_nonzero().item() == 0
+    for observed, expected in zip(seen[1], seen[0], strict=True):
+        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+
+def _worker(rank, store, isolated, unsafe_ipc=False, forward_only=False):
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
     if isolated:
         os.environ["CUDA_VISIBLE_DEVICES"] = visible[rank]
@@ -80,7 +166,9 @@ def _worker(rank, store, isolated, unsafe_ipc=False):
             # Only one rank has an unsafe rendezvous path. Both ranks must
             # reject overlap before any symmetric-memory allocation/rendezvous.
             os.environ["TMPDIR"] = "/" + "x" * 128 if rank == 0 else "/tmp"
-        if isolated or unsafe_ipc:
+        if forward_only:
+            _check_interleaved_forward(rank, parallel)
+        elif isolated or unsafe_ipc:
             with patch(
                 "torch.distributed._symmetric_memory.get_symm_mem_workspace",
                 side_effect=AssertionError("unsupported group used symmetric memory"),
@@ -121,11 +209,16 @@ class TestKdaAsyncProjection(unittest.TestCase):
         if torch.cuda.device_count() < 2:
             self.skipTest("requires two CUDA GPUs")
 
-    def _run(self, isolated, unsafe_ipc=False):
+    def _run(self, isolated, unsafe_ipc=False, forward_only=False):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(
                 _worker,
-                args=(os.path.join(directory, "store"), isolated, unsafe_ipc),
+                args=(
+                    os.path.join(directory, "store"),
+                    isolated,
+                    unsafe_ipc,
+                    forward_only,
+                ),
                 nprocs=2,
                 join=True,
             )
@@ -135,6 +228,9 @@ class TestKdaAsyncProjection(unittest.TestCase):
 
     def test_one_rank_long_tmpdir_collective_fallback(self):
         self._run(False, unsafe_ipc=True)
+
+    def test_cp2_8191_token_interleaved_forward(self):
+        self._run(False, forward_only=True)
 
     def test_eager_and_changed_input_graph_replay(self):
         self._run(False)
