@@ -21,6 +21,7 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.srt.batch_invariant_ops.flashinfer_support import flashinfer_bi_supported
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
@@ -28,7 +29,6 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 # The class's chunk; boundaries are absolute multiples of it.
 KDA_BATCH_INVARIANT_CHUNK = 16
 KDA_BATCH_INVARIANT_HEAD_DIM = 128
-KDA_BATCH_INVARIANT_ARCHS = ((10, 0), (10, 3), (10, 7))
 # Leading fp32 values of a boundary state that identify it (FlashInfer's stamp width).
 _STAMP_VALUES = 8
 _FLASHINFER_REQUIREMENT = (
@@ -39,12 +39,14 @@ _FLASHINFER_REQUIREMENT = (
 
 def kda_batch_invariant_class_missing_reason() -> Optional[str]:
     """Why the installed FlashInfer cannot run the class here, or None when it can."""
-    capability = (
-        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-    )
-    if capability not in KDA_BATCH_INVARIANT_ARCHS:
-        return f"a GPU outside SM100, SM103 and SM107 ({capability})"
+    if not torch.cuda.is_available():
+        return "a launch without a CUDA device"
     try:
+        if not flashinfer_bi_supported(torch.cuda.current_device(), "recurrent_kda"):
+            return (
+                "a GPU outside the class's list, or no FlashInfer "
+                f"({torch.cuda.get_device_capability()})"
+            )
         from flashinfer import recurrent_kda  # noqa: F401
         from flashinfer.batch_invariant import fingerprint
         from flashinfer.batch_invariant.kda.api import (  # noqa: F401
@@ -192,11 +194,10 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
                 "batch-invariant KDA needs a state chunk size that is a multiple "
                 f"of {KDA_BATCH_INVARIANT_CHUNK}; got {state_chunk_size}"
             )
-        capability = torch.cuda.get_device_capability()
-        if capability not in KDA_BATCH_INVARIANT_ARCHS:
+        if not flashinfer_bi_supported(torch.cuda.current_device(), "recurrent_kda"):
             raise ValueError(
-                "batch-invariant KDA runs on SM100, SM103 and SM107; this GPU is "
-                f"SM{capability[0]}{capability[1]}"
+                "FlashInfer's batch-invariant KDA class does not run on this GPU "
+                f"({torch.cuda.get_device_capability()})"
             )
         try:
             from flashinfer import recurrent_kda

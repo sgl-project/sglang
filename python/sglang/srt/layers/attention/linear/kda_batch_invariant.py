@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -30,10 +31,11 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_cache_chunk_size,
 )
-from sglang.srt.utils.log_utils import rank0_log
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+
+logger = logging.getLogger(__name__)
 
 
 def kda_batch_invariant_unserved_feature(
@@ -270,13 +272,14 @@ def create_kda_batch_invariant_kernel(
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             kernel, reason = None, f"this FlashInfer build or state pool ({exc})"
     if kernel is None:
-        rank0_log(
+        # Every rank logs its own decision: ranks must agree.
+        logger.info(
             "Deterministic KDA keeps the Triton kernels (batch-invariant, but a "
             "decode step does not return its prefill bits): FlashInfer's "
             f"batch-invariant class does not serve {reason}."
         )
         return None
-    rank0_log(
+    logger.info(
         "Deterministic KDA: FlashInfer batch-invariant class "
         f"{kernel.fingerprint} serves prefill and decode"
     )
