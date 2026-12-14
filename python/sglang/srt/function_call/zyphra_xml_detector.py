@@ -120,22 +120,43 @@ _STRICT_VALIDATOR_CLS = validators.extend(
 
 def _resolve_local_ref(schema: Any, root_schema: Optional[dict]) -> Any:
     """Resolve local types for coercion. Validate against the original schema."""
-    if not isinstance(schema, dict) or "$ref" not in schema or not root_schema:
+    if not isinstance(schema, dict) or not root_schema:
         return schema
-    resolver = Registry().resolver_with_root(DRAFT202012.create_resource(root_schema))
-    seen = set()
-    while isinstance(ref := schema.get("$ref"), str) and ref.startswith("#"):
-        if ref in seen:
-            break
-        seen.add(ref)
-        try:
-            target = resolver.lookup(ref).contents
-        except (Unresolvable, ValueError):
-            break
-        if not isinstance(target, dict):
-            break
-        schema = {**target, **{k: v for k, v in schema.items() if k != "$ref"}}
-    return schema
+    resolver = None
+
+    def _resolve(node: Any, seen: frozenset[str]) -> Any:
+        nonlocal resolver
+        if not isinstance(node, dict):
+            return node
+        current = node
+        local_seen = seen
+        while isinstance(ref := current.get("$ref"), str) and ref.startswith("#"):
+            if ref in local_seen:
+                break
+            local_seen = local_seen | {ref}
+            if resolver is None:
+                resolver = Registry().resolver_with_root(
+                    DRAFT202012.create_resource(root_schema)
+                )
+            try:
+                target = resolver.lookup(ref).contents
+            except (Unresolvable, ValueError):
+                break
+            if not isinstance(target, dict):
+                break
+            current = {**target, **{k: v for k, v in current.items() if k != "$ref"}}
+        updates = {}
+        for key in ("anyOf", "oneOf", "allOf"):
+            items = current.get(key)
+            if isinstance(items, list):
+                resolved_items = [_resolve(item, local_seen) for item in items]
+                if any(new is not old for new, old in zip(resolved_items, items)):
+                    updates[key] = resolved_items
+        if updates:
+            current = {**current, **updates}
+        return current
+
+    return _resolve(schema, frozenset())
 
 
 def _convert_schema_floats(obj: Any) -> Any:
@@ -283,7 +304,7 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
             resolved_schema = _resolve_local_ref(param_schema, parameters)
             param_type = self._get_param_type(resolved_schema)
             if param_value.lower() == "null":
-                if _schema_allows_null(param_schema, parameters):
+                if _schema_allows_null(resolved_schema, parameters):
                     return None
                 if param_type in _STRING_PARAM_TYPES:
                     return param_value
