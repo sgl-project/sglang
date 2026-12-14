@@ -52,6 +52,8 @@ def handle_pd_role_switch(
     idle; rebuild failure is fatal to the instance (no in-place rollback)."""
     from sglang.srt.disaggregation import role_shape
 
+    if role_shape.dual():
+        return role_shape.handle(scheduler, recv_req)
     old_role = scheduler.disaggregation_mode.value
     new_role = (recv_req.new_role or "").lower()
 
