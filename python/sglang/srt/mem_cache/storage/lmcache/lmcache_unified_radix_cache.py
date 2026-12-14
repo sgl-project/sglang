@@ -36,6 +36,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
@@ -121,7 +124,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow is None or flow.total_hit is None or flow.cancelled:
             return result
 
-        total_hit = min(flow.total_hit, len(params.key), len(flow.key))
+        limit = min(len(params.key), len(flow.key))
+        total_hit = min(flow.total_hit, limit)
         local_hit = result.device_prefix_len
         skip = 0
         if flow.load is None:
@@ -138,6 +142,18 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             flow.loaded_skip_tokens = max(flow.loaded_skip_tokens, skip)
             if flow.load.result:
                 self._release_unused_loaded_slots(flow)
+        # FULL coverage can guide a checkpoint even when no state is restorable.
+        if self._mamba_component is not None:
+            full_hit = min(flow.lookup.full_hit_tokens or 0, limit)
+            if full_hit > max(result.full_kv_hit_length, total_hit):
+                result = result._replace(
+                    full_kv_hit_length=full_hit,
+                    mamba_branching_seqlen=branching_checkpoint_depth(
+                        full_hit,
+                        max(local_hit, total_hit),
+                        self._mamba_component.mamba_checkpoint_grid,
+                    ),
+                )
         if total_hit <= local_hit:
             return result
 
@@ -247,7 +263,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if total_hit is None:
                 return False
             flow.total_hit = min(total_hit, len(flow.key))
-            if flow.total_hit == 0:
+            if flow.total_hit == 0 and (
+                self._mamba_component is None or not flow.lookup.full_hit_tokens
+            ):
                 self._external_flows.pop(req_id)
         return True
 
