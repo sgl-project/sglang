@@ -1312,23 +1312,35 @@ class TestMooncakeStalledSession(CustomTestCase):
             {"slow": lambda index: int(index == 1000 and not release.wait(10))}
         )
         self._stall_worker_zero(manager, "slow", release)
-        queue = self._start(manager, 1, self._room(manager, 11, "slow"))
-        self.assertTrue(self._wait(lambda: queue.gets >= 3))
+        queue = self._start(
+            manager,
+            1,
+            self._room(manager, 11, "slow") + self._room(manager, 13, "slow"),
+        )
+        self.assertTrue(self._wait(lambda: queue.gets >= 5))
         self.assertEqual(manager._staging_outstanding[11], 1)
         manager.request_status[11] = KVPoll.Failed
         self.assertTrue(self._wait(lambda: 11 not in manager._staging_outstanding))
         manager._maybe_ack_drained_abort.assert_any_call(11)
+        # Room 13's chunk, deferred alone now, still waits out each poll.
+        gets = queue.gets
+        time.sleep(0.3)
+        self.assertLess(queue.gets - gets, 0.3 / 0.05 * 2 + 5)
         release.set()
-        # The worker goes on serving the session once the stall ends.
-        queue.put(self._room(manager, 12, "slow")[0])
-        self.assertTrue(
-            self._wait(lambda: manager.request_status[12] == KVPoll.Success)
-        )
+        # The worker goes on serving the session once the stall ends, and
+        # room 11 opened again is not held behind its dropped chunk.
+        (reopened,) = self._room(manager, 11, "slow")
+        reopened.prefill_kv_indices = [1150]
+        queue.put(reopened)
+        status = manager.request_status
+        self.assertTrue(self._wait(lambda: status[11] == status[13] == KVPoll.Success))
         self.assertNotIn(1100, [s[1] for s in self.sends])
+        self.assertIn(("slow", 1150), self.sends)
 
-    def _hold_after(self, durations, sizes=None):
+    def _hold_after(self, durations, sizes=None, invalid=0):
         """Worker 0 sends room 10's chunks to session "s": chunk i moves the
-        clock by durations[i], and the chunk after them is held. Returns the
+        clock by durations[i], and the chunk after them is held, behind
+        `invalid` rooms whose decode fails the aux-buffer check. Returns the
         manager and the held send's release once that send starts."""
         release = Event()
 
@@ -1341,8 +1353,18 @@ class TestMooncakeStalledSession(CustomTestCase):
             return int(not release.wait(10))
 
         manager = self._harness({"s": send})
-        chunks = len(durations) + 1
-        self._start(manager, 0, self._room(manager, 10, "s", chunks, sizes))
+        *sent, last = self._room(manager, 10, "s", len(durations) + 1, sizes)
+        bad = [self._room(manager, 20 + i, "bad")[0] for i in range(invalid)]
+        manager.decode_kv_args_table["bad"] = SimpleNamespace(
+            **{**vars(self.registration), "dst_aux_item_lens": None}
+        )
+
+        def validate(ptrs, item_lens):
+            if item_lens is None:
+                raise ValueError("aux buffer layout mismatch")
+
+        manager.validate_aux_buffers = validate
+        self._start(manager, 0, sent + bad + [last])
         self.addCleanup(release.set)
         held = 1000 + len(durations)
         self.assertTrue(self._wait(lambda: ("s", held) in self.sends))
@@ -1369,6 +1391,15 @@ class TestMooncakeStalledSession(CustomTestCase):
         # The first 150 ms send is clipped at the 50 ms floor; with the second
         # the held send's deadline is 410 ms.
         manager, release = self._hold_after([0.15, 0.15])
+        self._check_deadline(manager, release, sends_at=0.3, defers_at=0.5)
+
+    def test_failed_validation_is_not_sampled(self):
+        """Sends that fail the aux-buffer check before any transfer leave
+        the deadline of the test above as it was."""
+        # Sampled as 0 s sends, these three would cut the 410 ms to 139 ms.
+        manager, release = self._hold_after([0.15, 0.15], invalid=3)
+        status = manager.request_status
+        self.assertTrue(all(status[20 + i] == KVPoll.Failed for i in range(3)))
         self._check_deadline(manager, release, sends_at=0.3, defers_at=0.5)
 
     def test_deadline_scales_with_the_chunk_size(self):

@@ -3432,6 +3432,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_aux_item_lens,
                             )
                         except ValueError as exc:
+                            # Failed before any transfer: not a sample.
+                            send_n = 0
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room, failure_reason=str(exc)
                             )
