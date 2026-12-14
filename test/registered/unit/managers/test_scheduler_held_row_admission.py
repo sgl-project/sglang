@@ -102,6 +102,16 @@ class _BatchBuilt(Exception):
     pass
 
 
+class _DenseModelConfig:
+    """A model without a beam trie, as in the beam_search unit tests."""
+
+    hf_config = SimpleNamespace()
+    model_path = ""
+    vocab_size = 0
+    revision = None
+    is_draft_model = False
+
+
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
@@ -263,6 +273,56 @@ class TestHeldRowAdmission(CustomTestCase):
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
 
+    def _admit_with_beams(self, free_rows, waiting_widths, running_widths=()):
+        """Run one admission pass; return the number admitted and whether the
+        running batch ended up full. A width above 1 makes a beam request whose
+        members have not spawned yet."""
+
+        def make(rid, width, holds_row):
+            req = _Req(holds_row=holds_row, rid=rid)
+            req.finished = lambda: False
+            if width > 1:
+                req.beam_group = SimpleNamespace(
+                    beam_width=width, member_rows=None, retired=False
+                )
+            return req
+
+        running = [make(f"run{i}", w, True) for i, w in enumerate(running_widths)]
+        waiting = [make(f"r{i}", w, False) for i, w in enumerate(waiting_widths)]
+        s = self._scheduler(running=running, final_chunk=waiting[0], waiting=[])
+        move(items=waiting, dst=s.waiting_queue)
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: free_rows)
+        coordinator = BeamCoordinator(
+            model_config=_DenseModelConfig,
+            spec_algorithm=None,
+            dllm_enabled=False,
+            max_req_len=0,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            tree_cache=None,
+            future_map=None,
+        )
+        coordinator._num_live_groups = 1
+        s.beam_coordinator = coordinator
+        running_batch = ScheduleBatch(reqs=running)
+
+        def capture(can_run_list, *_args, **_kwargs):
+            raise _BatchBuilt(len(can_run_list))
+
+        admitted = 0
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=16),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            try:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None, running_batch=running_batch
+                )
+            except _BatchBuilt as built:
+                admitted = built.args[0]
+        return admitted, running_batch.batch_is_full
+
     def test_beam_request_is_admitted_when_the_free_rows_cover_its_group(self):
         # An ordinary request owns one row; a beam request owns beam_width rows
         # once its members spawn.
@@ -273,45 +333,27 @@ class TestHeldRowAdmission(CustomTestCase):
             (5, [1, 1, 4], 2),
         ):
             with self.subTest(free_rows=free_rows, widths=widths):
-                waiting = [
-                    _Req(holds_row=False, rid=f"r{i}") for i in range(len(widths))
-                ]
-                for req, width in zip(waiting, widths):
-                    req.finished = lambda: False
-                    if width > 1:
-                        req.beam_group = SimpleNamespace(
-                            beam_width=width, member_rows=None, retired=False
-                        )
-                s = self._scheduler(running=[], final_chunk=waiting[0], waiting=[])
-                move(items=waiting, dst=s.waiting_queue)
-                s.req_to_token_pool = SimpleNamespace(available_size=lambda: free_rows)
-                live_groups = SimpleNamespace(_num_live_groups=1)
-                s.beam_coordinator = SimpleNamespace(
-                    pending_member_rows=lambda batch: 0,
-                    pending_member_rows_of=lambda reqs: (
-                        BeamCoordinator.pending_member_rows_of(live_groups, reqs)
-                    ),
-                )
-                running_batch = ScheduleBatch(reqs=[])
-
-                def capture(can_run_list, *_args, **_kwargs):
-                    raise _BatchBuilt(len(can_run_list))
-
-                with (
-                    get_context().override_server_args(pp_max_micro_batch_size=16),
-                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
-                    patch("sglang.srt.managers.scheduler.set_time_batch"),
-                ):
-                    with self.assertRaises(_BatchBuilt) as built:
-                        s._get_new_batch_prefill_raw(
-                            prefill_delayer_single_pass=None,
-                            running_batch=running_batch,
-                        )
-                self.assertEqual(built.exception.args[0], num_admitted)
+                admitted, batch_is_full = self._admit_with_beams(free_rows, widths)
+                self.assertEqual(admitted, num_admitted)
                 # A full batch admits no one until a running request leaves.
-                self.assertEqual(
-                    running_batch.batch_is_full, num_admitted < len(widths)
+                self.assertEqual(batch_is_full, num_admitted < len(widths))
+
+    def test_beam_request_counts_rows_reserved_for_a_running_group(self):
+        # The members of a running beam_width=4 leader that have not spawned yet
+        # will take three of the free rows; spawned members already hold theirs.
+        # Each pair of cases sits one free row either side of fitting.
+        for free_rows, widths, num_admitted in (
+            (7, [4], 1),
+            (6, [4], 0),
+            (8, [1, 4], 2),
+            (7, [1, 4], 1),
+        ):
+            with self.subTest(free_rows=free_rows, widths=widths):
+                admitted, batch_is_full = self._admit_with_beams(
+                    free_rows, widths, running_widths=[4]
                 )
+                self.assertEqual(admitted, num_admitted)
+                self.assertEqual(batch_is_full, num_admitted < len(widths))
 
 
 if __name__ == "__main__":
