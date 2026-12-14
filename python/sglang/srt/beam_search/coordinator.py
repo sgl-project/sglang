@@ -657,6 +657,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def _abort_group(self, group: BeamGroup) -> None:
         group.state = BeamGroupState.FINISHED
+        # Clear both result slots so pack_beam_search_output emits None on abort.
         group.final_results = []
         group.packed_final = None
         leader = group.leader
@@ -674,6 +675,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group is None or group.retired:
             return
         group.state = BeamGroupState.FINISHED
+        # Clear both result slots so pack_beam_search_output emits None if streamed.
         group.final_results = []
         group.packed_final = None
         self._retire_group(group)

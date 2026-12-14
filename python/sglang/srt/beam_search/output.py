@@ -25,7 +25,12 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 
-from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
+from sglang.srt.beam_search.types import (
+    PACKED_SCORE_DTYPE,
+    PACKED_TOKEN_DTYPE,
+    BeamSearchSequence,
+    PackedBeamOutput,
+)
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
@@ -108,7 +113,7 @@ def decode_beam_search_output(
                 beam_output.texts = []
                 continue
             rows = (
-                np.frombuffer(beam_output.tokens_bytes, dtype="<i4")
+                np.frombuffer(beam_output.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
                 .reshape(beam_output.num_beams, beam_output.seq_len)
                 .tolist()
             )
@@ -213,11 +218,13 @@ def _build_beam_search_out_dict(
         if k <= 0:
             return {"beam_results": []}
         tokens = (
-            np.frombuffer(beam_search_output.tokens_bytes, dtype="<i4")
+            np.frombuffer(beam_search_output.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
             .reshape(k, seq_len)
             .tolist()
         )
-        scores = np.frombuffer(beam_search_output.scores_bytes, dtype="<f8").tolist()
+        scores = np.frombuffer(
+            beam_search_output.scores_bytes, dtype=PACKED_SCORE_DTYPE
+        ).tolist()
         shared_fr = beam_search_output.finish_reason
         first_meta = meta_info.copy()
         first_meta["completion_tokens"] = total_completion_tokens

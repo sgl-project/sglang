@@ -20,7 +20,12 @@ from sglang.srt.beam_search.output import (
     pack_beam_search_output,
     try_build_beam_search_out_dict,
 )
-from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
+from sglang.srt.beam_search.types import (
+    PACKED_SCORE_DTYPE,
+    PACKED_TOKEN_DTYPE,
+    BeamSearchSequence,
+    PackedBeamOutput,
+)
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
@@ -187,11 +192,11 @@ class TestBeamGroupFinalizePacked(CustomTestCase):
                 self.assertEqual(packed.seq_len, max_new_tokens)
 
                 toks = (
-                    np.frombuffer(packed.tokens_bytes, dtype="<i4")
+                    np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
                     .reshape(packed.num_beams, packed.seq_len)
                     .tolist()
                 )
-                scores = np.frombuffer(packed.scores_bytes, dtype="<f8").tolist()
+                scores = np.frombuffer(packed.scores_bytes, dtype=PACKED_SCORE_DTYPE).tolist()
                 self.assertEqual(toks, [r.tokens for r in expected])
                 for got, ref in zip(scores, expected):
                     self.assertAlmostEqual(got, ref.beam_score, places=12)
@@ -218,11 +223,11 @@ class TestBeamGroupFinalizePacked(CustomTestCase):
         self.assertEqual(packed.num_beams, 3)
 
         toks = (
-            np.frombuffer(packed.tokens_bytes, dtype="<i4")
+            np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
             .reshape(packed.num_beams, packed.seq_len)
             .tolist()
         )
-        scores = np.frombuffer(packed.scores_bytes, dtype="<f8").tolist()
+        scores = np.frombuffer(packed.scores_bytes, dtype=PACKED_SCORE_DTYPE).tolist()
         # Tie at -1.0 must preserve original order: token 20 before token 50.
         self.assertEqual(toks, [[40], [20], [50]])
         self.assertEqual(toks, [r.tokens for r in expected])
@@ -523,7 +528,7 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                     trim_matched_stop=_trim,
                 )
                 expected_packed_rows = (
-                    np.frombuffer(packed_carrier.tokens_bytes, dtype="<i4")
+                    np.frombuffer(packed_carrier.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
                     .reshape(packed_carrier.num_beams, packed_carrier.seq_len)
                     .tolist()
                 )
@@ -537,8 +542,8 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
     def test_msgpack_pickle_and_multi_tokenizer_slicing(self):
         # 1. Production-width (B=1800, seq_len=3) msgpack round-trip + wire-size guard.
         num_beams, seq_len = 1800, 3
-        toks = np.arange(num_beams * seq_len, dtype="<i4").reshape(num_beams, seq_len)
-        scores = np.linspace(-0.1, -10.0, num_beams, dtype="<f8")
+        toks = np.arange(num_beams * seq_len, dtype=PACKED_TOKEN_DTYPE).reshape(num_beams, seq_len)
+        scores = np.linspace(-0.1, -10.0, num_beams, dtype=PACKED_SCORE_DTYPE)
         fr = FINISH_LENGTH(length=seq_len).to_json()
 
         packed_carrier = PackedBeamOutput(

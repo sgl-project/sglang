@@ -34,7 +34,11 @@ import torch
 from sglang.srt.beam_search.fork import StagedOrphans
 from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
-from sglang.srt.beam_search.types import PackedBeamOutput
+from sglang.srt.beam_search.types import (
+    PACKED_SCORE_DTYPE,
+    PACKED_TOKEN_DTYPE,
+    PackedBeamOutput,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -318,17 +322,21 @@ class BeamGroup:
         assert self._device_final_tokens is not None
         assert self._device_final_cum_logprobs is not None
         total = self._device_final_tokens.shape[0]
+        # In serving total == beam_width and 1 <= num_return <= beam_width;
+        # clamp and guard k <= 0 defensively for direct callers / custom
+        # FinalSelect tensors (and to avoid negative Python slice indexing).
         k = min(self.num_return, self.beam_width, total)
         if k <= 0:
             return None
         denom = float(self.num_committed**self.length_penalty)
         scores = (
             np.ascontiguousarray(
-                self._device_final_cum_logprobs.cpu().numpy(), dtype="<f8"
+                self._device_final_cum_logprobs.cpu().numpy(), dtype=PACKED_SCORE_DTYPE
             )
             / denom
         )
-        # select_final_topk returns descending cum_logprob; O(n) guard handles unsorted inputs.
+        # Check if scores are out of descending order: the O(n) guard handles unsorted
+        # FinalSelect inputs (direct callers or a future sorted=False top-k).
         if total > 1 and bool(np.any(scores[:-1] < scores[1:])):
             order = np.argsort(-scores, kind="stable")[:k]
             toks = self._device_final_tokens.to(dtype=torch.int32).cpu().numpy()[order]
@@ -336,8 +344,12 @@ class BeamGroup:
         else:
             toks = self._device_final_tokens[:k].to(dtype=torch.int32).cpu().numpy()
             scores = scores[:k]
-        toks = np.ascontiguousarray(toks, dtype="<i4")
-        scores = np.ascontiguousarray(scores, dtype="<f8")
+        toks = np.ascontiguousarray(toks, dtype=PACKED_TOKEN_DTYPE)
+        scores = np.ascontiguousarray(scores, dtype=PACKED_SCORE_DTYPE)
+        # Raw cum_logprob is unused downstream (only length-normalized score is
+        # exposed as sequence_score), and device-history groups never end on
+        # stop tokens (matched_token is always None, so pack_beam_search_output
+        # attaches one shared FINISH_LENGTH for all beams).
         return PackedBeamOutput(
             tokens_bytes=toks.tobytes(),
             scores_bytes=scores.tobytes(),

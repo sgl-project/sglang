@@ -35,6 +35,17 @@ class BeamSearchSequence(msgspec.Struct, omit_defaults=True):
     beam_score: Optional[float] = None  # length-normalized; the sort key
 
 
+# Wire dtypes for PackedBeamOutput buffers :
+# - "<i4" (little-endian int32): halves D2H transfer and IPC size vs int64
+#   while covering all practical vocab sizes (< 2^31); explicit "<" makes raw
+#   tobytes()/frombuffer() independent of host endianness.
+# - "<f8" (little-endian float64): matches Python float precision when dividing
+#   cum_logprob by num_tokens**length_penalty so packed scores match finalize()
+#   without float32 rounding loss.
+PACKED_TOKEN_DTYPE = "<i4"
+PACKED_SCORE_DTYPE = "<f8"
+
+
 class PackedBeamOutput(msgspec.Struct, tag=True, array_like=True, omit_defaults=True):
     """Columnar fixed-length beam payload for device-history groups.
 
