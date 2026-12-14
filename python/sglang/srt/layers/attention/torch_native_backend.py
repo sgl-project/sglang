@@ -10,6 +10,7 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -49,6 +50,21 @@ class TorchNativeAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        self.forward_metadata = None
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.spec_algorithm == SpeculativeAlgorithm.GAAD
+        ):
+            # Verify carries prefix lengths only. GaaD has a single causal
+            # chain per row, so trailing padding cannot affect valid queries.
+            prefix = forward_batch.seq_lens
+            width = forward_batch.spec_info.draft_token_num
+            self.forward_metadata = (
+                prefix + width,
+                prefix,
+                torch.full_like(prefix, width),
+            )
+
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
             self.swa_out_cache_loc = self.runner_ids.ids_in(
                 IdSpaceKind.SLIDING_WINDOW, forward_batch.out_cache_loc
@@ -283,6 +299,21 @@ class TorchNativeAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
     ):
+        if (
+            self.forward_metadata is not None
+            and forward_batch.spec_info.draft_token_num == 1
+        ):
+            # Only the root is queried. Avoid materializing prefix-sized Q
+            # and running a full causal prefill to obtain its last row.
+            return self.forward_decode(
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                save_kv_cache,
+                seq_lens=self.forward_metadata[0],
+            )
         if layer.qk_head_dim != layer.v_head_dim:
             o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
         else:
@@ -315,6 +346,11 @@ class TorchNativeAttnBackend(AttentionBackend):
         if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
             causal = False
 
+        seq_lens, prefix_lens, extend_lens = self.forward_metadata or (
+            forward_batch.seq_lens,
+            forward_batch.extend_prefix_lens,
+            forward_batch.extend_seq_lens,
+        )
         self._run_sdpa_forward_extend(
             q_,
             o_,
@@ -322,9 +358,9 @@ class TorchNativeAttnBackend(AttentionBackend):
             self.kv_layers.read(layer.layer_id).value(),
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
-            forward_batch.seq_lens,
-            forward_batch.extend_prefix_lens,
-            forward_batch.extend_seq_lens,
+            seq_lens,
+            prefix_lens,
+            extend_lens,
             forward_batch.encoder_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,
@@ -349,6 +385,8 @@ class TorchNativeAttnBackend(AttentionBackend):
         layer: RadixAttention,
         forward_batch: ForwardBatch,
         save_kv_cache=True,
+        *,
+        seq_lens=None,
     ):
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.
@@ -394,7 +432,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             self.kv_layers.read(layer.layer_id).value(),
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
-            forward_batch.seq_lens,
+            forward_batch.seq_lens if seq_lens is None else seq_lens,
             forward_batch.encoder_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,

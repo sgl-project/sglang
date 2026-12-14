@@ -31,7 +31,7 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, GAAD, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
@@ -66,7 +66,7 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_num_draft_tokens: A[
         Optional[int],
-        "The number of tokens sampled from the draft model in Speculative Decoding.",
+        "The number of tokens sampled from the draft model in Speculative Decoding. For GAAD, this is the verification width including the root token (default 8).",
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],

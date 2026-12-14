@@ -143,6 +143,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 (
                     forward_batch.positions
                     if forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
                     else forward_batch.seq_lens - 1
                 ),
                 **(

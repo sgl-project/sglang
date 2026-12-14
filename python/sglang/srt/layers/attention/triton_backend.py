@@ -913,6 +913,11 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.device,
         )
+        # Packed GaaD rows end at the same total as the uniform bucket.
+        # Preserve the uniform offsets for graph-only padding requests.
+        offsets = getattr(spec_info, "gaad_query_offsets", None)
+        if offsets is not None:
+            qo_indptr[: offsets.numel()].copy_(offsets)
         kv_indptr = self._fill_kv_indptr_and_indices(
             plan,
             bs,
@@ -1302,6 +1307,10 @@ class TritonAttnBackend(AttentionBackend):
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
             mask_indptr = mask_indptr[: bs + 1]
             max_extend_len = num_tokens_per_req
+            offsets = getattr(spec_info, "gaad_query_offsets", None)
+            if offsets is not None:
+                qo_indptr = offsets.to(torch.int32)
+                max_extend_len = self.target_verify_num_tokens_per_req
             num_kv_splits = None
             attn_logits = None
             attn_lse = None
@@ -1562,6 +1571,8 @@ class TritonAttnBackend(AttentionBackend):
                 else None
             )
             max_extend_len = self._target_verify_num_tokens_per_req(spec_info)
+            if getattr(spec_info, "gaad_packed_verify", False):
+                max_extend_len = self.target_verify_num_tokens_per_req
             return ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,

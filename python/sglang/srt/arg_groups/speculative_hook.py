@@ -100,6 +100,9 @@ def _resolve_speculative_algorithm_alias(
 ) -> Optional[str]:
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
+    if speculative_algorithm == "GAAD" and speculative_draft_model_path is not None:
+        raise ValueError("GAAD does not use --speculative-draft-model-path.")
+
     is_gemma4_draft = False
     if speculative_draft_model_path:
         if speculative_algorithm == "DSPARK" and not kwargs:
@@ -1702,6 +1705,58 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
+
+
+def _handle_gaad(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    # HIP and XPU tree verification would silently use greedy sampling
+    # for stochastic rows. Only CPU has a single-row sampler fallback here.
+    if cfg.device not in ("cuda", "cpu") or get_platform().is_hip:
+        raise ValueError("GAAD only supports CUDA and CPU devices.")
+    if cfg.grammar_backend not in (None, "xgrammar"):
+        raise ValueError("GAAD requires --grammar-backend xgrammar.")
+    if cfg.disaggregation_mode != "null" or attn_dp_enabled_of(cfg):
+        raise ValueError("GAAD does not support disaggregation or DP attention.")
+    if cfg.speculative_ngram_external_corpus_path is not None:
+        raise ValueError("GAAD does not use an external NGRAM corpus.")
+    if cfg.speculative_use_rejection_sampling:
+        raise ValueError("GAAD does not support --speculative-use-rejection-sampling.")
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError(
+            "GAAD supports only a linear draft (--speculative-eagle-topk=1)."
+        )
+
+    width = cfg.speculative_num_draft_tokens
+    if width is None:
+        width = 8
+    if width < 2:
+        raise ValueError(
+            "GAAD requires --speculative-num-draft-tokens >= 2, including the root."
+        )
+    if cfg.device == "cuda" and width > 1024:
+        # The CUDA tree reconstruction kernel launches one thread per node.
+        raise ValueError(
+            "GAAD requires --speculative-num-draft-tokens <= 1024 on CUDA."
+        )
+    if cfg.speculative_num_steps not in (None, width - 1):
+        raise ValueError(
+            "GAAD requires --speculative-num-steps to equal --speculative-num-draft-tokens minus one."
+        )
+
+    # Grammar batches already retire early via ScheduleBatch.grammar_needs_sync.
+    # Leave ordinary CUDA batches on the overlapping scheduler.
+    _disable_overlap_schedule_for_cpu(server_args)
+    declare_resolution(
+        server_args,
+        "_handle_gaad",
+        enable_mixed_chunk=False,
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=width,
+        speculative_num_steps=width - 1,
+        max_running_requests=(
+            48 if cfg.max_running_requests is None else cfg.max_running_requests
+        ),
+    )
 
 
 def _handle_ngram(server_args: ServerArgs) -> None:

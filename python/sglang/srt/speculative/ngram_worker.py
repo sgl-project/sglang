@@ -79,6 +79,8 @@ def _derive_tree_links(
 
 class NGRAMWorker(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+    _uses_ngram_corpus = True
+    uses_causal_verify = False
 
     def alloc_memory_pool(self, **kwargs):
         # The target memory pool does not exist yet when __init__ runs.
@@ -102,7 +104,6 @@ class NGRAMWorker(BaseSpecWorker):
         self.model_runner = target_worker.model_runner
         self.page_size = get_schedule().page_size
         self.draft_token_num: int = get_spec().speculative_num_draft_tokens
-        self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -110,6 +111,11 @@ class NGRAMWorker(BaseSpecWorker):
         # alloc_memory_pool(), after the target pools are allocated.
         self.device = get_device().device
 
+        if not self._uses_ngram_corpus:
+            self.staged_tree_parts = None
+            return
+
+        self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
@@ -148,10 +154,12 @@ class NGRAMWorker(BaseSpecWorker):
 
     @property
     def draft_worker(self) -> Optional[EagleDraftWorkerBase]:
-        # NGRAM has no draft model; drafts come from the CPU-side corpus.
+        # Drafts are constructed on the host.
         return None
 
     def clear_cache_pool(self):
+        if not self._uses_ngram_corpus:
+            return
         # Drain queued inserts first, or they land after the reset.
         self.ngram_corpus.synchronize()
         self.ngram_corpus.reset()
@@ -235,7 +243,7 @@ class NGRAMWorker(BaseSpecWorker):
 
     def _prepare_draft_tokens(
         self, batch: ScheduleBatch
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, Optional[np.ndarray]]:
         bs = len(batch.reqs)
         stride = self.draft_token_num
 
@@ -305,6 +313,16 @@ class NGRAMWorker(BaseSpecWorker):
         )
         return req_drafts, mask
 
+    _host_tree_links = staticmethod(_derive_tree_links)
+
+    def _forward_verify(self, batch, pp_proxy_tensors):
+        return self.target_worker.forward_batch_generation(
+            batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
+        )
+
+    def _stage_draft_tokens(self, batch, flat_tokens, dst):
+        dst.copy_(torch.from_numpy(flat_tokens), non_blocking=True)
+
     def _prepare_for_speculative_decoding(self, batch: ScheduleBatch):
         # Decode-only: extend goes through the plain target forward, and an
         # IDLE batch must keep its forward_mode instead of being rewritten to
@@ -324,65 +342,102 @@ class NGRAMWorker(BaseSpecWorker):
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
         ones_masks = None
-        if USE_FULL_MASK and not _is_cpu:
+        if USE_FULL_MASK and not _is_cpu and self._uses_ngram_corpus:
             ones_masks = [
                 torch.ones(
-                    (self.draft_token_num, batch.seq_lens_cpu[i]), device=self.device
+                    (self.draft_token_num, batch.seq_lens_cpu[i]),
+                    dtype=torch.bool,
+                    device=self.device,
                 )
                 for i in range(bs)
             ]
 
         req_drafts, mask = self._prepare_draft_tokens(batch)
-        tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
-        draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
+        width = len(req_drafts) // bs
+        if width != self.draft_token_num:
+            # Kernels use packed row strides, not a view with gaps between rows.
+            size = bs * width
+            retrieve_index = retrieve_index.view(-1)[:size].view(bs, width)
+            retrieve_next_token = retrieve_next_token.view(-1)[:size].view(bs, width)
+            retrieve_next_sibling = retrieve_next_sibling.view(-1)[:size].view(
+                bs, width
+            )
+            positions = positions[:size]
+            tree_mask = tree_mask[: size * width]
+            draft_tokens = draft_tokens[:size]
 
-        # Staged for the grammar bitmask and the uncommitted output ids, derived
-        # after the verify launch below.
-        self.staged_tree_parts = (mask, req_drafts)
-
-        # generate positions and some indices using tree_mask
-        reconstruct_indices_from_tree_mask_func(
-            tree_mask,
-            batch.seq_lens,
-            positions,  # mutable
-            retrieve_index,  # mutable
-            retrieve_next_token,  # mutable
-            retrieve_next_sibling,  # mutable
-            bs,
-            self.draft_token_num,
-        )
-
-        # NOTE: QLEN_MASK is faster than FULL_MASK, but requires corresponding changes in flashinfer.
-        # Testing shows about 8% performance improvement (the effect is roughly proportional to batch size).
-        if USE_FULL_MASK and not _is_cpu:
-            tree_mask = []
-            mask = mask.reshape(bs, self.draft_token_num, self.draft_token_num)
-            # TODO(siyuan): the for loop here leads to significant overhead in large batch size. Can be written into a kernel.
-            for i in range(bs):
-                req_mask = torch.cat(
-                    (
-                        ones_masks[i],
-                        torch.from_numpy(mask[i]).to(
-                            device=self.device, non_blocking=True
-                        ),
-                    ),
-                    dim=1,
-                ).to(torch.bool)
-                tree_mask.append(req_mask.flatten())
-            tree_mask = torch.cat(tree_mask, dim=0)
-
-        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        self._stage_draft_tokens(batch, req_drafts, draft_tokens)
+        end_offset = batch.seq_lens + width
         batch.input_ids = draft_tokens
         batch.out_cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
             req_to_token=batch.req_to_token_pool.req_to_token,
             start_offset=batch.seq_lens,
-            end_offset=batch.seq_lens + self.draft_token_num,
+            end_offset=end_offset,
             batch_size=bs,
-            draft_token_num=self.draft_token_num,
+            draft_token_num=width,
             device=self.device,
         )
 
+        if mask is None and not _is_cpu:
+            # Dense CUDA: spec_prepare_for_decode already reserved this slot.
+            # Ordinary DECODE counts the root in seq_lens. The scheduler's
+            # forward isolation restores the original batch after sampling.
+            self.staged_tree_parts = None
+            batch.spec_info = None
+            batch.seq_lens = end_offset
+            if batch.seq_lens_cpu is not None:
+                batch.seq_lens_cpu = batch.seq_lens_cpu + 1
+            batch.orig_seq_lens = end_offset.to(torch.int32)
+            batch.seq_lens_sum = None
+            return
+
+        if mask is None:
+            # One root per row. Keep verify-state tracking for hybrid models,
+            # but skip tree construction and use the ordinary target sampler.
+            assert width == 1
+            self.staged_tree_parts = None
+            tree_mask.fill_(True)
+            positions.copy_(batch.seq_lens)
+            torch.arange(bs, out=retrieve_index.view(-1))
+            retrieve_next_token.fill_(-1)
+            retrieve_next_sibling.fill_(-1)
+        else:
+            tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
+            self.staged_tree_parts = (mask, req_drafts)
+            reconstruct_indices_from_tree_mask_func(
+                tree_mask,
+                batch.seq_lens,
+                positions,
+                retrieve_index,
+                retrieve_next_token,
+                retrieve_next_sibling,
+                bs,
+                width,
+            )
+
+        # NOTE: QLEN_MASK is faster than FULL_MASK, but requires corresponding changes in flashinfer.
+        # Testing shows about 8% performance improvement (the effect is roughly proportional to batch size).
+        if USE_FULL_MASK and not _is_cpu and not self.uses_causal_verify:
+            # The tree is already on the device. GaaD only knows the row
+            # width after planning, so pad it with the visible prefix here.
+            rows = tree_mask.view(bs, width, width)
+            if ones_masks is None:
+                tree_mask = torch.cat(
+                    [
+                        torch.nn.functional.pad(row, (prefix, 0), value=True).flatten()
+                        for row, prefix in zip(rows, batch.seq_lens_cpu.tolist())
+                    ]
+                )
+            else:
+                tree_mask = torch.cat(
+                    [
+                        torch.cat((prefix, row), dim=1).flatten()
+                        for row, prefix in zip(rows, ones_masks)
+                    ]
+                )
+
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
         prepare_mamba_track_for_verify(batch)
 
         batch.spec_info = NgramVerifyInput(
@@ -392,7 +447,7 @@ class NGRAMWorker(BaseSpecWorker):
             retrieve_index=retrieve_index,
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
-            draft_token_num=self.draft_token_num,
+            draft_token_num=width,
         )
 
     def insert_prompt_tails(self, batch: ScheduleBatch) -> None:
@@ -446,14 +501,24 @@ class NGRAMWorker(BaseSpecWorker):
         verify_input: NgramVerifyInput = batch.spec_info
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
 
-        if batch.forward_mode.is_target_verify():
-            # NGRAM watermark contexts use the full-mask layout.
+        direct_decode = batch.forward_mode.is_decode()
+        width = self.draft_token_num
+        if direct_decode:
+            width = 1
+        elif batch.forward_mode.is_target_verify():
+            width = verify_input.draft_token_num
+        root_only = width == 1 and self.draft_token_num > 1
+        verify_tree = batch.forward_mode.is_target_verify() and not root_only
+        if verify_tree:
+            causal = self.uses_causal_verify
             verify = self.model_runner.sampling_pipeline.bind_verify(
-                batch, VerifyRows.tree(verify_input, full_mask=True)
+                batch, VerifyRows.tree(verify_input, full_mask=not causal)
             )
-            batch_result = self.target_worker.forward_batch_generation(
-                batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
-            )
+            if causal:
+                # The sampler retains the tree links and the compact mask.
+                # Attention only needs the prefix and preceding real nodes.
+                verify_input.custom_mask = None
+            batch_result = self._forward_verify(batch, pp_proxy_tensors)
 
             logits_output, can_run_cuda_graph = (
                 batch_result.logits_output,
@@ -465,8 +530,8 @@ class NGRAMWorker(BaseSpecWorker):
                 # From the host tree rather than the device output: no readback to
                 # wait on, and deriving here keeps it under the verify forward.
                 mask, req_drafts = self.staged_tree_parts
-                retrieve_next_token_cpu, retrieve_next_sibling_cpu = _derive_tree_links(
-                    mask, bs, self.draft_token_num
+                retrieve_next_token_cpu, retrieve_next_sibling_cpu = (
+                    self._host_tree_links(mask, bs, width)
                 )
                 host_tree = HostVerifyTree.from_host(
                     retrieve_next_token_cpu,
@@ -476,7 +541,7 @@ class NGRAMWorker(BaseSpecWorker):
             logits, sampling_info = verify.adjust(
                 logits_output,
                 host_tree=host_tree,
-                # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
+                # The scheduler drains pending grammar updates before host drafting.
                 barrier=None,
             )
             accept = accept_draft_tree(
@@ -500,23 +565,30 @@ class NGRAMWorker(BaseSpecWorker):
                 batch,
                 accept_lens,
                 accept_index,
-                self.draft_token_num,
+                width,
             )
-            accept_tokens = predict[accept_index].flatten()
-            next_token_ids = accept_tokens
+            next_token_ids = predict[accept_index].flatten()
+            accept_tokens = next_token_ids
+            if width != self.draft_token_num:
+                # Scheduler merges and filters the relay across different
+                # rounds. Only this round's output can use a compact stride.
+                accept_tokens = torch.nn.functional.pad(
+                    next_token_ids.view(bs, width), (0, self.draft_token_num - width)
+                ).flatten()
 
-            # The KV mover expects drafts-only counts. NGRAM's
-            # accept_lens includes the bonus token, matching scheduler output.
-            num_correct_drafts_per_req = accept_lens - 1
-            move_accept_tokens_to_target_kvcache(
-                batch,
-                accept_index,
-                num_correct_drafts_per_req,
-                self.token_to_kv_pool_allocator,
-            )
+            # Only branching corpus drafts need KV compaction. A grammar
+            # chain is already in order; rejected slots are reused next step.
+            if self._uses_ngram_corpus:
+                move_accept_tokens_to_target_kvcache(
+                    batch,
+                    accept_index,
+                    accept_lens - 1,
+                    self.token_to_kv_pool_allocator,
+                )
             if on_publish is not None:
                 on_publish(new_seq_lens)
 
+        if verify_tree and self._uses_ngram_corpus:
             self._update_ngram_corpus(batch)
             # Erase match state of requests that left the decode batch.
             # req.finished() is unusable here: under overlap it flips at result
@@ -527,20 +599,37 @@ class NGRAMWorker(BaseSpecWorker):
             if departed_rids:
                 self.ngram_corpus.erase_match_state(list(departed_rids))
             self._prev_decode_rids = cur_rids
-            batch.forward_mode = ForwardMode.DECODE
 
-        else:
+        if not verify_tree:
             batch_result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors
             )
-            if batch.forward_mode.is_extend():
+            if self._uses_ngram_corpus and batch.forward_mode.is_extend():
                 self.insert_prompt_tails(batch)
             logits_output, predict, can_run_cuda_graph = (
                 batch_result.logits_output,
                 batch_result.next_token_ids,
                 batch_result.can_run_cuda_graph,
             )
-            new_seq_lens = batch.seq_lens.clone()
+            if root_only:
+                if direct_decode:
+                    new_seq_lens = batch.seq_lens
+                else:
+                    # A single-root verify still needs the hybrid state commit.
+                    new_seq_lens = batch.seq_lens + 1
+                    commit_mamba_states_after_verify(
+                        self.target_worker,
+                        batch,
+                        accept_lens,
+                        verify_input.retrieve_index.to(torch.int32),
+                        1,
+                    )
+                if batch.return_logprob:
+                    logits_output.next_token_logprobs = (
+                        logits_output.next_token_logprobs.view(bs, 1)
+                    )
+            else:
+                new_seq_lens = batch.seq_lens.clone()
 
             accept_tokens = torch.zeros(
                 bs, self.draft_token_num, dtype=torch.int32, device=self.device
@@ -551,6 +640,9 @@ class NGRAMWorker(BaseSpecWorker):
 
             if on_publish is not None:
                 on_publish(new_seq_lens)
+
+        if batch.forward_mode.is_target_verify():
+            batch.forward_mode = ForwardMode.DECODE
 
         # Construct the next draft input
         next_draft_input = NgramVerifyInput(
@@ -569,5 +661,6 @@ class NGRAMWorker(BaseSpecWorker):
             # it via on_publish instead.
             new_seq_lens=new_seq_lens,
             next_draft_input=next_draft_input,
+            speculative_output_stride=width if width != self.draft_token_num else None,
             speculative_num_draft_tokens=self.speculative_num_draft_tokens,
         )

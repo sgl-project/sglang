@@ -2020,7 +2020,10 @@ class Scheduler(
             )
         else:
             attn_backends = (self.tp_worker.model_runner.attn_backend,)
-        needs_cpu_seq_lens = decide_needs_cpu_seq_lens(attn_backends)
+        needs_cpu_seq_lens = decide_needs_cpu_seq_lens(
+            attn_backends,
+            causal_verify=getattr(self.draft_worker, "uses_causal_verify", False),
+        )
         needs_confidence_relay = decide_needs_confidence_relay()
         self.future_map = self.spec_algorithm.create_future_map(
             self.device,
@@ -6535,7 +6538,7 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
-        if self.spec_algorithm.is_ngram():
+        if self.spec_algorithm.uses_ngram_verify():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
                 self.future_map.stash(future_indices, payload)
