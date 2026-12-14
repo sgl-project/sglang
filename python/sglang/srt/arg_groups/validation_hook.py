@@ -379,7 +379,8 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
 
 def _validate_shortest_prefill_tiers(cfg: Any) -> None:
     small = cfg.shortest_prefill_small_bypass_tokens
-    soft = cfg.shortest_prefill_age_cap_s
+    # None until the resolution pipeline fills in the default.
+    soft = cfg.shortest_prefill_age_cap_s or 0.0
     hard = cfg.shortest_prefill_hard_age_cap_s
     if small < 0 or not math.isfinite(soft) or soft < 0:
         raise ValueError(

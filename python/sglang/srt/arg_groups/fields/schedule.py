@@ -144,9 +144,12 @@ class Schedule(msgspec.Struct):
         "With --schedule-policy shortest-prefill-first, requests with at most this many uncached tokens form a small class that is admitted shortest first ahead of the rest, behind only requests waiting at least the hard age cap; a prompt prefilled in chunks also leaves them room in each batch. 0 disables.",
     ] = 0
     shortest_prefill_age_cap_s: A[
-        float,
-        "With --schedule-policy shortest-prefill-first, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (--shortest-prefill-small-bypass-tokens) and ahead of the other requests. The wait is measured on a clock every rank of the attention group agrees on. 0 disables.",
-    ] = 0.0
+        Optional[float],
+        Arg(
+            help="With --schedule-policy shortest-prefill-first, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (--shortest-prefill-small-bypass-tokens) and ahead of the other requests, so no request waits unboundedly. The wait is measured on a clock every rank of the attention group agrees on. Unset: 240 with shortest-prefill-first (at most --shortest-prefill-hard-age-cap-s), and off with --shortest-prefill-aging-factor, pipeline parallelism or --dllm-algorithm, or with another policy. 0 disables.",
+            resolvable=True,
+        ),
+    ] = None
     shortest_prefill_hard_age_cap_s: A[
         Optional[float],
         "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Once one is prefilled in chunks, small requests share each batch with it only beyond --prefill-chunk-share-min-tokens, or beyond half the batch when that is 0. Unset: twice --shortest-prefill-age-cap-s.",

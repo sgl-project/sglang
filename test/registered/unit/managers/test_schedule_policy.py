@@ -353,12 +353,14 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
         super().setUp()
         self.planner = self.make_planner()
 
-    def make_planner(self, *, share_min_tokens=4096, schedule_policy=None):
+    def make_planner(
+        self, *, share_min_tokens=4096, schedule_policy=None, priority=False
+    ):
         return SchedulePlanner(
             policy=schedule_policy or "shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
-            enable_priority_scheduling=False,
+            enable_priority_scheduling=priority,
             schedule_low_priority_values_first=False,
             prefill_chunk_share_min_tokens=share_min_tokens,
             shortest_prefill_tiers=ShortestPrefillTiers.from_args(
@@ -366,8 +368,8 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
             ),
         )
 
-    def make_req(self, rid, uncached, *, entered=None, arrived=0):
-        req = _make_req(rid, "", list(range(uncached)))
+    def make_req(self, rid, uncached, *, entered=None, arrived=0, priority=None):
+        req = _make_req(rid, "", list(range(uncached)), priority=priority)
         req.full_untruncated_fill_ids = req.origin_input_ids[:]
         req.time_stats.wait_queue_entry_time = arrived
         req.prefill_queue_clock = entered
@@ -520,6 +522,39 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
         longer = [self.make_req(rid, 4000, entered=now) for rid in "ab"]
         self.assertIsNone(limit(longer))
         self.assertEqual(limit([self.make_req("c", 1000, entered=now)]), 8192 - 1024)
+
+    def test_tiers_order_requests_within_a_priority(self):
+        """With priority scheduling the priority goes first and the tiers order
+        each priority; a hard-aged request does not pass a higher priority, in
+        the queue or in the room its chunk leaves to the small class."""
+        now = 1000.0
+        self.planner = self.make_planner(priority=True)
+        queue = [
+            self.make_req("low_hard", 300000, entered=now - 500, priority=0),
+            self.make_req("low_small", 500, entered=now, priority=0),
+            self.make_req("high_rest", 300000, entered=now, priority=1),
+            self.make_req("high_small", 500, entered=now, priority=1),
+        ]
+        self.assertEqual(
+            self.rank(queue, now), ["high_small", "high_rest", "low_hard", "low_small"]
+        )
+        chunk = self.make_req("high_hard", 300000, entered=now - 500, priority=1)
+
+        def limit(waiting):
+            return self.planner.continuing_chunk_limit(
+                chunk,
+                waiting,
+                16384,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda reqs: True,
+            )
+
+        self.assertIsNone(limit([self.make_req("low", 2000, entered=now, priority=0)]))
+        self.assertEqual(
+            limit([self.make_req("high", 2000, entered=now, priority=1)]), 16384 - 2048
+        )
 
     def test_rejected_where_it_does_not_apply(self):
         with self.assertRaises(ValueError):

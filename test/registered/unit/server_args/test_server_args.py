@@ -73,6 +73,7 @@ from sglang.srt.arg_groups.memory_hook import (
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
@@ -6256,13 +6257,16 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
 
 class TestPrefillChunkShareArgs(CustomTestCase):
     def check(self, **kwargs):
-        ServerArgs(
+        args = ServerArgs(
             model_path="dummy",
             served_model_name="dummy",
             page_size=1,
             chunked_prefill_size=4096,
             **kwargs,
-        ).check_server_args()
+        )
+        args.resolve_once()
+        args.check_server_args()
+        return resolving_view(args)
 
     def test_rejected_before_the_scheduler_starts(self):
         """The engine checks the flag up front, not after each scheduler has
@@ -6272,6 +6276,7 @@ class TestPrefillChunkShareArgs(CustomTestCase):
             dict(
                 prefill_chunk_share_min_tokens=1024,
                 schedule_policy="shortest-prefill-first",
+                shortest_prefill_age_cap_s=0.0,
             ),
             dict(prefill_chunk_share_min_tokens=1024, schedule_policy="uniboost"),
         ):
@@ -6289,6 +6294,24 @@ class TestPrefillChunkShareArgs(CustomTestCase):
                     schedule_policy="shortest-prefill-first",
                     **tiers,
                 )
+
+    def test_age_cap_defaults_on_only_under_shortest_prefill_first(self):
+        """Unset, the soft age cap bounds every wait under shortest-prefill-first,
+        within a hard cap set alone; it stays off where the caps would be
+        rejected, so a default setup never fails validation."""
+        spf = dict(schedule_policy="shortest-prefill-first")
+        for kwargs, cap in [
+            (spf, 240.0),
+            (dict(**spf, shortest_prefill_hard_age_cap_s=100.0), 100.0),
+            (dict(**spf, shortest_prefill_age_cap_s=0.0), 0.0),
+            (dict(**spf, prefill_chunk_share_min_tokens=1024), 240.0),
+            ({}, 0.0),
+            (dict(**spf, shortest_prefill_aging_factor=0.5), 0.0),
+            (dict(**spf, pp_size=2, disable_overlap_schedule=True), 0.0),
+            (dict(**spf, dllm_algorithm="LowConfidence"), 0.0),
+        ]:
+            with self.subTest(**kwargs):
+                self.assertEqual(self.check(**kwargs).shortest_prefill_age_cap_s, cap)
 
     def test_tiers_rejected_where_they_do_not_apply(self):
         """The validator is the only guard for these: the planner checks only the
@@ -6311,7 +6334,11 @@ class TestPrefillChunkShareArgs(CustomTestCase):
             ),
             (dict(**spf, shortest_prefill_small_bypass_tokens=-1), "must be >= 0"),
             (
-                dict(**spf, shortest_prefill_hard_age_cap_s=60.0),
+                dict(
+                    **spf,
+                    shortest_prefill_age_cap_s=0.0,
+                    shortest_prefill_hard_age_cap_s=60.0,
+                ),
                 "requires --shortest-prefill-age-cap-s",
             ),
             (
