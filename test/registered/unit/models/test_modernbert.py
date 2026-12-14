@@ -824,6 +824,34 @@ class TestModernBertAttentionDP(CustomTestCase):
             self.assertIn("--dwdp-size", message)
             self.assertNotIn("--attn-dp-size", message)
 
+    def test_a_non_positive_attn_dp_keeps_the_generic_refusal(self):
+        """A zero or negative width is not this guard's input: the launcher names it."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            for value in (0, -1):
+                with self.subTest(value=value):
+                    refused = ServerArgs(
+                        model_path=model_path,
+                        device="cpu",
+                        tp_size=2,
+                        attn_dp_size=value,
+                    )
+                    with self.assertRaises(ValueError) as raised:
+                        refused.resolve_once()
+                    message = str(raised.exception)
+                    self.assertIn("--attn-dp-size must be positive", message)
+                    self.assertNotIn("ModernBERT shards its heads", message)
+
+    def test_a_zero_attn_cp_still_resolves(self):
+        """--attn-cp-size 0 reached no refusal before this check and still does not."""
+        with tempfile.TemporaryDirectory() as model_path:
+            self._checkpoint(model_path)
+            resolved = ServerArgs(
+                model_path=model_path, device="cpu", tp_size=2, attn_cp_size=0
+            )
+            resolved.resolve_once()
+            self.assertEqual(resolving_view(resolved).attn_cp_size, 0)
+
     def test_attn_dp_one_keeps_the_pool_and_the_model_in_step(self):
         """At attention DP 1 the pool's head count is the model's per-rank heads."""
         with tempfile.TemporaryDirectory() as model_path:

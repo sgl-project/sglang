@@ -42,7 +42,10 @@ def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict:
             "and does not support --enable-hierarchical-cache."
         )
     # Reads the resolved widths: a writer of them added after this step would
-    # bypass the refusal.
+    # bypass the refusal. A non-positive width is named by the generic
+    # --attn-dp-size check, not here.
+    if cfg.attn_dp_size < 1 or cfg.attn_cp_size < 1:
+        return {}
     attn_tp_size = cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size
     if attn_tp_size != cfg.tp_size or cfg.dcp_size > 1:
         # The model shards its heads over --tp-size; the KV pool sizes over the
@@ -55,10 +58,12 @@ def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict:
             culprits.append("--attn-cp-size")
         if cfg.dcp_size > 1:
             culprits.append("--dcp-size")
+        width = attn_tp_size // max(1, cfg.dcp_size)
+        width_text = f"{width} rank(s)" if width else "no attention rank"
         raise ValueError(
             f"ModernBERT shards its heads over --tp-size ({cfg.tp_size} ranks) while "
-            f"the KV pool sizes over the attention-TP width ({attn_tp_size}, after "
-            f"{' '.join(culprits)}), so the pool would hold more heads than each rank "
-            f"writes. Serve it with {' '.join(f'{flag} 1' for flag in culprits)}."
+            f"the KV pool sizes over {width_text} after {' '.join(culprits)}, so the "
+            "pool would hold more heads than each rank writes. Serve it with "
+            f"{' '.join(f'{flag} 1' for flag in culprits)}."
         )
     return {}
