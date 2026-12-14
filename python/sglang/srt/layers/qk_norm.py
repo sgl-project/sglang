@@ -261,7 +261,8 @@ def _fused_qk_gemma_rmsnorm_kernel(
     EPS: tl.constexpr,
     FP16: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    # int64: pid times a row or token stride passes INT32_MAX on a large batch.
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_HD)
     mask = cols < HEAD_DIM
     out_dtype = tl.float16 if FP16 else tl.bfloat16
@@ -347,7 +348,8 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
     EPS: tl.constexpr,
     FP16: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    # int64: pid times a row or token stride passes INT32_MAX on a large batch.
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_HD)
     mask = cols < HEAD_DIM
     out_dtype = tl.float16 if FP16 else tl.bfloat16
