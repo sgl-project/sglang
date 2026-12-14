@@ -157,6 +157,19 @@ class P2PWork:
             self.work.wait()
 
 
+def isend_outside_profiler(*args, **kwargs) -> torch.distributed.Work:
+    """``torch.distributed.isend`` with this thread's RecordFunctions off. A gloo send's
+    RecordFunction ends in ``wait()``; PP loops wait some sends rounds later, and after
+    the torch profiler stops, that write lands in freed host memory."""
+    torch.autograd._enable_record_function(False)
+    try:
+        return torch.distributed.isend(*args, **kwargs)
+    finally:
+        # Torch has no getter for this flag and SGLang turns it off nowhere else,
+        # so turning it back on restores the default.
+        torch.autograd._enable_record_function(True)
+
+
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
@@ -934,15 +947,11 @@ class GroupCoordinator:
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
 
-        # Prefer communicator-native fused API when provided.
+        # Prefer communicator-native fused API when provided. Errors propagate:
+        # a rank falling back alone would run another collective than its peers
+        # on the same buffers.
         if hasattr(ca_comm, "fused_allreduce_rmsnorm"):
-            try:
-                return ca_comm.fused_allreduce_rmsnorm(
-                    input_, residual_inp_, weight_, eps
-                )
-            except Exception:
-                # Fall back to custom_fused_ar_rms path below.
-                pass
+            return ca_comm.fused_allreduce_rmsnorm(input_, residual_inp_, weight_, eps)
 
         if not hasattr(ca_comm, "custom_fused_ar_rms"):
             return None
@@ -1820,7 +1829,7 @@ class GroupCoordinator:
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
-        send_func = torch.distributed.isend if async_send else torch.distributed.send
+        send_func = isend_outside_profiler if async_send else torch.distributed.send
 
         # Serialize object to tensor and get the size as well
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
@@ -2007,6 +2016,9 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+        host_send_func = (
+            isend_outside_profiler if async_send else torch.distributed.send
+        )
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -2018,8 +2030,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            work = send_func(tensor, self.ranks[dst], group=comm_group)
+            if tensor.is_cpu:
+                work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
+            else:
+                work = send_func(tensor, self.ranks[dst], group=group)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works
@@ -2423,6 +2437,7 @@ _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
+_LM_HEAD_VP: Optional[GroupCoordinator] = None
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2515,7 +2530,14 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+                _LM_HEAD_VP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2680,6 +2702,7 @@ def init_distributed_environment(
     moe_a2a_backend: Optional[str] = None,
     recovered_rank: bool = False,
     max_world_size: Optional[int] = None,
+    elastic_mooncake_ep_enabled: bool = False,
 ):
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -2736,15 +2759,19 @@ def init_distributed_environment(
             _WORLD_BACKEND_ACTIVE_RANKS = active_ranks
             _WORLD_BACKEND_RANKS = list(range(ar_size))
 
-        # Global TCPStore for NIXL and for the elastic-EP cohort barriers.
-        if moe_a2a_backend == "nixl" or backend == "mooncake":
+        # Global TCPStore for NIXL, elastic Mooncake EP buffers, and elastic-EP
+        # cohort barriers.
+        needs_mooncake_store = backend == "mooncake" or (
+            moe_a2a_backend == "mooncake" and elastic_mooncake_ep_enabled
+        )
+        if moe_a2a_backend == "nixl" or needs_mooncake_store:
             scalable = max_world_size is not None and max_world_size > world_size
             _create_global_tcp_store(
                 rank,
                 world_size,
                 dist_init_addr=distributed_init_method,
                 allow_dynamic_membership=recovered_rank or scalable,
-                required=backend == "mooncake",
+                required=needs_mooncake_store,
             )
 
     # set the local rank
@@ -3046,6 +3073,30 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _LM_HEAD_VP
+    assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
+    lm_head_vp_size = parallel.lm_head_vp_size
+    if lm_head_vp_size > 1 and lm_head_vp_size == tensor_model_parallel_size:
+        _LM_HEAD_VP = _TP
+    elif lm_head_vp_size > 1 and lm_head_vp_size == attn_tp_size:
+        _LM_HEAD_VP = _ATTN_TP
+    elif lm_head_vp_size > 1:
+        # Contiguous ranks: the size divides TP, so groups never cross PP stages.
+        _LM_HEAD_VP = init_model_parallel_group(
+            [
+                list(range(start, start + lm_head_vp_size))
+                for start in range(0, world_size, lm_head_vp_size)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="lm_head_vp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3218,6 +3269,7 @@ def initialize_model_parallel(
         "attn_cp_group": _ATTN_CP,
         "shared_experts_tp_group": _SHARED_EXPERTS_TP,
         "dcp_group": _DCP,
+        "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
         **{name: group for name, group in built.items() if group is not None}
@@ -3488,11 +3540,15 @@ def get_moe_tensor_parallel_rank():
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
+    from sglang.srt.distributed.device_communicators.vocab_exchange import (
+        vocab_gather_for,
+    )
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
     get_resources().attn_tp_push_comm = None
@@ -3502,7 +3558,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3513,8 +3569,9 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _LM_HEAD_VP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 
