@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
+from sglang.srt.layers.quantization.npu_mxfp4_w4a4 import Mxfp4W4A4Config
 from sglang.srt.layers.quantization.nvfp4_online import NvFp4OnlineConfig
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
@@ -2006,6 +2007,134 @@ class TestModelConfigOnlineProvenanceAndContract(CustomTestCase):
         self.assertNotIn(
             "speculative_draft_model_online_quantization", ergo_explicit_overrides
         )
+
+    def test_npu_mxfp4_legacy_quantization_routes_and_warns_once(self):
+        with (
+            tempfile.TemporaryDirectory() as bf16_dir,
+            tempfile.TemporaryDirectory() as modelslim_dir,
+            patch.dict(QUANTIZATION_METHODS, {"mxfp4": Mxfp4W4A4Config}),
+        ):
+            _write_hf_checkpoint(bf16_dir)
+            _write_hf_checkpoint(
+                modelslim_dir,
+                modelslim_desc={
+                    "model_quant_type": "W8A8",
+                    "model.layers.0.self_attn.q_proj.weight": "W8A8",
+                },
+            )
+
+            # 1. Target --quantization mxfp4 on NPU routes to online_quantization="mxfp4"
+            print_warning_once.cache_clear()
+            sa_target = ServerArgs(
+                model_path=bf16_dir,
+                device="npu",
+                quantization="mxfp4",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="npu",
+                ),
+                self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+            ):
+                handle_missing_default_values(sa_target)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("--quantization mxfp4", logs.output[0])
+            self.assertIn("--online-quantization mxfp4", logs.output[0])
+            self.assertIsNone(resolution_result(sa_target, "quantization"))
+            self.assertEqual(
+                resolution_result(sa_target, "online_quantization"), "mxfp4"
+            )
+            self.assertEqual(
+                resolution_result(
+                    sa_target, "speculative_draft_model_online_quantization"
+                ),
+                "mxfp4",
+            )
+            mc_target = ModelConfig.from_server_args(sa_target)
+            self.assertIsNone(mc_target.checkpoint_quantization)
+            self.assertEqual(mc_target.online_quantization, "mxfp4")
+            self.assertEqual(mc_target.quantization, "mxfp4")
+            self.assertIsInstance(
+                get_quant_config(mc_target, LoadConfig(), {}), Mxfp4W4A4Config
+            )
+
+            # 2. Draft --speculative-draft-model-quantization mxfp4 on NPU routes with draft warning
+            print_warning_once.cache_clear()
+            sa_draft = ServerArgs(
+                model_path=bf16_dir,
+                device="npu",
+                speculative_draft_model_quantization="mxfp4",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="npu",
+                ),
+                self.assertLogs("sglang.srt.utils.log_utils", level="WARNING") as logs,
+            ):
+                handle_missing_default_values(sa_draft)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(
+                "--speculative-draft-model-quantization mxfp4", logs.output[0]
+            )
+            self.assertIn(
+                "--speculative-draft-model-online-quantization mxfp4", logs.output[0]
+            )
+            self.assertIsNone(
+                resolution_result(sa_draft, "speculative_draft_model_quantization")
+            )
+            self.assertEqual(
+                resolution_result(
+                    sa_draft, "speculative_draft_model_online_quantization"
+                ),
+                "mxfp4",
+            )
+            self.assertIs(
+                resolution_result(
+                    sa_draft, "_speculative_draft_online_quantization_explicitly_set"
+                ),
+                True,
+            )
+            self.assertIs(
+                resolution_result(
+                    sa_draft, "_speculative_draft_quantization_explicitly_set"
+                ),
+                False,
+            )
+
+            # 3. Draft conflict with --speculative-draft-model-online-quantization unquant fails fast without warning
+            print_warning_once.cache_clear()
+            sa_conflict = ServerArgs(
+                model_path="dummy",
+                device="npu",
+                speculative_draft_model_quantization="mxfp4",
+                speculative_draft_model_online_quantization="unquant",
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_device",
+                    return_value="npu",
+                ),
+                self.assertNoLogs("sglang.srt.utils.log_utils", level="WARNING"),
+                self.assertRaises(ValueError),
+            ):
+                handle_missing_default_values(sa_conflict)
+
+            # 4. Offline ModelSlim checkpoint + --quantization mxfp4 on NPU fails fast
+            print_warning_once.cache_clear()
+            sa_modelslim = ServerArgs(
+                model_path=modelslim_dir,
+                device="npu",
+                quantization="mxfp4",
+            )
+            with patch(
+                "sglang.srt.arg_groups.serving_hook.get_device",
+                return_value="npu",
+            ):
+                handle_missing_default_values(sa_modelslim)
+            with self.assertRaisesRegex(ValueError, "modelslim"):
+                ModelConfig.from_server_args(sa_modelslim)
 
 
 if __name__ == "__main__":

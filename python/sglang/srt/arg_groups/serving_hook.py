@@ -12,6 +12,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.choices import (
     DEPRECATED_QUANTIZATION_TO_ONLINE,
+    DUAL_MODE_QUANTIZATION_METHODS,
     normalize_online_quantization,
     quantization_flags,
     warn_deprecated_quantization_for_online,
@@ -555,14 +556,12 @@ def _route_or_reject_legacy_online_quantization(
     quant: str,
     *,
     is_draft_model: bool,
+    reject_routing_for_unquant: bool = False,
 ) -> str | None:
-    """Route legacy pure-runtime `--quantization` values or reject new ones."""
+    """Route legacy runtime `--quantization` values or reject new ones."""
     lowered_quant = quant.lower()
-    if lowered_quant in DEPRECATED_QUANTIZATION_TO_ONLINE:
-        return warn_deprecated_quantization_for_online(
-            lowered_quant, is_draft_model=is_draft_model
-        )
-    if lowered_quant != "unquant":
+    is_routable = lowered_quant in DEPRECATED_QUANTIZATION_TO_ONLINE
+    if not is_routable and lowered_quant != "unquant":
         from sglang.srt.layers.quantization import (
             get_quantization_capabilities,
             is_quantization_method_supported,
@@ -571,14 +570,29 @@ def _route_or_reject_legacy_online_quantization(
         if is_quantization_method_supported(lowered_quant):
             quant_caps = get_quantization_capabilities(lowered_quant)
             if not quant_caps.supports_offline and quant_caps.supports_online:
-                quant_flag, online_flag = quantization_flags(is_draft_model)
-                raise ValueError(
-                    f"Quantization method '{quant}' is a runtime-only "
-                    "quantization method and cannot be passed via "
-                    f"`{quant_flag}`. Use `{online_flag} {lowered_quant}` "
-                    "instead."
-                )
-    return None
+                # Dual-mode names whose active backend only supports online mode
+                # (e.g. `mxfp4` -> `Mxfp4W4A4Config` on Ascend NPU) keep legacy
+                # `--quantization` deprecation routing just like pure-runtime aliases.
+                if lowered_quant in DUAL_MODE_QUANTIZATION_METHODS:
+                    is_routable = True
+                else:
+                    quant_flag, online_flag = quantization_flags(is_draft_model)
+                    raise ValueError(
+                        f"Quantization method '{quant}' is a runtime-only "
+                        "quantization method and cannot be passed via "
+                        f"`{quant_flag}`. Use `{online_flag} {lowered_quant}` "
+                        "instead."
+                    )
+    if not is_routable:
+        return None
+    if reject_routing_for_unquant:
+        quant_flag, online_flag = quantization_flags(is_draft_model)
+        raise ValueError(
+            f"Cannot combine `{quant_flag} {quant}` with `{online_flag} unquant`."
+        )
+    return warn_deprecated_quantization_for_online(
+        lowered_quant, is_draft_model=is_draft_model
+    )
 
 
 def _validate_dual_quantization_flags(
@@ -750,16 +764,10 @@ def handle_missing_default_values(server_args: Any):
             )
 
     if draft_quant is not None and draft_online is None:
-        if (
-            draft_quant.lower() in DEPRECATED_QUANTIZATION_TO_ONLINE
-            and draft_online_explicit
-        ):
-            raise ValueError(
-                f"Cannot combine `--speculative-draft-model-quantization {draft_quant}` "
-                "with `--speculative-draft-model-online-quantization unquant`."
-            )
         routed_draft = _route_or_reject_legacy_online_quantization(
-            draft_quant, is_draft_model=True
+            draft_quant,
+            is_draft_model=True,
+            reject_routing_for_unquant=draft_online_explicit,
         )
         if routed_draft is not None:
             draft_online = routed_draft

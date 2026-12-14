@@ -74,14 +74,19 @@ QUANTIZATION_CHOICES = [
     "humming",
 ]
 
-ONLINE_QUANTIZATION_CHOICES = [
-    # Dual-mode formats (valid for both --quantization and --online-quantization)
+_DUAL_MODE_QUANTIZATION_METHODS = (
     "fp8",
     "mxfp8",
     "mxfp4",
     "bitsandbytes",
     "mlx_q4",
     "mlx_q8",
+)
+DUAL_MODE_QUANTIZATION_METHODS = frozenset(_DUAL_MODE_QUANTIZATION_METHODS)
+
+ONLINE_QUANTIZATION_CHOICES = [
+    # Dual-mode formats (valid for both --quantization and --online-quantization)
+    *_DUAL_MODE_QUANTIZATION_METHODS,
     # Pure runtime quantization targets
     "nvfp4",
     "nvfp4_online",  # Deprecated alias for "nvfp4"
