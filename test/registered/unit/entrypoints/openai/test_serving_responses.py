@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.sampling_params import REQUEST_REASONING_GATED_EBNF_KEY
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1679,6 +1680,72 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+class WholeTurnGrammarTestCase(CustomTestCase):
+    def test_create_responses_keeps_the_whole_turn_grammar(self):
+        """/v1/responses never runs the post-reasoning variant of a whole-turn
+        tool grammar.
+
+        The variant ends the reasoning only at the think-end token ids and lets
+        the reasoning spell the text, but this path's reasoning parser splits at
+        the text, so it would hand the rest of the reasoning back as the answer.
+        """
+        serving = make_serving()
+        serving.default_chat_template_kwargs = None
+        built = []
+
+        def build_gated():
+            built.append(True)
+            return 'root ::= "after"'
+
+        rendered = MessageProcessingResult(
+            prompt="prompt",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+            tool_call_constraint=("full_assistant_ebnf", 'root ::= "whole"'),
+            require_reasoning=True,
+            reasoning_gated_ebnf=build_gated,
+        )
+        captured = {}
+
+        async def fake_generate(
+            request_id, request_prompt, adapted_request, sampling_params, context, **_
+        ):
+            captured["sampling_params"] = adapted_request.sampling_params
+            context.append_output(
+                {
+                    "text": "done",
+                    "meta_info": {
+                        "prompt_tokens": 3,
+                        "completion_tokens": 1,
+                        "cached_tokens": 0,
+                    },
+                }
+            )
+            yield context
+
+        serving._generate_with_builtin_tools = fake_generate
+        serving._process_messages = Mock(return_value=rendered)
+        request = ResponsesRequest(
+            model="x", input="answer", request_id="resp_whole_turn", store=False
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
+        ) as parser_cls:
+            parser_cls.return_value.parse_non_stream.return_value = (None, "done")
+            asyncio.run(serving.create_responses(request))
+        params = captured["sampling_params"]
+        self.assertTrue(params.get("ebnf_full_assistant"))
+        self.assertEqual(params.get("ebnf"), 'root ::= "whole"')
+        self.assertNotIn(
+            REQUEST_REASONING_GATED_EBNF_KEY, params.get("custom_params") or {}
+        )
+        self.assertEqual(built, [])
 
 
 if __name__ == "__main__":
