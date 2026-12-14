@@ -1,5 +1,6 @@
 """Declared payloads preserve identity through reset, relocation and checkpointing."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -21,11 +22,13 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
-    DerivedPartDecl,
+    FullLifetime,
     MHAGeometry,
     StateGeometry,
+    StateLifetime,
     StateReplay,
     TensorPartDecl,
+    WindowLifetime,
     kv_layer_decls,
     with_state_ple,
     with_state_replay,
@@ -90,7 +93,6 @@ class _StateRequestKV(_RequestKV):
 def _build(
     *,
     extra=(),
-    derived=(),
     state=False,
     gamma=None,
     replay=None,
@@ -103,19 +105,21 @@ def _build(
     lazy_compaction=True,
     enable_mamba_extra_buffer=False,
     setup=True,
+    geometry=None,
 ):
     if setup:
         setup_allocator_context()
     dense = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
     )
-    geometry = StateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-        extra_parts=extra,
-    )
+    if geometry is None:
+        geometry = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+            extra_parts=extra,
+        )
     if replay is not None:
         geometry = with_state_replay(
             geometry, replay, layer_ids=(1, 2), speculative_num_draft_tokens=gamma
@@ -145,7 +149,6 @@ def _build(
         decls,
         page_size=4,
         speculative_num_draft_tokens=gamma,
-        derived_parts=derived,
         fused_draft=fused_draft,
     )
     inputs = KVSizingInputs(
@@ -182,7 +185,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.hicache_storage import HiCacheFile
         from sglang.srt.mem_cache.kv.decl import MLAGeometry
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.mla_host_dedup import mla_host_dedup_eligible
@@ -206,9 +208,12 @@ class TestDeclaredParts(CustomTestCase):
             page_size=4,
             fused_draft=FusedDraftPlacement.from_counts(
                 counts={"full": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                geometries={
+                    "full": MHAGeometry(
+                        head_num=1,
+                        head_dim=8,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
             ),
@@ -300,8 +305,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -316,17 +319,15 @@ class TestDeclaredParts(CustomTestCase):
             ):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=8,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=8,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={
-                        "draft_swa": DraftBand(kind="window", window=draft_window)
-                    },
+                    lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
                 )
                 storage, _, _ = _build(
                     fused_draft=placement, full_tokens=128, window_tokens=32
@@ -421,8 +422,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
@@ -443,17 +442,15 @@ class TestDeclaredParts(CustomTestCase):
                 ):
                     placement = FusedDraftPlacement.from_counts(
                         counts={"draft_swa": [1, 1]},
-                        regions={
-                            "draft_swa": DenseDraftRegion(
-                                lane_num=2,
+                        geometries={
+                            "draft_swa": MHAGeometry(
                                 head_num=1,
                                 head_dim=8,
-                                store_dtype=torch.bfloat16,
+                                v_head_dim=8,
+                                kv_cache_dtype=torch.bfloat16,
                             )
                         },
-                        new_bands={
-                            "draft_swa": DraftBand(kind="window", window=draft_window)
-                        },
+                        lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
                     )
                     storage, _, _ = _build(fused_draft=placement)
                     a = storage.allocator
@@ -531,8 +528,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -546,15 +541,15 @@ class TestDeclaredParts(CustomTestCase):
             ):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1, 1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=2,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=8,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=8,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+                    lifetimes={"draft_swa": WindowLifetime(window=8)},
                 )
                 storage, _, _ = _build(fused_draft=placement)
                 a = storage.allocator
@@ -846,12 +841,8 @@ class TestDeclaredParts(CustomTestCase):
             conv_dtype=torch.float32,
             temporal_state_shape=(1024, 1024),
             temporal_dtype=torch.float32,
-            scratch_parts=(
-                TensorPartDecl(
-                    name="intermediate", shape=(4 * 1024 * 1024,), dtype=torch.float32
-                ),
-            ),
         )
+        # Four verify steps of a 4 MiB state: 16 MiB of scratch per request.
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -860,6 +851,7 @@ class TestDeclaredParts(CustomTestCase):
                 state_geometry=state,
             ),
             page_size=4,
+            speculative_num_draft_tokens=4,
         )
         inp = KVSizingInputs(
             budget_bytes=512 * 1024 * 1024,
@@ -870,14 +862,19 @@ class TestDeclaredParts(CustomTestCase):
             alignment=4096,
         )
         sized = size_plan(plan, inp)
-        smaller_estimate = size_plan(
-            plan, msgspec.structs.replace(inp, max_running_requests=8)
-        )
-        self.assertEqual(sized, smaller_estimate)
         self.assertGreaterEqual(sized.max_running_requests, 1)
-        self.assertLess(sized.max_running_requests, 8)
-        self.assertEqual(sized.scratch_rows, sized.max_running_requests + 1)
-        self.assertEqual(sized.request_rows, sized.scratch_rows)
+        # The scratch, not the ask, bounds concurrency: asking for just above
+        # what fits sizes the same storage.
+        self.assertLess(sized.max_running_requests, 48)
+        closer_ask = size_plan(
+            plan,
+            msgspec.structs.replace(
+                inp, max_running_requests=sized.max_running_requests + 1
+            ),
+        )
+        self.assertEqual(sized, closer_ask)
+        self.assertGreaterEqual(sized.full_tokens, inp.context_len)
+        self.assertEqual(sized.request_rows, sized.max_running_requests + 1)
         self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, inp.budget_bytes)
         frozen = size_plan(
             plan,
@@ -885,7 +882,7 @@ class TestDeclaredParts(CustomTestCase):
             frozen=sized,
         )
         self.assertEqual(frozen.fixed, sized.fixed)
-        self.assertEqual(frozen.scratch_rows, sized.scratch_rows)
+        self.assertEqual(frozen.request_rows, sized.request_rows)
         self.assertLessEqual(frozen.max_running_requests, sized.max_running_requests)
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 
@@ -1038,8 +1035,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized.fixed[0].bytes, expected_table)
         self.assertEqual(
             sized.units("mamba"),
-            int((sized.total_bytes - plan.sink_bytes()) * 0.2)
-            // plan.sub_pool("mamba").spec.entry_bytes(),
+            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").spec.entry_bytes(),
         )
         smaller = size_plan(
             plan, msgspec.structs.replace(inp, budget_bytes=700000), frozen=sized
@@ -1049,37 +1045,6 @@ class TestDeclaredParts(CustomTestCase):
         self.assertLess(smaller.total_bytes, sized.total_bytes)
         self.assertLessEqual(smaller.full_tokens, sized.full_tokens)
         self.assertLessEqual(smaller.max_running_requests, sized.max_running_requests)
-
-    def test_derived_extent_is_in_the_total_budget(self):
-        _, plan, _ = _build(
-            derived=(
-                DerivedPartDecl(
-                    sub_pool="full",
-                    part=TensorPartDecl(
-                        name="compressed", shape=(32, 8), dtype=torch.float32
-                    ),
-                ),
-            )
-        )
-        inp = KVSizingInputs(
-            budget_bytes=1 << 20,
-            context_len=64,
-            req_to_token_row_width=64,
-            max_running_requests=3,
-            alignment=256,
-        )
-        sized = size_plan(plan, inp)
-        self.assertLessEqual(sized.total_bytes + sized.fixed_bytes, inp.budget_bytes)
-        page_bytes = plan.owner().unit * plan.owner().spec.entry_bytes()
-        blob = plan.derived_parts[0].part.row_bytes
-        self.assertEqual(sized.fixed[-1].bytes, sized.total_bytes // page_bytes * blob)
-        next_cost = (
-            sized.total_bytes
-            + 256
-            + sized.fixed[0].bytes
-            + (sized.total_bytes + 256) // page_bytes * blob
-        )
-        self.assertGreater(next_cost, inp.budget_bytes)
 
     def test_state_target_does_not_cap_the_state_band(self):
         storage, _, sized = _build(state=True)
@@ -1095,8 +1060,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1105,12 +1068,12 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=256)},
+            lifetimes={"draft_swa": WindowLifetime(window=256)},
         )
         for lazy in (True,):
             with self.subTest(lazy=lazy):
@@ -1235,8 +1198,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1245,12 +1206,12 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         for lazy, demand in ((lazy, n) for lazy in (True,) for n in (4, 16, 32)):
             with self.subTest(lazy=lazy, demand=demand):
@@ -1477,7 +1438,7 @@ class TestDeclaredParts(CustomTestCase):
                 # the forward resolved it, the row is rebound to another unit,
                 # which a commit reading the live table would pick up.
                 ring_ids = runner.runner_ids.request_ids()
-                resolved = forward_slots.ring
+                resolved = forward_slots.request_units
                 self.assertNotIn(int(resolved[0]), (row, int(physical_active[0])))
                 storage.release_rows([row])
                 spare = row + 1
@@ -1780,15 +1741,16 @@ class TestDeclaredParts(CustomTestCase):
                         ),
                         num_runners=1,
                         ctx=PlacementContext(
-                            host_names=("full", "window_16", "mamba")
-                            if target_state
-                            else ("full", "window_16"),
-                            target_windows=(16,),
+                            target_lifetimes=(
+                                FullLifetime(),
+                                WindowLifetime(window=16),
+                            )
+                            + ((StateLifetime(),) if target_state else ()),
                         ),
                         store_dtype=torch.bfloat16,
                     ).placement
                     band = f"window_{draft_window}"
-                    self.assertEqual(set(placement.new_bands), {band})
+                    self.assertEqual(placement.hosts(), (band,))
                     storage, plan, _ = _build(
                         state=target_state,
                         window_with_state=True,
@@ -1828,23 +1790,21 @@ class TestDeclaredParts(CustomTestCase):
     def test_request_cleanup_releases_independently_retained_windows(self):
         """Returning owner ids must not strand a longer window's physical pages."""
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
         for window in (8, 32):
             placement = FusedDraftPlacement.from_counts(
                 counts={"draft_swa": [1]},
-                regions={
-                    "draft_swa": DenseDraftRegion(
-                        lane_num=1,
+                geometries={
+                    "draft_swa": MHAGeometry(
                         head_num=1,
                         head_dim=8,
-                        store_dtype=torch.bfloat16,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
-                new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+                lifetimes={"draft_swa": WindowLifetime(window=window)},
             )
             for grouped in (False, True):
                 for direct in (False, True):
@@ -1888,8 +1848,6 @@ class TestDeclaredParts(CustomTestCase):
         """A small host-restored window must not be expanded to the full prefix."""
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -1900,16 +1858,15 @@ class TestDeclaredParts(CustomTestCase):
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=16,
                     v_head_dim=16,
-                    store_dtype=torch.bfloat16,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         plan = plan_kv_storage(
             kv_layer_decls(
@@ -2007,8 +1964,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2018,15 +1973,15 @@ class TestDeclaredParts(CustomTestCase):
             with self.subTest(lazy=lazy, draft_dim=draft_dim):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=draft_dim,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=draft_dim,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={"draft_swa": DraftBand(kind="window", window=160)},
+                    lifetimes={"draft_swa": WindowLifetime(window=160)},
                 )
                 storage, _, _ = _build(
                     fused_draft=placement,
@@ -2176,23 +2131,21 @@ class TestDeclaredParts(CustomTestCase):
 
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=64,
-                    store_dtype=torch.bfloat16,
+                    v_head_dim=64,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+            lifetimes={"draft_swa": WindowLifetime(window=8)},
         )
         for lazy in (True,):
             with self.subTest(lazy=lazy):
@@ -2310,22 +2263,20 @@ class TestDeclaredParts(CustomTestCase):
     def test_auxiliary_restore_reserves_prefill_and_pending_demand(self):
         from sglang.srt.mem_cache.base_prefix_cache import EvictResult
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
+            geometries={
+                "draft_swa": MHAGeometry(
                     head_num=1,
                     head_dim=32,
-                    store_dtype=torch.bfloat16,
+                    v_head_dim=32,
+                    kv_cache_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement, full_tokens=64, window_tokens=32)
         a = storage.allocator
@@ -2338,6 +2289,7 @@ class TestDeclaredParts(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             evict_for_alloc=lambda *args, **kwargs: EvictResult(),
         )
@@ -2428,8 +2380,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2437,15 +2387,12 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1,
-                    head_num=1,
-                    head_dim=8,
-                    store_dtype=torch.bfloat16,
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement)
         a = storage.allocator
@@ -2588,21 +2535,19 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.components import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={"draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=4)},
+            geometries={"draft_swa": region},
+            lifetimes={"draft_swa": WindowLifetime(window=4)},
         )
         storage, _, _ = _build(
             fused_draft=placement,
@@ -2713,7 +2658,11 @@ class TestDeclaredParts(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", "window_16", "mamba"), target_windows=(16,)
+                target_lifetimes=(
+                    FullLifetime(),
+                    WindowLifetime(window=16),
+                    StateLifetime(),
+                )
             ),
             store_dtype=torch.bfloat16,
         ).placement
@@ -2756,26 +2705,20 @@ class TestDeclaredParts(CustomTestCase):
     def test_memory_only_draft_state_cannot_advertise_prefix_checkpoints(self):
         """Storage can represent state without claiming an execution checkpoint policy."""
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DraftBand,
-            DraftStateGeometry,
-            DraftStateRegion,
             FusedDraftPlacement,
         )
 
         placement = FusedDraftPlacement.from_counts(
             counts={"mamba": [1]},
-            regions={
-                "mamba": DraftStateRegion(
-                    lane_num=1,
-                    state=DraftStateGeometry(
-                        conv_state_shapes=((1, 3),),
-                        conv_dtype=torch.bfloat16,
-                        temporal_state_shape=(3,),
-                        temporal_dtype=torch.float32,
-                    ),
+            geometries={
+                "mamba": StateGeometry(
+                    conv_state_shapes=((1, 3),),
+                    conv_dtype=torch.bfloat16,
+                    temporal_state_shape=(3,),
+                    temporal_dtype=torch.float32,
                 )
             },
-            new_bands={"mamba": DraftBand(kind="state")},
+            lifetimes={"mamba": StateLifetime()},
         )
         storage, plan, _ = _build(fused_draft=placement)
         self.assertIsNone(plan.sub_pool("mamba").lifetime.checkpoint_interval)
@@ -2814,8 +2757,6 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2823,12 +2764,12 @@ class TestDeclaredParts(CustomTestCase):
 
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={
-                "draft_swa": DenseDraftRegion(
-                    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+            geometries={
+                "draft_swa": MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement)
         alloc = storage.allocator
@@ -2870,20 +2811,21 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_each_window_prices_its_own_minimum_retention(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
         for window in (8, 32):
             placement = FusedDraftPlacement.from_counts(
                 counts={"draft_swa": [1]},
-                regions={
-                    "draft_swa": DenseDraftRegion(
-                        lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+                geometries={
+                    "draft_swa": MHAGeometry(
+                        head_num=1,
+                        head_dim=8,
+                        v_head_dim=8,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 },
-                new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+                lifetimes={"draft_swa": WindowLifetime(window=window)},
             )
             _, plan, _ = _build(fused_draft=placement)
             sized = size_plan(
@@ -2909,22 +2851,25 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_storage_namespace_distinguishes_draft_weights_and_layout(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
-        )
-        placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
-        )
         tags = []
         for source, width in (("draft-a", 8), ("draft-b", 8), ("draft-a", 16)):
+            # A wider draft part is another layout.
             candidate = msgspec.structs.replace(
-                placement,
+                FusedDraftPlacement.from_counts(
+                    counts={"full": [1]},
+                    geometries={
+                        "full": MHAGeometry(
+                            head_num=1,
+                            head_dim=width,
+                            v_head_dim=width,
+                            kv_cache_dtype=torch.bfloat16,
+                        )
+                    },
+                ),
                 source=(source, "revision"),
-                regions={"full": msgspec.structs.replace(region, head_dim=width)},
             )
             _, plan, _ = _build(fused_draft=candidate)
             tags.append(plan.storage_format_tag())
@@ -2941,18 +2886,16 @@ class TestDeclaredParts(CustomTestCase):
         )
         from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=3, v_head_dim=5, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_16": [1]},
-            regions={"full": region, "window_16": region},
+            geometries={"full": region, "window_16": region},
             # The target's window sub-pool hosts as a window.
-            hosted={"window_16": "window"},
         )
         storage, _, _ = _build(fused_draft=placement)
         with TemporaryDirectory() as directory:
@@ -3032,7 +2975,10 @@ class TestDeclaredParts(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=factor),
+                    ctx=PlacementContext(
+                        target_lifetimes=(FullLifetime(), StateLifetime()),
+                        dcp_size=factor,
+                    ),
                     store_dtype=torch.bfloat16,
                 ).placement
                 storage, plan, _ = _build(
@@ -3138,7 +3084,9 @@ class TestDeclaredParts(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "window_16")),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=16))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         storage, plan, _ = _build(fused_draft=placement)
@@ -3154,7 +3102,9 @@ class TestDeclaredParts(CustomTestCase):
             layer_lanes={0: 0, 1: 1},
             page_size=4,
         )
-        self.assertEqual(len(plan.owner().spec.draft_region.parts(0)), 1)
+        from sglang.srt.mem_cache.layout.token_major import draft_rows
+
+        self.assertEqual(len(draft_rows(plan.owner().spec.draft_part, 0)), 1)
         for layer in (0, 1):
             data = torch.arange(64, dtype=torch.bfloat16).reshape(8, 1, 8) + layer
             view.set_kv_buffer(
@@ -3175,7 +3125,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
         from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
             FusedDraftPlacement,
         )
 
@@ -3188,16 +3137,15 @@ class TestDeclaredParts(CustomTestCase):
                 ):
                     placement = FusedDraftPlacement.from_counts(
                         counts={"full": [1]},
-                        regions={
-                            "full": DenseDraftRegion(
-                                lane_num=1,
+                        geometries={
+                            "full": MHAGeometry(
                                 head_num=1,
                                 head_dim=3,
                                 v_head_dim=5,
-                                store_dtype=torch.bfloat16,
-                                token_replicas=factor,
+                                kv_cache_dtype=torch.bfloat16,
                             )
                         },
+                        token_replicas={"full": factor},
                     )
                     plan = plan_kv_storage(
                         kv_layer_decls(
@@ -3301,18 +3249,16 @@ class TestDeclaredParts(CustomTestCase):
     def test_host_roundtrip_preserves_every_fused_part(self):
         from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=3, v_head_dim=5, store_dtype=torch.bfloat16
+        region = MHAGeometry(
+            head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.bfloat16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [2], "draft_swa": [2]},
-            regions={"full": region, "draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            geometries={"full": region, "draft_swa": region},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, plan, _ = _build(fused_draft=placement)
         allocator = storage.allocator
@@ -3351,10 +3297,54 @@ class TestDeclaredParts(CustomTestCase):
         finally:
             allocator.free(ids)
 
+    def test_conv_only_state_has_no_ssm_verify_scratch(self):
+        """Inkling's short convs and LFM2's ShortConv declare a zero-element SSM
+        state: their verify scratch is the conv windows and the accept count,
+        with no per-step SSM part to size the entry pitch by."""
+        from sglang.srt.configs.inkling import InklingModelConfig
+        from sglang.srt.configs.lfm2 import Lfm2Config
+
+        configs = {
+            "inkling": InklingModelConfig,
+            # Lfm2Config's defaults declare no conv layer.
+            "lfm2": lambda: Lfm2Config(
+                num_hidden_layers=3, layer_types=["full_attention", "conv", "conv"]
+            ),
+        }
+        for name, config in configs.items():
+            with self.subTest(model=name):
+                setup_allocator_context()
+                geometry = StateGeometry.of(config().mamba2_cache_params)
+                self.assertEqual(math.prod(geometry.temporal_state_shape), 0)
+                storage, plan, _ = _build(
+                    state=True, gamma=3, geometry=geometry, setup=False
+                )
+                (request,) = plan.requests()
+                windows = [
+                    f"mamba.intermediate_conv_window.{i}"
+                    for i in range(len(geometry.conv_state_shapes))
+                ]
+                self.assertEqual(
+                    [part.name for part in request.spec.parts],
+                    [*windows, "mamba.accept_count"],
+                )
+                cache = storage.allocator.state.pool.mamba_cache
+                self.assertIsNone(cache.intermediate_ssm)
+                for window, shape in zip(
+                    cache.intermediate_conv_window, geometry.conv_state_shapes
+                ):
+                    self.assertEqual(tuple(window.shape[2:]), (3, *shape))
+
+    def test_unified_refuses_side_state_verify_scratch(self):
+        # Per-layer-embedding side states keep their verify scratch per batch
+        # position, which unified memory no longer allocates.
+        with self.assertRaisesRegex(ValueError, "per-layer-embedding"):
+            _build(state=True, ple=True, gamma=3)
+
     def test_frozen_sizing_reduces_auto_state_demand_with_concurrency(self):
-        for gamma in (None, 3):
-            with self.subTest(scratch=gamma):
-                _, plan, _ = _build(state=True, ple=True, gamma=gamma)
+        for ple, gamma in ((True, None), (False, 3)):
+            with self.subTest(ple=ple, scratch=gamma):
+                _, plan, _ = _build(state=True, ple=ple, gamma=gamma)
                 inp = KVSizingInputs(
                     budget_bytes=1 << 20,
                     context_len=16,
@@ -3370,6 +3360,8 @@ class TestDeclaredParts(CustomTestCase):
                     captured.fixed_bytes
                     + plan.sink_bytes()
                     + 5 * state_bytes
+                    # Each running request's verify scratch entry.
+                    + 5 * sum(r.spec.entry_bytes() for r in plan.requests())
                     + 16 * plan.owner().spec.entry_bytes()
                 )
                 smaller = msgspec.structs.replace(inp, budget_bytes=budget)
@@ -3381,7 +3373,6 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 self.assertEqual(sized.fixed, captured.fixed)
                 self.assertEqual(sized.request_rows, captured.request_rows)
-                self.assertEqual(sized.scratch_rows, captured.scratch_rows)
                 self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, budget)
                 # An explicit state capacity remains a constraint, even if fewer
                 # requests would fit after reducing an automatic capacity.
@@ -3413,8 +3404,6 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_dcp_window_policy_separates_logical_and_host_capacities(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -3429,18 +3418,16 @@ class TestDeclaredParts(CustomTestCase):
                             if shape == "window"
                             else FusedDraftPlacement.from_counts(
                                 counts={"draft_swa": [1]},
-                                regions={
-                                    "draft_swa": DenseDraftRegion(
-                                        lane_num=1,
+                                geometries={
+                                    "draft_swa": MHAGeometry(
                                         head_num=1,
                                         head_dim=8,
-                                        store_dtype=torch.bfloat16,
-                                        token_replicas=factor,
+                                        v_head_dim=8,
+                                        kv_cache_dtype=torch.bfloat16,
                                     )
                                 },
-                                new_bands={
-                                    "draft_swa": DraftBand(kind="window", window=32)
-                                },
+                                lifetimes={"draft_swa": WindowLifetime(window=32)},
+                                token_replicas={"draft_swa": factor},
                             )
                         )
                         storage, _, sized = _build(
@@ -3497,6 +3484,11 @@ class TestDeclaredParts(CustomTestCase):
                 StateSlotStrategy(
                     extra_buffer=True, overlap=True, lazy=True, skip_decode_lock=True
                 ),
+                3,
+                1,
+            ),
+            (
+                StateSlotStrategy(extra_buffer=True, overlap=True, lazy=True),
                 4,
                 1,
             ),
@@ -3543,7 +3535,7 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 self.assertEqual(storage.requests.size, sized.max_running_requests)
 
-    def test_retraction_carries_whole_entries_and_derived_pages(self):
+    def test_retraction_carries_whole_entries(self):
         from unittest.mock import patch
 
         from torch.utils._python_dispatch import TorchDispatchMode
@@ -3556,53 +3548,33 @@ class TestDeclaredParts(CustomTestCase):
                 return result
 
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DenseDraftRegion,
-            DraftStateGeometry,
-            DraftStateRegion,
             FusedDraftPlacement,
         )
 
         for with_state in (False, True):
             with self.subTest(state=with_state):
-                regions = {
-                    "full": DenseDraftRegion(
-                        lane_num=2,
+                geometries = {
+                    "full": MHAGeometry(
                         head_num=1,
                         head_dim=3,
                         v_head_dim=5,
-                        store_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.bfloat16,
                     )
                 }
                 if with_state:
-                    regions["mamba"] = DraftStateRegion(
-                        lane_num=1,
-                        state=DraftStateGeometry(
-                            conv_state_shapes=((1, 3),),
-                            conv_dtype=torch.bfloat16,
-                            temporal_state_shape=(3,),
-                            temporal_dtype=torch.float32,
-                        ),
+                    geometries["mamba"] = StateGeometry(
+                        conv_state_shapes=((1, 3),),
+                        conv_dtype=torch.bfloat16,
+                        temporal_state_shape=(3,),
+                        temporal_dtype=torch.float32,
                     )
                 placement = FusedDraftPlacement.from_counts(
-                    counts={
-                        name: [region.lane_num] for name, region in regions.items()
-                    },
-                    regions=regions,
+                    counts={"full": [2], "mamba": [1]} if with_state else {"full": [2]},
+                    geometries=geometries,
                 )
                 storage, _, _ = _build(
                     state=with_state,
                     fused_draft=placement,
-                    derived=(
-                        DerivedPartDecl(
-                            sub_pool="full",
-                            part=TensorPartDecl(
-                                name="index",
-                                shape=(528,),
-                                dtype=torch.uint8,
-                                layer_ids=(0,),
-                            ),
-                        ),
-                    ),
                 )
                 allocator = storage.allocator
                 source = allocator.alloc(16)
@@ -3618,11 +3590,6 @@ class TestDeclaredParts(CustomTestCase):
                     value = n + 17
                     allocator.arena.entries(band.sub_pool_name)[physical] = value
                     original[band.sub_pool_name] = value
-                blob = allocator.arena.page_parts["full"].tensors["index"]
-                src_pages = allocator.full_attn_allocator.ids.virtual_to_physical[
-                    source[::4] // 4
-                ]
-                blob[:, src_pages] = 83
                 with (
                     patch(
                         "sglang.srt.mem_cache.kv.memory.snapshot._COPY_CHUNK_BYTES",
@@ -3667,10 +3634,6 @@ class TestDeclaredParts(CustomTestCase):
                             == original[band.sub_pool_name]
                         )
                     )
-                pages = allocator.full_attn_allocator.ids.virtual_to_physical[
-                    destination[::4] // 4
-                ]
-                self.assertTrue(torch.all(blob[:, pages] == 83))
 
     def test_retraction_carries_request_units(self):
         """A retracted request's request-sub-pool unit is backed up by its row
@@ -3691,66 +3654,6 @@ class TestDeclaredParts(CustomTestCase):
         self.assertTrue(torch.all(entries[unit] == 0))
         allocator.load_cpu_copy(saved, destination, req_pool_index=other)
         self.assertTrue(torch.all(entries[unit] == 97))
-
-    def test_sparse_page_regions(self):
-        # Packed DSA pages put all 128-byte keys before the 4-byte scales;
-        # QSA pages contain two compressed K rows. Neither is token-interleaved.
-        dsa = TensorPartDecl(
-            name="index", shape=(4 * (128 + 4),), dtype=torch.uint8, layer_ids=(0, 4)
-        )
-        qsa = TensorPartDecl(
-            name="compressed",
-            shape=(2, 2, 8),
-            dtype=torch.bfloat16,
-            layer_ids=(0, 4),
-            slice_axis=1,
-        )
-        storage, plan, sized = _build(
-            derived=(
-                DerivedPartDecl(sub_pool="full", part=dsa, wire="dsa"),
-                DerivedPartDecl(sub_pool="full", part=qsa, wire="qsa_compressed"),
-            ),
-        )
-        wires = plan.wire_entries()
-        self.assertEqual(
-            [e.state_type for e in wires],
-            ["swa", "dsa", "qsa_compressed"],
-        )
-        self.assertEqual(storage.regions("full", part="dsa").item_lens, (528, 528))
-        region = storage.regions("full", part="qsa_compressed")
-        self.assertEqual(region.item_lens, (64, 64))
-        self.assertEqual(region.layer_ids, (0, 4))
-        self.assertEqual(region.dim_per_tensor, (2, 2))
-        self.assertEqual(region.slice_outer_counts, (2, 2))
-        arena = storage.allocator.arena
-        for tensor in arena.page_parts["full"].tensors.values():
-            tensor[:, 3].fill_(7)
-        arena.move_units("full", torch.tensor([9]), torch.tensor([3]))
-        for tensor in arena.page_parts["full"].tensors.values():
-            self.assertTrue(torch.all(tensor[:, 9] == 7))
-
-    def test_derived_page_blobs_move_with_physical_pages(self):
-        part = TensorPartDecl(
-            name="compressed_k", shape=(2, 8), dtype=torch.float32, layer_ids=(0,)
-        )
-        storage, plan, sized = _build(
-            derived=(DerivedPartDecl(sub_pool="full", part=part),)
-        )
-        arena = storage.allocator.arena
-        memory = arena.page_parts["full"]
-        blob = memory.tensors[part.name]
-        self.assertEqual(blob[0, 0].stride(), (8, 1))
-        self.assertEqual(memory.rows, arena.extent_entries("full") // plan.page_size)
-        self.assertEqual(
-            memory.nbytes,
-            sum(t.bytes for t in sized.fixed if t.name != "request_table"),
-        )
-        blob[:, 3].fill_(29)
-        arena.move_units("full", torch.tensor([7]), torch.tensor([3]))
-        self.assertTrue(torch.all(blob[:, 7] == 29))
-        arena.zero_units("full", torch.tensor([7]))
-        self.assertTrue(torch.all(blob[:, 7] == 0))
-        self.assertTrue(torch.all(blob[:, 3] == 29))
 
 
 if __name__ == "__main__":

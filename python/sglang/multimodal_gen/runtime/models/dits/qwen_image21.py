@@ -10,6 +10,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
+    can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
     fused_packed_silu_mul_bitexact,
@@ -18,6 +19,7 @@ from sglang.kernels.ops.diffusion import (
     qknorm_complex_rope_pack_,
     residual_gate_add,
     tensors_equal,
+    xpu_layernorm_modulate,
 )
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
     qknorm_complex_rope_kv,
@@ -53,7 +55,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -73,6 +78,9 @@ _is_cuda = current_platform.is_cuda()
 logger = init_logger(__name__)
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
+_XPU_MODULATION_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 XPU LayerNorm modulation", per_signature=True
+)
 _QK_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm + complex RoPE")
 _KV_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 K RMSNorm + RoPE + KV packing")
 _QK_ROPE_CUDA_FUSION = BitExactFusionGate(
@@ -263,6 +271,19 @@ def apply_modulation(x, norm, scale):
         return _MODULATION_FUSION.run(
             lambda: fused_layernorm_modulate(x, scale.squeeze(1), None, norm.eps),
             lambda: norm(x) * (1 + scale),
+            logger=logger,
+        )
+    elif x.is_xpu and can_use_xpu_layernorm_modulate(x.dtype, x.shape[-1]):
+        sig = (x.device, x.dtype, x.shape, x.stride(), scale.stride(), norm.eps)
+        if torch.compiler.is_compiling() or (
+            not _XPU_MODULATION_FUSION.is_verified(sig)
+            and torch.xpu.is_current_stream_capturing()
+        ):
+            return norm(x) * (1 + scale)
+        return _XPU_MODULATION_FUSION.run(
+            lambda: xpu_layernorm_modulate(x, scale.squeeze(1), None, norm.eps),
+            lambda: norm(x) * (1 + scale),
+            sig=sig,
             logger=logger,
         )
     return norm(x) * (1 + scale)
@@ -1029,6 +1050,12 @@ def _split_fused_gate_up_lora(adapter, *, ffn_dim):
 
 
 class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
+    # PrefixPad reads the row count only at eager attention breaks.
+    _bcg_host_inputs = ("prefix_pad",)
+    # The padder owns one immutable pack per request, CFG branch and bucket.
+    # All graph segments read it without writing to it. Only repeated replays
+    # of the same pack into the same graph can omit the input copy.
+    _bcg_readonly_inputs = ("prefix_kv",)
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.SAGE_ATTN,
@@ -1050,6 +1077,25 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         "norm_out.",
         "proj_out.",
     )
+
+    @staticmethod
+    def _bcg_owns_input(tensor: torch.Tensor) -> bool:
+        # Direct callers may pass arbitrary aliases as prefix_kv. Only the
+        # current branch's private pack has the immutable-after-prefill contract.
+        context = get_forward_context_or_none()
+        batch = context.forward_batch if context else None
+        if not getattr(batch, "extra", None):
+            return False
+        branch = (
+            "qwen21_negative"
+            if getattr(batch, "is_cfg_negative", False)
+            else "qwen21_positive"
+        )
+        caches = batch.extra.get(branch, {}).get("prefix_caches")
+        if not caches or len(caches) != 1 or not caches[0]:
+            return False
+        packed = caches[0][0].get("bcg_prefix")
+        return packed is not None and packed[1] is tensor
 
     def __init__(self, config, hf_config, quant_config=None, **kwargs):
         super().__init__(config, hf_config=hf_config, **kwargs)
@@ -1117,7 +1163,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         if isinstance(encoder_hidden_states, list):
             encoder_hidden_states = encoder_hidden_states[0]
         if prefix_kv is not None:
-            # BCG stacks every layer's padded prefix K/V so a replay copies one input
+            # The per-layer views alias the BCG input and must stay read-only.
             prefix_caches = [
                 [
                     {"key": key, "value": value}
