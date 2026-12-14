@@ -120,6 +120,69 @@ class TestForcedKVSplits(CustomTestCase):
         self.assertEqual(launch_spec.cleared, 0)
 
 
+class TestEarlyRelease(CustomTestCase):
+    """SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on stock FlashInfer: a
+    launch_dependents after every griddepcontrol wait while planning, a separate
+    compile-cache key, and everything restored afterwards."""
+
+    def test_wait_releases_dependents_and_cache_key_changes(self):
+        import enum
+        import functools
+
+        from sglang.srt.layers.attention import trtllm_mha_prims_ts_early as early
+
+        class GridDepAction(enum.Enum):
+            WAIT = 0
+            LAUNCH_DEPENDENTS = 1
+
+        emitted = []
+        prims = SimpleNamespace(
+            GridDepAction=GridDepAction,
+            griddepcontrol=lambda kind: emitted.append(kind),
+        )
+        kernel = SimpleNamespace(prims=prims)
+        reduction = SimpleNamespace(prims=prims)
+        builds = []
+
+        @functools.cache
+        def get_compiled_decode():
+            return object()
+
+        launch = SimpleNamespace(
+            get_compiled_decode=get_compiled_decode,
+            build_and_load_attention_kernel=lambda *a, extra=(): builds.append(
+                (a[1], extra)
+            ),
+        )
+        modules = {"kernel": kernel, "reduction": reduction, "launch": launch}
+        original_build = launch.build_and_load_attention_kernel
+        with patch.object(pts_fi, "module", side_effect=lambda role: modules[role]):
+            self.assertEqual(early.supported.__wrapped__(), "")
+            first = get_compiled_decode()
+            with early.early_release():
+                self.assertTrue(early.active())
+                self.assertIsNot(get_compiled_decode(), first)
+                kernel.prims.griddepcontrol(kind=kernel.prims.GridDepAction.WAIT)
+                reduction.prims.griddepcontrol(kind=GridDepAction.LAUNCH_DEPENDENTS)
+                launch.build_and_load_attention_kernel("decode", "main", 0, "", None)
+                launch.build_and_load_attention_kernel("decode", "reducer", 0, "", None)
+            self.assertFalse(early.active())
+        self.assertIs(kernel.prims, prims)
+        self.assertIs(reduction.prims, prims)
+        self.assertIs(launch.build_and_load_attention_kernel, original_build)
+        self.assertEqual(
+            emitted,
+            [
+                GridDepAction.WAIT,
+                GridDepAction.LAUNCH_DEPENDENTS,
+                GridDepAction.LAUNCH_DEPENDENTS,
+            ],
+        )
+        self.assertEqual([kind for kind, _ in builds], ["main", "reducer"])
+        for _, extra in builds:
+            self.assertEqual(extra[0][0], "sglang_prims_ts_early_release")
+
+
 def _backend(*, draft_runner, data_type, swa_data_type=None):
     backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     backend.is_draft_runner = draft_runner

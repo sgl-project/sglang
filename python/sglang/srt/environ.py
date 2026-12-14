@@ -1710,6 +1710,15 @@ class Envs:
     # the automatic plan; a plan that still rejects it is planned without it
     # (warning; raises under ..._PRIMS_TS_STRICT).
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL = EnvBool(False)
+    # With SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL: Prims-TS verify attention (same families)
+    # and its standalone split reducer release their PDL dependents (the o_proj GEMM,
+    # which loads its whole weight slice into its SMEM ring before its
+    # griddepcontrol.wait) right after their own acquire instead of at their tails, so
+    # the o_proj weights stream during the attention. FlashInfer patch 0004's
+    # early_launch_dependents when the installed FlashInfer has it, else applied from
+    # sglang at compile time (trtllm_mha_prims_ts_early). The dependents still wait
+    # for the attention grid to complete: same bits.
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER = EnvBool(False)
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

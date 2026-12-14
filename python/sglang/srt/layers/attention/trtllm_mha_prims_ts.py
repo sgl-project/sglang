@@ -73,6 +73,12 @@ class PrimsTSFamily:
     # (name, value) pairs: ("use_pdl", True) (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL). They
     # change only how the grid is ordered against its neighbours, not the math.
     launch_fields: tuple = ()
+    # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER on a FlashInfer without patch 0004:
+    # plan with trtllm_mha_prims_ts_early's release after the PDL acquire.
+    early_trigger: bool = False
+
+    def uses_pdl(self) -> bool:
+        return any(k == "use_pdl" and v for k, v in self.launch_fields)
 
     def fields_for(self, batch_size: int, q_len: int = 0) -> tuple:
         return self.config_fields
@@ -211,6 +217,14 @@ def forced_kv_splits(
         launch_spec.cache_clear()
 
 
+@contextlib.contextmanager
+def _stacked(*contexts):
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        yield
+
+
 class PrimsTSVerifyAttention:
     """Planned Prims-TS wrappers for one attention backend instance.
 
@@ -300,13 +314,20 @@ class PrimsTSVerifyAttention:
             logger.info(msg, *args)
 
     def _forced(self, fam: PrimsTSFamily, batch_size: int, q_len: int = 0):
-        return forced_kv_splits(
+        forced = forced_kv_splits(
             fam.splits_for(batch_size, q_len),
             fam.split_kv_mode,
             fam.fields_for(batch_size, q_len),
             fam.min_loop_iters,
             fam.launch_fields,
         )
+        if not (fam.early_trigger and fam.uses_pdl()):
+            return forced
+        from sglang.srt.layers.attention.trtllm_mha_prims_ts_early import (
+            early_release,
+        )
+
+        return _stacked(forced, early_release())
 
     def _plan_note(self, wrapper, fam: PrimsTSFamily) -> str:
         """Extra text for a family's first plan line: the planned config's own
@@ -314,7 +335,13 @@ class PrimsTSVerifyAttention:
         if not any(f.launch_fields for f in self.families.values()):
             return ""
         try:
-            return f"; planned use_pdl={bool(wrapper.plan_state.config.use_pdl)}"
+            cfg = wrapper.plan_state.config
+            early = (
+                str(bool(cfg.early_launch_dependents))
+                if hasattr(cfg, "early_launch_dependents")
+                else ("sglang" if fam.early_trigger and cfg.use_pdl else "False")
+            )
+            return f"; planned use_pdl={bool(cfg.use_pdl)} early_release={early}"
         except Exception:  # noqa: BLE001 - private field
             return "; planned launch fields ?"
 

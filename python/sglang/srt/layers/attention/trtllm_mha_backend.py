@@ -41,7 +41,10 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 from sglang.srt.layers.attention.trtllm_ctx_kv_split import (
     few_q_tiles as ctx_few_q_tiles,
 )
-from sglang.srt.layers.attention import trtllm_mha_prims_ts_fi
+from sglang.srt.layers.attention import (
+    trtllm_mha_prims_ts_early,
+    trtllm_mha_prims_ts_fi,
+)
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
     run_planned_groups,
@@ -741,6 +744,32 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL.get()
             else ()
         )
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: release the PDL dependents right
+        # after the acquire (FlashInfer patch 0004's config field when present, else
+        # trtllm_mha_prims_ts_early on stock FlashInfer).
+        early_trigger = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER.get()
+        early_mode = ""
+        if early_trigger:
+            if not launch_fields:
+                logger.warning(
+                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER needs "
+                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PDL (the release follows the PDL "
+                    "acquire): Prims-TS keeps its tail release."
+                )
+                early_trigger = False
+            elif trtllm_mha_prims_ts_early.config_has_field():
+                launch_fields += (("early_launch_dependents", True),)
+                early_trigger, early_mode = False, "FlashInfer early_launch_dependents"
+            elif why := trtllm_mha_prims_ts_early.supported():
+                logger.warning(
+                    "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_EARLY_TRIGGER: the early release "
+                    "cannot be applied to this FlashInfer (%s); Prims-TS keeps plain "
+                    "PDL with its tail release.",
+                    why,
+                )
+                early_trigger = False
+            else:
+                early_mode = "sglang release after the PDL acquire"
         families: dict[str, PrimsTSFamily] = {}
         skipped: set[str] = set()  # families not planned here (logged once)
         for module in model_runner.model.modules():
@@ -803,6 +832,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 split_kv_mode=split_kv_mode,
                 config_fields=config_fields,
                 launch_fields=launch_fields,
+                early_trigger=early_trigger,
                 **family,
             )
         if not families:
@@ -845,6 +875,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 if launch_fields
                 else ""
             )
+            + (f"; early PDL release: {early_mode}" if early_mode else "")
         )
         return prims_ts
 
