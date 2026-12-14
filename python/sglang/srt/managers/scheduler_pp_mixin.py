@@ -64,7 +64,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import async_d2h, is_npu
+from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -1155,7 +1155,7 @@ class SchedulerPPMixin:
         parallel = get_parallel()
         if not parallel.enable_pp_copy_engine_transport:
             return
-        on_cuda = torch.cuda.is_available() and str(self.device).startswith("cuda")
+        on_cuda = is_cuda() and str(self.device).startswith("cuda")
         if not on_cuda or parallel.attn_tp_size > 1:
             # A message is sliced and all-gathered over attention TP on the NCCL path.
             logger.warning(

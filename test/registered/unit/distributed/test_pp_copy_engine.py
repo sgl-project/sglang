@@ -1,4 +1,5 @@
 import ctypes
+import pickle
 import unittest
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
@@ -200,6 +201,21 @@ class TestCopyEngineProtocol(CustomTestCase):
         self.assertIsNone(ce.plan_layout(small + small, 40 + 255))
         layout = ce.plan_layout(small + small, 1024)
         self.assertEqual([e.offset % 256 for e in layout], [0, 0])
+
+    def test_descriptor_round_trips_through_pickle(self):
+        # The PP group's CPU channel pickles the descriptor.
+        tensors = [
+            ("hidden_states", torch.zeros(3, 4, dtype=torch.bfloat16)),
+            ("next_token_ids", torch.zeros(3, dtype=torch.int64)),
+        ]
+        descriptor = ce.CopyEngineDescriptor(
+            seq=5, slot=1, entries=ce.plan_layout(tensors, 1024)
+        )
+        restored = pickle.loads(pickle.dumps(descriptor))
+        self.assertEqual(restored, descriptor)
+        self.assertEqual(
+            [entry.dtype for entry in restored.entries], [torch.bfloat16, torch.int64]
+        )
 
 
 class _Transport:
