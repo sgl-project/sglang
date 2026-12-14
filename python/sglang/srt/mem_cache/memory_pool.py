@@ -5590,15 +5590,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     @cached_property
     def _fused_dsa_kv_store(self):
-        """The gfx950 fused DSA prologue's fp8_ds_mla write (Kimi-K3.1 rows: power-of-two
-        tile scales) when its kv part is on, else None; resolved on the first write, so
-        with the switch off nothing is imported."""
-        if not (
-            _is_hip
-            and self.use_dsa
-            and self.kv_scale_ue8m0
-            and envs.SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE.get()
-        ):
+        """The gfx950 fused DSA prologue's fp8_ds_mla write for Kimi-K3.1 rows (power-of-two
+        tile scales), else None; resolved on the first write, so other pools import
+        nothing. It writes the stock bytes and also takes prefill writes."""
+        if not (_is_hip and self.use_dsa and self.kv_scale_ue8m0):
             return None
         from sglang.srt.layers.attention.dsa import dsa_prologue_hip
 

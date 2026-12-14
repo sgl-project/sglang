@@ -117,13 +117,13 @@ class RocmNoPEPrologue:
         # a monokernel plugin that already ran wk, weights_proj and wq_b hands
         # their outputs in (_mono_pre)
         pre = indexer.__dict__.get("_mono_pre")
-        # run_front sets it in decode / target verify only; consumed by this forward
+        # run_front sets it in decode / target verify only; clear_front drops a value no
+        # layer consumed
         front = self.front_key_gate
-        if front is not None:
-            self.front_key_gate = None
         if pre is not None:
             key, gate, query = pre["k"], pre["w"], pre["q"]
         elif front is not None:
+            self.front_key_gate = None
             key, gate = front
             query = indexer.wq_b(q_lora)[0]
         else:
