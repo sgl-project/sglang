@@ -213,7 +213,7 @@ This **disables SSL certificate validation globally** for the Python `requests` 
 </Warning>
 
 **Stable solution:**
-The error is caused by a corporate TLS proxy injecting a self-signed certificate. Point `requests` to the proxy's CA bundle:
+The error is caused by a corporate SSL proxy injecting a self-signed certificate. Point `requests` to the proxy's CA bundle:
 
 ```shell Command
 # Obtain the CA certificate from your network administrator
