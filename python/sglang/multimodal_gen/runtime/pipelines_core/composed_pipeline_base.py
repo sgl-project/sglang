@@ -228,6 +228,7 @@ class ComposedPipelineBase(ABC):
 
         logger.info("Creating pipeline stages...")
         self.create_pipeline_stages(self.server_args)
+        self._check_light_decoder_support()
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
@@ -235,18 +236,40 @@ class ComposedPipelineBase(ABC):
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
 
+    def _check_light_decoder_support(self) -> None:
+        """Refuse a light decoder at startup rather than ignore it per request."""
+        if not self.server_args.pipeline_config.light_decoder_path:
+            return
+        if not any(s.role_affinity == RoleType.DECODER for s in self._stages):
+            return  # a disaggregated role without the decode
+        decoding = [s for s in self._stages if isinstance(s, DecodingStage)]
+        if not decoding or not all(s.supports_light_decoder for s in decoding):
+            raise ValueError(
+                f"--light-decoder-path is set, but {type(self).__name__} "
+                "cannot decode with a light decoder"
+            )
+
     def get_module(self, module_name: str, default_value: Any = None) -> Any:
         return self.modules.get(module_name, default_value)
 
     def add_module(self, module_name: str, module: Any):
         self.modules[module_name] = module
 
-    def _load_config(self) -> dict[str, Any]:
-        model_subfolder = self.server_args.model_subfolder
-        if model_subfolder is None and not os.path.isfile(
-            os.path.join(self.model_path, "model_index.json")
+    @classmethod
+    def resolve_model_subfolder(
+        cls, server_args: ServerArgs, model_path: str
+    ) -> str | None:
+        """The repository subfolder whose model_index.json this pipeline loads."""
+        if server_args.model_subfolder is None and not os.path.isfile(
+            os.path.join(model_path, "model_index.json")
         ):
-            model_subfolder = self.default_model_subfolder
+            return cls.default_model_subfolder
+        return server_args.model_subfolder
+
+    def _load_config(self) -> dict[str, Any]:
+        model_subfolder = self.resolve_model_subfolder(
+            self.server_args, self.model_path
+        )
 
         if model_subfolder is None:
             model_path = maybe_download_model(

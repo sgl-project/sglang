@@ -2110,6 +2110,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
+        # Only the first stage embeds multimodal inputs, but the MTP draft
+        # prefill on the last stage needs the vision-injected embeddings.
+        if pp_proxy_tensors is not None:
+            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+            if mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = mm_input_embeds
+
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
                 # Preserve input_embeds / replace_embeds supplied by the runner.
@@ -2140,6 +2147,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
         else:
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_eagle()
+                and forward_batch.mm_input_embeds is not None
+            ):
+                # Breakable graph replay reuses this proxy for the same shape.
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
