@@ -52,8 +52,39 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 patch.object(memory_pool_npu, "NPUDSATokenToKVPool") as pool,
             ):
                 kvc.__post_init__()
+                self.assertEqual(dcp_layout.dsa_shards_index_k(), dcp_size > 1)
                 kvc._hybrid_full_attention_pool_class(**pool_types)()
                 pool.assert_called_once_with(**kwargs)
+
+    def test_sharded_index_k_pool_uses_rank_local_slots(self):
+        with get_parallel().override(attn_dcp_size=2, attn_dcp_rank=1):
+            pool = memory_pool_npu.NPUDSATokenToKVPool(
+                size=256,
+                page_size=128,
+                kv_lora_rank=512,
+                dtype=torch.bfloat16,
+                qk_rope_head_dim=64,
+                layer_num=2,
+                device="cpu",
+                index_head_dim=128,
+                enable_memory_saver=False,
+                skip_topk_layers=[False, True],
+                shard_index_k=True,
+            )
+        self.assertEqual(pool.index_k_buffer.shape, (1, 3, 128, 1, 128))
+        _, _, item_lens = pool.get_contiguous_buf_infos()
+        self.assertEqual(item_lens[-1], pool.index_k_buffer[0, 0].nbytes)
+
+        buffer = pool.index_k_buffer.fill_(-1)
+        buffer[0, 1, :2].fill_(2)
+        expected = buffer.clone()
+        # Rank 1 owns only the two rows after the page boundary.
+        indices = torch.arange(382, 386)
+        saved = pool._get_index_cache_cpu_copy(indices)
+        torch.testing.assert_close(saved[0][0][0], expected[0, 1, :2])
+        buffer.fill_(-1)
+        pool._load_index_cache_cpu_copy(saved, indices)
+        torch.testing.assert_close(buffer, expected)
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         seq_lens = torch.tensor([1, 2], dtype=torch.int32)

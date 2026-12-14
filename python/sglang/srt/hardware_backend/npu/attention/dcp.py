@@ -50,9 +50,17 @@ def forward_mla_attention_npu(
             module.kv_lora_rank,
         )
         if backend.use_dsa:
-            attn_output = cp_lse_ag_out_rs_mla_npu(
-                attn_output, lse, get_parallel().dcp_group
-            )
+            mode = forward_batch.forward_mode
+            if module._dcp_v_weights is not None and (
+                mode.is_decode() or mode.is_target_verify()
+            ):
+                from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
+
+                # Per-head V projection commutes with the LSE-weighted merge.
+                attn_output = batch_matmul_transpose(
+                    attn_output, module._dcp_v_weights, impl="torch_npu"
+                )
+            return cp_lse_ag_out_rs_mla_npu(attn_output, lse, get_parallel().dcp_group)
         else:
             attn_output = dcp_a2a_lse_reduce(
                 attn_output,

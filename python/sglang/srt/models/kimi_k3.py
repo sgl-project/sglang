@@ -4274,7 +4274,13 @@ class KimiK3LinearForCausalLM(nn.Module):
             self_attn.w_vc = bind_or_assign(
                 self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
             )
-            if self_attn._dcp_v_weights is not None:
+            if self_attn._dcp_v_weights is not None or (
+                _is_npu
+                and self_attn.use_dsa
+                and self_attn.dcp_size > 1
+                and self_attn.w_vc.dtype == torch.bfloat16
+                and self_attn.v_head_dim < self_attn.kv_lora_rank
+            ):
                 self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
             if _is_hip and (
