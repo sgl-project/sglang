@@ -74,8 +74,9 @@ launch settings. A platform can implement `requires_megakernel()` for
 checkpoints or launch modes that need a provider even when no entry registered.
 A platform that sets `accepts_legacy_megakernel_flag` accepts the existing
 NVIDIA flag as a deprecated explicit request. The launcher records the selection
-for the tokenizer and model workers to verify. Installation in an out-of-tree
-model worker requires the platform execution lifecycle.
+so a model worker can verify it against the registrations loaded at startup.
+Installation in an out-of-tree model worker requires the platform execution
+lifecycle.
 
 ## Operators
 
