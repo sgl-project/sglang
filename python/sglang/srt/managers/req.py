@@ -25,18 +25,7 @@ from array import array
 from concurrent.futures import Future
 from functools import cached_property
 from http import HTTPStatus
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
-    List,
-    Mapping,
-    Optional,
-    Set,
-    Tuple,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import torch
@@ -783,9 +772,6 @@ class Req(ReqDllmMixin):
         self.early_send_prefix_end: Optional[int] = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
-        # With the KV checksum on: builds the state payloads decode's last
-        # publish shipped, for the digest when the request enters a batch.
-        self.kv_checksum_state_payloads: Optional[Callable[[], List]] = None
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False

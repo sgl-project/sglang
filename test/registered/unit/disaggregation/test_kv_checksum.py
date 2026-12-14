@@ -47,8 +47,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
@@ -165,8 +163,7 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
             state_item_lens=[[88, 99], [111]],
         )
 
-        self.assertEqual(computer._state_data_ptrs, [55, 66, 77])
-        self.assertEqual(computer._state_item_lens, [88, 99, 111])
+        self.assertEqual(computer._state_entries, [([55, 66], [88, 99]), ([77], [111])])
 
     def test_leaves_out_the_dflash_draft_kv_ring_and_corrector_window(self):
         kv_args = SimpleNamespace(
@@ -177,15 +174,15 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
             state_item_lens=[[88, 99], [111, 112], [4]],
         )
         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
-        self.assertEqual(computer._state_data_ptrs, [55, 66])
-        self.assertEqual(computer._state_item_lens, [88, 99])
-        self.assertEqual(computer._state_entry_sizes, [2])
+        self.assertEqual(computer._state_entries, [([55, 66], [88, 99])])
+        # It still takes one payload per registered entry, reading the first.
+        self.assertEqual((computer._entry_positions, computer._num_payloads), ([0], 3))
 
         kv_args.state_types = [StateType.MAMBA, StateType.REQUEST_ROW]
         kv_args.state_data_ptrs = [[55, 66], [79]]
         kv_args.state_item_lens = [[88, 99], [4]]
         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
-        self.assertEqual(computer._state_data_ptrs, [55, 66, 79])
+        self.assertEqual(computer._state_entries, [([55, 66], [88, 99]), ([79], [4])])
 
         kv_args.state_types = [
             StateType.MAMBA,
@@ -197,8 +194,8 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
         kv_args.state_data_ptrs = [[55, 66], [70], [71], [77, 78], [79]]
         kv_args.state_item_lens = [[88, 99], [512], [4], [111, 112], [4]]
         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
-        self.assertEqual(computer._state_data_ptrs, [55, 66])
-        self.assertEqual(computer._state_entry_sizes, [2])
+        self.assertEqual(computer._state_entries, [([55, 66], [88, 99])])
+        self.assertEqual((computer._entry_positions, computer._num_payloads), ([0], 5))
 
 
 class TestKvChecksumStateIndices(unittest.TestCase):
@@ -298,19 +295,21 @@ class _Peer:
         )
 
 
-def _publishing_queue(peer, computer, sent):
-    """A decode queue running the real `_publish_destination` over peer's
-    pools; the metadata send records the state payloads it would ship."""
+def _publishing_queue(peer, sent):
+    """A decode queue running the real `_publish_destination` and
+    `state_transfer_payloads` over peer's pools; the metadata send records the
+    state payloads it would ship."""
     queue = object.__new__(DecodePreallocQueue)
     queue.req_to_token_pool = peer.req_to_token_pool
     queue.token_to_kv_pool_allocator = peer.allocator
     queue.token_to_kv_pool = peer.kvcache
     queue.draft_token_to_kv_pool = None
-    queue.scheduler = SimpleNamespace(
-        enable_hisparse=False, kv_checksum_computer=computer
-    )
+    queue.scheduler = SimpleNamespace(enable_hisparse=False)
     queue.transfer_queue = SimpleNamespace(enable_staging=False)
-    queue.kv_manager = SimpleNamespace(kv_args=peer.kv_args)
+    queue.kv_manager = SimpleNamespace(
+        kv_args=peer.kv_args, should_verify_kv_checksum=lambda bootstrap_addr: True
+    )
+    queue.kv_checksum_mismatch_injector = random.Random(0)
     queue._send_kv_metadata = lambda decode_req, kv, page_size, states, **kw: (
         sent.append(states)
     )
@@ -393,14 +392,11 @@ class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
             origin_input_ids=list(range(seq_len)),
             output_ids=[],
             expected_kv_checksum=0,
-            kv_checksum_state_payloads=None,
         )
         decode_req = object.__new__(DecodeRequest)
         decode_req.req = dst_req
         sent = []
-        _publishing_queue(
-            decode, decode.computer if computers else None, sent
-        )._publish_destination(
+        _publishing_queue(decode, sent)._publish_destination(
             decode_req,
             dst_kv_indices=torch.empty(0),
             prefix_len=0,
@@ -423,18 +419,7 @@ class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
 
     def _verify(self, dst_req, expected) -> bool:
         """The real `_verify_kv_checksums`; whether it found a mismatch."""
-        decode = self.decode
-        sched = _FakeScheduler(decode.computer, decode.req_to_token_pool.req_to_token)
-        sched.token_to_kv_pool_allocator = decode.allocator
-        sched._handle_kv_checksum_mismatch = Mock()
-        dst_req.expected_kv_checksum = expected
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            lambda flags, group, op: flags,
-        ):
-            sched._verify_kv_checksums(Mock(reqs=[dst_req]))
-        self.assertIsNone(dst_req.kv_checksum_state_payloads)
-        return sched._handle_kv_checksum_mismatch.called
+        return _verify_on(self.decode, dst_req, expected)
 
     def test_both_peers_digest_the_moved_bytes(self):
         # A wrapping partial tail, a partial tail and a full last group.
@@ -489,16 +474,159 @@ class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
                 buf[offset] += 1
                 self.assertTrue(self._verify(dst_req, digest))
 
-    def test_without_the_checksum_the_same_payloads_ship_and_none_is_kept(self):
+    def test_without_the_checksum_the_same_payloads_ship(self):
         _, on_req, on_src, on_dst = self._handoff(27)
         self.setUp()
         sched, off_req, off_src, off_dst = self._handoff(27, computers=False)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_not_called()
-        self.assertIsNone(off_req.kv_checksum_state_payloads)
         for on, off in ((on_src, off_src), (on_dst, off_dst)):
             self.assertEqual(
                 [_flat(p).tolist() for p in on], [_flat(p).tolist() for p in off]
             )
+
+
+def _verify_on(peer, dst_req, expected) -> bool:
+    """The real `_verify_kv_checksums` on peer's decode, its payloads rebuilt by
+    the real `state_transfer_payloads`; whether it found a mismatch."""
+    sched = _FakeScheduler(peer.computer, peer.req_to_token_pool.req_to_token)
+    sched.token_to_kv_pool_allocator = peer.allocator
+    sched.disagg_decode_prealloc_queue = _publishing_queue(peer, [])
+    sched._handle_kv_checksum_mismatch = Mock()
+    dst_req.expected_kv_checksum = expected
+    with patch(
+        "sglang.srt.disaggregation.decode.all_reduce_flags",
+        lambda flags, group, op: flags,
+    ):
+        sched._verify_kv_checksums(Mock(reqs=[dst_req]))
+    return sched._handle_kv_checksum_mismatch.called
+
+
+_WINDOW = 6
+
+
+class _WindowPeer:
+    """One side of a paged sliding-window pool: KV pages, and a window
+    sub-pool whose units hold the request's retained tail, elsewhere on each
+    side."""
+
+    def __init__(self, gen, *, req_row, pages, window_units):
+        self.kv = [
+            torch.randint(
+                0, 256, (_E2E_PAGES * n,), dtype=torch.uint8, generator=gen
+            ).cuda()
+            for n in _E2E_KV_LENS
+        ]
+        self.window = [
+            torch.randint(
+                0, 256, (_E2E_PAGES * 96,), dtype=torch.uint8, generator=gen
+            ).cuda()
+        ]
+        self.kv_args = SimpleNamespace(
+            kv_data_ptrs=[t.data_ptr() for t in self.kv],
+            kv_item_lens=_E2E_KV_LENS,
+            state_types=[StateType.SWA],
+            state_sub_pools=["window"],
+            state_data_ptrs=[[self.window[0].data_ptr()]],
+            state_item_lens=[[96]],
+        )
+        req_to_token = torch.zeros((_E2E_ROWS, 64), dtype=torch.int64)
+        tokens = torch.tensor(pages)[:, None] * _E2E_PAGE + torch.arange(_E2E_PAGE)
+        req_to_token[req_row, : tokens.numel()] = tokens.reshape(-1)
+        self.window_units = torch.tensor(window_units)
+        self.kvcache = SimpleNamespace(page_size=_E2E_PAGE)
+        self.allocator = SimpleNamespace(
+            page_size=_E2E_PAGE,
+            get_kvcache=lambda: self.kvcache,
+            translate_kv_indices_for_transfer=lambda ids: ids,
+            storage=None,
+        )
+        self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token.cuda())
+        self.req_row = req_row
+        self.computer = KvChecksumComputer.for_kv_args(
+            self.kv_args, torch.device("cuda")
+        )
+
+    def resume_units(self, sub_pool, req, *, token_start, token_boundary):
+        """The window pages of the retained tail, as the storage resumes them."""
+        assert sub_pool == "window"
+        start = max(token_start, token_boundary - _WINDOW)
+        first, end = start // _E2E_PAGE, -(-token_boundary // _E2E_PAGE)
+        return SimpleNamespace(unit_ids=self.window_units[first:end])
+
+
+class TestHostReceivedWindowChecksum(unittest.TestCase):
+    """BUG REGRESSION. A request received through the host pool is published
+    by no device destination; decode verifies it from the rows its window and
+    KV hold after the restore, rebuilt then, and must not crash on a paged
+    sliding-window state entry."""
+
+    def setUp(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        gen = torch.Generator().manual_seed(11)
+        self.prefill = _WindowPeer(
+            gen, req_row=2, pages=list(range(3, 17)), window_units=list(range(20, 34))
+        )
+        self.decode = _WindowPeer(
+            gen, req_row=5, pages=list(range(17, 31)), window_units=list(range(9, 23))
+        )
+
+    def test_a_host_received_window_request_verifies_from_its_rows(self):
+        seq_len = 27
+        prefill, decode = self.prefill, self.decode
+        src_req = SimpleNamespace(
+            rid="r",
+            bootstrap_host="10.0.0.1",
+            kv=SimpleNamespace(req_pool_idx=prefill.req_row),
+            origin_input_ids=list(range(seq_len)),
+            extend_end=seq_len,
+            disagg_decode_prefix_len=0,
+        )
+        sched = _FakePrefillScheduler(prefill.computer, peer=prefill)
+        src_req.start_send_idx = 0
+        src_req.disagg_kv_sender = sched.sender
+        with (
+            patch("sglang.srt.disaggregation.prefill.record_network_transfer"),
+            patch(
+                "sglang.srt.disaggregation.prefill.kv_storage_of",
+                lambda *args, **kwargs: prefill,
+            ),
+        ):
+            sched._send_kv(src_req, seq_len)
+        (src_window,) = sched.sender.send.call_args.args[1]
+        digest = sched.disagg_metadata_buffers.set_kv_checksum.call_args.args[1]
+        # The rows land in decode's KV pages and window units (through the
+        # host pool, then the restore), and nothing is published.
+        dst_req = FakeReq(
+            rid="r",
+            bootstrap_host="10.0.0.1",
+            bootstrap_port=8998,
+            bootstrap_room=1,
+            kv=SimpleNamespace(req_pool_idx=decode.req_row, cache_protected_len=0),
+            origin_input_ids=list(range(seq_len)),
+            output_ids=[0],
+        )
+        dst_window = decode.resume_units(
+            "window", dst_req, token_start=0, token_boundary=seq_len
+        ).unit_ids
+        moved = _move(
+            prefill.kv,
+            decode.kv,
+            _E2E_KV_LENS,
+            None,
+            sched_pages(prefill, seq_len),
+            sched_pages(decode, seq_len),
+        ) + _move(
+            prefill.window, decode.window, [96], StateType.SWA, src_window, dst_window
+        )
+        self.assertEqual(digest, zlib.adler32(moved))
+        with patch(
+            "sglang.srt.disaggregation.decode.kv_storage_of",
+            lambda *args, **kwargs: decode,
+        ):
+            self.assertFalse(_verify_on(decode, dst_req, digest))
+            decode.window[0][int(dst_window[-1]) * 96] += 1
+            self.assertTrue(_verify_on(decode, dst_req, digest))
 
 
 def sched_pages(peer, seq_len):
@@ -551,6 +679,15 @@ class TestStateEntryRows(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds ring size"):
             state_entry_rows(StateType.DSA_TAIL, [0, 4, 2, 0, 0, 5])
 
+    def test_a_tail_row_that_does_not_split_into_slots_is_refused(self):
+        kv = [torch.zeros(64, dtype=torch.uint8)]
+        tail = [torch.zeros(4 * 30, dtype=torch.uint8)]
+        computer = _host_computer(
+            kv, [8], [[tail[0].data_ptr()]], [[30]], [StateType.DSA_TAIL]
+        )
+        with self.assertRaisesRegex(ValueError, "do not split into 4 rows"):
+            _host_items_digest(computer, torch.tensor([0]), [[1, 0, 1, 0, 0, 4]])
+
 
 class TestKvChecksumHealthCheck(unittest.TestCase):
     def test_detects_health_check_request(self):
@@ -601,7 +738,7 @@ class TestKvChecksumComputer(unittest.TestCase):
     def test_state_only_matches_reference(self):
         state = _make_kv(num_layers=1, num_pages=4, page_elems=16)
         idx = torch.tensor([1, 3], dtype=torch.int64, device=self.device)
-        value = _make_computer([], 0, state, [32, 32]).compute(idx, idx)
+        value = _make_computer([], 0, state, [32, 32]).compute(idx, [idx, idx])
         self.assertEqual(value, _ref_strided_adler32(state, [idx, idx], [32, 32]))
 
     def test_kv_plus_state_matches_reference(self):
@@ -614,7 +751,7 @@ class TestKvChecksumComputer(unittest.TestCase):
         state_idx = torch.tensor([1], dtype=torch.int64, device=self.device)
         kv_len, state_lens = 32 * 2, [16 * 2, 16 * 2]
         computer = _make_computer(kv, kv_len, state, state_lens)
-        value = computer.compute(kv_idx, state_idx)
+        value = computer.compute(kv_idx, [state_idx, state_idx])
         expected = _ref_strided_adler32(
             kv + state,
             [kv_idx] * len(kv) + [state_idx] * len(state),
@@ -622,7 +759,7 @@ class TestKvChecksumComputer(unittest.TestCase):
         )
         self.assertEqual(value, expected)
         state[0][1, 0] += 1
-        self.assertNotEqual(value, computer.compute(kv_idx, state_idx))
+        self.assertNotEqual(value, computer.compute(kv_idx, [state_idx, state_idx]))
 
     def test_nested_state_components_match_reference(self):
         kv = _make_kv(num_layers=1, num_pages=8, page_elems=32)
@@ -648,7 +785,7 @@ class TestKvChecksumComputer(unittest.TestCase):
             state_item_lens=state_lens,
         )
 
-        value = computer.compute(kv_idx, state_idx)
+        value = computer.compute(kv_idx, [state_idx, state_idx])
         expected = _ref_strided_adler32(
             kv + state_tensors,
             [kv_idx] * len(kv) + [state_idx] * len(state_tensors),
@@ -880,10 +1017,10 @@ class TestKvChecksumItemTables(unittest.TestCase):
                     device, kv_data_ptrs=[11], kv_item_lens=[8192]
                 )
 
-        self.assertIsNone(build(torch.device("cpu"), True)._tables)
-        self.assertIsNone(build(torch.device("meta"), True)._tables)
+        self.assertFalse(build(torch.device("cpu"), True)._use_item_tables)
+        self.assertFalse(build(torch.device("meta"), True)._use_item_tables)
         # An NPU engine: handed cuda:N, with CUDA unavailable after init_npu_backend.
-        self.assertIsNone(build(torch.device("cuda:0"), False)._tables)
+        self.assertFalse(build(torch.device("cuda:0"), False)._use_item_tables)
 
 
 def _host_digest(items) -> int:
@@ -906,6 +1043,55 @@ class _OnCuda(torch.Tensor):
         return torch.device("cuda")
 
 
+def _on_cuda(rows, device):
+    """Payload rows as host indices that report the CUDA device."""
+    if not isinstance(rows, torch.Tensor):
+        rows = torch.from_numpy(np.ascontiguousarray(rows))
+    return rows.to(torch.int64).contiguous().as_subclass(_OnCuda)
+
+
+def _host_items_digest(computer, pages, payloads) -> int:
+    """KvChecksumComputer's own table path over host tables: the zlib digest
+    of the items compute hands the items kernel."""
+    calls = []
+
+    def record(ptrs, lens):
+        plain = [x.as_subclass(torch.Tensor).tolist() for x in (ptrs, lens)]
+        calls.append(list(zip(*plain)))
+        return 0
+
+    with (
+        patch(
+            "sglang.kernels.ops.memory.adler32.adler32_items_checksum",
+            side_effect=record,
+        ),
+        patch(
+            "sglang.kernels.ops.memory.adler32.adler32_strided_checksum",
+            side_effect=AssertionError("the per-buffer path ran"),
+        ),
+        patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
+        patch.object(KvChecksumComputer, "_rows_on", lambda self, r, d: _on_cuda(r, d)),
+    ):
+        computer.compute(_on_cuda(pages, None), payloads)
+    (items,) = calls
+    return _host_digest(items)
+
+
+def _host_computer(kv, kv_lens, state_data_ptrs, state_item_lens, state_types=None):
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
+    ):
+        return KvChecksumComputer(
+            torch.device("cuda"),
+            kv_data_ptrs=[t.data_ptr() for t in kv],
+            kv_item_lens=kv_lens,
+            state_data_ptrs=state_data_ptrs,
+            state_item_lens=state_item_lens,
+            state_types=state_types,
+        )
+
+
 class TestKvChecksumComputerOnTheHost(unittest.TestCase):
     """KvChecksumComputer's own table path over host tables, its kernel call recorded."""
 
@@ -918,50 +1104,11 @@ class TestKvChecksumComputerOnTheHost(unittest.TestCase):
             for n in item_lens
         ]
 
-    def _computer(self, kv, kv_lens, state_data_ptrs, state_item_lens):
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
-        ):
-            return KvChecksumComputer(
-                torch.device("cuda"),
-                kv_data_ptrs=[t.data_ptr() for t in kv],
-                kv_item_lens=kv_lens,
-                state_data_ptrs=state_data_ptrs,
-                state_item_lens=state_item_lens,
-            )
-
-    def _digest(self, computer, pages, states):
-        """The host digest of the items compute hands the items kernel."""
-        calls = []
-
-        def record(ptrs, lens):
-            plain = [x.as_subclass(torch.Tensor).tolist() for x in (ptrs, lens)]
-            calls.append(list(zip(*plain)))
-            return 0
-
-        if isinstance(states, list):
-            states = [s.as_subclass(_OnCuda) for s in states]
-        with (
-            patch(
-                "sglang.kernels.ops.memory.adler32.adler32_items_checksum",
-                side_effect=record,
-            ),
-            patch(
-                "sglang.kernels.ops.memory.adler32.adler32_strided_checksum",
-                side_effect=AssertionError("the per-buffer path ran"),
-            ),
-            patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
-        ):
-            computer.compute(pages.as_subclass(_OnCuda), states)
-        (items,) = calls
-        return _host_digest(items)
-
     def test_each_state_entry_reads_its_own_buffers_at_its_own_rows(self):
         kv_lens, entry_lens = [8192, 48], [[4100], [2048, 6144]]
         kv = self._buffers(kv_lens)
         entries = [self._buffers(lens) for lens in entry_lens]
-        computer = self._computer(
+        computer = _host_computer(
             kv,
             kv_lens,
             [[t.data_ptr() for t in entry] for entry in entries],
@@ -969,97 +1116,54 @@ class TestKvChecksumComputerOnTheHost(unittest.TestCase):
         )
         pages, rows = (
             torch.tensor([9, 2, 63]),
-            [torch.tensor([5, 1]), torch.tensor([7])],
+            [torch.tensor([5, 1]), np.array([7], dtype=np.int32)],
         )
         expected = _ref_strided_adler32(
             kv + entries[0] + entries[1],
-            [pages] * 2 + [rows[0]] + [rows[1]] * 2,
+            [pages] * 2 + [rows[0]] + [torch.from_numpy(rows[1])] * 2,
             kv_lens + [4100, 2048, 6144],
         )
-        self.assertEqual(self._digest(computer, pages, rows), expected)
+        self.assertEqual(_host_items_digest(computer, pages, rows), expected)
 
-    def test_one_state_tensor_reads_every_state_buffer_through_one_table(self):
-        kv_lens = [8192, 8192]
-        state_lens = [(4096, 8192, 48)[i % 3] for i in range(40)]
-        kv, state = self._buffers(kv_lens), self._buffers(state_lens)
-        # A caller may hand each state buffer as its own entry.
-        computer = self._computer(
-            kv, kv_lens, [t.data_ptr() for t in state], state_lens
-        )
-        pages, rows = torch.tensor([3, 17, 60]), torch.tensor([11, 0, 42])
-        expected = _ref_strided_adler32(
-            kv + state,
-            [pages] * len(kv) + [rows] * len(state),
-            kv_lens + state_lens,
-        )
-        self.assertEqual(
-            self._digest(computer, pages, rows.as_subclass(_OnCuda)), expected
-        )
-
-    def test_each_form_builds_only_the_tables_it_reads(self):
-        kv_lens, entry_lens = [8192], [[4096], [2048, 48]]
+    def test_an_entry_without_a_payload_or_rows_is_not_read(self):
+        kv_lens, entry_lens = [8192], [[4096], [2048, 48], [64]]
         kv = self._buffers(kv_lens)
         entries = [self._buffers(lens) for lens in entry_lens]
-        ptrs = [[t.data_ptr() for t in entry] for entry in entries]
+        computer = _host_computer(
+            kv, kv_lens, [[t.data_ptr() for t in e] for e in entries], entry_lens
+        )
         pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
         expected = _ref_strided_adler32(
-            kv + entries[0] + entries[1],
-            [pages] + [rows] * 3,
-            kv_lens + [4096, 2048, 48],
+            kv + entries[1], [pages] + [rows] * 2, kv_lens + [2048, 48]
         )
-        # Two entries: no state table until a compute reads it, then the one it reads, once.
-        one = self._computer(kv, kv_lens, ptrs, entry_lens)
-        self.assertEqual((len(one._tables), one._state_table), (1, None))
-        self.assertEqual(self._digest(one, pages, rows.as_subclass(_OnCuda)), expected)
-        table = one._state_table
-        self.assertEqual(self._digest(one, pages, rows.as_subclass(_OnCuda)), expected)
-        self.assertIsNotNone(table)
-        self.assertIs(one._state_table, table)
-        self.assertEqual(len(one._tables), 1)
-        listed = self._computer(kv, kv_lens, ptrs, entry_lens)
-        self.assertEqual(self._digest(listed, pages, [rows, rows]), expected)
-        self.assertEqual((len(listed._tables), listed._state_table), (3, None))
-        # A single entry's table, built at init, serves both forms.
-        single = self._computer(kv, kv_lens, [ptrs[1]], [entry_lens[1]])
-        self.assertIs(single._tables[1], single._state_table)
+        self.assertEqual(
+            _host_items_digest(computer, pages, [None, rows, np.array([])]),
+            expected,
+        )
+        with self.assertRaisesRegex(AssertionError, "takes 3 state payloads"):
+            _host_items_digest(computer, pages, [rows])
 
-    def test_a_second_per_entry_compute_reads_the_tables_the_first_built(self):
-        kv_lens, entry_lens = [8192], [[4096], [2048, 48]]
+    def test_tables_are_built_once_per_entry_and_row_size(self):
+        tail = 4
+        kv_lens, entry_lens = [8192], [[4096], [2048 * tail, 48 * tail]]
         kv = self._buffers(kv_lens)
         entries = [self._buffers(lens) for lens in entry_lens]
-        computer = self._computer(
+        computer = _host_computer(
             kv,
             kv_lens,
             [[t.data_ptr() for t in entry] for entry in entries],
             entry_lens,
+            state_types=[StateType.REQUEST_ROW, StateType.DSA_TAIL],
         )
+        self.assertEqual(list(computer._tables), [(-1, 1)])
         pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
-        expected = _ref_strided_adler32(
-            kv + entries[0] + entries[1],
-            [pages] + [rows] * 3,
-            kv_lens + [4096, 2048, 48],
-        )
-        self.assertEqual(self._digest(computer, pages, [rows, rows]), expected)
-        built = list(computer._tables)
-        self.assertEqual(self._digest(computer, pages, [rows, rows]), expected)
-        self.assertEqual(len(computer._tables), len(built))
-        for table, first in zip(computer._tables, built):
-            self.assertIs(table, first)
-
-    def test_a_one_entry_state_list_reads_through_the_entrys_table(self):
-        kv_lens, entry_lens = [8192], [2048, 48]
-        kv, entry = self._buffers(kv_lens), self._buffers(entry_lens)
-        computer = self._computer(
-            kv, kv_lens, [[t.data_ptr() for t in entry]], [entry_lens]
-        )
-        table = computer._state_table
-        pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
-        expected = _ref_strided_adler32(
-            kv + entry, [pages] + [rows] * 2, kv_lens + entry_lens
-        )
-        self.assertEqual(self._digest(computer, pages, [rows]), expected)
-        self.assertEqual(len(computer._tables), 2)
-        self.assertIs(computer._tables[1], table)
+        payloads = [rows, [2, 3, 1, 0, 0, tail]]
+        first = _host_items_digest(computer, pages, payloads)
+        built = dict(computer._tables)
+        self.assertEqual(sorted(built), [(-1, 1), (0, 1), (1, tail)])
+        self.assertEqual(_host_items_digest(computer, pages, payloads), first)
+        for key, table in computer._tables.items():
+            self.assertIs(table, built[key])
 
 
 class TestKvChecksumItemTablesParity(unittest.TestCase):
@@ -1086,26 +1190,27 @@ class TestKvChecksumItemTablesParity(unittest.TestCase):
             state_data_ptrs=[[t.data_ptr() for t in entry] for entry in entries],
             state_item_lens=[list(lens) for lens in state_lens],
         )
-        self.assertIsNotNone(computer._tables)
-        per_entry = states if isinstance(states, list) else [states] * len(entries)
-        tensors = kv + [t for entry in entries for t in entry]
-        indices = [pages] * len(kv) + [
-            idx for entry, idx in zip(entries, per_entry) for _ in entry
-        ]
-        strides = list(kv_lens) + [n for lens in state_lens for n in lens]
+        self.assertTrue(computer._use_item_tables)
+        per_entry = states if states is not None else [None] * len(entries)
+        tensors, indices, strides = list(kv), [pages] * len(kv), list(kv_lens)
+        for entry, lens, idx in zip(entries, state_lens, per_entry):
+            if idx is not None:
+                tensors += entry
+                indices += [idx] * len(entry)
+                strides += list(lens)
         with patch(
             "sglang.kernels.ops.memory.adler32.adler32_strided_checksum",
             side_effect=AssertionError("the per-buffer path ran"),
         ):
-            tables = computer.compute(pages, states if entries else None)
+            tables = computer.compute(pages, per_entry)
         per_buffer = adler32_strided_checksum(
             [t.data_ptr() for t in tensors], strides, indices
         )
         self.assertEqual(tables, per_buffer)
         self.assertEqual(tables, _ref_strided_adler32(tensors, indices, strides))
         # A computer without tables takes the per-buffer path to the same digest.
-        computer._tables = None
-        self.assertEqual(computer.compute(pages, states if entries else None), tables)
+        computer._use_item_tables = False
+        self.assertEqual(computer.compute(pages, per_entry), tables)
         return computer
 
     def _rows(self, *values, dtype=torch.int64):
@@ -1127,8 +1232,9 @@ class TestKvChecksumItemTablesParity(unittest.TestCase):
         ):
             self._check([48, 48, 80, 16], [], pages, None)
 
-    def test_one_state_tensor_for_every_entry(self):
-        self._check([32, 32], [[24, 40], [8]], self._rows(1, 4), self._rows(6, 0, 2))
+    def test_the_same_rows_for_every_entry(self):
+        rows = self._rows(6, 0, 2)
+        self._check([32, 32], [[24, 40], [8]], self._rows(1, 4), [rows, rows])
 
     def test_state_rows_per_entry(self):
         self._check(
@@ -1141,11 +1247,11 @@ class TestKvChecksumItemTablesParity(unittest.TestCase):
         self._check([32], [[]], self._rows(3), None)
 
     def test_no_pages(self):
-        self._check([32], [[16]], self._rows(), self._rows(2))
-        self._check([32], [[16]], self._rows(), self._rows())
+        self._check([32], [[16]], self._rows(), [self._rows(2)])
+        self._check([32], [[16]], self._rows(), [self._rows()])
 
     def test_state_buffers_only(self):
-        self._check([], [[16, 48]], self._rows(0), self._rows(3, 1))
+        self._check([], [[16, 48]], self._rows(0), [self._rows(3, 1)])
 
     def test_unaligned_items(self):
         # Every item starts 5 bytes past a 16-byte boundary.
@@ -1166,20 +1272,13 @@ class TestKvChecksumItemTablesParity(unittest.TestCase):
     def test_a_large_layout(self):
         pages = torch.randint(0, _ROWS, (257,), device="cuda")
         rows = torch.randint(0, _ROWS, (65,), device="cuda")
-        self._check([34816] * 32, [[34816] * 92], pages, rows)
+        self._check([34816] * 32, [[34816] * 92], pages, [rows])
 
     def test_a_draft_pool_beside_the_target(self):
         pages = torch.randperm(_ROWS, device="cuda")[:40].contiguous()
         self._check(
-            [34816] * 4 + [32768] * 2, [[34816] * 4], pages, self._rows(9, 3, 50)
+            [34816] * 4 + [32768] * 2, [[34816] * 4], pages, [self._rows(9, 3, 50)]
         )
-
-
-def _plain_kv_pool():
-    """A one-sub-pool KV pool: no window sub-pool, no wrapped view."""
-    pool = SimpleNamespace(start_layer=0, layer_num=1)
-    pool.layer_router = PlainPoolRouter(pool, IdSpaceKind.FULL)
-    return pool
 
 
 class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
@@ -1190,7 +1289,6 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
         # A static pool: no unified storage.
         self.token_to_kv_pool_allocator = SimpleNamespace(
             page_size=1,
-            get_kvcache=_plain_kv_pool,
             storage=None,
             translate_kv_indices_for_transfer=lambda ids: ids,
         )
@@ -1212,6 +1310,8 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
                 should_verify_kv_checksum=lambda bootstrap_addr: True
             ),
             kv_checksum_mismatch_injector=random.Random(0),
+            # No state entries: a plain KV pool.
+            state_transfer_payloads=Mock(return_value=[]),
         )
 
     def stream_output(self, reqs, return_logprob):
@@ -1292,7 +1392,6 @@ def _make_req(
         kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=start_idx),
         origin_input_ids=list(range(num_input_tokens)),
         output_ids=list(output_ids),
-        kv_checksum_state_payloads=None,
         fill_ids=list(range(num_input_tokens)),
         extend_end=num_input_tokens,
         expected_kv_checksum=expected_chksum,
@@ -1564,6 +1663,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         sched.waiting_queue = [req]
         with envs.SGLANG_IS_IN_CI.override(True):
             self.assertEqual(self._run_once(sched).reqs, [req])
+        sched.disagg_decode_prealloc_queue.state_transfer_payloads.assert_called_once_with(
+            req, total_prefix_len=start, seq_len=self.num_pages
+        )
 
     def test_disabled_delegates_to_batch_builder(self):
         sched = self._make_sched(computer=None)

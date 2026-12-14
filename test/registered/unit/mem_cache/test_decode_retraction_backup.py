@@ -965,7 +965,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
             _num_published_destinations=0,
             num_reserved_decode_tokens=0,
             scheduler=SimpleNamespace(
-                kv_checksum_computer=None,
                 server_args=env.server_args,
                 ps=SimpleNamespace(dp_rank=0, gpu_id=0),
                 model_config=SimpleNamespace(
