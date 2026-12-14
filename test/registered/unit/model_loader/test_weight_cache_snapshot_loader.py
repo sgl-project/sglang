@@ -26,7 +26,7 @@ from sglang.srt.weight_cache import (
     validator,
 )
 from sglang.srt.weight_cache.config import build_load_spec
-from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads
+from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads, sync_ranks
 from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 from sglang.srt.weight_cache.schema import (
     SNAPSHOT_REVISION,
@@ -536,7 +536,7 @@ class TestSnapshotLoader(CustomTestCase):
     def test_independent_publications_keep_their_own_commit_markers(self):
         staged, commits = {}, {}
         with (
-            self._owner_parts(),
+            self._owner_parts(sync_ranks=sync_ranks),
             mock.patch.object(
                 load_diff,
                 "install",
@@ -567,7 +567,7 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
 
     def test_a_one_rank_load_finds_its_marker_however_it_syncs(self):
-        world_of_one = SimpleNamespace(rank_in_group=0, world_size=1)
+        world_of_one = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[0])
         for owner_group, reader_group in ((world_of_one, None), (None, world_of_one)):
             with self.subTest(owner=owner_group, reader=reader_group):
                 staged, commits = {}, {}
@@ -579,7 +579,7 @@ class TestSnapshotLoader(CustomTestCase):
                     publish_transport=_MemoryTransport(),
                 )
                 with (
-                    self._owner_parts(),
+                    self._owner_parts(sync_ranks=sync_ranks),
                     _topology(tp_size=1),
                     mock.patch.object(
                         load_diff,
@@ -640,6 +640,32 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(transport.closed, transport_created)
                 self.assertFalse(source.commits)
                 self.assertFalse(source.staged)
+
+    def test_peer_stage_error_prevents_even_a_transient_announcement(self):
+        group = mock.Mock(rank_in_group=0, world_size=2, ranks=[4, 5])
+        transport = _MemoryTransport()
+        source = _Source(
+            _load_config(group=group), owner=True, publish_transport=transport
+        )
+        source._announce = mock.Mock(wraps=source._announce)
+
+        def gather(message):
+            peer = RankMessage(error="staging failed") if source.staged else message
+            return [message, peer]
+
+        group.all_gather_object.side_effect = gather
+        with (
+            self._owner_parts(sync_ranks=sync_ranks),
+            _topology(),
+            mock.patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            mock.patch.object(torch.distributed, "monitored_barrier"),
+        ):
+            source.load_model(model_config=_model_config(), device_config=_CPU)
+            with self.assertRaisesRegex(RuntimeError, r"\[rank 5\].*staging failed"):
+                source.publish_snapshot()
+        source._announce.assert_not_called()
+        self.assertFalse(source.staged)
+        self.assertTrue(transport.closed)
 
     def test_owner_exposes_the_snapshot_only_after_the_stage_sync(self):
         source = _Source(_load_config(), owner=True)
@@ -1281,7 +1307,7 @@ class TestSnapshotLoader(CustomTestCase):
                 return [RankMessage(agree=message.agree, payload=peer_lookup), message]
             return [message, message]
 
-        group = SimpleNamespace(rank_in_group=1, world_size=2)
+        group = SimpleNamespace(rank_in_group=1, world_size=2, ranks=[4, 5])
         source.load_config = _load_config(group=group)
         with (
             self._owner_parts(sync_ranks=sync_ranks),
@@ -1353,8 +1379,10 @@ class TestSnapshotLoader(CustomTestCase):
         )
         source._lookup_agree_extra = lambda *, spec, manifest: b"vmm_fd"
         peer = msgspec.msgpack.encode(LookupResult(found=True, extra=b"torch_ipc"))
-        with self.assertRaisesRegex(RuntimeError, "different source details"):
+        with self.assertRaisesRegex(RuntimeError, "different source details") as raised:
             self._load_as_rank_1(source, peer_lookup=peer)
+        self.assertIn("[rank 4] b'torch_ipc'", str(raised.exception))
+        self.assertIn("[rank 5] b'vmm_fd'", str(raised.exception))
         self.assertTrue(transport.closed)
 
     def test_a_source_must_return_the_version_asked_for(self):

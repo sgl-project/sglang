@@ -475,7 +475,14 @@ class SnapshotLoader(BaseModelLoader):
             return None
         if len({r.extra for r in results}) > 1:
             self.close()
-            raise RuntimeError("Ranks found the snapshot with different source details")
+            assert group is not None
+            details = "\n".join(
+                f"[rank {rank}] {result.extra!r}"
+                for rank, result in zip(group.ranks, results)
+            )
+            raise RuntimeError(
+                f"Ranks found the snapshot with different source details:\n{details}"
+            )
         return manifest
 
     def _reset_load_state(self) -> None:

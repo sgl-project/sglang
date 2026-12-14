@@ -4,7 +4,7 @@ import dataclasses
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 from torch import nn
@@ -18,9 +18,10 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.device_config import DeviceConfig
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.model_runner_components import load_model_utils
 from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
     ModelStorageManifest,
     StartupWeightLoadManager,
@@ -29,8 +30,9 @@ from sglang.srt.model_executor.model_runner_components.startup_weight_load impor
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_exec, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.weight_cache.coordinator import RankMessage
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -499,6 +501,66 @@ class TestStartupWeightLoadManager(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "from state"):
             manager.start_prefetch()
         self.assertEqual(trace.count("start_prefetch"), 1)
+
+
+class TestPostLoadSync(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def test_draft_uses_the_captured_stage_group(self):
+        stage, tp = object(), object()
+        with (
+            get_parallel().override(tp_group=tp),
+            patch.object(load_model_utils, "sync_ranks") as sync,
+        ):
+            for group in (_DEFAULT_LOAD_GROUP, None, stage):
+                with load_model_utils.sync_after_load(load_group=group):
+                    pass
+        self.assertEqual(
+            sync.call_args_list,
+            [call(group=group, message=RankMessage()) for group in (tp, tp, stage)],
+        )
+
+    def test_sentinels_and_mooncake_joiners_do_not_report_readiness(self):
+        with patch.object(load_model_utils, "sync_ranks") as sync:
+            with load_model_utils.sync_after_load(load_group=None, deferred=True):
+                pass
+            with (
+                get_exec().moe.override(
+                    elastic_ep_backend="mooncake", is_ep_joiner=True
+                ),
+                self.assertRaisesRegex(ValueError, "local failure"),
+                load_model_utils.sync_after_load(load_group=None),
+            ):
+                raise ValueError("local failure")
+            sync.assert_not_called()
+
+    def test_commit_failure_on_either_rank_keeps_startup_pending(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        group = Mock(world_size=2, ranks=[0, 1])
+        for failed_rank in (0, 1):
+            manager = Mock()
+            runner = SimpleNamespace(startup_weight_load=manager, load_group=group)
+            if failed_rank == 0:
+                manager.finalize.side_effect = ValueError("sentinel left")
+                peer = RankMessage()
+            else:
+                peer = RankMessage(error="sentinel left")
+            group.all_gather_object.side_effect = lambda message: [message, peer]
+            with (
+                self.subTest(failed_rank=failed_rank),
+                patch.object(torch.distributed, "get_backend", return_value="gloo"),
+                patch.object(torch.distributed, "monitored_barrier"),
+                self.assertRaisesRegex(
+                    RuntimeError, rf"\[rank {failed_rank}\].*sentinel left"
+                ),
+            ):
+                ModelRunner.finalize_startup_weight_load(runner)
+            manager.finalize.assert_called_once_with()
+            self.assertIs(runner.startup_weight_load, manager)
 
 
 class TestModelStorageManifest(CustomTestCase):

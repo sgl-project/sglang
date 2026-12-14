@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-import datetime
 import logging
 import os
 import socket
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
-import torch.distributed as dist
 
 from sglang.srt.arg_groups.overrides import (
     modelexpress_transport_of,
@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -53,9 +54,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
-
-
-UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
 
 
 def reserve_rope_cache_for_long_sequences(model, model_config):
@@ -482,25 +480,30 @@ def load_model_with_memory_saver(
     )
 
 
-def dist_barrier_after_load(
-    *,
-    elastic_ep_backend: str | None,
-    tp_rank: int,
-    is_ep_joiner: bool = False,
-) -> None:
-    if elastic_ep_backend == "mooncake":
-        # Mooncake does not support `monitored_barrier`
-        if not is_ep_joiner:
-            dist.barrier(group=get_parallel().tp_group.cpu_group)
+@contextmanager
+def sync_after_load(*, load_group: LoadGroup, deferred: bool = False) -> Iterator[None]:
+    """Report local startup checks together, once the real weights are in place.
+
+    Keep loaders that run their own collectives outside this scope. On failure
+    their peers may still be waiting inside the loader.
+    """
+    moe = get_exec().moe
+    if deferred or (moe.elastic_ep_backend == "mooncake" and moe.is_ep_joiner):
+        # Overlap syncs at commit. A joiner's peers are already serving.
+        yield
+        return
+
+    # Keep the runner's TP barrier group even for independent checkpoint reads.
+    # PP drafts supply the stage group captured before changing the TP topology.
+    group = (
+        get_parallel().tp_group
+        if load_group is _DEFAULT_LOAD_GROUP or load_group is None
+        else load_group
+    )
+    try:
+        yield
+    except Exception as exc:
+        sync_ranks(group=group, message=RankMessage(error=repr(exc)))
+        raise
     else:
-        # Handle the case where some ranks do not finish loading.
-        try:
-            dist.monitored_barrier(
-                group=get_parallel().tp_group.cpu_group,
-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
-                wait_all_ranks=True,
-            )
-        except RuntimeError:
-            raise ValueError(
-                f"TP rank {tp_rank} could finish the model loading, but there are other ranks that didn't finish loading. It is likely due to unexpected failures (e.g., OOM) or a slow node."
-            ) from None
+        sync_ranks(group=group, message=RankMessage())
