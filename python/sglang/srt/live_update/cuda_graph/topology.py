@@ -19,15 +19,17 @@ def add_copy_after(graph, node, params):
     return copy
 
 
-def serialize_inputs(graph, node) -> int:
-    """Turn the programmatic in-edges of ``node`` into full dependencies; returns how many changed."""
-    n = 0
+def serialize_inputs(graph, targets: set[int]) -> int:
+    """Rewrite all PDL inputs in one edge pass. Count affected nodes, not edges."""
+    if not targets:
+        return 0
+    changed = set()
     for f, t, d in driver.edges(graph):
-        if int(t) == int(node) and driver.is_programmatic(d):
+        if int(t) in targets and driver.is_programmatic(d):
             driver.remove_edge(graph, f, t, d)
             driver.add_edge(graph, f, t)
-            n += 1
-    return n
+            changed.add(int(t))
+    return len(changed)
 
 
 def ordered_schedule(graph, subset) -> tuple:
@@ -244,14 +246,3 @@ def _add_chain(graph, new_specs: Sequence) -> list:
             raise ValueError(f"unsupported spliced node kind: {spec.kind}")
         created.append(n)
     return created
-
-
-def linear_kernel_nodes(graph) -> list[driver.KernelNode]:
-    """Return all nodes of a single-stream throwaway capture in exact launch order.
-
-    Raises ``ValueError`` if the graph contains non-kernel nodes (e.g. memset/memcpy) or branches.
-    """
-    ordered = ordered_subgraph_nodes(graph, driver.nodes(graph))
-    if any(driver.node_kind(n) != "kernel" for n in ordered):
-        raise ValueError("re-launched op recorded a non-kernel node")
-    return [driver.kernel_node_at(n) for n in ordered]

@@ -46,7 +46,6 @@ from sglang.srt.live_update.cuda_graph.registry import (
     stage_inventory,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
-    RANDOM_KERNEL_MARKERS,
     EditKind,
     GraphAction,
     GraphDispatchRefused,
@@ -58,6 +57,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     RegionSwap,
     TopologyEdit,
+    is_random,
     split_swaps,
 )
 from sglang.srt.live_update.kernels import KernelBuild
@@ -69,21 +69,41 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _Patched:
     entry: GraphEntry
-    undo: list  # (node, CUDA_KERNEL_NODE_PARAMS before the edit)
-    # Cloned template snapshot kept only when OpSwap modified node launch attributes, so undo restores them.
     attr_backup: object = None
-    attr_undo: list = field(
-        default_factory=list
-    )  # (dst_node, orig_node_in_attr_backup)
-    memset_undo: list = field(
-        default_factory=list
-    )  # (node, CUDA_MEMSET_NODE_PARAMS before the edit)
+    undo: list = field(default_factory=list)
+    attr_undo: list = field(default_factory=list)
+    memset_undo: list = field(default_factory=list)
+    published: bool = False
+
+    def release_backup(self):
+        if self.attr_backup is not None:
+            driver.destroy_graph(self.attr_backup)
+            self.attr_backup = None
+
+    def restore(self):
+        """A failed edit can dirty the template without changing its executable."""
+        try:
+            for node, params in self.undo:
+                driver.set_params(node, params)
+            for node, params in self.memset_undo:
+                driver.set_memset_params(node, params)
+            for dst, src in self.attr_undo:
+                driver.copy_node_attributes(dst, src)
+            if self.published:
+                ok, why = driver.exec_update(self.entry.exec(), self.entry.template)
+                if not ok:
+                    raise RuntimeError(f"cuGraphExecUpdate {why}")
+        except Exception as exc:
+            self.entry.stale = f"undo failed ({exc}); recapture it"
+            raise
+        finally:
+            self.release_backup()
 
 
 @dataclass
 class _Installed:
     entry: GraphEntry
-    old_template: object
+    old_template: object  # None for compaction: the live template never changed owners.
     old_exec: int  # 0: torch's executable
     new_exec: int
     # Displacing torch's executable with one made from the live template (compaction): a copy of what torch's
@@ -91,6 +111,17 @@ class _Installed:
     torch_copy: object = None
     old_sites: list = field(default_factory=list)
     old_scratch: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
+
+    def release_previous(self):
+        """Release only displaced resources, not the registry's current generation."""
+        previous = self.torch_copy or self.old_template
+        if self.old_exec:
+            driver.destroy_exec(self.old_exec)
+        elif self.entry.graph() is not None and self.entry.dormant is None:
+            self.entry.dormant = previous
+            return
+        if previous is not None:
+            driver.destroy_graph(previous)
 
 
 @dataclass
@@ -352,6 +383,7 @@ class CudaGraphUpdater:
             return [], {}, {}
         # A new capture may have failed since planning. Check every op before
         # running any replacement launcher, even if some sites are still valid.
+        unsafe = {s.op for s in gp.op_swaps if not s.pdl_safe}
         for entry in entries:
             if entry.record_errors:
                 for swap in gp.op_swaps:
@@ -359,6 +391,18 @@ class CudaGraphUpdater:
                         raise GraphUpdateRefused(
                             f"op {swap.op}: {entry.record_errors[swap.op]}"
                         )
+            if unsafe and gp.action is GraphAction.PATCH:
+                targets = {
+                    int(n)
+                    for site in entry.sites
+                    if not site.region_signature and site.op in unsafe
+                    for n in site.nodes
+                }
+                if targets and any(
+                    int(t) in targets and driver.is_programmatic(d)
+                    for _, t, d in driver.edges(entry.template)
+                ):
+                    raise GraphUpdateRefused("stale op PATCH: unverified PDL input")
         if gp.region_swaps and (
             gp.action is not GraphAction.REINSTANTIATE
             or gp.swaps
@@ -548,14 +592,13 @@ class CudaGraphUpdater:
                     op_edits
                 )
                 if gp.action is GraphAction.PATCH and not needs_splice:
-                    undo: list = []
-                    memset_undo: list = []
-                    attr_backup = driver.clone(e.template) if op_edits else None
-                    attr_undo: list = []
+                    # Register before the first mutation, including partial failures.
+                    rec = _Patched(e, driver.clone(e.template) if op_edits else None)
+                    receipt._patched.append(rec)
                     # Reuse only this apply's fresh matches. Never retain driver-owned
                     # parameter pointers across a SetParams, a clone, or a plan/agree.
                     receipt.nodes += self._edit(
-                        e.template, gp, undo, receipt._keep, targets=targets
+                        e.template, gp, rec.undo, receipt._keep, targets=targets
                     )
                     for site, chain, _ in op_edits:
                         for old_n, spec in zip(site.nodes, chain):
@@ -563,11 +606,14 @@ class CudaGraphUpdater:
                                 old_k = driver.kernel_node_at(old_n)
                                 old_args = arguments.OwnedArgs(old_k)
                                 receipt._keep.append(old_args)
-                                undo.append(
+                                rec.undo.append(
                                     (old_n, arguments.node_params(old_k, old_args))
                                 )
-                                attr_undo.append(
-                                    (old_n, driver.find_in_clone(old_n, attr_backup))
+                                rec.attr_undo.append(
+                                    (
+                                        old_n,
+                                        driver.find_in_clone(old_n, rec.attr_backup),
+                                    )
                                 )
                                 if spec.args_buf is not None:
                                     receipt._keep.append(spec.args_buf)
@@ -575,42 +621,29 @@ class CudaGraphUpdater:
                                 if spec.src_node is not None:
                                     driver.copy_node_attributes(old_n, spec.src_node)
                             else:
-                                memset_undo.append((old_n, driver.memset_params(old_n)))
+                                rec.memset_undo.append(
+                                    (old_n, driver.memset_params(old_n))
+                                )
                                 driver.set_memset_params(old_n, spec.params)
                             receipt.nodes += 1
-                    ok, why = driver.exec_update(e.exec(), e.template)
-                    if not ok:
-                        if op_edits:
-                            # cuGraphExecUpdate refused an ABI/smem/attribute change from OpSwap: install
-                            # a fresh executable from the edited template while restoring e.template for undo.
-                            work = driver.clone(e.template)
-                            for node, params in undo:
-                                driver.set_params(node, params)
-                            for node, params in memset_undo:
-                                driver.set_memset_params(node, params)
-                            for dst_node, orig_node in attr_undo:
-                                driver.copy_node_attributes(dst_node, orig_node)
-                            if attr_backup is not None:
-                                driver.destroy_graph(attr_backup)
-                            try:
-                                self._install(e, work, receipt)
-                            except Exception:
-                                driver.destroy_graph(work)
-                                raise
-                        else:
-                            for node, params in undo:
-                                driver.set_params(node, params)
+                    rec.published, why = driver.exec_update(e.exec(), e.template)
+                    if not rec.published:
+                        if not op_edits:
                             raise GraphUpdateRefused(
                                 f"{e.tag}: cuGraphExecUpdate {why}"
                             )
+                        # Install the edited clone, retaining the original for undo.
+                        work = driver.clone(e.template)
+                        try:
+                            receipt._patched.pop().restore()
+                            self._install(e, work, receipt)
+                        except Exception:
+                            driver.destroy_graph(work)
+                            raise
+                    elif gp.compact:
+                        self._install(e, e.template, receipt)
                     else:
-                        receipt._patched.append(
-                            _Patched(e, undo, attr_backup, attr_undo, memset_undo)
-                        )
-                        if gp.compact:
-                            self._install(e, e.template, receipt)
-                        else:
-                            self._updated.add(e)
+                        self._updated.add(e)
                 else:
                     work = driver.clone(e.template)
                     site_overrides: dict[int, tuple] = {}
@@ -618,6 +651,7 @@ class CudaGraphUpdater:
                         receipt.nodes += self._edit(work, gp, None, receipt._keep)
                         regions = []
                         region_ids = []
+                        serialize = set()
                         for site, chain, pdl_safe in op_edits:
                             if site.schedule_only:
                                 # Remove edges only on the private clone. Never relaunch or
@@ -667,10 +701,8 @@ class CudaGraphUpdater:
                                             )
                                     else:
                                         driver.set_memset_params(old_n, spec.params)
-                                if not pdl_safe and chain[0].kind == "kernel":
-                                    receipt.nodes += (
-                                        topology.serialize_inputs(work, work_old[0]) > 0
-                                    )
+                                if not pdl_safe:
+                                    serialize.update(map(int, work_old))
                                 site_overrides[id(site)] = tuple(work_old)
                             else:
                                 try:
@@ -686,6 +718,7 @@ class CudaGraphUpdater:
                                     ) from exc
                                 site_overrides[id(site)] = tuple(new_work_nodes)
                             receipt.nodes += len(chain)
+                        receipt.nodes += topology.serialize_inputs(work, serialize)
                         if regions:
                             try:
                                 created = None
@@ -763,6 +796,7 @@ class CudaGraphUpdater:
         for rec in reversed(receipt._installs):
             e = rec.entry
             if e.graph() is None:
+                rec.release_previous()
                 continue
             if rec.old_exec:
                 self.registry.install(e, rec.old_exec)
@@ -771,7 +805,7 @@ class CudaGraphUpdater:
             driver.destroy_exec(rec.new_exec)
             if rec.torch_copy is not None:
                 driver.destroy_graph(rec.torch_copy)
-            if e.template is not rec.old_template:
+            if rec.old_template is not None:
                 driver.destroy_graph(e.template)
                 e.template = rec.old_template
                 e.sites = rec.old_sites
@@ -780,23 +814,11 @@ class CudaGraphUpdater:
         for rec in reversed(receipt._patched):
             e = rec.entry
             if e.graph() is None:
-                if rec.attr_backup is not None:
-                    driver.destroy_graph(rec.attr_backup)
-                    rec.attr_backup = None
+                rec.release_backup()
                 continue
-            for node, params in rec.undo:
-                driver.set_params(node, params)
-            for node, params in rec.memset_undo:
-                driver.set_memset_params(node, params)
-            for dst_node, orig_node in rec.attr_undo:
-                driver.copy_node_attributes(dst_node, orig_node)
-            if rec.attr_backup is not None:
-                driver.destroy_graph(rec.attr_backup)
-                rec.attr_backup = None
-            ok, why = driver.exec_update(e.exec(), e.template)
-            if not ok:
-                # The template is restored but the executable still runs the patch: nothing can vouch for it.
-                e.stale = f"undo could not update its executable (cuGraphExecUpdate {why}); recapture it"
+            try:
+                rec.restore()
+            except Exception:
                 failed.append(e.tag)
         receipt._installs.clear()
         receipt._patched.clear()
@@ -816,27 +838,9 @@ class CudaGraphUpdater:
             return
         torch.cuda.synchronize()
         for rec in receipt._installs:
-            e, alive = rec.entry, rec.entry.graph() is not None
-            torch_template = rec.torch_copy or rec.old_template
-            if rec.old_exec:
-                driver.destroy_exec(rec.old_exec)
-            elif alive and e.dormant is None:
-                e.dormant, torch_template = (
-                    torch_template,
-                    None,
-                )  # torch's executable lives on under the shadow
-            for t in {
-                id(t): t for t in (torch_template, rec.old_template) if t is not None
-            }.values():
-                if t is not e.template and t is not e.dormant:
-                    driver.destroy_graph(t)
+            rec.release_previous()
         for rec in receipt._patched:
-            rec.undo.clear()
-            rec.memset_undo.clear()
-            rec.attr_undo.clear()
-            if rec.attr_backup is not None:
-                driver.destroy_graph(rec.attr_backup)
-                rec.attr_backup = None
+            rec.release_backup()
         self._retired_args += receipt._keep
         receipt._installs.clear()
         receipt._patched.clear()
@@ -869,7 +873,7 @@ class CudaGraphUpdater:
                     continue
                 if rec.torch_copy is not None:
                     count(rec.torch_copy)
-                if rec.old_template is not rec.entry.template:
+                if rec.old_template is not None:
                     count(rec.old_template)
             for rec in receipt._patched:
                 if rec.entry.graph() is not None:
@@ -982,16 +986,19 @@ class CudaGraphUpdater:
         if gp.edits:
             ks = driver.kernel_nodes(template)
             for edit in gp.edits:
-                for k in [k for k in ks if _matches(k, edit.kernel)]:
-                    if edit.kind is EditKind.SERIALIZE_INPUTS:
-                        n += topology.serialize_inputs(template, k.node) > 0
-                    else:
-                        args = arguments.OwnedArgs(k)
-                        keep.append(args)
-                        topology.add_copy_after(
-                            template, k.node, arguments.node_params(k, args)
-                        )
-                        n += 1
+                matches = [k for k in ks if _matches(k, edit.kernel)]
+                if edit.kind is EditKind.SERIALIZE_INPUTS:
+                    n += topology.serialize_inputs(
+                        template, {int(k.node) for k in matches}
+                    )
+                    continue
+                for k in matches:
+                    args = arguments.OwnedArgs(k)
+                    keep.append(args)
+                    topology.add_copy_after(
+                        template, k.node, arguments.node_params(k, args)
+                    )
+                    n += 1
         return n
 
     def _install(
@@ -1002,8 +1009,9 @@ class CudaGraphUpdater:
         *,
         site_overrides: Optional[Mapping[int, tuple]] = None,
     ) -> None:
-        names = {k.name for k in driver.kernel_nodes(template)}
-        if any(tag in name for name in names for tag in RANDOM_KERNEL_MARKERS):
+        if any(
+            is_random(name) for name in {k.name for k in driver.kernel_nodes(template)}
+        ):
             raise GraphUpdateRefused(
                 f"{e.tag}: the graph draws random numbers; recapture it instead"
             )
@@ -1023,16 +1031,21 @@ class CudaGraphUpdater:
                 )
                 for s in old_sites
             ]
+        displaced = e.template if template is not e.template else None
         new_exec = driver.instantiate(template)
-        torch_copy = (
-            driver.clone(template)
-            if not e.installed and template is e.template
-            else None
-        )
-        previous = self.registry.install(e, new_exec)
+        torch_copy = None
+        try:
+            if not e.installed and displaced is None:
+                torch_copy = driver.clone(template)
+            previous = self.registry.install(e, new_exec)
+        except Exception:
+            driver.destroy_exec(new_exec)
+            if torch_copy is not None:
+                driver.destroy_graph(torch_copy)
+            raise
         receipt._installs.append(
             _Installed(
-                e, e.template, previous, new_exec, torch_copy, old_sites, e.scratch
+                e, displaced, previous, new_exec, torch_copy, old_sites, e.scratch
             )
         )
         e.template, e.sites = template, sites

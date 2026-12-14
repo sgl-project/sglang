@@ -27,9 +27,9 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.live_update.cuda_graph import arguments, driver, topology
 from sglang.srt.live_update.cuda_graph.spec import (
-    RANDOM_KERNEL_MARKERS,
     GraphInventory,
     is_collective,
+    is_random,
 )
 
 logger = logging.getLogger(__name__)
@@ -183,7 +183,7 @@ def stage_signature(
     A host dispatcher can select different constexprs for the same old CUfunction.
     Include the recorded call layout, scalars and the actual launch and argument order.
     """
-    if is_collective(k.name) or any(tag in k.name for tag in RANDOM_KERNEL_MARKERS):
+    if is_collective(k.name) or is_random(k.name):
         raise ValueError("collective or RNG stage")
     slots, layout, spans = {}, [], []
     for i, arg in enumerate((*site.args, *site.kwargs.values())):
@@ -265,7 +265,7 @@ def region_nodes(graph, nodes: tuple, *, incident=None) -> tuple:
     for node in ordered:
         if driver.is_kernel_node(node):
             name = driver.kernel_node_at(node).name
-            if is_collective(name) or any(tag in name for tag in RANDOM_KERNEL_MARKERS):
+            if is_collective(name) or is_random(name):
                 raise ValueError("region contains a collective or RNG kernel")
     return tuple(ordered)
 
@@ -280,7 +280,7 @@ def schedule_trace(graph, site: OpSite) -> tuple:
     launches = []
     for node in ordered:
         k = driver.kernel_node_at(node)
-        if is_collective(k.name) or any(tag in k.name for tag in RANDOM_KERNEL_MARKERS):
+        if is_collective(k.name) or is_random(k.name):
             raise ValueError("schedule contains a collective or RNG kernel")
         launches.append((k.func, k.launch, arguments.OwnedArgs(k).normalized(slots)))
 
@@ -594,17 +594,14 @@ class GraphRegistry:
                     hits[int(k.node)] = k.name
                     if k.name in checked_kernels:
                         launches[k.name].append((k.func, k.launch))
-            site_hits = (
-                {
-                    int(s.node): s.op
-                    for s in e.sites
-                    if not s.region_signature and s.op in ops
-                }
-                if ops
-                else {}
-            )
+            # Count calls once, but check incoming PDL edges on every node in the call.
+            site_hits = {}
+            for site in e.sites if ops else ():
+                if not site.region_signature and site.op in ops:
+                    op_sites[site.op] += 1
+                    for node in site.nodes:
+                        site_hits[int(node)] = site.op
             nodes.update(hits.values())
-            op_sites.update(site_hits.values())
             if hits or site_hits:
                 for _, t, d in driver.edges(e.template):
                     if not driver.is_programmatic(d):

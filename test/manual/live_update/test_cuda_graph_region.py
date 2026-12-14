@@ -337,6 +337,21 @@ class TestRegionSwap(unittest.TestCase):
         check(3)
         self.assertIs(e.sites[0], original)
 
+    def test_undo_after_graph_collection_releases_displaced_template(self):
+        g, y, z = _graph(self.x)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        previous = entry.template
+        self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
+        self.step.rebuild(op_impls={"abs": _fused})
+        del g
+        self.assertIsNone(entry.graph())
+        self.reg.entries()  # The registry owns the current generation.
+        with patch.object(
+            driver, "destroy_graph", wraps=driver.destroy_graph
+        ) as destroy:
+            self.step.undo()
+            destroy.assert_called_once_with(previous)
+
     def test_private_switch_requires_complete_module_coverage(self):
         # Two private Triton specializations, with deliberately different outputs.
         def run(x, negate):

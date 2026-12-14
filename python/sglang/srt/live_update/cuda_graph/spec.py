@@ -68,6 +68,12 @@ COLLECTIVE_MARKERS = (
 )
 
 
+def is_random(name: str) -> bool:
+    """A shadow executable cannot advance torch's RNG offset on replay."""
+    lowered = name.lower()
+    return any(marker in lowered for marker in RANDOM_KERNEL_MARKERS)
+
+
 def is_unpatchable_collective(name: str) -> bool:
     """Whether ``name`` is an external/host-proxy collective that must always recapture."""
     lowered = name.lower()

@@ -19,8 +19,11 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
     swap_from_probes,
+    verify_collective_op_swap,
+    verify_collective_swap,
     verify_op_swap,
     verify_region_swap,
+    verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import GraphStep, graph_swaps  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
@@ -30,6 +33,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphUpdateRefused,
     OpSwap,
     RegionSwap,
+    is_random,
 )
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
@@ -62,6 +66,45 @@ class TestGraphSafety(CustomTestCase):
             y = fn(x).neg()
         self.addCleanup(g.reset)
         return g, x, y
+
+    def test_empty_canary_cannot_certify_a_swap(self):
+        with self.assertRaises(GraphUpdateRefused):
+            verify_swap(self.swap, [], [])
+        rejected = verify_collective_swap(self.swap, [], [])
+        self.assertFalse(rejected.canary_verified or rejected.collective_verified)
+        for verify in (verify_op_swap, verify_collective_op_swap):
+            with self.assertRaises(GraphUpdateRefused):
+                verify(OpSwap(op="act"), self.fail, self.fail, [])
+
+    def test_rng_names_ignore_case(self):
+        self.assertTrue(is_random("at::PhiloxCudaState"))
+        self.assertTrue(is_random("CuRand"))
+        self.assertFalse(is_random(self.swap.old.name))
+
+    def test_partial_patch_restores_templates_and_replay(self):
+        graphs = [self.capture(2), self.capture(3)]
+        swap = rpc._verify_activations(self.step, self.swap, PARAMS)
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        original = driver.set_params
+        calls = 0
+
+        def fail_once(*args):
+            nonlocal calls
+            original(*args)
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("interrupted patch")
+
+        with patch.object(driver, "set_params", fail_once):
+            with self.assertRaisesRegex(RuntimeError, "interrupted patch"):
+                self.step.updater.apply(gp)
+        self.assertEqual(
+            self.step.updater.inventory([swap]).kernel_nodes[swap.old.name], 2
+        )
+        for g, x, y in graphs:
+            g.replay()
+            self.assertTrue(torch.equal(y, silu_and_mul(x).neg()))
 
     def test_captured_shapes_and_late_same_grid(self):
         self.capture(2)
@@ -138,6 +181,50 @@ class TestGraphSafety(CustomTestCase):
         self.assertEqual(edges(), [swap.verified_pdl])
         g.replay()
         self.assertTrue(torch.equal(y, silu_and_mul(silu_and_mul(x))))
+
+    def test_op_internal_pdl_requires_serialization(self):
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+
+        if not is_arch_support_pdl():
+            self.skipTest("requires programmatic dependent launch")
+
+        def chain(x, tmp, out):
+            silu_and_mul(x, tmp)
+            silu_and_mul(tmp, out)
+
+        x = torch.randn(7, 256, dtype=torch.bfloat16, device="cuda")
+        tmp = silu_and_mul(x)
+        out = silu_and_mul(tmp)
+        op = verify_op_swap(
+            OpSwap(op="chain", pdl_safe=False),
+            chain,
+            chain,
+            [((x, tmp, out), {}, lambda a, k, r: a[2])],
+        )
+        g = torch.cuda.CUDAGraph()
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            get_registry().record_op("chain", chain, x, tmp, out)
+        self.addCleanup(g.reset)
+        upd = self.step.updater
+        inv = upd.inventory([op])
+        self.assertEqual(inv.op_sites, {"chain": 1})
+        self.assertEqual(inv.op_pdl_in_edges, {"chain": 1})
+        gp = self.step.decide(plan=PLAN, swaps=[op])
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        with self.assertRaisesRegex(GraphUpdateRefused, "PDL"):
+            upd.apply(
+                msgspec.structs.replace(gp, action=GraphAction.PATCH),
+                op_impls={"chain": chain},
+            )
+        self.step.rebuild(op_impls={"chain": chain})
+        try:
+            self.assertFalse(upd.inventory([op]).op_pdl_in_edges)
+            x.normal_()
+            g.replay()
+            self.assertTrue(torch.equal(out, silu_and_mul(silu_and_mul(x))))
+        finally:
+            self.step.undo()
+        self.assertEqual(upd.inventory([op]).op_pdl_in_edges, {"chain": 1})
 
     def test_missing_dependent_replay_requires_recapture(self):
         from sglang.kernels.jit.utils import is_arch_support_pdl

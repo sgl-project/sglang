@@ -31,7 +31,6 @@ from sglang.srt.live_update.cuda_graph.registry import (
     stage_signature,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
-    RANDOM_KERNEL_MARKERS,
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
@@ -41,6 +40,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     RegionSwap,
     infer_launch_override,
     is_collective,
+    is_random,
     is_unpatchable_collective,
 )
 
@@ -149,6 +149,8 @@ def canary(
     and the replay compared bit for bit with the new call run eagerly. A mismatch means the new kernel reads
     the old launch's arguments or launch configuration differently; ``labels[i]`` names the call (default i).
     """
+    if not old or len(old) != len(new):
+        raise GraphUpdateRefused("kernel canary needs nonempty paired samples")
     bad = []
     for i, (o, n) in enumerate(zip(old, new, strict=True)):
         new_ref, _ = _single(n)
@@ -198,7 +200,9 @@ def verify_swap(
 ) -> KernelSwap:
     """Run ``canary`` for ``swap`` (applying ``swap.launch``) and record the result as ``canary_verified``."""
     mismatches = canary(old, new, launch=swap.launch, labels=labels)
-    return msgspec.structs.replace(swap, mismatches=mismatches, canary_verified=True)
+    return msgspec.structs.replace(
+        swap, mismatches=mismatches, canary_verified=True, collective_verified=False
+    )
 
 
 @dataclass(frozen=True)
@@ -434,9 +438,7 @@ def _shape_sig(v: Any) -> Any:
     """Signature ignoring GPU pointers so warmup runs once per distinct (shape, stride, dtype, scalar) combination."""
     if isinstance(v, TensorMeta):
         return (v.shape, v.stride, v.dtype, v.device_index)
-    if isinstance(v, tuple):
-        return tuple(_shape_sig(x) for x in v)
-    if isinstance(v, list):
+    if isinstance(v, (tuple, list)):
         return tuple(_shape_sig(x) for x in v)
     return v
 
@@ -570,19 +572,17 @@ def capture_op_params(
         raw = driver.as_graph(g.raw_cuda_graph())
         # A batched capture also has edges *between* sites. Never import
         # those, even if the last kernel of the previous site signals early.
-        internal = {}
-        if preserve_internal_pdl:
-            internal = {
-                (int(f), int(t)): d
-                for f, t, d in driver.edges(raw)
-                if driver.is_programmatic(d)
-            }
         incident = topology.chain_edges(raw, chunk_added)
         for added, links in zip(chunk_added, incident, strict=True):
             chain = _build_captured_chain(
                 op, raw, added, allow_collective=allow_collective, incident=links
             )
-            if internal:
+            if preserve_internal_pdl and len(chain) > 1:
+                internal = {
+                    (int(f), int(t)): d
+                    for f, t, d in links
+                    if driver.is_programmatic(d)
+                }
                 for prev, node in zip(chain, chain[1:]):
                     if prev.kind == node.kind == "kernel":
                         node.incoming_pdl = internal.get(
@@ -611,7 +611,7 @@ def _private_launch(site: OpSite, chain: Sequence[CapturedNode]) -> tuple:
     slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
     result = []
     for n in chain:
-        if n.kind != "kernel" or any(tag in n.name for tag in RANDOM_KERNEL_MARKERS):
+        if n.kind != "kernel" or is_random(n.name):
             raise GraphUpdateRefused("expected a private chain of non-RNG kernels")
         launch = driver.KernelNode(n.src_node, n.params).launch
         result.append((n.func, launch, n.args_buf.normalized(slots)))
@@ -660,7 +660,7 @@ def region_launch(
     for node in chain:
         p = node.params
         if node.kind == "kernel":
-            if any(tag in node.name for tag in RANDOM_KERNEL_MARKERS):
+            if is_random(node.name):
                 raise GraphUpdateRefused("region launcher contains an RNG kernel")
             launch.append(
                 (
@@ -724,7 +724,7 @@ class ReplayCheck:
             if kind != "kernel":
                 raise GraphUpdateRefused("whole-graph check requires a flat graph")
             name = driver.kernel_node_at(node).name
-            if is_collective(name) or any(tag in name for tag in RANDOM_KERNEL_MARKERS):
+            if is_collective(name) or is_random(name):
                 raise GraphUpdateRefused(f"unsafe whole-graph replay: {name}")
         if not self.outputs or any(
             not t.is_cuda or not t.numel() for t in self.outputs
@@ -1217,35 +1217,40 @@ def verify_op_swap(
     """Canary an ``OpSwap`` across ``samples``: capture ``old_fn`` (1 or more kernel/memset nodes), splice in
     the node chain from ``capture_op_params(new_fn, ...)`` (params + launch attributes), replay on the initial
     inputs (safe for in-place ops), and compare bit for bit with eager ``new_fn``."""
+    return _verify_op_swap(swap, old_fn, new_fn, samples, labels, collective=False)
+
+
+def _verify_op_swap(swap, old_fn, new_fn, samples, labels, *, collective, group=None):
+    def agree(value):
+        return _dist_agree(value, group) if collective else bool(value)
+
+    def clone_inputs(args, kwargs):
+        return _clone_value(args), {k: _clone_value(v) for k, v in kwargs.items()}
+
+    if not agree(len(samples)):
+        raise GraphUpdateRefused("op canary needs matching nonempty samples")
     bad = []
     for i, (args, kwargs, pick_out) in enumerate(samples):
         label = labels[i] if i < len(labels) else str(i)
-        # 1. Reference eager output of new_fn on fresh clones.
-        w_args, w_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
+        w_args, w_kwargs = clone_inputs(args, kwargs)
+        if collective:
+            _dist_barrier(group)
         w_ret = new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
         want = pick_out(w_args, w_kwargs, w_ret).clone()
 
-        # 2. Capture old_fn on its own clones (warm up on another clone so in-place inputs stay clean).
-        t_args, t_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
+        # Warm up on separate clones so in-place inputs stay clean.
+        t_args, t_kwargs = clone_inputs(args, kwargs)
+        if collective:
+            _dist_barrier(group)
         old_fn(*t_args, **t_kwargs)
         torch.cuda.synchronize()
-        o_args, o_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
-        g = torch.cuda.CUDAGraph(keep_graph=True)
-        with get_registry().suspended(), torch.cuda.graph(g):
-            o_ret = old_fn(*o_args, **o_kwargs)
-        template = driver.as_graph(g.raw_cuda_graph())
-        args_bufs = []
         try:
+            o_args, o_kwargs = clone_inputs(args, kwargs)
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with get_registry().suspended(), torch.cuda.graph(g):
+                o_ret = old_fn(*o_args, **o_kwargs)
+            template = driver.as_graph(g.raw_cuda_graph())
             old_nodes = topology.ordered_subgraph_nodes(
                 template, driver.nodes(template)
             )
@@ -1255,29 +1260,40 @@ def verify_op_swap(
                 args=tuple(_freeze_value(a) for a in o_args),
                 kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
             )
-            tmp_gs, (new_chain,) = capture_op_params(new_fn, [site], warmup=False)
-            args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
+            tmp_gs, (new_chain,) = capture_op_params(
+                new_fn, [site], warmup=False, allow_collective=collective
+            )
             topology.splice_chain(
                 template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
             )
             del tmp_gs
-            graph_exec = driver.instantiate(template)
-        except (GraphUpdateRefused, ValueError, RuntimeError):
-            bad.append(label)
-            continue
-        try:
             _copy_back(o_args, args)
             for k, v in kwargs.items():
                 _copy_back(o_kwargs[k], v)
+            graph_exec = driver.instantiate(template)
+        except (GraphUpdateRefused, _Unfreezable, ValueError, RuntimeError):
+            # All ranks must reach the readiness vote even on local capture failure.
+            graph_exec = 0
+        try:
+            if not agree(bool(graph_exec)):
+                bad.append(label)
+                continue
+            if collective:
+                _dist_barrier(group)
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
-            got = pick_out(o_args, o_kwargs, o_ret)
-            if not torch.equal(got, want):
-                bad.append(label)
+            local_ok = torch.equal(pick_out(o_args, o_kwargs, o_ret), want)
         finally:
-            driver.destroy_exec(graph_exec)
-            del args_bufs
-    return msgspec.structs.replace(swap, mismatches=tuple(bad), canary_verified=True)
+            if graph_exec:
+                driver.destroy_exec(graph_exec)
+        if not agree(local_ok):
+            bad.append(label)
+    return msgspec.structs.replace(
+        swap,
+        mismatches=tuple(bad),
+        canary_verified=True,
+        collective_verified=collective and not bad,
+    )
 
 
 def _dist_barrier(group=None) -> None:
@@ -1285,13 +1301,14 @@ def _dist_barrier(group=None) -> None:
         torch.distributed.barrier(group=group)
 
 
-def _dist_all_ok(local_ok: bool, group=None) -> bool:
+def _dist_agree(value: bool | int, group=None) -> bool:
+    """All ranks must report success or the same positive sample count."""
     if not torch.distributed.is_initialized():
-        return bool(local_ok)
+        return bool(value)
     world = torch.distributed.get_world_size(group=group)
     gathered = [None] * world
-    torch.distributed.all_gather_object(gathered, bool(local_ok), group=group)
-    return all(gathered)
+    torch.distributed.all_gather_object(gathered, value, group=group)
+    return bool(value) and all(v == value for v in gathered)
 
 
 def probe_collective(
@@ -1315,12 +1332,17 @@ def verify_collective_swap(
     multicast). Every rank executes warmup, reference ``new`` calls, and repointed graph replays together so
     peer barriers and flag/tag counters stay strictly aligned. If any rank fails ABI checks, instantiation, or
     bit-exact comparison, all ranks record the mismatch and skip launching so no rank hangs."""
-    if is_unpatchable_collective(swap.old.name) or is_unpatchable_collective(
-        swap.new.name
-    ):
-        _dist_all_ok(False, group)
+    supported = not (
+        is_unpatchable_collective(swap.old.name)
+        or is_unpatchable_collective(swap.new.name)
+    )
+    count = len(old_calls) if supported and len(old_calls) == len(new_calls) else 0
+    if not _dist_agree(count, group):
         return msgspec.structs.replace(
-            swap, canary_verified=True, collective_verified=False
+            swap,
+            canary_verified=False,
+            collective_verified=False,
+            mismatches=("unsupported collective or inconsistent/empty samples",),
         )
     bad = []
     for i, (old_fn, new_fn) in enumerate(zip(old_calls, new_calls, strict=True)):
@@ -1329,59 +1351,42 @@ def verify_collective_swap(
         want = new_fn().clone()
         torch.cuda.synchronize()
         # Capture old_fn without executing kernels on the GPU (no flag/barrier skew).
-        g = torch.cuda.CUDAGraph(keep_graph=True)
-        with get_registry().suspended(), torch.cuda.graph(g):
-            got = old_fn()
-        template = driver.as_graph(g.raw_cuda_graph())
-        ks = driver.kernel_nodes(template)
-        graph_exec = 0
-        args = None
-        ready = False
-        if len(ks) == 1:
-            k = ks[0]
-            try:
-                resolved = (
-                    swap.launch.resolve(k.launch)
-                    if swap.launch is not None
-                    else k.launch
-                )
-            except ValueError:
-                resolved = None
-            if resolved is not None and not arguments.swap_incompatibilities(
+        try:
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with get_registry().suspended(), torch.cuda.graph(g):
+                got = old_fn()
+            template = driver.as_graph(g.raw_cuda_graph())
+            (k,) = driver.kernel_nodes(template)
+            resolved = swap.launch.resolve(k.launch) if swap.launch else k.launch
+            if arguments.swap_incompatibilities(
                 k.func,
                 swap.new.func,
                 name=swap.new.name,
                 smem=resolved.smem,
                 block=resolved.block,
             ):
-                try:
-                    args = arguments.OwnedArgs(k)
-                    driver.set_params(
-                        k.node,
-                        arguments.node_params(
-                            k, args, func=swap.new.func, launch=swap.launch
-                        ),
-                    )
-                    graph_exec = driver.instantiate(template)
-                    ready = True
-                except (ValueError, RuntimeError):
-                    ready = False
-        # All ranks agree on readiness before launching the collective graph so no rank can hang.
-        if not _dist_all_ok(ready, group):
-            if graph_exec:
-                driver.destroy_exec(graph_exec)
-            bad.append(label)
-            continue
+                raise GraphUpdateRefused("incompatible collective kernel")
+            args = arguments.OwnedArgs(k)
+            driver.set_params(
+                k.node,
+                arguments.node_params(k, args, func=swap.new.func, launch=swap.launch),
+            )
+            graph_exec = driver.instantiate(template)
+        except (GraphUpdateRefused, ValueError, RuntimeError):
+            graph_exec = 0
         try:
+            if not _dist_agree(bool(graph_exec), group):
+                bad.append(label)
+                continue
             got.zero_()
             _dist_barrier(group)
             driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
             local_ok = torch.equal(got, want)
         finally:
-            driver.destroy_exec(graph_exec)
-            del args
-        if not _dist_all_ok(local_ok, group):
+            if graph_exec:
+                driver.destroy_exec(graph_exec)
+        if not _dist_agree(local_ok, group):
             bad.append(label)
     return msgspec.structs.replace(
         swap,
@@ -1408,82 +1413,6 @@ def verify_collective_op_swap(
     ``collective_verified=True`` so ``CudaGraphUpdater.apply`` can re-capture host launchers with
     ``warmup=False, allow_collective=True`` (zero GPU execution during apply).
     """
-    bad = []
-    for i, (args, kwargs, pick_out) in enumerate(samples):
-        label = labels[i] if i < len(labels) else str(i)
-        # 1. All ranks run new_fn eagerly in lockstep to warm up and compute reference output.
-        w_args, w_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
-        _dist_barrier(group)
-        w_ret = new_fn(*w_args, **w_kwargs)
-        torch.cuda.synchronize()
-        want = pick_out(w_args, w_kwargs, w_ret).clone()
-
-        # 2. All ranks warm up old_fn in lockstep on fresh clones, then capture without executing.
-        t_args, t_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
-        _dist_barrier(group)
-        old_fn(*t_args, **t_kwargs)
-        torch.cuda.synchronize()
-        o_args, o_kwargs = (
-            _clone_value(args),
-            {k: _clone_value(v) for k, v in kwargs.items()},
-        )
-        g = torch.cuda.CUDAGraph(keep_graph=True)
-        with get_registry().suspended(), torch.cuda.graph(g):
-            o_ret = old_fn(*o_args, **o_kwargs)
-        template = driver.as_graph(g.raw_cuda_graph())
-        args_bufs = []
-        graph_exec = 0
-        ready = False
-        try:
-            old_nodes = topology.ordered_subgraph_nodes(
-                template, driver.nodes(template)
-            )
-            site = OpSite(
-                op=swap.op,
-                nodes=tuple(old_nodes),
-                args=tuple(_freeze_value(a) for a in o_args),
-                kwargs={k: _freeze_value(v) for k, v in o_kwargs.items()},
-            )
-            tmp_gs, (new_chain,) = capture_op_params(
-                new_fn, [site], warmup=False, allow_collective=True
-            )
-            args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
-            topology.splice_chain(
-                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
-            )
-            del tmp_gs
-            graph_exec = driver.instantiate(template)
-            ready = True
-        except (GraphUpdateRefused, ValueError, RuntimeError):
-            ready = False
-        if not _dist_all_ok(ready, group):
-            if graph_exec:
-                driver.destroy_exec(graph_exec)
-            bad.append(label)
-            continue
-        try:
-            _copy_back(o_args, args)
-            for k, v in kwargs.items():
-                _copy_back(o_kwargs[k], v)
-            _dist_barrier(group)
-            driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
-            torch.cuda.synchronize()
-            got = pick_out(o_args, o_kwargs, o_ret)
-            local_ok = torch.equal(got, want)
-        finally:
-            driver.destroy_exec(graph_exec)
-            del args_bufs
-        if not _dist_all_ok(local_ok, group):
-            bad.append(label)
-    return msgspec.structs.replace(
-        swap,
-        mismatches=tuple(bad),
-        canary_verified=True,
-        collective_verified=(not bad),
+    return _verify_op_swap(
+        swap, old_fn, new_fn, samples, labels, collective=True, group=group
     )

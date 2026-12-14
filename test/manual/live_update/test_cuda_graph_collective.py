@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import os
 import socket
-import sys
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -26,7 +25,6 @@ from sglang.srt.distributed import parallel_state as ps
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.live_update.cuda_graph.probe import (
     probe_collective,
     swap_from_probes,
@@ -39,6 +37,7 @@ from sglang.srt.live_update.cuda_graph.spec import GraphAction, GraphPlan, OpSwa
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
 from sglang.srt.live_update.plan import Level, Plan
 from sglang.srt.live_update.recorder import Stage
+from sglang.srt.runtime_context import get_parallel
 
 
 def _free_port() -> int:
@@ -140,11 +139,17 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         )
         assert swap.canary_verified and swap.collective_verified, swap
         assert swap.mismatches == (), swap
+        count = 0 if rank == 1 else len(old_calls)
+        rejected = verify_collective_swap(swap, old_calls[:count], new_calls[:count])
+        assert not rejected.canary_verified and not rejected.collective_verified
 
         # Plan and agree across all ranks -> PATCH without recapture!
         local_gp = step.decide(plan=plan, swaps=[swap])
         agreed = step.agree(
-            [msgspec.convert(x, GraphPlan) for x in _all_gather(msgspec.to_builtins(local_gp))]
+            [
+                msgspec.convert(x, GraphPlan)
+                for x in _all_gather(msgspec.to_builtins(local_gp))
+            ]
         )
         assert agreed.action is GraphAction.PATCH, agreed
 
@@ -220,6 +225,16 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         # capture_op_params refuses it cleanly on every rank with zero hang!
         assert op_swap.canary_verified and not op_swap.collective_verified, op_swap
         assert op_swap.mismatches == ("8x2048",), op_swap
+
+        # Only one rank cannot freeze the input. Neither rank may launch.
+        def neg(x, out, unused):
+            torch.neg(x, out=out)
+
+        args = (inps[0], torch.empty_like(inps[0]), object() if rank == 1 else None)
+        rejected = verify_collective_op_swap(
+            OpSwap(op="neg"), neg, neg, [(args, {}, lambda a, kw, r: a[1])]
+        )
+        assert rejected.mismatches == ("0",) and not rejected.collective_verified
 
         dist.barrier()
         if rank == 0:
