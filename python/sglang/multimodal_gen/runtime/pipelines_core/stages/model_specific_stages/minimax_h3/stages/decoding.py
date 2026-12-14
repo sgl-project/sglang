@@ -325,6 +325,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
         return RoleType.DECODER
 
     @property
+    def supports_light_decoder(self) -> bool:
+        return True
+
+    @property
     def parallelism_type(self) -> StageParallelismType:
         # Every decode-group rank owns a subset of visual VAE tiles. The GPU
         # worker only materializes/saves the final OutputBatch on world rank 0.
@@ -576,10 +580,12 @@ class MiniMaxH3DecodingStage(DecodingStage):
         batch_size: int,
         runtime_owned: bool = False,
     ) -> torch.Tensor:
-        frames = _required_tensor(
-            video_vae.processor.revert_tensor(frames, runtime_owned=runtime_owned),
-            "video_vae.processor.revert_tensor",
-        )
+        """``video_vae=None`` takes frames that are already unit range."""
+        if video_vae is not None:
+            frames = _required_tensor(
+                video_vae.processor.revert_tensor(frames, runtime_owned=runtime_owned),
+                "video_vae.processor.revert_tensor",
+            )
         frames = _canonical_visual_video_frames(frames, batch_size=batch_size)
         frames = _crop_to_target_canvas(batch, frames)
         if frames.dtype != torch.float32 or not frames.is_contiguous():
@@ -596,9 +602,6 @@ class MiniMaxH3DecodingStage(DecodingStage):
         """Image release: one FP32 T=1 latent through ``decode_image_raw``
         (BF16 decoder weights under BF16 autocast), then the resize from the
         generation canvas to the requested size (minimax_h3/image_canvas.py)."""
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_canvas import (
-            minimax_h3_resize_image_output,
-        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
             minimax_h3_plan_from_batch,
         )
@@ -606,6 +609,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
         plan = minimax_h3_plan_from_batch(batch)
         if plan is None:
             raise ValueError("MiniMax H3 image decode requires a resolved request plan")
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None:
+            pixels = light.decode(batch.latents).squeeze(2)
+            return self._finish_image(batch, plan, pixels)
         with self.use_declared_component(
             component_name="video_vae", module=self.video_vae
         ) as video_vae:
@@ -625,6 +632,14 @@ class MiniMaxH3DecodingStage(DecodingStage):
             ):
                 pixels = video_vae.decode_image_raw(raw)
         # decode_image_raw already applies the ImageNet inverse normalization.
+        return self._finish_image(batch, plan, pixels)
+
+    @staticmethod
+    def _finish_image(batch: Req, plan, pixels: torch.Tensor) -> OutputBatch:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_canvas import (
+            minimax_h3_resize_image_output,
+        )
+
         pixels = pixels.detach().float()
         shape = plan.shape
         # The resize quantizes (and, when verified exact, resizes) on the device
@@ -703,6 +718,30 @@ class MiniMaxH3DecodingStage(DecodingStage):
 
         visual_frames = None
         output_file_paths = None
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None and MINIMAX_H3_DWD_PIXELS_EXTRA_KEY not in batch.extra:
+            # The light decoder is cheap enough to run on every decode rank;
+            # the frames go through the regular save path.
+            visual_frames = self._finish_visual_frames(
+                batch, None, light.decode(visual_latent), batch_size=batch_size
+            )
+            if overlap_audio:
+                owner_audio, output_audio_waveform, owner_exception = (
+                    self._join_owner_audio(audio_job)
+                )
+            audio_waveform, audio_sample_rate = self._share_audio(
+                owner_audio, owner_exception
+            )
+            if output_audio_waveform is None:
+                output_audio_waveform = finish_audio(audio_waveform, audio_sample_rate)
+            return self._output_batch(
+                batch,
+                server_args,
+                visual_frames,
+                None,
+                output_audio_waveform,
+                audio_sample_rate,
+            )
         with self.use_declared_component(
             component_name="video_vae",
             module=self.video_vae,
@@ -800,6 +839,24 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     visual_frames = finish_frames(decoded, runtime_owned=True)
                 del decoded
 
+        return self._output_batch(
+            batch,
+            server_args,
+            visual_frames,
+            output_file_paths,
+            output_audio_waveform,
+            audio_sample_rate,
+        )
+
+    @staticmethod
+    def _output_batch(
+        batch: Req,
+        server_args: ServerArgs,
+        visual_frames,
+        output_file_paths,
+        output_audio_waveform,
+        audio_sample_rate,
+    ) -> OutputBatch:
         if visual_frames is not None:
             visual_frames = server_args.pipeline_config.post_decoding(
                 visual_frames, server_args

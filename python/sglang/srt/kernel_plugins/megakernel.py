@@ -20,7 +20,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import get_device, get_parallel
 
 if TYPE_CHECKING:
@@ -67,7 +66,6 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
             f"{current_platform.device_name} advertises megakernel support but "
             "did not provide a device target"
         )
-    load_plugins()
     hf_config = model_config_of(server_args).hf_config
     registration = find_target_registration(hf_config.architectures, target=target)
     if registration is None:
@@ -98,7 +96,7 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
 
 
 def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:
-    """Load the selected provider after checking its identity in this process."""
+    """Resolve the selected provider against this process's existing registry."""
     selection = get_oot_megakernel_selection(server_args)
     if selection is None:
         return None
@@ -114,7 +112,6 @@ def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | No
             f"this process cannot serve the selected megakernel {selection}"
         )
 
-    load_plugins()
     registration = find_target_registration(
         [selection.architecture], target=selection.target
     )
