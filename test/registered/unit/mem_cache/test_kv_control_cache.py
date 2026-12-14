@@ -205,6 +205,55 @@ class TestKVControlCache(CustomTestCase):
         assert self.service.control.registry.engine_epoch != epoch
         assert self.service.control.executor.protected_tokens == 0
 
+    def test_waiting_pin_handoff(self):
+        from sglang.srt.managers.kv_control.service import CacheLimits
+
+        cfg = ServiceConfig(
+            namespace="ns", cache_limits=CacheLimits(pin_handoff_timeout_s=10)
+        )
+        queue = []
+        self.cache.reset()
+        self.service = KVControlService(
+            self.cache, cfg, clock=self.clock, waiting_queue=queue
+        )
+        self.control = self.service.control
+        self.insert()
+
+        def waiter(ids, salt=None):
+            return SimpleNamespace(
+                origin_input_ids=array("q", ids),
+                cache_salt=salt,
+                _user_cache_salt=salt,
+                extra_key=None,
+                media_prefix_identity=RadixKey(array("q")).media_identity,
+                return_logprob=False,
+            )
+
+        queue.extend(
+            [
+                waiter([1, 2, 3, 4, 9], "other"),
+                waiter([1, 2, 5, 4, 9]),
+                waiter([1, 2, 3, 4, 9]),
+            ]
+        )
+        for i in range(2):
+            assert self.submit("pin", claim_id=str(i)).status == "completed"
+            self.clock.return_value += 5
+            self.service.progress()
+            leases = self.control.executor.protection
+            assert leases.get(caller_id="router", claim_id=str(i)).state == "expired"
+            assert self.control.executor.protected_tokens == 4
+            if i == 0:
+                self.clock.return_value += 11
+            else:
+                queue.pop()
+            self.service.progress()
+            assert self.control.executor.protected_tokens == 0
+        assert self.submit("pin", claim_id="unmatched").status == "completed"
+        self.clock.return_value += 5
+        self.service.progress()
+        assert self.control.executor.protected_tokens == 0
+
     def test_tp_ingress_clock(self):
         receiver = Mock(input_blocker=None, kv_control=self.service)
         receiver._pull_raw_reqs.return_value = []

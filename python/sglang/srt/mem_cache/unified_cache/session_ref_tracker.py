@@ -53,7 +53,7 @@ class UnifiedSessionRefTracker:
         state.locks[handle] = core.inc_lock_ref(leaf).to_dec_params()
         state.account(core.node_by_id(leaf), 1)
 
-    def unpin(self, handle: tuple[str, str]) -> None:
+    def unpin(self, handle: object) -> None:
         core = self.tree_core
         state = core.control_state
         if (receipt := state.locks.pop(handle, None)) is not None:

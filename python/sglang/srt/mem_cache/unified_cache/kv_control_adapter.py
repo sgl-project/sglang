@@ -278,6 +278,40 @@ class UnifiedCacheExecutor:
             ref, payload, prepare_anchor, self.cache.session_refs.pin
         )
 
+    def handoff_pin(self, handle, ticket):
+        """Move one live receipt to an exact queued prefix, without a lock gap."""
+        locks = self.control_state.locks
+        receipt = locks.get(handle)
+        if receipt is None:
+            return None
+        leaf = self.core.node_by_id(receipt.node_id)
+        length = sum(
+            width
+            for ct, _, width in self.control_state.segments(leaf)
+            if ct == BASE_COMPONENT_TYPE
+        )
+        for req in self.waiting_queue:
+            ids = req.origin_input_ids
+            if (
+                req.cache_salt != leaf.key.cache_salt
+                or req.extra_key is not None
+                or req.media_prefix_identity.boundaries
+                or len(ids) <= length
+                or (req.return_logprob and 0 <= req.logprob_start_len < length)
+            ):
+                continue
+            key = RadixKey.from_req(req, ids)
+            node, end = leaf, length
+            while node.parent is not None:
+                end -= len(node.key)
+                if node.key.match_at(key, end) != len(node.key):
+                    break
+                node = node.parent
+            else:
+                locks[ticket] = locks.pop(handle)
+                return req
+        return None
+
     def _queue_overloaded(self) -> bool:
         if self.max_prefetch_backlog_ratio is None or not self.waiting_queue:
             return False
