@@ -36,6 +36,7 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
     input_ids: Optional[torch.Tensor] = None
     global_input_ids: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
+    live_cp_metadata: Optional[InterleaveContextParallelMetadata] = None
     supports_max_context_size = True
 
     @staticmethod
@@ -196,21 +197,31 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
             forward_batch.input_ids_global.copy_(global_ids)
         else:
             forward_batch.input_ids_global = input_ids
-        if forward_batch.num_token_non_padded is not None:
-            assert self.num_token_non_padded is not None
-            metadata = forward_batch.attn_cp_metadata
-            logical_tokens = (
-                metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            )
-            strategy = get_cp_strategy()
-            assert strategy is not None
-            self.num_token_non_padded.fill_(logical_tokens[strategy.cp_rank])
+        strategy = get_cp_strategy()
+        cp_size = len(metadata.per_rank_actual_token)
+        live_base, live_remainder = divmod(raw_tokens, cp_size)
+        live_logical_tokens = [
+            live_base + int(rank < live_remainder) for rank in range(cp_size)
+        ]
+        max_live_local = max(live_logical_tokens, default=0)
+        self.live_cp_metadata = InterleaveContextParallelMetadata(
+            per_rank_actual_token=[max_live_local] * cp_size,
+            max_rank_len=[max_live_local] * cp_size,
+            per_rank_logical_token=live_logical_tokens,
+            total_seq_lens=raw_tokens,
+            bs=metadata.bs,
+        )
+        if strategy is not None:
+            if self.num_token_non_padded is None:
+                self.num_token_non_padded = torch.zeros(
+                    (), dtype=torch.int32, device=self.input_embeds.device
+                )
+            self.num_token_non_padded.fill_(live_logical_tokens[strategy.cp_rank])
             forward_batch.num_token_non_padded = self.num_token_non_padded
+            metadata.moe_local_token_count = self.num_token_non_padded
         self.live_local_tokens = live_local_tokens
 
-        if isinstance(get_cp_strategy(), InterleaveCPStrategy):
-            metadata = forward_batch.attn_cp_metadata
-            cp_size = len(metadata.per_rank_actual_token)
+        if isinstance(strategy, InterleaveCPStrategy):
             base, remainder = divmod(static_num_tokens, cp_size)
             metadata.total_seq_lens = static_num_tokens
             metadata.per_rank_logical_token = [
