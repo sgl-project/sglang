@@ -529,7 +529,7 @@ async fn select_workers(
 ) -> Result<SelectedWorkers, ApiError> {
     // Find cached prompt prefixes and capture engine load info.
     let routing_context = RoutingContext {
-        prefix_matches: lookup_prefix_matches(ctx, request).await?,
+        prefix_matches: lookup_prefix_matches(ctx, request, candidates).await?,
         load_snapshot: capture_load_snapshot(ctx, policy, candidates),
         ..RoutingContext::from_headers(ctx, headers)?
     };
@@ -731,8 +731,74 @@ fn pick_decode_worker(
 async fn lookup_prefix_matches(
     ctx: &AppContext,
     request: &PreparedRequest,
+    candidates: &[Arc<Worker>],
 ) -> Result<Option<PrefixLookupResult>, ApiError> {
-    let namespace = &request.cache_namespace;
+    use sgl_kv_indexer::PrefixOutcome;
+    let raw = &request.cache_namespace;
+    let Some(runtime) = ctx
+        .orchestration
+        .as_ref()
+        .filter(|_| request.tokens.is_some())
+    else {
+        return lookup_namespace(ctx, request, raw).await;
+    };
+    let groups = runtime.routing_salts(
+        candidates.iter().map(|w| w.url.as_str()),
+        raw.cache_salt.as_deref(),
+    );
+    let mut matches = Vec::new();
+    let mut combined: Option<PrefixLookupResult> = None;
+    let mixed = groups.len() > 1;
+    for (cache_salt, urls) in groups {
+        let namespace = crate::state::kv_events::CacheNamespace {
+            cache_salt,
+            ..raw.clone()
+        };
+        let Some(mut signal) = lookup_namespace(ctx, request, &namespace).await? else {
+            continue;
+        };
+        if !mixed {
+            return Ok(Some(signal));
+        }
+        if let PrefixOutcome::Matched { matches: group, .. } = signal.outcome {
+            matches.extend(
+                group
+                    .into_iter()
+                    .filter(|m| urls.contains(&m.address.as_str())),
+            );
+        }
+        // A pending placement cannot use another group's chain.
+        signal.outcome = PrefixOutcome::Empty;
+        signal.block_hashes = None;
+        signal.media_hashes = None;
+        signal
+            .pending_winners
+            .retain(|w| urls.contains(&w.as_str()));
+        signal.media_winners.retain(|w| urls.contains(&w.as_str()));
+        if let Some(output) = &mut combined {
+            output.pending_winners.extend(signal.pending_winners);
+            output.media_winners.extend(signal.media_winners);
+        } else {
+            combined = Some(signal);
+        }
+    }
+    if let Some(result) = &mut combined {
+        matches.sort_unstable_by_key(|m| std::cmp::Reverse(m.matched_prefix_blocks));
+        if let Some(best) = matches.first() {
+            result.outcome = PrefixOutcome::Matched {
+                best_prefix_blocks: best.matched_prefix_blocks,
+                matches,
+            };
+        }
+    }
+    Ok(combined)
+}
+
+async fn lookup_namespace(
+    ctx: &AppContext,
+    request: &PreparedRequest,
+    namespace: &crate::state::kv_events::CacheNamespace,
+) -> Result<Option<PrefixLookupResult>, ApiError> {
     let tokens = request.tokens.as_ref();
     let remote = ctx
         .prefix_index

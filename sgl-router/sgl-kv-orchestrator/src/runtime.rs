@@ -175,6 +175,7 @@ enum Poll {
 }
 
 pub(crate) struct Actor {
+    pub(crate) namespaces: crate::ingress::Namespaces,
     config: OrchestrationConfig,
     client: EngineClient,
     workers: Box<dyn Fn() -> Vec<String> + Send>,
@@ -200,6 +201,7 @@ impl Actor {
     ) -> Self {
         Self {
             client: EngineClient::new(config.rpc_timeout_ms, config.max_engine_bytes, auth),
+            namespaces: Default::default(),
             index: SessionIndex::new(config.limits.clone()),
             config,
             workers,
@@ -429,6 +431,7 @@ impl Actor {
                 return;
             };
             self.owners.remove(&idle);
+            self.namespaces.write().unwrap().remove(&idle);
         }
         let owner = self.owners.entry(url.into()).or_default();
         if owner.discovering
@@ -502,6 +505,12 @@ impl Actor {
                         if job.url == url && job.caps.epoch != caps.epoch {
                             job.mark_owner_lost();
                         }
+                    }
+                    let mut namespaces = self.namespaces.write().unwrap();
+                    if let Some(namespace) = &caps.key_namespace {
+                        namespaces.insert(url, namespace.clone());
+                    } else {
+                        namespaces.remove(&url);
                     }
                     owner.caps = Some(caps);
                 }

@@ -11,9 +11,10 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -57,9 +58,12 @@ pub(crate) enum Message {
         prefetch_end: Option<usize>,
     },
 }
+pub(crate) type Namespaces = Arc<RwLock<BTreeMap<String, String>>>;
+
 /// Bounded admission handle. Queue pressure drops optional route observations;
 /// inference retains its ordinary path.
 pub struct Runtime {
+    namespaces: Namespaces,
     tx: mpsc::Sender<Message>,
     dropped_routes: Arc<AtomicU64>,
     config: OrchestrationConfig,
@@ -72,15 +76,47 @@ impl Runtime {
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let dropped_routes = Arc::new(AtomicU64::new(0));
+        let actor = Actor::new(
+            config.clone(),
+            Box::new(workers),
+            auth,
+            dropped_routes.clone(),
+        );
         let runtime = Arc::new(Self {
+            namespaces: actor.namespaces.clone(),
             tx,
-            dropped_routes: dropped_routes.clone(),
-            config: config.clone(),
+            dropped_routes,
+            config,
         });
-        let actor = Actor::new(config, Box::new(workers), auth, dropped_routes);
         tokio::spawn(actor.run(rx));
         runtime
     }
+    /// A worker epoch may change its cache namespace without changing its URL.
+    pub fn routing_salts<'a>(
+        &self,
+        urls: impl Iterator<Item = &'a str>,
+        salt: Option<&str>,
+    ) -> BTreeMap<Option<String>, Vec<&'a str>> {
+        let namespaces = self.namespaces.read().unwrap();
+        let mut groups = BTreeMap::new();
+        for url in urls {
+            groups
+                .entry(namespaces.get(url))
+                .or_insert_with(Vec::new)
+                .push(url);
+        }
+        groups
+            .into_iter()
+            .map(|(ns, urls)| {
+                let encoded = match ns {
+                    Some(ns) => Some(crate::client::encode_salt(ns, salt)),
+                    None => salt.map(str::to_owned),
+                };
+                (encoded, urls)
+            })
+            .collect()
+    }
+
     pub fn authorized(&self, headers: &HeaderMap) -> bool {
         self.bearer_matches(headers.get("authorization"))
     }
@@ -217,6 +253,27 @@ fn may_have_kv_context(body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn routing_salts_follow_worker_namespace() {
+        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);
+        let ns = "DeepSeek-V4-Flash:tp4:p256:torch.float8_e4m3fn";
+        for url in ["a", "b"] {
+            runtime
+                .namespaces
+                .write()
+                .unwrap()
+                .insert(url.into(), ns.into());
+        }
+        let groups = runtime.routing_salts(["a", "b", "legacy"].into_iter(), Some("abc"));
+        assert_eq!(groups[&Some("abc".into())], ["legacy"]);
+        // Python encode_cache_salt(ns, "abc").
+        assert_eq!(
+            groups
+                [&Some("f64a0531166a6d835a6fbdabab126e2f15862d7366da920174be2394471b565e".into())],
+            ["a", "b"]
+        );
+    }
+
     #[tokio::test]
     async fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
         let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);

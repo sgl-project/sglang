@@ -9,8 +9,23 @@ use reqwest::{header::HeaderValue, Client};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+const SALT_ENCODING: &str =
+    r#"sha256 of compact UTF-8 JSON ["sglang.kv.weight.v1", namespace, original_salt_or_null]"#;
+
+pub(crate) fn encode_salt(namespace: &str, salt: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(
+        "sglang.kv.weight.v1",
+        namespace,
+        salt.filter(|s| !s.is_empty()),
+    ))
+    .unwrap();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 #[derive(Clone, Debug)]
 pub struct Capabilities {
+    pub key_namespace: Option<String>,
     pub engine_id: String,
     pub epoch: String,
     pub compatibility: Compatibility,
@@ -40,7 +55,12 @@ impl Capabilities {
                 .into(),
         };
         validate_compatibility(&compatibility).map_err(|_| "invalid compatibility")?;
+        let key_namespace = value["cache_salt_namespace"].as_str().map(str::to_owned);
+        if key_namespace.is_some() && value["cache_salt_encoding"] != SALT_ENCODING {
+            return Err("unsupported cache salt encoding".into());
+        }
         Ok(Self {
+            key_namespace,
             engine_id: value["engine_id"]
                 .as_str()
                 .ok_or("engine id absent")?
