@@ -2703,6 +2703,13 @@ class ServingChatTestCase(CustomTestCase):
         },
     }
 
+    def _hunyuan_request(self, **kwargs):
+        return ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            **kwargs,
+        )
+
     def _hunyuan_call(self, city):
         s = self._HY
         return (
@@ -2768,18 +2775,13 @@ class ServingChatTestCase(CustomTestCase):
     def test_hunyuan_forced_tool_choice_is_grammar_constrained(self):
         """Required/named tool_choice with the Hunyuan parsers must constrain the
         post-reasoning output to a native tool call instead of leaving it free."""
-        import xgrammar as xgr
-        from xgrammar.testing import _is_grammar_accept_string
-
         self._use_hunyuan_parsers()
         call = self._hunyuan_call("Paris")
         named = ToolChoice(function=ToolChoiceFuncName(name="get_weather"))
         for choice in ("required", named):
             for effort, reasoning in (("high", "work"), ("none", "")):
                 with self.subTest(choice=choice, effort=effort):
-                    req = ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "Weather in Paris?"}],
+                    req = self._hunyuan_request(
                         input_ids=[1],
                         tools=[self._HY_WEATHER],
                         tool_choice=choice,
@@ -2792,7 +2794,7 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertEqual(kind, "structural_tag")
                     # The reasoning parser gates the grammar, so the tag starts
                     # at the tool call rather than at the reasoning text.
-                    grammar = xgr.Grammar.from_structural_tag(tag)
+                    grammar = Grammar.from_structural_tag(tag)
                     self.assertTrue(_is_grammar_accept_string(grammar, call))
                     self.assertFalse(_is_grammar_accept_string(grammar, "Sunny."))
 
@@ -2813,9 +2815,6 @@ class ServingChatTestCase(CustomTestCase):
         """A grammar-accepted argument value must not end the selected call early,
         smuggle in an unselected call, or carry think markers that the reasoning
         parser would split out of the argument."""
-        import xgrammar as xgr
-        from xgrammar.testing import _is_grammar_accept_string
-
         s = self._HY
         self._use_hunyuan_parsers()
         tools = [
@@ -2823,9 +2822,7 @@ class ServingChatTestCase(CustomTestCase):
             {"type": "function", "function": {"name": "get_current_date"}},
         ]
         named = ToolChoice(function=ToolChoiceFuncName(name="get_weather"))
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Weather in Paris?"}],
+        req = self._hunyuan_request(
             input_ids=[1],
             tools=tools,
             tool_choice=named,
@@ -2834,7 +2831,7 @@ class ServingChatTestCase(CustomTestCase):
             stream=True,
         )
         _, tag = self.chat._process_messages(req, False).tool_call_constraint
-        grammar = xgr.Grammar.from_structural_tag(tag)
+        grammar = Grammar.from_structural_tag(tag)
         for harmful in (
             f"x</tool_call{s}><tool_call{s}>get_current_date</tool_call{s}>y",
             f"a<think{s}>b</think{s}>c",
@@ -2869,9 +2866,6 @@ class ServingChatTestCase(CustomTestCase):
     def test_hunyuan_forced_tool_without_reasoning_parser_keeps_thinking(self):
         """Without a reasoning parser, a rendered prompt that opens the thinking
         span must let the model finish thinking before the forced tool call."""
-        import xgrammar as xgr
-        from xgrammar.testing import _is_grammar_accept_string
-
         s = self._HY
         backend = BackendTokenizer(
             tokenizer_models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]")
@@ -2912,9 +2906,7 @@ class ServingChatTestCase(CustomTestCase):
             ({"reasoning_effort": "no_think"}, call, thought),
         ):
             with self.subTest(template_kwargs=template_kwargs):
-                req = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Weather in Paris?"}],
+                req = self._hunyuan_request(
                     tools=[self._HY_WEATHER],
                     tool_choice="required",
                     chat_template_kwargs=template_kwargs,
@@ -2925,7 +2917,7 @@ class ServingChatTestCase(CustomTestCase):
                     rendered.endswith(f"<think{s}>"), template_kwargs is None
                 )
                 _, tag = processed.tool_call_constraint
-                grammar = xgr.Grammar.from_structural_tag(tag)
+                grammar = Grammar.from_structural_tag(tag)
                 self.assertTrue(_is_grammar_accept_string(grammar, accepted))
                 self.assertFalse(_is_grammar_accept_string(grammar, rejected))
 

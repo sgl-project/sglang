@@ -4608,7 +4608,9 @@ class DeepseekSparseAttnBackend(
 
         rows, width = page_table_1.shape
         if topk_length is not None and topk_length.shape[0] == rows:
-            lengths = topk_length.clamp(max=width).to(torch.int32)
+            lengths = topk_length
+            if width < self.dsa_index_topk:
+                lengths = lengths.clamp(max=width)
         else:
             lengths = None
         stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)

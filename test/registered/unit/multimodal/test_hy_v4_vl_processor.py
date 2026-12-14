@@ -714,6 +714,11 @@ def test_odd_frame_video_with_temporal_merge_and_extra_tokens(mm_processor):
     assert output["input_ids"].tolist() == [
         [VIDEO_START, TS_0_2, SECONDS, *frame, TS_1_0, SECONDS, *frame, VIDEO_END]
     ]
+    positions, delta = get_hy_v4_vl_mrope_positions(
+        output["input_ids"][0].tolist(), [], output["video_grid_thw"].tolist(), config
+    )
+    assert positions[:, [11, 16, 23]].tolist() == [[8, 13, 17]] * 3
+    assert delta.item() == -6
 
 
 class _FakeVideoDecoder(VideoDecoderWrapper):

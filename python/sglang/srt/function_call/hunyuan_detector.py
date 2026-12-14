@@ -494,28 +494,27 @@ class HunyuanDetector(BaseFormatDetector):
         return self.bot_token in text or self.tool_call_start_token in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        idx = min(
-            (
-                pos
-                for pos in (
-                    text.find(self.bot_token),
-                    text.find(self.tool_call_start_token),
-                )
-                if pos != -1
-            ),
-            default=-1,
-        )
-        if idx == -1:
+        outer = text.find(self.bot_token)
+        bare_end = len(text) if outer == -1 else outer
+        first = text.find(self.tool_call_start_token, 0, bare_end)
+        if first == -1 and outer == -1:
             return StreamingParseResult(normal_text=text, calls=[])
 
-        normal_text = text[:idx].strip() if idx > 0 else ""
+        cursor = bare_end if first == -1 else first
+        normal = [text[:cursor].strip()]
 
         tool_indices = self._get_tool_indices(tools)
         forward_unknown = envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
 
         calls: List[ToolCallItem] = []
         try:
-            for function_name, function_args in self.tool_call_regex.findall(text):
+            for match in self.tool_call_regex.finditer(text):
+                if match.start() < bare_end:
+                    normal.append(
+                        text[cursor : match.start()].replace(self.eot_token, "")
+                    )
+                    cursor = match.end()
+                function_name, function_args = match.groups()
                 function_name = function_name.strip()
                 if function_name not in tool_indices and not forward_unknown:
                     logger.warning(
@@ -535,7 +534,10 @@ class HunyuanDetector(BaseFormatDetector):
                         parameters=json.dumps(arg_dict, ensure_ascii=False),
                     )
                 )
-            return StreamingParseResult(normal_text=normal_text, calls=calls)
+            # A bare call can end with an optional outer closer or more prose.
+            tail = text[cursor:bare_end].partition(self.tool_call_start_token)[0]
+            normal.append(tail.replace(self.eot_token, ""))
+            return StreamingParseResult(normal_text="".join(normal), calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
             return StreamingParseResult(normal_text=text)
@@ -705,9 +707,15 @@ class HunyuanDetector(BaseFormatDetector):
                     tool_name not in self._tool_indices
                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 ):
+                    end = self._buffer.find(self.tool_call_end_token, boundary_pos)
+                    if end == -1:
+                        self._buffer = self._buffer[tc_start:]
+                        break
                     logger.warning(
                         "Model attempted to call undefined function: %s", tool_name
                     )
+                    self._buffer = self._buffer[end + len(self.tool_call_end_token) :]
+                    continue
 
                 self._streaming_tool_name = tool_name
                 self.current_tool_id += 1
@@ -852,7 +860,7 @@ class HunyuanDetector(BaseFormatDetector):
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         result = self._continue_streaming(tools)
         if self._buffer and self._streaming_tool_name is None:
-            normal_text = self._buffer
+            normal_text = self._buffer.partition(self.tool_call_start_token)[0]
             self._buffer = ""
             self._in_tool_calls = False
             self._bare_tool_call = False
@@ -899,14 +907,18 @@ class HunyuanDetector(BaseFormatDetector):
         if not tools:
             return None
 
+        tags = [self._tool_call_tag(tool) for tool in tools]
         calls = self._tool_calls_format(
-            tools, single_call=is_named or not parallel_tool_calls
+            tags, single_call=is_named or not parallel_tool_calls
         )
         if tool_choice == "auto":
             block = TagFormat(begin=self.bot_token, content=calls, end=self.eot_token)
+            # Both openers must trigger the same single-call limit.
             suffix = TriggeredTagsFormat(
-                triggers=[self.bot_token],
-                tags=[block],
+                triggers=[self.bot_token]
+                if parallel_tool_calls
+                else [self.bot_token, self.tool_call_start_token],
+                tags=[block] if parallel_tool_calls else [block, *tags],
                 stop_after_first=not parallel_tool_calls,
             )
         else:
@@ -930,20 +942,12 @@ class HunyuanDetector(BaseFormatDetector):
         # Non-strict auto stays unconstrained unless the call count must be capped.
         if parallel_tool_calls:
             return None
-        tag = self.get_structural_tag(
+        return self.get_structural_tag(
             tools=tools,
             tool_choice="auto",
             thinking_mode=thinking_mode,
             parallel_tool_calls=False,
         )
-        if tag is None:
-            return None
-        # The parser also reads bare <tool_call> blocks, so free text that opens
-        # one would bypass the one-call cap.
-        fmt = tag.format
-        triggered = fmt.elements[-1] if isinstance(fmt, SequenceFormat) else fmt
-        triggered.excludes = [self.tool_call_start_token]
-        return tag
 
     def _newline(self) -> Optional[Format]:
         # Hy3 may break lines between its tags; Hy4 emits them back to back.
@@ -955,8 +959,7 @@ class HunyuanDetector(BaseFormatDetector):
         present = [element for element in elements if element is not None]
         return present[0] if len(present) == 1 else SequenceFormat(elements=present)
 
-    def _tool_calls_format(self, tools: List[Tool], single_call: bool) -> Format:
-        tags = [self._tool_call_tag(tool) for tool in tools]
+    def _tool_calls_format(self, tags: List[TagFormat], single_call: bool) -> Format:
         call = tags[0] if len(tags) == 1 else OrFormat(elements=tags)
         if single_call:
             return self._sequence(self._newline(), call, self._newline())

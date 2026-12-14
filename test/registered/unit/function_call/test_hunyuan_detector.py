@@ -12,6 +12,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -435,32 +436,35 @@ class TestHunyuanForcedToolGrammar(CustomTestCase):
         )
 
     def test_auto_parallel_tool_calls_false_allows_one_call(self):
-        """Non-strict auto with parallel_tool_calls=false must not emit anything the
-        parser reads as two calls; with parallel calls allowed it stays unconstrained."""
+        """A single-call cap applies equally to bare and wrapped openers."""
         two_calls = [
             _hy4_calls(self.weather, self.date),
             _hy4_calls(self.weather) + _hy4_calls(self.date),
             self.weather + self.date,
             self.weather + _hy4_calls(self.date),
+            _hy4_calls(self.weather) + self.date,
         ]
         detector = HunyuanDetector(tokenizer=_Hy4Tokenizer())
         for text in two_calls:
             self.assertEqual(len(detector.detect_and_parse(text, self.tools).calls), 2)
         reasoning = f"Need the weather.</think{_S}>"
-        for thinking_mode, prefix in ((False, ""), (True, reasoning)):
-            with self.subTest(thinking_mode=thinking_mode):
-                self._assert_accepts(
-                    self._grammar(
-                        "auto", parallel_tool_calls=False, thinking_mode=thinking_mode
-                    ),
-                    accepted=[
-                        prefix + "Paris is sunny.",
-                        prefix + "Checking. " + _hy4_calls(self.weather),
-                    ],
-                    rejected=[prefix + text for text in two_calls],
-                )
         parser = FunctionCallParser(self.tools, "hunyuan", tokenizer=_Hy4Tokenizer())
         self.assertIsNone(parser.get_structure_constraint("auto"))
+        for strict in (False, True):
+            self.tools[0].function.strict = strict
+            for thinking, prefix in ((False, ""), (True, reasoning)):
+                with self.subTest(strict=strict, thinking=thinking):
+                    self._assert_accepts(
+                        self._grammar(
+                            "auto", parallel_tool_calls=False, thinking_mode=thinking
+                        ),
+                        accepted=[
+                            prefix + "Paris is sunny.",
+                            prefix + self.weather,
+                            prefix + "Checking. " + _hy4_calls(self.weather),
+                        ],
+                        rejected=[prefix + text for text in two_calls],
+                    )
 
     def test_thinking_mode_skips_reasoning_before_the_call(self):
         reasoning = f"Need the weather.</think{_S}>"
@@ -528,11 +532,11 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         )
 
     def test_bare_tool_call_non_streaming(self):
-        text = "Checking.<tool_call>get_current_date<tool_sep></tool_call>"
+        text = "Checking.<tool_call>get_current_date<tool_sep></tool_call>Done."
         detector = HunyuanDetector()
         self.assertTrue(detector.has_tool_call(text))
         result = detector.detect_and_parse(text, self.tools)
-        self.assertEqual(result.normal_text, "Checking.")
+        self.assertEqual(result.normal_text, "Checking.Done.")
         self.assertEqual(result.calls[0].name, "get_current_date")
         self.assertEqual(json.loads(result.calls[0].parameters), {})
 
@@ -565,49 +569,49 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         for emission in emissions:
             self.assertTrue(final_json.startswith(emission), emission)
 
-    def test_adjacent_bare_calls_across_chunks(self):
-        detector = HunyuanDetector()
-        chunks = [
-            "<tool_call>get_current_date<tool_sep></tool_call>"
-            "<tool_call>search<tool_sep>"
-            "<arg_key>query</arg_key><arg_value>hel",
-            "lo</arg_value></tool_call>",
-        ]
-        normal_parts = []
-        calls = []
-        for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-            calls.extend(result.calls)
-        collected = _collect_streamed_tool_calls(calls)
-        self.assertEqual(
-            [call["name"] for call in collected], ["get_current_date", "search"]
-        )
-        self.assertEqual(json.loads(collected[1]["parameters"]), {"query": "hello"})
-        self.assertNotIn("<arg_key", "".join(normal_parts))
+    def test_unknown_bare_call_does_not_consume_a_stream_index(self):
+        unknown = "<tool_call>nonexistent_func<tool_sep>"
+        known = "<tool_call>get_current_date<tool_sep></tool_call>"
+        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(False):
+            detector = HunyuanDetector()
+            self.assertFalse(
+                detector.parse_streaming_increment(unknown, self.tools).calls
+            )
+            result = detector.parse_streaming_increment(
+                "</tool_call>" + known, self.tools
+            )
+            self.assertEqual(
+                [(c.tool_index, c.name) for c in result.calls if c.name],
+                [(0, "get_current_date")],
+            )
+            detector.parse_streaming_increment(unknown, self.tools)
+            self.assertEqual(detector.finish(self.tools).normal_text, "")
 
-    def test_adjacent_bare_calls_across_chunks_hy4_suffixed(self):
-        suffix = ":opensource"
-        detector = HunyuanDetector(_Hy4Tokenizer())
-        chunks = [
-            f"<tool_call{suffix}>get_current_date</tool_call{suffix}>"
-            f"<tool_call{suffix}>search"
-            f"<arg_key{suffix}>query</arg_key{suffix}>"
-            f"<arg_value{suffix}>hel",
-            f"lo</arg_value{suffix}></tool_call{suffix}>",
-        ]
-        normal_parts = []
-        calls = []
-        for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-            calls.extend(result.calls)
-        collected = _collect_streamed_tool_calls(calls)
-        self.assertEqual(
-            [call["name"] for call in collected], ["get_current_date", "search"]
-        )
-        self.assertEqual(json.loads(collected[1]["parameters"]), {"query": "hello"})
-        self.assertNotIn("<arg_key", "".join(normal_parts))
+    def test_adjacent_bare_calls_across_chunks(self):
+        date = "<tool_call>get_current_date<tool_sep></tool_call>"
+        search = "<tool_call>search<tool_sep><arg_key>query</arg_key><arg_value>hello</arg_value></tool_call>"
+        hy4 = _hy4_call("get_current_date") + _hy4_call("search", [("query", "hello")])
+        for tokenizer, text, split in (
+            (None, date + search, "hel"),
+            (_Hy4Tokenizer(), hy4, "hel"),
+            (None, date + "</tool_calls>" + search, "hel"),
+            (None, date + "</tool_calls>" + search, "</tool_calls><tool_"),
+        ):
+            with self.subTest(text=text, split=split):
+                detector = HunyuanDetector(tokenizer)
+                head, marker, tail = text.rpartition(split)
+                calls = []
+                for chunk in (head + marker, tail):
+                    result = detector.parse_streaming_increment(chunk, self.tools)
+                    self.assertEqual(result.normal_text, "")
+                    calls.extend(result.calls)
+                collected = _collect_streamed_tool_calls(calls)
+                self.assertEqual(
+                    [c["name"] for c in collected], ["get_current_date", "search"]
+                )
+                self.assertEqual(
+                    json.loads(collected[1]["parameters"]), {"query": "hello"}
+                )
 
     def test_bare_call_outer_close_and_trailing_text(self):
         detector = HunyuanDetector()
@@ -623,40 +627,21 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         self.assertEqual("".join(normal_parts), "Done.")
 
     def test_unfinished_string_closes_with_valid_json(self):
-        detector = HunyuanDetector()
-        chunks = [
+        text = (
             "<tool_calls><tool_call>search<tool_sep>"
             "<arg_key>count</arg_key><arg_value>7</arg_value>"
-            "<arg_key>query</arg_key><arg_value>hel",
-            "lo</tool_call></tool_calls>",
-        ]
-        emissions = []
-        for chunk in chunks:
-            detector.parse_streaming_increment(chunk, self.tools)
-            if detector.streamed_args_for_tool:
-                emissions.append(detector.streamed_args_for_tool[0])
-        final_json = emissions[-1]
-        self.assertEqual(json.loads(final_json), {"count": 7, "query": "hello"})
-        for emission in emissions:
-            self.assertTrue(final_json.startswith(emission), emission)
-
-    def test_unfinished_string_split_tool_close(self):
-        detector = HunyuanDetector()
-        chunks = [
-            "<tool_calls><tool_call>search<tool_sep>"
-            "<arg_key>count</arg_key><arg_value>7</arg_value>"
-            "<arg_key>query</arg_key><arg_value>hello</t",
-            "ool_call></tool_calls>",
-        ]
-        emissions = []
-        for chunk in chunks:
-            detector.parse_streaming_increment(chunk, self.tools)
-            if detector.streamed_args_for_tool:
-                emissions.append(detector.streamed_args_for_tool[0])
-        final_json = emissions[-1]
-        self.assertEqual(json.loads(final_json), {"count": 7, "query": "hello"})
-        for emission in emissions:
-            self.assertTrue(final_json.startswith(emission), emission)
+            "<arg_key>query</arg_key><arg_value>hello</tool_call></tool_calls>"
+        )
+        for split in ("hel", "hello</t"):
+            with self.subTest(split=split):
+                detector = HunyuanDetector()
+                head, marker, tail = text.partition(split)
+                detector.parse_streaming_increment(head + marker, self.tools)
+                prefix = detector.streamed_args_for_tool[0]
+                detector.parse_streaming_increment(tail, self.tools)
+                final = detector.streamed_args_for_tool[0]
+                self.assertEqual(json.loads(final), {"count": 7, "query": "hello"})
+                self.assertTrue(final.startswith(prefix), prefix)
 
     def test_bare_call_newline_before_outer_close(self):
         detector = HunyuanDetector()
@@ -675,95 +660,36 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
         )
         self.assertEqual("".join(normal_parts), "\n")
 
-    def test_outer_close_preserves_partial_next_call_marker(self):
-        detector = HunyuanDetector()
-        chunks = [
-            "<tool_call>get_current_date<tool_sep></tool_call></tool_calls><tool_",
-            "call>search<tool_sep><arg_key>query</arg_key><arg_value>hello</arg_value></tool_call>",
-        ]
-        normal_parts = []
-        calls = []
-        for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-            calls.extend(result.calls)
-        collected = _collect_streamed_tool_calls(calls)
-        self.assertEqual(
-            [call["name"] for call in collected], ["get_current_date", "search"]
-        )
-        self.assertEqual(json.loads(collected[1]["parameters"]), {"query": "hello"})
-        self.assertNotIn("<tool_", "".join(normal_parts))
-
-    def test_bare_close_then_wrapped_open_ordering(self):
-        for suffix in ("", ":opensource"):
-            for char_mode in (False, True):
-                with self.subTest(suffix=suffix, char_mode=char_mode):
-                    detector = HunyuanDetector(_Hy4Tokenizer() if suffix else None)
-                    bare = f"<tool_call{suffix}>get_current_date"
-                    if not suffix:
-                        bare += "<tool_sep>"
-                    bare += f"</tool_call{suffix}>"
-                    wrapped = (
-                        f"Between.<tool_calls{suffix}><tool_call{suffix}>get_current_date"
-                        + ("" if suffix else "<tool_sep>")
-                        + f"</tool_call{suffix}></tool_calls{suffix}>"
-                    )
-                    text = bare + f"</tool_calls{suffix}>" + wrapped
-                    chunks = list(text) if char_mode else [text]
-                    normal_parts = []
-                    calls = []
-                    for chunk in chunks:
-                        result = detector.parse_streaming_increment(chunk, self.tools)
-                        normal_parts.append(result.normal_text)
-                        calls.extend(result.calls)
-                    normal_parts.append(detector.finish(self.tools).normal_text)
-                    self.assertEqual("".join(normal_parts), "Between.")
-                    self.assertEqual(len(_collect_streamed_tool_calls(calls)), 2)
-
-    def test_outer_close_next_bare_call_finishes_later(self):
-        detector = HunyuanDetector()
-        chunks = [
-            "<tool_call>get_current_date<tool_sep></tool_call></tool_calls>"
-            "<tool_call>search<tool_sep><arg_key>query</arg_key><arg_value>hel",
-            "lo</arg_value></tool_call>",
-        ]
-        normal_parts = []
-        calls = []
-        for chunk in chunks:
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-            calls.extend(result.calls)
-        collected = _collect_streamed_tool_calls(calls)
-        self.assertEqual(
-            [call["name"] for call in collected], ["get_current_date", "search"]
-        )
-        self.assertEqual(json.loads(collected[1]["parameters"]), {"query": "hello"})
-        self.assertNotIn("<tool_", "".join(normal_parts))
-
     def test_bare_call_then_wrapped_call(self):
-        for suffix in ("", ":opensource"):
-            for char_mode in (False, True):
-                with self.subTest(suffix=suffix, char_mode=char_mode):
-                    detector = HunyuanDetector(_Hy4Tokenizer() if suffix else None)
-                    bare = f"<tool_call{suffix}>get_current_date"
-                    if not suffix:
-                        bare += "<tool_sep>"
-                    bare += f"</tool_call{suffix}>Done."
-                    wrapped = (
-                        f"<tool_calls{suffix}><tool_call{suffix}>get_current_date"
-                        + ("" if suffix else "<tool_sep>")
-                        + f"</tool_call{suffix}></tool_calls{suffix}>"
-                    )
-                    chunks = list(bare + wrapped) if char_mode else [bare, wrapped]
-                    normal_parts = []
-                    calls = []
-                    for chunk in chunks:
-                        result = detector.parse_streaming_increment(chunk, self.tools)
-                        normal_parts.append(result.normal_text)
-                        calls.extend(result.calls)
-                    normal_parts.append(detector.finish(self.tools).normal_text)
-                    self.assertEqual("".join(normal_parts), "Done.")
-                    self.assertEqual(len(_collect_streamed_tool_calls(calls)), 2)
+        for suffix in ("", _S):
+            call = (
+                _hy4_call("get_current_date")
+                if suffix
+                else "<tool_call>get_current_date<tool_sep></tool_call>"
+            )
+            wrapped = f"<tool_calls{suffix}>{call}</tool_calls{suffix}>"
+            for closer in ("", f"</tool_calls{suffix}>"):
+                bare = call + closer + "Done."
+                text = bare + wrapped
+                tokenizer = _Hy4Tokenizer() if suffix else None
+                result = HunyuanDetector(tokenizer).detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "Done.")
+                self.assertEqual(len(result.calls), 2)
+                for chunks in ([text], [bare, wrapped], list(text)):
+                    with self.subTest(suffix=suffix, closer=closer, chunks=len(chunks)):
+                        detector = HunyuanDetector(tokenizer)
+                        results = [
+                            detector.parse_streaming_increment(chunk, self.tools)
+                            for chunk in chunks
+                        ]
+                        results.append(detector.finish(self.tools))
+                        self.assertEqual(
+                            "".join(r.normal_text for r in results), "Done."
+                        )
+                        calls = _collect_streamed_tool_calls(
+                            [c for r in results for c in r.calls]
+                        )
+                        self.assertEqual(len(calls), 2)
 
     def test_nested_union_ref_and_nullable_string_streaming(self):
         tools = [

@@ -533,6 +533,7 @@ class HYV4VLForConditionalGeneration(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if (
             self.dfly_execution is not None
@@ -552,8 +553,7 @@ class HYV4VLForConditionalGeneration(nn.Module):
                     "HYV4 VL multimodal batches require (3, num_tokens) mRoPE "
                     f"positions; got {None if positions is None else positions.size()}"
                 )
-        input_embeds = None
-        if not self.language_model_only:
+        if input_embeds is None and not self.language_model_only:
             input_embeds = prepare_mm_inputs(
                 input_ids=input_ids,
                 forward_batch=forward_batch,

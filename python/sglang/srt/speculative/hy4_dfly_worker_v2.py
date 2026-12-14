@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -73,9 +72,9 @@ from sglang.srt.speculative.hy4_dfly_utils import (
     plan_dfly_block,
     split_dfly_drafts_for_verify,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.utils import async_h2d_stack
+from sglang.srt.utils.async_probe import sanitize_nan_logits
 
 if TYPE_CHECKING:
     from sglang.srt.models.hunyuan_v4 import HYV4ForCausalLM
@@ -96,17 +95,6 @@ def _attach_topk_capture(
 ) -> None:
     for layer_id in layer_ids:
         model.model.layers[layer_id].self_attn.dfly_topk_capture = capture
-
-
-@contextmanager
-def _target_kv_pool(backend, target_pool):
-    # The backend routes reads and writes through its pool on every access.
-    saved = backend.token_to_kv_pool
-    backend.token_to_kv_pool = target_pool
-    try:
-        yield
-    finally:
-        backend.token_to_kv_pool = saved
 
 
 def _make_draft_input(
@@ -136,19 +124,10 @@ class VLDFlyDraftInputs(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class VLDFlyExecution:
-    """Runs the loaded VL draft inside the target's verify forward.
+    """Run the draft inside target verify before embedding the input IDs.
 
-    The top-level target model calls ``draft_into_verify`` once per
-    TARGET_VERIFY forward, before it embeds its input ids. The draft reads and
-    writes target KV through the target's attention backend under a draft view
-    of the batch, then its proposals replace the block's placeholder ids in
-    place. The draft's loader runner keeps owning its weights; this holds a
-    plain reference, so module traversal never reaches the draft twice.
-
-    The draft reads only the verify batch's tensors, the request state and the
-    fixed buffers here, so a decode CUDA graph captures it with the target and
-    every replay drafts from that step's inputs. The buffers hold a block for
-    every request the pool can run, which bounds every graph bucket.
+    A plain reference keeps the draft out of target module traversal. Fixed
+    buffers sized for the request pool cover every decode graph bucket.
     """
 
     def __init__(
@@ -384,7 +363,6 @@ class VLDFlyExecution:
         self._candidates[:bs].copy_(candidates)
         input_ids.copy_(verify_ids)
 
-    @in_draft_model_scope
     def _forward_block(
         self, forward_batch: ForwardBatch, inputs: VLDFlyDraftInputs
     ) -> torch.Tensor:
@@ -538,9 +516,6 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         self._max_context_len = self.model_runner.model_config.context_len
         self._physical_ids: Optional[bool] = None
         self._execution: Optional[VLDFlyExecution] = None
-        # The separate draft-runner forward is the qualification oracle for
-        # drafting inside the target verify; both read VLDFlyExecution.plan.
-        self._draft_in_target_forward = True
 
     def __getattr__(self, name):
         # Delegate the rest of the TpModelWorker surface to the target worker;
@@ -629,8 +604,7 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             max_requests=self.model_runner.req_to_token_pool.req_to_token.shape[0] - 1,
             device=self.device,
         )
-        if self._draft_in_target_forward:
-            self.model_runner.model.dfly_execution = self._execution
+        self.model_runner.model.dfly_execution = self._execution
 
     def _install_capture_hooks(self) -> None:
         self.model_runner.capture_head_hooks.append(self._stage_graph_capture)
@@ -710,28 +684,11 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         live = self._live_rows(batch)
         bonus_tokens = draft_input.bonus_tokens
         self._wait_for_target_hicache_load(batch)
-        if self._draft_in_target_forward:
-            # Placeholders: the verify forward drafts into them before embedding.
-            drafts = torch.full(
-                (bs, block_size - 1), -1, dtype=torch.int64, device=self.device
-            )
-        else:
-            drafts = self._draft_with_runner(
-                batch,
-                self._execution.plan(
-                    req_pool_indices=batch.req_pool_indices,
-                    anchors=prefix_lens,
-                    bonus_tokens=bonus_tokens,
-                    live=live,
-                    verify_slots=verify_slots,
-                ),
-                bonus_tokens=bonus_tokens,
-            )
-        candidates, verify_ids = split_dfly_drafts_for_verify(
-            bonus_tokens=bonus_tokens, draft_tokens=drafts
-        )
+        # The target drafts into the remaining columns before embedding.
+        verify_ids = bonus_tokens.new_zeros((bs, block_size), dtype=torch.int64)
+        verify_ids[:, 0].copy_(bonus_tokens)
         verify_forward_batch = self._prepare_verify(
-            batch, verify_ids=verify_ids, verify_slots=verify_slots
+            batch, verify_ids=verify_ids.flatten(), verify_slots=verify_slots
         )
         self._execution.stage(live=live)
         self._capture.begin(num_rows=bs * block_size)
@@ -743,9 +700,8 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             )
         finally:
             self._execution.unstage()
-        if self._draft_in_target_forward:
-            # The execution's candidate buffer is rewritten by the next verify.
-            candidates = self._execution.candidates(bs).clone()
+        # The next verify rewrites the execution's candidate buffer.
+        candidates = self._execution.candidates(bs).clone()
         return self._commit(batch, candidates=candidates, target_out=target_out)
 
     def _prepare_verify(
@@ -796,6 +752,7 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         block_size = self.block_size
         prefix_lens = batch.seq_lens
         logits_output = target_out.logits_output
+        sanitize_nan_logits(logits_output.next_token_logits, "DFLY verify logits")
         target_predict = torch.argmax(logits_output.next_token_logits, dim=-1)
         target_predict = self._tp_sync.sync(
             SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict.view(bs, block_size)
@@ -849,48 +806,6 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
             rows=batch.req_pool_indices,
             generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
             **values,
-        )
-
-    @in_draft_model_scope
-    def _draft_with_runner(
-        self,
-        batch: ScheduleBatch,
-        inputs: VLDFlyDraftInputs,
-        *,
-        bonus_tokens: torch.Tensor,
-    ) -> torch.Tensor:
-        """``[bs, N]`` greedy drafts from a draft-runner forward; -1 for
-        inactive requests."""
-        bs = batch.batch_size()
-        num_rows = bs * self.block_size
-        block = inputs.block
-        forward_batch = ForwardBatch(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            batch_size=bs,
-            input_ids=block.input_ids,
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=batch.seq_lens,
-            out_cache_loc=block.write_slots,
-            seq_lens_sum=int(batch.seq_lens_cpu.sum()) + num_rows,
-            seq_lens_cpu=batch.seq_lens_cpu + self.block_size,
-            positions=block.positions.flatten(),
-            spec_algorithm=SpeculativeAlgorithm.DFLY,
-            spec_info=self._draft_block_spec_info,
-            capture_hidden_mode=CaptureHiddenMode.NULL,
-            global_num_token_non_padded_cpu=num_rows,
-            can_run_decode_cuda_graph=False,
-        )
-        forward_batch.mrope_positions = inputs.mrope_positions
-        self.model_runner.runner_ids.bind_own_plan(forward_batch)
-        self.draft_model.stage_block(
-            target_hidden=inputs.target_hidden, topk_indices=inputs.topk_indices
-        )
-        with _target_kv_pool(
-            self.draft_model_runner.attn_backend, self.model_runner.token_to_kv_pool
-        ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
-        return self.draft_model.propose(
-            draft_out.logits_output.hidden_states, bonus_tokens, block.active
         )
 
     def _mrope_deltas(self, batch: ScheduleBatch) -> torch.Tensor:

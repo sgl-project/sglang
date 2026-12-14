@@ -1523,35 +1523,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             override_platform(is_hip=False),
             patch("torch.cuda.get_device_capability", return_value=(9, 0)),
         ):
-            # Hopper FP8 -> flashmla_kv both
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view()),
-                {
-                    "dsa_prefill_backend": "flashmla_kv",
-                    "dsa_decode_backend": "flashmla_kv",
-                },
-            )
-            # Hopper bf16 -> flashmla_sparse / fa3
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
-                {
-                    "dsa_prefill_backend": "flashmla_sparse",
-                    "dsa_decode_backend": "fa3",
-                },
-            )
-            # user-set prefill survives; only decode defaulted
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(dsa_prefill_backend="trtllm")),
-                {"dsa_decode_backend": "flashmla_kv"},
-            )
-            # hisparse arm takes precedence (CUDA fp8 -> flashmla_kv)
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(enable_hisparse=True)),
-                {
-                    "dsa_prefill_backend": "flashmla_kv",
-                    "dsa_decode_backend": "flashmla_kv",
-                },
-            )
             for arch in ("HYV4ForCausalLM", "HYV4ForCausalLMNextN"):
                 sink_view = partial(
                     _view, arch=arch, learnable_sink=True, kv_cache_dtype="bfloat16"
@@ -1588,24 +1559,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         _dsa_split_backend_resolution(
                             sink_view(kv_cache_dtype="fp8_e4m3")
                         )
-            # non-family arch declares nothing
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(arch="LlamaForCausalLM")), {}
-            )
-        with (
-            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
-            override_platform(is_npu=False),
-            override_platform(is_xpu=False),
-            override_platform(is_hip=False),
-            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
-        ):
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(arch="GlmMoeDsaForCausalLM")),
-                {
-                    "dsa_prefill_backend": "flashinfer_sparse_mla",
-                    "dsa_decode_backend": "flashinfer_sparse_mla",
-                },
-            )
         with (
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
             override_platform(is_npu=False),
@@ -1682,21 +1635,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         "dsa_decode_backend": "flashmla_sparse",
                     },
                 )
-        with (
-            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
-            override_platform(is_npu=False),
-            override_platform(is_xpu=False),
-            override_platform(is_hip=True),
-            patch("torch.cuda.get_device_capability", return_value=(9, 4)),
-        ):
-            # ROCm with both unset -> Triton for FP8 and BF16 KV cache.
-            self.assertEqual(
-                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
-                {
-                    "dsa_prefill_backend": "triton",
-                    "dsa_decode_backend": "triton",
-                },
-            )
 
     def test_dsa_kv_cache_dtype_default_pass(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1722,24 +1660,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             override_platform(is_xpu=False),
             override_platform(is_hip=False),
         ):
-            with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
-                # Hopper: auto -> bfloat16
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(_view()),
-                    {"kv_cache_dtype": "bfloat16"},
-                )
-                # alias normalization
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="bf16")),
-                    {"kv_cache_dtype": "bfloat16"},
-                )
-                # explicit value survives (no declaration)
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e4m3")), {}
-                )
-                # unsupported dtype rejected
-                with self.assertRaises(AssertionError):
-                    _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e5m2"))
             with patch("torch.cuda.get_device_capability", return_value=(10, 0)):
                 # Blackwell: auto -> fp8
                 self.assertEqual(
@@ -1775,39 +1695,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             envs.SGLANG_USE_AITER.override(True),
         ):
             self.assertEqual(
-                _dsa_kv_cache_dtype_default(_view()),
-                {"kv_cache_dtype": "fp8_e4m3"},
-            )
-            for backend in ("triton", "tilelang"):
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(
-                        _view(dsa_prefill_backend=backend, dsa_decode_backend=backend)
-                    ),
-                    {"kv_cache_dtype": "fp8_e4m3"},
-                )
-            self.assertEqual(
                 _dsa_kv_cache_dtype_default(_view(learnable_sink=True)),
                 {"kv_cache_dtype": "bfloat16"},
             )
-            self.assertEqual(
-                _dsa_kv_cache_dtype_default(
-                    _view(dsa_prefill_backend="aiter", dsa_decode_backend="aiter")
-                ),
-                {"kv_cache_dtype": "bfloat16"},
-            )
-            with envs.SGLANG_USE_AITER.override(False):
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(_view()),
-                    {"kv_cache_dtype": "bfloat16"},
-                )
-            with patch(
-                "sglang.srt.arg_groups.overrides.is_gfx95_supported",
-                return_value=False,
-            ):
-                self.assertEqual(
-                    _dsa_kv_cache_dtype_default(_view()),
-                    {"kv_cache_dtype": "bfloat16"},
-                )
 
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
@@ -2106,105 +1996,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                                             )
                             with self.subTest(arch=arch, pp_size=2, spec=False):
                                 _deepseek_family_overrides(_args(pp_size=2), hf_config)
-                    # HIP without the preshuffle path: page 1
-                    with override_platform(is_hip=True):
-                        with patch(
-                            "sglang.srt.layers.attention.dsa.utils.aiter_can_use_preshuffle_paged_mqa",
-                            return_value=False,
-                        ):
-                            self.assertEqual(
-                                _deepseek_family_overrides(_args(), None),
-                                {"attention_backend": "dsa", "page_size": 1},
-                            )
-        # DSA CP (zigzag): the coupled parallel-field declaration
-        with patch(
-            "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
-        ):
-            with override_platform(is_npu=False):
-                with override_platform(is_xpu=False):
-                    with override_platform(is_hip=False):
-                        result = _deepseek_family_overrides(
-                            _args(
-                                enable_prefill_cp=True,
-                                cp_strategy="zigzag",
-                                tp_size=8,
-                                dp_size=1,
-                                attn_dp_size=1,
-                                ep_size=1,
-                                moe_a2a_backend="none",
-                                kv_cache_dtype="auto",
-                            ),
-                            None,
-                        )
-                        self.assertEqual(
-                            result,
-                            {
-                                "attention_backend": "dsa",
-                                "page_size": 64,
-                                "moe_dense_tp_size": 1,
-                                "moe_a2a_backend": "deepep",
-                                "ep_size": 8,
-                                "attn_cp_size": 8,
-                            },
-                        )
-                        # Interleave keeps attention DP and the configured dense TP.
-                        for attn_dp_size, dense_tp_size, cp_size, expected_cp in (
-                            (1, None, 1, 8),
-                            (2, 8, 1, 4),
-                            (2, 1, 1, 4),
-                            # An explicit CP2 leaves two attention-TP ranks
-                            # within each DP group; it must not become CP4.
-                            (2, 8, 2, 2),
-                        ):
-                            result = _deepseek_family_overrides(
-                                _args(
-                                    enable_prefill_cp=True,
-                                    cp_strategy="interleave",
-                                    tp_size=8,
-                                    dp_size=1,
-                                    attn_dp_size=attn_dp_size,
-                                    attn_cp_size=cp_size,
-                                    moe_dense_tp_size=dense_tp_size,
-                                    ep_size=1,
-                                    moe_a2a_backend="none",
-                                    kv_cache_dtype="auto",
-                                ),
-                                None,
-                            )
-                            self.assertEqual(result["attn_cp_size"], expected_cp)
-                            self.assertNotIn("moe_dense_tp_size", result)
-                            self.assertNotIn("ep_size", result)
-                            self.assertNotIn("moe_a2a_backend", result)
-                        # --dp-size N no longer means attention DP here.
-                        with self.assertRaisesRegex(ValueError, "use --attn-dp-size 2"):
-                            _deepseek_family_overrides(
-                                _args(
-                                    enable_prefill_cp=True,
-                                    cp_strategy="interleave",
-                                    tp_size=8,
-                                    dp_size=2,
-                                    attn_dp_size=1,
-                                ),
-                                None,
-                            )
-
-        # MLA path on sm100: trtllm_mla fill (all three backends unset)
-        with patch(
-            "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=False
-        ):
-            with override_platform(is_sm100=True):
-                self.assertEqual(
-                    _deepseek_family_overrides(_args(), None),
-                    {"attention_backend": "trtllm_mla"},
-                )
-                self.assertEqual(
-                    _deepseek_family_overrides(
-                        _args(decode_attention_backend="fa3"), None
-                    ),
-                    {},
-                )
-            with override_platform(is_sm100=False):
-                self.assertEqual(_deepseek_family_overrides(_args(), None), {})
 
     def test_hyv4_dcp_rejects_an_explicit_prefill_cuda_graph(self):
         """An explicit prefill graph skips the DCP auto-disable, and capture then

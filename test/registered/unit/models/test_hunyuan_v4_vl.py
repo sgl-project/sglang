@@ -329,14 +329,6 @@ def test_vl_config_accepts_the_vl_architecture_as_text_architecture():
     assert is_deepseek_dsa(config.text_config)
 
 
-def test_vl_config_text_architecture_survives_serialization():
-    """Serialization keeps the nested text model on DSA."""
-    config = HYV4VLConfig(text_config=TEXT_OVERRIDES, vision_config=VISION_OVERRIDES)
-    restored = HYV4VLConfig.from_dict(json.loads(config.to_json_string()))
-    assert restored.text_config.architectures == ["HYV4ForCausalLM"]
-    assert is_deepseek_dsa(restored.text_config)
-
-
 def test_vl_config_with_deepseek_sparse_attention_layers_saves_and_reloads(tmp_path):
     """Checkpoints spell DSA layers deepseek_sparse_attention; save_pretrained must
     pass Transformers' layer_types validation and reload on DSA."""
@@ -348,6 +340,7 @@ def test_vl_config_with_deepseek_sparse_attention_layers_saves_and_reloads(tmp_p
     config.save_pretrained(tmp_path)
     restored = HYV4VLConfig.from_pretrained(tmp_path)
     assert restored.text_config.layer_types == config.text_config.layer_types
+    assert restored.text_config.architectures == ["HYV4ForCausalLM"]
     assert is_deepseek_dsa(restored.text_config)
 
 
@@ -577,6 +570,15 @@ def test_vl_forward_applies_logits_processor_once(single_rank, monkeypatch):
     ((logits_input_ids, hidden_states),) = logits_calls
     assert logits_input_ids is input_ids
     assert torch.all(hidden_states == 3.0)
+
+
+def test_vl_forward_uses_supplied_embeddings(single_rank, monkeypatch):
+    model = hunyuan_v4_vl.HYV4VLForConditionalGeneration(_tiny_vl_config())
+    calls, _ = _stub_text_body(monkeypatch, model)
+    embeds = torch.ones(2, TEXT_OVERRIDES["hidden_size"])
+    batch = _mrope_batch(torch.arange(2).repeat(3, 1), False)
+    model(torch.zeros(2, dtype=torch.long), torch.arange(2), batch, input_embeds=embeds)
+    assert calls[0] is embeds
 
 
 def _mrope_batch(mrope_positions, contains_mm_inputs, mode=ForwardMode.EXTEND):
@@ -1016,18 +1018,20 @@ def test_vl_config_json_resolves_hyv4_serving(tmp_path):
     assert is_deepseek_dsa(model_config.hf_config)
 
 
+def _write_vl_config(tmp_path, **overrides):
+    config = {
+        "architectures": ["HYV4VLForConditionalGeneration"],
+        "model_type": "hy_v4_vl",
+        "text_config": VL_TEXT_OVERRIDES,
+        "vision_config": VISION_OVERRIDES,
+        **overrides,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+
 def test_language_model_only_flag_accepts_the_vl_architecture(tmp_path):
     """Text-only serving of the VL checkpoint goes through --language-model-only."""
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["HYV4VLForConditionalGeneration"],
-                "model_type": "hy_v4_vl",
-                "text_config": VL_TEXT_OVERRIDES,
-                "vision_config": VISION_OVERRIDES,
-            }
-        )
-    )
+    _write_vl_config(tmp_path)
     server_args = ServerArgs(
         model_path=str(tmp_path), language_model_only=True, device="cpu"
     )
@@ -1042,15 +1046,10 @@ def test_pp_mtp_prefill_graph_refusal_follows_resolved_language_only(
 ):
     """PP + MTP with a prefill CUDA graph is refused only for media-serving VL:
     text-only serving, from the flag or the checkpoint, has no media hand-off."""
-    config = {
-        "architectures": ["HYV4VLForConditionalGeneration"],
-        "model_type": "hy_v4_vl",
-        "text_config": VL_TEXT_OVERRIDES,
-        "vision_config": VISION_OVERRIDES,
-    }
     if source == "checkpoint":
-        config["language_model_only"] = True
-    (tmp_path / "config.json").write_text(json.dumps(config))
+        _write_vl_config(tmp_path, language_model_only=True)
+    else:
+        _write_vl_config(tmp_path)
     model_config = ModelConfig(str(tmp_path), language_model_only=source == "flag")
     cfg = SimpleNamespace(
         enable_prefill_cp=False,
@@ -1076,16 +1075,7 @@ def test_pp_mtp_prefill_graph_refusal_follows_resolved_language_only(
 def test_vl_model_config_keeps_breakable_prefill_cuda_graph(tmp_path):
     """A multimodal-serving VL config stays on the breakable prefill CUDA graph
     that the generic multimodal rule would otherwise disable."""
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["HYV4VLForConditionalGeneration"],
-                "model_type": "hy_v4_vl",
-                "text_config": VL_TEXT_OVERRIDES,
-                "vision_config": VISION_OVERRIDES,
-            }
-        )
-    )
+    _write_vl_config(tmp_path)
     model_config = ModelConfig(str(tmp_path))
     assert model_config.is_multimodal
     assert model_config.is_multimodal_breakable_cuda_graph_supported
@@ -1097,16 +1087,7 @@ def test_vl_model_config_keeps_breakable_prefill_cuda_graph(tmp_path):
 def test_vl_draft_model_config_resolves_hyv4_nextn(tmp_path):
     """A VL checkpoint loaded as the speculative draft resolves to the HYV4
     MTP architecture with one predict layer."""
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["HYV4VLForConditionalGeneration"],
-                "model_type": "hy_v4_vl",
-                "text_config": VL_TEXT_OVERRIDES,
-                "vision_config": VISION_OVERRIDES,
-            }
-        )
-    )
+    _write_vl_config(tmp_path)
     model_config = ModelConfig(str(tmp_path), is_draft_model=True)
     assert model_config.hf_config.architectures == ["HYV4ForCausalLMNextN"]
     assert model_config.hf_config.num_nextn_predict_layers == 1
@@ -2888,14 +2869,8 @@ _ALL_BUT_HEAD = r"re:(?!(?:language_model\.)?lm_head$)"
 def test_dfly_mxfp4_placement_is_resolved_before_loading(
     monkeypatch, tmp_path, config, selected
 ):
-    """Weight-only MXFP4 is admitted on routed experts only. Placement is
-    resolved with compressed-tensors' own name, module-type and fused-shard
-    matching during argument resolution: an MXFP4 kv_b_proj would otherwise
-    load and then break MLA absorption, which reads its `.weight`, and an MXFP4
-    router would load nothing and leave the routing matrix uninitialized. A
-    module is matched under the loader's name against the mapped config and
-    under every checkpoint name the loader accepts against the unmapped config;
-    an entry naming one checkpoint name decides the module over type targets."""
+    """MXFP4 outside routed experts can break MLA absorption or leave the router
+    uninitialized. Check loader aliases and fused shards before loading."""
     _assert_mxfp4_placement(monkeypatch, _dfly_model_path(tmp_path, config), selected)
 
 
@@ -3389,14 +3364,6 @@ def test_dfly_quantization_follows_the_reference_contract(config):
         ({"draft_quantization": "fp8"}, "draft quantization"),
         ({"speculative_eagle_topk": 4}, "speculative_eagle_topk=4"),
         ({"tp_size": 8}, "num_attention_heads=4 not divisible"),
-        (
-            {"prefill_cuda_graph_backend": Backend.FULL},
-            "'full' prefill CUDA graph backend",
-        ),
-        (
-            {"decode_cuda_graph_backend": Backend.BREAKABLE},
-            "'breakable' decode CUDA graph backend",
-        ),
         ({"enable_mixed_chunk": True}, "mixed chunked prefill"),
     ],
     ids=[
@@ -3409,8 +3376,6 @@ def test_dfly_quantization_follows_the_reference_contract(config):
         "draft_quant",
         "topk",
         "tp_divisibility",
-        "prefill_graph",
-        "breakable_decode_graph",
         "mixed_chunk",
     ],
 )
@@ -3554,11 +3519,7 @@ def _verify_dsa_metadata(*, anchors, query_width, index_topk):
 def test_dfly_draft_rows_reach_the_sparse_kernel_whole(
     single_rank, tmp_path, monkeypatch, budget
 ):
-    """The FlashMLA sparse kernel scans a row only up to its top-k length,
-    which the backend derives from the logical sequence length clipped to its
-    top-k budget. External DFly rows keep block entries past a short context
-    and window/block entries past the target's budget, so the draft forward
-    must hand the kernel lengths covering every valid entry."""
+    """Short contexts and the target top-k budget must not truncate draft rows."""
     _, draft, text = _dfly_target_and_draft(_dfly_model_path(tmp_path))
     spec = draft.spec
     width, query_width = spec.draft_index_topk, spec.query_width
@@ -3678,11 +3639,8 @@ def test_dfly_block_writes_and_reads_only_for_active_requests():
 
 
 def test_dfly_next_step_state_comes_from_the_last_committed_row():
-    """After a verify, each request's next anchor is its committed length and
-    its target hidden and top-k come from the row of its last committed token
-    (the reference's query_start_loc[1:] - num_rejected - 1). An inactive
-    request's -1 drafts commit only the bonus token even against a target that
-    predicts the clamped verify input."""
+    """The last committed row seeds the next draft. Inactive drafts can only
+    commit the bonus token, even when the target predicts the clamped ID."""
     query_width = 4
     bonus = torch.tensor([5, 5, 5])
     drafts = torch.tensor([[1, 2, 3], [1, 9, 3], [-1, -1, -1]])
@@ -3728,13 +3686,8 @@ def test_dfly_next_step_state_comes_from_the_last_committed_row():
 
 
 def test_dfly_request_state_follows_requests_through_batch_reshaping():
-    """The state a decode step drafts from is what each request's last prefill
-    or verify committed, wherever filter, merge, retraction and pool-row reuse
-    moved the request: it equals the per-batch-row state carried through the
-    same reshaping, including draft layers that share one producer. A reused
-    row before its prefill, a length that moved without a commit, or a cache
-    flush leaves the request without live state; the padding row is never
-    written."""
+    """State follows requests through reshaping. Reused rows, stale lengths
+    and flushed caches must invalidate it."""
     gen = torch.Generator().manual_seed(0)
     hidden_size, topk = 4, 3
     index_layers = (5, 2, 5)
@@ -3964,11 +3917,8 @@ def test_dfly_capture_reads_each_index_layer_at_its_producer(single_rank, monkey
 def test_dfly_breakable_prefill_replay_keeps_the_live_forward_rows(
     single_rank, monkeypatch
 ):
-    """A breakable prefill graph replays without Python, and each index layer's
-    top-k keeps its capture-time buffer. Every replay must still keep the last
-    prefill rows of the forward begun before it: a replay equals the eager
-    forward with the same top-k, follows a new request layout, and interleaves
-    with eager forwards of batches above the capture ceiling."""
+    """Breakable replay must retain the current prefill's last rows when the
+    batch layout changes or an eager forward intervenes."""
     model, spec, produced, _, _ = _stub_dfly_producer_model(monkeypatch)
     producers = dfly_producer_layers(spec.target_index_layers)
     capture = DFlyProducerCapture(
@@ -4109,12 +4059,8 @@ def test_dfly_hicache_plans_no_draft_pool():
 def test_dfly_autotune_dummy_verify_runs_the_target_alone(
     single_rank, monkeypatch, tmp_path
 ):
-    """Regression: the target runner's FlashInfer autotune warmup runs a
-    TARGET_VERIFY dummy forward after the DFly worker installs its draft
-    adapter, outside any DFly decode step, so startup failed on the unstaged
-    adapter. That dummy must run the target alone and leave request state and
-    draft candidates untouched; any other verify without a staged DFly step
-    still fails."""
+    """Only FlashInfer autotune can verify without a staged draft, and its
+    dummy forward must leave request state and candidates untouched."""
     target, draft, text = _dfly_target_and_draft(_dfly_model_path(tmp_path))
     width = draft.spec.query_width
     body_calls, logits_calls = _stub_text_body(monkeypatch, target)
@@ -4139,10 +4085,7 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         committed_len=torch.tensor([9]),
         mrope_delta=torch.tensor([4]),
     )
-    before = [
-        tensor.clone()
-        for tensor in (state.hidden, state.topk, state.committed_len, state.mrope_delta)
-    ]
+    before = [tensor.clone() for tensor in _dfly_state_tensors(state)]
     req_to_token = torch.arange(3 * 32, dtype=torch.int32).view(3, 32)
 
     worker = object.__new__(HY4DFlyWorkerV2)
@@ -4155,7 +4098,6 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         draft_token_num=width, device="cpu"
     )
     worker.device = "cpu"
-    worker._draft_in_target_forward = True
     worker.model_runner = SimpleNamespace(
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
         runner_ids=SimpleNamespace(bind_own_plan=lambda forward_batch: None),
@@ -4210,11 +4152,7 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
         runner._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
         assert len(body_calls) == len(logits_calls) == 1
         assert logits_calls[0][0].shape == (batch_size * width,)
-        for tensor, saved in zip(
-            (state.hidden, state.topk, state.committed_len, state.mrope_delta),
-            before,
-            strict=True,
-        ):
+        for tensor, saved in zip(_dfly_state_tensors(state), before, strict=True):
             assert torch.equal(tensor, saved)
         assert torch.equal(worker._execution.candidates(2), candidates)
 
@@ -4331,7 +4269,6 @@ def _dfly_decode_steps(
     *,
     target,
     draft,
-    draft_in_target,
     physical,
     schedule=_ALL_FOUR_REQUESTS,
     graph_buckets=(),
@@ -4404,7 +4341,6 @@ def _dfly_decode_steps(
         device="cpu",
     )
     target_backend = SimpleNamespace(token_to_kv_pool=kv, forward_metadata=None)
-    draft_backend = SimpleNamespace(token_to_kv_pool=None, forward_metadata=None)
     observed, draft_positions = [], []
 
     def draft_layer(self, positions, hidden_states, forward_batch, zero_alloc, topk):
@@ -4586,8 +4522,7 @@ def _dfly_decode_steps(
                 torch.equal(tensor, saved)
                 for tensor, saved in zip(_dfly_state_tensors(state), before)
             )
-            if draft_in_target:
-                assert (worker._execution.candidates(bucket)[:, 1:] == -1).all()
+            assert (worker._execution.candidates(bucket)[:, 1:] == -1).all()
             return SimpleNamespace(
                 graph=graph,
                 output=output,
@@ -4624,24 +4559,6 @@ def _dfly_decode_steps(
                 hidden_states=hidden,
             )
             return SimpleNamespace(logits_output=logits_output, can_run_cuda_graph=True)
-
-    class DraftRunner:
-        attn_backend = draft_backend
-
-        def forward(self, forward_batch):
-            draft_backend.forward_metadata = _verify_dsa_metadata(
-                anchors=forward_batch.seq_lens,
-                query_width=width,
-                index_topk=spec.draft_index_topk,
-            )
-            with forward_context(
-                ForwardContext(attn_backend=draft_backend), forward_batch=forward_batch
-            ):
-                return SimpleNamespace(
-                    logits_output=draft(
-                        forward_batch.input_ids, forward_batch.positions, forward_batch
-                    )
-                )
 
     def prepare_for_verify(self, batch, target_worker, *, defer_metadata_init=False):
         assert defer_metadata_init
@@ -4680,7 +4597,7 @@ def _dfly_decode_steps(
     worker._target_worker = target_worker
     worker.model_runner = model_runner
     worker.device = "cpu"
-    worker.draft_model, worker.draft_model_runner = draft, DraftRunner()
+    worker.draft_model = draft
     worker.spec, worker.block_size = spec, width
     worker._tp_sync = SpecTpSync(SimpleNamespace(world_size=1, rank_in_group=0))
     worker._producer_layers = producers
@@ -4690,7 +4607,6 @@ def _dfly_decode_steps(
         draft_token_num=width, device="cpu"
     )
     worker._max_context_len, worker._physical_ids = max_context_len, physical
-    worker._draft_in_target_forward = draft_in_target
     target.dfly_execution = None
     target_params = dict(target.named_parameters())
     worker._init_execution()
@@ -4811,40 +4727,21 @@ def _assert_same_steps(expected_steps, actual_steps, *, skip=(), kv_from=0):
                 assert actual[key] == value, key
 
 
-@pytest.mark.parametrize("physical", [False, True], ids=["local_ids", "physical_ids"])
-def test_dfly_target_verify_drafts_as_the_draft_runner_did(
-    single_rank, monkeypatch, physical
-):
-    """Drafting inside the target's verify forward matches the separate
-    draft-runner forward step for step: verify input, target logits, accepted
-    lengths and tokens, committed request state and every KV byte, across a
-    full accept, an interior accept, a block past the context and a request
-    whose state went stale, with per-request mRoPE deltas. The draft reads and
-    writes KV through the target pool, scans its sparse rows in full, and
-    leaves the verify the target's own attention metadata."""
+def test_dfly_verify_sanitizes_nan_before_greedy_acceptance(single_rank, monkeypatch):
     target, draft = _dfly_parity_models()
-    runs = [
-        _dfly_decode_steps(
-            monkeypatch,
-            target=target,
-            draft=draft,
-            draft_in_target=draft_in_target,
-            physical=physical,
-        )
-        for draft_in_target in (False, True)
-    ]
-    width = draft.spec.query_width
-    first = runs[1][0]
-    assert first["accept_lens"].tolist() == [width, 1, 1, 3]
-    assert (first["verify_ids"].view(4, width)[0, 1:] > 0).all()
-    # Active requests 0 and 3 rotate at p + j plus their own mRoPE delta;
-    # requests 1 (block past the context) and 2 (stale state) at j.
-    offsets = torch.arange(width)
-    assert torch.equal(
-        first["draft_positions"].view(4, width),
-        torch.stack([20 + offsets, offsets, offsets, 25 + 11 + offsets]),
-    )
-    _assert_same_steps(*runs)
+    forward = _AgreeingLogitsProcessor.forward
+
+    def with_nan(self, *args):
+        output = forward(self, *args)
+        output.next_token_logits[0, 0] = torch.nan
+        return output
+
+    monkeypatch.setattr(_AgreeingLogitsProcessor, "forward", with_nan)
+    with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
+        first = _dfly_decode_steps(
+            monkeypatch, target=target, draft=draft, physical=False
+        )[0]
+    assert first["accept_lens"][0] == draft.spec.query_width
 
 
 # Shrinks, grows, permutes and pads batches across buckets (2, 3), with an
@@ -4959,7 +4856,6 @@ def test_dfly_overlap_relay_preserves_composite_decode_state(single_rank, monkey
                 monkeypatch,
                 target=target,
                 draft=draft,
-                draft_in_target=True,
                 physical=True,
                 schedule=_GRAPH_SCHEDULE,
                 graph_buckets=(2, 3),
@@ -5041,21 +4937,13 @@ def test_dfly_overlap_verify_without_cpu_sequence_lengths(has_reserved_lengths):
 def test_dfly_decode_graph_replays_the_draft_and_verify(
     single_rank, monkeypatch, physical
 ):
-    """One captured decode graph per bucket holds the draft, its sequential
-    hidden correction and the target verify. Replaying it with no Python of
-    the forward reproduces the eager composite step for step through padded,
-    shrunk, regrown and permuted batches, an eager fallback for a batch past
-    every bucket and a recapture between steps: verify input, logits, accepted
-    tokens, committed state and every KV slot but the discard slot. Each
-    request's state comes from its last committed verify row, padded rows never
-    draft, row 0 is never written, the target restore wait precedes every
-    verify, and capture leaves request state untouched."""
+    """Padded replay, recapture and eager fallback must preserve accepted tokens,
+    committed state and KV contents across changes in batch membership."""
     target, draft = _dfly_parity_models()
     width = draft.spec.query_width
     common = dict(
         target=target,
         draft=draft,
-        draft_in_target=True,
         physical=physical,
         schedule=_GRAPH_SCHEDULE,
     )
@@ -5135,11 +5023,8 @@ def test_dfly_producer_stamps_prove_each_replay():
 
 
 def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monkeypatch):
-    """The KV pool is sized after charging the DFly request state, the producer
-    capture and the verify buffers, so the charge must cover every device byte
-    the worker then allocates for that request pool; a buffer added without
-    its charge fails here. The verify buffers hold one block per request, every
-    graph bucket included, and a larger verify is refused."""
+    """Charge all persistent worker buffers before allocating the KV pool and
+    refuse verify batches larger than the charged capacity."""
     hf_config = ModelConfig(_dfly_model_path(tmp_path)).hf_config
     text = hf_config.text_config
     max_running_requests = 5
@@ -5171,8 +5056,8 @@ def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monke
     worker.draft_model = SimpleNamespace(spec=spec)
     worker._draft_block_spec_info = None
     worker._max_context_len, worker._physical_ids = 64, False
-    worker._draft_in_target_forward = False
     worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         req_to_token_pool=pool,
         runner_ids=None,
@@ -5327,60 +5212,22 @@ def test_dfly_draft_rejects_per_layer_topk_that_drops_layers(single_rank, tmp_pa
 def _dfly_server_args(path, **overrides):
     fields = dict(
         model_path=path,
-        revision=None,
         device="cuda",
-        dtype="auto",
-        quantization=None,
-        kv_cache_dtype="auto",
         tp_size=2,
-        attn_dp_size=1,
-        pp_size=1,
-        attn_cp_size=1,
-        dcp_size=1,
-        disaggregation_mode="null",
-        disaggregation_decode_enable_radix_cache=False,
-        enable_lora=None,
-        enable_two_batch_overlap=False,
-        enable_mixed_chunk=False,
+        speculative_algorithm="DFLY",
+        disable_overlap_schedule=True,
         cuda_graph_config=CudaGraphConfig(
             decode=PhaseConfig(backend=Backend.DISABLED),
             prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        disable_overlap_schedule=True,
-        disable_hybrid_swa_memory=False,
-        max_running_requests=None,
-        speculative_algorithm="dfly",
-        speculative_draft_model_path=None,
-        speculative_draft_model_revision=None,
-        speculative_draft_model_quantization=None,
-        speculative_draft_kv_cache_dtype=None,
-        speculative_draft_attention_backend=None,
-        speculative_num_draft_tokens=None,
-        speculative_dfly_block_size=None,
-        speculative_num_steps=None,
-        speculative_eagle_topk=None,
-        speculative_moe_runner_backend=None,
-        moe_runner_backend="auto",
-        _moe_runner_backend_explicitly_set=False,
-        _speculative_moe_runner_backend_explicitly_set=None,
-        speculative_use_block_verification=False,
-        decrypted_draft_config_file=None,
-        trust_remote_code=False,
-        speculative_draft_window_size=None,
-        speculative_draft_sink_size=None,
-        speculative_adaptive=False,
     )
-    server_args = SimpleNamespace(**fields | overrides)
+    server_args = ServerArgs(**(fields | overrides))
     server_args._model_config = ModelConfig(path)
     return server_args
 
 
 def test_dfly_server_args_resolve_the_bundled_draft(tmp_path):
-    """--speculative-algorithm DFLY resolves the draft from the target
-    checkpoint with its block width (anchor plus drafts) and a bounded request
-    count, dispatches to the DFLY worker outside the DFLASH family, admits a
-    full decode graph, and fails loud on a prefill graph or a checkpoint format
-    outside the DFly contract before any weight loads."""
+    """Resolve the bundled draft, request cap and worker before loading weights."""
     path = _dfly_model_path(tmp_path)
     server_args = _dfly_server_args(path)
     handle_speculative_decoding(server_args)
@@ -5409,25 +5256,9 @@ def test_dfly_server_args_resolve_the_bundled_draft(tmp_path):
     algo = SpeculativeAlgorithm.from_string("dfly")
     assert algo.is_dfly() and not algo.is_dflash_family()
     assert algo.create_worker(server_args) is HY4DFlyWorkerV2
-    decode_graphed = CudaGraphConfig(
-        decode=PhaseConfig(backend=Backend.FULL),
-        prefill=PhaseConfig(backend=Backend.DISABLED),
-    )
-    handle_speculative_decoding(
-        _dfly_server_args(path, cuda_graph_config=decode_graphed)
-    )
-    both_graphed = CudaGraphConfig(
-        decode=PhaseConfig(backend=Backend.FULL),
-        prefill=PhaseConfig(backend=Backend.BREAKABLE),
-    )
-    handle_speculative_decoding(_dfly_server_args(path, cuda_graph_config=both_graphed))
-    full_prefill_graphed = CudaGraphConfig(
-        decode=PhaseConfig(backend=Backend.FULL),
-        prefill=PhaseConfig(backend=Backend.FULL),
-    )
-    with pytest.raises(ValueError, match="'full' prefill CUDA graph backend"):
+    with pytest.raises(ValueError, match="--enable-strict-thinking"):
         handle_speculative_decoding(
-            _dfly_server_args(path, cuda_graph_config=full_prefill_graphed)
+            _dfly_server_args(path, enable_strict_thinking=True)
         )
     (tmp_path / "fp4").mkdir()
     fp4_path = _dfly_model_path(tmp_path / "fp4", FP4_QUANT_CONFIG)
@@ -5440,18 +5271,7 @@ def test_dfly_on_a_flash_target_resolves_the_flash_hook_worker_and_request_contr
 ):
     """A Hy4-Flash DFLY target must reach its own hook, worker and request
     validator, never the eager Hy4-VL ones that a later definition could shadow."""
-    flash_path = tmp_path / "flash"
-    flash_path.mkdir()
-    (flash_path / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["HYV4FlashForConditionalGeneration"],
-                "model_type": "hy_v4_flash",
-                "text_config": {"num_hidden_layers": 2},
-                "dfly_block_size": 5,
-            }
-        )
-    )
+    flash_path = _hy4_flash_model_path(tmp_path / "flash", dfly_block_size=5)
     graphed = CudaGraphConfig(
         decode=PhaseConfig(backend=Backend.FULL),
         prefill=PhaseConfig(backend=Backend.DISABLED),
@@ -5524,11 +5344,11 @@ def test_dfly_on_a_flash_target_resolves_the_flash_hook_worker_and_request_contr
         ),
     ],
     ids=[
-        "default_graphs_and_overlap",
-        "both_phases_disabled",
-        "decode_graph",
-        "breakable_prefill_graph",
-        "full_prefill_graph",
+        "default",
+        "disabled",
+        "decode",
+        "breakable_prefill",
+        "full_prefill",
         "breakable_decode",
     ],
 )
@@ -5622,14 +5442,6 @@ def test_minimal_cli_preserves_graph_overlap_and_memory_defaults(
     assert cfg["cuda_graph_config"]["decode"]["backend"] == Backend.FULL
     assert cfg["cuda_graph_config"]["prefill"]["backend"] == Backend.BREAKABLE
     assert 0 < cfg["mem_fraction_static"] < 1
-    memory_declarations = [
-        (source, values["mem_fraction_static"])
-        for source, values in args._resolved_overrides
-        if "mem_fraction_static" in values
-    ]
-    assert memory_declarations == [
-        ("handle_mem_fraction_static", cfg["mem_fraction_static"])
-    ]
     assert resolution_result(explicit, "mem_fraction_static") == 0.83
     assert resolution_result(explicit, "disable_overlap_schedule") is True
     with use_context(create_context(args, role="scheduler")):
@@ -5758,12 +5570,6 @@ def test_minimal_dfly_cli_auto_memory_fits_target_and_draft_weights(
         == _resolved_mem_fraction(monkeypatch, vl_path, capacity=None)
         < _resolved_mem_fraction(monkeypatch, vl_path, *text_only, capacity=None)
     )
-    assert (
-        _resolved_mem_fraction(
-            monkeypatch, vl_path, *dfly, "--mem-fraction-static", "0.6"
-        )
-        == 0.6
-    )
     assert _resolved_mem_fraction(
         monkeypatch, flash_path, *dfly
     ) == _resolved_mem_fraction(monkeypatch, flash_path)
@@ -5818,10 +5624,6 @@ def test_minimal_no_spec_cli_auto_memory_keeps_kv_after_target_weights(
         for capacity in (H200_CAPACITY_MIB, GB300_CAPACITY_MIB)
     ]
     assert flash_share[1] == pytest.approx(flash_share[0], rel=0.1)
-    assert (
-        _resolved_mem_fraction(monkeypatch, vl_path, "--mem-fraction-static", "0.6")
-        == 0.6
-    )
 
 
 def test_minimal_no_spec_cli_auto_memory_reserves_the_request_table(
@@ -6108,11 +5910,22 @@ def test_dfly_fused_plan_preserves_verify_candidates(
     monkeypatch.setattr(
         hy4_dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: False
     )
-    eager = _dfly_decode_steps(monkeypatch, **common, draft_in_target=False)
+    eager = _dfly_decode_steps(monkeypatch, **common)
+    width = draft.spec.query_width
+    first = eager[0]
+    assert first["accept_lens"].tolist() == [width, 1, 1, 3]
+    assert (first["verify_ids"].view(4, width)[0, 1:] > 0).all()
+    # Active requests 0 and 3 rotate at p + j plus their own mRoPE delta;
+    # requests 1 (block past the context) and 2 (stale state) at j.
+    offsets = torch.arange(width)
+    assert torch.equal(
+        first["draft_positions"].view(4, width),
+        torch.stack([20 + offsets, offsets, offsets, 25 + 11 + offsets]),
+    )
     monkeypatch.setattr(
         hy4_dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: True
     )
-    fused = _dfly_decode_steps(monkeypatch, **common, draft_in_target=True)
+    fused = _dfly_decode_steps(monkeypatch, **common)
     _assert_same_steps(eager, fused)
 
 

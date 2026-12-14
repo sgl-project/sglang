@@ -1360,6 +1360,11 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda"):
         raise ValueError(f"DFLY runs on CUDA only, got device {cfg.device!r}.")
+    if cfg.enable_strict_thinking:
+        raise ValueError(
+            "Hy4 DFLY does not support --enable-strict-thinking because greedy "
+            "verification skips grammar decoding."
+        )
     if cfg.speculative_draft_model_path not in (None, cfg.model_path):
         raise ValueError(
             "DFLY drafts with the layers bundled in the target checkpoint; "
