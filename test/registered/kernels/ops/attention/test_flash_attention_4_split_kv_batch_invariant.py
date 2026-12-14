@@ -45,7 +45,16 @@ class TestFa4BatchInvariantSplitKV(CustomTestCase):
         )
 
     def _attn(
-        self, q, kv, page_table, seqlens, cu_seqlens_q, max_seqlen_q, sinks, causal=True
+        self,
+        q,
+        kv,
+        page_table,
+        seqlens,
+        cu_seqlens_q,
+        max_seqlen_q,
+        sinks,
+        causal=True,
+        pack_gqa=None,
     ):
         # Records whether the call merged split partials, to prove the split path ran.
         combine = fa4_interface._flash_attn_fwd_combine
@@ -69,6 +78,7 @@ class TestFa4BatchInvariantSplitKV(CustomTestCase):
                 causal=causal,
                 sinks=sinks,
                 num_splits=0,
+                pack_gqa=pack_gqa,
                 return_softmax_lse=True,
             )
         self.assertLessEqual(set(calls), {256})
@@ -176,6 +186,50 @@ class TestFa4BatchInvariantSplitKV(CustomTestCase):
 
     def test_gqa_head_dim_64_with_sinks(self):
         self._check(64, 8, 64, with_sinks=True)
+
+    def test_split_kv_size_zero_fallback(self):
+        # Direct callers that enable batch invariance with split_kv_size=0 and
+        # leave num_splits=0 must keep one split instead of sizing splits from
+        # the batch.
+        batch_invariance.set_batch_invariant(True, split_kv_size=0)
+        torch.manual_seed(0)
+        dev, i32 = "cuda", dict(device="cuda", dtype=torch.int32)
+        num_heads, num_kv_heads, head_dim = 32, 8, 128
+        total = 16384
+        pages = total // _PAGE
+        kv = [
+            torch.randn(
+                pages, _PAGE, num_kv_heads, head_dim, device=dev, dtype=torch.bfloat16
+            )
+            for _ in range(2)
+        ]
+        q64 = torch.randn(64, num_heads, head_dim, device=dev, dtype=torch.bfloat16)
+        pt1 = torch.arange(pages, **i32).view(1, pages)
+        for pack_gqa in (False, True):
+            alone = self._attn(
+                q64[:1],
+                kv,
+                pt1,
+                torch.tensor([total], **i32),
+                torch.tensor([0, 1], **i32),
+                1,
+                None,
+                pack_gqa=pack_gqa,
+            )
+            self.assertFalse(self.merged_splits)
+            for batch in (4, 64):
+                out = self._attn(
+                    q64[:batch],
+                    kv,
+                    pt1.expand(batch, -1).contiguous(),
+                    torch.full((batch,), total, **i32),
+                    torch.arange(batch + 1, **i32),
+                    1,
+                    None,
+                    pack_gqa=pack_gqa,
+                )
+                self.assertFalse(self.merged_splits)
+                self.assertTrue(torch.equal(out[0], alone[0]), (pack_gqa, batch))
 
 
 if __name__ == "__main__":
