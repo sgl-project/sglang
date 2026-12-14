@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import os
 import sys
+import threading
 import types
 import unittest
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ class Out:  # managers/io_struct.py PdRoleSwitchReqOutput
     shape: str = ""
     steps: Optional[Dict[str, float]] = None
     rolled_back: bool = False
+    seq: Optional[int] = None
 
 
 @dataclass
@@ -66,6 +68,7 @@ class Req:  # PdRoleSwitchReqInput
     decode_cuda_graph_bs: Optional[list] = None
     decode_cuda_graph_memory_gb: Optional[float] = None
     target_shape: Optional[str] = None
+    seq: Optional[int] = None
 
 
 class Parallel:
@@ -100,9 +103,10 @@ def stub(name, **attrs):
 RS = stub(
     "sglang.srt.disaggregation.role_switch",
     _reject_reason=lambda scheduler, role: None,
+    _decode_graph_capture=lambda scheduler, req, role: (False, None),
     teardown_disaggregation=lambda scheduler: LOG.append("teardown"),
 )
-MIGRATE = stub("sglang.srt.disaggregation.migrate", enabled=lambda: False)
+PLATFORM = types.SimpleNamespace(hip=True)
 HELD = "PD_HELD"  # scheduler_components/request_list.py ListKind.PD_HELD
 # what role_shape imports from the engine when it is called; in place only while this module's tests run
 _ENGINE = mock.patch.dict(
@@ -110,7 +114,16 @@ _ENGINE = mock.patch.dict(
     {
         m.__name__: m
         for m in (
-            stub("sglang.srt.managers.io_struct", PdRoleSwitchReqOutput=Out),
+            stub(
+                "sglang.srt.managers.io_struct",
+                PdRoleSwitchReqOutput=Out,
+                tokenized_requests=lambda req: (req,) if isinstance(req, str) else (),
+            ),
+            stub(
+                "sglang.srt.managers.utils",
+                is_health_check_generate_req=lambda req: req.startswith("HEALTH_CHECK"),
+            ),
+            stub("sglang.srt.utils", is_hip=lambda: PLATFORM.hip),
             stub(
                 "sglang.srt.runtime_context",
                 get_parallel=lambda: PAR,
@@ -140,9 +153,8 @@ _ENGINE = mock.patch.dict(
                 ListKind=types.SimpleNamespace(PD_HELD=HELD),
             ),
             stub("sglang.srt.mem_cache.kv.alloc.demand", KVDemand=Demand),
-            stub("sglang.srt.disaggregation", role_switch=RS, migrate=MIGRATE),
+            stub("sglang.srt.disaggregation", role_switch=RS),
             RS,
-            MIGRATE,
         )
     },
 )
@@ -164,35 +176,26 @@ class Stubbed(unittest.TestCase):
 
 
 class Store:
-    """A weight pool that has every object and moves no byte. ``lost``: the faces whose objects it cannot give."""
-
-    in_place = False
-
-    def __init__(self):
-        self.lost = set()
+    """Where the checksums are kept, with every shape's there."""
 
     def has(self, keys):
         return True
 
-    def get(self, items):
-        if any(f"/{role}-" in key for role in self.lost for key, _, _ in items):
-            raise RuntimeError("the pool lost an object")
-
 
 @contextlib.contextmanager
 def failing(st, step):
-    """While the block runs, one step fails on this rank: the pool cannot give the decode face's objects
+    """While the block runs, one step fails on this rank: the exchange that brings the decode face's bytes
     ("overwrite") or the face in force's ("rollback"), or the bytes do not have the checksum ("verify")."""
     if step == "verify":
         with mock.patch.object(st, "expected", lambda role: "another checksum"):
             yield
         return
     role = "decode" if step == "overwrite" else st.active
-    st.store.lost.add(role)
+    st.lost.add(role)
     try:
         yield
     finally:
-        st.store.lost.discard(role)
+        st.lost.discard(role)
 
 
 class Scheduler:
@@ -201,7 +204,7 @@ class Scheduler:
         self._pd_role_switch_unhealthy = self._pd_role_switch_in_progress = (
             self._event_loop_should_restart
         ) = False
-        self.idle, self.held = True, []
+        self.idle, self.held, self.return_health_check_ipcs = True, [], []
         self._served_model_scope = contextlib.ExitStack()
         self._served_model_scope.callback(LOG.append, "scope left")
         self.gc_controller = types.SimpleNamespace(
@@ -257,8 +260,71 @@ def state(rank=0, home="prefill"):
         rank,
         "v",
     )  # a layer and the spare slot
+    # the faces whose bytes do not reach this rank's slots; no byte moves here
+    st.lost = set()
+
+    def reshard(role):
+        if role in st.lost:
+            raise RuntimeError("the exchange broke")
+
+    st.reshard = reshard
     shape._STATE["st"] = st
     return st, layer
+
+
+class Vote:
+    """State.agree between threads that stand for ranks: every rank says ok or not at the same point, all get the
+    worst answer. A rank that votes when the others do not breaks the barrier."""
+
+    def __init__(self, n):
+        self.said, self.result = [], None
+        self.barrier = threading.Barrier(n, action=self.count)
+
+    def count(self):
+        self.result, self.said = all(self.said), []
+
+    def __call__(self, ok):
+        self.said.append(ok)
+        self.barrier.wait(timeout=30)
+        return self.result
+
+
+def engine(ranks, heard=slice(None), failing_at=None):
+    """-> send(request) for drive(): the ranks of one engine handle a request at the same time and vote together.
+    heard: the ranks whose reply reaches the tokenizer. failing_at: (rank, phase, step), see ``failing``."""
+    vote, here, sent = Vote(len(ranks)), threading.local(), []
+    for _, st, _ in ranks:
+        st.agree = vote
+    by_thread = types.SimpleNamespace(
+        get=lambda key, default=None: getattr(here, key, default)
+    )
+
+    async def send(req):
+        phase = "prepare" if req.prepare_only else req.phase
+        sent.append(phase)
+        out = [None] * len(ranks)
+
+        def run(k):
+            s, here.st = ranks[k][0], ranks[k][1]
+            if failing_at and failing_at[:2] == (k, phase):
+                with failing(here.st, failing_at[2]):
+                    out[k] = shape.handle(s, req)
+            else:
+                out[k] = shape.handle(s, req)
+
+        with mock.patch.object(shape, "_STATE", by_thread):
+            threads = [
+                threading.Thread(target=run, args=(k,)) for k in range(len(ranks))
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=60)
+        assert None not in out, "a rank did not vote where the others did"
+        return out[heard]
+
+    send.sent = sent
+    return send
 
 
 class Arithmetic(unittest.TestCase):
@@ -402,6 +468,110 @@ class OneRank(Stubbed):
             not r.success and not r.safe_to_restore and s._pd_role_switch_unhealthy
         )
 
+    def test_a_commit_needs_the_stage_to_have_succeeded(self):
+        """A stage that failed leaves the rank marked as begun, not as staged. A commit that arrives all the same
+        changes nothing, and the rank is not trusted afterwards."""
+        st, layer = state()
+        s = Scheduler()
+        with failing(st, "verify"):
+            self.assertFalse(shape.handle(s, Req("decode", phase="stage")).success)
+        self.assertTrue(st.dirty and not st.staged)
+        r = shape.handle(s, Req("decode", phase="commit"))
+        self.assertTrue(not r.success and not r.safe_to_restore)
+        self.assertTrue(s._pd_role_switch_unhealthy)
+        self.assertEqual((st.active, layer.mlp, LOG), ("prefill", "home", []))
+
+    def test_a_commit_asks_again_whether_the_engine_is_idle(self):
+        for busy in ("a request", "an input held since the stage", "a retract pause"):
+            st, layer = state()
+            s = Scheduler()
+            self.assertTrue(shape.handle(s, Req("decode", phase="stage")).success)
+            if busy == "a request":
+                s.idle = False
+            elif busy == "a retract pause":
+                s.held.append(object())
+            else:
+                st.held.append("rid")
+            r = shape.handle(s, Req("decode", phase="commit"))
+            self.assertTrue(not r.success and r.safe_to_restore, busy)
+            self.assertEqual((st.active, LOG, st.dirty), ("prefill", [], True), busy)
+            self.assertFalse(s._pd_role_switch_unhealthy, busy)
+            del st.held[:]
+            self.assertTrue(shape.handle(s, Req("decode", phase="abort")).rolled_back)
+
+    def test_inputs_received_while_a_stage_is_open_are_held(self):
+        """Between the stage's reply and the commit the slots hold the other shape's bytes under the face in force:
+        nothing may run over them. The inputs go on, in the order they came, once the stage is closed."""
+        st, _ = state()
+        s = Scheduler()
+        commit, probe = object(), "HEALTH_CHECK_1"
+        self.assertEqual(list(shape.admit(s, ["a", commit])), ["a", commit])
+        st.dirty = True
+        self.assertEqual(list(shape.admit(s, ["b", probe, commit, "c"])), [commit])
+        self.assertEqual(st.held, ["b", "c"])
+        self.assertEqual(s.return_health_check_ipcs, [None])  # acknowledged, not run
+        got = []
+        for req in shape.admit(s, ["d", commit, "e"]):
+            got.append(req)
+            if req is commit:  # what handling it does: the stage is closed
+                st.dirty = False
+        self.assertEqual(got, [commit, "b", "c", "d", "e"])
+        self.assertEqual(st.held, [])
+        shape._STATE.clear()  # no two shapes on this engine: the inputs are the scheduler's as they came
+        inputs = ["a"]
+        self.assertIs(shape.admit(s, inputs), inputs)
+
+    def test_abort_leaves_an_unhealthy_rank_alone(self):
+        """A commit that failed here left the role half built: bringing the old bytes back would make it look
+        whole."""
+        st, _ = state()
+        s = Scheduler()
+        shape.handle(s, Req("decode", phase="stage"))
+        s._pd_role_switch_unhealthy = True
+        with mock.patch.object(st, "overwrite") as overwrite:
+            r = shape.handle(s, Req("decode", phase="abort"))
+        self.assertTrue(not r.success and not r.safe_to_restore and st.dirty)
+        overwrite.assert_not_called()
+
+    def test_decode_graphs_that_do_not_fit_stop_the_switch_before_a_byte_moves(self):
+        """role_switch.py's check of the graphs' footprint against the GPU's free memory is asked here too."""
+        st, _ = state()
+        s = Scheduler()
+        req = Req("decode", phase="stage", decode_cuda_graph_memory_gb=64.0)
+        asked = []
+        with mock.patch.object(
+            RS,
+            "_decode_graph_capture",
+            lambda scheduler, r, role: (asked.append((r, role)), "no headroom"),
+        ):
+            r = shape.handle(s, req)
+            self.assertTrue(not r.success and r.safe_to_restore and not st.dirty)
+            self.assertEqual((r.message, asked), ("no headroom", [(req, "decode")]))
+            st2, _ = state(home="decode")  # toward prefill no graph is captured
+            self.assertTrue(
+                shape.handle(Scheduler("decode"), Req("prefill", phase="stage")).success
+            )
+            self.assertEqual(len(asked), 1)
+
+    def test_two_shapes_are_refused_where_a_face_is_not_rebuilt_whole(self):
+        megamoe = types.SimpleNamespace(is_megamoe=lambda: True)
+        none = types.SimpleNamespace(is_megamoe=lambda: False)
+        faces = {
+            "prefill": types.SimpleNamespace(a2a=megamoe),
+            "decode": types.SimpleNamespace(a2a=none),
+        }
+        layer = types.SimpleNamespace(mlp=None)
+        shape._refuse_unsupported([layer], faces)
+        # a layer that declared its MoE row transport for the backend it was built under
+        with self.assertRaisesRegex(NotImplementedError, "row transport"):
+            shape._refuse_unsupported(
+                [layer, types.SimpleNamespace(mlp=None, ffn_boundary=object())], faces
+            )
+        with mock.patch.object(PLATFORM, "hip", False):
+            with self.assertRaisesRegex(NotImplementedError, "megamoe outside ROCm"):
+                shape._refuse_unsupported([layer], faces)
+            shape._refuse_unsupported([layer], {"prefill": faces["decode"]})
+
     def test_refusals(self):
         st, _ = state()
         s = Scheduler()
@@ -453,8 +623,9 @@ class OneRank(Stubbed):
         s.draft_worker = types.SimpleNamespace(
             _decode_graph_allowed=False,
             init_cuda_graphs=capture,
-            draft_model_runner=runner,
+            _draft_model_runners=lambda: (runner, types.SimpleNamespace(model=None)),
         )
+        self.assertEqual(shape._draft_runners(s), [runner])
         for phase in ("stage", "commit"):
             self.assertTrue(
                 shape.handle(
@@ -616,11 +787,11 @@ class AllRanks(Stubbed):
     """drive() over eight ranks, each a Scheduler with its own State."""
 
     def run_switch(self, lost=(), busy=None):
-        """``lost``: the ranks whose pool cannot give the decode face's objects."""
+        """``lost``: the ranks the decode face's bytes do not reach."""
         ranks = []
         for k in range(8):
             st, layer = state(k)
-            st.store.lost.update(["decode"] if k in lost else [])
+            st.lost.update(["decode"] if k in lost else [])
             s = Scheduler()
             s.idle = k != busy
             ranks.append((s, st, layer))
@@ -687,9 +858,8 @@ class AllRanks(Stubbed):
         ranks, moved = [], []
         for k in range(8):
             st, layer = state(k)
-            st.store = types.SimpleNamespace(in_place=True, has=lambda keys: True)
             st.agree = lambda ok: False  # what the vote gives when rank 3 says no
-            st.reshard = lambda role, tick=None, k=k: moved.append(k)
+            st.reshard = lambda role, k=k: moved.append(k)
             s = Scheduler()
             ranks.append((s, st, layer))
         ranks[3][0].idle = False
@@ -708,15 +878,6 @@ class AllRanks(Stubbed):
             shape._STATE["st"] = st
             self.assertTrue(shape.handle(s, Req("decode", phase="stage")).success)
         self.assertEqual(moved, list(range(8)))
-
-    def test_a_long_step_lets_the_caller_work_between_its_parts(self):
-        """The scheduler's thread is in the stage for seconds; output of requests it handed to other engines must
-        keep flowing, so the step hands `tick` to what moves the layers (m2n.shift calls it between them)."""
-        st, _ = state()
-        st.store, ticks = types.SimpleNamespace(in_place=True), []
-        st.reshard = lambda role, tick: [tick() for _ in range(3)]
-        st.overwrite("decode", tick=lambda: ticks.append(1))
-        self.assertEqual(len(ticks), 3)
 
     def test_a_drive_cut_short_after_its_stage_does_not_leave_the_ranks_staged(self):
         """The tokenizer's drive is cancelled (or breaks) between stage and commit: the ranks hold the other shape's
@@ -755,15 +916,141 @@ class AllRanks(Stubbed):
             and all(not st.dirty for _, st, _ in ranks)
         )
 
+    def test_one_rank_stands_for_all_whichever_reply_is_heard(self):
+        """With attention TP only one rank of a DP group talks to the tokenizer. Rank 5's bytes do not have the
+        checksum after the stage: the rank that is heard says so, and every rank is rolled back."""
+        ranks = [(Scheduler(), *state(k)) for k in range(8)]
+        send = engine(ranks, heard=slice(0, 1), failing_at=(5, "stage", "verify"))
+        reply = asyncio.run(shape.drive(send, Req("decode"), lambda: None))
+        self.assertEqual(send.sent, ["prepare", "stage", "abort"])
+        self.assertTrue(not reply.success and reply.rolled_back)
+        self.assertIn("another rank", reply.message)
+        self.assertTrue(
+            all(
+                st.active == "prefill"
+                and not st.dirty
+                and not s._pd_role_switch_unhealthy
+                for s, st, _ in ranks
+            )
+        )
+
+    def test_a_rank_that_is_not_ready_holds_every_rank_back(self):
+        """Rank 5 alone is busy and nobody hears it say so: no rank goes on, at the prepare already."""
+        ranks = [(Scheduler(), *state(k)) for k in range(8)]
+        ranks[5][0].idle = False
+        send = engine(ranks, heard=slice(0, 1))
+        reply = asyncio.run(shape.drive(send, Req("decode"), lambda: None))
+        self.assertEqual(send.sent, ["prepare"])
+        self.assertTrue(not reply.success and reply.safe_to_restore)
+        self.assertTrue(all(not st.dirty for _, st, _ in ranks))
+        # ... and all go when all are ready
+        ranks[5][0].idle = True
+        send = engine(ranks, heard=slice(0, 1))
+        reply = asyncio.run(shape.drive(send, Req("decode"), lambda: None))
+        self.assertEqual(send.sent, ["prepare", "stage", "commit"])
+        self.assertTrue(
+            reply.success and all(st.active == "decode" for _, st, _ in ranks)
+        )
+
+    def test_a_commit_every_rank_refuses_is_rolled_back(self):
+        """An input came in between the stage and the commit: no rank commits, and the stage is undone like one
+        that failed, so that the input runs in the old role over the old shape's bytes."""
+        ranks = [(Scheduler(), *state(k)) for k in range(8)]
+        inner = engine(ranks)
+
+        async def send(req):
+            if req.phase == "commit":
+                for _, st, _ in ranks:
+                    st.held.append("rid")
+            return await inner(req)
+
+        switched = []
+        reply = asyncio.run(
+            shape.drive(send, Req("decode"), lambda: switched.append(1))
+        )
+        self.assertEqual(inner.sent, ["prepare", "stage", "commit", "abort"])
+        self.assertTrue(not reply.success and reply.rolled_back and switched == [])
+        self.assertIn("not idle", reply.message)
+        self.assertTrue(
+            all(
+                st.active == "prefill"
+                and not st.dirty
+                and layer.mlp == "home"
+                and st.held == ["rid"]
+                for _, st, layer in ranks
+            )
+        )
+        self.assertEqual([x for x in LOG if x == "teardown"], [])
+
+    def test_ranks_that_are_not_all_staged_are_not_rolled_back(self):
+        """Rank 3's commit failed after the others' succeeded: rolling it back alone would leave it waiting for
+        them in the exchange. Nobody moves, and the engine is not reported as safe."""
+        ranks = [(Scheduler(), *state(k)) for k in range(4)]
+        for k, (_, st, _) in enumerate(ranks):
+            st.dirty = k == 3
+        send = engine(ranks)
+        with mock.patch.object(shape.State, "overwrite") as overwrite:
+            reply = asyncio.run(
+                shape.drive(send, Req("decode", phase="abort"), lambda: None)
+            )
+        overwrite.assert_not_called()
+        self.assertTrue(not reply.success and not reply.safe_to_restore)
+        self.assertTrue(all(s._pd_role_switch_unhealthy for s, _, _ in ranks))
+
+    def test_replies_to_a_request_that_was_cut_short_do_not_answer_the_next(self):
+        """The tokenizer's communicator hands a caller the replies that arrive while it waits. A drive cancelled in
+        its stage leaves that stage's and its abort's replies on the way; a retry sent at once must not read them
+        as the answers to its own prepare and stage."""
+        spec = importlib.util.spec_from_file_location(
+            "communicator", SRC.parent / "managers" / "communicator.py"
+        )
+        communicator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(communicator)
+        ranks = [(Scheduler(), *state(k)) for k in range(2)]
+        handled, took = [], 0.2  # what a stage and a rollback take on a rank
+
+        async def run():
+            inbox = asyncio.Queue()
+            comm = communicator.FanOutCommunicator(inbox.put_nowait, len(ranks))
+
+            async def schedulers():
+                while True:
+                    req = await inbox.get()
+                    phase = "prepare" if req.prepare_only else req.phase
+                    handled.append(phase)
+                    if phase in ("stage", "abort"):
+                        await asyncio.sleep(took)
+                    for s, st, _ in ranks:
+                        shape._STATE["st"] = st
+                        comm.handle_recv(shape.handle(s, req))
+                    await asyncio.sleep(0.01)  # the reply is on its way
+
+            loop = asyncio.create_task(schedulers())
+            first = asyncio.create_task(shape.drive(comm, Req("decode"), lambda: None))
+            await asyncio.sleep(took / 4)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            reply = await shape.drive(comm, Req("decode"), lambda: None)
+            await asyncio.sleep(3 * took)
+            loop.cancel()
+            return reply
+
+        reply = asyncio.run(run())
+        self.assertFalse(reply.success)
+        self.assertIn("no reply to this request", reply.message)
+        self.assertEqual(handled, ["prepare", "stage", "abort", "prepare"])
+        self.assertTrue(
+            all(st.active == "prefill" and not st.dirty for _, st, _ in ranks)
+        )
+
     def test_a_failed_rollback_is_not_reported_as_safe(self):
         reply, sent, _, _ = self.run_switch(lost=range(8))
         self.assertTrue(reply.rolled_back)
         # every rank's overwrite fails and then one rank's rollback
         ranks = [(Scheduler(), state(k)[0]) for k in range(2)]
-        ranks[0][1].store.lost, ranks[1][1].store.lost = (
-            {"decode"},
-            {"decode", "prefill"},
-        )
+        ranks[0][1].lost.add("decode")
+        ranks[1][1].lost.update(["decode", "prefill"])
 
         async def send(req):
             out = []
@@ -777,101 +1064,6 @@ class AllRanks(Stubbed):
             not reply.success and not reply.rolled_back and not reply.safe_to_restore
         )
         self.assertIn("ROLLBACK FAILED", reply.message)
-
-
-class Pool(Stubbed):
-    """UmbpStore against a client that keeps what it is given (mori.umbp's names)."""
-
-    def setUp(self):
-        super().setUp()
-        test = self
-
-        class Client:
-            def __init__(self, cfg):
-                test.address, self.kept, self.calls, self.lose = (
-                    cfg.standalone_process.address,
-                    {},
-                    [],
-                    set(),
-                )
-
-            def register_memory(self, ptr, size):
-                self.calls.append(("register", ptr, size))
-                return True
-
-            def put_from_ptr(self, key, ptr, size):
-                self.calls.append(("put", key))
-                self.kept.setdefault(
-                    key, size
-                )  # UMBP: the first writer wins, a second put is not stored
-                return True
-
-            def batch_exists(self, keys):
-                return [k in self.kept for k in keys]
-
-            def batch_get_into_ptr(self, keys, ptrs, sizes):
-                return [
-                    self.kept.get(k) == n and k not in self.lose
-                    for k, n in zip(keys, sizes)
-                ]  # a size that differs is a miss
-
-        umbp = stub(
-            "mori.umbp",
-            UMBPClient=Client,
-            UMBPConfig=lambda: types.SimpleNamespace(standalone_process=None),
-            UMBPStandaloneProcessConfig=lambda: types.SimpleNamespace(address=None),
-        )
-        mori = mock.patch.dict(
-            sys.modules, {"mori": stub("mori", __path__=[]), "mori.umbp": umbp}
-        )
-        mori.start()
-        self.addCleanup(mori.stop)
-
-    def test_keys_objects_and_failures(self):
-        store = shape.make_store("umbp:unix:/tmp/w.sock")
-        self.assertEqual(self.address, "unix:/tmp/w.sock")
-        st, _ = state(rank=3)
-        st.store, st.slots = (
-            store,
-            [
-                types.SimpleNamespace(data_ptr=lambda p=p: p)
-                for p in (4096, 8192, 12288)
-            ],
-        )  # two layers and the spare
-        for f in st.faces.values():
-            f.nbytes = [100, 200]
-        items = st.items("decode")
-        tag = st.faces["decode"].tag  # the shape and the hash of its layout
-        self.assertTrue(tag.startswith("decode-") and len(tag) == len("decode-") + 12)
-        self.assertEqual(
-            items, [(f"w/v/{tag}/r3/L0", 4096, 100), (f"w/v/{tag}/r3/L1", 8192, 200)]
-        )  # a layer of a rank is an object
-        self.assertEqual(
-            [ptr for _, ptr, _ in st.items("prefill")], [8192, 12288]
-        )  # the prefill face's layer i is in slot i + 1
-        st.faces["decode"].layout.update(b"another layout")
-        self.assertNotEqual(
-            st.items("decode")[0][0], items[0][0]
-        )  # bytes laid out otherwise are other objects
-        self.assertFalse(store.has([k for k, _, _ in items]))
-        store.put(items)
-        self.assertEqual(
-            [c for c in store.client.calls if c[0] == "put"],
-            [("put", k) for k, _, _ in items],
-        )  # one object a call
-        self.assertTrue(store.has([k for k, _, _ in items]))
-        store.get(items)
-        store.client.lose.add(items[1][0])
-        with self.assertRaises(
-            RuntimeError
-        ):  # one object missing: the regions must not be served from
-            store.get(items)
-        with self.assertRaises(
-            RuntimeError
-        ):  # the other shape's objects are other keys
-            store.get(st.items("prefill"))
-        with self.assertRaises(ValueError):
-            shape.make_store("file:/x")
 
 
 TWO_SHAPES = {

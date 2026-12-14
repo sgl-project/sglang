@@ -240,7 +240,8 @@ def swap(
     that neither side waits for the other to start. `ranks`: the group's ranks as torch.distributed numbers them.
     host_group: the same ranks over host memory (gloo). If the device group's backend cannot exchange point to
     point at all, the first exchange raises on every rank alike, before anything is sent, and every rank goes on
-    over host memory (slower: the bytes leave the GPU and come back). host_only: over host memory from the start."""
+    over host memory (slower: the bytes leave the GPU and come back). host_only: over host memory from the start.
+    swap(..., into=buffer) receives into that buffer instead of a new one."""
     import torch.distributed as dist
 
     link = {"host": host_only, "proven": False}
@@ -259,9 +260,15 @@ def swap(
                 # every exchange it has issued stay held until the GPU gets there: up to 1.75 times a rank's weights.
                 torch.cuda.synchronize(out.device)
 
-    def run(peer: int, out: torch.Tensor, n_in: int) -> torch.Tensor:
+    def run(
+        peer: int, out: torch.Tensor, n_in: int, into: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if not link["host"]:
-            got = torch.empty(n_in, dtype=torch.uint8, device=out.device)
+            got = (
+                torch.empty(n_in, dtype=torch.uint8, device=out.device)
+                if into is None
+                else into
+            )
             try:
                 exchange(group, peer, out, got)
                 if not link["proven"]:
@@ -277,7 +284,7 @@ def swap(
                 link["host"] = True
         got = torch.empty(n_in, dtype=torch.uint8, device="cpu")
         exchange(host_group, peer, out.cpu(), got)
-        return got.to(out.device)
+        return got.to(out.device) if into is None else into.copy_(got)
 
     return run
 
@@ -293,12 +300,14 @@ def move(
 ) -> bool:
     """One layer, on this rank; every rank of the group runs it at the same time. In round k rank i deals with rank
     (k - i) mod n: over n rounds every pair meets once, and a rank meets itself once (what it keeps).
-    -> whether this rank did its part. One that could not (out of memory while gathering, say) still sends what its
-    peers expect, zeros, and takes what they send: a peer left waiting would hang the whole group."""
+    -> whether this rank did its part. One that could not (out of memory while gathering or for what it takes, say)
+    still sends bytes of the size its peers expect and takes what they send, with no memory of its own: a peer left
+    waiting would hang the whole group."""
     ok = True
     for k in range(n):
         peer = (k - me) % n
-        out = None
+        n_in = nbytes(src, dst, peer, me)
+        out = got = None
         if ok:
             try:
                 out = pack(src, dst, me, peer, src_mem)
@@ -307,19 +316,46 @@ def move(
                     "m2n: rank %d could not gather layer bytes for rank %d", me, peer
                 )
                 ok = False
-        if out is None:
-            out = torch.zeros(
-                nbytes(src, dst, me, peer), dtype=torch.uint8, device=src_mem.device
-            )
-        got = out if peer == me else swap(peer, out, nbytes(src, dst, peer, me))
-        if ok:
+        if out is not None:
             try:
-                unpack(src, dst, peer, me, dst_mem, got)
-            except Exception:
+                got = out if peer == me else swap(peer, out, n_in)
+            except torch.OutOfMemoryError:
                 logger.exception(
-                    "m2n: rank %d could not place the layer bytes of rank %d", me, peer
+                    "m2n: rank %d has no memory to take the layer bytes of rank %d",
+                    me,
+                    peer,
                 )
                 ok = False
+            except Exception:
+                logger.exception(
+                    "m2n: rank %d could not exchange layer bytes with rank %d", me, peer
+                )
+                ok = False
+                continue  # the exchange broke on the way: another try would send what the peer no longer expects
+        if got is None:
+            if peer != me:
+                # What it sends is not used (no rank counts the layer as moved); what it takes lands in the free slot.
+                try:
+                    swap(
+                        peer,
+                        src_mem[: nbytes(src, dst, me, peer)],
+                        n_in,
+                        into=dst_mem[:n_in],
+                    )
+                except Exception:
+                    logger.exception(
+                        "m2n: rank %d could not exchange layer bytes with rank %d",
+                        me,
+                        peer,
+                    )
+            continue
+        try:
+            unpack(src, dst, peer, me, dst_mem, got)
+        except Exception:
+            logger.exception(
+                "m2n: rank %d could not place the layer bytes of rank %d", me, peer
+            )
+            ok = False
     if ok:
         for part in dst.values():
             if part.pad_at is not None and part.pad_at.numel():
@@ -342,7 +378,6 @@ def shift(
     done: List[int],
     agree: Callable[[bool], bool] = lambda ok: ok,
     stop_after: Optional[int] = None,
-    tick: Callable[[], None] = lambda: None,
 ) -> None:
     """Layers one after another, each from its slot under the old layout into the free slot next to it (src, dst:
     each layer's parts under the two layouts; layers need not be alike). One layout keeps layer i in slot i, the
@@ -351,8 +386,7 @@ def shift(
     agree(ok) -> whether every rank says ok (all ranks call it at the same point). A layer every rank moved is
     appended to `done`; at the first layer some rank did not move, every rank raises, with the same `done`. To undo:
     shift(reversed(done), not up, dst, src, ...).
-    stop_after: stop once that many layers are done (tests of the undo).
-    tick: called after every layer: what the caller must keep doing while its thread is busy here."""
+    stop_after: stop once that many layers are done (tests of the undo)."""
     for i in layers:
         if stop_after is not None and len(done) >= stop_after:
             return
@@ -362,7 +396,6 @@ def shift(
                 f"layer {i} was not moved: {'this rank' if not mine else 'another rank'} could not do its part"
             )
         done.append(i)
-        tick()
 
 
 # ------------------------------------------------------------------------------- where the post-load step puts bytes
