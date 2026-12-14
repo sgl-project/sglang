@@ -103,11 +103,7 @@ def fused_sigmoid_mul(
             gate_stride_row = hidden_dim
         gate_stride_head = hidden_dim
 
-    if attn_output.dtype == torch.float8_e4m3fn:
-        assert not quant
-        out = torch.empty_like(attn_output, dtype=gate.dtype)
-    else:
-        out = attn_output if inplace else torch.empty_like(attn_output)
+    out = attn_output if inplace else torch.empty_like(attn_output)
     block_h = 1024 if guard_or_true(num_tokens < 1024) else 2048
     kwargs = {}
     if quant:  # one block per row; returns per-token FP8 (q, scale [T, 1])

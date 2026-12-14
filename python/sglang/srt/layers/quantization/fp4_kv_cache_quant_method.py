@@ -914,102 +914,6 @@ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
         return fp4_size + scale_size + dq_size
 
 
-class FP4E4M3Block16KVCacheMethod(KVCacheQuantMethodBase):
-    name = "fp4_e4m3_block16"
-    SCALE_BLOCK_SIZE = 16
-
-    def __init__(
-        self,
-        num_layers: Optional[int] = None,
-        device: Optional[str] = None,
-        page_size: Optional[int] = None,
-    ):
-        pass
-
-    def scale_buffer_view_dtype(self) -> Optional[torch.dtype]:
-        return torch.float8_e4m3fn
-
-    def create_buffers(
-        self, size: int, head_num: int, head_dim: int, layer_num: int, device: str
-    ) -> dict:
-        def buffers(width):
-            return [
-                torch.zeros((size, head_num, width), dtype=torch.uint8, device=device)
-                for _ in range(layer_num)
-            ]
-
-        return {
-            "k_buffer": buffers(head_dim // 2),
-            "v_buffer": buffers(head_dim // 2),
-            "k_scale_buffer": buffers(head_dim // self.SCALE_BLOCK_SIZE),
-            "v_scale_buffer": buffers(head_dim // self.SCALE_BLOCK_SIZE),
-            "dq_k_buffer": None,
-            "dq_v_buffer": None,
-            "store_dtype": torch.uint8,
-        }
-
-    def quantize_and_store(
-        self,
-        k_buffer,
-        v_buffer,
-        k_scale_buffer,
-        v_scale_buffer,
-        loc,
-        cache_k,
-        cache_v,
-        k_scale=None,
-        v_scale=None,
-        native_k_scale_buffer=None,
-        native_v_scale_buffer=None,
-    ) -> None:
-        from sglang.kernels.ops.quantization.fp4_compressed_kv import (
-            store_compressed_kv_fp4_pair,
-        )
-
-        head_num, packed_dim = k_buffer.shape[1:]
-        store_compressed_kv_fp4_pair(
-            cache_k.view(-1, head_num, packed_dim * 2),
-            cache_v.view(-1, head_num, packed_dim * 2),
-            loc,
-            k_buffer,
-            k_scale_buffer,
-            v_buffer,
-            v_scale_buffer,
-        )
-
-    def dequantize_kv_tensor(
-        self,
-        fp4_tensor: Tensor,
-        scales: Tensor,
-        layer_id: int,
-        dtype: Optional[torch.dtype] = None,
-    ) -> Tensor:
-        from sglang.kernels.ops.quantization.fp4_compressed_kv import (
-            dequantize_compressed_kv_fp4,
-        )
-
-        return dequantize_compressed_kv_fp4(fp4_tensor, scales, dtype or _BF16)
-
-    def dequantize_prev_kv(
-        self,
-        k_fp4: Tensor,
-        k_scales: Tensor,
-        v_fp4: Tensor,
-        v_scales: Tensor,
-        layer_id: int,
-    ) -> tuple[Tensor, Tensor]:
-        return (
-            self.dequantize_kv_tensor(k_fp4, k_scales, layer_id),
-            self.dequantize_kv_tensor(v_fp4, v_scales, layer_id),
-        )
-
-    def compute_cell_size(
-        self, head_num: int, head_dim: int, num_layers: int, kv_size: int
-    ) -> int:
-        per_head = head_dim // 2 + head_dim // self.SCALE_BLOCK_SIZE
-        return head_num * per_head * num_layers * 2 * kv_size
-
-
 # Registry: method name -> attention access rules.
 _PREFILL = KVCacheAttentionPhase.PREFILL
 _DECODE = KVCacheAttentionPhase.DECODE
@@ -1019,7 +923,6 @@ _NATIVE_FP4_KIND = KVCacheAttentionAccessKind.NATIVE_FP4
 _ANY_BACKEND = KVCacheBackendMatcher(any_backend=True)
 _NVFP4_SCALE = "nvfp4"
 _FP4_MX_SCALE = "fp4_mx_block16"
-_FP4_E4M3_SCALE = "fp4_e4m3_block16"
 _FP8_E4M3 = torch.float8_e4m3fn
 _TORCH_FP4 = getattr(torch, "float4_e2m1fn_x2", None)
 _BF16 = torch.bfloat16
@@ -1106,10 +1009,6 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
         _plain(_PREFILL, _FP4_MX_PREFILL_BACKENDS, _FP4_MX_SCALE, _BF16),
         _plain(_DECODE, _FP4_MX_MHA_BACKENDS, _FP4_MX_SCALE, _BF16),
     ),
-    FP4E4M3Block16KVCacheMethod.name: (
-        _plain(_PREFILL, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
-        _plain(_DECODE, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
-    ),
 }
 
 
@@ -1118,7 +1017,6 @@ KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
     "cpu_fp8_e4m3": CPUFP8KVCacheMethod,
     "nvfp4": NVFP4KVCacheMethod,
     "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
-    "fp4_e4m3_block16": FP4E4M3Block16KVCacheMethod,
 }
 
 
@@ -1132,8 +1030,7 @@ def resolve_kv_cache_quant(kv_cache_dtype) -> Optional[str]:
         ):
             raise ValueError(
                 "FP4 KV cache storage dtype does not identify the recipe. "
-                "Pass the explicit --kv-cache-dtype value: 'nvfp4', 'fp4_mx_block16' "
-                "or 'fp4_e4m3_block16'."
+                "Pass the explicit --kv-cache-dtype value: 'nvfp4' or 'fp4_mx_block16'."
             )
         return None
 

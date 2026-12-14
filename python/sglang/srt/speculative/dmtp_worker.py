@@ -1,15 +1,17 @@
 import logging
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import torch
 
-from sglang.srt.layers.moe.utils import (
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
+from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    draft_model_scope,
+    in_draft_model_scope,
+    resolve_model_execution_configs,
 )
 from sglang.srt.lora.layers import unwrap_lora_layer
-from sglang.srt.models.dflash import candidate_topk
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -18,12 +20,11 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_worker_v2 import (
     DFlashWorkerV2,
-    _is_all_greedy,
     _SelectorDraftSampler,
 )
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
 from sglang.srt.speculative.eagle_megakernel import (
     STOCK_EAGLE_DRAFT_RUNTIME,
     EagleDraftRuntime,
@@ -33,6 +34,7 @@ from sglang.srt.speculative.spec_utils import draft_tp_context
 logger = logging.getLogger(__name__)
 
 
+@in_draft_model_scope
 def _tail_lattice(draft_model, hidden_states, t1):
     pred_hidden = hidden_states[:, 1:-1]
     bs, num_pred = pred_hidden.shape[:2]
@@ -50,15 +52,16 @@ def _tail_lattice(draft_model, hidden_states, t1):
 
 class _DMTPSelectorDraftSampler(_SelectorDraftSampler):
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+        super().__init__(**{**kwargs, "fused_select": None})
         self.tail_uniforms = torch.empty(
             (self.max_bs, self.block_size - 2),
             dtype=torch.float32,
             device=self.uniforms.device,
         )
 
-    def __call__(self, hidden_states, input_ids):
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.block_size
+        self._resolve_rows(bs, req_pool_indices)
         block_ids = input_ids.view(bs, self.block_size)
         candidate_ids, scores = _tail_lattice(
             self.draft_model,
@@ -187,6 +190,10 @@ class DMTPWorkerV2(DFlashWorkerV2):
         with get_spec().override(
             **{**self._mtp_spec, "speculative_num_draft_tokens": 2}
         ):
+            self._mtp_execution_configs = self._resolve_mtp_execution_configs(
+                server_args, target_worker
+            )
+        with self._mtp_build_scope(speculative_num_draft_tokens=2):
             self._mtp = EagleDraftWorker(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -224,7 +231,11 @@ class DMTPWorkerV2(DFlashWorkerV2):
             for key, value in expected.items()
             if dflash_config.get(key) != value
         }
-        if mismatched or dflash_config.get("mtp_drop_anchor", False):
+        if (
+            mismatched
+            or dflash_config.get("mtp_drop_anchor", False)
+            or self.draft_model.shift_label
+        ):
             raise ValueError(
                 f"DMTP needs the dual-anchor [A, T1, MASK x {self.block_size - 2}] "
                 f"layout with --speculative-num-draft-tokens {self.block_size}; the "
@@ -237,21 +248,51 @@ class DMTPWorkerV2(DFlashWorkerV2):
             or self._is_domino
             or self.use_compact_draft_cache
             or get_spec().speculative_dflash_draft_kv_ring
-            or self._runtime is not None
+            or self._megakernel_dflash_runtime is not None
+            or getattr(self.draft_model, "own_lm_head", None) is not None
             or self._verify_planner is not None
+            or self._acceptance_estimator is not None
         ):
             raise ValueError(
                 "DMTP needs a DFlash2 selector draft with a T1 residual, on the "
                 "shared draft KV and the stock verify."
             )
 
+    @staticmethod
+    def _resolve_mtp_execution_configs(server_args, target_worker):
+        mtp_config = ModelConfig.from_server_args(
+            server_args,
+            model_path=get_model().model_path,
+            model_revision=get_model().revision,
+            is_draft_model=True,
+        )
+        resolved = resolve_model_execution_configs(
+            {
+                ModelRole.TARGET: target_worker.model_runner.model_config,
+                ModelRole.DRAFT: mtp_config,
+            }
+        )
+        return MappingProxyType(
+            {
+                **get_model().execution_configs,
+                ModelRole.DRAFT: resolved[ModelRole.DRAFT],
+            }
+        )
+
+    @contextmanager
+    def _mtp_build_scope(self, **spec_overrides):
+        with (
+            get_spec().override(**{**self._mtp_spec, **spec_overrides}),
+            get_model().override(execution_configs=self._mtp_execution_configs),
+        ):
+            yield
+
     @contextmanager
     def _mtp_scope(self):
         with (
-            get_spec().override(**self._mtp_spec),
+            self._mtp_build_scope(),
             draft_tp_context(self._mtp.parallel_layout),
-            speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
+            draft_model_scope(),
         ):
             yield
 
@@ -278,13 +319,20 @@ class DMTPWorkerV2(DFlashWorkerV2):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         super().alloc_memory_pool(
-            memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator
+            memory_pool_config,
+            req_to_token_pool,
+            token_to_kv_pool_allocator,
+            sampling_params_pool,
         )
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.alloc_memory_pool(
-                memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator
+                memory_pool_config,
+                req_to_token_pool,
+                token_to_kv_pool_allocator,
+                sampling_params_pool,
             )
         rows = req_to_token_pool.req_to_token.shape[0]
         k = self._t1_top_k
@@ -310,7 +358,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
 
     def init_attention_backends(self):
         super().init_attention_backends()
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.init_attention_backends()
         if self._mtp.draft_runtime is not STOCK_EAGLE_DRAFT_RUNTIME:
             raise ValueError("DMTP needs the stock EAGLE draft runtime for native MTP.")
@@ -321,7 +369,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         hooks = self._mtp.draft_runner.capture_tail_hooks
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
-        with get_spec().override(**self._mtp_spec):
+        with self._mtp_build_scope():
             self._mtp.init_cuda_graphs()
 
     def _split_target_hidden(self, hidden):
@@ -340,18 +388,16 @@ class DMTPWorkerV2(DFlashWorkerV2):
         self._t1_q = state.q.index_select(0, rows)
         self._t1_residual = state.residual.index_select(0, rows)
         block_ids[:, 1].copy_(self._t1)
+        sampler = self._draft_sampler
+        bs = rows.shape[0]
+        if sampler is not None and bs <= sampler.max_bs:
+            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
+            sampler.q_out[:bs, 0].copy_(self._t1_q)
 
     def _condition_draft_embeds(self, input_embeds):
         bs = self._t1.shape[0]
         input_embeds.view(bs, self.block_size, -1)[:, 1].add_(self._t1_residual)
         return input_embeds
-
-    def _stage_draft_sampler(self, *, bs, sampling_info):
-        super()._stage_draft_sampler(bs=bs, sampling_info=sampling_info)
-        sampler = self._draft_sampler
-        if sampler is not None and bs <= sampler.max_bs:
-            sampler.candidate_out[:bs, 0].copy_(self._t1_candidate_ids)
-            sampler.q_out[:bs, 0].copy_(self._t1_q)
 
     def _propose_selector_block(
         self, *, draft_logits_output, bs, lm_head, anchor_token_ids, sampling_info
@@ -370,7 +416,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             temperatures=temperatures,
             greedy_mask=greedy_mask,
         )
-        if self._selector_sampling_enabled and not _is_all_greedy(sampling_info):
+        if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
             self._selector_sample = (
                 torch.cat((self._t1_candidate_ids[:, None], candidate_ids), dim=1),
                 torch.cat((self._t1_q[:, None], q_rows), dim=1),
@@ -378,14 +424,14 @@ class DMTPWorkerV2(DFlashWorkerV2):
         return torch.cat((self._t1[:, None], tokens), dim=1)
 
     def _sampling_params(self, bs, sampling_info):
-        if _is_all_greedy(sampling_info) or not self._selector_sampling_enabled:
+        if sampling_info.facts.all_greedy or not self._selector_sampling_enabled:
             return (
                 torch.ones(bs, dtype=torch.float32, device=self.device),
                 torch.ones(bs, dtype=torch.bool, device=self.device),
             )
         return (
             sampling_info.temperatures.view(-1).float().clamp_min(1e-5),
-            resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=self.device),
+            (sampling_info.top_ks <= 1).view(-1),
         )
 
     @contextmanager

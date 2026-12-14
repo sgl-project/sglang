@@ -448,7 +448,7 @@ def _build_draft_extend_batch(
             indexer_metadata=indexer_meta,
             row_req_pool_indices=req_ids_rows,
             is_cuda_graph=True,
-            fa2_valid_counts=torch.zeros(num_tokens, dtype=torch.int32),
+            topk_valid_counts=torch.zeros(num_tokens, dtype=torch.int32),
             fa2_cu_seqlens_k=torch.zeros(num_tokens + 1, dtype=torch.int32),
             fa2_cu_seqlens_q=torch.arange(num_tokens + 1, dtype=torch.int32),
             req_to_token=req_to_token,
@@ -981,7 +981,7 @@ def test_qsa_indexer_draft_extend_selected_rows_parity(is_cuda_graph: bool):
         ),
         row_req_pool_indices=metadata_full.row_req_pool_indices,
         is_cuda_graph=metadata_full.is_cuda_graph,
-        fa2_valid_counts=metadata_full.fa2_valid_counts,
+        topk_valid_counts=metadata_full.topk_valid_counts,
         fa2_cu_seqlens_k=metadata_full.fa2_cu_seqlens_k,
         fa2_cu_seqlens_q=metadata_full.fa2_cu_seqlens_q,
         req_to_token=metadata_full.req_to_token,
@@ -1164,7 +1164,7 @@ def test_qsa_backend_draft_extend_selected_rows_parity(is_cuda_graph: bool):
     assert sel_meta.token_to_batch_idx.tolist() == list(range(bs))
     assert sel_meta.row_req_pool_indices.tolist() == req_ids
     if is_cuda_graph:
-        assert sel_meta.fa2_valid_counts.shape == (bs,)
+        assert sel_meta.topk_valid_counts.shape == (bs,)
         assert sel_meta.fa2_cu_seqlens_k.shape == (bs + 1,)
         assert sel_meta.fa2_cu_seqlens_q.shape == (bs + 1,)
         assert sel_meta.token_slot_table.shape[0] == bs
