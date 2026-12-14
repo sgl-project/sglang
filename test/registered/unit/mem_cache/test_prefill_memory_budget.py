@@ -990,27 +990,59 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
 
 
 class TestExactChunkFill(CustomTestCase):
-    """Exact chunk fill: gfx95 / gfx1250 by default, SGLANG_EXACT_CHUNK_FILL
-    forces it, and under it a chunk takes unaligned prompts to the token."""
+    """Exact chunk fill: gfx95, and Muse Spark on gfx1250, by default;
+    SGLANG_EXACT_CHUNK_FILL forces it; under it a chunk takes unaligned prompts
+    to the token."""
 
     _MOD = "sglang.srt.managers.scheduler_components.prefill_admission"
 
     def test_gate_arch_and_env(self):
-        for gfx95, gfx1250, forced, expected in (
-            (False, False, None, False),
-            (True, False, None, True),
-            (False, True, None, True),
-            (False, False, True, True),
-            (True, True, False, False),
+        for gfx95, gfx1250, muse, forced, expected in (
+            (False, False, False, None, False),
+            (True, False, False, None, True),
+            (True, False, True, None, True),
+            (False, True, True, None, True),
+            (False, True, False, None, False),  # other gfx1250 models opt in
+            (False, True, False, True, True),
+            (False, False, False, True, True),
+            (True, True, True, False, False),
         ):
             with (
-                self.subTest(gfx95=gfx95, gfx1250=gfx1250, forced=forced),
+                self.subTest(gfx95=gfx95, gfx1250=gfx1250, muse=muse, forced=forced),
                 patch(f"{self._MOD}.is_gfx95_supported", return_value=gfx95),
                 patch(f"{self._MOD}.is_gfx1250_supported", return_value=gfx1250),
+                patch(f"{self._MOD}._is_muse_spark_model", return_value=muse),
                 envs.SGLANG_EXACT_CHUNK_FILL.override(forced),
             ):
                 # The lru_cache would pin the first answer; read the body.
                 self.assertEqual(_use_exact_chunk_fill.__wrapped__(), expected)
+
+    def test_muse_spark_model_detection(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            _is_muse_spark_model,
+        )
+
+        def config(*architectures):
+            return SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=list(architectures))
+            )
+
+        for architectures, expected in (
+            (("MuseSparkForConditionalGeneration",), True),
+            (("Qwen3ForCausalLM",), False),
+            ((), False),
+        ):
+            with patch(
+                f"{self._MOD}.process_model_config", return_value=config(*architectures)
+            ):
+                self.assertEqual(_is_muse_spark_model(), expected, architectures)
+        # No published model config (tooling, unit tests): not Muse Spark.
+        with patch(
+            f"{self._MOD}.process_model_config", side_effect=RuntimeError("unpublished")
+        ):
+            self.assertFalse(_is_muse_spark_model())
 
     def test_unaligned_prompts_fill_the_chunk_to_the_token(self):
         """Three 5-token prompts in a 15-token chunk of 4-token pages: exact fill

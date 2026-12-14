@@ -774,8 +774,8 @@ class Envs:
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     # Charge the chunked-prefill compute budget in raw tokens rather than
     # page-rounded ones, so a batch that fits the chunk exactly runs as one
-    # forward (_use_exact_chunk_fill). Unset: on for gfx95 and gfx1250, off
-    # elsewhere; 1 / 0 forces it either way.
+    # forward (_use_exact_chunk_fill). Unset: on for gfx95 and for Muse Spark on
+    # gfx1250, off elsewhere; 1 / 0 forces it either way.
     SGLANG_EXACT_CHUNK_FILL = EnvBool(None)
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
