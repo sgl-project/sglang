@@ -1360,6 +1360,9 @@ class Envs:
     # import and Triton cga_layout prerequisites hold. Set to 0 to force the
     # zero-pad mla_decode_fwd fallback (benchmarking / emergency disable).
     SGLANG_AITER_MLA_GLUON = EnvBool(True)
+    # GLM-5.x DSA under DCP: shard the indexer keys over the DCP ranks (as Kimi-K3.1 does)
+    # rather than replicating them on every rank, which frees ~11 KB of KV pool per token.
+    SGLANG_DSA_SHARD_INDEX_K = EnvBool(False)
     # PD decode preallocation: when the head of the queue does not fit, keep admitting the
     # requests behind it for up to this many passes before waiting on it (0: always wait).
     SGLANG_DECODE_PREALLOC_HOL_PASSES = EnvInt(0)

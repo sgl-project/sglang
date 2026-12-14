@@ -8,6 +8,7 @@ from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
 from sglang.srt.layers.attention.dsa.utils import (
     should_remap_pd_dsa_seed_to_local_slots,
 )
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_schedule, get_spec
@@ -79,7 +80,14 @@ def build_eagle_disagg_draft_input(
 
     dsa_topk_indices = None
     dsa_indices_list = [req.output_dsa_topk_indices for req in batch.reqs]
-    if dsa_indices_list and all(t is not None for t in dsa_indices_list):
+    # A sharded index-K's draft reads this rank's local rows, with per-row counts
+    # its own indexer writes; prefill's request positions are neither, so the
+    # first draft round of these requests recomputes its top-k.
+    if (
+        dsa_indices_list
+        and all(t is not None for t in dsa_indices_list)
+        and not dsa_shards_index_k()
+    ):
         # Metadata buffers live on the GPU under INTRA_NODE_NVLINK.
         dsa_topk_indices_cpu = torch.stack(dsa_indices_list, dim=0).cpu()
         # The remap's row checks below, on the host copy. Its slot <= 0 check needs
