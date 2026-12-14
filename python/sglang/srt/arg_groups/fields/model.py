@@ -47,9 +47,6 @@ class Model(msgspec.Struct):
         default=None,
     )
 
-    # Runtime-only: every model's resolved execution choices, by role. The
-    # scheduler installs it once, before building workers; only the runners'
-    # model scopes read it.
     execution_configs = Derived(
         doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
         default=MappingProxyType({}),
@@ -175,7 +172,9 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 'Which model-config parser to use. "auto" picks "mistral" '
-                'via the is_mistral_model name heuristic, else "hf" '
+                "via the is_mistral_model name heuristic or when the checkpoint "
+                "ships params.json with no config.json or with Mistral-native "
+                'consolidated weights, else "hf" '
                 "(AutoConfig over config.json). Plugins can register additional "
                 "parsers via @register_model_config_parser."
             )
@@ -185,6 +184,24 @@ class Model(msgspec.Struct):
         str,
         "A dictionary in JSON string format used to override default model configurations.",
     ] = "{}"
+    training_free_loop: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Training-free looped transformer (arXiv:2605.23872), as a JSON "
+                "object: iterate decoder layers [start, end) k times at inference "
+                "with the anchored damped-Euler update. Keys: start, end, k "
+                '(default 2), mode ("block": the window per iteration, default; '
+                '"layer": each layer k times), anchor_beta (default 0.0), '
+                'decode_mode ("full": decode steps loop too, default; "bypass": '
+                'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
+                '"last"; "last_iteration", default). Example: '
+                '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
+                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
+                "models fail at startup. Default: off."
+            )
+        ),
+    ] = None
     inkling2_loop_num_passes: A[
         Optional[int],
         Arg(
@@ -261,7 +278,13 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help=(
-                'Data type for kv cache storage. "auto" will use model data type. '
+                'Data type for kv cache storage. "auto" resolves per model and '
+                "hardware: the model data type, unless the checkpoint declares "
+                "an FP8 KV cache or the model sets its own default. On CUDA, "
+                "DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on "
+                "SM100 and newer when the checkpoint allows FP8 KV and has no "
+                "attention sinks, and to bfloat16 otherwise. Pin a dtype when "
+                "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
