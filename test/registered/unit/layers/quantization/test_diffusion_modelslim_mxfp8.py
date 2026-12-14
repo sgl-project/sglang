@@ -17,11 +17,12 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUMXFP8LinearMethod,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestDiffusionModelSlimMXFP8(unittest.TestCase):
+class TestDiffusionModelSlimMXFP8(CustomTestCase):
     def test_checkpoint_layout_and_partial_scale_blocks(self):
         for k in (32, 64, 96, 4304):
             with self.subTest(k=k):
@@ -109,14 +110,23 @@ class TestDiffusionModelSlimMXFP8(unittest.TestCase):
                             call = ops.quant_matmul.call_args
                             self.assertIs(call.args[0], qx)
                             self.assertIs(call.args[1], weight)
-                            self.assertIs(call.args[2], weight_scale)
                             kwargs = call.kwargs.copy()
+                            if len(call.args) == 3:
+                                self.assertNotIn("scale", kwargs)
+                                actual_weight_scale = call.args[2]
+                            else:
+                                self.assertEqual(len(call.args), 2)
+                                actual_weight_scale = kwargs.pop("scale")
+                            self.assertIs(actual_weight_scale, weight_scale)
                             self.assertIs(kwargs.pop("pertoken_scale"), x_scale)
                             quant_bias = kwargs.pop("bias")
                             if bias is None:
                                 self.assertIsNone(quant_bias)
                             else:
                                 torch.testing.assert_close(quant_bias, bias.float())
+                            self.assertEqual(
+                                tuple(kwargs.pop("group_sizes")), (1, 1, 32)
+                            )
                             e8m0 = getattr(torch, "float8_e8m0fnu", None)
                             self.assertEqual(
                                 kwargs,
@@ -124,7 +134,6 @@ class TestDiffusionModelSlimMXFP8(unittest.TestCase):
                                     "scale_dtype": e8m0,
                                     "pertoken_scale_dtype": e8m0,
                                     "output_dtype": out_dtype,
-                                    "group_sizes": [1, 1, 32],
                                 },
                             )
                             self.assertEqual(output.dtype, out_dtype)
