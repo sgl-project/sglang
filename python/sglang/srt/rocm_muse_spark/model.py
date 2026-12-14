@@ -803,8 +803,8 @@ class MuseSpark1xAttention(nn.Module):
         if fused is None:
             q, k = self.qk_norm_rope(positions, q, k)
             return self.attn(q, k, v, forward_batch)
-        q, k, q_absmax = fused
-        with offered_q_absmax(q, q_absmax):
+        q, k, q_absmax, fp8_kv = fused
+        with offered_q_absmax(q, q_absmax, fp8_kv):
             return self.attn(q, k, v, forward_batch, save_kv_cache=False)
 
     def forward(
@@ -827,7 +827,7 @@ class MuseSpark1xAttention(nn.Module):
             if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
             else None
         )
-        q_absmax = None
+        q_absmax = fp8_kv = None
         if projected is not None:
             q, k, v, o_gate = projected
             kv_written = True
@@ -869,7 +869,7 @@ class MuseSpark1xAttention(nn.Module):
             kv_written = True
             if prefill_fused is not None:
                 # Prefill (plain TP): norm / RoPE / FP8 K/V store / |q| maxima in one kernel.
-                q, k, q_absmax = prefill_fused
+                q, k, q_absmax, fp8_kv = prefill_fused
             elif fused_qk is not None:
                 q, k = fused_qk
             else:
@@ -885,7 +885,7 @@ class MuseSpark1xAttention(nn.Module):
         )
         VERIFY_REDUCE_DEFERRAL.requested = defer
         try:
-            with offered_q_absmax(q, q_absmax):
+            with offered_q_absmax(q, q_absmax, fp8_kv):
                 output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
         finally:
             VERIFY_REDUCE_DEFERRAL.requested = False

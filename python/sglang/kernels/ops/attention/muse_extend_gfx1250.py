@@ -351,13 +351,14 @@ def _q_fp8_from_partials_kernel(
     if pid == 0:
         tl.store(DESCALE, descale)
     r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    r64 = r.to(tl.int64)
     c = tl.arange(0, BW)
     mask = (r < n_rows)[:, None] & (c < W)[None, :]
-    q = tl.load(Q + r[:, None] * stride_q + c[None, :], mask=mask, other=0.0).to(
+    q = tl.load(Q + r64[:, None] * stride_q + c[None, :], mask=mask, other=0.0).to(
         tl.float32
     )
     q = tl.math.div_rn(q, descale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
-    tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
+    tl.store(OUT + r64[:, None] * W + c[None, :], q, mask=mask)
 
 
 def quantize_q_fp8_from_partials(

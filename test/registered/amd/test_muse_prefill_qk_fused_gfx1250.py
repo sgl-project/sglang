@@ -184,7 +184,7 @@ class TestMusePrefillQkFused(CustomTestCase):
         )
         q8_ref, descale_ref = quantize_q_fp8(qo_ref, HQ)
 
-        qo, ko, partials = fused_qk_norm_kv_store(
+        qo, ko, partials, copies = fused_qk_norm_kv_store(
             q,
             k,
             v,
@@ -199,6 +199,7 @@ class TestMusePrefillQkFused(CustomTestCase):
             self.k_scale,
             self.v_scale,
         )
+        self.assertIsNone(copies)
         q8, descale = quantize_q_fp8_from_partials(qo, HQ, partials)
         torch.cuda.synchronize()
 
@@ -229,6 +230,47 @@ class TestMusePrefillQkFused(CustomTestCase):
         self.assertGreater(slots.numel(), 0)
         after, before = k_out.view(torch.uint8), k_fill.view(torch.uint8)
         self.assertFalse(torch.equal(after[slots], before[slots]))
+        # With the FP8 copies (the FlyDSL extend's operands): the same pool bytes, the same bf16 q / k and
+        # partials, and the copies hold every token's stored bytes in token order (rows without a slot too).
+        k_cp, v_cp = k_fill.clone(), v_fill.clone()
+        qo2, ko2, partials2, (k8, v8) = fused_qk_norm_kv_store(
+            q,
+            k,
+            v,
+            D,
+            EPS,
+            Q_SCALE,
+            rope,
+            k_cp,
+            v_cp,
+            loc,
+            mapping,
+            self.k_scale,
+            self.v_scale,
+            fp8_copies=True,
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(_byte_diff(qo2, qo), "", "bf16 q with copies")
+        self.assertEqual(_byte_diff(ko2, ko), "", "bf16 k with copies")
+        self.assertEqual(_byte_diff(partials2, partials), "", "partials with copies")
+        self.assertEqual(_byte_diff(k_cp, k_out), "", "K pool with copies")
+        self.assertEqual(_byte_diff(v_cp, v_out), "", "V pool with copies")
+        self.assertEqual((k8.shape, k8.dtype), ((rows, HK * D), k_out.dtype))
+        self.assertEqual((v8.shape, v8.dtype), ((rows, HK * D), v_out.dtype))
+        rows_with_slot = (loc >= 0).nonzero().squeeze(1)
+        self.assertEqual(
+            _byte_diff(k8[rows_with_slot], k_out.view(-1, HK * D)[slots]), "", "k8"
+        )
+        self.assertEqual(
+            _byte_diff(v8[rows_with_slot], v_out.view(-1, HK * D)[slots]), "", "v8"
+        )
+        # rows without a slot: the same FP8 of their K/V as the reference store would make (torch's fp32 -> e4m3
+        # cast, which agrees with the kernel's away from the FP8 range; the pool comparison above is the
+        # byte-for-byte check of the kernel's own rounding)
+        k8_ref = (ko_ref.float() / self.k_scale).to(k_out.dtype)
+        v8_ref = (v.float() / self.v_scale).to(v_out.dtype)
+        self.assertEqual(_byte_diff(k8, k8_ref), "", "k8 every row")
+        self.assertEqual(_byte_diff(v8, v8_ref), "", "v8 every row")
         if swa:
             # -1 rows on a window layer: the fused kernel skips them (slot checked before the table lookup);
             # every other slot gets the same bytes as without them, the skipped rows' slots keep the fill
@@ -306,8 +348,10 @@ class TestMusePrefillQkFused(CustomTestCase):
         partials = torch.ones(8, device=DEVICE)
         handoff = MusePrefillQAbsmax()
         self.assertIsNone(handoff.take(q))
+        self.assertIsNone(handoff.take_stored(q))
         handoff.offer(q, partials)
         self.assertIs(handoff.take(q), partials)
+        self.assertIsNone(handoff.take_stored(q))  # no FP8 copies offered
         # the backend's dense view of the same storage
         self.assertIs(handoff.take(q.view(64, HQ, D)), partials)
         # a copy, a row slice (padded rows) or another dtype is not the offered Q
@@ -316,10 +360,25 @@ class TestMusePrefillQkFused(CustomTestCase):
         self.assertIsNone(handoff.take(q.view(torch.int16)))
         handoff.clear()
         self.assertIsNone(handoff.take(q))
+        k8 = torch.zeros(64, 2 * D, dtype=torch.float8_e4m3fn, device=DEVICE)
+        v8 = torch.ones_like(k8)
+        handoff.offer(q, partials, (k8, v8))
+        stored = handoff.take_stored(q.view(64, HQ, D))
+        self.assertIsNotNone(stored)
+        self.assertIs(stored[0], k8)
+        self.assertIs(stored[1], v8)
+        self.assertIs(stored[2], partials)
+        self.assertIsNone(handoff.take_stored(q[:63]))
+        handoff.clear()
         shared = attention_kv_write.MUSE_PREFILL_Q_ABSMAX
         with attention_kv_write.offered_q_absmax(q, partials):
             self.assertIs(shared.take(q), partials)
+            self.assertIsNone(shared.take_stored(q))
         self.assertIsNone(shared.take(q))
+        with attention_kv_write.offered_q_absmax(q, partials, (k8, v8)):
+            self.assertIs(shared.take(q), partials)
+            self.assertIs(shared.take_stored(q)[0], k8)
+        self.assertIsNone(shared.take_stored(q))
         with attention_kv_write.offered_q_absmax(q, None):
             self.assertIsNone(shared.take(q))
 

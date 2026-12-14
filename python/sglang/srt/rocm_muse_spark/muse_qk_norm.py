@@ -8,8 +8,9 @@ kernel. Rounding matches the eager path bit for bit: normed values are rounded t
 scale is applied to the rounded value (RNE), exactly like ``bf16_tensor * python_float``.
 
 ``fused_qk_norm_kv_store`` is the prefill form for the FP8 NHD KV pool (gfx1250 Muse Spark): the same per-token
-norm + RoPE code, plus the FP8 K/V store of ``reshape_and_cache_flash`` and the per-block |q| maxima that the
-extend's per-tensor Q quantization needs (``muse_extend_gfx1250.quantize_q_fp8_from_partials``).
+norm + RoPE code, plus the FP8 K/V store of ``reshape_and_cache_flash``, the per-block |q| maxima that the
+extend's per-tensor Q quantization needs (``muse_extend_gfx1250.quantize_q_fp8_from_partials``) and, on request,
+the contiguous FP8 K/V copies the FlyDSL extend reads (``muse_extend_fly_gfx1250``).
 """
 
 from __future__ import annotations
@@ -136,6 +137,8 @@ def _qk_norm_kv_store_kernel(
     KS,
     VS,
     PART,
+    K8,
+    V8,
     n_rows,
     q_stride,
     k_stride,
@@ -150,13 +153,15 @@ def _qk_norm_kv_store_kernel(
     D: tl.constexpr,
     HAS_ROPE: tl.constexpr,
     HAS_MAP: tl.constexpr,
+    HAS_COPIES: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
     # Tokens [pid * BLOCK_T, +BLOCK_T), each handled exactly as _qk_norm_kernel handles its one token (same loads,
     # reshapes and reductions, so the same roundings), then: FP8 K/V into the cache slot of the token
     # (reshape_and_cache_flash's ``value / scale`` then the store's downcast; slot -> SWA table -> store as
     # qk_norm_rope_cache._muse_qk_rope_cache does it per head) and the block's |q| maximum of the stored BF16 Q
-    # into PART[pid].
+    # into PART[pid]. HAS_COPIES: the same FP8 K/V also into the contiguous [T, HK * D] copies K8 / V8 (every
+    # token, slot or not), the operands of the FlyDSL extend kernel.
     pid = tl.program_id(0)
     offs_q = tl.arange(0, HQ * D)
     offs_k = tl.arange(0, HK * D)
@@ -186,7 +191,21 @@ def _qk_norm_kv_store_kernel(
             tl.store(KO + t64 * (HK * D) + offs_k, ko)
             amax = tl.maximum(amax, tl.max(tl.abs(qo.to(tl.float32)), axis=0))
             slot = tl.load(LOC + t64).to(tl.int64)
-            if slot >= 0:
+            if HAS_COPIES:
+                v = tl.load(V + t64 * v_stride + offs_k)
+                # reshape_and_cache_flash: BF16 value / fp32 scale in fp32, downcast to FP8 (the store's rounding).
+                k8 = (ko / tl.load(KS)).to(K8.dtype.element_ty)
+                v8 = (v / tl.load(VS)).to(V8.dtype.element_ty)
+                tl.store(K8 + t64 * (HK * D) + offs_k, k8)
+                tl.store(V8 + t64 * (HK * D) + offs_k, v8)
+                if slot >= 0:
+                    if HAS_MAP:
+                        slot = tl.load(MAP + slot).to(tl.int64)
+                    if slot >= 0:
+                        dst = slot * (HK * D) + offs_k
+                        tl.store(KC + dst, k8)
+                        tl.store(VC + dst, v8)
+            elif slot >= 0:
                 if HAS_MAP:
                     slot = tl.load(MAP + slot).to(tl.int64)
                 if slot >= 0:
@@ -215,20 +234,29 @@ def fused_qk_norm_kv_store(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
     block_tokens: int = 8,
+    fp8_copies: bool = False,
 ):
     """``fused_qk_norm`` (same bytes) that also stores this step's K/V as FP8 into the NHD cache ``k_cache`` /
     ``v_cache`` [slots, HK, D] (contiguous; ``locations`` [T] slot per token, through ``swa_mapping`` when given,
     negative slots skipped, ``value / scale`` rounding of ``reshape_and_cache_flash``) and returns
     (normed_q * q_scale, normed_k, |q| maxima [cdiv(T, block_tokens)] fp32 of the returned BF16 q, one per token
-    block) for ``quantize_q_fp8_from_partials``. ``v`` [T, HK*D] may be a strided view like ``q`` and ``k``."""
+    block, FP8 copies) for ``quantize_q_fp8_from_partials``. ``fp8_copies``: the FP8 copies are
+    (k8, v8) [T, HK * D], every token's stored bytes in token order, for the FlyDSL extend kernel
+    (``muse_extend_attention_fly_gfx1250``); else None. ``v`` [T, HK*D] may be a strided view like ``q`` and ``k``."""
     T = q.shape[0]
     qo = torch.empty(T, q.shape[1], dtype=torch.bfloat16, device=q.device)
     ko = torch.empty(T, k.shape[1], dtype=torch.bfloat16, device=k.device)
     n_part = triton.cdiv(T, block_tokens)
     # every program stores its slot, so no fill (quantize_q_fp8's atomic needs one)
     partials = torch.empty(n_part, dtype=torch.float32, device=q.device)
+    copies = None
+    if fp8_copies:
+        copies = (
+            torch.empty(T, k.shape[1], dtype=k_cache.dtype, device=k.device),
+            torch.empty(T, k.shape[1], dtype=v_cache.dtype, device=k.device),
+        )
     if T == 0:
-        return qo, ko, partials
+        return qo, ko, partials, copies
     assert v.shape == k.shape and v.stride(1) == 1
     assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
     assert k_cache.is_contiguous() and v_cache.is_contiguous()
@@ -247,6 +275,8 @@ def fused_qk_norm_kv_store(
         k_scale,
         v_scale,
         partials,
+        copies[0] if copies is not None else None,
+        copies[1] if copies is not None else None,
         T,
         q.stride(0),
         k.stride(0),
@@ -261,8 +291,9 @@ def fused_qk_norm_kv_store(
         D=head_dim,
         HAS_ROPE=rope is not None,
         HAS_MAP=swa_mapping is not None,
+        HAS_COPIES=copies is not None,
         BLOCK_T=block_tokens,
         # one wave per program as fused_qk_norm; the tokens of a block are unrolled for the loads to overlap
         num_warps=1,
     )
-    return qo, ko, partials
+    return qo, ko, partials, copies
