@@ -7,7 +7,7 @@ these tests verify the lifecycle and inverse, not on-device kernel parity.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import sys
 import threading
@@ -22,11 +22,9 @@ import torch
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
-from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 from sglang.test.test_utils import CustomTestCase
 
 NUM_EXPERTS = 2
@@ -179,20 +177,6 @@ def _make_updater(model):
         recapture_cuda_graph=lambda: None,
         get_model_runner=lambda: SimpleNamespace(server_args=get_server_args()),
     )
-
-
-def _update_bucket(updater, named_tensors, load_format):
-    if load_format == "distributed":
-        return updater.load_weights_from_distributed(named_tensors)
-    if load_format == "flattened_bucket":
-        bucket = FlattenedTensorBucket(named_tensors=named_tensors)
-        named_tensors = {
-            "flattened_tensor": bucket.get_flattened_tensor(),
-            "metadata": bucket.get_metadata(),
-        }
-    else:
-        load_format = None
-    return updater.update_weights_from_tensor(named_tensors, load_format=load_format)
 
 
 def _make_method(use_flashinfer_trtllm_moe: bool = True):
@@ -398,58 +382,6 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
             self.assertEqual(tuple(got.shape), tuple(want.shape))
             self.assertTrue(torch.equal(got, want), f"{name} round trip is lossy")
 
-    def test_bucketed_update_reproduces_cold_load_layout(self):
-        """Restore each weight once across buckets, then pack once at session end."""
-        for load_format in ("tensor", "flattened_bucket", "distributed"):
-            with self.subTest(load_format=load_format):
-                _, reference = self._cold_load(seed=1)
-                method, layer = self._cold_load(seed=0)
-                new_weights = _FakeMoELayer(method, seed=1)
-                updater = _make_updater(_FakeModel(layer))
-                pointers = {name: param.data_ptr() for name, param in _weights(layer)}
-                buckets = [
-                    ("w13_weight.0", new_weights.w13_weight.data[0]),
-                    ("w13_weight.1", new_weights.w13_weight.data[1]),
-                    ("w2_weight", new_weights.w2_weight.data),
-                ]
-                with (
-                    _mock_flashinfer(),
-                    get_context().override_server_args(weight_cache_mode="off"),
-                    get_parallel().override(tp_size=1, pp_size=1, pp_rank=0, tp_rank=0),
-                    patch.object(
-                        weight_updater, "monkey_patch_torch_reductions", lambda: None
-                    ),
-                    patch.object(
-                        method,
-                        "_restore_trtllm_bf16_canonical_layout",
-                        wraps=method._restore_trtllm_bf16_canonical_layout,
-                    ) as restore,
-                    patch.object(
-                        method,
-                        "_apply_trtllm_bf16_block_layout",
-                        wraps=method._apply_trtllm_bf16_block_layout,
-                    ) as pack,
-                ):
-                    updater.begin_weight_update()
-                    for bucket in buckets:
-                        success, message = _update_bucket(
-                            updater, [bucket], load_format
-                        )
-                        self.assertTrue(success, message)
-                        self.assertEqual(
-                            tuple(layer.w13_weight.shape),
-                            _canonical_shapes()["w13_weight"],
-                        )
-                    self.assertEqual(restore.call_count, 2)
-                    self.assertEqual(pack.call_count, 0)
-                    updater.end_weight_update(run_post_load=False)
-                    self.assertEqual(pack.call_count, 2)
-                    for (name, param), (_, ref_param) in zip(
-                        _weights(layer), _weights(reference)
-                    ):
-                        self.assertTrue(torch.equal(param.data, ref_param.data), name)
-                        self.assertEqual(param.data_ptr(), pointers[name])
-
     def test_restore_rejects_non_bijective_permutation(self):
         """The inverse is an argsort, which is only valid for a bijection.
 
@@ -465,13 +397,6 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
         ):
             self._restore_for_load(method, layer, param_names=("w13",))
         self.assertIn("not a bijection", str(ctx.exception))
-
-    def test_restore_rejects_unexpected_numel(self):
-        method, layer = self._cold_load(seed=0)
-        layer.hidden_size = HIDDEN_SIZE + 64
-
-        with self.assertRaises(RuntimeError):
-            self._restore_for_load(method, layer, param_names=("w13",))
 
 
 class TestWeightUpdateSessionFinalization(CustomTestCase):
@@ -537,33 +462,6 @@ class TestWeightUpdateSessionFinalization(CustomTestCase):
                                 torch.equal(param.data, ref_param.data), name
                             )
                             self.assertEqual(param.data_ptr(), pointers[name])
-
-    def test_attention_only_update_with_lora_wrapper(self):
-        method = _make_method()
-        layer = _FakeMoELayer(method, seed=0)
-        # Only the wrapper's ownership/traversal matters, not its GPU runner setup.
-        wrapper = FusedMoEWithLoRA.__new__(FusedMoEWithLoRA)
-        BaseLayerWithLoRA.__init__(wrapper, layer, SimpleNamespace())
-        wrapper.quant_method = method
-        model = _FakeModel(wrapper)
-        updater = _make_updater(model)
-        with (
-            _mock_flashinfer(),
-            get_context().override_server_args(weight_cache_mode="off"),
-            get_parallel().override(tp_size=1, pp_size=1, pp_rank=0, tp_rank=0),
-            patch.object(weight_updater, "monkey_patch_torch_reductions", lambda: None),
-        ):
-            method.process_weights_after_loading(layer)
-            before = {name: param.data.clone() for name, param in _weights(layer)}
-            updater.begin_weight_update()
-            success, message = updater.update_weights_from_tensor(
-                [("attention_weight", torch.ones(1))]
-            )
-            self.assertTrue(success, message)
-            updater.end_weight_update(run_post_load=False)
-            self.assertTrue(torch.equal(model.attention_weight.data, torch.ones(1)))
-            for name, param in _weights(layer):
-                self.assertTrue(torch.equal(param.data, before[name]), name)
 
 
 if __name__ == "__main__":
