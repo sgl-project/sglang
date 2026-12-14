@@ -18,7 +18,8 @@ pub(crate) use self::relay::KvEventRelay;
 use super::service::ResponseStream;
 
 pub(crate) struct KvEventsService {
-    /// `None` when this listener's scheduler publishes no KV events over ZMQ.
+    /// `None` when this listener's scheduler publishes no KV events over ZMQ,
+    /// or its relay socket could not be set up.
     relay: Option<KvEventRelay>,
     /// Turns true to end every stream, which a graceful shutdown would
     /// otherwise wait for.

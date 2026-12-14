@@ -270,7 +270,11 @@ async fn a_batch_decoded_off_the_runtime_keeps_its_place() {
         block_size: 4096,
     };
     let large: Bytes = rmp_serde::to_vec_named(&(0.5, [event], 0)).unwrap().into();
-    assert!(large.len() >= 16 * 1024, "{}", large.len());
+    assert!(
+        large.len() >= super::relay::INLINE_DECODE_BYTES,
+        "{}",
+        large.len()
+    );
 
     publisher.publish(1, empty_batch()).await;
     publisher.publish(2, large).await;

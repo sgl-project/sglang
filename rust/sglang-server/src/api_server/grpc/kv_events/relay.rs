@@ -20,7 +20,7 @@ pub(super) const LIVE_CAPACITY: usize = 128;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Smaller payloads decode inline: below about 1k tokens, the hop to the
 /// blocking pool costs more than the decode. Measured; re-tune with the decoder.
-const INLINE_DECODE_BYTES: usize = 16 * 1024;
+pub(super) const INLINE_DECODE_BYTES: usize = 16 * 1024;
 /// Least time between two warnings about dropped batches. Arbitrary.
 const DROP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -67,10 +67,21 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
     };
     let mut dropped = DroppedBatches::default();
     loop {
-        let (sequence_number, payload) = match next_published(&mut socket).await {
+        let published = match dropped.next_report() {
+            // `recv` reads a stream, so dropping it at the deadline loses nothing.
+            Some(deadline) => tokio::select! {
+                published = next_published(&mut socket) => published,
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    dropped.report_if_due();
+                    continue;
+                }
+            },
+            None => next_published(&mut socket).await,
+        };
+        let (sequence_number, payload) = match published {
             Ok(published) => published,
             Err(PublisherError::Malformed) => {
-                dropped.warn(None, "malformed frame");
+                dropped.record(None, "malformed frame".into());
                 continue;
             }
             Err(error) => {
@@ -86,7 +97,7 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
         match decode(sequence_number, payload).await {
             // No receiver is not an error: readers come and go.
             Ok(batch) => drop(live.send(Arc::new(batch))),
-            Err(error) => dropped.warn(Some(sequence_number), &error),
+            Err(error) => dropped.record(Some(sequence_number), error),
         }
     }
 }
@@ -107,27 +118,40 @@ async fn decode(sequence_number: u64, payload: Bytes) -> Result<pb::KvEventBatch
 /// count since the last warning, so a stream of bad batches cannot flood the log.
 #[derive(Default)]
 struct DroppedBatches {
-    since_warning: u64,
+    /// Dropped since the last warning, and the latest of them.
+    unreported: u64,
+    latest: Option<(Option<u64>, String)>,
     last_warning: Option<Instant>,
 }
 
 impl DroppedBatches {
-    fn warn(&mut self, sequence_number: Option<u64>, error: &str) {
-        self.since_warning += 1;
+    fn record(&mut self, sequence_number: Option<u64>, error: String) {
+        self.unreported += 1;
+        self.latest = Some((sequence_number, error));
+        self.report_if_due();
+    }
+
+    /// When the unreported drops are due, if there are any.
+    fn next_report(&self) -> Option<Instant> {
+        let last_warning = self.last_warning?;
+        (self.unreported > 0).then(|| last_warning + DROP_WARN_INTERVAL)
+    }
+
+    fn report_if_due(&mut self) {
         let now = Instant::now();
-        if self
-            .last_warning
-            .is_some_and(|last| now.duration_since(last) < DROP_WARN_INTERVAL)
-        {
+        if self.next_report().is_some_and(|due| now < due) {
             return;
         }
+        let Some((sequence_number, error)) = self.latest.take() else {
+            return;
+        };
         tracing::warn!(
             sequence_number,
             error,
-            dropped = self.since_warning,
+            dropped = self.unreported,
             "dropping KV event batches the relay cannot read"
         );
-        self.since_warning = 0;
+        self.unreported = 0;
         self.last_warning = Some(now);
     }
 }
