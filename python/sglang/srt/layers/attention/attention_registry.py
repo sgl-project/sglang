@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
-
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -325,6 +324,13 @@ def create_unlimited_ocr_v2_backend(runner):
     )
 
     return UnlimitedOCRV2AttnBackend(runner)
+
+
+@register_attention_backend("manifold")
+def create_manifold_backend(runner):
+    from sglang.srt.layers.attention.manifold_backend import ManifoldAttnBackend
+
+    return ManifoldAttnBackend(runner)
 
 
 @register_attention_backend("torch_native")

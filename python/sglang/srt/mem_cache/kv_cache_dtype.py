@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -158,6 +157,12 @@ def configure_kv_cache_dtype(
                 "torch.float4_e2m1fn_x2 support. Please use PyTorch 2.8.0+ "
                 "with CUDA 12.8+."
             )
+    elif server_args_kv_cache_dtype in (
+        "manifold_2b2b",
+        "manifold_4b4b",
+        "manifold_5b5b_fp16",
+    ):
+        kv_cache_dtype = torch.uint8
     elif (
         storage_dtype := registered_kv_cache_storage_dtype(server_args_kv_cache_dtype)
     ) is not None:

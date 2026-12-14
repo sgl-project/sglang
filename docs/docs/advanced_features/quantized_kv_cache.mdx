@@ -62,6 +62,16 @@ with `--dcp-size` above 1 (the DCP read of the packed record is wired for
 `fp8_e4m3` on arch35 only), with `--enable-dsa-cache-layer-split` and, like
 `fp8_e4m3` on arch35, with sparse KV offload, which has no packed-record path.
 
+### ManifoldKV Format (2–5 Bit Training-Free)
+
+ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA and Intel XPU (`head_dim` in `{64, 128, 256}`, MHA/GQA models). Each 64-token sub-block stores Haar-rotated Lloyd-Max codes, FP16 rotated DC means, and a 0-byte per-token sign-bit DC gate packed into bit 15 of the FP16 scale, paired with 0-byte fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, exact BF16 sinks (`0..3`), and a 64-token exact BF16 recent-token tail ring:
+
+- **`manifold_4b4b`**: ~3.66× KV compression (`140 B/head` at `D=128`), lossless quality
+- **`manifold_2b2b`**: ~6.74× KV compression (`76 B/head` at `D=128`), maximum concurrency
+- **`manifold_5b5b_fp16`**: ~2.98× KV compression (`172 B/head` at `D=128`), near-exact quality
+
+Passing `--kv-cache-dtype manifold_*` automatically selects `--attention-backend manifold` and `--page-size 64`. For mixed-mixer hybrid architectures (e.g., Mamba/GDN + Attention), Value scaling defaults to `SGLANG_MANIFOLD_VALUE_SCALE=auto` (automatically selecting finite-D projection scaling on hybrids and OLS on dense Transformers; overridable via `ols` or `proj_exact`).
+
 ### Platform-registered formats
 
 A hardware platform plugin can register further `--kv-cache-dtype` values for KV cache formats that only its own KV pool implements (see the [SGLang Plugin System](/docs/hardware-platforms/plugin#platform-registered-kv-cache-dtypes)). The platform defines each format's layout and attention kernels. Every in-tree platform rejects these values at startup, and PD disaggregation, hierarchical KV cache, LMCache and `--prefill-only-disable-kv-cache` are not supported with them.
@@ -96,7 +106,12 @@ python3 -m sglang.launch_server \
 # Enable INT8 KV cache for a DSA model on an Ascend A2 NPU
 python3 -m sglang.launch_server \
     --model-path zai-org/GLM-5.2 \
-    --kv-cache-dtype int8 \
+    --kv-cache-dtype int8
+
+# Enable ManifoldKV 4-bit (lossless) or 2-bit (max capacity) KV cache
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3-4B-Instruct-2507 \
+    --kv-cache-dtype manifold_4b4b
 ```
 
 ### SM100 native NVFP4 recipes
