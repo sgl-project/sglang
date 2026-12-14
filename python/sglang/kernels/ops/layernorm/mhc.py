@@ -222,7 +222,15 @@ pass_configs = {
 
 
 def _use_deep_gemm_hc_prenorm() -> bool:
-    if is_hip() or not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get():
+    # SAIL dense/MoE support does not imply TF32 MHC split-k support; keep the
+    # existing fallback path. On the server path platform_hook pins
+    # SGLANG_OPT_DEEPGEMM_HC_PRENORM off, but kernels can be called without that
+    # hook (unit tests do), so the platform check here is the load-bearing one.
+    if (
+        get_platform().is_sail
+        or is_hip()
+        or not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+    ):
         return False
 
     from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
@@ -2439,7 +2447,7 @@ def _hc_mix_reduce_sinkhorn_kernel(
     NUM_SLICES: tl.constexpr,
     ITERS: tl.constexpr,
     EPS: tl.constexpr,
-    part_mix_residual_ptr=None,
+    part_mix_residual_ptr,
 ):
     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
     row = tl.program_id(0)
@@ -2576,6 +2584,7 @@ def hc_mix_stats_sinkhorn(
         NUM_SLICES=num_slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb
@@ -2725,6 +2734,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         NUM_SLICES=slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
+        part_mix_residual_ptr=None,
         num_warps=1,
     )
     return pre, post, comb

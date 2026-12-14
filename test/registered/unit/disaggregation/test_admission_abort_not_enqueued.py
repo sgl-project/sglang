@@ -46,7 +46,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 ERROR_MSG = (
     "Input length (1500 tokens) exceeds the maximum allowed length (1018 tokens)."
@@ -92,6 +92,7 @@ def _make_scheduler():
 def _prefill_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
         create_sender=MagicMock(),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
@@ -103,6 +104,7 @@ def _prefill_queue(sched):
 def _decode_queue(sched):
     q = SimpleNamespace(
         scheduler=sched,
+        request_retirer=sched.request_retirer,
         token_to_kv_pool_allocator=MagicMock(),
         retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
@@ -167,9 +169,10 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
     def test_reentering_prefill_request_is_not_retired(self):
         """A preempted prefill requeue must reach its queue, which owns release.
 
-        Preemption runs `release_req`, so KV is gone by then; what survives is
-        the metadata buffer (`finalize_bootstrap` allocated it before the
-        request ever entered the running batch) and the host retraction backup.
+        Preemption runs `RequestRetirer.retract`, so KV is gone by then; what
+        survives is the metadata buffer (`finalize_bootstrap` allocated it
+        before the request ever entered the running batch) and the host
+        retraction backup.
         """
         for marker in ("metadata_buffer_index", "retraction_backup"):
             with self.subTest(marker=marker):
@@ -177,7 +180,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
                 req.to_finish = FINISH_ABORT(
                     "Aborted by AbortReq.", HTTPStatus.SERVICE_UNAVAILABLE
                 )
-                # release_req already freed the KV row.
+                # The retract already freed the KV row.
                 self.assertFalse(req.kv.holds_kv)
                 if marker == "metadata_buffer_index":
                     req.metadata_buffer_index = 7
@@ -196,11 +199,11 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         """The decode door cannot sniff this one, so it must trust its flags.
 
         By the time `retract_decode` requeues, the request carries none of the
-        markers `is_unadmitted_reject` reads: `release_req` nulled
+        markers `is_unadmitted_reject` reads: `RequestRetirer.retract` nulled
         `kv.req_pool_idx`, `reset_for_retract` nulled `kv.mamba_pool_idx`, the
         decode metadata buffer lives on `DecodeRequest` rather than `Req`, and
         `add()` itself clears `retraction_mb_id`. Retiring it here would strand
-        the host pages `release_req` allocated, which only `restore_kv_cache`
+        the host pages the retract allocated, which only `restore_kv_cache`
         or `discard_kv_cache_backup` free.
 
         `backup=None` is the short-sequence case: `backup_kv_cache()` returns
@@ -264,10 +267,10 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
     def test_preempted_reentry_is_not_retired(self):
         """Preemption requeues through a bare `_add_request_to_queue`.
 
-        The door sees no flag at all, and `release_req` -> `reset_for_retract`
-        is the only thing that marks the request. The resource markers miss
-        this shape on their own: the KV row is already freed and
-        `retraction_backup` is never taken for `seqlen <= 1`.
+        The door sees no flag at all, and `RequestRetirer.retract` ->
+        `reset_for_retract` is the only thing that marks the request. The
+        resource markers miss this shape on their own: the KV row is already
+        freed and `retraction_backup` is never taken for `seqlen <= 1`.
         """
         for door in ("prefill", "decode"):
             with self.subTest(door=door):
