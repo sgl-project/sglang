@@ -19,6 +19,7 @@ from sglang.srt.models.deepseek_v4 import (
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
+from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -124,6 +125,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 "model.decoder",
             ),
             (Eagle3DeepseekV2ForCausalLM, "layers.0", "model.midlayer"),
+            (LingV3ForCausalLMDSparkMLA, "layers.0", "layers.0"),
         ):
             with self.subTest(loader=loader.__name__):
                 fused = torch.empty(2, 2)
@@ -132,12 +134,16 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                         n_routed_experts=0,
                         num_nextn_predict_layers=1,
                         num_hidden_layers=2,
+                        num_experts=0,
+                        q_lora_rank=1,
                     ),
                     fuse_qkv_a_proj=True,
                     model=SimpleNamespace(decoder=SimpleNamespace()),
                     num_fused_shared_experts=0,
                     quant_config=None,
+                    is_bundled=False,
                     post_load_weights=lambda: None,
+                    _post_load_weights=lambda: None,
                     named_parameters=lambda: [
                         (f"{prefix}.self_attn.fused_qkv_a_proj_with_mqa.weight", fused)
                     ],

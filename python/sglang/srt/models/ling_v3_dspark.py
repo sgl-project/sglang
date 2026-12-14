@@ -26,6 +26,9 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe_v3 import BailingMoELinearDecoderLayer
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    clone_if_runai_streamed_tensor,
+)
 from sglang.srt.models.dspark import (
     build_confidence_head,
     build_markov_head,
@@ -299,7 +302,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
             if getattr(self.config, "q_lora_rank", None) is not None and (
                 ".q_a_proj." in name or ".kv_a_proj_with_mqa." in name
             ):
-                pending_a[name] = value
+                pending_a[name] = clone_if_runai_streamed_tensor(value)
                 q_name = name.replace("kv_a_proj_with_mqa", "q_a_proj")
                 kv_name = name.replace("q_a_proj", "kv_a_proj_with_mqa")
                 if q_name not in pending_a or kv_name not in pending_a:
