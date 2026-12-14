@@ -151,6 +151,7 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
     # Never cache module handles across unloads or rank-local transactions.
     owners = {}
     for entry in entries:
+        pdl_targets = {}
         for node in driver.nodes(entry.template):
             kind = driver.node_kind(node)
             # Events and host callbacks have no CUfunction (CUDA forbids making
@@ -166,10 +167,23 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
             if owners[func] in modules:
                 if func not in by_func or by_func[func].old.name != k.name:
                     raise GraphUpdateRefused(f"incomplete source coverage: {k.name}")
-            if func in shapes and activation_site(k) not in shapes[func]:
-                raise GraphUpdateRefused(
-                    "unverified captured activation shape or launch"
-                )
+            if func in shapes:
+                if activation_site(k) not in shapes[func]:
+                    raise GraphUpdateRefused(
+                        "unverified captured activation shape or launch"
+                    )
+                if by_func[func].pdl_safe:
+                    pdl_targets[int(node)] = by_func[func].verified_pdl
+        if pdl_targets:
+            for _, dst, data in driver.edges(entry.template):
+                if int(dst) not in pdl_targets or not driver.is_programmatic(data):
+                    continue
+                try:
+                    signature = driver.pdl_signature(data)
+                except ValueError as exc:
+                    raise GraphUpdateRefused(str(exc)) from exc
+                if signature != pdl_targets[int(dst)]:
+                    raise GraphUpdateRefused("unverified activation PDL dependency")
 
 
 def _check_private_coverage(

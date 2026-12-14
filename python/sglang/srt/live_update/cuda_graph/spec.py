@@ -234,6 +234,8 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     verified_launches: Optional[tuple[Launch, ...]] = None
     # Activation RPC: a grid alone does not distinguish rows in the same CTA.
     verified_activations: Optional[tuple[tuple[int, int, Launch], ...]] = None
+    # Dependency type and both CUDA ports witnessed by the dense activation canary.
+    verified_pdl: Optional[tuple[int, int, int]] = None
     # Rank-local old CUmodules for an adapter switching entire builds, not just one op.
     source_modules: tuple[int, ...] = ()
 

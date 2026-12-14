@@ -38,6 +38,24 @@ explicit probe shapes. It reads `ActivationParams` from the old launch, not just
 the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
 specialization or an unsupported activation layout requires recapture.
 
+### Programmatic dependent launch (PDL)
+
+In the activation RPC, `pdl_safe=True` **requests** that the updater retain
+programmatic input dependencies. It does not override verification. For the
+reviewed dense SiLU and GELU launchers and the separate SiLU demo build, the
+updater captures a producer followed by the replacement at each distinct
+captured shape. It compares replay with a synchronized reference and checks the
+consumer's function, launch configuration, dependency type and CUDA ports.
+
+If any shape lacks this evidence, or the canary is disabled, the updater
+converts incoming PDL edges to full dependencies and reinstantiates affected
+graphs. A replay mismatch requires recapture. The updater checks live edge
+signatures again before editing a graph. This check cannot prove that arbitrary
+device code waits before reading its inputs: the reviewed kernels use the same
+compile-time flag for the launch attribute and `PDLWaitPrimary`. Direct
+`KernelSwap` and `OpSwap` users must still establish that contract themselves
+or leave `pdl_safe` off.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected

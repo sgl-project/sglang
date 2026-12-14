@@ -66,6 +66,61 @@ def activation_site(k: driver.KernelNode) -> tuple[int, int, Launch]:
         raise GraphUpdateRefused(str(exc)) from exc
 
 
+def activation_pdl_canary(
+    x: torch.Tensor,
+    consumer: Callable[[], torch.Tensor],
+    target: KernelRef,
+    launch: Launch,
+) -> Optional[tuple[int, int, int]]:
+    """Check a trusted dense consumer behind a real producer, using scratch storage only.
+
+    An edge proves launcher opt-in, not the placement of griddepcontrol.wait. Only
+    use this for reviewed kernels that tie their device wait to the launcher flag.
+    """
+    from sglang.kernels.ops.activation.activation import silu_and_mul
+
+    rows, cols = x.shape
+    src = x.new_empty((rows, 2 * cols)).normal_()
+    silu_and_mul(src, x)
+    torch.cuda.synchronize()
+    expected = consumer().clone()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with get_registry().suspended(), torch.cuda.graph(g):
+        silu_and_mul(src, x)
+        out = consumer()
+    raw = driver.as_graph(g.raw_cuda_graph())
+    edges = driver.edges(raw)
+    if len(edges) != 1 or driver.node_count(raw) != 2:
+        return None
+    producer, dependent, data = edges[0]
+    if not driver.is_kernel_node(producer) or not driver.is_kernel_node(dependent):
+        return None
+    node = driver.kernel_node_at(dependent)
+    if node.func != target.func or activation_site(node) != (rows, cols, launch):
+        return None
+    try:
+        # The observed edge must connect the actual scratch write to the
+        # consumer's input, not just order two unrelated launches.
+        for k, a, b in ((driver.kernel_node_at(producer), src, x), (node, x, out)):
+            slots = {a.data_ptr(): 0, b.data_ptr(): 1}
+            if driver.OwnedArgs(k).bindings(slots) != ((0, 0, 0), (0, 8, 1)):
+                return None
+        signature = driver.pdl_signature(data)
+    except ValueError:
+        return None
+    # A missed input dependency or an unwritten output must not pass on eager leftovers.
+    x.fill_(float("nan"))
+    out.fill_(float("nan"))
+    g.instantiate()
+    g.replay()
+    if not _same_bytes(out, expected):
+        raise GraphUpdateRefused(
+            f"dependent activation replay mismatch at {rows}x{cols}"
+        )
+    return signature
+
+
 def canary(
     old: Sequence[Callable[[], torch.Tensor]],
     new: Sequence[Callable[[], torch.Tensor]],

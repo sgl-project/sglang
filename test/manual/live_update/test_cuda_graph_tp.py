@@ -114,7 +114,9 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
         self.assertTrue(r["applied"], r["plan"]["reasons"])
         try:
             self.assertEqual(r["plan"]["action"], "patch", r["plan"]["reasons"])
-            verified = r["plan"]["swaps"][0]["verified_activations"]
+            swap = r["plan"]["swaps"][0]
+            self.assertEqual(swap["pdl_safe"], swap["verified_pdl"] is not None)
+            verified = swap["verified_activations"]
             self.assertTrue(
                 any([rows, cols] not in self.shapes for rows, cols, _ in verified)
             )

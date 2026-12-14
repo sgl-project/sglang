@@ -3,7 +3,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
@@ -71,6 +71,94 @@ class TestGraphSafety(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "activation shape"):
             self.step.rebuild()
         self.assertTrue(self.step.decide(plan=PLAN, swaps=[swap]).release_graphs)
+
+    def test_pdl_needs_evidence_at_every_shape_and_matching_live_ports(self):
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+
+        if not is_arch_support_pdl():
+            self.skipTest("requires programmatic dependent launch")
+        x = torch.randn(7, 256, dtype=torch.bfloat16, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            y = silu_and_mul(silu_and_mul(x))
+        self.addCleanup(g.reset)
+        entry = next(e for e in get_registry().entries() if e.graph() is g)
+
+        def edges():
+            return [
+                driver.pdl_signature(d)
+                for _, _, d in driver.edges(entry.template)
+                if driver.is_programmatic(d)
+            ]
+
+        swap = rpc._verify_activations(self.step, self.swap, PARAMS)
+        self.assertTrue(swap.pdl_safe)
+        self.assertEqual(edges(), [swap.verified_pdl])
+        plan = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(plan.action, GraphAction.PATCH, plan.reasons)
+        self.step.rebuild()
+        try:
+            self.assertEqual(edges(), [swap.verified_pdl])
+            g.replay()
+            self.assertTrue(torch.equal(y, gelu_tanh_and_mul(gelu_tanh_and_mul(x))))
+        finally:
+            self.step.undo()
+        kind, src_port, dst_port = swap.verified_pdl
+        stale = msgspec.structs.replace(
+            swap, verified_pdl=(kind, src_port, dst_port + 1)
+        )
+        with self.assertRaisesRegex(GraphUpdateRefused, "PDL dependency"):
+            self.step.updater.apply(msgspec.structs.replace(plan, swaps=(stale,)))
+        self.assertTrue(self.step.decide(plan=PLAN, swaps=[stale]).release_graphs)
+
+        # A later missing witness invalidates the earlier successful one.
+        with patch.object(
+            rpc, "activation_pdl_canary", side_effect=[swap.verified_pdl, None]
+        ):
+            fallback = rpc._verify_activations(self.step, self.swap, PARAMS)
+        self.assertFalse(fallback.pdl_safe)
+        self.assertIsNone(fallback.verified_pdl)
+        plan = self.step.decide(plan=PLAN, swaps=[fallback])
+        self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+        self.step.rebuild()
+        try:
+            self.assertEqual(edges(), [])
+            g.replay()
+            self.assertTrue(torch.equal(y, gelu_tanh_and_mul(gelu_tanh_and_mul(x))))
+        finally:
+            self.step.undo()
+        self.assertEqual(edges(), [swap.verified_pdl])
+        g.replay()
+        self.assertTrue(torch.equal(y, silu_and_mul(silu_and_mul(x))))
+
+    def test_missing_dependent_replay_requires_recapture(self):
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+
+        if not is_arch_support_pdl():
+            self.skipTest("requires programmatic dependent launch")
+        g, x, y = self.capture(3)
+        # Leave the poisoned scratch output untouched. The ordinary ABI canary
+        # launches through the driver and should still pass.
+        with patch.object(torch.cuda.CUDAGraph, "replay", return_value=None):
+            result = rpc._swap(self.step, dict(PARAMS, pdl_safe=True))
+        self.assertFalse(result["applied"])
+        self.assertEqual(result["plan"]["action"], "recapture")
+        self.assertIn(
+            "dependent activation replay mismatch", result["plan"]["reasons"][0]
+        )
+        g.replay()
+        self.assertTrue(torch.equal(y, silu_and_mul(x).neg()))
+
+    def test_disabling_canary_cannot_authorize_pdl(self):
+        g, x, y = self.capture(3)
+        result = rpc._swap(self.step, dict(PARAMS, canary=False, pdl_safe=True))
+        self.assertTrue(result["applied"], result["plan"]["reasons"])
+        try:
+            self.assertFalse(result["plan"]["swaps"][0]["pdl_safe"])
+            g.replay()
+            self.assertTrue(torch.equal(y, gelu_tanh_and_mul(x).neg()))
+        finally:
+            rpc._undo(self.step, {})
 
     def test_event_node_does_not_hide_an_activation(self):
         event = torch.cuda.Event(external=True)

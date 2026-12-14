@@ -34,6 +34,7 @@ import torch
 
 from sglang.srt.live_update.cuda_graph import driver, registry
 from sglang.srt.live_update.cuda_graph.probe import (
+    activation_pdl_canary,
     activation_site,
     canary,
     probe,
@@ -55,6 +56,16 @@ from sglang.srt.live_update.recorder import Stage
 
 _STEP: Optional[GraphStep] = None
 _SITES: list = []  # one per receipt on the step: (module, attr, previous callable) or None
+# These launchers use the same kUsePDL for enable_pdl and PDLWaitPrimary
+# before the first dependent load. A successful replay alone is not proof.
+_PDL_ACTIVATIONS = frozenset(
+    {
+        "sglang.kernels.ops.activation.activation:silu_and_mul",
+        "sglang.kernels.ops.activation.activation:gelu_and_mul",
+        "sglang.kernels.ops.activation.activation:gelu_tanh_and_mul",
+        "newso_silu:silu_and_mul",
+    }
+)
 
 
 def _resolve(symbol: str):
@@ -77,17 +88,22 @@ def _calls(symbol: str, p: dict) -> list[Callable[[], object]]:
     return calls
 
 
-def _paired_calls(old: str, new: str, p: dict, shapes) -> tuple[list, list]:
-    """Calls of two (input, out) ops on the same inputs, each returning its own output."""
-    old_fn, new_fn = (getattr(*_resolve(s)) for s in (old, new))
+def _activation_calls(p: dict, rows: int, cols: int):
+    """Use the same scratch input for the old, new and dependent launches."""
+    old_fn, new_fn = (getattr(*_resolve(p[k])) for k in ("old", "new"))
     dtype = getattr(torch, p.get("dtype", "bfloat16"))
-    olds, news = [], []
-    for rows, cols in shapes:
-        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
-        a, b = (torch.empty(rows, cols // 2, device="cuda", dtype=dtype) for _ in "ab")
-        olds.append(lambda x=x, a=a: (old_fn(x, a), a)[1])
-        news.append(lambda x=x, b=b: (new_fn(x, b), b)[1])
-    return olds, news
+    x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+    a, b = (x.new_empty((rows, cols // 2)) for _ in range(2))
+
+    def old():
+        old_fn(x, a)
+        return a
+
+    def new():
+        new_fn(x, b)
+        return b
+
+    return x, old, new
 
 
 def _rank() -> int:
@@ -189,14 +205,16 @@ def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwa
         for k in driver.kernel_nodes(entry.template)
         if k.func == swap.old.func
     }
-    shapes = {tuple(shape) for shape in p.get("shapes", [[8, 6144]])}
-    shapes.update((r, c) for r, c, _ in sites)
+    captured = {(r, c) for r, c, _ in sites}
+    shapes = captured.union(tuple(shape) for shape in p.get("shapes", [[8, 6144]]))
     widths = {c for _, c in shapes}
     shapes.update((r, c) for r in p.get("canary_rows", ()) for c in widths)
     checked, bad = set(), []
+    keep_pdl = bool(captured) and swap.pdl_safe and p["new"] in _PDL_ACTIVATIONS
+    signature = None
     for r, c in sorted(shapes):
-        olds, news = _paired_calls(p["old"], p["new"], p, [(r, c)])
-        old, new = probe(olds[0]), probe(news[0])
+        x, old_call, new_call = _activation_calls(p, r, c)
+        old, new = probe(old_call), probe(new_call)
         if (
             len(old) != 1
             or len(new) != 1
@@ -207,7 +225,20 @@ def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwa
         src, dst = old[0][1], new[0][1]
         if swap.launch is None and src != dst:
             raise GraphUpdateRefused(f"activation launch changed at {r}x{c}")
-        bad.extend(canary(olds, news, launch=swap.launch, labels=[f"{r}x{c}"]))
+        bad.extend(
+            canary([old_call], [new_call], launch=swap.launch, labels=[f"{r}x{c}"])
+        )
+        if keep_pdl and (r, c) in captured:
+            resolved = swap.launch.resolve(src) if swap.launch else src
+            observed = (
+                activation_pdl_canary(x, new_call, swap.new, dst)
+                if resolved == dst and not bad
+                else None
+            )
+            keep_pdl = observed is not None and (
+                signature is None or signature == observed
+            )
+            signature = observed if keep_pdl else None
         checked.add((r, c, src))
     if not sites <= checked:
         raise GraphUpdateRefused("captured activation launch differs from probe")
@@ -215,6 +246,8 @@ def _verify_activations(step: GraphStep, swap: KernelSwap, p: dict) -> KernelSwa
         swap,
         mismatches=tuple(bad),
         canary_verified=True,
+        pdl_safe=keep_pdl,
+        verified_pdl=signature,
         source_modules=(driver.func_module(swap.old.func),),
         verified_activations=tuple(sorted(sites, key=lambda site: site[:2])),
     )
@@ -234,7 +267,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
             _calls(p["new"], p),
             launch=launch,
             infer_launch=infer,
-            pdl_safe=p.get("pdl_safe", False),
+            pdl_safe=p.get("pdl_safe") is True and p.get("canary", True) is True,
             covered_functions=covered,
         )
         if is_collective(swap.old.name) or is_collective(swap.new.name):
