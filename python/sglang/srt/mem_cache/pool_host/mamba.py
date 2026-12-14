@@ -31,7 +31,7 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 # XPU ops only when no CUDA/ROCm backend is present, matching the imports below.
 _use_xpu_mamba_ops = _is_xpu and not (_is_cuda or _is_hip)
-transfer_mamba_pieces = None
+transfer_mamba_tiles = None
 if _is_cuda or _is_hip:
     from sgl_kernel.kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -41,7 +41,7 @@ if _is_cuda or _is_hip:
     from sglang.kernels.ops.mamba.transfer_mamba import (
         transfer_kv_mamba_lf_pf,
         transfer_kv_mamba_pf_lf,
-        transfer_mamba_pieces,
+        transfer_mamba_tiles,
     )
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
@@ -233,10 +233,10 @@ class MambaPoolHost(HostKVCache):
         self.clear()
 
     def _init_page_unified(self, layout: Optional[MambaPageUnifiedLayout]) -> None:
-        """Resolve the layout and its piece table, rows sorted by layer so a
+        """Resolve the layout and its tile table, rows sorted by layer so a
         per-layer load is one slice."""
         if (
-            transfer_mamba_pieces is None
+            transfer_mamba_tiles is None
             or self.mtp_draft_buffer_infos
             or self.slot_state_device_tensors
         ):
@@ -267,23 +267,25 @@ class MambaPoolHost(HostKVCache):
             for s, stride in zip(sources, strides)
         ):
             raise ValueError("page_unified Mamba state slots must be 16-byte aligned.")
-        pieces = sorted(layout.pieces(), key=lambda piece: piece[1])
-        # 5th column is the cumulative 16 B vector start in this sorted order so
-        # a per-layer row slice is one contiguous range for the transfer kernel.
-        table = []
-        start = 0
-        for p, l, d, h, n in pieces:
-            table.append((p * num_layers + l, d, h, n, start))
-            start += n // 16
-        device = self._buffer_device
-        self.page_unified_layout = layout
-        self._piece_table = torch.tensor(table, dtype=torch.int64, device=device)
-        self._pieces_per_layer = len(pieces) // num_layers
+        # Each tile stays within one contiguous run. Host offsets are
+        # absolute within a slot, even when loading a single layer.
+        tile_bytes = 2048  # kTileLanes * kTileUnroll * sizeof(uint4)
         ptrs = [source.data_ptr() for source in sources]
-        self._piece_device_ptrs = torch.tensor(ptrs, dtype=torch.uint64, device=device)
-        self._piece_device_strides = torch.tensor(strides, device=device)
+        table = []
+        for part, layer, d, h, length in sorted(layout.pieces(), key=lambda p: p[1]):
+            source = part * num_layers + layer
+            for offset in range(0, length, tile_bytes):
+                vectors = min(tile_bytes, length - offset) // 16
+                table.append(
+                    (ptrs[source] + d + offset, strides[source], h + offset, vectors)
+                )
+        self.page_unified_layout = layout
+        self._tiles = torch.tensor(
+            table, dtype=torch.uint64, device=self._buffer_device
+        ).reshape(-1, 4)
+        self._layer_tiles = self._tiles.chunk(num_layers, dim=0) if num_layers else ()
 
-    def _transfer_pieces(
+    def _transfer_tiles(
         self, host_indices, device_indices, *, layer_id, to_host, io_backend
     ) -> None:
         if io_backend != "kernel":
@@ -292,15 +294,10 @@ class MambaPoolHost(HostKVCache):
             )
         if device_indices.numel() == 0:
             return
-        pieces = self._piece_table
-        if layer_id is not None:
-            step = self._pieces_per_layer
-            pieces = pieces[layer_id * step : (layer_id + 1) * step]
-        device = self._piece_table.device
-        transfer_mamba_pieces(
-            device_ptrs=self._piece_device_ptrs,
-            device_strides=self._piece_device_strides,
-            pieces=pieces,
+        tiles = self._tiles if layer_id is None else self._layer_tiles[layer_id]
+        device = tiles.device
+        transfer_mamba_tiles(
+            tiles=tiles,
             host=self.unified_buffer,
             host_indices=host_indices.to(device, torch.int64, non_blocking=True),
             device_indices=device_indices.to(device, torch.int64, non_blocking=True),
@@ -759,7 +756,7 @@ class MambaPoolHost(HostKVCache):
         is_draft: bool = False,
     ):
         if self.page_unified_layout is not None:
-            self._transfer_pieces(
+            self._transfer_tiles(
                 host_indices,
                 device_indices,
                 layer_id=layer_id,
@@ -809,7 +806,7 @@ class MambaPoolHost(HostKVCache):
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ):
         if self.page_unified_layout is not None:
-            self._transfer_pieces(
+            self._transfer_tiles(
                 host_indices,
                 device_indices,
                 layer_id=None,

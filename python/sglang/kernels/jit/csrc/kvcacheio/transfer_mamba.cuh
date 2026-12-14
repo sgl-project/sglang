@@ -86,73 +86,64 @@ __launch_bounds__(kBlockSize, 1) void transfer_mamba_backup_kernel(const __grid_
   }
 }
 
-// One row of the piece table (host builds starts in the sorted-by-layer order
-// so a per-layer row slice is a contiguous range of 16 B vectors):
-//   source, device byte offset, host byte offset, byte length, start vector.
-constexpr int kPieceFields = 5;
+// One logical group of 32 lanes owns at most 4 * 32 * 16 = 2048 B.
+// The host splits at every discontinuity and resolves the physical device
+// base, slot stride and host offset once at allocation time.
+constexpr int kTileThreads = 256;
+constexpr int kTileLanes = device::kCopyGroupThreads;
+// Six 256-thread CTAs saturate scattered transfers on SM90 without
+// reserving a full 1024-thread block on each participating SM.
+constexpr int64_t kTileBlockQuota = 6;
+constexpr int kTileFields = 4;
+constexpr int kTileUnroll = 4;
 
-struct MambaPieceParams {
-  const uint64_t* __restrict__ device_ptrs;
-  const int64_t* __restrict__ device_strides;
-  const int64_t* __restrict__ pieces;
+struct MambaTileParams {
+  const uint64_t* __restrict__ tiles;
   char* __restrict__ host_base;
   const int64_t* __restrict__ host_indices;
   const int64_t* __restrict__ device_indices;
   int64_t host_stride;
   int64_t num_items;
-  int64_t num_pieces;
+  int64_t num_tiles;
 };
 
-// Flat 16 B vector partition across the grid: every thread takes an equal share
-// of item * vecs_per_item, independent of piece boundaries. Piece sizes vary by
-// orders of magnitude (256 KiB temporal vs a few KiB conv); a warp-per-piece
-// schedule left the heavy pieces serialized inside one warp.
 template <bool kToHost>
 __global__
-__launch_bounds__(kBlockSize, 1) void transfer_mamba_pieces_kernel(const __grid_constant__ MambaPieceParams params) {
-  const int64_t* rows = params.pieces;
-  const int64_t base = rows[4];
-  const int64_t* last = rows + (params.num_pieces - 1) * kPieceFields;
-  const int64_t vecs_per_item = last[4] + last[3] / kBytesPerThreadPerStep - base;
-  const int64_t total = params.num_items * vecs_per_item;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+__launch_bounds__(kTileThreads, 1) void transfer_mamba_tiles_kernel(const __grid_constant__ MambaTileParams params) {
+  constexpr int kGroups = kTileThreads / kTileLanes;
+  constexpr int kVecs = kTileLanes * kTileUnroll;
+  const int lane = threadIdx.x % kTileLanes;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * kGroups;
+  int64_t tile = static_cast<int64_t>(blockIdx.x) * kGroups + threadIdx.x / kTileLanes;
 
-  int64_t item = -1;
-  int64_t piece_begin = 0;
-  int64_t piece_end = 0;
-  const char* src = nullptr;
-  char* dst = nullptr;
-
-  for (int64_t g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < total; g += stride) {
-    const int64_t new_item = g / vecs_per_item;
-    const int64_t vec = g - new_item * vecs_per_item;
-    if (new_item != item) {
-      item = new_item;
-      piece_end = 0;
-    }
-    if (vec < piece_begin || vec >= piece_end) {
-      // Last row whose start-base is still <= vec; rows are monotonic in start.
-      int64_t lo = 0;
-      int64_t hi = params.num_pieces;
-      while (lo + 1 < hi) {
-        const int64_t mid = (lo + hi) >> 1;
-        if (rows[mid * kPieceFields + 4] - base <= vec)
-          lo = mid;
-        else
-          hi = mid;
+  // Carry the remainder into the next item. No variable division, including
+  // when a small layer contains fewer tiles than the grid has groups.
+  for (int64_t item = 0; item < params.num_items; ++item, tile -= params.num_tiles) {
+    for (; tile < params.num_tiles; tile += step) {
+      const uint64_t* row = params.tiles + tile * kTileFields;
+      char* dev = reinterpret_cast<char*>(row[0]) + params.device_indices[item] * row[1];
+      char* host = params.host_base + params.host_indices[item] * params.host_stride + row[2];
+      const auto* src = reinterpret_cast<const uint4*>(kToHost ? dev : host);
+      auto* dst = reinterpret_cast<uint4*>(kToHost ? host : dev);
+      const int count = static_cast<int>(row[3]);
+      if (count == kVecs) {
+        // Issue independent loads before consuming any of the results.
+        uint4 v[kTileUnroll];
+#pragma unroll
+        for (int j = 0; j < kTileUnroll; ++j) {
+          v[j] = device::details::load_nc(src + lane + j * kTileLanes);
+        }
+#pragma unroll
+        for (int j = 0; j < kTileUnroll; ++j) {
+          device::details::store_nc(dst + lane + j * kTileLanes, v[j]);
+        }
+      } else {
+        // Conv runs and group tails need only 16-byte alignment.
+        for (int j = lane; j < count; j += kTileLanes) {
+          device::details::store_nc(dst + j, device::details::load_nc(src + j));
+        }
       }
-      const int64_t* piece = rows + lo * kPieceFields;
-      piece_begin = piece[4] - base;
-      piece_end = piece_begin + piece[3] / kBytesPerThreadPerStep;
-      char* device_ptr = reinterpret_cast<char*>(params.device_ptrs[piece[0]]) +
-                         params.device_indices[item] * params.device_strides[piece[0]] + piece[1];
-      char* host_ptr = params.host_base + params.host_indices[item] * params.host_stride + piece[2];
-      src = kToHost ? device_ptr : host_ptr;
-      dst = kToHost ? host_ptr : device_ptr;
     }
-    const int64_t off = (vec - piece_begin) * kBytesPerThreadPerStep;
-    device::details::store_nc(
-        reinterpret_cast<uint4*>(dst + off), device::details::load_nc(reinterpret_cast<const uint4*>(src + off)));
   }
 }
 
@@ -256,60 +247,44 @@ struct TransferMambaKernel {
     LaunchKernel(grid, kBlockSize, device)(transfer_mamba_backup_kernel, params);
   }
 
-  // page_unified: copy every piece of each (host slot, device slot) pair.
-  static void run_pieces(
-      const tvm::ffi::TensorView device_ptrs,
-      const tvm::ffi::TensorView device_strides,
-      const tvm::ffi::TensorView pieces,
+  static void run_tiles(
+      const tvm::ffi::TensorView tiles,
       const tvm::ffi::TensorView host_buffer,
       const tvm::ffi::TensorView host_indices,
       const tvm::ffi::TensorView device_indices,
       const int64_t host_stride,
       const int64_t to_host) {
     using namespace host;
-
     auto L = SymbolicSize{"num_indices"};
-    auto S = SymbolicSize{"num_sources"};
-    auto P = SymbolicSize{"num_pieces"};
+    auto T = SymbolicSize{"num_tiles"};
     auto device_ = SymbolicDevice{};
-
     TensorMatcher({L})  //
         .with_dtype<int64_t>()
         .with_device<kDLGPU>(device_)
         .verify(host_indices)
         .verify(device_indices);
-    TensorMatcher({S}).with_dtype<uint64_t>().with_device<kDLGPU>(device_).verify(device_ptrs);
-    TensorMatcher({S}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(device_strides);
-    TensorMatcher({P, kPieceFields})  //
-        .with_dtype<int64_t>()
+    TensorMatcher({T, kTileFields})  //
+        .with_dtype<uint64_t>()
         .with_device<kDLGPU>(device_)
-        .with_strides({kPieceFields, 1})
-        .verify(pieces);
-
-    CHECK_HOST(host_stride > 0 && host_stride % 16 == 0) << "transfer_mamba: host slots must be 16-byte aligned";
-    const auto num_items = L.unwrap();
-    const auto num_pieces = P.unwrap();
-    if (num_items == 0 || num_pieces == 0) return;
-
-    // Always fill the PCIe quota; idle threads exit on g >= total. Piece count
-    // no longer sizes the grid -- a single large piece still needs every lane.
-    const auto device = device_.unwrap();
-    const int grid_x = to_host ? kBlockQuotaBackup : kBlockQuotaLoad;
-
-    const auto params = MambaPieceParams{
-        .device_ptrs = static_cast<const uint64_t*>(device_ptrs.data_ptr()),
-        .device_strides = static_cast<const int64_t*>(device_strides.data_ptr()),
-        .pieces = static_cast<const int64_t*>(pieces.data_ptr()),
+        .with_strides({kTileFields, 1})
+        .verify(tiles);
+    CHECK_HOST(host_stride > 0 && host_stride % 16 == 0) << "transfer_mamba: invalid host stride";
+    const int64_t num_items = L.unwrap();
+    const int64_t num_tiles = T.unwrap();
+    if (num_items == 0 || num_tiles == 0) return;
+    constexpr int kGroups = kTileThreads / kTileLanes;
+    const int grid_x = static_cast<int>(std::min(kTileBlockQuota, (num_items * num_tiles + kGroups - 1) / kGroups));
+    const auto params = MambaTileParams{
+        .tiles = static_cast<const uint64_t*>(tiles.data_ptr()),
         .host_base = static_cast<char*>(runtime::get_device_accessible_ptr(host_buffer)),
         .host_indices = static_cast<const int64_t*>(host_indices.data_ptr()),
         .device_indices = static_cast<const int64_t*>(device_indices.data_ptr()),
         .host_stride = host_stride,
         .num_items = num_items,
-        .num_pieces = num_pieces,
+        .num_tiles = num_tiles,
     };
-
-    const auto kernel = to_host ? transfer_mamba_pieces_kernel<true> : transfer_mamba_pieces_kernel<false>;
-    LaunchKernel(dim3(grid_x), kBlockSize, device)(kernel, params);
+    const auto kernel = to_host ? transfer_mamba_tiles_kernel<true> : transfer_mamba_tiles_kernel<false>;
+    LaunchKernel(dim3(grid_x), kTileThreads, device_.unwrap())(kernel, params);
   }
 };
 

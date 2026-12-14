@@ -2,7 +2,7 @@
 
 Provides ``transfer_kv_mamba_pf_lf`` (load: page_first -> layer_first),
 ``transfer_kv_mamba_lf_pf`` (backup: layer_first -> page_first) and
-``transfer_mamba_pieces`` (page_unified, both directions, by piece table).
+``transfer_mamba_tiles`` (page_unified, both directions, by tile table).
 
 Uses the shared ``load_jit`` + ``cache_once`` infrastructure from
 ``sglang.kernels.jit.utils`` — the same mechanism used by ``hicache.py``
@@ -34,7 +34,7 @@ def _jit_transfer_mamba_module() -> Module:
         cuda_wrappers=[
             ("transfer_kv_mamba_pf_lf", "&TransferMambaKernel::run_pf_lf"),
             ("transfer_kv_mamba_lf_pf", "&TransferMambaKernel::run_lf_pf"),
-            ("transfer_mamba_pieces", "&TransferMambaKernel::run_pieces"),
+            ("transfer_mamba_tiles", "&TransferMambaKernel::run_tiles"),
         ],
     )
 
@@ -86,29 +86,21 @@ def transfer_kv_mamba_lf_pf(
 
 
 @debug_kernel_api
-def transfer_mamba_pieces(
-    device_ptrs: torch.Tensor,
-    device_strides: torch.Tensor,
-    pieces: torch.Tensor,
+def transfer_mamba_tiles(
+    tiles: torch.Tensor,
     host: torch.Tensor,
     host_indices: torch.Tensor,
     device_indices: torch.Tensor,
     to_host: bool,
 ):
-    """Copy ``pieces`` rows between device and host for every index pair.
+    """Copy precomputed tiles with rows (device base, stride, host offset, vectors).
 
-    Each row is ``(source, device_offset, host_offset, length, start)`` with
-    every offset/length 16-byte aligned. ``start`` is the cumulative 16 B
-    vector index of the row in the (layer-sorted) table, so a per-layer slice
-    is a contiguous vector range. Device address is
-    ``device_ptrs[source] + index * device_strides[source] + device_offset``;
-    host address is ``host[index] + host_offset``.
+    All addresses and strides are in bytes. One vector is 16 bytes, and each
+    tile contains 1 to 128 vectors. The table is built once by MambaPoolHost.
     """
     module = _jit_transfer_mamba_module()
-    module.transfer_mamba_pieces(
-        device_ptrs,
-        device_strides,
-        pieces,
+    module.transfer_mamba_tiles(
+        tiles,
         host,
         host_indices,
         device_indices,
