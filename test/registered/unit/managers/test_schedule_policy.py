@@ -36,6 +36,19 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
     )
 
 
+def _kv_room(room):
+    """A KV probe that admits the first `room` requests it is asked about."""
+    admitted = []
+
+    def probe(req):
+        if len(admitted) == room:
+            return False
+        admitted.append(req)
+        return True
+
+    return probe
+
+
 def _make_planner(policy, *, tree_cache=None, priority=False, low_first=False, **kw):
     return SchedulePlanner(
         policy=policy,
@@ -225,7 +238,7 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
             256,
             processed_tokens=0,
             join_slots=join_slots,
-            kv_admits=kv_admits or (lambda reqs: True),
+            kv_admits=kv_admits or (lambda req: True),
         )
 
     def test_long_waiter_is_passed_over_not_a_stop(self):
@@ -272,7 +285,7 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
                         planner,
                         waiting,
                         4096,
-                        kv_admits=lambda reqs: len(reqs) <= kv_room,
+                        kv_admits=_kv_room(kv_room),
                     ),
                     expected,
                 )
@@ -433,7 +446,7 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
             self.make_req("small_c", 9000, entered=now),
         ]
 
-        def limit(join_slots=8, kv_admits=lambda reqs: True):
+        def limit(join_slots=8, kv_admits=lambda req: True):
             return self.planner.continuing_chunk_limit(
                 chunk,
                 waiting,
@@ -450,7 +463,7 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
         self.assertTrue(self.planner.fits_shared_chunk(waiting[2], 5056, 64))
         # Nobody can join, or the KV refuses the first joiner: the pass stays whole.
         self.assertIsNone(limit(join_slots=0))
-        self.assertIsNone(limit(kv_admits=lambda reqs: False))
+        self.assertIsNone(limit(kv_admits=lambda req: False))
 
     def test_hard_aged_chunk_keeps_half_the_pass_without_a_floor(self):
         """Unset, the floor is one page; a hard-aged prompt then keeps half of
@@ -469,7 +482,7 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
                 64,
                 processed_tokens=0,
                 join_slots=8,
-                kv_admits=lambda reqs: True,
+                kv_admits=lambda req: True,
             )
 
         hard = self.make_req("hard", 300000, entered=now - 300)
@@ -516,7 +529,7 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
                 64,
                 processed_tokens=0,
                 join_slots=8,
-                kv_admits=lambda reqs: True,
+                kv_admits=lambda req: True,
             )
 
         longer = [self.make_req(rid, 4000, entered=now) for rid in "ab"]
@@ -548,7 +561,7 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
                 64,
                 processed_tokens=0,
                 join_slots=8,
-                kv_admits=lambda reqs: True,
+                kv_admits=lambda req: True,
             )
 
         self.assertIsNone(limit([self.make_req("low", 2000, entered=now, priority=0)]))

@@ -89,8 +89,8 @@ class _Adder(PrefillAdder):
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def admits_beside_committed_chunk(self, chunked_req, joiners):
-        return True
+    def committed_chunk_probe(self, chunked_req):
+        return lambda req: True
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self.can_run_list.append(req)
@@ -346,7 +346,7 @@ class TestHeldRowAdmission(CustomTestCase):
                 kwargs = s.schedule_planner.continuing_chunk_limit.call_args.kwargs
                 self.assertEqual(kwargs["join_slots"], expected)
                 # The KV check is the adder's, bound to the continuing chunk.
-                self.assertTrue(kwargs["kv_admits"]([]))
+                self.assertTrue(kwargs["kv_admits"](_Req(holds_row=False)))
 
     def test_parked_chunk_admits_no_waiting_request(self):
         running = [_Req(holds_row=True)]

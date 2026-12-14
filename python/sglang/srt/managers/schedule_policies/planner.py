@@ -618,7 +618,7 @@ class SchedulePlanner:
         page_size: int,
         *,
         join_slots: int,
-        kv_admits: Callable[[List[Req]], bool],
+        kv_admits: Callable[[Req], bool],
     ) -> Optional[int]:
         """Reserve room beside the continuing chunk for the waiting requests that
         rank ahead of it, and for the small class even when the chunk was
@@ -637,7 +637,7 @@ class SchedulePlanner:
             floor = budget // 2
         keep = max(page_size, ceil_div(floor, page_size) * page_size)
         reserved = 0
-        joiners: List[Req] = []
+        joined = 0
         for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
             work = prefill_work(self.tree_cache, req)
             # A small chunk keeps the class's shortest-first order, and no
@@ -655,12 +655,12 @@ class SchedulePlanner:
             # Admission passes over a request that does not fit, as here.
             if reserved + charge > budget - keep:
                 continue
-            if not kv_admits([*joiners, req]):
+            if not kv_admits(req):
                 # Admission ends at the first request the KV refuses, too.
                 break
             reserved += charge
-            joiners.append(req)
-            if len(joiners) == join_slots:
+            joined += 1
+            if joined == join_slots:
                 break
         if not reserved:
             return None
@@ -675,12 +675,12 @@ class SchedulePlanner:
         *,
         processed_tokens: int,
         join_slots: int,
-        kv_admits: Callable[[List[Req]], bool],
+        kv_admits: Callable[[Req], bool],
     ) -> Optional[int]:
         """Cap the continuing chunk to leave room for waiting requests, or None.
         `join_slots` is how many requests admission could still add beside it,
-        and `kv_admits(reqs)` whether those requests fit the KV once a capped
-        chunk commits its unfinished rest."""
+        and `kv_admits(req)` whether req fits the KV beside the requests it
+        admitted before, once a capped chunk commits its unfinished rest."""
         if self._chunk_sharer is not None:
             return self._chunk_sharer.chunk_limit(
                 chunked_req=chunked_req,

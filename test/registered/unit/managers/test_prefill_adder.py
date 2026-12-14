@@ -298,6 +298,33 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_incremental_probe_keeps_only_the_requests_it_admits(self):
+        """The probe that prices each joiner once judges every request as the
+        one-shot check judges it beside the requests admitted before; a refused
+        request takes no room, so a shorter one behind it still fits."""
+        self.create_shortest_prefill_adder()
+        self.mock_token_allocator.available_size.return_value = 5900
+        long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+        long_req.full_untruncated_fill_ids = list(range(6100))
+        long_req.prefix_len = 1024
+        reqs = []
+        for rid, length in (("s1", 256), ("big", 1024), ("s2", 256), ("s3", 256)):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=1)
+            req.origin_input_ids = list(range(length))
+            reqs.append(req)
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+        )
+        probe = adder.committed_chunk_probe(long_req)
+        admitted, verdicts = [], []
+        for req in reqs:
+            expected = adder.admits_beside_committed_chunk(long_req, [*admitted, req])
+            verdicts.append(probe(req))
+            self.assertEqual(verdicts[-1], expected)
+            if expected:
+                admitted.append(req)
+        self.assertEqual(verdicts, [True, False, True, False])
+
     def test_committed_chunk_probe_agrees_with_admission_beside_a_capped_chunk(self):
         """Chunk sharing asks, before it caps a chunk, whether a joiner still fits
         once the capped chunk holds its rest; the answer must match what admission
