@@ -2365,6 +2365,9 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
+    # Route mhc_pre to FlashInfer's SM103 kernel at the token counts where it is
+    # faster; needs a FlashInfer whose mhc_pre takes the output norm, else no effect.
+    SGLANG_OPT_USE_FLASHINFER_MHC_PRE_SM103 = EnvBool(True)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
