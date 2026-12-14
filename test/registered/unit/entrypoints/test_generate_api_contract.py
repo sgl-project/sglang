@@ -246,7 +246,7 @@ class TestGenerateStreamWrites(CustomTestCase):
     def test_incremental_abort_stream_sends_each_delta_once(self):
         """/generate writes the manager's chunks as they are, so under
         incremental streaming an abort must end the stream with only the
-        output not yet sent."""
+        output not yet sent: text and ids alike."""
         reset_context()
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
@@ -288,6 +288,10 @@ class TestGenerateStreamWrites(CustomTestCase):
             if event.startswith("data: {")
         ]
         self.assertEqual("".join(out["text"] for out in outs), "".join(deltas))
+        # The ids, like the text, concatenate to the output exactly once.
+        self.assertEqual(
+            [i for out in outs for i in out["output_ids"]], [100, 101, 102]
+        )
         self.assertEqual(outs[-1]["meta_info"]["finish_reason"]["type"], "abort")
 
 

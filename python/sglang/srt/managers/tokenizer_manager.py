@@ -484,6 +484,30 @@ def _slice_streaming_output_meta_info(
         meta_info[key] = meta_info[key][last_output_offset:]
 
 
+def _incremental_delta(
+    *,
+    state: ReqState,
+    meta_info: Dict[Any, Any],
+    delta_output_ids: List[int],
+    delta_text: Optional[str],
+) -> Dict[str, Any]:
+    """One incremental streaming chunk: ``delta_output_ids`` (and, on a text
+    stream, ``delta_text``), with meta_info's incremental lists sliced from
+    ``state.last_output_offset``; then moves that offset to the end of the
+    output. ``delta_text`` None means a token-id stream (BatchTokenIDOutput),
+    whose chunks have no text key."""
+    _slice_streaming_output_meta_info(
+        meta_info,
+        state.last_output_offset,
+        state.customized_info_accumulated.keys(),
+    )
+    state.last_output_offset = len(state.output_ids)
+    out = {"output_ids": delta_output_ids, "meta_info": meta_info}
+    if delta_text is not None:
+        out = {"text": delta_text, **out}
+    return out
+
+
 def _build_flat_top_logprobs_fields(
     side: str,
     top_logprobs_val: List[Optional[List[float]]],
@@ -3903,24 +3927,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 incremental = is_stream and self.incremental_streaming_output
                 delta_text = recv_obj.output_strs[i]
                 delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
                 state.append_text(delta_text)
                 state.output_ids.extend(delta_output_ids)
 
                 if is_stream:
                     if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
+                        # Every row is queued here with its text and ids, so
+                        # an abort has nothing left to send (_handle_abort_req).
+                        out_dict = _incremental_delta(
+                            state=state,
+                            meta_info=meta_info,
+                            delta_output_ids=delta_output_ids,
+                            delta_text=delta_text,
                         )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "text": delta_text,
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
                     elif state.finished:
                         out_dict = {
                             "text": state.get_text(),
@@ -3950,22 +3969,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 is_stream = getattr(state.obj, "stream", False)
                 incremental = is_stream and self.incremental_streaming_output
                 delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
                 state.output_ids.extend(delta_output_ids)
 
                 if is_stream:
                     if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
+                        out_dict = _incremental_delta(
+                            state=state,
+                            meta_info=meta_info,
+                            delta_output_ids=delta_output_ids,
+                            delta_text=None,
                         )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
                     elif state.finished:
                         out_dict = {
                             "output_ids": state.output_ids.copy(),
@@ -4858,8 +4871,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state,
                 state.obj.top_logprobs_num,
                 _requested_token_ids(state.obj),
-                state.obj.return_text_in_logprobs
-                and not get_serving().skip_tokenizer_init,
+                state.obj.return_text_in_logprobs and not self.skip_tokenizer_init,
                 finished=True,
             )
         if is_generate and state.obj.return_sampling_mask:
@@ -4867,8 +4879,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         output_ids = state.output_ids
         incremental = is_stream and self.incremental_streaming_output
-        # Incremental chunks carry deltas, and each one was queued as it
-        # arrived; an abort adds no output, so nothing is left to send.
+        # An incremental abort sends no text (below), so skip the join.
         text = "" if incremental else state.get_text()
         if drop_output:
             output_ids, text = [], ""
@@ -4899,17 +4910,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
         if incremental:
-            output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
-            _slice_streaming_output_meta_info(
-                meta_info,
-                state.last_output_offset,
-                state.customized_info_accumulated.keys(),
+            # _handle_batch_output queues each row's text and ids in one chunk
+            # and moves the offset past them, so nothing is left unsent here:
+            # the abort chunk brings no ids, no text and no logprobs.
+            if state.last_output_offset != len(output_ids):
+                logger.error(
+                    "Incremental stream rid=%s has %d unsent output ids at abort; "
+                    "they are not sent.",
+                    recv_obj.rid,
+                    len(output_ids) - state.last_output_offset,
+                )
+                # Skip the unsent rows, so the meta_info lists are empty too.
+                state.last_output_offset = len(output_ids)
+            out = _incremental_delta(
+                state=state,
+                meta_info=meta_info,
+                delta_output_ids=[],
+                delta_text=None if self.skip_tokenizer_init else "",
             )
-        out = {
-            "text": text,
-            "output_ids": output_ids,
-            "meta_info": meta_info,
-        }
+        else:
+            out = {
+                "text": text,
+                "output_ids": output_ids,
+                "meta_info": meta_info,
+            }
         if state.prompt_token_ids is not None:
             out["prompt_token_ids"] = state.prompt_token_ids
         del self.rid_to_state[recv_obj.rid]

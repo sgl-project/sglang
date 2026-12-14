@@ -621,6 +621,104 @@ class TestIncrementalStreamAbort(CustomTestCase):
         self.assertEqual(len(logprobs), 3)
         self.assertEqual(chunks[-1]["meta_info"]["finish_reason"]["status_code"], 503)
 
+    def _concat(self, chunks, key):
+        if key == "logprobs":
+            return [
+                token_id
+                for chunk in chunks
+                for _, token_id, _ in chunk["meta_info"].get(
+                    "output_token_logprobs", []
+                )
+            ]
+        if key == "text":
+            return "".join(chunk["text"] for chunk in chunks)
+        return [i for chunk in chunks for i in chunk["output_ids"]]
+
+    def test_deltas_concatenate_to_the_output_once(self):
+        """Whatever the client read before the abort, the chunks it received
+        concatenate to the whole output: ids, text and logprobs alike, each
+        once, the abort chunk included."""
+        n = len(self.DELTAS)
+        for read_after in ((), (0,), (n - 2,), (n - 1,)):
+            with self.subTest(read_after=read_after):
+                chunks = abort_stream_chunks(
+                    self.DELTAS,
+                    incremental=True,
+                    read_after=read_after,
+                    return_logprob=True,
+                )
+                self.assertEqual(
+                    chunks[-1]["meta_info"]["finish_reason"]["type"], "abort"
+                )
+                self.assertEqual(self._concat(chunks, "output_ids"), [100, 101, 102])
+                self.assertEqual(self._concat(chunks, "text"), "".join(self.DELTAS))
+                self.assertEqual(self._concat(chunks, "logprobs"), [100, 101, 102])
+                self.assertEqual(chunks[-1]["meta_info"]["completion_tokens"], n)
+
+    def test_token_id_stream_abort(self):
+        """--skip-tokenizer-init: the stream's chunks carry ids and no text, and
+        so does its abort chunk, so queued id chunks coalesce with it."""
+        n = len(self.DELTAS)
+        for read_after in ((), (0,), (n - 1,)):
+            with self.subTest(read_after=read_after):
+                chunks = abort_stream_chunks(
+                    self.DELTAS,
+                    incremental=True,
+                    read_after=read_after,
+                    return_logprob=True,
+                    token_id_output=True,
+                )
+                self.assertTrue(all("text" not in chunk for chunk in chunks))
+                self.assertEqual(
+                    chunks[-1]["meta_info"]["finish_reason"]["type"], "abort"
+                )
+                self.assertEqual(self._concat(chunks, "output_ids"), [100, 101, 102])
+                self.assertEqual(self._concat(chunks, "logprobs"), [100, 101, 102])
+
+    def test_token_id_stream_abort_with_text_in_logprobs(self):
+        """--skip-tokenizer-init has no tokenizer, so return_text_in_logprobs
+        cannot detokenize: the abort reads that from the manager's own mode, as
+        the batch path does, and calls no tokenizer."""
+        tm = make_stream_manager(incremental=True, skip_tokenizer_init=True)
+        tm.tokenizer = None
+        state = make_stream_state(
+            tm, "abort-logprob-text", return_logprob=True, return_text_in_logprobs=True
+        )
+        # Logprobs the scheduler sent that no chunk has converted yet; their
+        # rows were queued, so the abort chunk itself carries none of them.
+        state.output_ids = [100, 101]
+        state.last_output_offset = 2
+        state.output_token_logprobs_val = [-0.5, -0.25]
+        state.output_token_logprobs_idx = [100, 101]
+        tm._handle_abort_req(AbortReq(rid="abort-logprob-text"))
+        (out,) = state.out_list
+        self.assertNotIn("text", out)
+        self.assertEqual(out["output_ids"], [])
+        self.assertEqual(out["meta_info"]["output_token_logprobs"], [])
+        self.assertEqual(
+            state.output_token_logprobs,
+            [(-0.5, 100, None), (-0.25, 101, None)],
+        )
+
+    def test_unsent_ids_at_an_incremental_abort_are_reported(self):
+        """If an id were ever left unsent, the abort would neither send ids
+        without their text, nor logprobs without their ids: it sends nothing
+        and logs an error."""
+        tm = make_stream_manager(incremental=True)
+        state = make_stream_state(tm, "unsent", return_logprob=True)
+        state.output_ids = [5, 6, 7]
+        state.append_text("abc")
+        state.output_token_logprobs_val = [-0.5, -0.25, -0.125]
+        state.output_token_logprobs_idx = [5, 6, 7]
+        state.output_token_logprobs = [(-0.5, 5, None), (-0.25, 6, None)]
+        state.last_output_offset = 2
+        with self.assertLogs("sglang.srt.managers.tokenizer_manager", "ERROR"):
+            tm._handle_abort_req(AbortReq(rid="unsent"))
+        (out,) = state.out_list
+        self.assertEqual((out["output_ids"], out["text"]), ([], ""))
+        self.assertEqual(out["meta_info"]["output_token_logprobs"], [])
+        self.assertEqual(out["meta_info"]["completion_tokens"], 3)
+
     def test_cumulative_stream_ends_with_the_whole_output(self):
         """Cumulative chunks supersede each other, so the last one is complete."""
         chunks = abort_stream_chunks(
@@ -741,12 +839,12 @@ class TestAbortOutputPayload(CustomTestCase):
         self.assertNotIn("prompt_token_ids", without_ids.out_list[0])
 
     def test_abort_output_matches_the_streaming_mode(self):
-        """Only incremental streaming collapses the abort chunk to the last
-        token and no text, as every delta was already queued; cumulative chunks
-        supersede, so they carry the whole generation.
+        """Cumulative and non-stream aborts carry the whole generation; an
+        incremental abort carries no ids and no text, as every row was already
+        queued with its text and ids.
         """
         cases = [
-            ("incremental stream", True, True, [7], ""),
+            ("incremental stream", True, True, [], ""),
             ("cumulative stream", True, False, [5, 6, 7], "abc"),
             ("non-stream", False, False, [5, 6, 7], "abc"),
         ]
@@ -759,6 +857,8 @@ class TestAbortOutputPayload(CustomTestCase):
                 state.obj.stream = is_stream
                 state.output_ids = [5, 6, 7]
                 state.append_text("abc")
+                if incremental:
+                    state.last_output_offset = 3  # every row was queued
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
