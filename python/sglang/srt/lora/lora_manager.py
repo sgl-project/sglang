@@ -22,6 +22,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.nemotron_h import check_puzzle_lora_targets
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -719,6 +720,8 @@ class LoRAManager:
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
         )
+        # The pool allocates the routed-expert buffers only for these targets.
+        check_puzzle_lora_targets(self.base_hf_config, self.target_modules)
         self.lora_backend.validate_lora_targets(
             base_model=self.base_model,
             target_modules=self.target_modules,

@@ -637,3 +637,47 @@ class NemotronHPuzzleConfig(NemotronHConfig):
         max_experts = max(block_n_routed_experts)
         assert max_experts > 0
         return max_experts
+
+
+# LoRA targets whose pool allocates the routed-expert buffers; "all" covers them.
+ROUTED_EXPERT_LORA_TARGETS = frozenset({"gate_up_proj", "down_proj", "all"})
+
+
+def puzzle_moe_layer_configs(hf_config: Any) -> list:
+    """The layer config each MoE block builds, in block order."""
+    return [
+        hf_config.get_nemotron_h_config_for_layer(layer_idx)
+        for layer_idx, block in enumerate(hf_config.block_configs)
+        if block["block_type"] == "moe"
+    ]
+
+
+def check_puzzle_lora_targets(hf_config: Any, target_modules: Any) -> None:
+    """Refuse a routed-expert LoRA pool that this Puzzle layout cannot size.
+
+    ``target_modules`` are normalized names
+    (``lora_config.get_normalized_target_modules``), the same set the pool is
+    built from. The pool reads one top-level ``moe_intermediate_size`` for every
+    layer, so a layout whose MoE blocks resolve different widths can serve only
+    adapters that leave the routed experts alone.
+    """
+    if not getattr(hf_config, "block_configs", None):
+        return
+    if not set(target_modules) & ROUTED_EXPERT_LORA_TARGETS:
+        return
+    moe_layers = puzzle_moe_layer_configs(hf_config)
+    if not moe_layers:
+        return
+    pool_width = hf_config.moe_intermediate_size
+    widths = {layer.moe_intermediate_size for layer in moe_layers}
+    if widths == {pool_width}:
+        return
+    raise ValueError(
+        "LoRA cannot size the routed-expert buffers for this Puzzle layout: "
+        "the pool sizes every layer's down-projection A from the top-level "
+        f"moe_intermediate_size ({pool_width}), but the MoE layers resolve "
+        f"{sorted(widths)}. Disable --enable-lora/--lora-paths, restrict "
+        "--lora-target-modules to attention projections (for example "
+        "qkv_proj and o_proj), or use a checkpoint whose MoE layers share "
+        "the top-level width."
+    )

@@ -15,6 +15,7 @@ import json
 import os
 import pickle
 import unittest
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
@@ -24,7 +25,9 @@ import torch
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.eplb.expert_location import compute_initial_expert_location_metadata
-from sglang.srt.runtime_context import get_parallel, reset_context
+from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.runtime_context import get_context, get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
@@ -309,6 +312,64 @@ class TestPuzzleExpertLocation(CustomTestCase):
         server_args.resolve_once()
         server_args.check_server_args()
         return server_args
+
+    def lora_adapter_dir(self, target_modules):
+        """A PEFT adapter config naming these targets; no weights are read."""
+        adapter = TemporaryDirectory()
+        self.addCleanup(adapter.cleanup)
+        with open(os.path.join(adapter.name, "adapter_config.json"), "w") as file:
+            json.dump(
+                {
+                    "peft_type": "LORA",
+                    "r": 16,
+                    "lora_alpha": 16,
+                    "target_modules": target_modules,
+                },
+                file,
+            )
+        return adapter.name
+
+    @staticmethod
+    def lora_launch():
+        """The context and the stubs a CPU launch of a LoRA manager needs."""
+        stack = ExitStack()
+        stack.enter_context(get_context().override_server_args(enable_lora=True))
+        stack.enter_context(
+            get_parallel().override(
+                tp_size=1,
+                tp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_cp_size=1,
+                attn_dp_size=1,
+                moe_tp_size=1,
+                moe_ep_size=1,
+            )
+        )
+        # The adapter's weights are the only part a CPU test cannot build.
+        for name, replacement in (
+            ("load_lora_weights", lambda self, lora_ref: None),
+            ("init_lora_modules", lambda self: None),
+            ("update_lora_info", lambda self: None),
+        ):
+            stack.enter_context(mock.patch.object(LoRAManager, name, replacement))
+        return stack
+
+    def lora_manager(self, config, server_args, target_modules):
+        """The manager a launch builds for an adapter whose PEFT config is these."""
+        path = self.lora_adapter_dir(target_modules)
+        return LoRAManager(
+            base_model=torch.nn.Linear(2, 2),
+            base_hf_config=config,
+            max_loras_per_batch=2,
+            load_config=None,
+            dtype=torch.float32,
+            server_args=server_args,
+            lora_backend="triton",
+            lora_paths=[
+                LoRARef(lora_name="a", lora_path=path, lora_id=path, pinned=False)
+            ],
+        )
 
     @staticmethod
     def counts(model_config):
@@ -621,6 +682,52 @@ class TestPuzzleExpertLocation(CustomTestCase):
             max_lora_rank=16,
             lora_target_modules=["down_proj"],
         )
+
+    def test_lora_paths_alone_is_gated_by_the_adapters_own_targets(self):
+        """--lora-target-modules is optional: the pool's targets come from the adapters."""
+        self.server_args_for(
+            puzzle_config(block_configs()),
+            enable_lora=True,
+            lora_paths=[
+                {
+                    "lora_name": "attention_only",
+                    "lora_path": self.lora_adapter_dir(["q_proj", "o_proj"]),
+                }
+            ],
+        )
+
+    def test_the_resolved_targets_decide_the_routed_expert_refusal(self):
+        """init_state resolves the pool's targets from the adapters before it allocates."""
+        config = puzzle_config(block_configs())
+        server_args = self.server_args_for(
+            config,
+            enable_lora=True,
+            lora_paths=[
+                {
+                    "lora_name": "attention_only",
+                    "lora_path": self.lora_adapter_dir(["q_proj", "o_proj"]),
+                }
+            ],
+        )
+        pool_allocated = []
+        with (
+            self.lora_launch(),
+            mock.patch.object(
+                LoRAManager,
+                "init_memory_pool",
+                lambda self: pool_allocated.append(True),
+            ),
+        ):
+            manager = self.lora_manager(config, server_args, ["q_proj", "o_proj"])
+        self.assertEqual(sorted(manager.target_modules), ["o_proj", "qkv_proj"])
+        self.assertTrue(pool_allocated)
+        for target_modules in (["down_proj"], ["gate_up_proj"]):
+            with (
+                self.subTest(target_modules=target_modules),
+                self.lora_launch(),
+                self.assertRaisesRegex(ValueError, "top-level moe_intermediate_size"),
+            ):
+                self.lora_manager(config, server_args, target_modules)
 
     def test_lora_gate_up_aliases_are_routed_expert_targets(self):
         """gate_proj/up_proj normalize to the same routed target as gate_up_proj."""

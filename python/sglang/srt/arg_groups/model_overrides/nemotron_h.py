@@ -296,64 +296,47 @@ def _validate_expert_remap(
 # columns per token.
 _PER_TOKEN_RECORDER_TOP_K_COLUMNS = 8
 
-# LoRA targets that allocate the routed-expert buffers; "all" covers them.
-_ROUTED_EXPERT_LORA_TARGETS = frozenset({"gate_up_proj", "down_proj", "all"})
 
+def _declared_lora_targets(cfg: Any) -> Any:
+    """The normalized targets --lora-target-modules names, else None.
 
-def _puzzle_moe_layer_configs(hf_config: Any) -> list:
-    """The layer config each MoE block builds, in block order."""
-    return [
-        hf_config.get_nemotron_h_config_for_layer(layer_idx)
-        for layer_idx, block in enumerate(hf_config.block_configs)
-        if block["block_type"] == "moe"
-    ]
-
-
-def _lora_may_allocate_routed_experts(cfg: Any) -> bool:
-    """Whether this launch's LoRA pool can allocate per-routed-expert buffers."""
+    Without the flag the pool's targets come from the adapters' own PEFT configs,
+    which LoRAManager.init_state resolves and checks there.
+    """
     if cfg.enable_lora is False:
         # check_lora_server_args ignores lora_paths when LoRA is explicitly off.
-        return False
+        return None
     if not (cfg.enable_lora or cfg.lora_paths):
-        return False
+        return None
     targets = cfg.lora_target_modules
     if not targets:
-        # The adapters' target modules are read after this point; assume the
-        # routed experts are reachable rather than let the pool mis-size them.
-        return True
+        return None
     if isinstance(targets, str):
         targets = {targets}
     from sglang.srt.lora.lora_config import get_normalized_target_modules
 
-    return bool(get_normalized_target_modules(targets) & _ROUTED_EXPERT_LORA_TARGETS)
+    return get_normalized_target_modules(targets)
 
 
 def _validate_puzzle_modes(cfg: Any, puzzle_layout: Any) -> None:
     """Reject launch modes the Puzzle layout's per-layer expert shapes cannot serve."""
     if puzzle_layout is None:
         return
-    lora = _lora_may_allocate_routed_experts(cfg)
+    from sglang.srt.configs.nemotron_h import (
+        check_puzzle_lora_targets,
+        puzzle_moe_layer_configs,
+    )
+
+    declared_targets = _declared_lora_targets(cfg)
+    if declared_targets is not None:
+        check_puzzle_lora_targets(puzzle_layout, declared_targets)
     return_routed = cfg.enable_return_routed_experts
     per_token = cfg.expert_distribution_recorder_mode == "per_token"
-    if not (lora or return_routed or per_token):
+    if not (return_routed or per_token):
         return
-    moe_layers = _puzzle_moe_layer_configs(puzzle_layout)
+    moe_layers = puzzle_moe_layer_configs(puzzle_layout)
     if not moe_layers:
         return
-
-    if lora:
-        pool_width = puzzle_layout.moe_intermediate_size
-        widths = {layer.moe_intermediate_size for layer in moe_layers}
-        if widths != {pool_width}:
-            raise ValueError(
-                "LoRA cannot size the routed-expert buffers for this Puzzle layout: "
-                "the pool sizes every layer's down-projection A from the top-level "
-                f"moe_intermediate_size ({pool_width}), but the MoE layers resolve "
-                f"{sorted(widths)}. Disable --enable-lora/--lora-paths, restrict "
-                "--lora-target-modules to attention projections (for example "
-                "qkv_proj and o_proj), or use a checkpoint whose MoE layers share "
-                "the top-level width."
-            )
 
     top_ks = {layer.num_experts_per_tok for layer in moe_layers}
     if return_routed and top_ks != {puzzle_layout.num_experts_per_tok}:
