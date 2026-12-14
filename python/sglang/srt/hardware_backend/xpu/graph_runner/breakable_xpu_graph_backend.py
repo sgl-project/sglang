@@ -16,13 +16,14 @@
 from __future__ import annotations
 
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 import torch
 from torch.profiler import ProfilerActivity, profile
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
     unregister_graph_scratchpad_owner,
 )
@@ -36,6 +37,15 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _measure_xpu_graph_pool_precarve() -> Iterator[None]:
+    if envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.get():
+        raise NotImplementedError(
+            "SGLANG_ENABLE_GRAPH_POOL_PRECARVE=1 is only supported on CUDA devices."
+        )
+    yield
 
 
 class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
@@ -62,7 +72,7 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
         self._precarve = SimpleNamespace(
             minted=True,
             nbytes=0,
-            measure=nullcontext,
+            measure=_measure_xpu_graph_pool_precarve,
             mint=lambda: None,
         )
         init_xpu_graph_runtime(self)
@@ -70,11 +80,6 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
     def build_deduped_cuda_graph(self):
         # CUDA graph executable deduplication relies on cudaGraphExecUpdate.
         return None
-
-    def prepare_capture_forward(self, model, enable_compile, **kwargs):
-        # Breakable graphs split segments at @eager_on_graph callbacks and cannot
-        # wrap the outer forward in torch.compile.
-        return super().prepare_capture_forward(model, False, **kwargs)
 
     def capture_profile_context(self, options):
         profile_context = profile(

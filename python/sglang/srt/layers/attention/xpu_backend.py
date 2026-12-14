@@ -230,7 +230,7 @@ def _decode_context_tier_limits(
             return _kernel_get_decode_context_tier_limits(
                 max_context_len, page_size, layer_shapes
             )
-        except (AttributeError, RuntimeError):
+        except AttributeError:
             pass
 
     if page_size <= 0:

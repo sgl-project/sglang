@@ -1421,13 +1421,19 @@ class TestXPUGraphMetadata(CustomTestCase):
             if torch.xpu.is_available():
                 self.assertTrue(xpu_gr._fake_ops_registered)
 
-            # 2b. _precarve isolation in BreakableXPUGraphBackend under SGLANG_ENABLE_GRAPH_POOL_PRECARVE=1
-            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"}):
+            # 2b. XPU leaves pre-carving off by default and rejects it when enabled.
+            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "0"}):
                 for _ in range(2):
                     with bcg_backend._precarve.measure():
                         pass
                 bcg_backend._precarve.mint()
                 self.assertTrue(bcg_backend._precarve.minted)
+            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"}):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "only supported on CUDA devices"
+                ):
+                    with bcg_backend._precarve.measure():
+                        pass
 
             # 3a. Prefill BCG tensor buffer allocation, copy, and slicing
             out_tokens = torch.ones((16, 8), dtype=torch.float32)
@@ -1514,6 +1520,24 @@ class TestXPUGraphMetadata(CustomTestCase):
                     _decode_context_tier_limits(32768, 64, shapes),
                     kernel_fn(32768, 64, shapes),
                 )
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=AttributeError("legacy API"),
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, ((128, -1),)),
+                (("short", 2048),),
+            )
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=RuntimeError("kernel failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "kernel failure"):
+                _decode_context_tier_limits(32768, 64, ((128, -1),))
 
         with patch.object(
             xpu_backend_mod, "_kernel_get_decode_context_tier_limits", None
