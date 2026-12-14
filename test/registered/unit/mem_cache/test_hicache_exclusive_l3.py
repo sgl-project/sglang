@@ -198,10 +198,12 @@ def _build_cache(
     write_policy: str = "write_back",
     watermark: float = 0.05,
     max_inflight_tokens: int = 1 << 20,
+    storage_backend: str | None = "file",
 ):
     """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
-    ``storage_dir``, a staged L2 engine, mocked metrics and spied storage
-    writes. Returns the cache, its device allocator and the write spy."""
+    ``storage_dir`` (unless ``storage_backend`` is None), a staged L2 engine,
+    mocked metrics and spied storage writes. Returns the cache, its device
+    allocator and the write spy."""
     import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
 
     with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
@@ -239,7 +241,7 @@ def _build_cache(
         hicache_io_backend="direct",
         hicache_mem_layout="page_first_direct",
         hicache_write_policy=write_policy,
-        hicache_storage_backend="file",
+        hicache_storage_backend=storage_backend,
         hicache_storage_backend_extra_config=json.dumps({"prefetch_threshold": _PAGE}),
         hicache_storage_prefetch_policy="wait_complete",
         hicache_host_memory_mode="cache",
@@ -261,7 +263,10 @@ def _build_cache(
         _LayerEvents(counter.num_layers) for _ in range(counter.num_counters)
     ]
     cc.l2_transfer_engine = _StagedL2Engine(counter)
-    cc.prefetch_capacity_limit = max(cc.prefetch_capacity_limit, cc.mem_pool_host.size)
+    if storage_backend is not None:
+        cc.prefetch_capacity_limit = max(
+            cc.prefetch_capacity_limit, cc.mem_pool_host.size
+        )
     cache.metrics_collector = mock.Mock()
     writes = mock.Mock(side_effect=cc.write_storage)
     cc.write_storage = writes
@@ -350,6 +355,7 @@ class _ExclusiveL3Suite:
         write_policy: str = "write_back",
         watermark: float = 0.05,
         max_inflight_tokens: int = 1 << 20,
+        storage_backend: str | None = "file",
     ):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
@@ -363,6 +369,7 @@ class _ExclusiveL3Suite:
             write_policy=write_policy,
             watermark=watermark,
             max_inflight_tokens=max_inflight_tokens,
+            storage_backend=storage_backend,
         )
         self.cache, self.cc = cache, cache.cache_controller
         self.engine = self.cc.l2_transfer_engine
@@ -555,6 +562,52 @@ class _ExclusiveL3Suite:
             self._build(write_policy="write_through")
         self.assertIsNone(self.tracker)
         self.assertTrue(any("set but inactive" in line for line in logs.output))
+
+    def test_clearing_the_backend_keeps_the_mode_with_fresh_beliefs(self):
+        tracker = self._build()._exclusive_l3
+        nodes = self._insert_seqs(_DEVICE_SEQS + 2)
+        self._settle_writes()
+        self.assertEqual(self._written_nodes(nodes), nodes[:2])
+        self.assertTrue(self.cache.clear_storage_backend())
+        self.assertIs(self.cache._exclusive_l3, tracker)
+        self.assertEqual(tracker.written_host_only_tokens, 0)
+        spec = self.cache.tree_core.build_storage_backup_spec(nodes[0], False)
+        self.assertFalse(tracker.is_stored(spec.host_value))
+        # The next node to leave device is written ahead of host eviction.
+        nodes += self._insert_seqs(_DEVICE_SEQS + 3, first=_DEVICE_SEQS + 2)
+        _tick_until(self.cache, lambda: self.writes.call_count == 3)
+        self._settle_writes()
+        self.assertEqual(self._written_nodes(nodes), nodes[:3])
+        spec = self.cache.tree_core.build_storage_backup_spec(nodes[2], False)
+        self.assertTrue(tracker.is_stored(spec.host_value))
+
+    def test_a_runtime_attach_engages_the_mode_again(self):
+        self._build()
+        detached, message = self.cache.detach_storage_backend()
+        self.assertTrue(detached, message)
+        self.assertIsNone(self.cache._exclusive_l3)
+        attached, message = self.cache.attach_storage_backend("file")
+        self.assertTrue(attached, message)
+        self.assertIsNotNone(self.cache._exclusive_l3)
+
+    def test_a_backend_attached_after_launch_engages_the_flag(self):
+        with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
+            self._build(storage_backend=None)
+        self.assertIsNone(self.tracker)
+        self.assertTrue(any("attaching one engages it" in line for line in logs.output))
+        attached, message = self.cache.attach_storage_backend("file")
+        self.assertTrue(attached, message)
+        self.assertIsNotNone(self.cache._exclusive_l3)
+
+    def test_an_attach_that_leaves_write_back_turns_the_mode_off(self):
+        self._build()
+        with self.assertLogs(_CACHE_LOGGER, level="WARNING") as logs:
+            attached, message = self.cache.attach_storage_backend(
+                "file", hicache_write_policy="write_through"
+            )
+        self.assertTrue(attached, message)
+        self.assertIsNone(self.cache._exclusive_l3)
+        self.assertTrue(any("exclusive L3 off" in line for line in logs.output))
 
     def test_host_insert_writes_nothing_below_the_watermark(self):
         self._build(watermark=1.0)
