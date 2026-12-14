@@ -2152,7 +2152,7 @@ class ServingChatTestCase(CustomTestCase):
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
 
-    def _glm47_chat(self, *, splits_at_token_ids):
+    def _glm47_chat(self, *, splits_at_token_ids=None):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -2188,8 +2188,8 @@ class ServingChatTestCase(CustomTestCase):
         whole-turn grammar does. The post-reasoning variant would let the
         reasoning spell that text, and the parser would split there, so the
         request keeps the whole-turn grammar; a client copy is still dropped."""
-        self._glm47_chat(splits_at_token_ids=False)
-        self.assertFalse(OpenAIServingChat._reasoning_parser_splits_at_token_ids)
+        # The default chat handler, whose reasoning parser splits the text.
+        self._glm47_chat()
         adapted, variant = self._glm47_adapted()
         self.assertTrue(adapted.require_reasoning)
         self.assertIsNone(variant)
