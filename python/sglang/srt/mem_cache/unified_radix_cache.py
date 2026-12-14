@@ -1007,37 +1007,164 @@ class UnifiedRadixCache(BasePrefixCache):
             return EvictResult()
         return super().evict_for_alloc(demand)
 
+    def _reclaim_buffer_mode_device_pins(
+        self,
+        result: EvictResult,
+        *,
+        has_shortfall: Callable[[], bool],
+        has_anchor_shortfall: Callable[[], bool],
+        retry_evict: Callable[[], EvictResult],
+    ) -> None:
+        """Reclaim transient buffer-mode GPU pins when normal eviction fell short.
+
+        In ``buffer_only`` mode, two non-running activities can pin otherwise
+        evictable GPU radix chains:
+          1. ``ongoing_write_through`` holds device locks while async D2H
+             backup copies are in flight (drained one ack at a time so
+             remaining copies stay async once room is freed).
+          2. ``anchor_locks`` holds soft FULL pins for queued L3 prefetches
+             (optional optimization on ``pp_size <= 1``; buffer mode recovers
+             unpinned anchors via ``shrunk`` refetch).
+
+        TP ranks mutate both structures deterministically on the scheduler
+        thread; PP stages independently drain local D2H locks before selecting
+        eviction victims and do not drop anchor locks locally.
+        """
+        pipeline = self.buffer_pipeline
+        if pipeline is None:
+            return
+
+        drained_d2h_acks = 0
+        reclaimed_anchors = 0
+        full_tokens_evicted = 0
+
+        while pipeline.drain_one_inflight_write_through_lock():
+            drained_d2h_acks += 1
+            extra = retry_evict()
+            result.add(extra)
+            full_tokens_evicted += extra.num_tokens_evicted
+            if not has_shortfall():
+                break
+
+        if self.pp_size <= 1:
+            while has_anchor_shortfall():
+                if pipeline.release_newest_anchor_lock() is None:
+                    break
+                reclaimed_anchors += 1
+                extra = retry_evict()
+                result.add(extra)
+                full_tokens_evicted += extra.num_tokens_evicted
+
+        if drained_d2h_acks > 0 or reclaimed_anchors > 0:
+            logger.debug(
+                "HiCache buffer_mode reclaimed device pins during evict_for_alloc: "
+                "drained_d2h_acks=%d released_anchor_locks=%d full_tokens_evicted=%d",
+                drained_d2h_acks,
+                reclaimed_anchors,
+                full_tokens_evicted,
+            )
+
     def reclaim_jointly(
         self, demand: KVDemand, *, windows_first: bool = False
     ) -> EvictResult:
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
-        return self._reclaim(
-            allocator.page_demands(demand), windows_first=windows_first
-        )
+        page_demands = allocator.page_demands(demand)
+        result = self._reclaim(page_demands, windows_first=windows_first)
+        pipeline = self.buffer_pipeline
+        if pipeline is None or not (
+            pipeline.ongoing_write_through or pipeline.anchor_locks
+        ):
+            return result
+        demands = {n: p for n, p in page_demands.items() if p > 0}
+        if (
+            demands
+            and not allocator.fits_after_frees(demands)
+            and allocator.admits(demand, empty_pool=True)
+        ):
+
+            def _has_shortfall() -> bool:
+                return not allocator.fits_after_frees(demands)
+
+            self._reclaim_buffer_mode_device_pins(
+                result,
+                has_shortfall=_has_shortfall,
+                has_anchor_shortfall=_has_shortfall,
+                retry_evict=lambda: self._reclaim(demands, windows_first=windows_first),
+            )
+        return result
 
     def evict_pool_shortfalls(self, demand: KVDemand) -> EvictResult:
         demand_by_type = {
             ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
         }
-        shortfall = {
-            ct: n - self._pool_available(ct) for ct, n in demand_by_type.items()
-        }
-        short = {ct: n for ct, n in shortfall.items() if n > 0}
-        if not short:
+
+        def _compute_short() -> dict[ComponentType, int]:
+            short: dict[ComponentType, int] = {}
+            for ct, n in demand_by_type.items():
+                avail = self._pool_available(ct)
+                if avail < n:
+                    short[ct] = n - avail
+            return short
+
+        def _evict_short(short: dict[ComponentType, int]) -> EvictResult:
+            if not short:
+                return EvictResult()
+            return self._evict(
+                EvictParams(
+                    num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
+                    window_num_tokens={
+                        name: short[ct]
+                        for ct, name in self._window_sub_pools_by_slot().items()
+                        if ct in short
+                    },
+                    mamba_num=short.get(self.slot_id(TREE_STATE), 0),
+                ),
+                demand={ct: demand_by_type[ct] for ct in short},
+            )
+
+        initial_short = _compute_short()
+        if not initial_short:
             return EvictResult()
-        return self._evict(
-            EvictParams(
-                num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
-                window_num_tokens={
-                    name: short[ct]
-                    for ct, name in self._window_sub_pools_by_slot().items()
-                    if ct in short
-                },
-                mamba_num=short.get(self.slot_id(TREE_STATE), 0),
-            ),
-            demand={ct: demand_by_type[ct] for ct in short},
+
+        pipeline = self.buffer_pipeline
+        # In PP buffer_only, each stage drains its own D2H backup ACKs
+        # independently. Retire all local D2H pins before selecting the first
+        # eviction victim so every PP stage evicts the same LRU leaves.
+        if self.pp_size > 1 and pipeline is not None and pipeline.ongoing_write_through:
+            while pipeline.drain_one_inflight_write_through_lock():
+                pass
+
+        result = _evict_short(initial_short)
+        if pipeline is None or not (
+            pipeline.ongoing_write_through
+            or (self.pp_size <= 1 and pipeline.anchor_locks)
+        ):
+            return result
+
+        def _has_shortfall() -> bool:
+            return any(self._pool_available(ct) < n for ct, n in demand_by_type.items())
+
+        if not _has_shortfall():
+            return result
+
+        # anchor_locks only pins FULL via inc_full_pin; on non-shared pools an
+        # independent state or window shortfall cannot be relieved by dropping
+        # queued FULL anchors.
+        full_need = demand_by_type.get(BASE_COMPONENT_TYPE, 0)
+
+        def _has_anchor_shortfall() -> bool:
+            return (
+                full_need > 0 and self._pool_available(BASE_COMPONENT_TYPE) < full_need
+            )
+
+        self._reclaim_buffer_mode_device_pins(
+            result,
+            has_shortfall=_has_shortfall,
+            has_anchor_shortfall=_has_anchor_shortfall,
+            retry_evict=lambda: _evict_short(_compute_short()),
         )
+        return result
 
     def _demand_by_type(self, demand: KVDemand) -> dict[ComponentType, int]:
         """Per tree component, what an allocation's ``demand`` takes of it."""

@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -390,8 +391,24 @@ class StaticKVStorage:
         batch: Optional[ScheduleBatch] = None,
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
-        # Over estimate the number of tokens: assume each request needs a new page.
-        make_room(len(seq_lens) * allocator.page_size)
+        page_size = allocator.page_size
+        if (
+            page_size > 1
+            and seq_lens_cpu is not None
+            and tree_cache is not None
+            and getattr(tree_cache, "buffer_pipeline", None) is not None
+        ):
+            # Paged decode allocates a page only when a sequence crosses a page
+            # boundary. Exact page demand prevents over-requesting tokens that
+            # would trigger unnecessary buffer-mode D2H syncs or anchor drops.
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu, page_size=page_size, decode=True
+            )
+            if num_new_pages > 0:
+                make_room(num_new_pages * page_size)
+        else:
+            # Over estimate the number of tokens: assume each request needs a new page.
+            make_room(len(seq_lens) * page_size)
 
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
