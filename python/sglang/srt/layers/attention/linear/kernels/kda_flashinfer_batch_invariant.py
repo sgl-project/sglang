@@ -441,7 +441,11 @@ class FlashInferKDABatchInvariantKernel(LinearAttnKernelBase):
                 dtype=torch.int32,
                 device=ssm_states.device,
             )
-            count_ok = self._side_state(ssm_states).cnt[index] == open_rows[:, None]
+            # FlashInfer >= 0.7.7 numbers the writes above the count's low four bits.
+            counts = self._side_state(ssm_states).cnt[index]
+            count_ok = (counts >= 0) & (
+                (counts & (KDA_BATCH_INVARIANT_CHUNK - 1)) == open_rows[:, None]
+            )
             stamp_ok = self._stamps(ssm_states, slots) == torch.stack(
                 [entry[1] for entry in recorded]
             )
