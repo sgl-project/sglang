@@ -238,9 +238,36 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         return [s.spec for s in reversed(self.sub_pools)]
 
     def sink_bytes(self) -> int:
-        """The padding sink at the low end of the buffer: every sub-pool's
-        dummy writes (entry 0) land in it, so it spans the largest unit."""
-        return max(s.unit * s.spec.entry_bytes() for s in self.sub_pools)
+        """The padding sink at the low end of the buffer. Every token and state
+        sub-pool's dummy writes land in its unit 0; a request sub-pool's go to
+        its last unit inside the sink (`request_padding_unit`), past the other
+        units 0. Padded rows read what padded rows wrote, and a request
+        entry's verify scratch is not read back as another sub-pool's rows."""
+        sink = max(
+            (
+                s.unit * s.spec.entry_bytes()
+                for s in self.sub_pools
+                if not isinstance(s.lifetime, RequestLifetime)
+            ),
+            default=0,
+        )
+        for request in self.requests():
+            entry = request.spec.entry_bytes()
+            sink = max(sink, (self.request_padding_unit(request) + 1) * entry)
+        return sink
+
+    def request_padding_unit(self, request: PlannedSubPool) -> int:
+        """The unit of request sub-pool ``request`` that padded and dummy rows
+        use: its first unit past every other sub-pool's unit 0."""
+        others = max(
+            (
+                s.unit * s.spec.entry_bytes()
+                for s in self.sub_pools
+                if not isinstance(s.lifetime, RequestLifetime)
+            ),
+            default=0,
+        )
+        return -(-others // request.spec.entry_bytes())
 
     def lifetime_types(self) -> frozenset:
         return frozenset(type(s.lifetime) for s in self.sub_pools)
