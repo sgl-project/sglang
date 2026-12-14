@@ -430,10 +430,9 @@ class PrefillAdder:
         self, req: Req, prefix_len: int
     ) -> Optional[Dict[str, int]]:
         """Of ``prefix_len``, the window rows a request holds already, by
-        window; None for all of them. A turn on a streaming session's record
-        whose checkpoints stay in the session leaves the session's tree lock
-        where it is, so only the record's own rows past each window's cursor
-        count."""
+        window; None for all of them. A streaming turn whose checkpoints stay
+        in the session holds only its record's rows past each window's cursor:
+        the session's tree lock stays where it is."""
         session = getattr(self.tree_cache, "session", None)
         windows = getattr(self.memory_budget, "windows", ())
         if (

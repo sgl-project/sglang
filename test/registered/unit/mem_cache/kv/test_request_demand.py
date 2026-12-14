@@ -1098,15 +1098,11 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
 
 class TestWindowDemandOfAStreamingTurn(CustomTestCase):
     def test_only_the_records_rows_past_its_cursor_count_as_held(self):
-        """REGRESSION: a streaming turn that shares no history leaves the
-        session's tree lock on the first turn's prompt, whose window stays
-        locked while the turn builds its own. Replayed on the real storage and
-        tree (page 1, window 31, a 300-token first turn decoding 5 tokens,
-        then a 600-token turn in 64-token chunks under overlap), the turn makes
-        154 window rows unavailable from its admission on: its 31-row window
-        beside the in-flight and the retiring chunk, less the 5 rows its record
-        held past its cursor. Credited with a whole window, admission
-        committed 130."""
+        """REGRESSION: a streaming turn that leaves the session's tree lock on
+        the first turn's prompt holds only its record's rows past its cursor
+        (5 here), not a whole window. On the real storage and tree this turn
+        makes 154 window rows unavailable; crediting a whole window committed
+        130."""
         demand = request_demand(
             600,
             5,
