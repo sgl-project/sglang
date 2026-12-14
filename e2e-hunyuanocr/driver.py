@@ -35,6 +35,8 @@ PORT = int(os.environ.get("PORT", "30000"))
 URL = f"http://127.0.0.1:{PORT}"
 PY = os.environ.get("PYTHON_BIN", sys.executable)
 FORCE = os.environ.get("FORCE") == "1"
+# SMOKE_GATE=1 skips the sglang steps when the smoke server did not come up.
+SMOKE_GATE = os.environ.get("SMOKE_GATE") == "1"
 FAKE_SERVER = os.environ.get("E2E_FAKE_SERVER", "")
 HF_DEVICE = os.environ.get("HF_DEVICE", "cuda")
 HF_DTYPE = os.environ.get("HF_DTYPE", "bfloat16")
@@ -74,6 +76,13 @@ def run(cmd, timeout=None, env=None, cwd=None):
 
 def step_done(name):
     return (RES / f"{name}.json").exists() and not FORCE
+
+
+def smoke_ready():
+    path = RES / "smoke.json"
+    if not path.exists():
+        return True
+    return bool(json.loads(path.read_text()).get("server", {}).get("ready"))
 
 
 def save_step(name, data):
@@ -857,6 +866,9 @@ def main():
             continue
         if step_done(name) and not (FORCE and name in wanted):
             say(f"step {name}: already done, skipped")
+            continue
+        if SMOKE_GATE and name.startswith("sgl_") and not smoke_ready():
+            say(f"step {name}: not run, the smoke server did not come up")
             continue
         say(f"step {name}: start")
         start = time.time()

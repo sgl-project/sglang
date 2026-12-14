@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GPU session 1 for HunyuanOCR on sglang: set up the pod, then run driver.py.
 # Usage: bash run.sh SCRIPTS_SHA
+# Rerun some steps: FORCE=1 DRIVER_STEPS="smoke sgl_hf5" bash run.sh SCRIPTS_SHA
 # Safe to start twice: a second copy exits on the lock, and finished setup steps
 # and finished driver steps are skipped on a restart.
 set -uo pipefail
@@ -8,7 +9,7 @@ set -uo pipefail
 main() {
   export WORK="${WORK:-/root/hyocr}"
   # The commit under test. SCRIPTS_SHA is its child and only adds this folder.
-  export CODE_SHA="${CODE_SHA:-db9a75e56e01bcf2da9599c5f8dbd5fa4fdba781}"
+  export CODE_SHA="${CODE_SHA:-43e65b79ff86157660d1eec41385dc0940ae67e2}"
   export SCRIPTS_SHA="${1:-${SCRIPTS_SHA:-}}"
   local fork_url="${FORK_URL:-https://github.com/weichaohuang1220/sglang.git}"
   if [ -z "$SCRIPTS_SHA" ]; then
@@ -170,7 +171,16 @@ PY
   du -shL "$HY_SNAPSHOT" | cat
 
   step "driver"
-  python "$scripts/driver.py" all
+  if [ "${FORCE:-}" = "1" ] && [ -f "$WORK/results/SUMMARY.md" ]; then
+    # A forced rerun overwrites step results; keep the earlier run beside them.
+    local keep
+    keep="$WORK/earlier-$(date -u +%H%M%S)"
+    mkdir -p "$keep"
+    cp -r "$WORK/results" "$WORK/logs" "$keep/"
+    echo "earlier results kept in $keep"
+  fi
+  # shellcheck disable=SC2086
+  python "$scripts/driver.py" ${DRIVER_STEPS:-all}
   step "done: $WORK/results/SUMMARY.md and $WORK/results.tgz"
   cat "$WORK/results/SUMMARY.md"
   echo
