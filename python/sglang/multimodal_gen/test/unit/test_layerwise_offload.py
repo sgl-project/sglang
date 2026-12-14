@@ -25,6 +25,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers import (
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
     layerwise_offload as layerwise_offload_mod,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+    component_runtime_weight_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
     ComponentUse,
@@ -1348,6 +1351,288 @@ def test_resident_layers_off_by_default_streams_everything(monkeypatch):
     manager.prefetch_layer(2, non_blocking=False)
     manager.release_layer(2)  # no residents -> released like plain streaming
     assert 2 not in manager._gpu_layers
+
+
+class _UnevenComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        # fp32 layers of 16, 32, 48 and 64 bytes, each one consolidated buffer
+        self.blocks = torch.nn.ModuleList(
+            torch.nn.Linear(4, out_features, bias=False)
+            for out_features in (1, 2, 3, 4)
+        )
+        self.non_layer = torch.nn.Parameter(torch.ones(2))
+
+
+def _fake_pinned_host(monkeypatch):
+    """CPU-only torch cannot pin; stand in for it and book against the budget."""
+
+    def pinned_empty(*size, dtype, stride=None):
+        if stride is None:
+            return torch.empty(*size, dtype=dtype)
+        return torch.empty_strided(size[0], stride, dtype=dtype)
+
+    monkeypatch.setattr(layerwise_offload_mod, "_pinned_empty", pinned_empty)
+    monkeypatch.setattr(
+        layerwise_offload_mod, "host_copies_are_redundant", lambda: False
+    )
+
+
+def _pin_tier_manager(
+    monkeypatch, model, *, layers_attr_str="blocks", budget, pin_during_init=True
+):
+    _patch_fake_device(monkeypatch)
+    _fake_pinned_host(monkeypatch)
+    return LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str=layers_attr_str,
+        num_layers=len(dict(model.named_modules())[layers_attr_str]),
+        enabled=True,
+        pin_cpu_memory=True,
+        pin_budget=budget,
+        prefetch_size=1,
+        pin_during_initialization=pin_during_init,
+    )
+
+
+@pytest.mark.parametrize(
+    "resident_layers, prefetch_size, resident_bytes, managed_peak",
+    [
+        (0, 1, 0, 64),  # only the largest streamed layer is in flight
+        (1, 1, 16, 16 + 64),
+        (1, 2, 16, 16 + 64 + 48),
+        (4, 1, 160, 160),  # nothing streams
+    ],
+)
+def test_planner_runtime_bytes_read_a_real_manager(
+    monkeypatch, resident_layers, prefetch_size, resident_bytes, managed_peak
+):
+    _patch_fake_device(monkeypatch)
+    module = _UnevenComponent()
+    manager = LayerwiseOffloadManager(
+        model=module,
+        layers_attr_str="blocks",
+        num_layers=4,
+        enabled=True,
+        pin_cpu_memory=False,
+        prefetch_size=prefetch_size,
+        resident_layers=resident_layers,
+    )
+    module.layerwise_offload_managers = [manager]
+
+    assert manager.layer_weight_bytes() == {0: 16, 1: 32, 2: 48, 3: 64}
+    assert manager.layer_host_store_bytes() == manager.layer_weight_bytes()
+    assert manager.offloaded_weight_bytes() == 160
+    assert manager.resident_weight_bytes() == resident_bytes
+    assert manager.peak_managed_device_weight_bytes() == managed_peak
+    # the non-layer parameter is always on the device
+    assert component_runtime_weight_bytes({"transformer": module}) == {
+        "transformer": 8 + managed_peak
+    }
+
+
+def test_offloaded_weight_bytes_counts_mapped_and_strided_entries():
+    # a mapped weight (left on the checkpoint) and a strided copy have no
+    # consolidated-buffer slot, so their bytes come from the shape
+    manager = SimpleNamespace(
+        _weight_metadata={
+            0: {
+                "blocks.0.a": {"dtype": torch.bfloat16, "numel": 8, "offset": 0},
+                "blocks.0.b": {
+                    "dtype": torch.bfloat16,
+                    "shape": (2, 3),
+                    "mapped": True,
+                },
+                "blocks.0.c": {
+                    "dtype": torch.float32,
+                    "shape": (4,),
+                    "preserve_strides": True,
+                },
+            }
+        }
+    )
+    total = LayerwiseOffloadManager.offloaded_weight_bytes(manager)
+    assert total == 8 * 2 + 6 * 2 + 4 * 4
+
+
+def test_residency_layout_switches_between_requests(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    manager = _resident_manager(
+        _MultiBlockModel(8), num_layers=8, prefetch_size=1, resident_layers=2
+    )
+    host_stores = manager._consolidated_cpu_weights
+    _arm_residency(manager)
+    assert {0, 1} <= manager._gpu_layers
+
+    assert manager.set_residency_layout(2, RESIDENCY_POLICY_LEADING) == (
+        2,
+        RESIDENCY_POLICY_LEADING,
+    )
+    assert {0, 1} <= manager._gpu_layers, "an unchanged layout releases nothing"
+
+    previous = manager.set_residency_layout(3, RESIDENCY_POLICY_STRIDED)
+    assert previous == (2, RESIDENCY_POLICY_LEADING)
+    assert (manager.resident_layers, manager.residency_policy) == (
+        3,
+        RESIDENCY_POLICY_STRIDED,
+    )
+    assert manager._streamed_order == compute_streamed_layers(
+        num_layers=8, resident_layers=3, policy=RESIDENCY_POLICY_STRIDED
+    )
+    assert manager._resident_set == frozenset(range(8)) - set(manager._streamed_order)
+    # the new set loads on the next use; host stores are not rebuilt
+    assert manager._residency_active is False
+    assert not manager._gpu_layers
+    assert manager._consolidated_cpu_weights is host_stores
+
+    assert manager.set_residency_layout(99, RESIDENCY_POLICY_LEADING)[0] == 3
+    assert manager.resident_layers == 8
+    with pytest.raises(ValueError, match="unknown residency policy"):
+        manager.set_residency_layout(1, "bogus")
+    assert (manager.resident_layers, manager.residency_policy) == (
+        8,
+        RESIDENCY_POLICY_LEADING,
+    )
+
+
+def test_pinned_layers_switch_tiers_in_place(monkeypatch):
+    layer_bytes = 60  # _DummyBlock: a 48-byte strided weight and a 12-byte bias
+    budget = host_memory_budget.HostPinBudget(
+        available_bytes=2 * layer_bytes, reserve_bytes=0
+    )
+    manager = _pin_tier_manager(monkeypatch, _MultiBlockModel(4), budget=budget)
+    expected = {
+        name: (tensor.clone(), tensor.stride())
+        for name, tensor in manager.iter_cpu_weights()
+    }
+    # streamed layers claim the budget first, in streamed order
+    assert manager.pinned_layer_indices() == (0, 1)
+    assert manager.pinnable_layer_indices() == (0, 1, 2, 3)
+    assert manager.pinned_host_weight_bytes() == 2 * layer_bytes
+    assert budget.committed_bytes == 2 * layer_bytes
+
+    assert manager.set_pinned_layers([3]) == (0, 1)
+    gc.collect()
+    assert manager.pinned_layer_indices() == (3,)
+    assert budget.committed_bytes == layer_bytes
+
+    with pytest.raises(MemoryError, match="host pin budget"):
+        manager.set_pinned_layers([0, 1, 2])
+    gc.collect()
+    assert manager.pinned_layer_indices() == (3,), "a failed switch rolls back"
+    assert budget.committed_bytes == layer_bytes
+
+    with pytest.raises(ValueError, match="non-pinnable"):
+        manager.set_pinned_layers([7])
+
+    assert manager.set_pinned_layers(()) == (3,)
+    gc.collect()
+    assert budget.committed_bytes == 0
+    for name, tensor in manager.iter_cpu_weights():
+        value, stride = expected[name]
+        assert torch.equal(tensor, value)
+        assert tensor.stride() == stride
+
+
+def test_pin_during_initialization_false_leaves_every_layer_pageable(monkeypatch):
+    budget = host_memory_budget.HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
+    manager = _pin_tier_manager(
+        monkeypatch, _MultiBlockModel(2), budget=budget, pin_during_init=False
+    )
+    assert manager.pinned_layer_indices() == ()
+    assert manager.pinnable_layer_indices() == (0, 1)
+    assert budget.committed_bytes == 0
+    assert manager.pin_budget is budget
+
+
+def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
+    layer_bytes = 60
+    budget = host_memory_budget.HostPinBudget(
+        available_bytes=2 * layer_bytes, reserve_bytes=0
+    )
+    module = _MultiGroupComponent()
+    module.layerwise_offload_managers = [
+        _pin_tier_manager(
+            monkeypatch,
+            module,
+            layers_attr_str=layers_attr_str,
+            budget=budget,
+            pin_during_init=False,
+        )
+        for layers_attr_str in module.layer_names
+    ]
+
+    previous = module.set_layerwise_residency_layout(
+        (1, 2), (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_STRIDED)
+    )
+    assert previous == ((0, 0), (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_LEADING))
+    with pytest.raises(ValueError, match="unknown residency policy"):
+        module.set_layerwise_residency_layout(
+            (0, 0), (RESIDENCY_POLICY_LEADING, "bogus")
+        )
+    # the first group changed before the second failed, and was restored
+    assert module.layerwise_residency_policies() == (
+        RESIDENCY_POLICY_LEADING,
+        RESIDENCY_POLICY_STRIDED,
+    )
+    assert [m.resident_layers for m in module.layerwise_offload_managers] == [1, 2]
+    with pytest.raises(ValueError, match="group count"):
+        module.set_layerwise_residency_layout((0,), (RESIDENCY_POLICY_LEADING,))
+    module.restore_layerwise_residency_layout(*previous)
+    assert [m.resident_layers for m in module.layerwise_offload_managers] == [0, 0]
+
+    assert module.set_layerwise_pinned_layers(((), (0, 1))) == ((), ())
+    # the large group hands one layer's allowance to the small group: releasing
+    # first is what lets the small group, applied first, fit the full budget
+    assert module.set_layerwise_pinned_layers(((0,), (1,))) == ((), (0, 1))
+    assert module.layerwise_pinned_layers() == ((0,), (1,))
+    gc.collect()
+    assert budget.committed_bytes == 2 * layer_bytes
+
+    with pytest.raises(MemoryError):
+        module.set_layerwise_pinned_layers(((0,), (0, 1, 2)))
+    gc.collect()
+    assert module.layerwise_pinned_layers() == ((0,), (1,))
+    assert budget.committed_bytes == 2 * layer_bytes
+
+    module.release_layerwise_pins_outside(((), (1, 2)))
+    assert module.layerwise_pinned_layers() == ((), (1,))
+    module.restore_layerwise_pinned_layers(((), ()))
+    gc.collect()
+    assert budget.committed_bytes == 0
+
+
+def test_dtensor_layer_store_is_wrapped_without_a_collective(monkeypatch):
+    local_weight = torch.arange(4)
+    replacement = torch.arange(4) + 10
+    wraps = []
+
+    class FakeDTensor:
+        def __init__(self, local_tensor):
+            self.local_tensor = local_tensor
+            self.device_mesh = "mesh"
+            self.placements = ("shard",)
+
+        def to_local(self):
+            return self.local_tensor
+
+        @classmethod
+        def from_local(cls, local_tensor, device_mesh, placements, **kwargs):
+            wraps.append((local_tensor, device_mesh, placements, kwargs))
+            return cls(local_tensor)
+
+    monkeypatch.setattr(layerwise_offload_mod, "DTensor", FakeDTensor)
+    target = FakeDTensor(local_weight)
+
+    assert LayerwiseOffloadManager._to_local_tensor(target) is local_weight
+    wrapped = LayerwiseOffloadManager._wrap_for_target(
+        object.__new__(LayerwiseOffloadManager), target, replacement
+    )
+
+    assert wrapped.local_tensor is replacement
+    assert wraps == [(replacement, "mesh", ("shard",), {"run_check": False})]
 
 
 def test_prepare_for_next_req_repins_residents(monkeypatch):
