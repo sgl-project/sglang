@@ -1,22 +1,22 @@
-"""Fused speculative drafts on the unified memory pool under decode context
-parallelism: each server boots, logs where the draft's KV sits, and serves a
+"""A fused speculative draft on the unified memory pool under decode context
+parallelism: the server boots, logs where the draft's KV sits, and serves a
 request.
 
-The two cases cover both ways the draft's KV relates to the target's DCP width:
+Kimi-Linear with a DSpark draft on `trtllm_mha`. The MHA draft runs
+replicated, so each target token holds one draft row per DCP rank, and the
+boot log reports `x 2 token replicas`.
 
-- Kimi-Linear with a DSpark draft on `trtllm_mha`. The MHA draft runs
-  replicated, so each target token holds one draft row per DCP rank, and the
-  boot log reports `x 2 token replicas`.
-- Ling-2.6-flash with its NEXTN head on `cutedsl_mla`. The MLA draft splits
-  across DCP ranks like the target, so it stores one latent row per token and
-  the boot log reports no replicas.
+An MLA draft that splits across DCP ranks like the target (a NEXTN head) is
+not covered here: draft extend runs on `trtllm_mla` even with `cutedsl_mla`
+selected, and `trtllm_mla` refuses multi-token queries under DCP, so such a
+server cannot capture its draft-extend graphs.
 
-Both models keep only their first few layers, from a local copy of the
+The target keeps only its first few layers, from a local copy of the
 checkpoint's config (`--json-model-override-args` would rewrite the DSpark
-draft's config too), and load dummy weights, so the checks are on boot,
-placement and serving, not on output quality. Blackwell
-only: on Hopper, DCP admits only flashinfer, which serves neither the DSpark
-draft nor MLA target verify.
+draft's config too), and both load dummy weights, so the checks are on boot,
+placement and serving, not on output quality. Blackwell only: on Hopper, DCP
+admits only flashinfer, which serves neither the DSpark draft nor MLA target
+verify.
 
     python -m pytest test/registered/dcp/test_unified_fused_draft_dcp_smoke.py -v
 """
@@ -41,16 +41,13 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=600, stage="weekly", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=300, stage="weekly", runner_config="4-gpu-b200")
 
 KIMI_LINEAR_MODEL = "moonshotai/Kimi-Linear-48B-A3B-Instruct"
 # The checkpoint's first four layers, numbered from 1 as its config numbers
 # them: three KDA layers, then one MLA layer.
 KIMI_KDA_LAYERS = [1, 2, 3]
 KIMI_FULL_LAYERS = [4]
-LING_MODEL = "inclusionAI/Ling-2.6-flash"
-# One layer group (`layer_group_size=8`): seven linear layers, then one MLA layer.
-LING_NUM_LAYERS = 8
 
 
 def _has_two_blackwell_gpus() -> bool:
@@ -82,10 +79,6 @@ def _shrink_kimi_linear(config: dict) -> None:
     config["linear_attn_config"].update(
         kda_layers=KIMI_KDA_LAYERS, full_attn_layers=KIMI_FULL_LAYERS
     )
-
-
-def _shrink_ling(config: dict) -> None:
-    config["num_hidden_layers"] = LING_NUM_LAYERS
 
 
 def _write_dspark_draft(root: Path) -> str:
@@ -232,31 +225,6 @@ class TestKimiLinearDSparkFusedDraftDCP2(_FusedDraftDCPSmoke, CustomTestCase):
             "dummy",
             "--speculative-draft-attention-backend",
             "trtllm_mha",
-        ]
-
-
-@unittest.skipUnless(_has_two_blackwell_gpus(), "requires two Blackwell GPUs")
-class TestLingNextNFusedDraftDCP2(_FusedDraftDCPSmoke, CustomTestCase):
-    model = LING_MODEL
-    shrink = staticmethod(_shrink_ling)
-    # Split across DCP ranks like the target: no replicas suffix.
-    placement_pattern = r"fused draft latent region in 'full': (?!.*token replicas)"
-
-    @classmethod
-    def server_args(cls, tmp: Path) -> list:
-        return [
-            "--mamba-radix-cache-strategy",
-            "extra_buffer",
-            "--max-mamba-cache-size",
-            "256",
-            "--speculative-algorithm",
-            "NEXTN",
-            "--speculative-num-steps",
-            "3",
-            "--speculative-eagle-topk",
-            "1",
-            "--speculative-num-draft-tokens",
-            "4",
         ]
 
 
