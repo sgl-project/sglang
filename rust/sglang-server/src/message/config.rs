@@ -79,6 +79,8 @@ pub struct RuntimeConfig {
     pub server_args: Arc<ServerArgs>,
     /// A model package's keys for native `/generate` frames.
     pub generate_hook: Option<Arc<dyn crate::GenerateHook>>,
+    /// A model package's check or edit of native `/generate` bodies.
+    pub generate_body_hook: Option<Arc<dyn crate::GenerateBodyHook>>,
     /// A model package's admission check on every client generation.
     pub generate_validator: Option<Arc<dyn crate::GenerateValidator>>,
     /// A model package's hook on every abort that names live requests.
@@ -96,26 +98,11 @@ impl Default for RuntimeConfig {
             rust_server_args: RustServerServerArgs::default(),
             server_args: Arc::new(ServerArgs::default()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
         }
-    }
-}
-
-impl RuntimeConfig {
-    /// Tokenizer pool threads: half the shared frontend core set, or
-    /// `--tokenizer-worker-num` when larger or when the pool runs unpinned.
-    /// The flag defaults to 1, which in Python still encodes on a thread pool;
-    /// here one thread would render and encode every request, and long prompts
-    /// (~40 ms CPU per 16k-token prompt) saturate it during bursts.
-    pub fn tokenizer_thread_num(&self) -> usize {
-        let cores = self
-            .rust_server_args
-            .cores
-            .as_deref()
-            .map_or(0, <[usize]>::len);
-        self.server_args.tokenizer_worker_num.max(cores / 2)
     }
 }
 
@@ -623,12 +610,27 @@ impl Default for ServerArgs {
     }
 }
 
+/// A route's auth level, Python's `AuthLevel` (`sglang.srt.utils.auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLevel {
+    Normal,
+    AdminOptional,
+    AdminForce,
+}
+
 /// The server's API keys. An empty key is no key, as in Python, whose checks
 /// test the keys' truthiness. `Debug` does not print them.
+///
+/// `declared_levels` are an embedding package's own declarations of a route's
+/// auth level (`Server::start_with_extensions`), by the route's path. A
+/// declared level wins over the route's entry in `auth_levels.json`, as a
+/// level that a package writes to Python's `AUTH_LEVELS` at install does.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
     pub api_key: Option<String>,
     pub admin_api_key: Option<String>,
+    pub declared_levels: HashMap<String, AuthLevel>,
 }
 
 impl ApiKeys {
@@ -637,6 +639,7 @@ impl ApiKeys {
         Self {
             api_key: non_empty(api_key),
             admin_api_key: non_empty(admin_api_key),
+            declared_levels: HashMap::new(),
         }
     }
 }
@@ -649,6 +652,7 @@ impl std::fmt::Debug for ApiKeys {
                 "admin_api_key",
                 &self.admin_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("declared_levels", &self.declared_levels)
             .finish()
     }
 }
@@ -1168,6 +1172,8 @@ pub struct MmSpec {
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
     pub video: Option<sglang_processor::VideoSampling>,
+    /// Resolved WAV decode budget; `None` refuses audio.
+    pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
 
 /// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
@@ -1266,9 +1272,8 @@ impl MmVideoSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Typed configuration for vision families that share the Qwen-VL
+    /// processor geometry. Audio has its own constructor.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -1319,13 +1324,40 @@ impl MmSpec {
             feature_shm,
             pipeline,
             video: video.map(|v| v.sampling),
+            audio: None,
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, audio_token_id, audio_start_id, audio_end_id, max_bytes, max_frames))]
+    pub(crate) fn qwen3_asr(
+        audio_token_id: i32,
+        audio_start_id: i32,
+        audio_end_id: i32,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits;
+        use sglang_processor::dynamo_multimodal::models::qwen3_asr::Qwen3AsrSpec;
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        Self {
+            feature_shm: false,
+            video: None,
+            audio: Some(DecodeLimits {
+                max_bytes,
+                max_frames,
+            }),
+            pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
+                audio_token_id,
+                audio_start_id,
+                audio_end_id,
+            }),
         }
     }
 }
 
-/// Which `dynamo-multimodal` family serves the model — one variant per
-/// `ProcessorSpec` arm. Exposed to Python as an enum
-/// (`MmFamily.QwenVl`); `RustMmFamily.name` maps onto it at handoff.
+/// Vision families accepted by the geometry-based constructor.
+/// Python maps `RustMmFamily.name` to this enum at handoff.
 #[pyo3::pyclass(
     eq,
     frozen,
@@ -1475,28 +1507,6 @@ impl ServerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tokenizer_threads_follow_half_the_frontend_cores_unless_the_flag_is_larger() {
-        let threads = |cores: Option<Vec<usize>>, flag| {
-            RuntimeConfig {
-                rust_server_args: RustServerServerArgs {
-                    cores,
-                    ..Default::default()
-                },
-                server_args: Arc::new(ServerArgs {
-                    tokenizer_worker_num: flag,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-            .tokenizer_thread_num()
-        };
-        assert_eq!(threads(Some((2..10).collect()), 1), 4);
-        assert_eq!(threads(Some((2..10).collect()), 8), 8);
-        assert_eq!(threads(None, 1), 1);
-        assert_eq!(threads(Some(vec![2]), 1), 1);
-    }
 
     #[test]
     fn bind_brackets_bare_ipv6() {

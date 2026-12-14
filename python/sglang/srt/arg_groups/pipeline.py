@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -49,6 +50,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+    if cfg.max_prefill_tokens is None:
+        declare_resolution(
+            server_args, "prefill_token_default", max_prefill_tokens=16384
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
@@ -172,6 +177,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     apply_muse_spark_env_defaults(server_args)
 
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import (
+        apply_nemotron_shortcut_launch_defaults,
+    )
+
+    apply_nemotron_shortcut_launch_defaults(server_args)
+
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,
         handle_indexer_kv_cache_compatibility,
@@ -189,11 +200,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_context_parallelism,
         handle_data_parallelism,
         handle_decode_context_parallelism,
+        handle_dense_dwdp,
         handle_dwdp,
         handle_elastic_ep,
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
-        handle_kda_dwdp,
+        handle_lm_head_vp,
+        handle_shared_experts_dwdp,
         handle_shared_experts_tp,
     )
 
@@ -252,7 +265,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_mlu_backends, server_args)
     run_hook(handle_platform_defaults, server_args)
 
-    from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
+    from sglang.srt.arg_groups.memory_hook import (
+        handle_gpu_memory_settings,
+        handle_mem_fraction_static,
+    )
 
     run_hook(handle_gpu_memory_settings, server_args)
 
@@ -321,6 +337,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     if cfg.enable_prefill_cp:
         run_hook(apply_prefill_cp_cuda_graph_default, server_args)
 
+    run_hook(handle_mem_fraction_static, server_args)
+
     # Validate logical-page KV cache sharding after its page size, attention
     # backend, memory budget, and shard topology have all resolved.
     run_hook(handle_kv_cache_sharding, server_args)
@@ -337,7 +355,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_moe_kernel_config, server_args)
     run_hook(handle_a2a_moe, server_args)
     run_hook(handle_shared_experts_tp, server_args)
-    run_hook(handle_kda_dwdp, server_args)
+    run_hook(handle_lm_head_vp, server_args)
+    run_hook(handle_dense_dwdp, server_args)
+    run_hook(handle_shared_experts_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
     run_hook(handle_elastic_ep, server_args)
@@ -420,5 +440,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    # Reads the final speculative, overlap, offload and parallel settings.
+    from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
+
+    run_hook(validate_training_free_loop, server_args)
 
     server_args._resolution_finished = True

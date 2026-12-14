@@ -3,6 +3,7 @@ title: Intern-S2-Preview
 metatags:
     description: "Deploy Intern-S2-Preview with SGLang"
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 ## 1. Model Introduction
