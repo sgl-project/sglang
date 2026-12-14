@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
@@ -364,6 +365,9 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
 
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
+    # Logical-page KV sharding: pools on their own slots that are not page-interleaved
+    # (the SWA window); every shard rank moves all their rows.
+    kv_shard_replicated_pools: frozenset = frozenset()
 
     def _register_thread_trace_info(self, thread_label: str) -> None:
         """Register the storage thread's caller and rank attribution."""
@@ -411,6 +415,13 @@ class HybridCacheController(BaseHiCacheController):
         self.is_kv_sharded = isinstance(
             mem_pool_host.anchor_entry.host_pool, PageInterleaveHostPool
         )
+        if self.is_kv_sharded:
+            self.kv_shard_replicated_pools = frozenset(
+                name
+                for name, entry in mem_pool_host.entry_map.items()
+                if entry is not mem_pool_host.anchor_entry
+                and not isinstance(entry.device_pool, PageInterleaveKVPoolMixin)
+            )
         self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
         self.pp_prefetch_command_group = None
         self.pp_prefetch_command_thread = None
@@ -1246,8 +1257,8 @@ class HybridCacheController(BaseHiCacheController):
         """
         anchor = self.mem_pool_host.anchor_entry
 
-        def transferred_tokens(indices):
-            if self.is_kv_sharded:
+        def transferred_tokens(indices, pool=None):
+            if self.is_kv_sharded and pool not in self.kv_shard_replicated_pools:
                 return int(
                     anchor.host_pool.placement.local_mask(
                         indices, anchor.host_pool.shard_rank
@@ -1266,7 +1277,7 @@ class HybridCacheController(BaseHiCacheController):
         for t in op.pool_transfers or []:
             if t.indices_from_pool is None and t.host_indices is not None:
                 source_len[t.name] = source_len.get(t.name, 0) + transferred_tokens(
-                    t.host_indices
+                    t.host_indices, t.name
                 )
         for t in op.pool_transfers or []:
             entry = self.mem_pool_host.entry_map.get(t.name)
@@ -1276,7 +1287,7 @@ class HybridCacheController(BaseHiCacheController):
                 num_slots = source_len.get(t.indices_from_pool, 0)
             else:
                 num_slots = (
-                    transferred_tokens(t.host_indices)
+                    transferred_tokens(t.host_indices, t.name)
                     if t.host_indices is not None
                     else 0
                 )
@@ -1305,6 +1316,7 @@ class HybridCacheController(BaseHiCacheController):
             "full_attn_allocator",
             self.mem_pool_device_allocator,
         )
+        start_class = None
         if caller_owned:
             assert len(device_indices) == len(host_indices)
         elif not need_load_kv:
@@ -1318,9 +1330,9 @@ class HybridCacheController(BaseHiCacheController):
             if isinstance(full_allocator, PageInterleavePoolAllocator):
                 # Loaded pages keep their host copies' owners; host slots share
                 # the device placement, so the first page id gives the class.
+                start_class = int(host_indices[0]) // full_allocator.page_size
                 device_indices = full_allocator.alloc_cyclic(
-                    start_class=int(host_indices[0]) // full_allocator.page_size,
-                    need_size=len(host_indices),
+                    start_class=start_class, need_size=len(host_indices)
                 )
             else:
                 device_indices = full_allocator.alloc(len(host_indices))
@@ -1339,6 +1351,11 @@ class HybridCacheController(BaseHiCacheController):
                 if self.kv_storage is not None:
                     _, give_back = self.kv_storage.owner_load_alloc()
                     give_back(device_indices)
+                elif start_class is not None:
+                    # A cyclic run goes back by the class it was drawn from.
+                    full_allocator.free_segment(
+                        device_indices, start_pos=0, rotation_base=start_class
+                    )
                 else:
                     full_allocator.free(device_indices)
             return None
@@ -1941,11 +1958,21 @@ class HybridCacheController(BaseHiCacheController):
             for transfer in operation.pool_transfers:
                 if transfer.host_indices is None or transfer.device_indices is None:
                     raise ValueError(f"Unresolved L2 transfer for {transfer.name}.")
-                host, device = prepare(
-                    self.mem_pool_host.entry_map[transfer.name].host_pool,
-                    transfer.host_indices,
-                    transfer.device_indices,
-                )
+                host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+                if (
+                    transfer.indices_from_pool is None
+                    and transfer.name in self.kv_shard_replicated_pools
+                ):
+                    host, device = self._move_pool_indices(
+                        host_pool,
+                        transfer.host_indices,
+                        transfer.device_indices,
+                        write_back_jit=write_back_jit,
+                    )
+                else:
+                    host, device = prepare(
+                        host_pool, transfer.host_indices, transfer.device_indices
+                    )
                 if host.numel() == 0:
                     continue
                 resolved_pool_transfers.append(
