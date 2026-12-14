@@ -23,14 +23,12 @@
 // Arrival is lamport-style: a slot reads +0.0 until its producer has written it
 // (a producer rewrites +0.0 words to -0.0), and the consumer restores +0.0
 // after reading, so the plane needs no barrier. Slot (dst, src) holds rows
-// R = b * (H / N) + j for dst's local head j: R * D * 2 B of bf16 payload
+// R = b * (H / N) + j for dst's local head j: R * 256 B of payload (D = 128 bf16)
 // then, at `lse_offset`, one 16 B word [lse, -0, -0, -0] per row.
 //
-// A lane group owns a row at a time, on the same (block, group) on every rank,
-// so the producer and the consumer of a row share a block; every block commits
-// the plane's single phase word, so a call may use fewer blocks than the plane has.
-// The group is a 32-lane warp on CUDA and a 64-lane wavefront on ROCm; one lane
-// per 16 B of payload plus one for the LSE word.
+// A warp owns a row at a time, on the same (block, warp) on every rank, so the
+// producer and the consumer of a row share a block; every block commits the
+// plane's single phase word, so a call may use fewer blocks than the plane has.
 
 namespace sglang {
 
@@ -39,41 +37,12 @@ using host::distributed::CommunicatorRef;
 
 namespace dcp_push_combine {
 
-#ifdef USE_ROCM
-constexpr uint32_t kGroupLanes = 64;
-#else
-constexpr uint32_t kGroupLanes = 32;
-#endif
+constexpr uint32_t kHeadDim = 128;
+constexpr uint32_t kRowBytes = kHeadDim * 2;   // bf16 payload
+constexpr uint32_t kRowVecs = kRowBytes / 16;  // 16
 constexpr uint32_t kBlockSize = 256;
-constexpr uint32_t kWarps = kBlockSize / kGroupLanes;
+constexpr uint32_t kWarps = kBlockSize / 32;
 constexpr uint32_t kNegZeroWord = 0x80000000u;
-
-template <uint32_t kHeadDim>
-struct RowShape {
-  static constexpr uint32_t kRowBytes = kHeadDim * 2;   // bf16 payload
-  static constexpr uint32_t kRowVecs = kRowBytes / 16;  // lanes carrying payload
-  static_assert(kRowBytes % 16 == 0 && kRowVecs < kGroupLanes, "a row and its LSE lane must fit one lane group");
-};
-
-SGL_DEVICE float group_max(float x) {
-#pragma unroll
-  for (uint32_t off = kGroupLanes / 2; off > 0; off >>= 1) {
-#ifdef USE_ROCM
-    x = fmaxf(x, __shfl_xor(x, off, kGroupLanes));
-#else
-    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, off));
-#endif
-  }
-  return x;
-}
-
-SGL_DEVICE float group_bcast(float x, uint32_t src) {
-#ifdef USE_ROCM
-  return __shfl(x, src, kGroupLanes);
-#else
-  return __shfl_sync(0xffffffffu, x, src);
-#endif
-}
 
 struct alignas(16) Vec16 {
   uint32_t w[4];
@@ -81,13 +50,13 @@ struct alignas(16) Vec16 {
 
 template <uint32_t kWorldSize>
 struct Params {
-  const uint8_t* v;    // [B, H, D] bf16, last dim contiguous
+  const uint8_t* v;    // [B, H, kHeadDim] bf16, last dim contiguous
   int64_t v_stride_b;  // bytes
   int64_t v_stride_h;  // bytes
   const float* lse;    // [B, H]
   int64_t lse_stride_b;
   int64_t lse_stride_h;
-  uint8_t* out;  // [B, H / N * D] bf16, contiguous
+  uint8_t* out;  // [B, H / N * kHeadDim] bf16, contiguous
   uint8_t* workspaces[kWorldSize];
   EpochCounter* counter;
   uint32_t slot_bytes;
@@ -107,11 +76,7 @@ SGL_DEVICE float bf16_hi(uint32_t w) {
 }
 
 SGL_DEVICE uint32_t pack_bf16x2(float lo, float hi) {
-#ifdef USE_ROCM
-  const bf16x2_t p = __float22bfloat162_rn(make_float2(lo, hi));
-#else
-  const bf16x2_t p = __floats2bfloat162_rn(lo, hi);
-#endif
+  const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const uint32_t*>(&p);
 }
 
@@ -132,12 +97,10 @@ SGL_DEVICE float sanitize_lse(float lse) {
   return (lse != lse || lse == INFINITY) ? -INFINITY : lse;
 }
 
-template <uint32_t kWorldSize, uint32_t kHeadDim, bool kUsePDL>
+template <uint32_t kWorldSize, bool kUsePDL>
 __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __grid_constant__ Params<kWorldSize> p) {
-  constexpr uint32_t kRowBytes = RowShape<kHeadDim>::kRowBytes;
-  constexpr uint32_t kRowVecs = RowShape<kHeadDim>::kRowVecs;
-  const uint32_t lane = threadIdx.x % kGroupLanes;
-  const uint32_t warp = threadIdx.x / kGroupLanes;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t warp = threadIdx.x / 32;
   const uint32_t bx = blockIdx.x;
   const uint32_t gwarp = bx * kWarps + warp;
   const uint32_t num_gwarps = gridDim.x * kWarps;
@@ -196,7 +159,11 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
       }
       lse = sanitize_lse(lse);
     }
-    float lse_max = group_max(lse);
+    float lse_max = lse;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, off));
+    }
     if (lse_max == -INFINITY) lse_max = 0.f;
     float w = 0.f;
     if (lane < kWorldSize) {
@@ -207,7 +174,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     float weight_sum = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      const float wi = group_bcast(w, i);
+      const float wi = __shfl_sync(0xffffffffu, w, i);
       weight_sum += wi;
       if (lane < kRowVecs) {
         Vec16 x;
@@ -244,7 +211,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
 
 }  // namespace dcp_push_combine
 
-template <uint32_t kWorldSize, uint32_t kHeadDim, bool kUsePDL>
+template <uint32_t kWorldSize, bool kUsePDL>
 struct DcpPushCombineKernel {
   static void
   run(CommunicatorRef ref,
@@ -254,12 +221,11 @@ struct DcpPushCombineKernel {
       bool lse_base_e) {
     using namespace host;
     using namespace dcp_push_combine;
-    constexpr uint32_t kRowBytes = RowShape<kHeadDim>::kRowBytes;
     const auto& push = ref.get()->get_push_obj();
     CHECK_HOST(push.world_size == kWorldSize) << push.world_size;
     SymbolicSize B = {"batch"}, H = {"num_heads"}, HO = {"local_heads_x_head_dim"};
     SymbolicDevice device;
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
     TensorMatcher({B, H, kHeadDim}).with_strides({-1, -1, 1}).with_dtype<bf16_t>().with_device(device).verify(v);
     TensorMatcher({B, H}).with_strides({-1, -1}).with_dtype<float>().with_device(device).verify(lse);
     TensorMatcher({B, HO}).with_dtype<bf16_t>().with_device(device).verify(out);
@@ -297,7 +263,7 @@ struct DcpPushCombineKernel {
     // a function of the row count alone, so every rank maps a row to the same block.
     const auto num_blocks = std::min<int64_t>(push.default_blocks, div_ceil(num_rows, int64_t{kWarps}));
     LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, v.device())
-        .enable_pdl(kUsePDL)(push_combine_kernel<kWorldSize, kHeadDim, kUsePDL>, p);
+        .enable_pdl(kUsePDL)(push_combine_kernel<kWorldSize, kUsePDL>, p);
   }
 };
 

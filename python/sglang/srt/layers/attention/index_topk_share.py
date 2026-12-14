@@ -28,14 +28,6 @@ class IndexTopKShareState:
             if forward_batch.reuse_dsa_topk_indices
             else None
         )
-        if topk_indices is not None:
-            adopt = getattr(
-                get_attn_backend().resolve(forward_batch.forward_mode),
-                "adopt_carried_topk_indices",
-                None,
-            )
-            if adopt is not None:
-                adopt(topk_indices)
         return cls(forward_batch, topk_indices)
 
     @property
