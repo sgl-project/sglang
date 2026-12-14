@@ -839,6 +839,54 @@ class TestTritonAttention(CustomTestCase):
                     rtol=1e-2,
                 )
 
+    def test_context_attention_interleaved_qkv_int64_offset(self):
+        """Regression for int32 token offset overflow in context_attention_fwd.
+
+        Q/K/V/O are views of interleaved [tokens, 3, heads, head_dim] buffers,
+        so stride(0) is 3 * heads * head_dim. A batch that starts at token
+        174784 gives start * stride >= 2**31, which wrapped in int32 and faulted.
+        Needs ~8.6 GB.
+        """
+        device = get_device()
+        if torch.cuda.is_available():
+            free, _ = torch.cuda.mem_get_info()
+            if free < 10 * (1 << 30):
+                self.skipTest("needs ~10 GiB of free GPU memory")
+        dtype = torch.bfloat16
+        H, D, S = 32, 128, 64
+        start = 174784
+        num_tokens = start + S
+        self.assertGreaterEqual(start * 3 * H * D, 2**31)
+
+        qkv = torch.zeros(num_tokens, 3, H, D, dtype=dtype, device=device)
+        qkv[start:] = torch.randn(S, 3, H, D, dtype=dtype, device=device)
+        out = torch.zeros(num_tokens, 3, H, D, dtype=dtype, device=device)
+
+        context_attention_fwd(
+            qkv[:, 0],
+            qkv[:, 1],
+            qkv[:, 2],
+            out[:, 0],
+            torch.tensor([start], dtype=torch.int32, device=device),
+            torch.tensor([S], dtype=torch.int32, device=device),
+            S,
+        )
+
+        tail = qkv[start:].clone()
+        ref = torch.empty(S, H, D, dtype=dtype, device=device)
+        context_attention_fwd(
+            tail[:, 0].contiguous(),
+            tail[:, 1].contiguous(),
+            tail[:, 2].contiguous(),
+            ref,
+            torch.tensor([0], dtype=torch.int32, device=device),
+            torch.tensor([S], dtype=torch.int32, device=device),
+            S,
+        )
+        torch.testing.assert_close(out[start:, 0], ref, atol=0, rtol=0)
+        self.assertEqual(out[:start].count_nonzero().item(), 0)
+        self.assertEqual(out[start:, 1:].count_nonzero().item(), 0)
+
     def test_context_attention(self):
         head_dim = [128, 96, 80, 13]
 
