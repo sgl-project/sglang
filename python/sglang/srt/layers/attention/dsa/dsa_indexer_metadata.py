@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
     compute_cu_seqlens,
 )
@@ -13,6 +14,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
@@ -97,6 +99,15 @@ class BaseIndexerMetadata(ABC):
                 Don't assume it is the topk indices of the input logits.
         """
 
+    def trivial_topk(self, topk: int) -> torch.Tensor:
+        """``topk_transform`` of rows that all fit ``topk`` (every key selected),
+        for callers that skip the scores."""
+        lengths = self.get_seqlens_expanded()
+        dummy_logits = torch.zeros(
+            (lengths.shape[0], topk), dtype=torch.float32, device=lengths.device
+        )
+        return self.topk_transform(dummy_logits, topk)
+
 
 @dataclass(frozen=True)
 class DSAIndexerMetadata(BaseIndexerMetadata):
@@ -107,9 +118,6 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
     force_unfused_topk: bool = False
     dcp_size: int = 1
-    # prefill-CP shards also take the exact v2 packed PAGED extend top-k
-    # (see DSATopKBackend); unsharded batches take it either way
-    packed_extend_topk: bool = False
     indexer_page_table: Optional[torch.Tensor] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
@@ -147,6 +155,33 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
+
+    def trivial_topk(self, topk: int) -> torch.Tensor:
+        if not (self.topk_backend.is_sgl_kernel() and is_cuda()):
+            return super().trivial_topk(topk)
+
+        from sglang.kernels.ops.attention.dsa.trivial_topk import trivial_topk_transform
+
+        lengths = self.get_seqlens_expanded().to(torch.int32)
+        if not envs.SGLANG_DSA_FUSE_TOPK.get() or self.force_unfused_topk:
+            return trivial_topk_transform(lengths, topk)
+        if self.topk_transform_method == TopkTransformMethod.RAGGED:
+            offsets = self.attn_metadata.topk_indices_offset.to(torch.int32)
+            return trivial_topk_transform(lengths, topk, offsets=offsets)
+
+        # Decode, verify and draft extend already have one page-table row per
+        # score row. Extend maps its token rows to requests.
+        page_table = self.attn_metadata.real_page_table
+        row_batch = None
+        if page_table.shape[0] != lengths.shape[0]:
+            row_batch = self.get_token_to_batch_idx().to(torch.int32)
+        return trivial_topk_transform(
+            lengths,
+            topk,
+            page_table=page_table,
+            row_batch=row_batch,
+            page_size=self.attn_metadata.page_size,
+        )
 
     def topk_transform(
         self,
@@ -188,5 +223,4 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             row_starts=ks,
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
-            packed_extend_topk=self.packed_extend_topk,
         )
