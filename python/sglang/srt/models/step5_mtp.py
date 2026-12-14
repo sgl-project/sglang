@@ -25,6 +25,7 @@ from sglang.srt.models.step5 import (
     _required_shards,
     final_norm_with_pre_norm,
 )
+from sglang.srt.models.utils import keeps_no_quant_config
 
 _MTP_OWN_WEIGHTS = {
     "enorm.weight": "enorm.weight",
@@ -37,6 +38,7 @@ _MTP_OWN_WEIGHTS = {
 
 class Step5MTP(nn.Module):
     mtp_layer_id_is_depth = True
+    own_quant_config = staticmethod(keeps_no_quant_config)
 
     def __init__(
         self,
