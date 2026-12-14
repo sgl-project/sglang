@@ -341,6 +341,11 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_sampling_mask",
     "output_token_sampling_logprobs",
 )
+# Each is set next to its list in meta_info and holds that list's whole length.
+_INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS = {
+    "output_token_logprobs_length": "output_token_logprobs",
+    "output_token_sampling_mask_length": "output_token_sampling_mask",
+}
 
 
 @dataclasses.dataclass
@@ -482,6 +487,34 @@ def _slice_streaming_output_meta_info(
         streaming_meta_info_keys.update(customized_info_keys)
     for key in meta_info.keys() & streaming_meta_info_keys:
         meta_info[key] = meta_info[key][last_output_offset:]
+
+
+def _whole_output_meta_info_lists(state: ReqState) -> Dict[str, List[Any]]:
+    """Every incremental meta_info list (each a ReqState field of the same
+    name, plus the customized info) as accumulated over the whole output."""
+    return {
+        **{key: getattr(state, key) for key in _INCREMENTAL_STREAMING_META_INFO_KEYS},
+        **state.customized_info_accumulated,
+    }
+
+
+def _whole_output_record(out: Dict[str, Any], state: ReqState) -> Dict[str, Any]:
+    """The finished-request log and metrics record of an incremental stream:
+    the whole output from the request state, not the client's last delta. A
+    list the last chunk lacks (an abort chunk is not built from scheduler
+    output) is added when the state has it, with its length key."""
+    record = {**out, "output_ids": state.output_ids}
+    if "text" in out:
+        record["text"] = state.get_text()
+    meta_info = dict(out["meta_info"])
+    for key, values in _whole_output_meta_info_lists(state).items():
+        if key in meta_info or values:
+            meta_info[key] = values
+    for length_key, key in _INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS.items():
+        if key in meta_info:
+            meta_info[length_key] = len(meta_info[key])
+    record["meta_info"] = meta_info
+    return record
 
 
 def _incremental_delta(
@@ -3179,7 +3212,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 out["text"] = state.get_text()
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
-            if out.get("beam_results"):
+            is_beam = bool(out.get("beam_results"))
+            if is_beam:
                 if not finished:
                     # Intermediate beam output; skip until finished.
                     continue
@@ -3192,15 +3226,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     out["meta_info"]["response_sent_to_client_ts"] = (
                         state.time_stats.get_response_sent_to_client_realtime()
                     )
+                record = out
+                # An incremental chunk is a delta; the log and metrics record
+                # the whole output, however the request finished.
+                if (
+                    incremental_stream
+                    and not is_beam
+                    and (
+                        self.request_logger.log_requests
+                        or self.request_metrics_exporter_manager.exporter_enabled()
+                    )
+                ):
+                    record = _whole_output_record(out, state)
                 self.request_logger.log_finished_request(
                     obj,
-                    out,
+                    record,
                     request=request,
                 )
 
                 if self.request_metrics_exporter_manager.exporter_enabled():
                     asyncio.create_task(
-                        self.request_metrics_exporter_manager.write_record(obj, out)
+                        self.request_metrics_exporter_manager.write_record(obj, record)
                     )
 
                 # Check if this was an abort/error created by scheduler

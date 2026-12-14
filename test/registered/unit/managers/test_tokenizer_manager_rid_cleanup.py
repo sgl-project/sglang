@@ -14,11 +14,15 @@ Covers:
   - _handle_batch_output takes non-streaming first_token_time from the scheduler
 """
 
+import ast
 import asyncio
 import contextlib
+import dataclasses
+import inspect
 import itertools
 import pickle
 import sys
+import textwrap
 import time
 import unittest
 from array import array
@@ -34,6 +38,7 @@ from starlette.requests import Request
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.streaming_abort_test_utils import (
     abort_stream_chunks,
+    batch_output,
     make_stream_manager,
     make_stream_state,
     stream_until_abort,
@@ -75,6 +80,8 @@ from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
+    _INCREMENTAL_STREAMING_META_INFO_KEYS,
+    _INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS,
     ReqState,
     TokenizerManager,
     _add_sampling_mask_to_meta_info,
@@ -718,6 +725,155 @@ class TestIncrementalStreamAbort(CustomTestCase):
         self.assertEqual((out["output_ids"], out["text"]), ([], ""))
         self.assertEqual(out["meta_info"]["output_token_logprobs"], [])
         self.assertEqual(out["meta_info"]["completion_tokens"], 3)
+
+    def test_finished_request_record_keeps_the_whole_output(self):
+        """The finished-request log and the metrics exporter record the whole
+        output of an incremental stream (text, ids and logprobs), not the
+        client's last delta, however it finished: normally, aborted while
+        running (the scheduler's finished row), or aborted while waiting
+        (AbortReq). The client still gets only the delta."""
+        finishes = (
+            ("normal finish", {"type": "stop", "matched": None}),
+            ("running abort", {"type": "abort", "message": "Aborted."}),
+            ("waiting abort", None),
+        )
+        for name, finish_reason in finishes:
+            for sink in ("log", "exporter"):
+                with self.subTest(name, sink=sink):
+                    tm = make_stream_manager(incremental=True)
+                    records = []
+
+                    def record(obj, out, request=None, _records=records):
+                        _records.append(out)
+
+                    if sink == "log":
+                        tm.request_logger = Mock(
+                            log_requests=True, log_finished_request=record
+                        )
+                    else:
+                        tm.request_logger = Mock(log_requests=False)
+                        tm.request_metrics_exporter_manager = Mock(
+                            exporter_enabled=Mock(return_value=True),
+                            write_record=AsyncMock(side_effect=record),
+                        )
+                    state = make_stream_state(tm, f"log-{name}", return_logprob=True)
+
+                    async def run(_tm=tm, _state=state):
+                        chunks = await stream_until_abort(
+                            _tm,
+                            _state,
+                            self.DELTAS,
+                            read_after=(0,),
+                            finish_reason=finish_reason,
+                        )
+                        await asyncio.sleep(0)  # the exporter's task
+                        return chunks
+
+                    chunks = asyncio.run(run())
+                    self.assertEqual(
+                        self._concat(chunks, "output_ids"), [100, 101, 102]
+                    )
+                    (record_out,) = records
+                    self.assertEqual(record_out["text"], "".join(self.DELTAS))
+                    self.assertEqual(record_out["output_ids"], [100, 101, 102])
+                    self.assertEqual(
+                        self._concat([record_out], "logprobs"), [100, 101, 102]
+                    )
+                    self.assertEqual(
+                        record_out["meta_info"]["output_token_logprobs_length"], 3
+                    )
+                    self.assertEqual(
+                        record_out["meta_info"]["finish_reason"]["type"],
+                        "abort" if finish_reason is None else finish_reason["type"],
+                    )
+                    # The record has the keys the last chunk had, no more.
+                    self.assertEqual(set(record_out), set(chunks[-1]))
+
+    def test_abort_record_keeps_every_accumulated_list(self):
+        """An AbortReq's chunk is not built from scheduler output, so it lacks
+        the sampling-mask and customized lists; the finished-request record
+        still carries each list the request accumulated, with its length key,
+        and adds none it did not (no logprobs here)."""
+        tm = make_stream_manager(incremental=True)
+        records = []
+
+        def record(obj, out, request=None):
+            records.append(out)
+
+        tm.request_logger = Mock(log_requests=True, log_finished_request=record)
+        state = make_stream_state(tm, "record-lists")
+
+        async def run():
+            stream = tm._wait_one_response(state.obj)
+            for i, delta in enumerate(self.DELTAS):
+                await tm._handle_batch_output(
+                    batch_output(
+                        state.obj.rid,
+                        delta=delta,
+                        token_id=100 + i,
+                        completion_tokens=i + 1,
+                    )
+                )
+            # What the scheduler's rows accumulated besides text and ids.
+            state.output_token_sampling_mask = [[1], [2], [3]]
+            state.output_token_sampling_logprobs = [-1.0, -2.0, -3.0]
+            state.customized_info_accumulated["expert_ids"] = [7, 8, 9]
+            tm._handle_abort_req(AbortReq(rid=state.obj.rid))
+            return [chunk async for chunk in stream]
+
+        chunks = asyncio.run(run())
+        self.assertNotIn("output_token_sampling_mask", chunks[-1]["meta_info"])
+        (record_out,) = records
+        meta_info = record_out["meta_info"]
+        self.assertEqual(meta_info["output_token_sampling_mask"], [[1], [2], [3]])
+        self.assertEqual(
+            meta_info["output_token_sampling_logprobs"], [-1.0, -2.0, -3.0]
+        )
+        self.assertEqual(meta_info["expert_ids"], [7, 8, 9])
+        self.assertEqual(meta_info["output_token_sampling_mask_length"], 3)
+        self.assertNotIn("output_token_logprobs", meta_info)
+        self.assertNotIn("output_token_logprobs_length", meta_info)
+
+    def test_every_incremental_length_key_is_recorded(self):
+        """Every incremental list is a ReqState field of the same name, and
+        every `*_length` key set next to one (meta_info["X_length"] =
+        len(<state>.X), in the functions that fill meta_info) is in the length
+        map, so a waiting abort's record keeps it."""
+        fields = {field.name for field in dataclasses.fields(ReqState)}
+        for key in _INCREMENTAL_STREAMING_META_INFO_KEYS:
+            self.assertIn(key, fields)
+        found = {}
+        for function in (
+            TokenizerManager._handle_batch_output,
+            TokenizerManager.add_logprob_to_meta_info,
+            _add_sampling_mask_to_meta_info,
+        ):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+            for node in ast.walk(tree):
+                if not (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Subscript)
+                    and isinstance(node.targets[0].slice, ast.Constant)
+                    and str(node.targets[0].slice.value).endswith("_length")
+                ):
+                    continue
+                value = node.value
+                if (
+                    isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name)
+                    and value.func.id == "len"
+                    and isinstance(value.args[0], ast.Attribute)
+                ):
+                    found[node.targets[0].slice.value] = value.args[0].attr
+        incremental = {
+            length_key: key
+            for length_key, key in found.items()
+            if key in _INCREMENTAL_STREAMING_META_INFO_KEYS
+        }
+        # Guards the scan itself: both known keys must be found.
+        self.assertGreaterEqual(len(incremental), 2, found)
+        self.assertEqual(incremental, _INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS)
 
     def test_cumulative_stream_ends_with_the_whole_output(self):
         """Cumulative chunks supersede each other, so the last one is complete."""
