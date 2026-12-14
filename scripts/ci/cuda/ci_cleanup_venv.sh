@@ -56,24 +56,6 @@ if command -v uv >/dev/null 2>&1; then
     fi
 fi
 
-# Remove diffusion overlay models materialized under the legacy per-container
-# path. Since the diffusion cache moved to the shared mount
-# (SGLANG_DIFFUSION_CACHE_ROOT), only jobs from branches that predate the move
-# still write here, and nothing reuses or evicts these copies (tens of GB each).
-# Skip copies touched in the last 2 hours or held open by a process.
-legacy_overlay_dir="${HOME:-/root}/.cache/sgl_diffusion/materialized_models"
-if [ -d "$legacy_overlay_dir" ] \
-    && [ "${SGLANG_DIFFUSION_CACHE_ROOT:-}" != "${HOME:-/root}/.cache/sgl_diffusion" ]; then
-    swept=0
-    for model_dir in "$legacy_overlay_dir"/*; do
-        [ -d "$model_dir" ] || continue
-        find "$model_dir" -maxdepth 0 -mmin -120 -print -quit | grep -q . && continue
-        find /proc/[0-9]*/fd -lname "$model_dir/*" -print -quit 2>/dev/null | grep -q . && continue
-        rm -rf "$model_dir" && swept=$((swept + 1))
-    done
-    [ "$swept" -gt 0 ] && echo "Swept $swept stale diffusion overlay model(s) from $legacy_overlay_dir"
-fi
-
 # Skip entirely when venv mode is disabled — no /tmp/sglang-ci-* dir exists
 # and there's nothing to sweep. Matches the USE_VENV parsing in
 # ci_install_dependency.sh (accepts 1/true/yes, case-insensitive).
