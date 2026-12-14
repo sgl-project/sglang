@@ -159,6 +159,7 @@ from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
@@ -865,9 +866,9 @@ class Glm5NextLinearAttention(nn.Module):
         seg = self.local_num_heads * self.head_dim
         if (
             not _is_cuda
-            # The kernel stages the state with TMA (a trap below SM90) and was
-            # measured on Hopper and datacenter Blackwell only.
-            or _device_sm // 10 not in (9, 10)
+            # The TMA path requires SM90+, while SAIL SM89 uses the built-in
+            # 2-stage cp.async state staging path (kTmaStages = 0).
+            or (_device_sm // 10 not in (9, 10) and not is_sail())
             or self.local_num_heads not in kda_fused_decode.SUPPORTED_HEADS
             or self.head_dim != 128
             or self.conv_size != 4
