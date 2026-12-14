@@ -51,8 +51,8 @@ from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
@@ -912,6 +912,10 @@ class SchedulerMetricsReporter:
                 decode_tokens=decode_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+            if not batch.spec_algorithm.is_none():
+                self.metrics_collector.increment_realtime_spec_verify_calls(
+                    batch.batch_size()
+                )
             if self.enable_mfu_metrics:
                 flops, read_bytes, write_bytes = self._estimate_decode_perf(
                     batch, decode_tokens
@@ -1284,18 +1288,15 @@ class SchedulerMetricsReporter:
             logger.warning(f"Failed to update LoRA metrics: {e}")
 
     def _calculate_utilization(self):
+        max_running_requests = self.scheduler.get_max_running_requests()
+        self.stats.max_running_requests = max_running_requests
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.utilization = -1
         else:
-            # TODO: max_running_requests_under_SLO has no setter — sglang:utilization stuck at 0 (regressed #22713).
-            max_under_slo = getattr(
-                self.scheduler, "max_running_requests_under_SLO", None
+            self.stats.utilization = max(
+                self.stats.num_running_reqs.total / max_running_requests,
+                self.stats.token_usage / 0.9,
             )
-            if max_under_slo is not None and max_under_slo > 0:
-                self.stats.utilization = max(
-                    self.stats.num_running_reqs.total / max_under_slo,
-                    self.stats.token_usage / 0.9,
-                )
 
     def forward_occupancy_log_string(self) -> str:
         now_ns = time.monotonic_ns()
@@ -1549,6 +1550,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        # The cap can change while idle, through /set_internal_state.
+        self._calculate_utilization()
         self._update_queue_stats(priority_enabled)
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(priority_enabled)
