@@ -48,9 +48,10 @@ else:
 
 class AcceptSampling:
     @classmethod
-    def execute(
-        cls, *args, **kwargs
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def execute(cls, *args, **kwargs) -> tuple[torch.Tensor, ...]:
+        """(correct_len, bonus, cap_trim_lens), plus the [bs, rows, vocab] target
+        probabilities the accept sampled against when ``return_target_probs``
+        (None where the accept never materializes them)."""
         if inputs_on_cuda(*args, **kwargs):
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
@@ -70,7 +71,8 @@ class AcceptSampling:
         block_verification: bool = False,
         uniform_samples: Optional[torch.Tensor] = None,
         uniform_samples_final: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_target_probs: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         return accept_sampling(
             candidates=candidates,
             target_logits=target_logits,
@@ -83,6 +85,7 @@ class AcceptSampling:
             block_verification=block_verification,
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
+            return_target_probs=return_target_probs,
         )
 
     @classmethod
@@ -100,7 +103,8 @@ class AcceptSampling:
         block_verification: bool = False,
         uniform_samples: Optional[torch.Tensor] = None,
         uniform_samples_final: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_target_probs: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         return accept_sampling_triton(
             candidates=candidates,
             target_logits=target_logits,
@@ -113,6 +117,7 @@ class AcceptSampling:
             block_verification=block_verification,
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
+            return_target_probs=return_target_probs,
         )
 
 
@@ -182,7 +187,10 @@ def _accept_sampling_core(
     block_verification: bool,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_target_probs: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
+]:
     bs = candidates.shape[0]
     device = candidates.device
     plain = not sampling_info.facts.truncates
@@ -234,7 +242,8 @@ def _accept_sampling_core(
             )
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
-        return correct_len, cap_trim_lens, accept_index, predicts
+        # The split kernel folds the softmax in and never materializes the probs.
+        return correct_len, cap_trim_lens, accept_index, predicts, None
     # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
     # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
     if plain or (
@@ -314,7 +323,10 @@ def _accept_sampling_core(
         )
     else:
         cap_trim_lens = torch.zeros_like(correct_len)
-    return correct_len, cap_trim_lens, accept_index, predicts
+    if not return_target_probs or _is_npu:
+        # Not asked for, or the external NPU sampler may not leave them intact.
+        target_probs = None
+    return correct_len, cap_trim_lens, accept_index, predicts, target_probs
 
 
 def accept_sampling(
@@ -330,10 +342,11 @@ def accept_sampling(
     block_verification: bool = False,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_target_probs: bool = False,
+) -> tuple[torch.Tensor, ...]:
     bs = candidates.shape[0]
     device = candidates.device
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+    core = _accept_sampling_core(
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,
@@ -345,10 +358,14 @@ def accept_sampling(
         block_verification=block_verification,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        return_target_probs=return_target_probs,
     )
+    correct_len, cap_trim_lens, accept_index, predicts, target_probs = core
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
     bonus = predicts[accept_pos].to(torch.int64)
+    if return_target_probs:
+        return correct_len, bonus, cap_trim_lens, target_probs
     return correct_len, bonus, cap_trim_lens
 
 
@@ -404,8 +421,9 @@ def accept_sampling_triton(
     block_verification: bool = False,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+    return_target_probs: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    core = _accept_sampling_core(
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,
@@ -417,10 +435,14 @@ def accept_sampling_triton(
         block_verification=block_verification,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        return_target_probs=return_target_probs,
     )
+    correct_len, cap_trim_lens, accept_index, predicts, target_probs = core
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
     )
+    if return_target_probs:
+        return correct_len, bonus, cap_trim_lens, target_probs
     return correct_len, bonus, cap_trim_lens
 
 
