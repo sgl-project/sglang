@@ -303,6 +303,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             for flow in self._external_flows.values()
             if flow.load is not None and not flow.load_completed
         ]
+        # Admission and completion agree on the pending queues across TP/PP.
+        if not load_flows and not self._pending_stores:
+            return
         ready_loads, ready_stores = self.lmcache_connector.ready_prefix_counts(
             [flow.load for flow in load_flows],
             [pending.operation for pending in self._pending_stores],
@@ -921,6 +924,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         self.lmcache_connector.parallel_all_reduce(bounds, torch.distributed.ReduceOp.MIN)
         min_len, neg_max_len = bounds.tolist()
         resident_len = min_len // chunk_size * chunk_size
+        if not self._pending_stores:
+            # An idle poll also propagates heartbeat recovery. Do that before
+            # using the store cursor, not on every decode step.
+            self.lmcache_connector.ready_prefix_counts()
         store_start = self.lmcache_connector.get_store_start(req.rid, aligned_len)
         if resident_len <= store_start:
             return
