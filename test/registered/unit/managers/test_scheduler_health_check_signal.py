@@ -42,7 +42,7 @@ from sglang.test.scheduler_test_utils import (  # noqa: E402
     release_only_retirer,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestHealthCheckSignal(CustomTestCase):
@@ -205,7 +205,7 @@ class TestWaitingHealthCheckAck(CustomTestCase):
             ranked.append(list(waiting))
             raise _PriorityPassReached
 
-        s.policy = SimpleNamespace(
+        s.schedule_planner = SimpleNamespace(
             poll_storage_prefetches=lambda waiting: None, calc_priority=calc_priority
         )
         return s, ranked

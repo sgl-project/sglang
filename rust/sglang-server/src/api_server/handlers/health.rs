@@ -39,6 +39,9 @@ impl CoreHandle {
         if self.is_draining() {
             return Ok(HealthStatus::Draining);
         }
+        if self.thread_panicked() {
+            return Ok(HealthStatus::ThreadPanicked);
+        }
         if !self.is_serving() {
             return Ok(HealthStatus::NotReady);
         }
@@ -105,6 +108,11 @@ impl CoreHandle {
             // logged as Python logs one; the events themselves are not needed.
             if let Some(probe) = &mut probe {
                 probe.drain_ready(&mut Vec::new());
+            }
+            // A thread dying during the probe fails it too: the heartbeat may
+            // still move.
+            if self.thread_panicked() {
+                return Ok(HealthStatus::ThreadPanicked);
             }
             if self.response_activity() != baseline {
                 self.inner.drain.set_unhealthy(false);
@@ -195,6 +203,40 @@ mod tests {
     use crate::runtime::Runnable;
     use crate::tokenizer_manager::from_scheduler::{ActivityCounter, Dispatcher};
     use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
+
+    /// A runtime thread that dies of a panic while a probe waits fails that
+    /// probe, though scheduler output moves.
+    #[tokio::test]
+    async fn panic_during_a_probe_fails_it() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let activity: ActivityCounter = Default::default();
+        let handle = configured_handle(
+            intake_tx,
+            abort_tx,
+            8,
+            activity.clone(),
+            true,
+            false,
+            Vec::new(),
+        );
+        let probe = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.probe_health(Duration::from_secs(5)).await.unwrap() }
+        });
+        let verdict = tokio::time::timeout(Duration::from_secs(10), async {
+            let _probe = accept_intake(intake_rx.recv_async().await.unwrap());
+            handle
+                .inner
+                .thread_panics
+                .record_thread_death("test-pool", &"injected panic");
+            activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe.await.unwrap()
+        })
+        .await
+        .expect("the probe was submitted and answered");
+        assert_eq!(verdict, HealthStatus::ThreadPanicked);
+    }
 
     /// A busy scheduler skips the probe and acknowledges it after its next step.
     /// The dispatcher counts the acknowledgement as scheduler output, so the

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bisect
 import functools
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -442,8 +442,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    deferred_draft_kv = None
-
     def __init__(
         self,
         *,
@@ -488,8 +486,6 @@ class DraftBlockProposer:
                 )
             )
         )
-        # SGLANG_DSPARK_DEFER_CONTEXT_KV's draft KV store, set by its attach_draft.
-        self.deferred_draft_kv = None
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
@@ -509,6 +505,10 @@ class DraftBlockProposer:
     def noise(self) -> DraftNoise:
         return self._noise
 
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
+
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
 
@@ -527,6 +527,7 @@ class DraftBlockProposer:
         target_model,
         sampling_info,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -547,6 +548,7 @@ class DraftBlockProposer:
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
             anchor_prepared=anchor_prepared,
+            before_forward=before_forward,
         )
         draft_block_ids = fwd.draft_block_ids
 
@@ -677,18 +679,17 @@ class DraftBlockProposer:
         sampling_info,
         draft_sampler=None,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
         prefix_lens = batch.seq_lens
         positions_2d = verify_window.positions_2d
-        verify_cache_loc_2d = verify_window.verify_cache_loc_2d
 
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
         if not anchor_prepared:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
-        draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -714,7 +715,7 @@ class DraftBlockProposer:
             input_ids=draft_block_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix_lens,
-            out_cache_loc=draft_cache_loc,
+            out_cache_loc=None,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
             # Hand-built batch bypasses init_new: carry the scheduler's host
@@ -728,6 +729,14 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
+            draft_forward_batch.compute_spec_mrope_positions(
+                self.draft_model_runner, batch, seq_positions=draft_positions
+            )
         verify_window.iteration_ids.bind(
             draft_forward_batch,
             self.draft_model_runner.runner_ids,
@@ -740,9 +749,8 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        deferred_draft_kv = self.deferred_draft_kv
-        if deferred_draft_kv is not None:
-            deferred_draft_kv.before_draft_forward(
+        if before_forward is not None:
+            before_forward(
                 graph_bs=(
                     graph_runner.capture_bs[
                         bisect.bisect_left(graph_runner.capture_bs, bs)
@@ -754,8 +762,8 @@ class DraftBlockProposer:
             )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
-        # before_draft_forward took runs_graph as whether the graph writes the staging.
-        assert deferred_draft_kv is None or draft_out.can_run_graph == runs_graph
+        # before_forward took runs_graph as whether the graph writes the staging.
+        assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:
@@ -791,6 +799,9 @@ class DraftBlockProposer:
         forward_batch.is_extend_in_batch = batch.is_extend_in_batch
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
