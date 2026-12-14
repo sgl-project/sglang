@@ -19,8 +19,10 @@ Modules:
     planner.py   plan_graph_update(): the rule from a live-update Plan and the rank's inventory to a GraphPlan
     registry.py  GraphRegistry: template copies made at capture end, executable installs, the capture decorator
     driver.py    the CUDA driver calls on templates and executables
+    arguments.py kernel ABI checks, owned argument buffers and per-site pointer rebinding
+    topology.py  node ordering, dependency edits and replacement of linear node chains
     updater.py   CudaGraphUpdater: apply, verify, compact and undo a GraphPlan on the registered graphs
-    probe.py     what an op launches, from one call captured into a throwaway graph
+    probe.py     operator-specific argument decoding and verification with throwaway captures
     rank.py      GraphStep: what RankUpdater calls in SWAP_AND_FLUSH, REBUILD_AND_VERIFY and UNDO
     rpc.py       the development entry through Engine.collective_rpc until the /live_update route lands
 

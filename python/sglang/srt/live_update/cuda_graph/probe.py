@@ -8,13 +8,14 @@ a KernelSwap needs: equal configurations at every probed shape mark the launcher
 from __future__ import annotations
 
 import hashlib
+import struct
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver
+from sglang.srt.live_update.cuda_graph import arguments, driver, topology
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     TensorMeta,
@@ -54,6 +55,18 @@ def probe(fn: Callable[[], object]) -> list[tuple[KernelRef, Launch]]:
     return [(KernelRef(name=k.name, func=k.func), k.launch) for k in nodes]
 
 
+def _activation_shape(buffers: tuple[bytes, ...]) -> tuple[int, int]:
+    """Decode the dense ActivationParams ABI in elementwise/activation.cuh. Never dereference device pointers."""
+    if len(buffers) != 1 or len(buffers[0]) != 64:
+        raise ValueError("unknown ActivationParams layout")
+    src, dst, hidden, rows, experts, _, _, ids, padded, _ = struct.unpack(
+        "<QQIIQIfQQI4x", buffers[0]
+    )
+    if not (src and dst and hidden and rows) or src == dst or experts or ids or padded:
+        raise ValueError("expected a dense out-of-place activation")
+    return rows, 2 * hidden
+
+
 def activation_site(k: driver.KernelNode) -> tuple[int, int, Launch]:
     """Only the dense activation RPC and its ABI-compatible playground build use this decoder."""
     if not any(
@@ -61,7 +74,7 @@ def activation_site(k: driver.KernelNode) -> tuple[int, int, Launch]:
     ):
         raise GraphUpdateRefused("no captured shape decoder for " + k.name)
     try:
-        return (*driver.OwnedArgs(k).activation_shape(), k.launch)
+        return (*_activation_shape(arguments.OwnedArgs(k).buffers), k.launch)
     except ValueError as exc:
         raise GraphUpdateRefused(str(exc)) from exc
 
@@ -104,7 +117,7 @@ def activation_pdl_canary(
         # consumer's input, not just order two unrelated launches.
         for k, a, b in ((driver.kernel_node_at(producer), src, x), (node, x, out)):
             slots = {a.data_ptr(): 0, b.data_ptr(): 1}
-            if driver.OwnedArgs(k).bindings(slots) != ((0, 0, 0), (0, 8, 1)):
+            if arguments.OwnedArgs(k).bindings(slots) != ((0, 0, 0), (0, 8, 1)):
                 return None
         signature = driver.pdl_signature(data)
     except ValueError:
@@ -150,7 +163,7 @@ def canary(
         resolved = launch.resolve(k.launch) if launch is not None else k.launch
         # Check ABI and hardware limits before launching: repointing a single-struct node at a kernel
         # with a larger parameter struct otherwise reads past the buffer and kills the CUDA context.
-        if driver.swap_incompatibilities(
+        if arguments.swap_incompatibilities(
             k.func,
             new_ref.func,
             name=new_ref.name,
@@ -159,9 +172,9 @@ def canary(
         ):
             bad.append(label)
             continue
-        args = driver.OwnedArgs(k)
+        args = arguments.OwnedArgs(k)
         driver.set_params(
-            k.node, driver.node_params(k, args, func=new_ref.func, launch=launch)
+            k.node, arguments.node_params(k, args, func=new_ref.func, launch=launch)
         )
         graph_exec = driver.instantiate(template)
         try:
@@ -271,13 +284,13 @@ def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> Optional[Launch
     _new_graph, new, new_capture = _stateful_node(sample.new, swap.new)
     original = old.launch
     launch = swap.launch.resolve(old.launch) if swap.launch else old.launch
-    if launch != new.launch or driver.swap_incompatibilities(
+    if launch != new.launch or arguments.swap_incompatibilities(
         old.func, new.func, name=new.name, smem=launch.smem, block=launch.block
     ):
         return None
-    args = driver.OwnedArgs(old)
+    args = arguments.OwnedArgs(old)
     driver.set_params(
-        old.node, driver.node_params(old, args, func=new.func, launch=swap.launch)
+        old.node, arguments.node_params(old, args, func=new.func, launch=swap.launch)
     )
     executable = driver.instantiate(driver.as_graph(old_graph.raw_cuda_graph()))
     try:
@@ -290,7 +303,7 @@ def _check_stateful(swap: KernelSwap, sample: StatefulSample) -> Optional[Launch
             return None
         if sample.allocated_output:
             _check_allocated_output(
-                state, captured, new_capture, eager, args, driver.OwnedArgs(new)
+                state, captured, new_capture, eager, args, arguments.OwnedArgs(new)
             )
         want = snapshot()
         torch.cuda.synchronize()
@@ -433,7 +446,7 @@ class CapturedNode:
 
     kind: str  # "kernel" or "memset"
     params: object
-    args_buf: Optional[driver.OwnedArgs] = None
+    args_buf: Optional[arguments.OwnedArgs] = None
     src_node: object = None
     func: int = 0
     name: str = ""
@@ -446,7 +459,7 @@ def _build_captured_chain(
     if not added:
         raise GraphUpdateRefused(f"op {op}: new host launcher emitted no nodes")
     try:
-        ordered = driver.ordered_subgraph_nodes(graph, added, incident=incident)
+        ordered = topology.ordered_subgraph_nodes(graph, added, incident=incident)
     except ValueError as exc:
         raise GraphUpdateRefused(f"op {op}: {exc}") from exc
     chain: list[CapturedNode] = []
@@ -462,11 +475,11 @@ def _build_captured_chain(
                 raise GraphUpdateRefused(
                     f"op {op}: {k.name} is a collective kernel: every rank must verify and change it together"
                 )
-            args_buf = driver.OwnedArgs(k)
+            args_buf = arguments.OwnedArgs(k)
             chain.append(
                 CapturedNode(
                     kind="kernel",
-                    params=driver.node_params(k, args_buf),
+                    params=arguments.node_params(k, args_buf),
                     args_buf=args_buf,
                     src_node=k.node,
                     func=k.func,
@@ -563,7 +576,7 @@ def capture_op_params(
                 for f, t, d in driver.edges(raw)
                 if driver.is_programmatic(d)
             }
-        incident = driver.chain_edges(raw, chunk_added)
+        incident = topology.chain_edges(raw, chunk_added)
         for added, links in zip(chunk_added, incident, strict=True):
             chain = _build_captured_chain(
                 op, raw, added, allow_collective=allow_collective, incident=links
@@ -634,7 +647,9 @@ def region_launch(
             raise GraphUpdateRefused("private operator module mismatch")
         # The old build can own transient storage, not present in the frozen
         # boundary. The new build must have only bound pointers and fixed scalars.
-        before = [(k.func, k.launch, driver.OwnedArgs(k).bindings(slots)) for k in old]
+        before = [
+            (k.func, k.launch, arguments.OwnedArgs(k).bindings(slots)) for k in old
+        ]
         digest = hashlib.sha256(repr((before, after)).encode()).hexdigest()
         return f"private:{src}:{dst}:{digest}"
     scratch = site.kwargs.get("scratch")
@@ -849,11 +864,11 @@ def _bind_chain(template, site: OpSite) -> list[CapturedNode]:
     base = site.kwargs["scratch"].ptr if "scratch" in site.kwargs else 0
     result = []
     for kernel, node, values in template:
-        args = driver.OwnedArgs.bind_template(values, pointers, scratch=base)
+        args = arguments.OwnedArgs.bind_template(values, pointers, scratch=base)
         result.append(
             CapturedNode(
                 kind="kernel",
-                params=driver.node_params(kernel, args),
+                params=arguments.node_params(kernel, args),
                 args_buf=args,
                 src_node=kernel.node,
                 func=kernel.func,
@@ -1044,7 +1059,7 @@ def verify_region_swap(
                 fingerprint, _, chain = _launch_template(swap, site, chain)
             else:
                 fingerprint = region_launch(site, chain, modules)
-            driver.splice_chain(
+            topology.splice_chain(
                 raw, nodes, chain, pdl_safe=False, serialize_outputs=True
             )
             del tmp
@@ -1206,7 +1221,9 @@ def verify_op_swap(
         template = driver.as_graph(g.raw_cuda_graph())
         args_bufs = []
         try:
-            old_nodes = driver.ordered_subgraph_nodes(template, driver.nodes(template))
+            old_nodes = topology.ordered_subgraph_nodes(
+                template, driver.nodes(template)
+            )
             site = OpSite(
                 op=swap.op,
                 nodes=tuple(old_nodes),
@@ -1215,7 +1232,9 @@ def verify_op_swap(
             )
             tmp_gs, (new_chain,) = capture_op_params(new_fn, [site], warmup=False)
             args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
-            driver.splice_chain(template, old_nodes, new_chain, pdl_safe=swap.pdl_safe)
+            topology.splice_chain(
+                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
+            )
             del tmp_gs
             graph_exec = driver.instantiate(template)
         except (GraphUpdateRefused, ValueError, RuntimeError):
@@ -1303,7 +1322,7 @@ def verify_collective_swap(
                 )
             except ValueError:
                 resolved = None
-            if resolved is not None and not driver.swap_incompatibilities(
+            if resolved is not None and not arguments.swap_incompatibilities(
                 k.func,
                 swap.new.func,
                 name=swap.new.name,
@@ -1311,10 +1330,10 @@ def verify_collective_swap(
                 block=resolved.block,
             ):
                 try:
-                    args = driver.OwnedArgs(k)
+                    args = arguments.OwnedArgs(k)
                     driver.set_params(
                         k.node,
-                        driver.node_params(
+                        arguments.node_params(
                             k, args, func=swap.new.func, launch=swap.launch
                         ),
                     )
@@ -1397,7 +1416,9 @@ def verify_collective_op_swap(
         graph_exec = 0
         ready = False
         try:
-            old_nodes = driver.ordered_subgraph_nodes(template, driver.nodes(template))
+            old_nodes = topology.ordered_subgraph_nodes(
+                template, driver.nodes(template)
+            )
             site = OpSite(
                 op=swap.op,
                 nodes=tuple(old_nodes),
@@ -1408,7 +1429,9 @@ def verify_collective_op_swap(
                 new_fn, [site], warmup=False, allow_collective=True
             )
             args_bufs = [c.args_buf for c in new_chain if c.args_buf is not None]
-            driver.splice_chain(template, old_nodes, new_chain, pdl_safe=swap.pdl_safe)
+            topology.splice_chain(
+                template, old_nodes, new_chain, pdl_safe=swap.pdl_safe
+            )
             del tmp_gs
             graph_exec = driver.instantiate(template)
             ready = True

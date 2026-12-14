@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.live_update.cuda_graph import driver
+from sglang.srt.live_update.cuda_graph import arguments, driver, topology
 from sglang.srt.live_update.cuda_graph.spec import (
     RANDOM_KERNEL_MARKERS,
     GraphInventory,
@@ -135,7 +135,9 @@ class OpSite:
         return replace(self, kwargs={**self.kwargs, "scratch": _freeze_value(buf)})
 
 
-def stage_signature(site: OpSite, k: driver.KernelNode, args: driver.OwnedArgs) -> str:
+def stage_signature(
+    site: OpSite, k: driver.KernelNode, args: arguments.OwnedArgs
+) -> str:
     """Identify one local specialization without relying on the kernel's symbol alone.
 
     A host dispatcher can select different constexprs for the same old CUfunction.
@@ -217,7 +219,7 @@ def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
 
 def region_nodes(graph, nodes: tuple, *, incident=None) -> tuple:
     """Validate against the *finished* graph: later launches can add outgoing dependencies."""
-    ordered = driver.ordered_subgraph_nodes(graph, nodes, incident=incident)
+    ordered = topology.ordered_subgraph_nodes(graph, nodes, incident=incident)
     if not ordered:
         raise ValueError("empty region")
     for node in ordered:
@@ -232,7 +234,7 @@ def schedule_trace(graph, site: OpSite) -> tuple:
     """Fingerprint the actual DAG and the same launches without the extra waits."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
         raise ValueError("schedule verification requires a single rank")
-    ordered, chain, extra = driver.ordered_schedule(graph, site.nodes)
+    ordered, chain, extra = topology.ordered_schedule(graph, site.nodes)
     positions = {int(node): i for i, node in enumerate(ordered)}
     slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
     launches = []
@@ -240,7 +242,7 @@ def schedule_trace(graph, site: OpSite) -> tuple:
         k = driver.kernel_node_at(node)
         if is_collective(k.name) or any(tag in k.name for tag in RANDOM_KERNEL_MARKERS):
             raise ValueError("schedule contains a collective or RNG kernel")
-        launches.append((k.func, k.launch, driver.OwnedArgs(k).normalized(slots)))
+        launches.append((k.func, k.launch, arguments.OwnedArgs(k).normalized(slots)))
 
     def signature(edges):
         return sorted(
@@ -307,7 +309,7 @@ def stage_inventory(entries: Iterable[GraphEntry], name: str) -> dict[int, str]:
                 raise ValueError("stage requires exactly one kernel")
             k = kernels.pop(node)
             symbols.add(k.name)
-            signatures[node] = stage_signature(site, k, driver.OwnedArgs(k))
+            signatures[node] = stage_signature(site, k, arguments.OwnedArgs(k))
         other.update(k.name for k in kernels.values())
     if symbols & other:
         raise ValueError("unrecorded launch of a stage kernel")
@@ -404,7 +406,7 @@ class GraphRegistry:
             self._pending_errors.setdefault(int(cap_graph), {})[op_id] = "empty call"
             return out
         try:
-            ordered = tuple(driver.ordered_subgraph_nodes(cap_graph, added))
+            ordered = tuple(topology.ordered_subgraph_nodes(cap_graph, added))
             f_args = tuple(_freeze_value(a) for a in args)
             f_kwargs = {k: _freeze_value(v) for k, v in kwargs.items()}
         except (ValueError, _Unfreezable) as exc:
@@ -435,7 +437,7 @@ class GraphRegistry:
             if site.region_signature:
                 try:
                     if site.schedule_only:
-                        nodes, _, _ = driver.ordered_schedule(raw, nodes)
+                        nodes, _, _ = topology.ordered_schedule(raw, nodes)
                     else:
                         nodes = region_nodes(raw, nodes)
                 except ValueError as exc:

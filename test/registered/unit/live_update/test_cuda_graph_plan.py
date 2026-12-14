@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import msgspec
 
+import sglang.srt.live_update.cuda_graph.arguments as arguments
+import sglang.srt.live_update.cuda_graph.topology as topology
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -63,9 +65,9 @@ def _swap(**kw) -> KernelSwap:
 class TestTemplateArgs(CustomTestCase):
     def test_normalize_only_declared_alignment_gaps(self):
         raw = (91).to_bytes(8, "little") + b"\x03\x00\x00\x00" + b"fake"
-        args = driver.OwnedArgs.bind_template((raw,), ())
+        args = arguments.OwnedArgs.bind_template((raw,), ())
         values = args.template(((0, "u32", "align8"),), (91,))
-        rebound = driver.OwnedArgs.bind_template(values, (92,))
+        rebound = arguments.OwnedArgs.bind_template(values, (92,))
         ptr = ctypes.c_void_p.from_address(rebound.address).value
         self.assertEqual(
             ctypes.string_at(ptr, 16), (92).to_bytes(8, "little") + raw[8:12] + bytes(4)
@@ -85,7 +87,7 @@ class TestTemplateArgs(CustomTestCase):
             + b"\x10\x00\x04\x00"
             + bytes(4)
         )
-        original = driver.OwnedArgs.bind_template((raw,), ())
+        original = arguments.OwnedArgs.bind_template((raw,), ())
         schema = ((0, "scratch", "u32", "pad32"),)
         bound = set()
         args = original.template(
@@ -95,7 +97,7 @@ class TestTemplateArgs(CustomTestCase):
             chain_bound=bound,
         )
         self.assertEqual(bound, {0})
-        copy = driver.OwnedArgs.bind_template(args, (101,), scratch=1024)
+        copy = arguments.OwnedArgs.bind_template(args, (101,), scratch=1024)
         ptr = ctypes.c_void_p.from_address(copy.address).value
         self.assertEqual(
             ctypes.string_at(ptr, len(raw)),
@@ -153,7 +155,7 @@ class TestTemplateArgs(CustomTestCase):
         with patch.object(
             driver, "param_layout", return_value=tuple((0, len(b)) for b in raw)
         ):
-            owned = driver.OwnedArgs(k)
+            owned = arguments.OwnedArgs(k)
         for buf in buffers:
             ctypes.memset(ctypes.addressof(buf), 0, len(buf))
 
@@ -164,7 +166,7 @@ class TestTemplateArgs(CustomTestCase):
         self.assertEqual(read(owned), raw)
         values = owned.template((1, "scalar", 0, "null"), ptrs)
         rebound = [
-            driver.OwnedArgs.bind_template(values, (a, b))
+            arguments.OwnedArgs.bind_template(values, (a, b))
             for a, b in ((31, 32), (41, 42))
         ]
         del owned
@@ -180,7 +182,7 @@ class TestTemplateArgs(CustomTestCase):
             )
 
     def test_unknown_pointer_or_opaque_template_is_not_a_scalar(self):
-        args = driver.OwnedArgs.bind_template((0, 1, 2), (17, 29, 0x7F0000000000))
+        args = arguments.OwnedArgs.bind_template((0, 1, 2), (17, 29, 0x7F0000000000))
         for schema in (
             (0, 1),
             (0, 1, "scalar"),
@@ -191,7 +193,7 @@ class TestTemplateArgs(CustomTestCase):
         ):
             with self.subTest(schema=schema), self.assertRaises(ValueError):
                 args.template(schema, (17, 29))
-        opaque = driver.OwnedArgs.bind_template((0, bytes(16)), (17,))
+        opaque = arguments.OwnedArgs.bind_template((0, bytes(16)), (17,))
         with self.assertRaises(ValueError):
             opaque.template((0, "scalar"), (17,))
         with self.assertRaises(ValueError):
@@ -231,12 +233,12 @@ class TestGraphSplice(CustomTestCase):
             with (
                 patch.object(driver, "edges", return_value=links) as scan,
                 patch.object(driver, "destroy_node"),
-                patch.object(driver, "_add_chain", side_effect=[[1], [3]]),
+                patch.object(topology, "_add_chain", side_effect=[[1], [3]]),
                 patch.object(
                     driver, "add_edge", lambda _, *args: reconnected.append(args)
                 ),
             ):
-                result = driver.splice_chains(
+                result = topology.splice_chains(
                     None, edits, pdl_safe=True, serialize_outputs=serialize
                 )
                 self.assertEqual(result, [[1], [3]])
@@ -251,7 +253,7 @@ class TestGraphSplice(CustomTestCase):
                 patch.object(driver, "destroy_node") as delete,
             ):
                 with self.assertRaisesRegex(ValueError, error):
-                    driver.splice_chains(
+                    topology.splice_chains(
                         None,
                         [([1, 2], [1]), ([3], [2])],
                         pdl_safe=False,
@@ -259,7 +261,7 @@ class TestGraphSplice(CustomTestCase):
                     )
                 delete.assert_not_called()
         with self.assertRaisesRegex(ValueError, "overlapping"):
-            driver.splice_chains(
+            topology.splice_chains(
                 None,
                 [([1, 2], [1]), ([2], [2])],
                 pdl_safe=False,

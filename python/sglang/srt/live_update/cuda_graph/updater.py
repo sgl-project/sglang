@@ -20,6 +20,8 @@ from typing import Callable, Mapping, Optional, Sequence
 
 import torch
 
+import sglang.srt.live_update.cuda_graph.arguments as arguments
+import sglang.srt.live_update.cuda_graph.topology as topology
 from sglang.srt.live_update.cuda_graph import driver, native
 from sglang.srt.live_update.cuda_graph.planner import (
     launch_coverage_error,
@@ -394,7 +396,7 @@ class CudaGraphUpdater:
                 for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
                     chains = [site.nodes for _, site in group]
                     try:
-                        incident = driver.chain_edges(entry.template, chains)
+                        incident = topology.chain_edges(entry.template, chains)
                         for nodes, links in zip(chains, incident, strict=True):
                             region_nodes(entry.template, nodes, incident=links)
                     except ValueError as exc:
@@ -524,10 +526,10 @@ class CudaGraphUpdater:
                         for old_n, spec in zip(site.nodes, chain):
                             if spec.kind == "kernel":
                                 old_k = driver.kernel_node_at(old_n)
-                                old_args = driver.OwnedArgs(old_k)
+                                old_args = arguments.OwnedArgs(old_k)
                                 receipt._keep.append(old_args)
                                 undo.append(
-                                    (old_n, driver.node_params(old_k, old_args))
+                                    (old_n, arguments.node_params(old_k, old_args))
                                 )
                                 attr_undo.append(
                                     (old_n, driver.find_in_clone(old_n, attr_backup))
@@ -632,12 +634,12 @@ class CudaGraphUpdater:
                                         driver.set_memset_params(old_n, spec.params)
                                 if not pdl_safe and chain[0].kind == "kernel":
                                     receipt.nodes += (
-                                        driver.serialize_inputs(work, work_old[0]) > 0
+                                        topology.serialize_inputs(work, work_old[0]) > 0
                                     )
                                 site_overrides[id(site)] = tuple(work_old)
                             else:
                                 try:
-                                    new_work_nodes = driver.splice_chain(
+                                    new_work_nodes = topology.splice_chain(
                                         work,
                                         work_old,
                                         chain,
@@ -667,7 +669,7 @@ class CudaGraphUpdater:
                                         )
                                         for nodes, chain in regions
                                     ]
-                                    created = driver.splice_chains(
+                                    created = topology.splice_chains(
                                         work,
                                         mapped,
                                         pdl_safe=False,
@@ -904,7 +906,7 @@ class CudaGraphUpdater:
             else:
                 smem = max(k.params.sharedMemBytes for k in nodes)
                 block = None
-            reasons += driver.swap_incompatibilities(
+            reasons += arguments.swap_incompatibilities(
                 old, new, name=swap.new.name, smem=smem, block=block
             )
             if not swap.pdl_safe and swap.new.name not in serialized:
@@ -933,13 +935,13 @@ class CudaGraphUpdater:
             swap = next((s for s in gp.swaps if _matches(k, s.old)), None)
             if swap is None:
                 continue
-            args = driver.OwnedArgs(k)
+            args = arguments.OwnedArgs(k)
             keep.append(args)
             if undo is not None:
-                undo.append((k.node, driver.node_params(k, args)))
+                undo.append((k.node, arguments.node_params(k, args)))
             driver.set_params(
                 k.node,
-                driver.node_params(k, args, func=swap.new.func, launch=swap.launch),
+                arguments.node_params(k, args, func=swap.new.func, launch=swap.launch),
             )
             n += 1
         if gp.edits:
@@ -947,11 +949,13 @@ class CudaGraphUpdater:
             for edit in gp.edits:
                 for k in [k for k in ks if _matches(k, edit.kernel)]:
                     if edit.kind is EditKind.SERIALIZE_INPUTS:
-                        n += driver.serialize_inputs(template, k.node) > 0
+                        n += topology.serialize_inputs(template, k.node) > 0
                     else:
-                        args = driver.OwnedArgs(k)
+                        args = arguments.OwnedArgs(k)
                         keep.append(args)
-                        driver.add_copy_after(template, k, args)
+                        topology.add_copy_after(
+                            template, k.node, arguments.node_params(k, args)
+                        )
                         n += 1
         return n
 
