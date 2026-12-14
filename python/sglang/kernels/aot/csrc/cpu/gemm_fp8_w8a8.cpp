@@ -15,17 +15,10 @@ namespace {
 #define PER_ROW 2
 #define PER_GROUP 3
 
-static bool cpublas_checked = false;
-static bool cpublas_can_pack = false;
-
 bool cpublas_could_pack() {
-  // the could_pack check requires AMX support implicitly
-  if (cpublas_checked) {
-    return cpublas_can_pack;
-  }
-  cpublas_can_pack = at::native::cpublas::could_pack(at::kFloat8_e4m3fn);
-  cpublas_checked = true;
-  return cpublas_can_pack;
+  // the could_pack check requires AMX support implicitly; a function-local static is initialized thread-safely
+  static const bool can_pack = at::native::cpublas::could_pack(at::kFloat8_e4m3fn);
+  return can_pack;
 }
 
 #if defined(CPU_CAPABILITY_AVX512)
