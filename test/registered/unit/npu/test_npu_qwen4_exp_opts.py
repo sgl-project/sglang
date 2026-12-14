@@ -594,6 +594,145 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         finally:
             _clear_hyperconnection_caches(hc_mod)
 
+    def test_gated_residual_npu_fused_down_inference_mode_and_direct_reload(self):
+        from sglang.srt.layers import hyperconnection as hc_mod
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+
+        cfg = hc_mod.HyperConnectionConfig(
+            hc_count=4,
+            hidden_size=64,
+            params_dtype=torch.bfloat16,
+            hc_lowrank=16,
+            rms_norm_eps=1e-6,
+            hc_per_branch_norm=True,
+        )
+
+        def fake_hc_mix(x, down, up, hc, hs, *, return_extra_rows=0):
+            return torch.zeros((x.shape[0], hs), dtype=x.dtype)
+
+        def fake_hc_combine(
+            block,
+            residual,
+            normed,
+            weight,
+            hc,
+            hs,
+            *,
+            norm_weight=None,
+            norm_eps=1e-6,
+            precomputed_gates=None,
+        ):
+            return residual.clone()
+
+        mod_hc = types.ModuleType("sgl_kernel_npu.operators.hyper_conn")
+        mod_hc.hc_mix = fake_hc_mix
+        mod_hc.hc_combine = fake_hc_combine
+
+        try:
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(hc_mod, "_is_npu", True),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=False,
+                ),
+                patch.dict(
+                    sys.modules,
+                    {"sgl_kernel_npu.operators.hyper_conn": mod_hc},
+                ),
+            ):
+                # Case 1: Cache populated inside inference_mode(), then updated outside
+                # inference_mode() via direct update, weight_loader, and load_state_dict.
+                gr = hc_mod.GatedResidual(cfg).to(torch.bfloat16)
+                with torch.inference_mode():
+                    fused_w = gr._get_npu_fused_down_weight()
+                self.assertIsNotNone(fused_w)
+                self.assertTrue(fused_w.is_inference())
+                old_ptr = fused_w.data_ptr()
+
+                # Direct weight update (load_format="direct") must refresh in-place
+                # without leaving stale weights or failing on inference tensor copy_.
+                direct_down = torch.randn_like(gr.input_mix_weight_down.weight)
+                direct_bw = torch.randn_like(gr.block_inject_weight.weight)
+                _model_load_weights_direct(
+                    gr,
+                    [
+                        ("input_mix_weight_down.weight", direct_down),
+                        ("block_inject_weight.weight", direct_bw),
+                    ],
+                )
+                refreshed = gr._get_npu_fused_down_weight()
+                self.assertIs(refreshed, fused_w)
+                self.assertEqual(refreshed.data_ptr(), old_ptr)
+                torch.testing.assert_close(refreshed[:16], direct_down)
+                torch.testing.assert_close(refreshed[16:20], direct_bw)
+                self.assertEqual(refreshed[20:].abs().max().item(), 0.0)
+
+                # weight_loader outside inference_mode() must also refresh in-place.
+                loader_down = torch.randn_like(gr.input_mix_weight_down.weight)
+                loader_bw = torch.randn_like(gr.block_inject_weight.weight)
+                gr.input_mix_weight_down.weight.weight_loader(
+                    gr.input_mix_weight_down.weight, loader_down
+                )
+                gr.block_inject_weight.weight.weight_loader(
+                    gr.block_inject_weight.weight, loader_bw
+                )
+                refreshed = gr._get_npu_fused_down_weight()
+                self.assertIs(refreshed, fused_w)
+                self.assertEqual(refreshed.data_ptr(), old_ptr)
+                torch.testing.assert_close(refreshed[:16], loader_down)
+                torch.testing.assert_close(refreshed[16:20], loader_bw)
+
+                # load_state_dict outside inference_mode() must also refresh in-place.
+                sd = gr.state_dict()
+                sd_down = torch.randn_like(gr.input_mix_weight_down.weight)
+                sd_bw = torch.randn_like(gr.block_inject_weight.weight)
+                sd["input_mix_weight_down.weight"] = sd_down
+                sd["block_inject_weight.weight"] = sd_bw
+                gr.load_state_dict(sd)
+                refreshed = gr._get_npu_fused_down_weight()
+                self.assertIs(refreshed, fused_w)
+                self.assertEqual(refreshed.data_ptr(), old_ptr)
+                torch.testing.assert_close(refreshed[:16], sd_down)
+                torch.testing.assert_close(refreshed[16:20], sd_bw)
+
+                # Case 2: Inference-tensor parameters must not fail on ._version and
+                # must still refresh in-place on direct weight updates.
+                with torch.inference_mode():
+                    gr_inf = hc_mod.GatedResidual(cfg).to(torch.bfloat16)
+                self.assertTrue(gr_inf.input_mix_weight_down.weight.is_inference())
+                self.assertTrue(gr_inf.block_inject_weight.weight.is_inference())
+                with torch.inference_mode():
+                    fused_inf = gr_inf._get_npu_fused_down_weight()
+                self.assertIsNotNone(fused_inf)
+                inf_ptr = fused_inf.data_ptr()
+                torch.testing.assert_close(
+                    fused_inf[:16], gr_inf.input_mix_weight_down.weight
+                )
+                torch.testing.assert_close(
+                    fused_inf[16:20], gr_inf.block_inject_weight.weight
+                )
+
+                inf_down = torch.randn_like(gr_inf.input_mix_weight_down.weight)
+                inf_bw = torch.randn_like(gr_inf.block_inject_weight.weight)
+                _model_load_weights_direct(
+                    gr_inf,
+                    [
+                        ("input_mix_weight_down.weight", inf_down),
+                        ("block_inject_weight.weight", inf_bw),
+                    ],
+                )
+                refreshed_inf = gr_inf._get_npu_fused_down_weight()
+                self.assertIs(refreshed_inf, fused_inf)
+                self.assertEqual(refreshed_inf.data_ptr(), inf_ptr)
+                torch.testing.assert_close(refreshed_inf[:16], inf_down)
+                torch.testing.assert_close(refreshed_inf[16:20], inf_bw)
+                self.assertEqual(refreshed_inf[20:].abs().max().item(), 0.0)
+        finally:
+            _clear_hyperconnection_caches(hc_mod)
+
     def test_fused_qwen4_short_conv_state_npu_fast_path_and_slot0_immutable(self):
         if not (hasattr(torch, "npu") and torch.npu.is_available()):
             self.skipTest("Requires Ascend NPU")
@@ -655,6 +794,27 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             def _forward_router_experts(self, hidden_states, defer_finalize=False):
                 return hidden_states.clone()
 
+        class _FakeDeviceTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, data, fake_device):
+                obj = torch.Tensor._make_subclass(cls, data, require_grad=False)
+                obj._fake_device = fake_device
+                return obj
+
+            @property
+            def device(self):
+                return self._fake_device
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                res = super().__torch_function__(func, types, args, kwargs or {})
+                if isinstance(res, _FakeDeviceTensor):
+                    for a in args:
+                        if isinstance(a, _FakeDeviceTensor):
+                            res._fake_device = a._fake_device
+                            break
+                return res
+
         hidden = torch.randn((4, 8), dtype=torch.bfloat16)
         block = _DummyBlock(with_bias=False)
         calls = []
@@ -666,19 +826,82 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
 
         with (
             patch.object(qwen2_moe, "_is_npu", True),
-            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
-            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
-        ):
-            out_fused = block.forward(hidden.clone())
-        self.assertEqual(calls, [((4, 8), (8,))])
-
-        with (
-            patch.object(qwen2_moe, "_is_npu", True),
             patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", None),
             patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
         ):
             out_fallback = block.forward(hidden.clone())
-        torch.testing.assert_close(out_fused, out_fallback, atol=2e-2, rtol=2e-2)
+
+        # CPU tensors must stay off the NPU fused gate kernel.
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
+        ):
+            out_cpu = block.forward(hidden.clone())
+        self.assertEqual(calls, [])
+        torch.testing.assert_close(out_cpu, out_fallback, atol=0.0, rtol=0.0)
+
+        # Device mismatch (npu:0 hidden vs cpu weight or npu:1 weight) must stay off.
+        npu_dev0 = SimpleNamespace(type="npu", index=0)
+        npu_dev1 = SimpleNamespace(type="npu", index=1)
+        hidden_npu0 = _FakeDeviceTensor(hidden.clone(), npu_dev0)
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
+        ):
+            out_mismatch_cpu = block.forward(hidden_npu0)
+        self.assertEqual(calls, [])
+        torch.testing.assert_close(
+            out_mismatch_cpu.as_subclass(torch.Tensor), out_fallback, atol=0.0, rtol=0.0
+        )
+
+        class _FakeGate(torch.nn.Module):
+            def __init__(self, weight, bias=None):
+                super().__init__()
+                self.weight = weight
+                self.bias = bias
+
+            def forward(self, h):
+                return torch.nn.functional.linear(
+                    h.as_subclass(torch.Tensor),
+                    self.weight.as_subclass(torch.Tensor),
+                    self.bias,
+                )
+
+        orig_gate = block.shared_expert_gate
+        block.shared_expert_gate = _FakeGate(
+            _FakeDeviceTensor(orig_gate.weight.detach().clone(), npu_dev1),
+            bias=None,
+        )
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
+        ):
+            out_mismatch_npu = block.forward(
+                _FakeDeviceTensor(hidden.clone(), npu_dev0)
+            )
+        self.assertEqual(calls, [])
+        torch.testing.assert_close(
+            out_mismatch_npu.as_subclass(torch.Tensor), out_fallback, atol=0.0, rtol=0.0
+        )
+
+        # Matching NPU devices dispatch to the fused NPU kernel.
+        block.shared_expert_gate = _FakeGate(
+            _FakeDeviceTensor(orig_gate.weight.detach().clone(), npu_dev0),
+            bias=None,
+        )
+        with (
+            patch.object(qwen2_moe, "_is_npu", True),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
+        ):
+            out_fused = block.forward(_FakeDeviceTensor(hidden.clone(), npu_dev0))
+        self.assertEqual(calls, [((4, 8), (8,))])
+        torch.testing.assert_close(
+            out_fused.as_subclass(torch.Tensor), out_fallback, atol=2e-2, rtol=2e-2
+        )
 
     def test_qwen4_exp_qsa_dense_fia_skip_scoring_and_reuse(self):
         from types import SimpleNamespace

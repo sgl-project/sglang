@@ -891,6 +891,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and _npu_fused_gate_sigmoid_mul_add is not None
             and self.shared_expert_gate is not None
             and getattr(self.shared_expert_gate, "bias", None) is None
+            and hidden_states.device.type == "npu"
+            and self.shared_expert_gate.weight.device == hidden_states.device
         )
         use_fused_gate = (
             self.shared_expert_gate is not None

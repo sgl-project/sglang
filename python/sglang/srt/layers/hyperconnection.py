@@ -322,6 +322,12 @@ class GatedResidual(nn.Module):
             self.block_inject_weight.weight.weight_loader = (
                 self._make_npu_fused_down_weight_loader()
             )
+            self.input_mix_weight_down.weight._post_weight_load_hook = (
+                self._on_npu_fused_down_weight_updated
+            )
+            self.block_inject_weight.weight._post_weight_load_hook = (
+                self._on_npu_fused_down_weight_updated
+            )
             self.register_load_state_dict_post_hook(
                 lambda module, _incompatible: module._sync_npu_fused_down_cache()
             )
@@ -433,13 +439,16 @@ class GatedResidual(nn.Module):
 
         return _loader
 
+    def _on_npu_fused_down_weight_updated(self, _param: torch.Tensor) -> None:
+        self._sync_npu_fused_down_cache()
+
     @staticmethod
     def _npu_fused_down_cache_key(down: torch.Tensor, bw: torch.Tensor) -> tuple:
         return (
             down.data_ptr(),
             bw.data_ptr(),
-            down._version,
-            bw._version,
+            None if down.is_inference() else down._version,
+            None if bw.is_inference() else bw._version,
             down.shape,
             bw.shape,
             down.dtype,
@@ -480,7 +489,7 @@ class GatedResidual(nn.Module):
             and fused.dtype == down.dtype
             and fused.device == down.device
         ):
-            with torch.no_grad():
+            with torch.inference_mode():
                 fused[: down.shape[0]].copy_(down)
                 fused[down.shape[0] : total_rows].copy_(bw)
                 if padded_rows > total_rows:
@@ -522,10 +531,11 @@ class GatedResidual(nn.Module):
                 return cached[1]
         total_rows = down.shape[0] + bw.shape[0]
         pad = (16 - (total_rows % 16)) % 16
-        parts = [down, bw]
-        if pad > 0:
-            parts.append(down.new_zeros((pad, down.shape[1])))
-        fused = torch.cat(parts, dim=0).contiguous()
+        with torch.no_grad():
+            parts = [down, bw]
+            if pad > 0:
+                parts.append(down.new_zeros((pad, down.shape[1])))
+            fused = torch.cat(parts, dim=0).contiguous()
         self._npu_fused_down_cache = (key, fused)
         return fused
 
