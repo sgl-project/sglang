@@ -281,8 +281,9 @@ class Parallel(msgspec.Struct):
     ] = False
     dense_dwdp_size: A[
         Optional[int],
-        "DWDP group size for the dense weights (attention projections, shared "
-        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
+        "DWDP group size for eligible dense weights: KDA and MLA attention "
+        "projections, latent MoE projections, the MoE routing gate, and shared "
+        "experts. Each rank keeps 1/N and gathers a layer over NVLink before it "
         "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
         "attention-DP size.",
     ] = None
