@@ -2552,7 +2552,10 @@ class LowRatioCompressAscendBackendMixin:
         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
             metadata.kernel_metadata = {}
         if not is_npu_arch35():
-            # BF16 SMLA and its AICPU metadata have a fixed, shared ABI. Do not
+            # BF16 SMLA metadata length is dynamic on newer cann/ops-transformer
+            # (aligned to 1024 by available AI Core counts, e.g. 1024 on A3 vs
+            # 2048 on older releases). Probe once and size the persistent graph
+            # buffer from the producer output instead of hardcoding 2048. Do not
             # probe MQSMLA/QLI or allocate packed-index metadata on A3.
             probe_batch = (
                 forward_batch
@@ -2562,26 +2565,25 @@ class LowRatioCompressAscendBackendMixin:
             for ratio in (0, *self._dsv41_low_ratios()):
                 attention_type = "win" if ratio == 0 else f"c{ratio}a"
                 key = f"kernel_metadata_{attention_type}"
-                buf = self.graph_metadata.get(key)
-                if buf is None or buf.numel() != 2048:
-                    buf = torch.zeros(2048, dtype=torch.int32, device=device)
-                    self.graph_metadata[key] = buf
                 # Warmup/capture uses this table before the first replay
                 # refresh; an all-zero allocation is not a valid schedule.
-                buf.copy_(
-                    _dsv41_a3_ops().metadata(
-                        self._dsv4_q_head_num,
-                        1,
-                        self._dsv4_head_dim,
-                        batch_size=bs,
-                        has_ori_kv=True,
-                        has_cmp_kv=ratio > 0,
-                        cmp_topk=self._dsv4_index_topk if ratio else 0,
-                        **self._dsv41_a3_attention_kwargs(
-                            probe_batch, ratio, metadata=metadata
-                        ),
-                    )
+                probe = _dsv41_a3_ops().metadata(
+                    self._dsv4_q_head_num,
+                    1,
+                    self._dsv4_head_dim,
+                    batch_size=bs,
+                    has_ori_kv=True,
+                    has_cmp_kv=ratio > 0,
+                    cmp_topk=self._dsv4_index_topk if ratio else 0,
+                    **self._dsv41_a3_attention_kwargs(
+                        probe_batch, ratio, metadata=metadata
+                    ),
                 )
+                buf = self.graph_metadata.get(key)
+                if buf is None or buf.shape != probe.shape:
+                    buf = torch.zeros_like(probe)
+                    self.graph_metadata[key] = buf
+                buf.copy_(probe)
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
