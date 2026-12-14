@@ -107,6 +107,7 @@ class _Installed:
     old_template: object  # None for compaction: the live template never changed owners.
     old_exec: int  # 0: torch's executable
     new_exec: int
+    old_updated: bool  # The displaced executable had been updated in place.
     # Displacing torch's executable with one made from the live template (compaction): a copy of what torch's
     # executable was made from, since later in-place patches of the live template do not reach it.
     torch_copy: object = None
@@ -664,10 +665,10 @@ class CudaGraphUpdater:
                         except Exception:
                             driver.destroy_graph(work)
                             raise
-                    elif gp.compact:
-                        self._install(e, e.template, receipt)
                     else:
                         self._updated.add(e)
+                        if gp.compact:
+                            self._install(e, e.template, receipt)
                 else:
                     work = driver.clone(e.template)
                     site_overrides: dict[int, tuple] = {}
@@ -797,12 +798,14 @@ class CudaGraphUpdater:
         return receipt
 
     def compact(self) -> GraphReceipt:
-        """Instantiate every graph updated in place again and install it: replay cost returns to a fresh capture's."""
+        """Reinstantiate graphs updated in place, skipping stale templates that need recapture."""
         receipt = GraphReceipt(action=GraphAction.REINSTANTIATE)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         try:
-            for e in [e for e in self.registry.entries() if e in self._updated]:
+            for e in self.registry.entries():
+                if e not in self._updated or e.stale:
+                    continue
                 self._install(e, e.template, receipt)
                 receipt.graphs += 1
         except Exception:
@@ -826,6 +829,10 @@ class CudaGraphUpdater:
                 self.registry.install(e, rec.old_exec)
             else:
                 self.registry.uninstall(e)
+            if rec.old_updated:
+                self._updated.add(e)
+            else:
+                self._updated.discard(e)
             driver.destroy_exec(rec.new_exec)
             if rec.torch_copy is not None:
                 driver.destroy_graph(rec.torch_copy)
@@ -844,6 +851,9 @@ class CudaGraphUpdater:
                 rec.restore()
             except Exception:
                 failed.append(e.tag)
+            else:
+                if rec.published:
+                    self._updated.add(e)
         receipt._installs.clear()
         receipt._patched.clear()
         if failed:
@@ -1069,8 +1079,16 @@ class CudaGraphUpdater:
             raise
         receipt._installs.append(
             _Installed(
-                e, displaced, previous, new_exec, torch_copy, old_sites, e.scratch
+                e,
+                displaced,
+                previous,
+                new_exec,
+                old_updated=e in self._updated,
+                torch_copy=torch_copy,
+                old_sites=old_sites,
+                old_scratch=e.scratch,
             )
         )
+        self._updated.discard(e)
         e.template, e.sites = template, sites
         receipt.installed += 1
