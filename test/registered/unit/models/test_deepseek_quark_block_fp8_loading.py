@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
@@ -64,12 +65,12 @@ def _weight_updater(model):
         tp_rank=0,
         device="cpu",
         gpu_id=0,
-        model_config=SimpleNamespace(dtype=torch.float32),
+        model_config=SimpleNamespace(dtype=torch.float32, model_path="original"),
         custom_weight_loaders={},
         get_model=lambda: model,
         update_model_fields=MagicMock(),
         recapture_cuda_graph=None,
-        get_model_runner=lambda: None,
+        get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
     )
 
 
@@ -149,18 +150,19 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         self.assertIsNone(target.loaded)
         self.assertEqual(loader.discard_pending_weight_halves(), [_KV_A_SCALE])
 
-    def test_disk_retry_cannot_pair_halves_from_different_attempts(self):
-        """A retry missing half a fused weight must fail even if the first read had it."""
+    def test_disk_retry_and_rollback_cannot_pair_halves_from_different_loads(self):
+        """Neither the retry nor the rollback can complete a previous load's pair."""
         target = _FakeParam()
         loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
         disk_loads = [
             [(_Q_A_SCALE, torch.ones((2, 3)))],
             [(_KV_A_SCALE, torch.ones((1, 3)))],
+            [(_Q_A_SCALE, torch.ones((2, 3)))],
         ]
 
         def load_weights_and_postprocess(model, weights, target_device):
             model.do_load_weights(disk_loads.pop(0))
-            if disk_loads:
+            if len(disk_loads) == 2:
                 raise RuntimeError("truncated checkpoint")
 
         model_loader = MagicMock(spec=DefaultModelLoader)
@@ -173,7 +175,6 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                 "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
-            patch(f"{module}.LoadConfig"),
             patch(f"{module}.get_pp_stage_load_group"),
             patch(f"{module}.get_available_gpu_memory", return_value=0.0),
             patch(f"{module}.get_model_loader", return_value=model_loader),
@@ -186,6 +187,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
 
         self.assertFalse(success)
         self.assertIn(_KV_A_SCALE, message)
+        self.assertIn("Rollback failed", message)
+        self.assertIn(_Q_A_SCALE, loader._weights_invalid_error)
         self.assertIsNone(target.loaded)
         self.assertEqual(loader.discard_pending_weight_halves(), [])
 

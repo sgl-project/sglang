@@ -175,7 +175,9 @@ def _make_updater(model):
         get_model=lambda: model,
         update_model_fields=lambda model, **kwargs: None,
         recapture_cuda_graph=lambda: None,
-        get_model_runner=lambda: SimpleNamespace(server_args=get_server_args()),
+        get_model_runner=lambda: SimpleNamespace(
+            server_args=get_server_args(), load_config=LoadConfig(load_format="auto")
+        ),
     )
 
 
@@ -194,15 +196,16 @@ def _canonical_shapes():
 
 class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
     def test_parallel_disk_reload_restores_before_expert_copies(self) -> None:
-        """A disk retry must reload every expert from the requested checkpoint."""
-        for fail_post_load in (False, True):
-            with self.subTest(fail_post_load=fail_post_load):
+        """Parallel disk loads and fallback loads must preserve every expert's bytes."""
+        for failures in (0, 1, 2):
+            with self.subTest(failures=failures):
                 method, layer = self._cold_load(seed=0)
                 model = _ParallelExpertModel(layer)
                 updater = _make_updater(model)
                 loader = DefaultModelLoader(LoadConfig(load_format="auto"))
-                updated = _FakeMoELayer(method, seed=1)
-                _, reference = self._cold_load(seed=1)
+                source = _FakeMoELayer(method, seed=1)
+                fallback = _FakeMoELayer(method, seed=0)
+                _, reference = self._cold_load(seed=0 if failures == 2 else 1)
                 paths = []
                 pointers = {name: param.data_ptr() for name, param in _weights(layer)}
                 barrier = threading.Barrier(2)
@@ -228,20 +231,21 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                     nonlocal post_load_count
                     original_post_load(layer)
                     post_load_count += 1
-                    if fail_post_load and post_load_count == 1:
+                    if post_load_count <= failures:
                         for _, weight in _weights(layer):
                             weight.zero_()
                         raise RuntimeError("Injected post-load failure")
 
                 def checkpoint(
-                    source: DefaultModelLoader.Source,
+                    config: DefaultModelLoader.Source,
                 ) -> Iterable[tuple[str, torch.Tensor]]:
-                    paths.append(source.model_or_path)
+                    paths.append(config.model_or_path)
+                    layer = fallback if config.model_or_path == "original" else source
                     return iter(
                         [
-                            ("w13_weight.0", updated.w13_weight.data[0]),
-                            ("w13_weight.1", updated.w13_weight.data[1]),
-                            ("w2_weight", updated.w2_weight.data),
+                            ("w13_weight.0", layer.w13_weight.data[0]),
+                            ("w13_weight.1", layer.w13_weight.data[1]),
+                            ("w2_weight", layer.w2_weight.data),
                         ]
                     )
 
@@ -272,8 +276,16 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                     success, message = updater.update_weights_from_disk(
                         "updated", "auto"
                     )
-                self.assertTrue(success, message)
-                self.assertEqual(paths, ["updated"] * (2 if fail_post_load else 1))
+                if failures == 2:
+                    self.assertEqual(paths, ["updated", "updated", "original"])
+                    self.assertFalse(success)
+                    self.assertIn("Injected post-load failure", message)
+                    self.assertIn("Rolled back", message)
+                    self.assertEqual(updater.model_config.model_path, "original")
+                    self.assertIsNone(model._weights_invalid_error)
+                else:
+                    self.assertTrue(success, message)
+                    self.assertEqual(paths, ["updated"] * (failures + 1))
                 for (name, param), (_, expected) in zip(
                     _weights(layer), _weights(reference)
                 ):
