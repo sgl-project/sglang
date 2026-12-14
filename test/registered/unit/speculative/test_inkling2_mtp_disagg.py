@@ -1,7 +1,7 @@
 """Unit tests for Inkling2 MTP disaggregated prefill/decode state transfer."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -397,3 +397,78 @@ def test_prune_to_ctx_kv_injection_preserves_compute_f_rnn():
     out = model.compute_f_rnn(torch.ones((3, 2 * hidden_size), dtype=torch.bfloat16))
     assert out.shape == (3, hidden_size)
     assert seen == {"shape": (3, 2, hidden_size), "row": -1, "norm": dflare_norm}
+
+
+def test_retraction_needs_rebootstrap_for_unbacked_inkling2_draft_state():
+    from sglang.srt.mem_cache.common import (
+        backup_kv_cache,
+        retraction_needs_rebootstrap,
+    )
+
+    dummy_pool = SimpleNamespace(device=torch.device("cpu"))
+    allocator = SimpleNamespace(
+        state=SimpleNamespace(backs_up_state=True),
+        get_kvcache=lambda: dummy_pool,
+    )
+    assert not retraction_needs_rebootstrap(allocator)
+    assert retraction_needs_rebootstrap(allocator, has_unbacked_draft_state=True)
+
+    # Without rebootstrap support, backup_kv_cache returns False (clean abort)
+    # instead of offloading target-only KV and crashing on resume without f_rnn.
+    non_resumable = SimpleNamespace(
+        resumable_by_rebootstrap=False,
+        offload_kv_cache=MagicMock(),
+    )
+    assert not backup_kv_cache(
+        non_resumable,
+        tree_cache=None,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=allocator,
+        backend="cpu_tensor",
+        has_unbacked_draft_state=True,
+    )
+    non_resumable.offload_kv_cache.assert_not_called()
+
+    # With rebootstrap support, backup_kv_cache skips CPU offload and returns True
+    # so DecodePreallocQueue.add routes the request through prefill rebootstrap.
+    resumable = SimpleNamespace(
+        resumable_by_rebootstrap=True,
+        offload_kv_cache=MagicMock(),
+    )
+    with patch("sglang.srt.mem_cache.common.torch.get_device_module") as mock_dev:
+        assert backup_kv_cache(
+            resumable,
+            tree_cache=None,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=allocator,
+            backend="cpu_tensor",
+            has_unbacked_draft_state=True,
+        )
+    mock_dev.assert_called_once_with(torch.device("cpu"))
+    resumable.offload_kv_cache.assert_not_called()
+
+    # DecodePreallocQueue.add converts is_retracted -> is_rebootstrap when
+    # request_retirer.has_unbacked_draft_state is True instead of queueing into retracted_queue.
+    from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+    queue = object.__new__(DecodePreallocQueue)
+    queue.token_to_kv_pool_allocator = allocator
+    queue.request_retirer = SimpleNamespace(has_unbacked_draft_state=True)
+    queue._check_if_req_exceed_kv_capacity = lambda req: False
+    enqueued = []
+    fake_decode_req = SimpleNamespace(kv_receiver=SimpleNamespace(init=MagicMock()))
+    queue._create_receiver_and_enqueue = lambda req, is_rebootstrap=False: (
+        enqueued.append((req, is_rebootstrap)) or fake_decode_req
+    )
+    queue._resolve_prefill_dp_rank = lambda req: None
+    queue._start_prefill_dp_rank_query = MagicMock()
+    retracted_req = SimpleNamespace(
+        rid="req-retract",
+        bootstrap_host="127.0.0.1",
+        bootstrap_port=8998,
+        bootstrap_room=42,
+        time_stats=SimpleNamespace(set_retract_time=MagicMock()),
+    )
+    queue.add(retracted_req, is_retracted=True)
+    retracted_req.time_stats.set_retract_time.assert_called_once()
+    assert enqueued == [(retracted_req, True)]

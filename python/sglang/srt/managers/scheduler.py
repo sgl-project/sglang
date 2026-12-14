@@ -3406,6 +3406,12 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            has_unbacked_draft_state=(
+                self.spec_algorithm.is_dspark()
+                and self.spec_algorithm.carries_draft_hidden_states(
+                    self.model_config.hf_config
+                )
+            ),
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:

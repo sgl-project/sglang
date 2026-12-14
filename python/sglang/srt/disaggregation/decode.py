@@ -1199,7 +1199,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.request_retirer.retire_unadmitted(req)
             return
         if is_retracted and retraction_needs_rebootstrap(
-            self.token_to_kv_pool_allocator
+            self.token_to_kv_pool_allocator,
+            has_unbacked_draft_state=getattr(
+                self.request_retirer, "has_unbacked_draft_state", False
+            ),
         ):
             req.time_stats.set_retract_time()
             is_retracted = False
