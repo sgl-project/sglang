@@ -195,7 +195,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 On a 96 GB RTX PRO 6000 Blackwell, keep all NVFP4 experts and the FP8 PLE embedding table on the GPU (`--no-ple-offload-embedding`, `--mem-fraction-static 0.85`, `--chunked-prefill-size 8192`). All three NVFP4 strategies (**None**, **MTP**, and **DFlash2**) and **FP8 + DFlash2** use FlashInfer GDN (`--linear-attn-prefill-backend flashinfer`, `--linear-attn-decode-backend flashinfer`), `--qsa-indexer-dtype fp8_e4m3`, radix cache enabled, and full decode CUDA graphs; both DFlash2 cells enable `--speculative-use-block-verification`.
 
-On SM12x, SGLang auto-selects **Marlin** for ModelOpt NVFP4 routed experts (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (320.3 tok/s at `temp=0.6` `c=1`, 1,167.8 tok/s at `c=8`, and 1,757.2 tok/s at `c=32` on ShareGPT with NVFP4 + DFlash2). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), you can pass `--moe-runner-backend flashinfer_cutlass` to run W4A4 NVFP4 activations as well as weights.
+On SM12x, SGLang auto-selects **Marlin** for ModelOpt NVFP4 routed experts (NVFP4 weights, BF16 activations), which delivers the highest single-request and DFlash2 decode throughput (measured numbers in [2.7](#rtx-pro-6000-throughput)). For long-prompt TTFT (-9 to 10% at 8K input) or high-concurrency NEXTN (`c=32`), you can pass `--moe-runner-backend flashinfer_cutlass` to run W4A4 NVFP4 activations as well as weights.
 
 **Faster first launch.** The NVFP4 commands set `SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH=1` ([#55888](https://github.com/sgl-project/sglang/pull/55888)): while the server imports and resolves its arguments, 8 threads read the checkpoint from disk into the Linux page cache (the operating system's in-memory copy of files), so the weight loader no longer waits on one disk read at a time. With the NVFP4 checkpoint and the **MTP** strategy not in the page cache, on a network-attached cloud disk (GCP Hyperdisk Balanced: 0.4 GB/s with one reader, 2.5 GB/s with eight), the server was ready in 73 s instead of 170 s and the target weight load took 15.1 s instead of 108.4 s (mean of two launches each, same build). The gain comes from disks like this, where one reader is slow and parallel reads are fast; on a local NVMe SSD the loader already reads quickly, so expect a smaller gain (not measured). The prefetch is skipped when the checkpoint exceeds half of the free host memory, for checkpoints on network or FUSE filesystems, and on GPUs that use host memory, such as DGX Spark. Drop the variable if the host's memory is shared with other jobs whose cached files should stay in RAM.
 
@@ -208,63 +208,80 @@ RTX 5090 (32 GB) serves the **NVFP4** checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`
 - **None** and **DFlash2** (with `--speculative-use-block-verification`) run with `--mem-fraction-static 0.90`, `--max-total-tokens 32768`, and radix cache enabled (`~27.9–29.6 GiB` VRAM).
 - **MTP** with FlashInfer GDN + NEXTN `3/1/4` peaks at `~28.8 GiB` VRAM and sets `--mem-fraction-static 0.93 --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --cuda-graph-max-bs-decode 4`.
 
-### 2.7 NVFP4 throughput with 8K input and 1K output
+**Measured on a desktop RTX 5090** with Triton attention/GDN backends, NEXTN 3/1/4 and the PLE table in host RAM: ten synthetic prompts of 8,192 input tokens (`--dataset-name random-ids`), each generating 1,024 tokens one at a time, gave **248.74 tok/s** end-to-end output, an accept length of 3.30, a median TTFT of 1.381 s, a median time per output token of 2.25 ms and 27.72 GiB peak VRAM. Synthetic prompts often produce repetitive output, which favors speculative decoding.
 
-Each row below uses the NVFP4 checkpoint on one GPU with Triton attention/GDN backends (`c=1`, NEXTN 3/1/4). After one full-length warmup, each configuration served the same ten synthetic prompts one at a time. The SGLang benchmark used `--dataset-name random-ids --tokenize-prompt --random-input-len 8192 --random-output-len 1024 --random-range-ratio 1 --num-prompts 10 --max-concurrency 1 --seed 42`. Each timed request used 8,192 input tokens and generated 1,024 output tokens. On the PRO 6000, the measured command also ran its default 32-output-token warmup before timing.
+<a id="rtx-pro-6000-throughput" />
+
+### 2.7 Throughput on one RTX PRO 6000
+
+Output tokens per second for the RTX PRO 6000 commands above, served from source at `qwen4` [0fb274ffb3](https://github.com/sgl-project/sglang/commit/0fb274ffb3) (December 14, 2026). The published `lmsysorg/sglang:qwen4` image was built on December 4 and predates the SM120 single-request kernels behind these numbers, so it runs slower until it is rebuilt.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "19%"}} />
-    <col style={{width: "13%"}} />
-    <col style={{width: "13.6%"}} />
-    <col style={{width: "13.6%"}} />
-    <col style={{width: "13.6%"}} />
-    <col style={{width: "13.6%"}} />
-    <col style={{width: "13.6%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "18%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>GPU</th>
-      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>PLE placement</th>
-      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>End-to-end output (tok/s)</th>
-      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Accept length (tokens/step)</th>
-      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Median decode (tok/s)</th>
-      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Median TTFT (s)</th>
-      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Peak VRAM (GiB)</th>
+      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Checkpoint</th>
+      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>Strategy</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>ShareGPT, c=1</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>ShareGPT, c=8</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>LongBench-v2 8K in / 1K out, c=1</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700, whiteSpace: "normal"}}>LongBench-v2 120K in / 2K out, c=1</th>
     </tr>
   </thead>
   <tbody>
     <tr style={{background: "rgba(255,255,255,0.02)"}}>
-      <td style={{padding: "9px 8px"}}>RTX PRO 6000 (96 GB)</td>
-      <td style={{padding: "9px 8px"}}>GPU</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>204.17</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>3.49</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>400.91</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>2.096</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>46.89</td>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>309.8</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>943.0</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>320.4</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>199.9</td>
     </tr>
     <tr style={{background: "rgba(255,255,255,0.05)"}}>
-      <td style={{padding: "9px 8px"}}>RTX PRO 6000 (96 GB)</td>
-      <td style={{padding: "9px 8px"}}>Host RAM</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>199.75</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>3.37</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>381.53</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>2.094</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>27.86</td>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>DFlash2</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>271.0</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>808.8</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>291.4</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>195.1</td>
     </tr>
     <tr style={{background: "rgba(255,255,255,0.02)"}}>
-      <td style={{padding: "9px 8px"}}>Desktop RTX 5090 (32 GB)</td>
-      <td style={{padding: "9px 8px"}}>Host RAM</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>248.74</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>3.30</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>—</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>1.381</td>
-      <td style={{padding: "9px 8px", textAlign: "right"}}>27.72</td>
+      <td style={{padding: "9px 8px"}}>NVFP4</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>317.7</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,025.7</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>304.8</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>186.0</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4</td>
+      <td style={{padding: "9px 8px"}}>DFlash2</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>327.1</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,036.6</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>319.9</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>200.7</td>
     </tr>
   </tbody>
 </table>
 
-End-to-end output throughput divides 10,240 generated tokens by total elapsed time, including prefill. Median decode speed measures generation after the first streamed token for each request. Accept length is the stock SGLang benchmark’s `Accept length` field, the average number of output tokens advanced per speculative verification step, including the target token. It uses the server’s cumulative reported counters, which can include warmup. The RTX 5090 benchmark also reported a median time per output token of **2.25 ms**. The synthetic prompts often produced repetitive output, which can affect speculative decoding speed.
+How these were measured:
+
+- **Hardware:** one RTX PRO 6000 Blackwell Server Edition (96 GB), driver 595.71.05.
+- **Commands:** the cookbook commands for each checkpoint and strategy. FP8 is `Qwen/Qwen4-35B-A3B-FP8`, NVFP4 is `RadixArk/Qwen4-35B-A3B-NVFP4`, and DFlash2 drafts with `RadixArk/Qwen4-35B-A3B-Dflash2`.
+- **Requests:** streaming chat completions, greedy, thinking left at its default, `ignore_eos`.
+  - ShareGPT: first user turns, 512 output tokens, 32 requests.
+  - LongBench-v2: 1,024 output tokens on 16 prompts at 8K, and 2,048 output tokens on 8 prompts at 120K.
+  - `c` is the number of concurrent requests.
+- **Runs:** a fresh server per run, and each cell on two GPUs. The numbers are the mean of the two. The two runs agree within 4%, except NVFP4 + DFlash2 at 120K (192.4 and 208.9).
+
+At `c=1`, MTP takes the shortest decode step (7.0 ms with NVFP4, 7.9 ms with FP8, on ShareGPT). DFlash2 accepts more tokens per step: 2.84-2.96 against 2.29-2.52 for MTP. On RTX PRO 6000, MTP drafts with a private NVFP4 copy of the `lm_head` while the target verifies with its BF16 head (`SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4=1` turns this off).
 
 <a id="paged-experts-16gb" />
 
