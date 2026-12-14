@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use super::glm53::has_negative_zero;
 use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
-use super::qwen38::{template_args, template_tools};
+use super::qwen38::template_args;
+use super::template_tools;
 use crate::render::RenderError;
 
 const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
