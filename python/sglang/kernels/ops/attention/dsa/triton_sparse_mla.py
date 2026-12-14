@@ -793,7 +793,8 @@ def _sparse_mla_prefill_fp8_h64_kernel(
     l_safe = tl.where(has_data, l_i, 1.0)
     acc = acc * (1.0 / (l_safe * FP8_MAX))[:, None]
     tl.store(
-        o_ptr + t * H * D_V + h[:, None] * D_V + d[None, :], acc.to(o_ptr.dtype.element_ty)
+        o_ptr + t * H * D_V + h[:, None] * D_V + d[None, :],
+        acc.to(o_ptr.dtype.element_ty),
     )
     if STORE_LSE:
         lse = tl.where(has_data, (m_i + tl.log2(l_safe)) * _LN2, float("-inf"))

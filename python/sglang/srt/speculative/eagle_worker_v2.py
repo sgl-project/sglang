@@ -1102,9 +1102,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Allocating inside a capture would place the buffer in that graph's pool.
             if max_bs == 0 or torch.cuda.is_current_stream_capturing():
                 return torch.stack(draft_probs_list, dim=1)
-            out = torch.empty(
-                (max_bs, *shape), dtype=first.dtype, device=first.device
-            )
+            out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
         if bs > out.shape[0]:
             return torch.stack(draft_probs_list, dim=1)

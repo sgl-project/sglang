@@ -719,7 +719,9 @@ class DeepseekMHAForwardMixin:
             if dsa_shards_index_k():
                 # Under gfx950 sharding, prepare skips the dcp_kv_buffer all-gather,
                 # so these are this rank's rows only; attention needs all of them.
-                kv_a, k_pe = _dcp_gather_mla_rows(kv_a, k_pe, forward_batch.seq_lens_cpu)
+                kv_a, k_pe = _dcp_gather_mla_rows(
+                    kv_a, k_pe, forward_batch.seq_lens_cpu
+                )
             return kv_a.contiguous(), k_pe
 
         kv_cache_fp8 = get_kv_layers().read(self.attn_mha.layer_id).key()

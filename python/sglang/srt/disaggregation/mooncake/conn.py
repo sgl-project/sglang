@@ -1679,7 +1679,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
         tile = (
-            INDEXER_K_CACHE_PRESHUFFLE_TILE if aiter_can_use_preshuffle_paged_mqa() else 0
+            INDEXER_K_CACHE_PRESHUFFLE_TILE
+            if aiter_can_use_preshuffle_paged_mqa()
+            else 0
         )
         copies = []
         # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
