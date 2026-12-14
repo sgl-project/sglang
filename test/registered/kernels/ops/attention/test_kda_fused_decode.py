@@ -365,13 +365,15 @@ def test_glm5_next_weight_loading_publishes_fused_decode_inputs(
         ("NVIDIA H200", "bfloat16", 2048),
         ("NVIDIA H100 NVL", "float32", 2048),
         ("NVIDIA H100 NVL", "bfloat16", 640),
+        ("NVIDIA H100 80GB HBM3", "bfloat16", 2048),
+        ("NVIDIA GH200 480GB", "bfloat16", 2048),
     ],
 )
 def test_glm5_next_sm90_fused_decode_cap(
     device_name: str, state_dtype: str, max_blocks: int
 ):
     """On H100 NVL the fused kernel with a bf16 state is slower than main's bf16
-    unfused chain from 768 (token, head) blocks; on H200 it wins to the fp32 cap."""
+    unfused chain from 768 (token, head) blocks; other SM90 parts keep the fp32 cap."""
     with (
         patch.object(torch.cuda, "get_device_name", return_value=device_name),
         envs.SGLANG_MAMBA_SSM_DTYPE.override(state_dtype),

@@ -191,16 +191,15 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 # bf16 state: the fused kernel wins up to the cap above on H200, but on H100 NVL
-# only to 512 blocks, tying the chain at 640. Other SM90 parts are unmeasured.
-_KDA_FUSED_DECODE_MAX_BLOCKS_SM90_BF16_NON_H200 = 640
+# only to 512 blocks, tying the chain at 640.
+_KDA_FUSED_DECODE_MAX_BLOCKS_H100_NVL_BF16 = 640
 
 
 def _kda_fused_decode_max_blocks_sm90() -> int:
     # The KDA pool's KimiLinearCacheParams take their state dtype from here too.
     bf16_state = mamba2_state_dtype(None).temporal == torch.bfloat16
-    name = torch.cuda.get_device_name().removeprefix("NVIDIA ")
-    if bf16_state and not name.startswith("H200"):
-        return _KDA_FUSED_DECODE_MAX_BLOCKS_SM90_BF16_NON_H200
+    if bf16_state and torch.cuda.get_device_name() == "NVIDIA H100 NVL":
+        return _KDA_FUSED_DECODE_MAX_BLOCKS_H100_NVL_BF16
     return _KDA_FUSED_DECODE_MAX_BLOCKS_SM90
 
 
