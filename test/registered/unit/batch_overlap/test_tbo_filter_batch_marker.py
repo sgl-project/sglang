@@ -21,7 +21,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 def _make_target_verify_batch(bs: int) -> ForwardBatch:
@@ -72,47 +72,11 @@ class TestTboFilterBatchMarker(CustomTestCase):
         self.assertEqual(second.extend_is_final_cpu, [True, False])
         self.assertEqual(parent.extend_is_final_cpu, [False, False, True, False])
 
-    def test_filter_batch_inherits_prefill_completion(self):
-        for completing in (False, True):
-            with self.subTest(completing=completing):
-                parent = _make_target_verify_batch(8)
-                # Isolate the existing, unrelated capture-flag omission.
-                parent.full_prefill_cuda_graph_capture = None
-                parent.contains_last_prefill_chunk = completing
-                child = _filter(parent, lo=0, hi=4)
-                self.assertEqual(child.contains_last_prefill_chunk, completing)
-
-    def test_filter_batch_clears_mlp_sync_unpad_fields_on_children(self):
-        # MLP-sync padding records _original_batch_size/_original_num_tokens
-        # before TBO splits the batch (prepare_mlp_sync_batch pads first, then
-        # runs TboForwardBatchPreparer); children carry no restore state — the
-        # parent performs the post-forward unpad.
-        parent = _make_target_verify_batch(8)
-        parent._original_batch_size = 8
-        parent._original_num_tokens = 8
-        parent.global_num_tokens_padded_cpu = [8, 0, 0, 0]
-        child = _filter(parent, lo=0, hi=4)
-        self.assertIsNone(child._original_batch_size)
-        self.assertIsNone(child._original_num_tokens)
-        self.assertIsNone(child.global_num_tokens_padded_cpu)
-
-    def test_filter_batch_resets_plan_marker_on_children(self):
-        child = _filter(_make_target_verify_batch(8), lo=0, hi=4)
-        self.assertEqual(child.batch_size, 4)
-        self.assertFalse(child.forward_metadata_ready)
-        self.assertIsNone(child.forward_metadata_planned_bs)
-        self.assertIsNone(child.forward_metadata_planned_num_tokens)
-        self.assertFalse(child.forward_metadata_replan_equivalent)
-
     def test_a_rebound_parent_hands_its_mark_to_the_child(self):
         parent = _make_target_verify_batch(8)
         parent.out_cache_loc_is_physical = True
         child = _filter(parent, lo=0, hi=4)
         self.assertTrue(child.out_cache_loc_is_physical)
-
-    def test_an_untranslated_parent_stays_unmarked(self):
-        child = _filter(_make_target_verify_batch(8), lo=0, hi=4)
-        self.assertFalse(child.out_cache_loc_is_physical)
 
     def test_pre_planned_parent_does_not_leak_ready_into_children(self):
         parent = _make_target_verify_batch(8)

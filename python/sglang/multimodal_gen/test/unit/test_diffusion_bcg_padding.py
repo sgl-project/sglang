@@ -36,8 +36,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import (
-    BREAKABLE_CUDA_GRAPH_SUPPORTED_MODEL_IDS,
-    BREAKABLE_CUDA_GRAPH_SUPPORTED_PIPELINE_CONFIGS,
+    BCG_VALIDATED_CHECKPOINTS,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import _print_warning_once
 
@@ -136,6 +135,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda _: None,
                 ),
@@ -153,7 +153,10 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
             (
                 "lossless",
                 SimpleNamespace(
-                    name="test fusion", mount=lambda _: False, unmount=lambda _: None
+                    name="test fusion",
+                    marker_attr="_test_fusion",
+                    mount=lambda _: False,
+                    unmount=lambda _: None,
                 ),
             ),
         )
@@ -171,6 +174,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda t: unmounted.append(t),
                 ),
@@ -196,6 +200,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="equivalent fusion",
+                    marker_attr="_equivalent_fusion",
                     mount=lambda _: mounted.append("equivalent") or True,
                     unmount=lambda _: None,
                 ),
@@ -204,6 +209,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "high",
                 SimpleNamespace(
                     name="approximate fusion",
+                    marker_attr="_approximate_fusion",
                     mount=lambda _: mounted.append("approximate") or True,
                     unmount=lambda _: None,
                 ),
@@ -246,6 +252,19 @@ class TestBCGDataclassInputs(unittest.TestCase):
             _signature_kwargs({"packed": packed}),
             _signature_kwargs({"packed": regrouped}),
         )
+
+    def test_named_tuple_leaves_keep_their_type(self):
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import KV
+
+        nested = (
+            KV(torch.zeros(2), torch.zeros(3)),
+            [KV(torch.zeros(1), torch.zeros(1))],
+        )
+        mapped = _map_tensors(nested, lambda tensor: tensor + 1)
+        self.assertIsInstance(mapped[0], KV)
+        self.assertIsInstance(mapped[1][0], KV)
+        self.assertTrue(torch.equal(mapped[0].value, torch.ones(3)))
+        self.assertEqual(len(_flatten_kwargs({"kv": mapped})), 4)
 
 
 def _fake_cache_dit_batch(*, is_warmup: bool) -> SimpleNamespace:
@@ -741,6 +760,58 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         )
         self.assertEqual(_signature_kwargs(short), _signature_kwargs(longer))
 
+    def test_minimax_h3_hybrid_window_backend_keeps_host_bounds(self):
+        from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+            H3PackedPrompt,
+            live_packed_prompt,
+        )
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        resolved_model = MiniMaxH3DiTModel()
+        resolved_model._resolved_attention_backend = (
+            AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3
+        )
+
+        lazy_model = MiniMaxH3DiTModel()
+        lazy_model._resolved_attention_backend = None
+        lazy_model.arch = SimpleNamespace(hybrid_attention=object())
+        resolve_calls = 0
+
+        def _resolve():
+            nonlocal resolve_calls
+            resolve_calls += 1
+            lazy_model._resolved_attention_backend = (
+                AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3
+            )
+
+        lazy_model._resolve_attention_backend_once = _resolve
+
+        def pad(model, n: int):
+            kw = self._minimax_h3_kwargs(n)
+            token = live_packed_prompt.set(
+                H3PackedPrompt(tuple(kw["packed_seq_params"]["cu_seqlens_q_host"]), n)
+            )
+            try:
+                out = self.stage._bcg_pad_prompt_kwargs(kw, current_model=model)
+            finally:
+                live_packed_prompt.reset(token)
+            return kw, out
+
+        with self._patch_buckets(64, 128):
+            short_in, short_out = pad(resolved_model, 19)
+            long_in, long_out = pad(resolved_model, 47)
+            lazy_in, lazy_out = pad(lazy_model, 19)
+
+        self.assertIs(short_out, short_in)
+        self.assertIs(long_out, long_in)
+        self.assertIs(lazy_out, lazy_in)
+        self.assertEqual(resolve_calls, 1)
+        self.assertEqual(
+            short_out["packed_seq_params"]["cu_seqlens_q_host"], (0, 25, 64)
+        )
+        self.assertNotIn("bcg_live_bounds", short_out["packed_seq_params"])
+        self.assertNotEqual(_signature_kwargs(short_out), _signature_kwargs(long_out))
+
     def _ideogram_kwargs(self, text_seq: int, *, image_seq: int = 4):
         total_seq = text_seq + image_seq
         indicator = torch.zeros(1, total_seq, dtype=torch.long)
@@ -805,12 +876,8 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         self.assertEqual(out["encoder_hidden_states"].shape, (1, 300, 2304))
         self.assertEqual(out["encoder_attention_mask"].shape, (1, 300))
         self.assertIn(
-            "efficient-large-model/sana-video_2b_480p_diffusers",
-            BREAKABLE_CUDA_GRAPH_SUPPORTED_MODEL_IDS,
-        )
-        self.assertIn(
-            "SanaVideoPipelineConfig",
-            BREAKABLE_CUDA_GRAPH_SUPPORTED_PIPELINE_CONFIGS,
+            "sana-video_2b_480p_diffusers",
+            BCG_VALIDATED_CHECKPOINTS["SanaVideoPipelineConfig"],
         )
 
     def test_flux_unmasked_conditioning_keeps_one_signature_for_all_buckets(self):
