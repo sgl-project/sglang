@@ -171,9 +171,8 @@ def handle_multimodal(server_args: Any):
             validate_video_worker_devices,
         )
 
-        video_config = cfg.mm_process_config.get("video", {})
         validate_video_worker_devices(
-            video_config.get("worker_gpu_ids"),
+            cfg.mm_process_config.get("video_worker_gpu_ids"),
             cfg.tokenizer_worker_num,
             http2=cfg.enable_http2,
         )
