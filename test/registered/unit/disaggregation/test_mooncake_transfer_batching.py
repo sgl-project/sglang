@@ -1295,21 +1295,21 @@ class TestMooncakeStalledSession(CustomTestCase):
         self.assertNotIn(1100, [s[1] for s in self.sends])
 
     def test_deadline_follows_the_workers_send_times(self):
-        """A send no slower than its worker's usual sends is not a stall."""
+        """Sends as slow as the worker's first one are not taken for stalls."""
         release = Event()
 
         def send(index):
-            if index == 1016:
+            if index == 1002:
                 return int(not release.wait(10))
-            time.sleep(0.06)
+            time.sleep(0.15)
             return 0
 
         manager = self._harness({"slow": send})
-        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_MIN_S", 0.02):
-            # 16 sends of 60 ms move worker 0's deadline to about 170 ms.
-            self._start(manager, 0, self._room(manager, 10, "slow", chunks=17))
-            self.assertTrue(self._wait(lambda: ("slow", 1016) in self.sends))
-            time.sleep(0.08)
+        # Two healthy sends of 3x the default 50 ms floor seed a 600 ms deadline.
+        with patch("sglang.srt.disaggregation.mooncake.conn._STALLED_SEND_MIN_S", 0.05):
+            self._start(manager, 0, self._room(manager, 10, "slow", chunks=3))
+            self.assertTrue(self._wait(lambda: ("slow", 1002) in self.sends))
+            time.sleep(0.1)
             self._start(manager, 1, self._room(manager, 11, "slow"))
             self.assertTrue(self._wait(lambda: ("slow", 1100) in self.sends, 1))
             release.set()

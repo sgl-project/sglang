@@ -3252,7 +3252,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # First chunk re-queued since one was sent or dropped: meeting it again
         # means every queued chunk is deferred.
         first_deferred = None
-        # Running mean of this worker's healthy send times.
+        # Running mean of this worker's healthy send times; 0 before the first.
         send_s = 0.0
 
         def stalled(sessions):
@@ -3776,9 +3776,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
             finally:
-                # After any failed_sessions update, so a dead session never looks
-                # neither stalled nor failed. Samples are clipped at the deadline
-                # so that a stall that recovers does not loosen the guard.
+                # After any failed_sessions update, so a dead session is always seen
+                # as stalled or failed. The first healthy sample seeds the mean, and
+                # later ones are clipped at the deadline: a recovered stall stays small.
                 if send_start is not None:
                     now = time.perf_counter()
                     with self.session_lock:
@@ -3786,7 +3786,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         if now > deadline:
                             self.stalled_send_done.notify_all()
                         if session not in self.failed_sessions and not staging_deferred:
-                            send_s += 0.1 * (min(now, deadline) - send_start - send_s)
+                            clipped = min(now, deadline) - send_start
+                            if send_s:
+                                send_s += 0.1 * (clipped - send_s)
+                            else:
+                                send_s = now - send_start
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
