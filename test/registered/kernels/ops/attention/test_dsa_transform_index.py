@@ -336,6 +336,107 @@ class TestDSATransformIndex(CustomTestCase):
                     topk_width=topk_width,
                 )
 
+    def test_out_of_range_topk_indices_map_to_minus_one(self):
+        """Indices at or past the page-table width have no page-table entry and
+        must come back as -1, as the decode docstring says. Reading them
+        instead returns the next row's KV slots (or memory past the table)."""
+        rows, context_length = 3, 4096
+        page_table = self._make_page_table(rows, context_length)
+        for topk_width in (TOPK, KPOOL_TOPK):
+            with self.subTest(path="decode", topk_width=topk_width):
+                topk = self._make_topk(rows, context_length, topk_width)
+                topk[:, 2] = context_length
+                topk[:, 3] = context_length + 7
+                actual = transform_index_page_table_decode(page_table, topk)
+                torch.cuda.synchronize()
+                self.assertTrue((actual[:, 2:4] == -1).all())
+                in_range = topk.clone()
+                in_range[:, 2:4] = -1
+                torch.testing.assert_close(
+                    actual,
+                    transform_index_page_table_decode(page_table, in_range),
+                    rtol=0,
+                    atol=0,
+                )
+        with self.subTest(path="prefill"):
+            topk = self._make_topk(rows, context_length)
+            topk[:, 2] = context_length
+            actual = transform_index_page_table_prefill(
+                page_table=page_table,
+                topk_indices=topk,
+                extend_lens_cpu=[1, 1, 1],
+            )
+            torch.cuda.synchronize()
+            self.assertTrue((actual[:, 2] == -1).all())
+
+    def test_decode_2048_honors_strided_views(self):
+        """The 2048-wide fast path indexes rows as req_id * 2048. A sliced
+        topk_indices or result row stride must not shift later rows."""
+        rows, context_length = 5, 8192
+        page_table = self._make_page_table(rows, context_length)
+        backing = torch.full(
+            (rows, TOPK + 52), -7, dtype=torch.int64, device=self.device
+        )
+        backing[:, :TOPK] = self._make_topk(rows, context_length)
+        topk_view = backing[:, :TOPK]
+        result_backing = torch.full(
+            (rows, TOPK + 52), 12345, dtype=torch.int32, device=self.device
+        )
+        result_view = result_backing[:, :TOPK]
+
+        actual = transform_index_page_table_decode(
+            page_table, topk_view, result=result_view
+        )
+        torch.cuda.synchronize()
+
+        expected = transform_index_page_table_decode(page_table, topk_view.contiguous())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # The padding columns past each row are left alone.
+        self.assertTrue((result_backing[:, TOPK:] == 12345).all())
+
+    def test_page_table_offsets_past_int32(self):
+        """row * row_stride passes 2**31 once a page table holds that many
+        entries (e.g. an expanded verify table on long contexts); int32
+        offsets wrap and read before the table."""
+        context_length = 1 << 18
+        rows = (1 << 31) // context_length + 1
+        free, _ = torch.cuda.mem_get_info()
+        if free < rows * context_length * 4 * 1.5:
+            self.skipTest("needs about 13 GiB of free GPU memory")
+        page_table = torch.zeros(
+            (rows, context_length), dtype=torch.int32, device=self.device
+        )
+        last = rows - 1
+        page_table[last, :TOPK] = torch.arange(
+            1, TOPK + 1, dtype=torch.int32, device=self.device
+        )
+        topk = torch.full((rows, TOPK), -1, dtype=torch.int32, device=self.device)
+        topk[last] = torch.arange(TOPK, dtype=torch.int32, device=self.device)
+
+        for topk_width in (TOPK, KPOOL_TOPK):
+            with self.subTest(path="decode", topk_width=topk_width):
+                width_topk = torch.full(
+                    (rows, topk_width), -1, dtype=torch.int32, device=self.device
+                )
+                width_topk[:, :TOPK] = topk
+                actual = transform_index_page_table_decode(page_table, width_topk)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(
+                    actual[last, :TOPK], page_table[last, :TOPK], rtol=0, atol=0
+                )
+        with self.subTest(path="prefill_expanded"):
+            actual = transform_index_page_table_prefill(
+                page_table=page_table,
+                topk_indices=topk,
+                extend_lens_cpu=[rows],
+                page_table_is_expanded=True,
+            )
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                actual[last], page_table[last, :TOPK], rtol=0, atol=0
+            )
+        del page_table
+
 
 if __name__ == "__main__":
     unittest.main()
