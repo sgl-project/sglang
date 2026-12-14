@@ -55,7 +55,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -1047,6 +1050,12 @@ def _split_fused_gate_up_lora(adapter, *, ffn_dim):
 
 
 class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
+    # PrefixPad reads the row count only at eager attention breaks.
+    _bcg_host_inputs = ("prefix_pad",)
+    # The padder owns one immutable pack per request, CFG branch and bucket.
+    # All graph segments read it without writing to it. Only repeated replays
+    # of the same pack into the same graph can omit the input copy.
+    _bcg_readonly_inputs = ("prefix_kv",)
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.SAGE_ATTN,
@@ -1068,6 +1077,25 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         "norm_out.",
         "proj_out.",
     )
+
+    @staticmethod
+    def _bcg_owns_input(tensor: torch.Tensor) -> bool:
+        # Direct callers may pass arbitrary aliases as prefix_kv. Only the
+        # current branch's private pack has the immutable-after-prefill contract.
+        context = get_forward_context_or_none()
+        batch = context.forward_batch if context else None
+        if not getattr(batch, "extra", None):
+            return False
+        branch = (
+            "qwen21_negative"
+            if getattr(batch, "is_cfg_negative", False)
+            else "qwen21_positive"
+        )
+        caches = batch.extra.get(branch, {}).get("prefix_caches")
+        if not caches or len(caches) != 1 or not caches[0]:
+            return False
+        packed = caches[0][0].get("bcg_prefix")
+        return packed is not None and packed[1] is tensor
 
     def __init__(self, config, hf_config, quant_config=None, **kwargs):
         super().__init__(config, hf_config=hf_config, **kwargs)
@@ -1135,7 +1163,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         if isinstance(encoder_hidden_states, list):
             encoder_hidden_states = encoder_hidden_states[0]
         if prefix_kv is not None:
-            # BCG stacks every layer's padded prefix K/V so a replay copies one input
+            # The per-layer views alias the BCG input and must stay read-only.
             prefix_caches = [
                 [
                     {"key": key, "value": value}
