@@ -805,6 +805,14 @@ download_flashinfer_cache() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+jit_sources_complete() {
+    local source_dir=$1 cache_dir=$2 rel_file
+    [ -d "$cache_dir" ] || return 1
+    while IFS= read -r -d '' rel_file; do
+        [ -e "$cache_dir/$rel_file" ] || return 1
+    done < <(cd "$source_dir" && find . \( -type f -o -type l \) -print0)
+}
+
 stabilize_flashinfer_jit_paths() {
     # In venv mode, FlashInfer JIT writes build.ninja with hardcoded -isystem
     # paths. Per-job venvs get unique paths, but the JIT cache is shared on the
@@ -812,8 +820,6 @@ stabilize_flashinfer_jit_paths() {
     if [ "$USE_VENV" != "1" ]; then
         return
     fi
-
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src"
 
     # Clear stale cached_ops (keep valid compiled kernels)
     if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
@@ -834,33 +840,29 @@ stabilize_flashinfer_jit_paths() {
     FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
     TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
 
-    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    STABLE_CACHE_OK=1
-    if [ ! -d "$STABLE_FI_DIR/flashinfer-data" ] || [ "$(cat "$STABLE_FI_DIR/.version" 2>/dev/null)" != "$FI_VERSION" ]; then
-        STABLE_CACHE_OK=0
-    else
-        # A same-version cache can still be incomplete (e.g. a runner lost a
-        # packaged file); accepting it would delete the freshly installed
-        # tree below and replace it with the broken cache. Require every
-        # file of the fresh install to exist in the cache, otherwise fall
-        # through and rebuild the cache from the fresh install.
-        while IFS= read -r rel_file; do
-            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
-                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
-                STABLE_CACHE_OK=0
-                break
-            fi
-        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
-    fi
-    if [ "$STABLE_CACHE_OK" != "1" ]; then
-        rm -rf "$STABLE_FI_DIR"
-        mkdir -p "$STABLE_FI_DIR"
-        cp -a "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data"
-        cp -a "$TVM_INC" "$STABLE_FI_DIR/tvm-ffi-include"
-        echo "$FI_VERSION" > "$STABLE_FI_DIR/.version"
-        echo "Copied flashinfer source files to stable path: $STABLE_FI_DIR (version=$FI_VERSION)"
-    else
-        echo "Stable flashinfer source path up to date (version=$FI_VERSION)"
+    # Running jobs keep reading these symlink targets long after installation.
+    # Publish each version pair once, outside the legacy mutable _stable_src.
+    local versions staging
+    versions=$(python3 -c 'from importlib.metadata import version; print(version("flashinfer-python"), version("apache-tvm-ffi"), sep="-")')
+    local STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-$versions"
+    mkdir -p "${CI_CACHE_DIR}/flashinfer"
+    (
+        flock --exclusive 8
+        if [ ! -d "$STABLE_FI_DIR" ]; then
+            staging=$(mktemp -d "$STABLE_FI_DIR.XXXXXX")
+            cp -a "$FI_DATA/." "$staging/flashinfer-data"
+            cp -a "$TVM_INC/." "$staging/tvm-ffi-include"
+            mv -T "$staging" "$STABLE_FI_DIR"
+        fi
+    ) 8>"$STABLE_FI_DIR.lock"
+
+    # A runner can lose files even on a cache hit. Keep both wheel trees in
+    # that case instead of rebuilding a directory that other jobs are using.
+    if ! jit_sources_complete "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data" ||
+        ! jit_sources_complete "$TVM_INC" "$STABLE_FI_DIR/tvm-ffi-include"; then
+        echo "Incomplete JIT source cache at $STABLE_FI_DIR, keeping wheel sources"
+        mark_step_done "${FUNCNAME[0]}"
+        return
     fi
 
     rm -rf "$FI_DATA"
