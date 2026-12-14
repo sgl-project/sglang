@@ -89,13 +89,20 @@ def test_strided_inputs(dtype):
 
 
 @pytest.mark.parametrize("s", [4, 32])  # v0 and v1_flat
-def test_e5m2_saturates_after_scaling(s):
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16])
+def test_e5m2_saturates_after_scaling(s, input_dtype):
+    # SM90+ saturates natively. Run on SM80 to exercise the software conversion.
     dtype = torch.float8_e5m2
     limit = torch.finfo(dtype).max
-    k_nope = torch.full((s, 4, 128), 32768.0, dtype=torch.bfloat16, device=DEVICE)
-    k_pe = torch.full((s, 64), -32768.0, dtype=torch.bfloat16, device=DEVICE)
+    k_nope = torch.full((s, 4, 128), 32768.0, dtype=input_dtype, device=DEVICE)
+    k_pe = torch.full((s, 64), -32768.0, dtype=input_dtype, device=DEVICE)
     v = -k_nope
     v[..., 1::2] = 1.0
+    k_nope[..., 0] = 30720.0  # Scales to the E5M2 overflow midpoint (61440).
+    k_pe[..., 0] = float("nan")
+    v[..., 0] = float("inf")
+    v[..., 1] = -float("inf")
+    v[..., 3] = float("nan")
 
     k_out, v_out = mla_kv_pack_quantize_fp8(
         k_nope,
@@ -108,8 +115,12 @@ def test_e5m2_saturates_after_scaling(s):
     )
 
     k = torch.cat((k_nope, k_pe[:, None, :].expand(-1, 4, -1)), dim=-1)
-    torch.testing.assert_close(k_out.float(), (k.float() * 2.0).clamp(-limit, limit))
-    torch.testing.assert_close(v_out.float(), (v.float() * 4.0).clamp(-limit, limit))
+    torch.testing.assert_close(
+        k_out.float(), (k.float() * 2.0).clamp(-limit, limit), equal_nan=True
+    )
+    torch.testing.assert_close(
+        v_out.float(), (v.float() * 4.0).clamp(-limit, limit), equal_nan=True
+    )
 
 
 def test_kpe_2d_accepted():

@@ -19,8 +19,11 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 def _quantize_fp8(x, scale_inv, FP8_DTYPE: tl.constexpr):
     scaled = x.to(tl.float32) * scale_inv
     if FP8_DTYPE == tl.float8e5 and not cuda_capability_geq(9):
-        # Match the saturating FP32-to-E5M2 conversion on SM90+.
-        scaled = tl.clamp(scaled, -57344.0, 57344.0, propagate_nan=tl.PropagateNan.ALL)
+        # The software cast can round a NaN to 0x80 (-0) even after a
+        # NaN-preserving clamp. Select the E5M2 NaN encoding after conversion.
+        clamped = tl.clamp(scaled, -57344.0, 57344.0)
+        bits = clamped.to(FP8_DTYPE).to(tl.uint8, bitcast=True)
+        return tl.where(scaled != scaled, 0x7F, bits).to(FP8_DTYPE, bitcast=True)
     return scaled.to(FP8_DTYPE)
 
 
