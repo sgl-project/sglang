@@ -19,6 +19,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt import environ
 from sglang.srt.arg_groups import mega_moe_hook as hook
 from sglang.srt.arg_groups.model_override_base import ResolvedView, resolved_view
 from sglang.srt.arg_groups.overrides import _a2a_backend_overrides, declare_resolution
@@ -1361,9 +1362,13 @@ class TestSailMoeA2aBackend(CustomTestCase):
 
     def setUp(self):
         super().setUp()
+        self.addCleanup(environ._drop_frozen_reads)
         stack = ExitStack()
         self.addCleanup(stack.close)
         # Isolate switches modified by the hook and MegaMoE precision opt-ins.
+        stack.enter_context(
+            patch.object(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS, "default", 2)
+        )
         stack.enter_context(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.override(2))
         for var in (
             envs.SGLANG_SAIL_DEEPGEMM_DENSE,
@@ -1394,27 +1399,71 @@ class TestSailMoeA2aBackend(CustomTestCase):
         return cfg
 
     def test_mega_moe_reserved_sms_default_and_explicit_override(self):
-        """Only SAIL startup supplies an unset reserve; explicit budgets win."""
+        """Platform defaults stay implicit; explicit budgets win."""
         reserved_sms = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
         for is_sail in (False, True):
-            for explicit in (None, 0, 8):
+            for explicit in (None, "", 0, 8):
                 with (
                     self.subTest(is_sail=is_sail, explicit=explicit),
                     override_platform(is_sail=is_sail),
-                    reserved_sms.override(2 if explicit is None else explicit),
+                    patch.object(reserved_sms, "default", 2),
+                    reserved_sms.override("" if explicit is None else explicit),
+                    patch.object(reserved_sms, "set", wraps=reserved_sms.set) as setter,
                 ):
                     if explicit is None:
                         reserved_sms.clear()
-                        self.assertEqual(reserved_sms.get(), 2)
-                    expected = (
-                        explicit if explicit is not None else (0 if is_sail else 2)
-                    )
+                    is_explicit = explicit not in (None, "")
+                    self.assertEqual(reserved_sms.get(), explicit if is_explicit else 2)
+                    self.assertEqual(reserved_sms.is_set(), is_explicit)
+                    expected = explicit if is_explicit else (0 if is_sail else 2)
                     for _ in range(2):
                         self._run_hook("megamoe")
+                        self.assertEqual(reserved_sms.default, 0 if is_sail else 2)
                         self.assertEqual(reserved_sms.get(), expected)
-                        self.assertEqual(
-                            reserved_sms.is_set(), is_sail or explicit is not None
-                        )
+                        self.assertEqual(reserved_sms.is_set(), is_explicit)
+                    setter.assert_not_called()
+
+    def test_mega_moe_reserved_sms_allows_later_adjustment(self):
+        """Later IO policies can change implicit budgets, including frozen reads."""
+        reserved_sms = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+        for is_sail in (False, True):
+            for frozen in (False, True):
+                with (
+                    self.subTest(is_sail=is_sail, frozen=frozen),
+                    override_platform(is_sail=is_sail),
+                    patch.object(reserved_sms, "default", 2),
+                    reserved_sms.override(""),
+                    patch.object(environ, "_frozen_reads", {} if frozen else None),
+                ):
+                    reserved_sms.clear()
+                    self.assertEqual(reserved_sms.get(), 2)
+                    self.assertFalse(reserved_sms.is_set())
+                    self._run_hook("megamoe")
+                    self.assertEqual(reserved_sms.get(), 0 if is_sail else 2)
+                    self.assertFalse(reserved_sms.is_set())
+                    reserved_sms.set(8)
+                    self.assertEqual(reserved_sms.get(), 8)
+                    self.assertTrue(reserved_sms.is_set())
+                    self._run_hook("megamoe")
+                    self.assertEqual(reserved_sms.get(), 8)
+                    self.assertTrue(reserved_sms.is_set())
+
+    def test_mega_moe_reserved_sms_default_change_invalidates_frozen_reads(self):
+        """Default updates invalidate cached reads without replacing explicit values."""
+        reserved_sms = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
+        with (
+            reserved_sms.override(""),
+            patch.object(environ, "_frozen_reads", {}),
+        ):
+            self.assertEqual(reserved_sms.get(), 2)
+            reserved_sms.set_default(0)
+            self.assertEqual(reserved_sms.get(), 0)
+            self.assertFalse(reserved_sms.is_set())
+            reserved_sms.set(8)
+            self.assertEqual(reserved_sms.get(), 8)
+            reserved_sms.set_default(2)
+            self.assertEqual(reserved_sms.get(), 8)
+            self.assertTrue(reserved_sms.is_set())
 
     def test_sail_preserves_megamoe_with_or_without_waterfill(self):
         with override_platform(is_sail=True):

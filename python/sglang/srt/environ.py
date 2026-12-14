@@ -125,6 +125,11 @@ class EnvField:
         os.environ[self.name] = str(value)
         _drop_frozen_reads()
 
+    def set_default(self, value: Any):
+        """Update the fallback without marking the environment variable as set."""
+        self.default = value
+        _drop_frozen_reads()
+
     @contextmanager
     def override(self, value: Any):
         backup_present = self.name in os.environ
