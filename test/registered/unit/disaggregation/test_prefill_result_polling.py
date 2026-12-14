@@ -1642,9 +1642,9 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self._process_hicache_events = Mock()
         self.process_disagg_prefill_transfer_queue = Mock()
         self.on_idle = Mock()
+        self._pp_pd_local_result_enabled = lambda: local_result
         if local_result:
             self.model_config = SimpleNamespace(num_hidden_layers=8)
-            self._pp_pd_local_result_enabled = lambda: True
             self.flush_wrapper = SimpleNamespace(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = SimpleNamespace(pp_step=lambda all_ranks: None)
             self._pp_send_reqs_to_next_stage = lambda recv_reqs: []
@@ -1655,7 +1655,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         def all_stages_vote_alike(votes, vote, group=None):
             votes[:] = [vote] * len(votes)
 
-        def consensus_polls(sections, *args):
+        def consensus_polls(sections, *args, local_result=None):
             return [
                 [
                     KVPoll.WaitingForInput
@@ -1723,6 +1723,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         req.lock = self.tree_cache.lock(req.last_node)
         req.metadata_buffer_index = 0
         req.pending_bootstrap = rid in self.bootstrapped_at
+        req.disagg_pp_local_result = not req.pending_bootstrap
         sender = req.disagg_kv_sender = object.__new__(CommonKVSender)
         sender.kv_mgr = self.kv_manager
         sender.bootstrap_room = rid
@@ -2046,20 +2047,18 @@ class TestPPResultSend(CustomTestCase):
                 )
 
     def test_local_result_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """With SGLANG_ENABLE_PP_PD_LOCAL_RESULT an earlier stage processes its own
-        results and sends each last chunk without decode's aux, from the result or,
-        for a parked request, when its bootstrap completes. Both are ordered alike."""
-        for (pp_size, depth), read_done_fastpath, parked in itertools.product(
-            self.LOOPS, (True, False), (None, "idle", "write_through")
+        """A bootstrapped request's local result sends without aux, ordered after
+        the forwards that wrote its KV. Parked requests keep the ring."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
         ):
             with self.subTest(
                 pp_size=pp_size,
                 async_batch_depth=depth,
                 read_done_fastpath=read_done_fastpath,
-                parked=parked,
             ):
                 self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked, local_result=True
+                    pp_size, depth, read_done_fastpath, None, local_result=True
                 )
 
 

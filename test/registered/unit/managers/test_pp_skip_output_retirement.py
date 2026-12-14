@@ -7,6 +7,7 @@ the received outputs follow it), and a prebuilt step's inner idle forward.
 
 import contextlib
 import functools
+import threading
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -14,7 +15,11 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.utils import pp_local_result_key
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
@@ -86,11 +91,21 @@ def _batch():
     return SimpleNamespace(reqs=[object(), object()])
 
 
-def _launch(stage, forward_result, *, batch=None, is_last_rank=False, comm_queue=None):
+def _launch(
+    stage,
+    forward_result,
+    *,
+    batch=None,
+    is_last_rank=False,
+    comm_queue=None,
+    forward=None,
+):
     forward_stream = _Stream("forward")
     stage.forward_stream_ctx = stage.device_module.stream(forward_stream)
     stage._pp_wait_forward_dependencies = lambda: None
-    stage.run_batch = lambda batch, pp_proxy_tensors: forward_result
+    stage.run_batch = lambda batch, pp_proxy_tensors: (
+        (forward(batch) if forward else None) or forward_result
+    )
     stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
     if batch is None:
         batch = SimpleNamespace(reqs=[], spec_algorithm=SpeculativeAlgorithm.NONE)
@@ -181,7 +196,12 @@ class TestReceivedOutputRetirement(CustomTestCase):
 
 
 def _local_req(**overrides):
-    fields = dict(grammar=None, return_sampling_mask=False, bootstrap_host="10.0.0.1")
+    fields = dict(
+        grammar=None,
+        return_sampling_mask=False,
+        bootstrap_host="10.0.0.1",
+        disagg_pp_local_result=True,
+    )
     return SimpleNamespace(**{**fields, **overrides})
 
 
@@ -255,6 +275,7 @@ def _run_loop(is_last_rank, kv_writes):
     order: the event it synchronized, "result", then "release" once the transfer
     queue holds a request to release."""
     stage = _LoopStage()
+    stage.model_config.num_hidden_layers = 8
     device = stage.device_module = _Device()
     forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
     copy_stream.wait_stream = lambda stream: None
@@ -411,7 +432,10 @@ class TestLocalResult(CustomTestCase):
         stage, forward_stream, order = _run_loop(True, kv_writes)
         completion = order[0]
         self.assertEqual(order[1:], ["result", "release"])
-        self.assertIs(stage.disagg_prefill_leaves_aux_to_last_stage, False)
+        self.assertEqual(
+            stage.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers,
+            range(4, 8),
+        )
         self.assertIs(completion.stream, stage.copy_stream)
         ready, forward_done = completion.after
         self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
@@ -427,7 +451,10 @@ class TestLocalResult(CustomTestCase):
         stage, forward_stream, order = _run_loop(False, ["the forward's work"])
         completion = order[0]
         self.assertEqual(order[1:], ["result", "release"])
-        self.assertIs(stage.disagg_prefill_leaves_aux_to_last_stage, True)
+        self.assertEqual(
+            stage.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers,
+            range(4, 8),
+        )
         (forward_done,) = completion.after
         self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
         self.assertIs(forward_done.stream, forward_stream)
@@ -504,7 +531,7 @@ class TestLocalResult(CustomTestCase):
                 return stage._pp_pd_local_result_enabled()
 
         self.assertTrue(vote())
-        # A request parked on its bootstrap leaves the aux to the last stage too.
+        # The policy does not disable the gate; unknown registrations keep the ring.
         self.assertTrue(vote(policy="prefill_complete"))
         # Each stage counts its own layers' entries.
         self.assertTrue(vote(pp_rank=1, kv_entries=2 * 3))
@@ -530,6 +557,23 @@ class TestLocalResult(CustomTestCase):
             with self.subTest(**override):
                 self.assertFalse(vote(**override))
 
+    def test_choice_is_frozen_before_forward(self):
+        for eligible in (True, False):
+            with self.subTest(eligible=eligible):
+                stage = _local_stage(is_last_rank=False)
+                req = _local_req(disagg_pp_local_result=eligible)
+                _, metadata = _launch(
+                    stage,
+                    _forward_result(),
+                    batch=_local_batch(
+                        reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE
+                    ),
+                    forward=lambda batch: setattr(
+                        req, "disagg_pp_local_result", not eligible
+                    ),
+                )
+                self.assertIs(metadata.pd_local_result, eligible)
+
     def test_result_another_stage_consumes_keeps_the_ring(self):
         stage = _local_stage(is_last_rank=False)
         self.assertTrue(stage._pp_pd_local_result(_local_batch()))
@@ -552,12 +596,131 @@ class TestLocalResult(CustomTestCase):
                 "fake transfer",
                 _local_batch(reqs=[_local_req(bootstrap_host="2.2.2.2")]),
             ),
+            (
+                "decode PP",
+                _local_batch(reqs=[_local_req(disagg_pp_local_result=False)]),
+            ),
+            (
+                "mixed",
+                _local_batch(
+                    reqs=[_local_req(), _local_req(disagg_pp_local_result=False)]
+                ),
+            ),
             ("idle", _local_batch(forward_mode=ForwardMode.IDLE)),
         ):
             with self.subTest(name):
                 self.assertFalse(stage._pp_pd_local_result(batch))
         stage._pp_pd_local_result_on = False
         self.assertFalse(stage._pp_pd_local_result(_local_batch()))
+
+
+class TestLocalResultBootstrap(CustomTestCase):
+    def _decisions(self, votes, *, pending=False, tp_cp_vote=True):
+        store = PPConsensusStore.__new__(PPConsensusStore)
+        store._pp_size, store._pp_rank = len(votes), 0
+        store._cache_lock = threading.Lock()
+        key = pp_local_result_key(7)
+        store._local_map = {key: votes[0]}
+        store._peer_map = {i: {key: vote} for i, vote in enumerate(votes) if i}
+        wire = []
+        decisions = []
+        reductions = []
+
+        def reduce(values, *args):
+            reductions.append(values.copy())
+            return values[:-1] + [values[-1] and tp_cp_vote]
+
+        for rank in range(len(votes)):
+            stage = Scheduler.__new__(Scheduler)
+            stage.scheduler_stage_metrics = None
+            stage._pp_pd_local_result_on = True
+            stage.waiting_queue = stage.disagg_prefill_transfer_queue = []
+            stage.attn_cp_cpu_group = stage.attn_tp_cpu_group = None
+            req = _local_req(
+                bootstrap_room=7,
+                pending_bootstrap=True,
+                disagg_pp_local_result=False,
+                disagg_kv_sender=SimpleNamespace(
+                    bootstrap_room=7,
+                    poll_pp_consensus=lambda: KVPoll.WaitingForInput,
+                ),
+            )
+
+            def admit(dst, polls):
+                self.assertEqual(polls, [KVPoll.WaitingForInput])
+                req.pending_bootstrap = pending
+                return [req]
+
+            stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                queue=[req],
+                pp_rank=rank,
+                pp_size=len(votes),
+                kv_manager=SimpleNamespace(request_status=store),
+                admit_room_waiters=lambda: None,
+                move_bootstrapped=admit,
+                pp_poll_send_window=mock.Mock(),
+            )
+            stage.pp_group = SimpleNamespace(
+                recv_object=lambda **kw: wire[-1],
+                send_object=lambda data, **kw: wire.append(data),
+            )
+            with mock.patch(
+                "sglang.srt.disaggregation.utils.all_reduce_attn_tp_cp", reduce
+            ):
+                self.assertEqual(
+                    stage.move_bootstrapped_and_resolve_parked_pp([]), [req]
+                )
+            decisions.append(stage._pp_pd_local_result(_local_batch(reqs=[req])))
+        self.assertEqual(len(reductions), 1)
+        self.assertEqual(len(reductions[0]), 2)
+        return decisions
+
+    def test_all_stages_pull_last_stage(self):
+        self.assertEqual(self._decisions([True, True, True]), [True] * 3)
+
+    def test_stage_disagreement_keeps_ring_on_every_stage(self):
+        for votes in ([False, True, True], [True, False, True]):
+            with self.subTest(votes=votes):
+                self.assertEqual(self._decisions(votes), [False] * 3)
+
+    def test_unknown_registration_and_dummy_rank_keep_ring(self):
+        self.assertEqual(self._decisions([None, True, True]), [False] * 3)
+
+    def test_pending_admission_keeps_ring(self):
+        self.assertEqual(self._decisions([True, True], pending=True), [False] * 2)
+
+    def test_tp_cp_disagreement_keeps_ring(self):
+        self.assertEqual(self._decisions([True, True], tp_cp_vote=False), [False] * 2)
+
+    def test_registration_publishes_vote_before_ready(self):
+        for rank, pulls_last, expected in ((0, True, 1), (0, False, 0), (1, False, 1)):
+            with self.subTest(rank=rank, pulls_last=pulls_last):
+                manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                manager.pp_local_result_last_stage_layers = range(4, 8)
+                manager.pp_rank, manager.pp_size = rank, 2
+                manager.request_status = {}
+                manager.decode_pulls_last_pp_stage = mock.Mock(return_value=pulls_last)
+
+                def ready(room):
+                    self.assertEqual(
+                        manager.request_status[pp_local_result_key(room)], expected
+                    )
+                    return 0
+
+                with mock.patch.object(
+                    CommonKVManager, "_on_transfer_info_ready", side_effect=ready
+                ):
+                    self.assertEqual(manager._on_transfer_info_ready(7), 0)
+                self.assertEqual(manager.decode_pulls_last_pp_stage.called, rank == 0)
+
+    def test_disabled_gate_publishes_no_vote(self):
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.request_status = {}
+        with mock.patch.object(
+            CommonKVManager, "_on_transfer_info_ready", return_value=0
+        ):
+            manager._on_transfer_info_ready(7)
+        self.assertEqual(manager.request_status, {})
 
 
 class TestPrebuiltInnerForward(CustomTestCase):

@@ -52,7 +52,6 @@ from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_PEER,
-    LOCAL_RESULT_NEEDS_NO_PP_DECODE,
     CustomizedInfoError,
     KVClassType,
     MetadataBuffers,
@@ -78,6 +77,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_prefill_pp_sections,
     poll_and_all_reduce_transfer_release,
     poll_and_all_reduce_transfer_release_pp,
+    pp_local_result_key,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -86,7 +86,6 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
-from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
@@ -660,6 +659,7 @@ class PrefillBootstrapQueue:
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
         req.pending_bootstrap = True
+        req.disagg_pp_local_result = False
 
     def ensure_metadata_buffer(self, req: Req) -> bool:
         if req.metadata_buffer_index >= 0:
@@ -881,10 +881,6 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_sent_rids: frozenset = frozenset()
     # Whether every PP stage runs early send; the PP prefill loop sets it.
     disagg_prefill_early_send_on: bool = False
-    # Whether this PP stage may hold a placeholder for a request's first token and
-    # leaves decode's aux to the last stage (SGLANG_ENABLE_PP_PD_LOCAL_RESULT on an
-    # earlier stage); the PP prefill loop sets it.
-    disagg_prefill_leaves_aux_to_last_stage: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
@@ -1614,7 +1610,7 @@ class SchedulerDisaggregationPrefillMixin:
                             self.send_kv(req)
                         else:
                             # Off the PP output ring the token is a placeholder.
-                            self._send_kv_leaving_aux_to_last_pp_stage(req)
+                            self.send_kv(req, send_aux=False)
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2055,11 +2051,24 @@ class SchedulerDisaggregationPrefillMixin:
         ]
         if not (bootstrap_queue.queue or waiting or parked):
             return []
+        queued = list(bootstrap_queue.queue)
+        local_result = None
+        if self._pp_pd_local_result_on:
+            local_result = []
+            if bootstrap_queue.pp_rank == 0:
+                local_result = [
+                    all(
+                        bootstrap_queue.kv_manager.request_status.collect(
+                            pp_local_result_key(req.bootstrap_room)
+                        )
+                    )
+                    for req in queued
+                ]
         queued_polls, waiting_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
                 [
                     [req.disagg_kv_sender for req in reqs]
-                    for reqs in (bootstrap_queue.queue, waiting, parked)
+                    for reqs in (queued, waiting, parked)
                 ],
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
@@ -2068,10 +2077,14 @@ class SchedulerDisaggregationPrefillMixin:
                 bootstrap_queue.pp_size,
                 bootstrap_queue.pp_poll_send_window,
                 P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                local_result=local_result,
             )
         )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
         bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
+        if local_result is not None:
+            for req, eligible in zip(queued, local_result, strict=True):
+                req.disagg_pp_local_result = eligible and not req.pending_bootstrap
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
         return bootstrapped
 
@@ -2102,10 +2115,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender._next_send_wait_event = (
                         self.disagg_prefill_result_wait_event
                     )
-                if self.disagg_prefill_leaves_aux_to_last_stage:
-                    self._send_kv_leaving_aux_to_last_pp_stage(req)
-                else:
-                    self.send_kv(req)
+                self.send_kv(req)
 
     def process_prefill_chunk(
         self: Scheduler,
@@ -2228,34 +2238,6 @@ class SchedulerDisaggregationPrefillMixin:
         if frees is not None:
             del self.disagg_prefill_deferred_frees[req]
             self.tree_cache.apply_deferred_frees(frees)
-
-    def _decode_reads_aux_from_this_pp_stage(self: Scheduler, req: Req) -> bool:
-        """Whether a decode rank of req is not known to pull the last prefill PP
-        stage (decode runs PP, say) and so reads its aux from this stage."""
-        sender = req.disagg_kv_sender
-        # No transfer infos: a dummy rank, whose request is healthy, or a room that
-        # failed already, whose cause stands.
-        if sender.bootstrap_room not in sender.kv_mgr.transfer_infos:
-            return False
-        return not sender.kv_mgr.decode_pulls_last_pp_stage(
-            sender.bootstrap_room,
-            get_last_pp_stage_layers(
-                self.model_config.num_hidden_layers, get_parallel().pp_size
-            ),
-        )
-
-    def _send_kv_leaving_aux_to_last_pp_stage(self: Scheduler, req: Req) -> None:
-        """An earlier PP stage's last send of req, without decode's aux: the last
-        stage alone writes it."""
-        if req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST):
-            # No decode reads an aux, and the fake sender takes no ``send_aux``.
-            self.send_kv(req)
-        elif self._decode_reads_aux_from_this_pp_stage(req):
-            # Fail it here: decode would wait for an aux no stage sends until the
-            # client gives up.
-            req.disagg_kv_sender.abort(LOCAL_RESULT_NEEDS_NO_PP_DECODE)
-        else:
-            self.send_kv(req, send_aux=False)
 
     def _forget_early_sent_last_chunk(self: Scheduler, req: Req) -> bool:
         """Whether req's last chunk already left at forward end."""

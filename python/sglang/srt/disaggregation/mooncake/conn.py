@@ -106,6 +106,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
     is_elided_entry,
+    pp_local_result_key,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -3950,6 +3951,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._worker_threads.append(t)
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
+
+    # Set only after every PP stage votes for local results.
+    pp_local_result_last_stage_layers: Optional[range] = None
+
+    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        if self.pp_local_result_last_stage_layers is not None:
+            # Replicate before WaitingForInput so admission sees the same choice.
+            self.request_status[pp_local_result_key(bootstrap_room)] = int(
+                self.pp_rank == self.pp_size - 1
+                or self.decode_pulls_last_pp_stage(
+                    bootstrap_room, self.pp_local_result_last_stage_layers
+                )
+            )
+        return super()._on_transfer_info_ready(bootstrap_room)
 
     def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
         """Whether this stage registers a layout decode_pulls_last_pp_stage can

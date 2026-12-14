@@ -491,7 +491,7 @@ class SchedulerPPMixin:
             and self.kv_checksum_computer is None
             and not self._pp_spec_relay
             # On any other KV layout a decode's registration cannot show that it
-            # pulls the last stage, and every request would fail.
+            # pulls the last stage, so those layouts keep the ring.
             and kv_mgr.kv_layout_shows_pulled_layers(stage_layers)
             # Both reach the first stage only over the ring.
             and not get_exec().features.enable_return_routed_experts
@@ -514,6 +514,7 @@ class SchedulerPPMixin:
             and not any(
                 req.grammar is not None
                 or req.return_sampling_mask
+                or not req.disagg_pp_local_result
                 # No decode reads the aux: the first stage may stream this token as
                 # the whole response, and the fake sender takes no ``send_aux``.
                 or req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST)
@@ -578,8 +579,8 @@ class SchedulerPPMixin:
         early_send = all(vote[0] for vote in votes)
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
-            self.disagg_prefill_leaves_aux_to_last_stage = (
-                not self.pp_group.is_last_rank
+            self.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers, get_parallel().pp_size
             )
             logger.info(
                 "PP PD prefill: a micro-batch's result stays on each stage, and "
@@ -2329,6 +2330,7 @@ class SchedulerPPMixin:
     ):
         layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
+        pd_local_result = self._pp_pd_local_result(cur_batch)
         earlier_failures = ()
         if pp_proxy_tensors is not None:
             earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
@@ -2375,7 +2377,7 @@ class SchedulerPPMixin:
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
-                    pd_local_result=self._pp_pd_local_result(cur_batch),
+                    pd_local_result=pd_local_result,
                 )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth

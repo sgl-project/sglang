@@ -57,14 +57,14 @@ class TestPrefillCompletePipelineParallelPrefill(
 class TestPrefillCompletePipelineParallelPrefillLocalResult(
     TestPrefillCompletePipelineParallelPrefill
 ):
-    """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: every request is parked on its bootstrap,
-    and only the last prefill stage sends decode's aux."""
+    """Unknown decode registration keeps parked requests on the output ring,
+    including when SGLANG_ENABLE_PP_PD_LOCAL_RESULT is enabled."""
 
     extra_prefill_env = {"SGLANG_ENABLE_PP_PD_LOCAL_RESULT": "1"}
 
-    def test_result_off_the_output_ring_gives_the_ring_results_tokens(self):
-        """A request that returns logprobs keeps the output ring; the same prompt
-        without them stays off it, and decode generates the same tokens."""
+    def test_unknown_registration_keeps_the_ring_results_tokens(self):
+        """Both requests keep the ring and decode generates the same tokens,
+        whether the request returns logprobs or not."""
         prompt = "Explain how a compiler works. " * 120
         response = requests.post(
             self.lb_url + "/generate",
