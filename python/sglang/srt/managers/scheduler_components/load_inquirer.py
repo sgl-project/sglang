@@ -69,6 +69,7 @@ class SchedulerLoadInquirer:
     get_storage_metrics_collector: (
         Callable[[], StorageMetricsCollector | None] | None
     ) = None
+    get_gpu_cache_eviction_age_s: Callable[[], float | None] | None = None
 
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
         """Get the total number of tokens pending prefill.
@@ -303,5 +304,10 @@ class SchedulerLoadInquirer:
             total_storage_prefetch_unfulfilled_tokens=storage_unfulfilled_tokens,
             total_backuped_tokens=backuped_tokens,
             total_backup_dropped_tokens=backup_dropped_tokens,
+            gpu_cache_eviction_age_s=(
+                self.get_gpu_cache_eviction_age_s()
+                if self.get_gpu_cache_eviction_age_s is not None
+                else None
+            ),
             decode_moments=decode_moments,
         )

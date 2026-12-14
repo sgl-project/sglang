@@ -43,7 +43,7 @@ def monkey_patch_p2p_access_check():
 
     setattr(tgt, "gpu_p2p_access_check", lambda *arg, **kwargs: True)
 
-    # Suppress the warnings from this delete function when using sglang.benchmark.one_batch
+    # Suppress the warnings from this delete function when using sglang.benchmark.model_batch
     from sglang.srt.distributed.device_communicators.custom_all_reduce import (
         CustomAllreduce,
     )
@@ -127,10 +127,10 @@ def point_to_point_pyobj(
     tag: int = 0,
 ):
     """Send data from src to dst in group."""
-    from sglang.srt.distributed.parallel_state import P2PWork
+    from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
 
     if async_send:
-        send_func = dist.isend
+        send_func = isend_outside_profiler
     else:
         send_func = dist.send
     if rank == src:
