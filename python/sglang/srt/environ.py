@@ -2703,11 +2703,32 @@ class Envs:
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
+    # Verify batches above 128 rows (17 requests and more): the attention QKV projection stays on that FP8 weight
+    # up to this many rows where its small-M GEMM has a tuned launch for the shape (TP4: 512). The default keeps
+    # them on the BF16 weight.
+    SGLANG_ROCM_MUSE_DENSE_FP8_MAX_ROWS = EnvInt(128)
+    # Sliding-layer verify: the window's chunks that every verify position sees run the kernel's unmasked loop
+    # body; only the head and tail chunks keep the masks. Same values.
+    SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR = EnvBool(False)
+    # Verify / decode widths (up to 512 rows): launch the fused norm-residual kernel with this many warps instead of
+    # the shape table's; 0 keeps the table. Only the reduction order changes.
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS = EnvInt(0)
+    # Decode / verify batches of ..._MIN_ROWS to ..._MAX_ROWS rows (capped at 32; MAX 0 = off): the BF16 QKV + gate
+    # projection of the fused QK-norm / RoPE / cache path and the MoE unpooler (fused into the FFN-boundary
+    # norm-residual kernel, as at <= 16 rows) run on the weight-streaming GEMM (stream_small_m_gemm). Same BF16
+    # weights, MFMA and epilogues; only the K summation order changes.
+    SGLANG_ROCM_MUSE_STREAM_GEMM_MAX_ROWS = EnvInt(0)
+    SGLANG_ROCM_MUSE_STREAM_GEMM_MIN_ROWS = EnvInt(1)
     # Prefill widths (plain extend, > 128 rows): the attention QKV / O projections and the MoE pooler / unpooler on
     # those FP8 weight copies through aiter's CK a8w8 GEMM, activations quantized per row by the boundary kernels or
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
+    # The full-width QKV / O projections of a prefill (the gathered Ulysses ones, and a pipeline stage's) and a
+    # pipeline stage's pooler / unpooler on aiter's FlyDSL preshuffle a8w8 GEMM with a launch tuned per weight
+    # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
+    # layout. Same FP8 operands, not the CK kernel's bits.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
@@ -2740,6 +2761,11 @@ class Envs:
     # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
     # FlyDSL finalize + aiter two-stage all-reduce).
     SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
+    # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
+    # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
+    # Target-verify rows counted before the re-placement on the verify load.
+    SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
     SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
     SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
     SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)

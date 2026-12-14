@@ -3,13 +3,14 @@ title: Kandinsky6
 description: "Deploy Kandinsky 6.0 for joint text- and image-conditioned video and audio generation."
 modalities: [video, audio]
 use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["5 seconds"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>5 seconds</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Kandinsky/kandinsky6.jsx';
-
-<DiffusionModelTags tags={["video + audio", "text-to-video", "image-to-video", "5 seconds"]} />
 
 ## 1. Quick start
 
