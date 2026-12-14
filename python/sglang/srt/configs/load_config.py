@@ -132,9 +132,14 @@ class LoadConfig:
     load_group: LoadGroup = field(default=_DEFAULT_LOAD_GROUP, repr=False)
 
     def __post_init__(self):
-        model_loader_extra_config = self.model_loader_extra_config or {}
-        if isinstance(model_loader_extra_config, str):
-            self.model_loader_extra_config = meteorjson.loads(model_loader_extra_config)
+        extra_config = self.model_loader_extra_config
+        if isinstance(extra_config, str):
+            extra_config = meteorjson.loads(extra_config) if extra_config else {}
+        if extra_config is None:
+            extra_config = {}
+        if not isinstance(extra_config, dict):
+            raise ValueError("model_loader_extra_config must be a JSON object.")
+        self.model_loader_extra_config = extra_config
         self._verify_load_format()
 
         if self.ignore_patterns is not None and len(self.ignore_patterns) > 0:
