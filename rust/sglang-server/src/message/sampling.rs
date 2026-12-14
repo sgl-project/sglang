@@ -29,6 +29,9 @@ const MAX_STOP_REGEX_LEN: usize = 256;
 const MAX_STOP_REGEX_COUNT: usize = 32;
 const REQUEST_REASONING_END_TOKEN_IDS_KEY: &str = "__sglang_reasoning_end_token_ids";
 const MAX_REQUEST_REASONING_END_TOKEN_IDS: usize = 32;
+/// Python `SERVER_ONLY_CUSTOM_PARAMS`: `custom_params` keys only the Python
+/// serving layer sets. The scheduler trusts them, so a client's copy is dropped.
+const SERVER_ONLY_CUSTOM_PARAMS: &[&str] = &["__sglang_reasoning_gated_ebnf"];
 
 /// JSON values accepted by Python's `CustomParamValue`: a scalar, a list of
 /// scalars, or a string-keyed object whose values are scalars.
@@ -334,6 +337,7 @@ impl SamplingParams {
     /// `tokenizer is None`; `vocab_size` bounds `logit_bias` keys.
     pub fn normalize(&mut self, skip_tokenizer_init: bool, vocab_size: u64) -> Result<(), Error> {
         self.post_init();
+        self.strip_server_only_custom_params();
         self.normalize_stops(skip_tokenizer_init)?;
         self.verify(vocab_size)
     }
@@ -379,6 +383,14 @@ impl SamplingParams {
             if constraint.as_deref() == Some("") {
                 *constraint = None;
             }
+        }
+    }
+
+    /// Python `strip_server_only_custom_params`, which the tokenizer manager
+    /// runs on every request: the server-only keys never come from a client.
+    fn strip_server_only_custom_params(&mut self) {
+        if let Some(params) = self.custom_params.as_mut() {
+            params.retain(|key, _| !SERVER_ONLY_CUSTOM_PARAMS.contains(&key.as_str()));
         }
     }
 
@@ -1095,6 +1107,23 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn server_only_custom_params_are_dropped() {
+        let sp =
+            norm(r#"{"custom_params":{"__sglang_reasoning_gated_ebnf":"root ::= \"x\"","a":1}}"#);
+        assert!(
+            !wire(&sp)
+                .to_string()
+                .contains("__sglang_reasoning_gated_ebnf")
+        );
+        let params = sp.custom_params.expect("other keys survive");
+        assert!(!params.contains_key("__sglang_reasoning_gated_ebnf"));
+        assert_eq!(params.get("a"), Some(&CustomParamValue::Signed(1)));
+
+        let only = norm(r#"{"custom_params":{"__sglang_reasoning_gated_ebnf":"root ::= \"x\""}}"#);
+        assert_eq!(only.custom_params, Some(BTreeMap::new()));
     }
 
     /// `skip_tokenizer_init` has no tokenizer, so the text-matching stop features
