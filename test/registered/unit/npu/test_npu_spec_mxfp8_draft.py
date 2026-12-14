@@ -173,8 +173,8 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
         self.assertIs(out_noop, bf16_logits)
 
     def test_resolve_e8m0_scale_dtype_compatibility(self):
+        from sglang.srt.hardware_backend.npu.quantization import dtype_utils
         from sglang.srt.hardware_backend.npu.quantization import (
-            dtype_utils,
             linear_method_npu as lm_mod,
         )
 
@@ -184,9 +184,7 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
             self.assertEqual(lm_mod._resolve_e8m0_scale_dtype(), 293)
 
         with (
-            mock.patch.object(
-                dtype_utils, "_require_e8m0_dtype", None, create=True
-            ),
+            mock.patch.object(dtype_utils, "_require_e8m0_dtype", None, create=True),
             mock.patch.object(
                 lm_mod, "_get_float8_e8m0fnu_dtype", return_value="fallback_e8m0"
             ),
@@ -265,6 +263,308 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
                 dflash_mod.DFlashDecoderLayer._fuse_norm_ok(
                     fake_dec, "ffn", torch.randn(4, 96, dtype=torch.bfloat16)
                 )
+            )
+
+    def test_prewarm_shared_draft_lm_head_before_kv_sizing(self):
+        from contextlib import contextmanager
+
+        from sglang.srt import platforms
+        from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_mod,
+        )
+        from sglang.srt.platforms.npu import NPUSRTPlatform
+        from sglang.srt.speculative import dflash_worker_v2 as dflash_worker_mod
+        from sglang.srt.speculative import draft_worker_common as dwc
+        from sglang.srt.speculative.dspark_components import (
+            dspark_worker_v2 as dspark_worker_mod,
+        )
+
+        # 1. npu_arch35_prewarm_draft_lm_head guards, idempotency, and force flag.
+        shared_head = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+        shared_head.weight.requires_grad_(False)
+        shared_head.quant_method = None
+        w_ptr = shared_head.weight.data_ptr()
+
+        fake_npu_ops = mock.MagicMock()
+
+        def fake_mx_quant(t, dst_type=None):
+            return (
+                torch.zeros(t.shape, dtype=torch.float8_e4m3fn),
+                torch.zeros((t.shape[0], t.shape[1] // 64, 2), dtype=torch.uint8),
+            )
+
+        fake_npu_ops.npu_dynamic_mx_quant.side_effect = fake_mx_quant
+        fake_dev_mod = SimpleNamespace(is_current_stream_capturing=lambda: False)
+
+        try:
+            with (
+                envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.override("draft"),
+                mock.patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=False,
+                ),
+                mock.patch.object(torch.ops, "npu", fake_npu_ops, create=True),
+                mock.patch.object(
+                    torch, "get_device_module", return_value=fake_dev_mod
+                ),
+            ):
+                # Non-arch35 must be a clean no-op.
+                self.assertFalse(lm_mod.npu_arch35_prewarm_draft_lm_head(shared_head))
+                fake_npu_ops.npu_dynamic_mx_quant.assert_not_called()
+
+            with (
+                envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.override("draft"),
+                mock.patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+                mock.patch.object(torch.ops, "npu", fake_npu_ops, create=True),
+                mock.patch.object(
+                    torch, "get_device_module", return_value=fake_dev_mod
+                ),
+            ):
+                # In default "draft" mode, target post_load_model does not warm target
+                # head, and draft post_load_model sees lm_head=None on DSpark.
+                target_model = SimpleNamespace(lm_head=shared_head)
+                draft_model_before_attach = SimpleNamespace(lm_head=None)
+                lm_mod.npu_arch35_post_load_model(target_model, is_draft=False)
+                lm_mod.npu_arch35_post_load_model(
+                    draft_model_before_attach, is_draft=True
+                )
+                fake_npu_ops.npu_dynamic_mx_quant.assert_not_called()
+
+                # Prewarm after attachment populates the cache once; calling again
+                # (e.g. already warmed in "all" mode) must not double-warm.
+                self.assertTrue(lm_mod.npu_arch35_prewarm_draft_lm_head(shared_head))
+                self.assertEqual(fake_npu_ops.npu_dynamic_mx_quant.call_count, 1)
+                self.assertIn(w_ptr, lm_mod._NPU_ARCH35_MXFP8_WEIGHT_CACHE)
+
+                NPUSRTPlatform().post_attach_draft_lm_head(shared_head)
+                self.assertEqual(fake_npu_ops.npu_dynamic_mx_quant.call_count, 1)
+
+                # Quantized heads are skipped.
+                with mock.patch(
+                    "sglang.srt.layers.logits_processor.should_apply_lm_head_quant_method",
+                    return_value=True,
+                ):
+                    self.assertFalse(
+                        lm_mod.npu_arch35_prewarm_draft_lm_head(shared_head)
+                    )
+
+            # Mode "off" skips unless force=True.
+            lm_mod._NPU_ARCH35_MXFP8_WEIGHT_CACHE.pop(w_ptr, None)
+            fake_npu_ops.npu_dynamic_mx_quant.reset_mock()
+            with (
+                envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.override("off"),
+                mock.patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+                mock.patch.object(torch.ops, "npu", fake_npu_ops, create=True),
+                mock.patch.object(
+                    torch, "get_device_module", return_value=fake_dev_mod
+                ),
+            ):
+                self.assertFalse(lm_mod.npu_arch35_prewarm_draft_lm_head(shared_head))
+                fake_npu_ops.npu_dynamic_mx_quant.assert_not_called()
+                self.assertTrue(
+                    lm_mod.npu_arch35_prewarm_draft_lm_head(shared_head, force=True)
+                )
+                self.assertEqual(fake_npu_ops.npu_dynamic_mx_quant.call_count, 1)
+        finally:
+            lm_mod._NPU_ARCH35_MXFP8_WEIGHT_CACHE.pop(w_ptr, None)
+
+        # 2. DSparkWorkerV2 & DFlashWorkerV2 prewarm attached shared heads inside the
+        #    weights memory-saver region before KV-cache profiling runs.
+        events = []
+
+        class _FakeAdapter:
+            @contextmanager
+            def region(self, tag, *, enable_cpu_backup=False):
+                events.append(("enter", tag, enable_cpu_backup))
+                try:
+                    yield
+                finally:
+                    events.append(("exit", tag))
+
+        fake_platform = mock.MagicMock()
+        fake_platform.post_attach_draft_lm_head.side_effect = (
+            lambda head, force=False: events.append(("prewarm", head, force))
+        )
+        fake_exec = SimpleNamespace(
+            features=SimpleNamespace(
+                enable_weights_cpu_backup=False,
+                enable_draft_weights_cpu_backup=True,
+            )
+        )
+
+        worker = dspark_worker_mod.DSparkWorkerV2.__new__(
+            dspark_worker_mod.DSparkWorkerV2
+        )
+        worker._is_pd_prefill = False
+        worker.draft_model = SimpleNamespace(
+            lm_head=shared_head, _use_fp32_lm_head=False
+        )
+        worker.draft_model_runner = SimpleNamespace(memory_saver_adapter=_FakeAdapter())
+
+        with (
+            mock.patch.object(platforms, "current_platform", fake_platform),
+            mock.patch.object(dwc, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                dspark_worker_mod,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_dspark_lm_head_dtype=None),
+            ),
+        ):
+            worker._prewarm_draft_lm_head()
+        self.assertEqual(
+            events,
+            [
+                ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
+                ("prewarm", shared_head, False),
+                ("exit", GPU_MEMORY_TYPE_WEIGHTS),
+            ],
+        )
+
+        # Explicit mxfp8 passes force=True; fp8 / fp32 / PD-prefill skip prewarm.
+        events.clear()
+        with (
+            mock.patch.object(platforms, "current_platform", fake_platform),
+            mock.patch.object(dwc, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                dspark_worker_mod,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_dspark_lm_head_dtype="mxfp8"),
+            ),
+        ):
+            worker._prewarm_draft_lm_head()
+        self.assertEqual(events[1], ("prewarm", shared_head, True))
+
+        events.clear()
+        with (
+            mock.patch.object(platforms, "current_platform", fake_platform),
+            mock.patch.object(dwc, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                dspark_worker_mod,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_dspark_lm_head_dtype="fp8"),
+            ),
+        ):
+            worker._prewarm_draft_lm_head()
+        self.assertEqual(events, [])
+
+        worker._is_pd_prefill = True
+        with (
+            mock.patch.object(platforms, "current_platform", fake_platform),
+            mock.patch.object(dwc, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                dspark_worker_mod,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_dspark_lm_head_dtype=None),
+            ),
+        ):
+            worker._prewarm_draft_lm_head()
+        self.assertEqual(events, [])
+
+        # DFlashWorkerV2 skips prewarm for ordinary greedy / fused_select paths
+        # and prewarms borrowed target lm_head for selector / LiLiCorr candidate_topk.
+        dflash_worker = dflash_worker_mod.DFlashWorkerV2.__new__(
+            dflash_worker_mod.DFlashWorkerV2
+        )
+        dflash_worker.selector = None
+        dflash_worker.lilicorr = None
+        dflash_worker._fused_select = None
+        dflash_worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=shared_head))
+        )
+        dflash_worker.draft_model_runner = SimpleNamespace(
+            memory_saver_adapter=_FakeAdapter()
+        )
+        with (
+            mock.patch.object(platforms, "current_platform", fake_platform),
+            mock.patch.object(dwc, "get_exec", return_value=fake_exec),
+        ):
+            # Ordinary greedy DFLASH: no candidate_topk -> must skip prewarm.
+            events.clear()
+            dflash_worker._prewarm_shared_lm_head()
+            self.assertEqual(events, [])
+
+            # Selector with fused_select enabled: fused path -> must skip prewarm.
+            dflash_worker.selector = object()
+            dflash_worker._fused_select = object()
+            dflash_worker._prewarm_shared_lm_head()
+            self.assertEqual(events, [])
+
+            # Selector without fused_select: candidate_topk -> must prewarm.
+            dflash_worker._fused_select = None
+            dflash_worker._prewarm_shared_lm_head()
+            self.assertEqual(
+                events,
+                [
+                    ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
+                    ("prewarm", shared_head, False),
+                    ("exit", GPU_MEMORY_TYPE_WEIGHTS),
+                ],
+            )
+
+            # LiLiCorr: candidate_topk -> must prewarm.
+            events.clear()
+            dflash_worker.selector = None
+            dflash_worker.lilicorr = object()
+            dflash_worker._prewarm_shared_lm_head()
+            self.assertEqual(
+                events,
+                [
+                    ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
+                    ("prewarm", shared_head, False),
+                    ("exit", GPU_MEMORY_TYPE_WEIGHTS),
+                ],
+            )
+
+            # EAGLE / Multi-layer EAGLE / Frozen-KV MTP prewarm helper skips FP32
+            # and rl_on_policy_target draft heads (LogitsProcessor bypasses MXFP8).
+            events.clear()
+            fp32_draft_model = SimpleNamespace(
+                lm_head=shared_head,
+                logits_processor=SimpleNamespace(
+                    use_fp32_lm_head=True, rl_on_policy_target=None
+                ),
+            )
+            dwc.prewarm_draft_model_lm_head(
+                fp32_draft_model, memory_saver_adapter=_FakeAdapter()
+            )
+            self.assertEqual(events, [])
+
+            on_policy_draft_model = SimpleNamespace(
+                lm_head=shared_head,
+                logits_processor=SimpleNamespace(
+                    use_fp32_lm_head=False, rl_on_policy_target="fsdp"
+                ),
+            )
+            dwc.prewarm_draft_model_lm_head(
+                on_policy_draft_model, memory_saver_adapter=_FakeAdapter()
+            )
+            self.assertEqual(events, [])
+
+            bf16_draft_model = SimpleNamespace(
+                language_model=SimpleNamespace(
+                    lm_head=shared_head,
+                    logits_processor=SimpleNamespace(
+                        use_fp32_lm_head=False, rl_on_policy_target=None
+                    ),
+                )
+            )
+            dwc.prewarm_draft_model_lm_head(
+                bf16_draft_model, memory_saver_adapter=_FakeAdapter()
+            )
+            self.assertEqual(
+                events,
+                [
+                    ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
+                    ("prewarm", shared_head, False),
+                    ("exit", GPU_MEMORY_TYPE_WEIGHTS),
+                ],
             )
 
 
@@ -611,10 +911,8 @@ class TestNpuSpecMxfp8Draft950(unittest.TestCase):
         self.assertFalse(DFlashDecoderLayer._fuse_norm_ok(fake_dec, "ffn", fp16_x))
 
     def test_native_bf16_verify_logits_and_sampling_ops(self):
-        from sglang.kernels.ops.sampling import (
-            argmax as sampling_argmax,
-            softmax as sampling_softmax,
-        )
+        from sglang.kernels.ops.sampling import argmax as sampling_argmax
+        from sglang.kernels.ops.sampling import softmax as sampling_softmax
         from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
             MarkovGreedyStep,
         )

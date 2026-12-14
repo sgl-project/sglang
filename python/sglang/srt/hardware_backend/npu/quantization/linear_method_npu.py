@@ -646,6 +646,33 @@ def _find_unquantized_lm_head(model: torch.nn.Module) -> Optional[torch.nn.Modul
     return head
 
 
+def npu_arch35_prewarm_draft_lm_head(
+    lm_head: Optional[torch.nn.Module], *, force: bool = False
+) -> bool:
+    """Pre-warm an attached draft LM head's online MXFP8 cache before KV-cache sizing.
+
+    Safe to call when already warmed (hits the tensor-keyed cache without allocating)
+    or on non-arch35 / quantized heads (no-op).
+    """
+    if lm_head is None:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return False
+    if not force and not npu_arch35_mxfp8_lm_head_enabled(is_draft=True):
+        return False
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
+    if should_apply_lm_head_quant_method(
+        lm_head, getattr(lm_head, "quant_method", None)
+    ):
+        return False
+    if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
+        return False
+    return npu_arch35_prepare_online_mxfp8_cache(lm_head)
+
+
 def npu_arch35_post_load_model(model: torch.nn.Module, *, is_draft: bool) -> None:
     """Centralized Ascend 950 post-load hook invoked by NPUSRTPlatform.
 
@@ -656,25 +683,35 @@ def npu_arch35_post_load_model(model: torch.nn.Module, *, is_draft: bool) -> Non
     """
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-    if is_draft:
-        lp = getattr(model, "logits_processor", None)
-        if lp is not None:
-            lp._is_draft_lm_head = True
+    lp = getattr(model, "logits_processor", None)
+    if lp is None:
+        lm = getattr(model, "language_model", None)
+        lp = getattr(lm, "logits_processor", None) if lm is not None else None
+    if is_draft and lp is not None:
+        lp._is_draft_lm_head = True
 
     if not is_npu_arch35():
         return
 
+    skip_mxfp8_lm_head = bool(
+        getattr(lp, "use_fp32_lm_head", False)
+        or getattr(lp, "rl_on_policy_target", None) is not None
+    )
     if is_draft:
-        if npu_arch35_mxfp8_lm_head_enabled(is_draft=True):
+        if not skip_mxfp8_lm_head and npu_arch35_mxfp8_lm_head_enabled(is_draft=True):
             head = _find_unquantized_lm_head(model)
-            if head is not None:
+            if head is not None and not (
+                hasattr(head, "set_lora") and hasattr(head, "apply_lora")
+            ):
                 npu_arch35_prepare_online_mxfp8_cache(head)
         if envs.SGLANG_NPU_ARCH35_MXFP8_DSPARK_DRAFT.get():
             npu_arch35_quantize_dspark_draft_model(model)
     else:
-        if npu_arch35_mxfp8_lm_head_enabled(is_draft=False):
+        if not skip_mxfp8_lm_head and npu_arch35_mxfp8_lm_head_enabled(is_draft=False):
             head = _find_unquantized_lm_head(model)
-            if head is not None:
+            if head is not None and not (
+                hasattr(head, "set_lora") and hasattr(head, "apply_lora")
+            ):
                 npu_arch35_prepare_online_mxfp8_cache(head)
 
 

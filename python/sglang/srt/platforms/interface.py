@@ -363,6 +363,12 @@ class SRTPlatform(DeviceMixin):
         """Called once after a speculative draft model's weights are loaded."""
         pass
 
+    def post_attach_draft_lm_head(
+        self, lm_head: Optional[torch.nn.Module], *, force: bool = False
+    ) -> None:
+        """Called after a draft worker attaches or binds a shared LM head (before KV sizing)."""
+        pass
+
     def maybe_project_mxfp8_lm_head(
         self,
         hidden_states: torch.Tensor,

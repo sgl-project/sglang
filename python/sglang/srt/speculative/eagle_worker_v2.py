@@ -453,6 +453,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
 
+        from sglang.srt.speculative.draft_worker_common import (
+            prewarm_draft_model_lm_head,
+        )
+
+        prewarm_draft_model_lm_head(
+            self.draft_runner.model,
+            memory_saver_adapter=getattr(
+                self.draft_runner, "memory_saver_adapter", None
+            ),
+        )
+
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
         return resolve_draft_embed_and_head(

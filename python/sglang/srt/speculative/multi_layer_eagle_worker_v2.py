@@ -374,6 +374,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 load_config=target_runner.load_config,
             )
             self.draft_runner_list[i].model.set_embed_and_head(embed, head)
+        from sglang.srt.speculative.draft_worker_common import (
+            prewarm_draft_model_lm_head,
+        )
+
+        for runner in self.draft_runner_list:
+            prewarm_draft_model_lm_head(
+                runner.model,
+                memory_saver_adapter=getattr(runner, "memory_saver_adapter", None),
+            )
 
     def init_attention_backend(self):
         from sglang.srt.speculative.eagle_worker_v2 import (

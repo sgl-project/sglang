@@ -96,6 +96,15 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
 
         npu_arch35_post_load_model(model, is_draft=True)
 
+    def post_attach_draft_lm_head(
+        self, lm_head: Optional[torch.nn.Module], *, force: bool = False
+    ) -> None:
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_arch35_prewarm_draft_lm_head,
+        )
+
+        npu_arch35_prewarm_draft_lm_head(lm_head, force=force)
+
     def maybe_project_mxfp8_lm_head(
         self,
         hidden_states: torch.Tensor,
