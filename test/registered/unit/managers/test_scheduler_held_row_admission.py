@@ -82,7 +82,7 @@ class _Adder(PrefillAdder):
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
 
-    def add_chunked_req(self, req):
+    def add_chunked_req(self, req, truncation_align_size=None):
         self.can_run_list.append(req)
         return None
 
@@ -106,7 +106,7 @@ class _SharingAdder(_Adder):
         super().__init__(*args, **kwargs)
         self.rem_chunk_tokens = 1024
 
-    def add_chunked_req(self, req):
+    def add_chunked_req(self, req, truncation_align_size=None):
         self.can_run_list.append(req)
         return req
 
@@ -121,7 +121,7 @@ class _SharingAdder(_Adder):
 class _ParkingAdder(_Adder):
     """The chunked request finds no budget and stays out of the batch."""
 
-    def add_chunked_req(self, req):
+    def add_chunked_req(self, req, truncation_align_size=None):
         return req
 
 

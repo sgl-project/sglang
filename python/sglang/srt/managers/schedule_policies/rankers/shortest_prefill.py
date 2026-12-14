@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Set, Tuple
 
 from sglang.srt.managers.schedule_policies.rankers.base import (
@@ -33,37 +32,47 @@ class ShortestPrefillFirstRanker(BaseRanker):
         self,
         tree_cache: BasePrefixCache,
         aging_factor: float,
+        priority_sign: Optional[int] = None,
         tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self.tree_cache = tree_cache
         self.aging_factor = aging_factor
+        self.priority_sign = priority_sign
         self.tiers = tiers
         # The attention group's agreed wall clock of the current ranking pass,
         # which `SchedulePlanner` sets before ranking.
         self.clock_now: Optional[float] = None
         self._sort_calls = 0
-        # The first of a shared-prefix group runs: make it the shortest, or a
-        # short request waits behind a long one that SPF defers. Under the tiers
-        # it is the member they admit first, or an aged request waits behind a
-        # newer one it shares a prefix with.
-        self.match_plan = QueueMatch(
-            leader_key=(
-                partial(prefill_work, tree_cache)
-                if tiers is None
-                else lambda r: self.tier_rank(r, prefill_work(tree_cache, r))
-            )
-        )
+        # The request admitted first in the highest priority leads each shared
+        # prefix: the shortest, or under the tiers the first of the tiers, or an
+        # aged request waits behind a newer one it shares a prefix with.
+        self.match_plan = QueueMatch(leader_key=self._leader_key)
 
-    def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
+    def priority_tier(self, r: Req) -> int:
+        return r.priority * self.priority_sign if self.priority_sign is not None else 0
+
+    def _leader_key(self, r: Req) -> tuple:
+        work = prefill_work(self.tree_cache, r)
+        if self.tiers is not None:
+            return self.tiered_rank(r, work)
+        return self.priority_tier(r), work
+
+    def prefill_rank(
+        self, r: Req, work: int, processed_tokens: int
+    ) -> tuple[int, float]:
         # Aging lowers the rank by the prefill work done while the request
         # waited, bounding its wait to about work / factor processed tokens.
         waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
-        return work - self.aging_factor * waited_tokens
+        return self.priority_tier(r), work - self.aging_factor * waited_tokens
 
     def tier_rank(self, r: Req, work: int) -> Tuple[int, float]:
         return self.tiers.rank(
             work=work, entered=r.prefill_queue_clock, now=self.clock_now
         )
+
+    def tiered_rank(self, r: Req, work: int) -> Tuple[int, int, float]:
+        """(priority tier, class, key): the tiers order requests within a priority."""
+        return (self.priority_tier(r), *self.tier_rank(r, work))
 
     def sort(
         self,
@@ -76,14 +85,13 @@ class ShortestPrefillFirstRanker(BaseRanker):
         def key(r: Req):
             work = prefill_work(self.tree_cache, r)
             if self.tiers is not None:
-                return (
-                    r.rid in temporary_deprioritized,
-                    *self.tier_rank(r, work),
-                    r.time_stats.wait_queue_entry_time,
-                )
+                tier, *rank = self.tiered_rank(r, work)
+            else:
+                tier, *rank = self.prefill_rank(r, work, processed_tokens)
             return (
+                tier,
                 r.rid in temporary_deprioritized,
-                self.prefill_rank(r, work, processed_tokens),
+                *rank,
                 r.time_stats.wait_queue_entry_time,
             )
 

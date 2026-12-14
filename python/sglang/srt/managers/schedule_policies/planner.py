@@ -159,7 +159,10 @@ class SchedulePlanner:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor, shortest_prefill_tiers
+                    tree_cache,
+                    shortest_prefill_aging_factor,
+                    priority_sign,
+                    shortest_prefill_tiers,
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
@@ -270,6 +273,14 @@ class SchedulePlanner:
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
 
         ranker = self._active_ranker(waiting_queue)
+        if (
+            self._priority_fcfs.priority_sign is not None
+            and not isinstance(ranker.match_plan, NoMatch)
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            # Decode preallocation and retraction own the prefix metadata.
+            self._priority_fcfs.sort(waiting_queue, set())
+            return waiting_queue
         if self.uniboost_gamma_ada is not None:
             # gamma-Ada measures latency from a request's first ranking pass.
             self.uniboost_gamma_ada.stamp_first_seen(waiting_queue)
@@ -430,7 +441,7 @@ class SchedulePlanner:
     def _compute_prefix_matches(
         self,
         waiting_queue: List[Req],
-        leader_key: Optional[Callable[[Req], float]] = None,
+        leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self._in_batch_prefix_tree.reset()
@@ -616,8 +627,9 @@ class SchedulePlanner:
         if join_slots <= 0:
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self.ranker.tier_rank(chunked_req, remaining)
-        hard_aged = chunked_rank[0] == HARD_AGED
+        chunked_rank = self.ranker.tiered_rank(chunked_req, remaining)
+        chunked_priority, chunked_class, _ = chunked_rank
+        hard_aged = chunked_class == HARD_AGED
         floor = self._chunk_share_min_tokens
         if not floor and hard_aged:
             # Arbitrary: half the pass, so the small class cannot hold a hard-aged
@@ -628,10 +640,15 @@ class SchedulePlanner:
         joiners: List[Req] = []
         for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
             work = prefill_work(self.tree_cache, req)
-            # A small chunk keeps the class's shortest-first order.
+            # A small chunk keeps the class's shortest-first order, and no
+            # request passes the chunk's priority.
             if not (
-                self.ranker.tier_rank(req, work) < chunked_rank
-                or (hard_aged and self._tiers.is_small(work))
+                self.ranker.tiered_rank(req, work) < chunked_rank
+                or (
+                    hard_aged
+                    and self._tiers.is_small(work)
+                    and self.ranker.priority_tier(req) <= chunked_priority
+                )
             ):
                 continue
             charge = self._continuing_chunk_charge(req, page_size)

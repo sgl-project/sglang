@@ -609,6 +609,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "max_running_requests_cap",
     "prefill_chunk_share_min_tokens",
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
