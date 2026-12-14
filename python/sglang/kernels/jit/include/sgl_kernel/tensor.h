@@ -136,13 +136,7 @@ inline constexpr auto kDeviceStringMap = [] {
       std::pair{DLDeviceType::kDLTrn, "trn"},
   };
 #if defined(__MUSACC__)
-  constexpr auto max_type = [map] {
-    DLDeviceType result = DLDeviceType::kDLCPU;
-    for (const auto& [code, _] : map) {
-      if (code > result) result = code;
-    }
-    return result;
-  }();
+  constexpr auto max_type = std::max_element(map.begin(), map.end())->first;
 #else
   constexpr auto max_type = stdr::max(map | stdv::keys);
 #endif
