@@ -88,6 +88,33 @@ class FakeStagingAllocator:
     ALLOC_OVERSIZED = -2
 
 
+class TestNixlHandlePolling(CustomTestCase):
+    def test_pending_healthy_handle_uses_configured_poll_interval(self):
+        for interval_us in (0, 1000):
+            with self.subTest(interval_us=interval_us):
+                transport = SimpleNamespace(
+                    status=MagicMock(side_effect=[Result(Status.PENDING), DONE])
+                )
+                with (
+                    patch.dict(
+                        "os.environ",
+                        {
+                            "SGLANG_DISAGGREGATION_NIXL_POLL_INTERVAL_US": str(
+                                interval_us
+                            )
+                        },
+                    ),
+                    patch("sglang.srt.disaggregation.nixl.conn.time.sleep") as sleep,
+                ):
+                    result = NixlKVManager._await_handles(
+                        SimpleNamespace(transport=transport),
+                        [object()],
+                        failure_seen=False,
+                    )
+                self.assertEqual(result, (True, False))
+                sleep.assert_called_once_with(interval_us / 1e6)
+
+
 class TestNixlEmptyStateTransfer(CustomTestCase):
     def test_prepared_mamba_rejects_stride_mismatch_before_fallback(self):
         """Different SSM dtypes must not write into the wrong decode request slot."""
