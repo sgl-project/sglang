@@ -157,6 +157,7 @@ from sglang.srt.entrypoints.uvicorn_worker_spawn import (
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -1740,7 +1741,7 @@ async def load_lora_adapter_from_tensors(
 async def unload_lora_adapter(
     obj: Annotated[UnloadLoRAAdapterReqInput, Body()], request: Request
 ):
-    """Load a new LoRA adapter without re-launching the server."""
+    """Unload a LoRA adapter without re-launching the server."""
     result = await _global_state.tokenizer_manager.unload_lora_adapter(obj, request)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
@@ -2128,6 +2129,15 @@ async def openai_v1_realtime_transcription(ws: WebSocket):
     await ws.app.state.openai_serving_transcription.handle_websocket(ws)
 
 
+def _lora_model_card(lora_ref: LoRARef, parent: str) -> ModelCard:
+    return ModelCard(
+        id=lora_ref.lora_name,
+        root=lora_ref.lora_path,
+        parent=parent,
+        max_model_len=None,
+    )
+
+
 @app.get("/v1/models", response_class=ORJSONResponse)
 async def available_models():
     """Show available models. OpenAI-compatible endpoint."""
@@ -2148,14 +2158,7 @@ async def available_models():
     if get_lora().enable_lora:
         lora_registry = _global_state.tokenizer_manager.lora_registry
         for _, lora_ref in lora_registry.get_all_adapters().items():
-            model_cards.append(
-                ModelCard(
-                    id=lora_ref.lora_name,
-                    root=lora_ref.lora_path,
-                    parent=served_model_names[0],
-                    max_model_len=None,
-                )
-            )
+            model_cards.append(_lora_model_card(lora_ref, served_model_names[0]))
 
     return ModelList(data=model_cards)
 
@@ -2166,6 +2169,13 @@ async def retrieve_model(model: str):
     served_model_names = [_global_state.tokenizer_manager.served_model_name]
 
     if model not in served_model_names:
+        lora_ref = (
+            _global_state.tokenizer_manager.lora_registry.get_all_adapters().get(model)
+            if get_lora().enable_lora
+            else None
+        )
+        if lora_ref is not None:
+            return _lora_model_card(lora_ref, served_model_names[0])
         return ORJSONResponse(
             status_code=404,
             content={
