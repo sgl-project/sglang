@@ -74,6 +74,7 @@ class SDARMoeSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.tp_size = get_parallel().tp_size
 
@@ -125,9 +126,9 @@ class SDARMoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if (
-            not get_moe_a2a_backend().is_deepep()
-            and not get_moe_a2a_backend().is_ascend_ops()
-            and not get_moe_a2a_backend().is_ascend_fuseep()
+            not self.moe_a2a_backend.is_deepep()
+            and not self.moe_a2a_backend.is_ascend_ops()
+            and not self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self.forward_normal(hidden_states)
         else:
