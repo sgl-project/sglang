@@ -842,7 +842,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not (self.is_write_back and self.host_memory_mode == "cache"):
             return "needs --hicache-host-memory-mode cache with write_back"
         if not self.enable_storage:
-            return "needs a storage backend"
+            return "needs a storage backend; attaching one engages it"
         anchor_pool = self.cache_controller.mem_pool_host.get_entry().host_pool
         if anchor_pool.logical_page_size != self.page_size:
             return "needs the host pool page size to equal the tree page size"
@@ -886,6 +886,16 @@ class UnifiedRadixCache(BasePrefixCache):
             self.metrics_collector.increment_dropped_tokens(
                 num_tokens=0, reason="exclusive_l3_unstored", pool=PoolName.KV.value
             )
+
+    def _resync_exclusive_l3(self) -> None:
+        """After a runtime attach, which can also change the write policy:
+        engage the mode, or turn it off when it no longer applies."""
+        if self._exclusive_l3 is None:
+            self._init_exclusive_l3()
+            return
+        reason = self._exclusive_l3_inactive_reason()
+        if reason is not None:
+            self._disengage_exclusive_l3(reason)
 
     def _disengage_exclusive_l3(self, reason: str) -> None:
         if self._exclusive_l3 is None:
@@ -5136,13 +5146,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 "HiCache is not initialized; launch with "
                 "--enable-hierarchical-cache to attach a storage backend.",
             )
-        return self._storage_attachment.attach(
+        ok, message = self._storage_attachment.attach(
             storage_backend=storage_backend,
             storage_backend_extra_config_json=storage_backend_extra_config_json,
             served_model_name=served_model_name,
             hicache_storage_prefetch_policy=hicache_storage_prefetch_policy,
             hicache_write_policy=hicache_write_policy,
         )
+        if ok and get_memory().enable_hicache_exclusive_l3:
+            self._resync_exclusive_l3()
+        return ok, message
 
     def detach_storage_backend(self) -> tuple[bool, str]:
         """Detach (disable) the HiCache storage backend at runtime."""
@@ -5166,7 +5179,10 @@ class UnifiedRadixCache(BasePrefixCache):
             # L3 is empty now: every storage-presence belief is stale, and a
             # retained positive would skip that page's backup forever.
             self.storage_existence_cache.clear()
-            self._disengage_exclusive_l3("the storage backend was cleared")
+            if self._exclusive_l3 is not None:
+                # The mode stays on; pages already host-only are now untracked:
+                # neither written ahead of eviction nor counted lost.
+                self._exclusive_l3.reset()
         return ok
 
     # ---- HiCache: Async Event Management ----
