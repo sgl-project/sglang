@@ -1,7 +1,6 @@
 """Tests for deferred chunked-prefill aborts."""
 
 import unittest
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,12 +22,16 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVSender,
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components import (  # noqa: E402
     request_retirer as retirer_mod,
+)
+from sglang.srt.managers.scheduler_components.inflight_steps import (  # noqa: E402
+    InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
@@ -77,7 +80,7 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.enable_unified_cache_external_linker = False
     empty_request_lists(sched)
     sched.enable_continuous_input_polling = False
-    sched.result_queue = deque()
+    sched.inflight_steps = InflightSteps()
     if chunked_req is not None:
         move([chunked_req], sched.chunked_reqs)
     sched._pending_chunked_abort_req = pending_req
@@ -88,6 +91,7 @@ def _make_scheduler(pending_req, *, chunked_req, running_reqs) -> Scheduler:
     sched.last_batch = None
     sched.beam_coordinator = Mock()
     sched.output_streamer = Mock()
+    sched.metrics_reporter = SimpleNamespace(enable_metrics=False)
     sched.enable_hisparse = False
     sched.tree_cache = Mock()
     sched.hisparse_coordinator = None
@@ -257,8 +261,11 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         sched.req_to_metadata_buffer_idx_allocator = Mock()
         sched.init_pp_loop_state = Mock()
         sched.pp_loop_size = 1
+        sched.launch_event = None
         sched.pause_state = PauseState()
-        sched.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+        sched.pp_group = SimpleNamespace(
+            is_first_rank=False, is_last_rank=True, cpu_group=object()
+        )
         sched.mbs = [None]
         sched.running_mbs = [SimpleNamespace(reqs=[])]
         sched.last_mbs = [None]
@@ -284,6 +291,13 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
+            patch(
+                "torch.distributed.all_gather_object",
+                side_effect=lambda votes, vote, **kw: votes.__setitem__(
+                    slice(None), [vote, vote]
+                ),
+            ),
             self.assertRaises(StopIteration),
         ):
             Scheduler.event_loop_pp_disagg_prefill(sched)
@@ -291,6 +305,41 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         self.assertEqual(chunked_at_admission, [None])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertIsNone(sched._pending_chunked_abort_req)
+
+    def test_startup_vote_runs_on_every_stage_even_with_the_kill_switch_off(self):
+        for votes in ((False, True), (True, True), (False, False)):
+            for local_vote in votes:
+                with self.subTest(votes=votes, local_vote=local_vote):
+                    sched = Scheduler.__new__(Scheduler)
+                    sched.init_pp_loop_state = Mock()
+                    sched.pp_loop_size = 1
+                    sched.pp_group = SimpleNamespace(cpu_group=object())
+                    sched.increment_scheduler_iterations = Mock(
+                        side_effect=StopIteration
+                    )
+                    sched._pp_pd_early_send_enabled = (
+                        envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get
+                    )
+
+                    def gather(gathered, vote, *, group):
+                        self.assertEqual(vote, local_vote)
+                        self.assertIs(group, sched.pp_group.cpu_group)
+                        self.assertEqual(gathered, [None, None])
+                        gathered[:] = votes
+
+                    with (
+                        envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(
+                            local_vote
+                        ),
+                        patch(
+                            "torch.distributed.all_gather_object", side_effect=gather
+                        ) as all_gather,
+                        self.assertRaises(StopIteration),
+                    ):
+                        sched.event_loop_pp_disagg_prefill()
+
+                    all_gather.assert_called_once()
+                    self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
 
 
 class _SendBookkeeping(CommonKVManager):
@@ -317,6 +366,10 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
 
     def setUp(self):
         enter_scope(self, published_topology())
+        # Leave the chunk outstanding to inspect ACK ownership after the wait.
+        enter_scope(
+            self, envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0)
+        )
 
     def _sender_after_first_chunk(self):
         manager = _SendBookkeeping()
@@ -368,6 +421,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
         ):
             sched.process_pending_chunked_abort()
 
@@ -382,6 +436,7 @@ class TestPrefillAbortRetiresSendRecord(CustomTestCase):
         with (
             patch.object(sched.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache"),
+            self.assertLogs("sglang.srt.disaggregation.prefill", "WARNING"),
         ):
             self.assertTrue(sched._retire_aborted_prefill_result(req))
 

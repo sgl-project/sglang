@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -623,7 +623,7 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
         )
         for bootstrap_info in receiver.bootstrap_infos:
@@ -994,7 +994,7 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             StagingRsp(
                 room=room,
                 chunk_idx=chunk_idx,
@@ -1083,6 +1083,7 @@ def prefetch_staging_reqs(
     prefetch_sockets: dict,
     requester_pp_rank: Optional[int] = None,
     upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
@@ -1137,6 +1138,12 @@ def prefetch_staging_reqs(
                     session_id=session_id,
                     pp_rank=requester_pp_rank,
                 )
-                prefetch_sockets[ep].send_multipart(legacy.encode(request))
+                prefetch_sockets[ep].send_multipart(
+                    legacy.encode(request)
+                    if encode_request is None
+                    else encode_request(
+                        request, host=tinfo.endpoint, port=tinfo.dst_port
+                    )
+                )
             except Exception:
                 staging_requested.discard(stg_key)
