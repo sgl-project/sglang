@@ -443,11 +443,13 @@ fn template_message(
                 kept.push(json!({"type": "text", "text": part["text"]}));
             }
             Some("image_url") if images.is_some() => {
-                if !part["image_url"]["url"].is_string() {
-                    return Err(RenderError::Declined("an image part with no url".into()));
-                }
+                let image = match &part["image_url"] {
+                    Value::String(url) => json!({"url": url}),
+                    image if image["url"].is_string() => image.clone(),
+                    _ => return Err(RenderError::Declined("an image part with no url".into())),
+                };
                 if let Some(images) = images.as_deref_mut() {
-                    images.push(part["image_url"].clone());
+                    images.push(image);
                 }
                 kept.push(json!({"type": "image"}));
             }
@@ -681,7 +683,6 @@ mod tests {
         let requests = [
             user(json!([image("a"), {"type": "video_url", "video_url": {"url": "v"}}])),
             user(json!([{"type": "input_image", "image_url": "a"}])),
-            user(json!([{"type": "image_url", "image_url": "a"}])),
             user(json!([{"type": "image_url", "image_url": {}}])),
             user(json!([image("a"), text("]<]image[>[")])),
             user(json!([text("]<]image[>[")])),
@@ -728,10 +729,11 @@ mod tests {
         let request = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": capped},
             image("b"),
+            {"type": "image_url", "image_url": "c"},
         ]}]});
         assert_eq!(
             render_images(&formatter, request).unwrap().1,
-            vec![capped, json!({"url": "b"})]
+            vec![capped, json!({"url": "b"}), json!({"url": "c"})]
         );
     }
 
