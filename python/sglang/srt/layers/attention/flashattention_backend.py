@@ -69,9 +69,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
-    RaggedVerifyMode,
     build_ragged_target_verify_geometry,
-    read_ragged_verify_mode,
 )
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import get_compiler_backend
@@ -167,6 +165,9 @@ class FlashAttentionMetadata:
     fa_skip_max_seqlen_q: int = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
+    # Gemma 4 image masks apply only to sliding-window layers; DiffusionGemma
+    # opts out (False) so full-attention layers also attend bidirectionally.
+    image_mask_sliding_layers_only: bool = False
     # Window size (typically used by Gemma)
     window_size: tuple = (-1, -1)
     # Page table, the index of KV Cache Tables/Blocks
@@ -819,7 +820,12 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             self._init_full_cg_decode_metadata(forward_batch, in_capture)
 
-    def _glue_common_rejection(self) -> str:
+    def glue_draft_metadata(self) -> str:
+        # DSpark draft runners run static TARGET_VERIFY whose metadata prep
+        # reads only the runner's static slots and persistent pool tensors
+        # (normal_decode_set_metadata + full->SWA map + optional draft KV ring).
+        if not self.is_dspark_draft:
+            return "not the DSpark draft runner"
         swa_missing_map = self.use_sliding_window_kv_pool and (
             getattr(self.token_to_kv_pool, "full_to_swa_index_mapping", None) is None
             or getattr(self.token_to_kv_pool, "swa_req_ring_size", None) is not None
@@ -839,29 +845,6 @@ class FlashAttentionBackend(AttentionBackend):
         ):
             if bad:
                 return why
-        return ""
-
-    def glue_target_verify_metadata(self) -> str:
-        # Static target verify prep reads only the runner's static slots and
-        # persistent pool tensors (normal_decode_set_metadata + full->SWA map).
-        if self.is_draft_runner:
-            return "a draft runner"
-        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
-            return "ragged verify"
-        why = self._glue_common_rejection()
-        if why:
-            return why
-        self._metadata_glued = True
-        return ""
-
-    def glue_draft_metadata(self) -> str:
-        # DSpark draft runners run static TARGET_VERIFY with the same host-free
-        # device prep as target verify (and optional device-only draft KV ring).
-        if not self.is_dspark_draft:
-            return "not the DSpark draft runner"
-        why = self._glue_common_rejection()
-        if why:
-            return why
         self._metadata_glued = True
         return ""
 
@@ -2068,9 +2051,13 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        ver = self._ver_for(
-            layer, needs_fa4=self.forward_metadata.image_token_ranges is not None
+        use_image_mask = self.forward_metadata.image_token_ranges is not None and (
+            not self.forward_metadata.image_mask_sliding_layers_only
+            or (
+                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+            )
         )
+        ver = self._ver_for(layer, needs_fa4=use_image_mask)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -2184,7 +2171,7 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
+        if use_image_mask:
             if (
                 ver != 4
                 or cp_active
