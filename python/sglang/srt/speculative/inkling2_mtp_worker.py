@@ -26,6 +26,7 @@ class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
         commit_lens,
         bs,
         run_compact,
+        can_run_cuda_graph: bool = False,
     ):
         hidden = hidden_strided if run_compact else logits_output.hidden_states
         super().commit_hidden(
@@ -37,6 +38,7 @@ class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
             commit_lens=commit_lens,
             bs=bs,
             run_compact=run_compact,
+            can_run_cuda_graph=can_run_cuda_graph,
         )
         assert hidden is not None
         if bs:

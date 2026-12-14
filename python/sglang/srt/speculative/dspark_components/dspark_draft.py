@@ -691,8 +691,9 @@ class DraftBlockProposer:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
 
-        draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
-            self.draft_model, "forward_embed"
+        draft_owns_embed = self.draft_model.owns_block_embedding or (
+            envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get()
+            and hasattr(self.draft_model, "forward_embed")
         )
         draft_input_embeds: Optional[torch.Tensor] = None
         if not draft_owns_embed:
@@ -742,6 +743,11 @@ class DraftBlockProposer:
             self.draft_model_runner.runner_ids,
             cols=slice(0, query_token_num),
         )
+        if verify_window.draft_ring_locs is not None:
+            draft_forward_batch.out_cache_loc = verify_window.draft_ring_locs.view(
+                bs, -1
+            )[:, :query_token_num].reshape(-1)
+            draft_forward_batch.out_cache_loc_virtual = None
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(

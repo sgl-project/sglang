@@ -147,6 +147,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                             positions_2d=torch.tensor([[5, 6, 7], [9, 10, 11]]),
                             verify_cache_loc_2d=torch.arange(6).reshape(2, 3),
                             iteration_ids=SimpleNamespace(bind=Mock()),
+                            draft_ring_locs=None,
                         ),
                         bs=2,
                         device="cpu",

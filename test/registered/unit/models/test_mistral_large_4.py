@@ -1,5 +1,5 @@
-"""CPU unit tests for Mistral Large 4: SSMax sharding, the scoping of ML4-only
-MoE/MLP paths, and KV-sharing-aware pipeline stages."""
+"""CPU unit tests for Mistral Large 4: SSMax sharding, the DSpark draft's TP gates,
+the scoping of ML4-only MoE/MLP paths, and KV-sharing-aware pipeline stages."""
 
 import contextlib
 import os
@@ -15,6 +15,8 @@ import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
 import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
 import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
+import sglang.srt.models.dspark as dspark_mod
+import sglang.srt.models.dspark_mla as dspark_mla_mod
 import sglang.srt.models.mistral_large_4 as ml4_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
@@ -23,6 +25,7 @@ from sglang.srt.distributed.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.moe import topk as topk_mod
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import Nvfp4RoutedInputPreQuant
@@ -32,16 +35,41 @@ from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
-from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
-from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
+from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2Model, DeepseekV2MoE
+from sglang.srt.models.dspark import RNNHead
+from sglang.srt.models.dspark_mla import (
+    MistralDSparkMLAAttention,
+    MistralLarge4DSparkModel,
+    MistralLarge4RNNHead,
+    MLADSparkModel,
+)
+from sglang.srt.models.mistral_large_4 import (
+    IdentityRotaryEmbedding,
+    MistralLarge4AttentionMLA,
+    MistralLarge4Model,
+)
 from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+
+def _stub_rmsnorm() -> RMSNorm:
+    norm = object.__new__(RMSNorm)
+    nn.Module.__init__(norm)
+    return norm
+
+
+class _FakeColParallelLinear(nn.Module):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
+        self.args = args
+        self.kwargs = kwargs
 
 
 class TestMistralLarge4DPAttention(CustomTestCase):
@@ -88,6 +116,346 @@ class TestMistralLarge4DPAttention(CustomTestCase):
                     param = MistralLarge4AttentionMLA._sharded_head_param(attn)
                     param.weight_loader(param, full_weights)
                     self.assertTrue(torch.equal(param.data, expected))
+
+    def _build_draft_model(
+        self,
+        *,
+        parallel: SimpleNamespace,
+        dp_attention_enabled: bool,
+        ar_fusion_backend: str | None = "auto",
+    ) -> MistralLarge4DSparkModel:
+        config = SimpleNamespace(
+            hidden_size=64,
+            dspark_draft_input="position_specific",
+            dspark_block_size=4,
+            softmax_tanh_gating=30.0,
+        )
+        exec_cfg = SimpleNamespace(
+            comm=SimpleNamespace(flashinfer_allreduce_fusion_backend=ar_fusion_backend)
+        )
+
+        def _fake_parent_init(self_model, cfg, quant_config=None, prefix=""):
+            nn.Module.__init__(self_model)
+            self_model.config = cfg
+            self_model.num_context_features = 2
+            self_model.fc = nn.Linear(
+                2 * int(cfg.hidden_size), int(cfg.hidden_size), bias=False
+            )
+            self_model.norm = _stub_rmsnorm()
+            layer = SimpleNamespace(
+                attention_conv=None,
+                mlp_conv=None,
+                post_self_attn_layernorm=None,
+                post_feedforward_layernorm=None,
+                input_layernorm=_stub_rmsnorm(),
+                post_attention_layernorm=_stub_rmsnorm(),
+                self_attn=SimpleNamespace(
+                    rotary_emb=None,
+                    o_proj=SimpleNamespace(
+                        use_decode_attn_tp=False, reduce_results=True
+                    ),
+                ),
+                mlp=SimpleNamespace(
+                    down_proj=SimpleNamespace(
+                        use_decode_attn_tp=False, reduce_results=True
+                    ),
+                ),
+            )
+            self_model.layers = [layer]
+
+        with (
+            patch.object(MLADSparkModel, "__init__", _fake_parent_init),
+            patch.object(dspark_mla_mod, "get_parallel", return_value=parallel),
+            patch.object(dspark_mla_mod, "get_exec", return_value=exec_cfg),
+            patch.object(
+                dspark_mla_mod,
+                "is_dp_attention_enabled",
+                return_value=dp_attention_enabled,
+            ),
+            patch.object(dspark_mla_mod, "_plain_yarn_rope", return_value=object()),
+            patch.object(
+                dspark_mla_mod, "ColumnParallelLinear", _FakeColParallelLinear
+            ),
+            patch.object(
+                dspark_mla_mod,
+                "MultimemAllGatherer",
+                lambda **kwargs: SimpleNamespace(**kwargs),
+            ),
+            patch.object(dspark_mla_mod, "recommended_max_tokens", return_value=512),
+        ):
+            return MistralLarge4DSparkModel(config)
+
+    def test_dspark_disables_fc_gatherer_and_ar_fusion_under_hybrid_dp_draft_context(
+        self,
+    ):
+        # draft_tp_context at TP4/DP2 turns attn DP off and sets tp_size=2, while
+        # is_dp_attention_enabled() stays True.
+        draft_ctx_parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+            tp_size=2,
+            attn_tp_size=2,
+        )
+        model = self._build_draft_model(
+            parallel=draft_ctx_parallel,
+            dp_attention_enabled=True,
+            ar_fusion_backend="auto",
+        )
+        self.assertIsNone(model._fc_gatherer)
+        self.assertIsInstance(model.fc, nn.Linear)
+        self.assertFalse(model._use_fused_allreduce_norm)
+        self.assertTrue(model.layers[0].self_attn.o_proj.reduce_results)
+        self.assertTrue(model.layers[0].mlp.down_proj.reduce_results)
+
+    def test_dspark_keeps_fc_gatherer_and_ar_fusion_without_dp_attention(self):
+        plain_tp2_parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+            tp_size=2,
+            attn_tp_size=2,
+        )
+        model = self._build_draft_model(
+            parallel=plain_tp2_parallel,
+            dp_attention_enabled=False,
+            ar_fusion_backend="auto",
+        )
+        self.assertIsNotNone(model._fc_gatherer)
+        self.assertIsInstance(model.fc, _FakeColParallelLinear)
+        self.assertTrue(model._use_fused_allreduce_norm)
+        self.assertFalse(model.layers[0].self_attn.o_proj.reduce_results)
+        self.assertFalse(model.layers[0].mlp.down_proj.reduce_results)
+
+    def test_dspark_fc_tp_split_disabled_when_dp_cp_tp1_or_indivisible(self):
+        cases = [
+            (
+                "attn_dp_enabled",
+                SimpleNamespace(
+                    attn_dp_enabled=True, attn_cp_size=1, tp_size=4, attn_tp_size=1
+                ),
+            ),
+            (
+                "attn_cp_gt_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=2, tp_size=4, attn_tp_size=4
+                ),
+            ),
+            (
+                "tp_size_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
+                ),
+            ),
+            (
+                "hidden_not_divisible_by_tp",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=3, attn_tp_size=3
+                ),
+            ),
+        ]
+        for label, parallel in cases:
+            with self.subTest(case=label):
+                model = self._build_draft_model(
+                    parallel=parallel,
+                    dp_attention_enabled=False,
+                    ar_fusion_backend="auto",
+                )
+                self.assertIsNone(model._fc_gatherer)
+                self.assertIsInstance(model.fc, nn.Linear)
+
+    def test_dspark_attach_shared_modules_vocab_sharded_logits_gating(self):
+        def _make_model():
+            model = self._build_draft_model(
+                parallel=SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
+                ),
+                dp_attention_enabled=False,
+                ar_fusion_backend=None,
+            )
+            model.is_nemotron_35_draft = False
+            model.logits_mup_width_multiplier = None
+            model._base_logits_gatherer = None
+            mh = object.__new__(MistralLarge4RNNHead)
+            nn.Module.__init__(mh)
+            mh.vocab_shard = None
+            shard_calls = []
+            mh.configure_tp_shard = lambda **kwargs: shard_calls.append(kwargs)
+            model.markov_head = mh
+            return model, shard_calls
+
+        embed = SimpleNamespace(weight=torch.zeros(4, 64, dtype=torch.bfloat16))
+        lm_head = SimpleNamespace(tp_size=4, use_attn_tp_group=False, org_vocab_size=32)
+
+        with get_context().override_server_args():
+            # 1) TP>1 + W2 TP shard enabled: shards the RNN head on lm_head, no gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+                envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(len(shard_calls), 1)
+            self.assertIs(shard_calls[0]["lm_head"], lm_head)
+            self.assertIsNone(model._base_logits_gatherer)
+            self.assertEqual(model.mask_embedding.dtype, torch.bfloat16)
+
+            # Vocab-sharded compute_base_logits returns local softcapped shard without gather.
+            model.markov_head.vocab_shard = (0, 8)
+            local_raw = torch.randn(2, 8, dtype=torch.float32) * 10
+            with (
+                patch.object(
+                    dspark_mod, "project_through_lm_head", return_value=local_raw
+                ),
+                patch.object(
+                    dspark_mod,
+                    "gather_and_crop_vocab",
+                    side_effect=AssertionError(
+                        "must not gather when vocab_shard is set"
+                    ),
+                ),
+            ):
+                base_logits, conf = model.compute_base_logits(torch.zeros(2, 64))
+            torch.testing.assert_close(
+                base_logits, torch.tanh(local_raw / 30.0) * 30.0, rtol=0, atol=0
+            )
+            self.assertEqual(conf.shape, (2, 64))
+
+            # 2) TP>1 + W2 TP shard off + regular TP lm_head: allocates _base_logits_gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNotNone(model._base_logits_gatherer)
+
+            # 3) TP>1 + W2 TP shard off + DP-attn lm_head: no gatherer.
+            model, shard_calls = _make_model()
+            dp_lm_head = SimpleNamespace(
+                tp_size=4, use_attn_tp_group=True, org_vocab_size=32
+            )
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=dp_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
+
+            # 4) Replicated / DP4 draft_tp_context lm_head (tp_size=1): skips both paths.
+            model, shard_calls = _make_model()
+            tp1_lm_head = SimpleNamespace(
+                tp_size=1, use_attn_tp_group=False, org_vocab_size=32
+            )
+            with envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
+
+
+class TestMistralLarge4DSparkRNNHead(CustomTestCase):
+    def test_block_projected_steps_match_the_rnn_head(self):
+        """Projecting the block's hidden states once in init_state keeps every step's
+        bias and state equal to RNNHead's per-step joint projection."""
+        torch.manual_seed(0)
+        bs, steps, rank, hidden, vocab = 3, 4, 8, 16, 32
+        ref_head = RNNHead(vocab_size=vocab, markov_rank=rank, hidden_size=hidden)
+        head = MistralLarge4RNNHead(
+            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
+        )
+        head.load_state_dict(ref_head.state_dict())
+        hidden_states = torch.randn(bs, steps, hidden)
+        tokens = torch.randint(0, vocab, (bs, steps))
+        ref_state = ref_head.init_state(hidden_states)
+        state = head.init_state(hidden_states)
+        for step in range(steps):
+            step_hidden = hidden_states[:, step]
+            ref_bias, ref_state = ref_head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=ref_state
+            )
+            bias, state = head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=state
+            )
+            torch.testing.assert_close(bias, ref_bias)
+            torch.testing.assert_close(state.state, ref_state)
+
+
+class TestMistralLarge4DSparkWeightReload(CustomTestCase):
+    def test_merged_q_kv_a_weight_rebuilds_in_place(self):
+        """A weight reload must refill the merged q/kv_a weight in its first storage,
+        which captured CUDA graphs keep reading."""
+
+        def _linear(rows: int) -> SimpleNamespace:
+            return SimpleNamespace(
+                quant_method=UnquantizedLinearMethod(),
+                weight=nn.Parameter(
+                    torch.randn(rows, 4, dtype=torch.bfloat16), requires_grad=False
+                ),
+                bias=None,
+            )
+
+        attn = object.__new__(MistralDSparkMLAAttention)
+        nn.Module.__init__(attn)
+        attn.q_size, attn.hidden_size = 8, 4
+        attn.kv_lora_rank, attn.qk_rope_head_dim = 2, 2
+        attn._q_kv_a_weight = None
+        attn.q_proj, attn.kv_a_proj_with_mqa = _linear(8), _linear(4)
+        attn.build_merged_q_kv_a_weight()
+        first = attn._q_kv_a_weight
+        first_ptr = first.data_ptr()
+
+        # A loader may rebind the parameter's data rather than write into it.
+        new_q = torch.randn(8, 4, dtype=torch.bfloat16)
+        attn.q_proj.weight.data = new_q.clone()
+        attn.build_merged_q_kv_a_weight()
+
+        self.assertEqual(attn._q_kv_a_weight.data_ptr(), first_ptr)
+        torch.testing.assert_close(first[:8], new_q)
+        self.assertEqual(attn.q_proj.weight.data_ptr(), first_ptr)
+
+
+class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
+    def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
+        """A row-parallel down_proj exposes tp_group but no tp_size; under DP attention
+        reduce_results stays True and the draft MLP must still pick the all-reduce."""
+        mlp = object.__new__(dspark_mla_mod._MistralLarge4DSparkMLP)
+        nn.Module.__init__(mlp)
+        mlp._gate_up_proj_fp8 = mlp._down_proj_fp8 = None
+        mlp.gate_up_proj = lambda t: (t, None)
+        mlp.act_fn = lambda t: t
+
+        def _fp8_linear(x, fp8_copy, fallback, *, all_reduce=None):
+            return x
+
+        for world_size, expected in (
+            (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
+            (1, None),
+        ):
+            with self.subTest(world_size=world_size):
+                mlp.down_proj = SimpleNamespace(
+                    reduce_results=True,
+                    tp_group=SimpleNamespace(rank_in_group=0, world_size=world_size),
+                )
+                with patch.object(
+                    dspark_mla_mod, "_fp8_linear", side_effect=_fp8_linear
+                ) as linear:
+                    mlp(torch.ones(2, 4))
+                self.assertIs(linear.call_args_list[-1].kwargs["all_reduce"], expected)
 
 
 class _FakeFp8Weight:

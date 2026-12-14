@@ -190,9 +190,11 @@ class Spec(msgspec.Struct):
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
             "window + verify-block rows. On for an all-sliding-window MLA draft on "
-            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
-            "trtllm_mha / fa3 / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. "
-            "Under PD, both roles must resolve it the same way.",
+            "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
+            "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
+            "SM100 with trtllm_mha (outside PD unless set explicitly), unless "
+            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. Under PD, both roles must "
+            "resolve it the same way.",
             no_cli=True,
             resolvable=True,
         ),

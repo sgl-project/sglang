@@ -161,4 +161,16 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         )
     )
 
+# MLA DSpark draft attention: fused QKV RoPE, k_pe broadcast and V zero-pad.
+for _fn in ("fused_dspark_mla_qkv_rope_pad", "fused_dspark_mla_context_kv"):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 __all__ = []
