@@ -1653,7 +1653,7 @@ These switches extend `--enable-pd-role-switch`. See [PD Disaggregation](../adva
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>--enable-pd-role-switch</code>: the engine keeps what it needs for the other role. A decode engine builds its prefix tree (out of use until it is a prefill engine), and speculative decoding no longer refuses the switch.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>--enable-pd-role-switch</code>: the engine keeps what it needs for the other role. A decode engine builds its prefix tree (out of use until it is a prefill engine), and speculative decoding no longer refuses the switch. The decode engine is sized and configured as one with the radix cache on.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
   </tbody>
