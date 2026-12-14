@@ -181,6 +181,7 @@ def test_build_key_separates_every_build_input(overrides, monkeypatch):
         # 显式 CUDA 架构仅在 CUDA 工具链上生效，固定探针以覆盖该缓存键边界。
         monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
         monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+        monkeypatch.setattr(toolchain, "is_musa_runtime", lambda: False)
         monkeypatch.setattr(
             toolchain, "get_compile_arch", lambda: CompileArch(9, 0, "a")
         )
