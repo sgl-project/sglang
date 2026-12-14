@@ -304,6 +304,18 @@ def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> in
     return (2 if getattr(config, "is_gated", True) else 1) * intermediate_size
 
 
+def _write_in_place(param: torch.nn.Parameter, value: torch.Tensor) -> None:
+    """Make param hold value without new storage (viewed to value's shape), so CUDA
+    graphs captured on param still read it after a weight reload."""
+    assert value.dtype == param.dtype and value.numel() == param.numel(), (
+        f"{value.dtype} {tuple(value.shape)} does not fit {param.dtype} "
+        f"{tuple(param.shape)}"
+    )
+    data = param.data.view(value.shape)
+    data.copy_(value)
+    param.data = data
+
+
 class Mxfp4Config(QuantizationConfig):
     def __init__(
         self,
@@ -1178,18 +1190,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     .contiguous()
                     .view(e, n, k)
                 )
-                layer.w13_weight_scale.data = (
+                _write_in_place(
+                    layer.w13_weight_scale,
                     layer.w13_weight_scale.data.view(e, n // 2, 2, -1)
                     .permute(0, 2, 1, 3)
                     .contiguous()
-                    .view(e, n, -1)
+                    .view(e, n, -1),
                 )
                 if getattr(layer, "w13_weight_bias", None) is not None:
-                    layer.w13_weight_bias.data = (
+                    _write_in_place(
+                        layer.w13_weight_bias,
                         layer.w13_weight_bias.data.view(-1, n // 2, 2)
                         .permute(0, 2, 1)
                         .contiguous()
-                        .view(-1, n)
+                        .view(-1, n),
                     )
 
             # AITER selects the activation dtype at runtime. A8W4 takes precedence
@@ -1205,22 +1219,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and gate_up_interleaved
             )
             if use_aiter_gu_interleave:
-                layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
+                _write_in_place(
+                    layer.w13_weight, shuffle_weight_a16w4(layer.w13_weight, 16, True)
+                )
                 shuffled_w13_scale = shuffle_scale_a16w4(
                     layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
                     self.num_experts,
                     True,
                 )
 
-                layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
+                _write_in_place(
+                    layer.w2_weight, shuffle_weight_a16w4(layer.w2_weight, 16, False)
+                )
                 shuffled_w2_scale = shuffle_scale_a16w4(
                     layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
                     self.num_experts,
                     False,
                 )
             else:
-                layer.w13_weight.data = shuffle_weight(
-                    layer.w13_weight, is_guinterleave=False, gate_up=True
+                _write_in_place(
+                    layer.w13_weight,
+                    shuffle_weight(
+                        layer.w13_weight, is_guinterleave=False, gate_up=True
+                    ),
                 )
                 shuffled_w13_scale = shuffle_scale(
                     layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
@@ -1228,8 +1249,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     is_guinterleave=False,
                     gate_up=True,
                 )
-                layer.w2_weight.data = shuffle_weight(
-                    layer.w2_weight, is_guinterleave=False, gate_up=False
+                _write_in_place(
+                    layer.w2_weight,
+                    shuffle_weight(
+                        layer.w2_weight, is_guinterleave=False, gate_up=False
+                    ),
                 )
                 shuffled_w2_scale = shuffle_scale(
                     layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
@@ -1248,14 +1272,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if is_gfx95_supported() and k3_situ and use_aiter_gu_interleave:
                 layer.situ_gate_up_interleaved = True
 
-            # Rebind .data, as for the weights, so the parameters keep their weight
-            # loaders for a reload; restore_weights_before_loading undoes the shapes.
+            # Written into the parameters' own storage, so they keep their weight
+            # loaders and the captured CUDA graphs stay valid across a reload;
+            # restore_weights_before_loading gives the scales back their shapes.
             layer.aiter_mxfp4_scale_shapes = (
                 layer.w13_weight_scale.shape,
                 layer.w2_weight_scale.shape,
             )
-            layer.w13_weight_scale.data = shuffled_w13_scale
-            layer.w2_weight_scale.data = shuffled_w2_scale
+            _write_in_place(layer.w13_weight_scale, shuffled_w13_scale)
+            _write_in_place(layer.w2_weight_scale, shuffled_w2_scale)
 
             return
 
