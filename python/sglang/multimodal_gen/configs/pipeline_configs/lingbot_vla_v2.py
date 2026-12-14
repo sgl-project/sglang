@@ -106,8 +106,13 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
             raise ValueError(
                 "action_cuda_graph_max_entries must be a non-negative integer"
             )
-        if self.prefix_cuda_graph_max_entries < 0:
-            raise ValueError("prefix_cuda_graph_max_entries must be non-negative")
+        if (
+            type(self.prefix_cuda_graph_max_entries) is not int
+            or self.prefix_cuda_graph_max_entries < 0
+        ):
+            raise ValueError(
+                "prefix_cuda_graph_max_entries must be a non-negative integer"
+            )
         if (
             server_args.num_gpus != 1
             or getattr(server_args, "disagg_role", "monolithic") != "monolithic"
