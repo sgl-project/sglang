@@ -30,6 +30,8 @@ class _PrefillCompleteServer(PDDisaggregationServerBase):
 
     # Parallelism flags beyond --tp, on prefill only.
     prefill_parallel_args = []
+    # Flags on decode only.
+    decode_parallel_args = []
 
     policy = "prefill_complete"
 
@@ -55,7 +57,7 @@ class _PrefillCompleteServer(PDDisaggregationServerBase):
         cls.extra_prefill_args = (
             common + ["--chunked-prefill-size", "512"] + cls.prefill_parallel_args
         )
-        cls.extra_decode_args = list(common)
+        cls.extra_decode_args = common + cls.decode_parallel_args
         cls.launch_all()
 
     def generate(self, text, *, input_logprob=False):
