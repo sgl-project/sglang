@@ -1,14 +1,4 @@
-"""UniBoost decode time-slicing for first-token-starved waiters.
-
-Under KV-memory pressure the queue-wait tail is set by memory, not by order:
-the waiting head needs device KV that long-running decodes hold, and output
-lengths are heavy-tailed, so the request that has decoded the most is expected
-to hold its KV the longest. When a request still waiting for its first token
-has queued for wait_s and the pool cannot fit it, the scheduler releases the
-longest-attained decodes into the radix tree (the finished-request KV
-lifecycle, so each resumes from its own cached KV) and puts the waiter at the
-head of the next admission pass.
-"""
+"""UniBoost decode time-slicing for first-token-starved waiters."""
 
 from __future__ import annotations
 
@@ -18,8 +8,6 @@ from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import msgspec
 
-from sglang.srt.layers.cp.base import is_cp_sharded_padded
-from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
     running_request_token_reserve,
@@ -27,16 +15,11 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 logger = logging.getLogger(__name__)
 
-# Arbitrary: one plan per second keeps a released decode's KV from being
-# counted twice before the next admission pass has consumed it.
 PREEMPT_COOLDOWN_S = 1.0
-# Arbitrary bound on the waiter's head-of-queue slot (passes are tens of ms)
-# when the released memory still does not fit it.
 RESERVE_MAX_PASSES = 256
 
 
@@ -48,29 +31,6 @@ class DecodePreemptionPlan(msgspec.Struct, frozen=True, kw_only=True):
     # Indices into the running batch's reqs, in release order.
     victim_indices: tuple[int, ...]
     freed_tokens: int
-
-
-def available_and_evictable_tokens(
-    *, allocator: BaseTokenToKVPoolAllocator, tree_cache: BasePrefixCache
-) -> int:
-    """PrefillBudget's free pool for a full-attention tree: free plus evictable
-    KV tokens, the allocator side in global (CP-unsharded) tokens."""
-    available = allocator.available_size()
-    if is_cp_sharded_padded():
-        available = from_cp_sharded(available)
-    return available + tree_cache.evictable_size()
-
-
-def admission_need_tokens(req: Req, page_size: int) -> int:
-    """The full-attention part of PrefillAdder._prefill_charge for a waiting
-    request: everything past its device prefix (host hits load into fresh
-    device slots), the clipped decode reservation and one page of alignment."""
-    max_new = min(
-        max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-        CLIP_MAX_NEW_TOKENS,
-    )
-    seq_len = len(req.origin_input_ids) + len(req.output_ids)
-    return seq_len - req.prefix_len + max_new + page_size
 
 
 def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
@@ -96,16 +56,16 @@ def _starving_target(
     wait_s: float,
     preferred_rid: Optional[str],
 ) -> Optional[Req]:
-    def starving(req: Req) -> bool:
-        # Generated output means the first token was delivered (a released or
-        # retracted decode); only first-token waiters trigger a release.
-        # wait_queue_entry_time is perf_counter-based; 0.0 means never queued.
+    first = None
+    for req in waiting_queue:
         entered = req.time_stats.wait_queue_entry_time
-        return not req.output_ids and entered > 0.0 and now_s - entered >= wait_s
-
-    starving_reqs = [r for r in waiting_queue if starving(r)]
-    preferred = [r for r in starving_reqs if r.rid == preferred_rid]
-    return (preferred or starving_reqs or [None])[0]
+        if req.output_ids or not (entered > 0.0 and now_s - entered >= wait_s):
+            continue
+        if req.rid == preferred_rid:
+            return req
+        if first is None:
+            first = req
+    return first
 
 
 class PrefixReleaseBudget:
@@ -167,7 +127,9 @@ def plan_decode_preemption(
     target.init_next_round_input(tree_cache, cow_mamba=False)
     budget = PrefixReleaseBudget(tree_cache)
     have_tokens -= budget.retain_prefix(target.last_node)
-    need = admission_need_tokens(target, page_size)
+    # A first-token waiter has no output and needs KV past its device hit.
+    max_new = min(max(target.sampling_params.max_new_tokens, 0), CLIP_MAX_NEW_TOKENS)
+    need = len(target.origin_input_ids) - target.prefix_len + max_new + page_size
     chunked_charge = 0
     if chunked_req is not None:
         # The continuation gets the budget first. Allow for its entire
@@ -345,10 +307,11 @@ class DecodePreemptor:
             return order
         idx = next((i for i, r in enumerate(order) if r.rid == self._target_rid), None)
         self._target_passes_left -= 1
-        if idx is None or self._target_passes_left < 0:
+        if idx is not None and self._target_passes_left >= 0:
+            order.insert(0, order.pop(idx))
+        else:
             self._target_rid = None
-            return order
-        return [order[idx], *order[:idx], *order[idx + 1 :]]
+        return order
 
     def on_admitted(self, reqs: Sequence[Req]) -> None:
         for req in reqs:

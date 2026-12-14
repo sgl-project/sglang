@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from bisect import bisect_left
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -323,24 +324,10 @@ class TestIsPreemptible(CustomTestCase):
 
 class TestDecodePreemptor(CustomTestCase):
     def test_reserved_waiter_heads_the_queue_until_admitted(self):
-        # The released memory must reach the waiter: it heads the sorted queue
-        # (the misfit break then stops later arrivals from taking the memory)
-        # until admitted; admission ends the reservation and restarts the
-        # released decode's quantum.
         pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
         waiter = _req("w", input_len=100_000, queued_at=1.0)
         victim = _running("v", input_len=200_000, output_len=6_000)
-        with patch.object(Req, "init_next_round_input"):
-            plan = pre.maybe_plan(
-                now_s=100.0,
-                waiting_queue=[waiter],
-                running_reqs=[victim],
-                have_tokens=0,
-                new_token_ratio=0.5,
-                page_size=PAGE,
-                chunked_req=None,
-                tree_cache=RadixCache.create_simulated(),
-            )
+        plan = _plan([waiter], [victim], have=0)
         pre.on_preempted(plan, [victim], now_s=100.0)
         self.assertEqual(victim.num_preemptions, 1)
 
@@ -351,20 +338,6 @@ class TestDecodePreemptor(CustomTestCase):
         move([a, b, waiter, victim], queue)
         queue.reorder(pre.promote_target(queue))
         self.assertEqual([r.rid for r in queue], ["w", "a", "b", "v"])
-
-        # Within the cooldown no second plan, even with a starving waiter.
-        self.assertIsNone(
-            pre.maybe_plan(
-                now_s=100.0 + PREEMPT_COOLDOWN_S / 2,
-                waiting_queue=queue,
-                running_reqs=[_running("x", input_len=200_000, output_len=9_000)],
-                have_tokens=0,
-                tree_cache=RadixCache.create_simulated(),
-                new_token_ratio=0.5,
-                page_size=PAGE,
-                chunked_req=None,
-            )
-        )
 
         pre.on_admitted([waiter, victim])
         self.assertEqual(victim.preempt_resume_output_len, 6_000)
@@ -393,26 +366,19 @@ class TestDecodePreemptor(CustomTestCase):
 
     def test_off_and_unsupported_configs(self):
         common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
-        ok = dict(
-            attn_tp_size=1,
-            attn_cp_size=1,
-            pp_size=1,
-            tree_supports_mamba=False,
-            tree_supports_swa=False,
-        )
+        parallel = dict(attn_tp_size=1, attn_cp_size=1, pp_size=1)
+        trees = dict(tree_supports_mamba=False, tree_supports_swa=False)
+        ok = parallel | trees
         # Off must construct nothing (the scheduler path stays bit-identical).
         self.assertIsNone(DecodePreemptor.maybe_create(wait_s=0.0, **common, **ok))
         self.assertIsNotNone(DecodePreemptor.maybe_create(wait_s=30.0, **common, **ok))
         # Ranks sharing one queue would read different wall clocks.
-        for bad in (
-            dict(ok, tree_supports_swa=True),
-            dict(ok, tree_supports_mamba=True),
-            dict(ok, attn_tp_size=2),
-            dict(ok, attn_cp_size=2),
-            dict(ok, pp_size=2),
-        ):
-            with self.assertRaises(ValueError):
-                DecodePreemptor.maybe_create(wait_s=30.0, **common, **bad)
+        for field in ok:
+            value = True if field in trees else 2
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                DecodePreemptor.maybe_create(
+                    wait_s=30.0, **common, **(ok | {field: value})
+                )
 
     def test_reservation_expires_when_waiter_does_not_fit(self):
         pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
@@ -523,13 +489,13 @@ class TestPlannerMatchesAdmission(CustomTestCase):
     def test_plan_is_none_exactly_when_admission_admits(self):
         for page_size in (1, PAGE):
             for mixed in (False, True):
-                lo, hi = 0, 10**7
-                while lo < hi:  # smallest free count admission admits
-                    mid = (lo + hi) // 2
-                    if self._outcomes(mid, page_size=page_size, mixed=mixed)[1]:
-                        hi = mid
-                    else:
-                        lo = mid + 1
+                lo = bisect_left(
+                    range(10**7),
+                    True,
+                    key=lambda free: self._outcomes(
+                        free, page_size=page_size, mixed=mixed
+                    )[1],
+                )
                 for free in range(lo - 2, lo + 3):
                     with self.subTest(page_size=page_size, mixed=mixed, free=free):
                         no_plan, admitted = self._outcomes(

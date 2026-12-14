@@ -5778,7 +5778,16 @@ class UnifiedRadixCache(BasePrefixCache):
         # Virtual handles borrow session-owned KV without taking a tree lock.
         if node_handle is None or is_virtual_node(node_handle):
             return []
-        return self.tree_core.full_lock_path(node_handle)
+        (path,) = self.tree_core.collect_path_info([node_handle])
+        result = []
+        for edge in reversed(path):
+            if edge.full_value_len is not None:
+                if edge.full_lock_ref is None:
+                    raise RuntimeError(
+                        "Decode time-slicing requires an updated Rust tree extension"
+                    )
+                result.append((edge.node_id, edge.full_value_len, edge.full_lock_ref))
+        return result
 
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         if self.uocr_doc_reuse is not None:
