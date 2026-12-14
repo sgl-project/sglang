@@ -18,6 +18,7 @@
 # LoRA layers class inheritance adapted from:
 # https://github.com/vllm-project/vllm/blob/4abf6336ec65c270343eb895e7b18786e9274176/vllm/lora/layers.py
 
+import dataclasses
 import logging
 import re
 from typing import Dict, List, Optional
@@ -25,7 +26,7 @@ from typing import Dict, List, Optional
 import torch
 from torch import nn
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
@@ -146,7 +147,14 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights(self):
         model_path = self.config.path
-        loader = DefaultModelLoader(self.load_config)
+        # PEFT LoRA checkpoints store standard adapter_model.safetensors / .bin
+        # files, not Mistral's consolidated*.safetensors layout.
+        lora_load_config = self.load_config
+        if lora_load_config.load_format == LoadFormat.MISTRAL:
+            lora_load_config = dataclasses.replace(
+                lora_load_config, load_format=LoadFormat.AUTO
+            )
+        loader = DefaultModelLoader(lora_load_config)
         revision = getattr(self.config.hf_config, "revision", None)
 
         # Get normalized target modules for filtering
