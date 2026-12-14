@@ -474,6 +474,87 @@ class TestGetTokenizerRevision(CustomTestCase):
         self.assertEqual({revision for _, revision in cache_lookups}, {"rev-a"})
 
 
+class TestTokenizerLoadedOnce(CustomTestCase):
+    """Tokenizer loads that run in every scheduler start."""
+
+    def _tokenizer_dir(self, tokenizer_class) -> str:
+        from tokenizers import pre_tokenizers
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "a": 1}, "[UNK]"))
+        tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer.save(str(Path(directory.name, "tokenizer.json")))
+        config = {"unk_token": "[UNK]"}
+        if tokenizer_class is not None:
+            config["tokenizer_class"] = tokenizer_class
+        Path(directory.name, "tokenizer_config.json").write_text(json.dumps(config))
+        return directory.name
+
+    def test_the_generic_fast_tokenizer_is_declared_not_resolved(self):
+        for declared, generic in (
+            ("PreTrainedTokenizerFast", True),
+            ("TokenizersBackend", True),
+            ("LlamaTokenizerFast", False),
+            (None, False),
+        ):
+            with self.subTest(declared=declared):
+                directory = self._tokenizer_dir(declared)
+                self.assertEqual(
+                    tokenizer_utils._declares_generic_backend(directory, None),
+                    generic,
+                )
+
+    def test_a_generic_fast_tokenizer_is_loaded_once_by_auto_tokenizer(self):
+        directory = self._tokenizer_dir("PreTrainedTokenizerFast")
+        real = tokenizer_utils.AutoTokenizer
+        use_fast = []
+
+        class CountingAutoTokenizer:
+            @staticmethod
+            def from_pretrained(*args, **kwargs):
+                use_fast.append(kwargs.get("use_fast"))
+                return real.from_pretrained(*args, **kwargs)
+
+        with patch.object(tokenizer_utils, "AutoTokenizer", CountingAutoTokenizer):
+            tokenizer = tokenizer_utils.get_tokenizer(directory)
+        self.assertEqual(tokenizer.encode("a"), [1])
+        # No use_fast=False retry: it returns the same class.
+        self.assertEqual(use_fast, [True])
+
+    def test_the_target_worker_takes_the_scheduler_tokenizer(self):
+        """The worker did load its own copy of what the scheduler had just loaded."""
+        from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers import tp_worker
+
+        scheduler = SimpleNamespace(
+            server_args=None,
+            nccl_port=1,
+            tokenizer="loaded by the scheduler",
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: True, supports_sampling_barrier=lambda: False
+            ),
+        )
+        schedule = SimpleNamespace(launches_before_result=False)
+        with (
+            patch.object(
+                scheduler_module,
+                "get_device",
+                return_value=SimpleNamespace(gpu_id=0),
+            ),
+            patch.object(scheduler_module, "get_schedule", return_value=schedule),
+            patch.object(scheduler_module, "use_mlx", return_value=False),
+            patch.object(tp_worker, "TpModelWorker") as worker_class,
+        ):
+            scheduler_module.Scheduler.init_tp_model_worker(scheduler)
+        self.assertEqual(
+            worker_class.call_args.kwargs["tokenizer"], "loaded by the scheduler"
+        )
+        # A draft worker is built without one: it would only duplicate the target's.
+        parameters = inspect.signature(tp_worker.TpModelWorker.__init__).parameters
+        self.assertIsNone(parameters["tokenizer"].default)
+
+
 class TestMistralConfigRevision(CustomTestCase):
     def test_params_json_is_fetched_at_the_requested_revision(self):
         """A Mistral-format config must be parsed from the requested revision's
