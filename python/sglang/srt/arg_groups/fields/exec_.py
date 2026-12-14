@@ -327,6 +327,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -977,7 +978,8 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
-        ],
+        ]
+        | None,
         Arg(
             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
             "FlashInfer's NVLink one-sided all-to-all.",
@@ -997,8 +999,9 @@ class ExecMoe(msgspec.Struct):
                 "flashinfer_megamoe",
             ],
             resolvable=True,
+            fallback="none",
         ),
-    ] = "none"
+    ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
         "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
