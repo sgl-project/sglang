@@ -117,7 +117,7 @@ class HookRegistry:
         hook_type: HookType = HookType.AFTER,
         *,
         source: HookSource | None = None,
-        required: bool = False,
+        required: bool = True,
     ):
         """
         Register a hook on a target function, method, or class.
@@ -444,7 +444,7 @@ def _wrap_fn(original_fn: Callable, hook: Callable, hook_type: HookType) -> Call
 
 
 def plugin_hook(
-    target: str, type: HookType = HookType.AFTER, *, required: bool = False
+    target: str, type: HookType = HookType.AFTER, *, required: bool = True
 ) -> Callable:
     """Decorator that registers a function or class as a hook on *target*.
 
