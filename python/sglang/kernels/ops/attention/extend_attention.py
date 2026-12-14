@@ -109,6 +109,13 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # matrix_instr_nonkdim=16. Measured on MI350X at head_dim 64, 128, 256.
             BLOCK_M, BLOCK_N = (128, 64)
             num_warps = 8
+        elif current_arch().hip.gcn_arch.startswith("gfx11"):
+            # Workaround for llvm/llvm-project#225054: on gfx11 (wave32) 64x64 tiles
+            # hit the 256-VGPR cap and the spill code is miscompiled (memory fault on
+            # gpt-oss SWA + sinks + cached prefix). 32x32 does not spill and was
+            # faster on gfx1100; revisit once Triton's LLVM has the fix.
+            BLOCK_M, BLOCK_N = (32, 32)
+            num_warps = 4
         else:
             BLOCK_M, BLOCK_N = (64, 64)
             num_warps = 4
