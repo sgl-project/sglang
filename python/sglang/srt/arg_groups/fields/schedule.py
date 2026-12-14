@@ -356,8 +356,10 @@ class Schedule(msgspec.Struct):
             "up, so they are admitted in one batch instead of one at a time. "
             "Useful when each admission is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
-            "explicit value always wins, but 1, or a value at or above the "
-            "running-request cap, disables it. When unset, DFlash workloads auto-enable the "
+            "explicit value always wins, but 1, or a value at or above a DP "
+            "rank's running-request limit (its share of --max-running-requests, "
+            "lowered by --max-running-requests-cap), disables it. When unset, "
+            "DFlash workloads auto-enable the "
             "formula; other workloads stay disabled. Not supported with "
             "pipeline parallelism."
         ),
