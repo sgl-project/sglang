@@ -2861,6 +2861,7 @@ class TestErgoRocmGuards(CustomTestCase):
 # per-commit CPU suite. The gate under test lives in arg_groups/overrides.py
 # alongside the passes this file already covers.
 
+
 @contextlib.contextmanager
 def _platform(*, is_hip: bool, is_gfx95: bool = False, arch: str = "none"):
     """gfx95 is read straight from utils.device, not through the platform
@@ -2896,19 +2897,27 @@ _ARCHES = {
 }
 
 
-def _resolve(backend: str, quantization: str = "mxfp8") -> str:
+def _resolve(backend: str, quantization: str = "mxfp8", *, experts: int = 256) -> str:
     """Run the pass and return the backend it resolves to. The pass declares
     only what it changes, so an empty declaration means the request survived.
 
     moe_a2a_backend is "none" throughout: the pass reads it to pick the default
     (flashinfer_megamoe a2a forces a matching runner), and that interaction is
     out of scope here.
+
+    The device gate asks the checkpoint whether it has routed experts, so the
+    fixture hands over that configuration the way a resolved record does;
+    experts=0 is a dense checkpoint.
     """
+    hf_text_config = (
+        SimpleNamespace() if experts == 0 else SimpleNamespace(num_experts=experts)
+    )
     view = ResolvedView(
         SimpleNamespace(
             moe_runner_backend=backend,
             quantization=quantization,
             moe_a2a_backend="none",
+            _model_config=SimpleNamespace(hf_text_config=hf_text_config),
         )
     )
     declared = _moe_runner_backend_quant_constraints(view)
@@ -2929,6 +2938,40 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
                     with _platform(is_hip=False, arch=arch):
                         with self.assertRaisesRegex(ValueError, self._REFUSAL):
                             _resolve(backend)
+
+    def test_a_dense_checkpoint_is_not_refused_for_a_runner_it_never_builds(self):
+        # The pass resolves the MoE runner for every mxfp8 launch, so a dense
+        # checkpoint reaches the same `auto` -> flashinfer_trtllm answer on
+        # consumer Blackwell. Nothing instantiates a FusedMoE layer there, so the
+        # missing cubin cannot be hit and the launch must keep its current
+        # answer. `num_experts` is the spelling Qwen3 and the other
+        # `getattr(config, "num_experts")` families leave absent on a dense config.
+        for arch in ("sm110", "sm120", "sm121"):
+            with self.subTest(arch=arch):
+                with _platform(is_hip=False, arch=arch):
+                    self.assertEqual(_resolve("auto", experts=0), "flashinfer_trtllm")
+                    self.assertEqual(
+                        _resolve("flashinfer_trtllm", experts=0), "flashinfer_trtllm"
+                    )
+
+    def test_each_expert_count_spelling_keeps_the_refusal(self):
+        # The families spell the count differently, so a checkpoint declaring
+        # experts under any of them must still be refused rather than silently
+        # passing the gate.
+        for field in ("num_experts", "n_routed_experts", "num_local_experts"):
+            with self.subTest(field=field):
+                hf_text_config = SimpleNamespace(**{field: 8})
+                view = ResolvedView(
+                    SimpleNamespace(
+                        moe_runner_backend="auto",
+                        quantization="mxfp8",
+                        moe_a2a_backend="none",
+                        _model_config=SimpleNamespace(hf_text_config=hf_text_config),
+                    )
+                )
+                with _platform(is_hip=False, arch="sm120"):
+                    with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                        _moe_runner_backend_quant_constraints(view)
 
     def test_accepted_on_the_sm100_family(self):
         for arch in ("sm100", "sm103", "sm107"):

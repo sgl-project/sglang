@@ -1915,6 +1915,20 @@ def _dp_lm_head_validation(view: Any) -> dict:
     return {}
 
 
+# The families this repo reads an expert count from spell it differently, and the
+# model files test exactly these (`models/xllm.py:776` for `num_experts`,
+# `models/kimi_k3.py:625` for `n_routed_experts`, `models/granitemoehybrid.py:52`
+# for `num_local_experts`).
+_EXPERT_COUNT_FIELDS = ("num_experts", "n_routed_experts", "num_local_experts")
+
+
+def _has_routed_experts(view: Any) -> bool:
+    """Whether the checkpoint declares routed experts, so the MoE runner it
+    resolves is a runner any layer will use."""
+    hf_config = model_config_of(view).hf_text_config
+    return any(getattr(hf_config, name, 0) for name in _EXPERT_COUNT_FIELDS)
+
+
 @register_post_process
 def _moe_runner_backend_quant_constraints(view: Any) -> dict:
     """Resolve MoE runner backends from quantization."""
@@ -1999,11 +2013,15 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
         # manifest contains no kernels runnable on sm120". The modelopt_fp4 arm
         # below already reads the same limit. Checked after the device-free
         # `allowed` handling so a request that does not end on a trtllm backend
-        # keeps its current answer.
-        if moe_runner_backend in (
-            "flashinfer_trtllm",
-            "flashinfer_trtllm_routed",
-        ) and (get_platform().is_sm110 or get_platform().is_sm120):
+        # keeps its current answer, and only for a checkpoint that declares
+        # routed experts: this pass resolves the runner for every mxfp8 launch,
+        # so without that a dense model would be refused for a runner it never
+        # builds a layer for.
+        if (
+            moe_runner_backend in ("flashinfer_trtllm", "flashinfer_trtllm_routed")
+            and (get_platform().is_sm110 or get_platform().is_sm120)
+            and _has_routed_experts(view)
+        ):
             raise ValueError(
                 f"--quantization mxfp8 resolves the MoE runner to "
                 f"{moe_runner_backend}, which dispatches flashinfer's trtllm-gen "
