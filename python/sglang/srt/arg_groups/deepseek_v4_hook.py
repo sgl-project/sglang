@@ -90,8 +90,15 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
-    if config.lookup == EngramLookup.ALL_GATHER and not get_platform().is_hip:
-        raise ValueError("--engram-config: lookup 'all_gather' needs ROCm.")
+    if config.lookup == EngramLookup.ALL_GATHER and (
+        not (get_platform().is_hip and is_gfx95_supported())
+        or cfg.tp_size == 1
+        or cfg.attn_dp_size > 1
+    ):
+        raise ValueError(
+            "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
+            "--tp-size above 1 and no DP attention."
+        )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
         cfg.attn_dp_size <= 1 or not get_platform().is_cuda
     ):

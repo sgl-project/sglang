@@ -1428,6 +1428,11 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
+        if config.lookup == EngramLookup.ALL_GATHER and mxfp4:
+            # The all-gather payload holds fp8 rows of dim bytes.
+            raise ValueError(
+                "--engram-config: lookup 'all_gather' needs FP8 Engram tables, not MXFP4."
+            )
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1546,8 +1551,6 @@ class EngramEmbedding(nn.Module):
             and self._cols_per_rank is not None
             and self.peer is None
             and self.host_table is None
-            # The payload holds fp8 rows of dim bytes; MXFP4 keeps the all-reduce.
-            and not self.mxfp4
         )
         if self._all_gather_columns:
             log_info_on_rank0(
@@ -1776,6 +1779,8 @@ class EngramEmbedding(nn.Module):
         # A rank's payload: its n fp8 rows, then their scales padded to whole rows.
         span = n + (n * scale_dim + self.dim - 1) // self.dim
         start = parallel.tp_rank * k
+        # The hash keeps every id in its own column's rows (compute_engram_hash_ids),
+        # so these ids lie in this rank's shard.
         local = indices.flatten(1)[:, start : start + k].reshape(-1) - self.row_start
         payload = torch.empty(
             (span, self.dim), dtype=torch.uint8, device=indices.device
