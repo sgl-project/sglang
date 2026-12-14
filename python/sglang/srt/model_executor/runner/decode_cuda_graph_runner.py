@@ -170,6 +170,28 @@ def ragged_verify_compact_graphs_enabled(spec_algorithm: SpeculativeAlgorithm) -
     return ragged_verify_compact_enabled()
 
 
+def _padded_encoder_lens_host(
+    forward_batch: ForwardBatch, *, bs: int, raw_bs: int, pad_value: int
+) -> Optional[torch.Tensor]:
+    """The host mirror of the padded ``encoder_lens`` graph buffer.
+
+    The buffer's FILL_SENTINEL tail is ``pad_value`` on every replay, so the
+    padded rows are known here; the live rows come from the batch's own mirror.
+    Copying the buffer back instead would sync on every decode step.
+    """
+    encoder_lens_host = forward_batch.encoder_lens_host
+    if encoder_lens_host is None:
+        return None
+    if bs == raw_bs:
+        return encoder_lens_host
+    return torch.cat(
+        [
+            encoder_lens_host,
+            encoder_lens_host.new_full((bs - raw_bs,), pad_value),
+        ]
+    )
+
+
 def build_replay_fb_view(
     forward_batch: ForwardBatch,
     buffers: DecodeInputBuffers,
@@ -180,6 +202,7 @@ def build_replay_fb_view(
     seq_len_fill_value: int,
     capture_forward_mode: ForwardMode,
     is_encoder_decoder: bool,
+    encoder_len_fill_value: int,
 ) -> SimpleNamespace:
     """Construct a ForwardBatch-like view for backend replay-side init.
 
@@ -218,6 +241,11 @@ def build_replay_fb_view(
         max_seq_len_host=forward_batch.max_seq_len_host,
         num_padding=bs - raw_bs,
         encoder_lens=buffers.encoder_lens[:bs] if is_encoder_decoder else None,
+        encoder_lens_host=_padded_encoder_lens_host(
+            forward_batch, bs=bs, raw_bs=raw_bs, pad_value=encoder_len_fill_value
+        )
+        if is_encoder_decoder
+        else None,
         out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
         out_cache_loc_virtual=forward_batch.out_cache_loc_virtual,
         iteration_ids=forward_batch.iteration_ids,
@@ -919,6 +947,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
         )
 
+    @staticmethod
+    def _encoder_lens_all_positive(forward_batch: ForwardBatch) -> bool:
+        """Whether every row of an encoder-decoder batch has encoder tokens.
+
+        Read off the host list the batch already carries: this runs on every
+        decode step, and a device reduction here would sync the launch stream.
+        """
+        encoder_lens_cpu = forward_batch.encoder_lens_cpu
+        if encoder_lens_cpu is None:
+            return bool(torch.all(forward_batch.encoder_lens > 0))
+        return all(encoder_len > 0 for encoder_len in encoder_lens_cpu)
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
@@ -985,7 +1025,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # If mixed batch cannot be supported, then encoder_lens can be removed in cuda graph
         # because the full_text_row_masked_out_mask tensor will always be ones
         is_encoder_lens_supported = (
-            torch.all(forward_batch.encoder_lens > 0)
+            self._encoder_lens_all_positive(forward_batch)
             if self.is_encoder_decoder
             else True
         )
@@ -1027,7 +1067,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         is_encoder_lens_supported = (
-            torch.all(forward_batch.encoder_lens > 0)
+            self._encoder_lens_all_positive(forward_batch)
             if self.is_encoder_decoder
             else True
         )
@@ -1602,6 +1642,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             seq_len_fill_value=self.seq_len_fill_value,
             capture_forward_mode=self.capture_forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
+            encoder_len_fill_value=self.encoder_len_fill_value,
         )
         if (
             self._verify_checkpoint_ids is not None
@@ -1948,6 +1989,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             seq_len_fill_value=self.seq_len_fill_value,
             capture_forward_mode=self.capture_forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
+            encoder_len_fill_value=self.encoder_len_fill_value,
         )
         if (
             self.model_runner.lora_manager is not None

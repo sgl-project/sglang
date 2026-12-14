@@ -584,6 +584,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Encoder-decoder device tensors
     encoder_lens: Optional[torch.Tensor] = None
     encoder_out_cache_loc: Optional[torch.Tensor] = None
+    # Host mirror of encoder_lens, for attention metadata that plans over the
+    # encoder lengths on the CPU; None for a batch built from graph buffers.
+    encoder_lens_host: Optional[torch.Tensor] = None
 
     # === Borrowed from ScheduleBatch: config / flags (by-value) ===
     # For logprob
@@ -1178,6 +1181,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
             mamba_clear_indices=batch.mamba_clear_indices,
             encoder_lens=batch.encoder_lens,
+            encoder_lens_host=(
+                torch.tensor(batch.encoder_lens_cpu, dtype=torch.int64)
+                if batch.encoder_lens_cpu is not None
+                else None
+            ),
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
             input_embeds=batch.input_embeds,
             cp_positions=None,
@@ -2264,6 +2272,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
         if self.encoder_lens is not None:
             self.encoder_lens = self._pad_tensor_to_size(self.encoder_lens, bs)
+        if self.encoder_lens_host is not None:
+            # Keep the mirror equal to encoder_lens, padded rows included.
+            self.encoder_lens_host = self._pad_tensor_to_size(
+                self.encoder_lens_host, bs
+            )
         self.positions = self._pad_tensor_to_size(self.positions, num_tokens)
         if self.mamba_track_indices is not None:
             self.mamba_track_indices = self._pad_tensor_to_size(
@@ -2605,6 +2618,8 @@ def build_inner_fb_view(
         seq_lens_sum=forward_batch.seq_lens_sum,
         seq_lens_cpu=forward_batch.seq_lens_cpu,
         encoder_lens=encoder_lens,
+        # The caller overrides encoder_lens, so no mirror of it can carry over.
+        encoder_lens_host=None,
         out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
         # A caller may hand in another view that does not carry this field.
         out_cache_loc_virtual=getattr(forward_batch, "out_cache_loc_virtual", None),

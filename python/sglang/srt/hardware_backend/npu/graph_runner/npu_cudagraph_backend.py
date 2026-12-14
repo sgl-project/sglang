@@ -351,6 +351,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 seq_len_fill_value=runner.seq_len_fill_value,
                 capture_forward_mode=runner.capture_forward_mode,
                 is_encoder_decoder=runner.is_encoder_decoder,
+                encoder_len_fill_value=runner.encoder_len_fill_value,
             )
             runner.attn_backend.init_forward_metadata_out_graph(fb_view)
         # Preserve the legacy NPU pre-planned replay key.

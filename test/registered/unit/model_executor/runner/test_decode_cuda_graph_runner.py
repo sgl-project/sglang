@@ -473,6 +473,7 @@ class TestMetadataGluePrecapture(CustomTestCase):
             seq_len_fill_value=1,
             capture_forward_mode=mode,
             is_encoder_decoder=False,
+            encoder_len_fill_value=0,
             _verify_checkpoint_ids=None,
             _global_num_tokens_for_graph=mock.Mock(return_value=None),
             _glue_draft_inputs=mock.Mock(),
@@ -496,6 +497,79 @@ class TestMetadataGluePrecapture(CustomTestCase):
         )
         runner._glue_draft_inputs.assert_called_once_with(fb_view, 4)
         self.assertEqual(runner.device_module.synchronize.call_count, 2)
+
+
+class TestEncoderLensHostMirror(CustomTestCase):
+    """The replay view's ``encoder_lens_host`` must equal the graph buffer.
+
+    FlashInfer's cross-attention plan builds its host-side kv indptr from this
+    mirror instead of copying ``encoder_lens`` back off the device, so the two
+    have to agree on the padded rows as well -- a host indptr that disagrees
+    with the device one plans the wrong kv ranges.
+    """
+
+    def setUp(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        self.enterContext(get_parallel().override(max_ep_size=None, num_dp_ranks=1))
+
+    def _registry(self, *, max_bs: int, encoder_len_fill_value: int):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+        )
+
+        return build_decode_registry(
+            device=torch.device("cpu"),
+            max_bs=max_bs,
+            max_num_token=max_bs,
+            seq_len_fill_value=1,
+            cache_loc_dtype=torch.int64,
+            is_encoder_decoder=True,
+            encoder_len_fill_value=encoder_len_fill_value,
+            register_global_num_tokens=False,
+            share_pool=False,
+        )
+
+    def test_mirror_matches_the_buffer_after_a_narrower_fill(self):
+        encoder_len_fill_value = 1500
+        bs, raw_bs = 4, 2
+        registry = self._registry(
+            max_bs=bs, encoder_len_fill_value=encoder_len_fill_value
+        )
+        live_lens = [11, 22]
+
+        # A wider batch first, so the tail holds real lengths rather than the
+        # alloc-time fill: the mirror is only reconstructible if the narrower
+        # fill resets it.
+        for lens in ([11, 22, 33, 44], live_lens):
+            registry.fill_from(
+                SimpleNamespace(
+                    batch_size=len(lens),
+                    encoder_lens=torch.tensor(lens, dtype=torch.int32),
+                ),
+                raw_bs=len(lens),
+                padded_bs=bs,
+                raw_num_tokens=len(lens),
+                padded_num_tokens=bs,
+            )
+
+        mirror = mod._padded_encoder_lens_host(
+            SimpleNamespace(
+                encoder_lens_host=torch.tensor(live_lens, dtype=torch.int64)
+            ),
+            bs=bs,
+            raw_bs=raw_bs,
+            pad_value=encoder_len_fill_value,
+        )
+        buffer = registry.get_slot("encoder_lens").buffer[:bs]
+        self.assertEqual(mirror.tolist(), buffer.tolist())
+
+    def test_mixed_batch_is_rejected_from_the_host_list(self):
+        """A row without encoder tokens cannot replay the captured graph."""
+        all_positive = SimpleNamespace(encoder_lens_cpu=[1500, 1500])
+        mixed = SimpleNamespace(encoder_lens_cpu=[1500, 0])
+        self.assertTrue(DecodeCudaGraphRunner._encoder_lens_all_positive(all_positive))
+        self.assertFalse(DecodeCudaGraphRunner._encoder_lens_all_positive(mixed))
 
 
 if __name__ == "__main__":

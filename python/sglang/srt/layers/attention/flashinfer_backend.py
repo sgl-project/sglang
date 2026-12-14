@@ -922,6 +922,11 @@ class FlashInferAttnBackend(AttentionBackend):
         seq_lens_cpu = forward_batch.seq_lens_cpu
         seq_lens_sum = forward_batch.seq_lens_sum
         encoder_lens = forward_batch.encoder_lens
+        # The mirror only exists where encoder_lens does, so a replay view that
+        # forces encoder_lens=None need not carry the field at all.
+        encoder_lens_host = (
+            forward_batch.encoder_lens_host if encoder_lens is not None else None
+        )
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
 
@@ -945,6 +950,9 @@ class FlashInferAttnBackend(AttentionBackend):
                 seq_lens_sum,
                 decode_wrappers=self.decode_cuda_graph_metadata[bs],
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
+                encoder_lens_host=(
+                    encoder_lens_host[:bs] if encoder_lens_host is not None else None
+                ),
                 spec_info=spec_info,
                 fixed_split_size=None,
                 disable_split_kv=self.disable_cuda_graph_kv_split,
@@ -1188,6 +1196,11 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch.seq_lens_sum,
                 decode_wrappers=self.decode_wrappers,
                 encoder_lens=forward_batch.encoder_lens,
+                encoder_lens_host=(
+                    forward_batch.encoder_lens_host
+                    if forward_batch.encoder_lens is not None
+                    else None
+                ),
                 spec_info=forward_batch.spec_info,
                 fixed_split_size=self.decode_split_tile_size,
                 disable_split_kv=False,
@@ -1878,6 +1891,7 @@ class FlashInferIndicesUpdaterDecode:
         *,
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
+        encoder_lens_host: Optional[torch.Tensor] = None,
     ):
         # Keep the signature for type checking. It will be assigned during runtime.
         raise NotImplementedError()
@@ -1895,6 +1909,7 @@ class FlashInferIndicesUpdaterDecode:
         *,
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
+        encoder_lens_host: Optional[torch.Tensor] = None,
     ):
         self.call_begin_forward(
             decode_wrappers[0],
@@ -1923,6 +1938,7 @@ class FlashInferIndicesUpdaterDecode:
         *,
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
+        encoder_lens_host: Optional[torch.Tensor] = None,
     ):
         assert self.sliding_window_size is not None
         for wrapper_id in range(2):
@@ -1983,25 +1999,30 @@ class FlashInferIndicesUpdaterDecode:
         *,
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
+        encoder_lens_host: Optional[torch.Tensor] = None,
     ):
-        # Cache encoder_lens on CPU to avoid GPU→CPU transfer per call
-        encoder_lens_cpu = encoder_lens.cpu() if encoder_lens is not None else None
+        # The cross-attention wrapper plans over the encoder lengths on the host.
+        # Reading them back off the device syncs on every decode step, so fall
+        # back to it only for a batch with no host mirror (graph capture).
+        if encoder_lens_host is None and encoder_lens is not None:
+            encoder_lens_host = encoder_lens.cpu()
         for wrapper_id in range(2):
             if wrapper_id == 0:
                 paged_kernel_lens = seq_lens
+                paged_kernel_lens_sum = seq_lens_sum
                 kv_start_idx = encoder_lens
                 kv_lens_cpu = seq_lens_cpu
             else:
                 # Cross-attention: attend to encoder tokens only
                 paged_kernel_lens = encoder_lens
                 kv_start_idx = torch.zeros_like(encoder_lens)
-                seq_lens_sum = encoder_lens.sum().item()
-                kv_lens_cpu = encoder_lens_cpu
+                kv_lens_cpu = encoder_lens_host
+                paged_kernel_lens_sum = int(encoder_lens_host.sum())
 
             self.call_begin_forward(
                 decode_wrappers[wrapper_id],
                 paged_kernel_lens,
-                seq_lens_sum,
+                paged_kernel_lens_sum,
                 self.kv_indptr[wrapper_id],
                 kv_start_idx,
                 spec_info,
