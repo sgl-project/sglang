@@ -1741,6 +1741,12 @@ class Envs:
     # FlashInfer 0.7.7 the split entries run one split with their fields ("vts" runs
     # "vt"; warning).
     SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS = EnvStr("auto")
+    # "vt": the batch ranges (per GPU and per-rank KV head count, trtllm_mha_backend
+    # _SWA_BF16_VT_TG_BS) whose BF16 SWA verify calls run on trtllm-gen's generation
+    # kernels instead of the Prims-TS SWA family ("" off). At large batches the
+    # Prims-TS window plan needs a second wave of CTAs while trtllm-gen switches to
+    # its persistent Q64/KV256 kernel (VR TP8 L0: B >= 107).
+    SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS = EnvStr("")
     # KV cache dtype of a hybrid model's sliding-window sub-pool: "bf16" keeps the
     # SWA layers' K/V in BF16 next to an FP8 full pool. "" / "auto": BF16 for the
     # models that opt into it (Ergo) next to an fp8_e4m3 global KV on trtllm_mha,

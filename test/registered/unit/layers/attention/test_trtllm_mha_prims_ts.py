@@ -354,6 +354,31 @@ class TestPrimsTSFamilies(CustomTestCase):
         self.assertEqual(dict(swa.fields_for(6, 7))["tile_size_q"], 16)
         self.assertEqual(swa.splits_for(12, 8), 0)
 
+    def test_swa_tg_bs_vt_routes_large_batches_to_trtllm_gen(self):
+        backend = _backend(
+            draft_runner=False,
+            data_type=torch.float8_e4m3fn,
+            swa_data_type=torch.bfloat16,
+        )
+        backend._swa_tg_spec, backend._swa_tg_by_kv_heads = "vt", {}
+        backend._prims_ts = SimpleNamespace(run=lambda *a, **kw: "prims_ts")
+        served = {}
+        for bs in (106, 107):
+            backend.forward_metadata = SimpleNamespace(
+                is_ragged_verify=False,
+                cache_seqlens_int32=torch.zeros(bs, dtype=torch.int32),
+                max_seq_len_q=8,
+            )
+            with patch.object(
+                trtllm_mha_backend.torch.cuda,
+                "get_device_capability",
+                return_value=(10, 7),
+            ):
+                served[bs] = backend._run_prims_ts_verify(
+                    None, None, None, _Attn(511), 1.0, 1.0
+                )
+        self.assertEqual(served, {106: "prims_ts", 107: None})
+
     def test_draft_runner_plan(self):
         backend = _backend(draft_runner=True, data_type=torch.bfloat16)
         with _prims_ts_env(SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT=True) as made:

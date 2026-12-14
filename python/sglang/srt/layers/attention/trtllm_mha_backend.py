@@ -128,6 +128,12 @@ _SWA_BF16_VTS_SPLITS = {
 }
 # Compute capabilities whose vt / vts tables apply tile_q 16 entries at every q_len.
 _SWA_BF16_VT_ANY_Q_LEN = {(10, 7)}
+# SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS=vt: inclusive batch ranges whose BF16 SWA
+# verify runs on trtllm-gen. From B107 the Prims-TS window plan (tile_q 32, 2 CTAs a
+# request) needs a second wave on 212 SMs (one KV instance 12.03-13.93 us, automatic
+# 15.44-20.42) while trtllm-gen runs its persistent Q64/KV256 kernel (9.65-10.79,
+# same outputs); q_len 7 alike (B107 12.34 vs 9.58). VR L0, Rhea 301712.
+_SWA_BF16_VT_TG_BS = {((10, 7), 1): ((107, 1 << 30),)}
 # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: the draft runner's Prims-TS verify plan.
 _PRIMS_TS_DRAFT_SPLITS = 32
 _PRIMS_TS_DRAFT_CONFIG_FIELDS = (("tile_size_q", 16), ("kv_stages", 6))
@@ -297,6 +303,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _full_attn_kv_splits_exact: bool = False
     # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
+    _swa_tg_spec: str = ""
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -585,6 +592,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self._xqa_spec_dec_mask = (
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
+        # SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS: BF16 SWA verify batch ranges served
+        # by trtllm-gen instead of the Prims-TS SWA family.
+        self._swa_tg_spec = envs.SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS.get().strip()
+        if self._swa_tg_spec not in ("", "vt"):
+            raise ValueError(
+                "SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS must be '' or vt, got "
+                f"{self._swa_tg_spec!r}"
+            )
+        self._swa_tg_by_kv_heads: dict = {}
         self._prims_ts = self._init_prims_ts(model_runner)
 
     def layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
@@ -1155,6 +1171,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
         )
 
+    def _swa_tg_ranges_for(self, kv_heads: int) -> tuple:
+        """SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS=vt -> this GPU's ((lo, hi), ...)
+        inclusive batch ranges for an SWA layer with ``kv_heads`` KV heads per rank
+        (() when there is none)."""
+        cached = self._swa_tg_by_kv_heads.get(kv_heads)
+        if cached is not None:
+            return cached
+        cc = tuple(torch.cuda.get_device_capability(self.device))
+        ranges = _SWA_BF16_VT_TG_BS.get((cc, kv_heads), ())
+        self._swa_tg_by_kv_heads[kv_heads] = ranges
+        logger.info(
+            "BF16 SWA verify at %d KV heads per rank: trtllm-gen at batch ranges %s, "
+            "Prims-TS elsewhere (SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS=%s, cc %s).",
+            kv_heads,
+            ranges or "none",
+            self._swa_tg_spec,
+            cc,
+        )
+        return ranges
+
     def _run_prims_ts_verify(
         self,
         q: torch.Tensor,
@@ -1170,6 +1206,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if metadata.is_ragged_verify or layer.attn_type != AttentionType.DECODER:
             return None
         family = "swa" if layer.sliding_window_size >= 0 else "target"
+        if (
+            family == "swa"
+            and self._swa_tg_spec
+            and not self.is_draft_runner
+            and self.swa_data_type == torch.bfloat16
+        ):
+            bs = metadata.cache_seqlens_int32.shape[0]
+            if any(
+                lo <= bs <= hi
+                for lo, hi in self._swa_tg_ranges_for(layer.tp_k_head_num)
+            ):
+                return None  # trtllm-gen persistent kernel (SWA_TG_BS)
         return self._prims_ts.run(
             family,
             q,
