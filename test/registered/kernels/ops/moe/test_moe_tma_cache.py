@@ -33,7 +33,10 @@ def test_descriptor_does_not_follow_a_rebound_parameter():
         clear_b_tma_desc_cache()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="the larger descriptor cache is CUDA-only",
+)
 def test_descriptors_survive_alternating_batch_tiles():
     """Batch sizes that alternate between two tiles must keep hitting the cache
     for every expert weight of a 94-layer MoE model, not rebuild on each switch."""
