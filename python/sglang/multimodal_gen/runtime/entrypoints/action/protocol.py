@@ -440,7 +440,7 @@ def _build_action_model_sampling_params(
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
     }
     # Optional per-request overrides; absent keys keep the model defaults.
-    for name in ("seed", "guidance_scale", "guidance_scale_action"):
+    for name in ("seed", "guidance_scale", "guidance_scale_action", "quality"):
         value = parameters.get(name, observation.get(name))
         if value is not None:
             sampling_kwargs[name] = value
