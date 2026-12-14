@@ -1,3 +1,4 @@
+import bisect
 import functools
 import logging
 import math
@@ -29,6 +30,7 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
+    runtime_plans_verify_beside_draft,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
@@ -996,6 +998,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             and not get_memory().enable_hierarchical_cache
         )
         self._aux_stream: Optional[torch.cuda.Stream] = None
+        # The split aux append's (projection, store) graphs per decode bucket.
+        self._aux_split_graphs: dict = {}
+        self._aux_split_buckets: list[int] = []
+        self._aux_projected: Optional[tuple] = None
         self._aux_done: Optional[torch.cuda.Event] = None
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
@@ -1383,6 +1389,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if capture_decode_cuda_graph:
                 # Must run before capture so the draft graph folds it in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                # Its inputs would otherwise share storage with the target verify
+                # graph's, which the runtime fills while this graph replays.
+                if runtime_plans_verify_beside_draft(self._megakernel_dflash_runtime):
+                    self.draft_model_runner.private_graph_inputs = True
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         self._draft_sampler.capture_hook
@@ -2984,6 +2994,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             runner.capture_bs,
             runner.block_size,
         )
+        self._init_aux_split_graphs(
+            buckets=runner.capture_bs,
+            width=width,
+            hidden_dtype=hidden_dtype,
+            projected=projected,
+        )
 
     @in_draft_model_scope
     def _append_target_hidden_decode(
@@ -3066,6 +3082,237 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_pending:
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
+
+    # ---- The aux append split around the accept, for a bound runtime's round: the
+    # projection replays on the aux stream beside the accept, the store after it.
+
+    def _aux_split_available(self, *, bs: int) -> bool:
+        return bool(self._aux_split_buckets) and 0 < bs <= self._aux_split_buckets[-1]
+
+    @in_draft_model_scope
+    def _init_aux_split_graphs(
+        self, *, buckets: list[int], width: int, hidden_dtype, projected: bool
+    ) -> None:
+        # Called by _init_aux_graph_runner, which excludes window-KV drafts.
+        from sglang.srt.models.dflash import DFlashMLAAttention
+
+        runtime = self._megakernel_dflash_runtime
+        if not (
+            runtime is not None
+            and "aux_project" in runtime.bindings
+            and self._aux_overlap
+            and self.lilicorr is None
+            and not (
+                self._use_fused_kv_materialize and self._fused_kv_helper is not None
+            )
+            and not is_gfx95_supported()
+            and all(
+                isinstance(layer.self_attn, DFlashMLAAttention)
+                for layer in self.draft_model.layers
+            )
+        ):
+            return
+        block = int(self.block_size)
+        max_bs = buckets[-1]
+        rows = max_bs * block
+        zeros = functools.partial(torch.zeros, device=self.device)
+        self._aux_split_hidden = zeros((rows, width), dtype=hidden_dtype)
+        self._aux_split_positions = zeros((rows,), dtype=torch.int64)
+        self._aux_split_loc = zeros((rows,), dtype=torch.int64)
+        self._aux_split_commit = zeros((max_bs,), dtype=torch.int32)
+        corrector = self.corrector is not None
+        self._aux_split_rpi = zeros((max_bs,), dtype=torch.int64) if corrector else None
+        self._aux_split_corrector = corrector
+        self._aux_split_pool = torch.cuda.graph_pool_handle()
+        # Largest first, so smaller buckets reuse the pool's blocks.
+        for bs in reversed(buckets):
+            project, kv, context = self._capture_aux_projection(
+                bs=bs, projected=projected
+            )
+            fused = self._aux_store_kernel(
+                kv=kv, context=context, bs=bs, log=bs == max_bs
+            )
+            store = self._capture_aux_store(fused=fused, kv=kv, context=context, bs=bs)
+            self._aux_split_graphs[bs] = (project, store)
+        self._aux_split_buckets = sorted(buckets)
+        logger.info(
+            "DFLASH split aux CUDA graphs captured: bs %s, block %d, corrector=%s",
+            self._aux_split_buckets,
+            block,
+            corrector,
+        )
+
+    @in_draft_model_scope
+    def _aux_project_decode(
+        self, *, target_hidden: torch.Tensor, positions: torch.Tensor, bs: int
+    ) -> bool:
+        # False, launching nothing: the caller appends with _append_target_hidden_decode.
+        rows = bs * int(self.block_size)
+        if not self._aux_split_available(bs=bs) or positions.numel() != rows:
+            return False
+        target_hidden = target_hidden[:rows]  # trailing alignment-padding rows
+        if self._aux_stream is None:
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_done = torch.cuda.Event()
+        stream = self._aux_stream
+        current = torch.cuda.current_stream(self.device)
+        # A TP-split fc all-reduces: project in program order, on this stream.
+        if self.draft_model.fc_tp_columns is not None:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                target_hidden = self.draft_model.project_target_hidden(target_hidden)
+        # Read on the aux stream below.
+        target_hidden.record_stream(stream)
+        # Copied here: the caller may rewrite positions before it joins the aux stream.
+        self._aux_split_positions[:rows].copy_(positions)
+        bucket = self._aux_split_buckets[
+            bisect.bisect_left(self._aux_split_buckets, bs)
+        ]
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            self._aux_split_hidden[:rows].copy_(target_hidden)
+            self._aux_split_graphs[bucket][0].replay()
+        self._aux_projected = (bs, bucket)
+        return True
+
+    def _capture_aux_projection(self, *, bs: int, projected: bool) -> tuple:
+        """(graph, per-layer (k_nope, k_pe), the corrector's context or None)."""
+        rows = bs * int(self.block_size)
+        hidden = self._aux_split_hidden[:rows]
+        positions = self._aux_split_positions[:rows]
+
+        def project():
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                ctx_hidden = (
+                    hidden
+                    if projected
+                    else self.draft_model.project_target_hidden(hidden)
+                )
+                kv = [
+                    layer.self_attn.project_context_kv(
+                        positions,
+                        self.draft_model.prepare_context_hidden_for_kv(
+                            layer, ctx_hidden
+                        ),
+                    )
+                    for layer in self.draft_model.layers
+                ]
+                context = (
+                    self.corrector.project_context(ctx_hidden)
+                    if self.corrector is not None
+                    else None
+                )
+                return kv, context
+
+        graph, (kv, context) = self._capture_aux_split(project)
+        return graph, kv, context
+
+    @in_draft_model_scope
+    def _aux_store_decode(
+        self,
+        *,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        corrector_req_pool_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        # The committed rows of this round's projection, on the aux stream.
+        projected, self._aux_projected = self._aux_projected, None
+        if projected is None:
+            raise RuntimeError("DFLASH aux store without this round's projection")
+        bs, bucket = projected
+        block = int(self.block_size)
+        rows = bs * block
+        if tuple(cache_loc_2d.shape) != (bs, block):
+            raise ValueError(
+                f"DFLASH aux store: {tuple(cache_loc_2d.shape)=} for {rows} rows"
+            )
+        if (corrector_req_pool_indices is not None) != self._aux_split_corrector:
+            raise ValueError(
+                "DFLASH aux store: corrector rows must match the captured graphs"
+            )
+        dsts = [self._aux_split_loc[:rows], self._aux_split_commit[:bs]]
+        srcs = [cache_loc, commit_lens]
+        if self._aux_split_corrector:
+            dsts.append(self._aux_split_rpi[:bs])
+            srcs.append(corrector_req_pool_indices)
+        if not (self._batched_small_copy and try_small_copy(dsts, srcs)):
+            for dst, src in zip(dsts, srcs):
+                dst.copy_(src)
+        if bucket > bs:
+            # Zero commit lengths write no rows; the corrector's padding locs are its sink.
+            self._aux_split_commit[bs:bucket].zero_()
+            if self._aux_split_corrector:
+                self._aux_split_rpi[bs:bucket].zero_()
+        self._replay_aux_overlapped(self._aux_split_graphs[bucket][1])
+
+    def _aux_store_kernel(self, *, kv, context, bs: int, log: bool):
+        """The bound runtime's one-kernel store for a store graph, or None."""
+        fused, why = self._megakernel_dflash_runtime.build_aux_store(
+            attns=[layer.self_attn.attn_mqa for layer in self.draft_model.layers],
+            kv=kv,
+            pool=self.draft_model_runner.token_to_kv_pool,
+            corrector_context=self.corrector_context if context is not None else None,
+            context=context,
+            rows=bs * int(self.block_size),
+            bs=bs,
+        )
+        if log and get_parallel().tp_rank == 0:
+            if fused is None:
+                logger.info("DFLASH aux store keeps SGLang's writers: %s", why)
+            else:
+                logger.info("DFLASH aux store on one kernel: %s", fused.describe())
+        return fused
+
+    def _capture_aux_store(
+        self, *, fused, kv, context, bs: int
+    ) -> torch.cuda.CUDAGraph:
+        block = int(self.block_size)
+        rows = bs * block
+        loc = self._aux_split_loc[:rows]
+        commit = self._aux_split_commit[:bs]
+        positions = self._aux_split_positions[:rows]
+        rpi = self._aux_split_rpi[:bs] if self._aux_split_rpi is not None else None
+        pool = self.draft_model_runner.token_to_kv_pool
+
+        def store():
+            if fused is not None:
+                fused.launch(
+                    loc=loc, commit_lens=commit, corrector_rpi=rpi, positions=positions
+                )
+                return
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                for layer, (k_nope, k_pe) in zip(self.draft_model.layers, kv):
+                    layer.self_attn.store_context_kv(
+                        pool=pool,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        cache_loc=loc,
+                        cache_loc_2d=loc.view(bs, block),
+                        commit_lens=commit,
+                    )
+                if context is not None:
+                    self.corrector_context.write(
+                        self.corrector_context.verify_locs(
+                            rpi, positions.view(bs, block), commit
+                        ),
+                        context,
+                    )
+
+        return self._capture_aux_split(store)[0]
+
+    def _capture_aux_split(self, fn) -> tuple:
+        # Warm-up, then capture into the split pool; zero commit lengths write no rows.
+        current = torch.cuda.current_stream(self.device)
+        capture = torch.cuda.Stream(device=self.device)
+        capture.wait_stream(current)
+        with torch.cuda.stream(capture):
+            fn()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._aux_split_pool, stream=capture):
+            out = fn()
+        current.wait_stream(capture)
+        return graph, out
 
     @in_draft_model_scope
     def _append_target_hidden_sequential(

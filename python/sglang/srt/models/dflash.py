@@ -740,6 +740,29 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
     ) -> None:
         """With cache_loc_2d, writes only each request's first commit_lens rows."""
         k_nope, k_pe = self.project_context_kv(positions, hidden_states)
+        self.store_context_kv(
+            pool=pool,
+            k_nope=k_nope,
+            k_pe=k_pe,
+            cache_loc=cache_loc,
+            swa_cache_loc=swa_cache_loc,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+        )
+
+    def store_context_kv(
+        self,
+        *,
+        pool,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        cache_loc: torch.Tensor,
+        swa_cache_loc: Optional[torch.Tensor] = None,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The write half of ``write_context_kv``: ``project_context_kv``'s rows into
+        ``pool`` (with cache_loc_2d, only each request's first commit_lens rows)."""
         if cache_loc_2d is None:
             pool.set_mla_kv_buffer(
                 self.attn_mqa,

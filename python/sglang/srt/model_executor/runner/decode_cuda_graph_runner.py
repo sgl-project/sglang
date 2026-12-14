@@ -615,7 +615,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             private_slots = private_slots | {"input_ids"}
         self.private_input_ids = "input_ids" in private_slots
-        self.buffers.share_buffers(exclude=private_slots)
+        if not self.model_runner.private_graph_inputs:
+            self.buffers.share_buffers(exclude=private_slots)
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.

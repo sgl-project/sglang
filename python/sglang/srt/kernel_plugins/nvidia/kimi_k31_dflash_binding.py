@@ -50,6 +50,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
     block_accept_tokens,
@@ -107,6 +108,20 @@ class DFlashRuntime(Protocol):
         result's ``side_stream_done`` after appending there itself. A round that
         applies the grammar mask or custom logit processors passes
         ``target_worker.sampling_barrier`` to ``VerifyStep.adjust``."""
+
+    # True: the runtime fills the target verify graph's inputs while the draft graph
+    # replays, so the draft runner keeps its graph inputs private.
+    plans_verify_beside_draft: bool
+
+    def build_aux_store(self, **layout: Any) -> tuple[Optional[Any], Optional[str]]:
+        """One kernel for a split aux store graph, ``(store, None)`` with ``launch`` and
+        ``describe``, or ``(None, reason)`` to keep SGLang's writers."""
+
+
+def runtime_plans_verify_beside_draft(runtime: Optional[DFlashRuntime]) -> bool:
+    """Whether a bound runtime fills the target verify graph's inputs while the draft
+    graph replays; read before the draft graph captures."""
+    return runtime is not None and runtime.plans_verify_beside_draft
 
 
 # ---- Binding: the worker state a runtime may read.
@@ -172,6 +187,14 @@ BINDINGS: dict[str, WorkerMember] = {
     "update_target_mamba_state_after_verify": WorkerMember(
         "_update_target_mamba_state_after_verify", Callable
     ),
+    # the draft KV ring (set by alloc_memory_pool): a round that binds it writes the
+    # draft forward's and the aux's block rows at its block_locs
+    "draft_kv_ring": WorkerMember("draft_kv_ring", (DFlashDraftKVRing, type(None))),
+    # the aux append split around the accept: the projection on the aux side stream
+    # (False: not served, append in one piece), then the committed rows' store after
+    # the accept (aux_done as for the one-piece append)
+    "aux_project": WorkerMember("_aux_project_decode", Callable),
+    "aux_store": WorkerMember("_aux_store_decode", Callable),
 }
 # The corrector's state; a runtime that binds both serves corrector drafts.
 CORRECTOR_BINDINGS = frozenset({"corrector", "corrector_context"})
