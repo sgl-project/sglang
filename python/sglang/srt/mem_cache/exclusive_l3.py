@@ -16,7 +16,8 @@ drives it from the points where a page changes tier:
 - load-back commit (host copy also on device): nothing is lost if the host
   copy goes;
 - prefetch insert (read from L3): stored;
-- write ack (rank-agreed written prefix): stored;
+- write ack (rank-agreed written prefix): stored, and held against the reserve
+  until it leaves host or is loaded back;
 - host free (any tree step result): a page still owned is unstored; the cache
   counts it lost when its owner left the tree, i.e. the page was evicted
   while host-only rather than reclaimed as a device duplicate.
@@ -49,14 +50,15 @@ import torch
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 # Page states below zero; a state >= 0 is the id of the host-only node that
-# owns the page and has not had it stored.
+# owns the page and has not had it stored. Every state below _UNTRACKED is in L3.
 _UNTRACKED = -1  # free, also on device, or of unknown provenance
-_STORED = -2  # host-only, acked in L3
-_STORED_ON_DEVICE = -3  # acked in L3 and also on device
+_STORED = -2  # host-only, in L3: read from it, or loaded back since its write
+_STORED_ON_DEVICE = -3  # in L3 and also on device
+_WRITTEN = -4  # host-only since its own write was acked: holds the reserve
 
 # Host-pool use fraction at which the oldest host-only pages start going to L3;
-# a write starts only while the stored-and-still-resident plus in-flight tokens
-# are below 1 - this of the pool. Arbitrary.
+# a write starts only while the written-and-still-host-only plus in-flight
+# tokens are below 1 - this of the pool. Arbitrary.
 WATERMARK = 0.9
 # A write starts only while fewer tokens than this are in flight; it pins its
 # whole node on host, so the count can pass this by less than a node. Arbitrary.
@@ -122,8 +124,11 @@ class ExclusiveL3Tracker:
         self._inflight: dict[int, tuple[NodeId, torch.Tensor]] = {}
         self._inflight_nodes: Counter[NodeId] = Counter()
         self.inflight_tokens = 0
-        # Host-only tokens believed stored: the share of host that L3 duplicates.
-        self.stored_host_only_tokens = 0
+        # _WRITTEN tokens: the writes still ahead of host eviction. Pages read
+        # from L3 or loaded back since their write sit later in the eviction
+        # order, so holding the reserve with them would stall the writes the
+        # next victims need.
+        self.written_host_only_tokens = 0
         self.counters = ExclusiveL3Counters()
         self._reported = msgspec.structs.astuple(self.counters)
         self._reported_at = float("-inf")
@@ -135,7 +140,7 @@ class ExclusiveL3Tracker:
         self._inflight.clear()
         self._inflight_nodes.clear()
         self.inflight_tokens = 0
-        self.stored_host_only_tokens = 0
+        self.written_host_only_tokens = 0
 
     def _pages(self, host_indices: torch.Tensor) -> torch.Tensor:
         # Host values are whole pages, each a page_size-aligned run of slots.
@@ -144,13 +149,17 @@ class ExclusiveL3Tracker:
     def _count_tokens(self, mask: torch.Tensor) -> int:
         return int(mask.sum()) * self.page_size
 
+    def _release_written(self, state: torch.Tensor) -> None:
+        self.written_host_only_tokens -= self._count_tokens(state == _WRITTEN)
+
     def on_demote(self, node_id: NodeId, host_value: torch.Tensor) -> None:
         pages = self._pages(host_value)
         state = self._page_state[pages]
-        stored = (state == _STORED) | (state == _STORED_ON_DEVICE)
-        self.stored_host_only_tokens += self._count_tokens(state == _STORED_ON_DEVICE)
+        stored = state < _UNTRACKED
         self._page_state[pages] = torch.where(
-            stored, torch.full_like(state, _STORED), torch.full_like(state, node_id)
+            state == _STORED_ON_DEVICE,
+            torch.full_like(state, _STORED),
+            torch.where(stored, state, torch.full_like(state, node_id)),
         )
         if not bool(stored.all()):
             self._queue[node_id] = None
@@ -159,25 +168,23 @@ class ExclusiveL3Tracker:
     def on_load_back(self, host_indices: torch.Tensor) -> None:
         pages = self._pages(host_indices)
         state = self._page_state[pages]
-        stored = (state == _STORED) | (state == _STORED_ON_DEVICE)
-        self.stored_host_only_tokens -= self._count_tokens(state == _STORED)
+        self._release_written(state)
         self._page_state[pages] = torch.where(
-            stored,
+            state < _UNTRACKED,
             torch.full_like(state, _STORED_ON_DEVICE),
             torch.full_like(state, _UNTRACKED),
         )
 
     def on_prefetch_insert(self, host_indices: torch.Tensor) -> None:
         pages = self._pages(host_indices)
-        state = self._page_state[pages]
-        self.stored_host_only_tokens += self._count_tokens(state != _STORED)
+        self._release_written(self._page_state[pages])
         self._page_state[pages] = _STORED
 
     def on_free(self, host_indices: torch.Tensor) -> dict[NodeId, int]:
         """Forget freed pages; returns the unstored tokens per owning node."""
         pages = self._pages(host_indices)
         state = self._page_state[pages]
-        self.stored_host_only_tokens -= self._count_tokens(state == _STORED)
+        self._release_written(state)
         self._page_state[pages] = _UNTRACKED
         owned = state[state >= 0]
         if owned.numel() == 0:
@@ -218,15 +225,14 @@ class ExclusiveL3Tracker:
         return True
 
     def is_stored(self, host_value: torch.Tensor) -> bool:
-        state = self._page_state[self._pages(host_value)]
-        return bool(((state == _STORED) | (state == _STORED_ON_DEVICE)).all())
+        return bool((self._page_state[self._pages(host_value)] < _UNTRACKED).all())
 
     def wants_write(self, *, used_tokens: int) -> bool:
         return (
             bool(self._queue)
             and used_tokens >= self.start_used_tokens
             and self.inflight_tokens < self.max_inflight_tokens
-            and self.stored_host_only_tokens + self.inflight_tokens
+            and self.written_host_only_tokens + self.inflight_tokens
             < self.reserve_tokens
         )
 
@@ -274,12 +280,12 @@ class ExclusiveL3Tracker:
         pages = self._pages(host_value[:written_tokens])
         state = self._page_state[pages]
         host_only = state >= 0
-        self.stored_host_only_tokens += self._count_tokens(host_only)
+        self.written_host_only_tokens += self._count_tokens(host_only)
         # A page loaded back while its write was in flight is on device too.
         on_device = state == _UNTRACKED
         self._page_state[pages] = torch.where(
             host_only,
-            torch.full_like(state, _STORED),
+            torch.full_like(state, _WRITTEN),
             torch.where(on_device, torch.full_like(state, _STORED_ON_DEVICE), state),
         )
         return node_id

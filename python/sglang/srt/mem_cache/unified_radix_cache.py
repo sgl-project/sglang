@@ -871,8 +871,9 @@ class UnifiedRadixCache(BasePrefixCache):
             "--enable-hicache-exclusive-l3: engaged (no L3 write at host "
             "insert; the oldest host-only pages are written ahead of host "
             f"eviction from {tracker.start_used_tokens} of {tracker.host_tokens} "
-            f"host tokens used, until {tracker.reserve_tokens} host tokens are "
-            f"in L3 or {tracker.max_inflight_tokens} tokens are in flight)",
+            f"host tokens used, until {tracker.reserve_tokens} written host "
+            f"tokens are still host-only or {tracker.max_inflight_tokens} "
+            "tokens are in flight)",
         )
         if not get_memory().enable_hicache_write_back_device_anchor_lookup:
             log_info_on_rank0(

@@ -610,7 +610,7 @@ class _ExclusiveL3Suite:
         self.assertEqual(self._written_nodes(live), live)
         self.assertEqual(self.tracker.inflight_tokens, 0)
 
-    def test_writes_stop_at_the_reserve_of_stored_host_tokens(self):
+    def test_writes_stop_at_the_reserve_of_written_host_tokens(self):
         host_tokens = self._build(watermark=0.9).cache_controller.mem_pool_host.size
         # Fill host past the watermark; its 10% reserve holds two sequences.
         demoted_count = -(-self.tracker.start_used_tokens // _SEQ)
@@ -623,7 +623,7 @@ class _ExclusiveL3Suite:
             self.cache.check_hicache_events()
         self.assertEqual(self._written_nodes(nodes), nodes[:reserve_seqs])
         self.assertGreaterEqual(
-            self.tracker.stored_host_only_tokens, self.tracker.reserve_tokens
+            self.tracker.written_host_only_tokens, self.tracker.reserve_tokens
         )
 
     def test_host_eviction_frees_written_pages_and_l3_serves_them(self):
@@ -634,11 +634,17 @@ class _ExclusiveL3Suite:
         self.cache.evict_host(2 * _SEQ)
         self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
         self.assertEqual(self._lost_tokens(), 0)
-        self.assertEqual(self.tracker.stored_host_only_tokens, 0)
+        self.assertEqual(self.tracker.written_host_only_tokens, 0)
         # The pages left host; the lookup chained from root finds them in L3.
         self._prefetch(self.cache.root_node_handle(), _seq(0))
-        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
-        self.assertEqual(self.tracker.stored_host_only_tokens, _SEQ)
+        match = _match(self.cache, _seq(0))
+        self.assertEqual(match.host_hit_length, _SEQ)
+        # Read back, they are believed stored but hold none of the reserve.
+        spec = self.cache.tree_core.build_storage_backup_spec(
+            match.last_host_node, False
+        )
+        self.assertTrue(self.tracker.is_stored(spec.host_value))
+        self.assertEqual(self.tracker.written_host_only_tokens, 0)
 
     def test_device_anchor_reaches_its_evicted_continuation_in_l3(self):
         self._build()
@@ -749,7 +755,7 @@ class TestExclusiveL3RustCore(_ExclusiveL3Suite, CustomTestCase):
 
 
 class TestExclusiveL3TrackerPageStates(CustomTestCase):
-    """The stored-host-only count and the loss attribution follow a page
+    """The written-host-only count and the loss attribution follow a page
     through demote, write, load-back and free."""
 
     def test_page_states_follow_tier_changes(self):
@@ -767,17 +773,37 @@ class TestExclusiveL3TrackerPageStates(CustomTestCase):
         # A page loaded back during its write is believed stored and on device.
         tracker.on_load_back(a[:4])
         self.assertEqual(tracker.on_write_ack(1, written_tokens=8), 10)
-        self.assertEqual(tracker.stored_host_only_tokens, 4)
+        self.assertEqual(tracker.written_host_only_tokens, 4)
         self.assertTrue(tracker.is_stored(a))
-        # Its next demote makes it host-only again without another write.
+        # Its next demote makes it host-only again without another write; only
+        # the page host-only since its write holds the reserve.
         tracker.on_demote(10, a)
-        self.assertEqual(tracker.stored_host_only_tokens, 8)
+        self.assertTrue(tracker.is_stored(a))
+        self.assertEqual(tracker.written_host_only_tokens, 4)
         self.assertEqual(tracker.pop_oldest(), 11)
         self.assertFalse(tracker.wants_write(used_tokens=64))
         # Freeing reports only the unstored pages, by owner.
         self.assertEqual(tracker.on_free(torch.cat([a, b])), {11: 8})
-        self.assertEqual(tracker.stored_host_only_tokens, 0)
+        self.assertEqual(tracker.written_host_only_tokens, 0)
         self.assertEqual(tracker.on_free(b), {})
+
+    def test_pages_read_from_l3_do_not_stall_the_writes(self):
+        tracker = ExclusiveL3Tracker(
+            host_tokens=64, page_size=4, watermark=0.5, max_inflight_tokens=64
+        )
+        # A reserve's worth of pages read from L3, then loaded back and demoted
+        # again by a later turn: in L3 all along, so never written again.
+        read = torch.arange(0, tracker.reserve_tokens, dtype=torch.int64)
+        tracker.on_prefetch_insert(read)
+        tracker.on_load_back(read)
+        tracker.on_demote(10, read)
+        self.assertTrue(tracker.is_stored(read))
+        self.assertEqual(tracker.written_host_only_tokens, 0)
+        # The turn's new suffix, demoted after them, is still written.
+        suffix = torch.arange(32, 40, dtype=torch.int64)
+        tracker.on_demote(11, suffix)
+        self.assertTrue(tracker.wants_write(used_tokens=40))
+        self.assertEqual(tracker.pop_oldest(), 11)
 
     def test_summary_counts_by_this_stage_and_reports_changes_once_a_period(self):
         tracker = ExclusiveL3Tracker(
