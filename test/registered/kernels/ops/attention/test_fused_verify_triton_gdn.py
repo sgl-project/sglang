@@ -276,11 +276,38 @@ def test_sm120_verify_launch_config_is_narrow(monkeypatch):
     for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm120", True)
+    # Lossless tuple verify (dense_verify=False): narrow tiles through N<=64.
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (8, 1)
     assert _select_recurrent_launch_config(16, 16, 48, 128, 128, False, True) == (8, 1)
     assert _select_recurrent_launch_config(17, 16, 32, 128, 128, False, True) == (16, 1)
     assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (16, 1)
     assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
+    # Dense snapshot / tree verify (dense_verify=True): BV=8 only for small
+    # grids (N*HV <= 64).
+    assert _select_recurrent_launch_config(
+        1, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        2, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        1, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        8, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        9, 4, 8, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        4, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        8, 16, 48, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        32, 16, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
@@ -304,9 +331,7 @@ def test_sm120_verify_launch_is_bit_exact(
 ):
     """The tuned SM120 verify launch matches BV=32 bit for bit on FP32 and BF16."""
     K = V = 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     state = state.to(state_dtype)
     retrieve_parent_token = None
     if tree:
@@ -323,13 +348,7 @@ def test_sm120_verify_launch_is_bit_exact(
             k_buf = torch.zeros(N, T, HV, K, dtype=torch.float32, device="cuda")
             g_buf = torch.zeros(N, T, HV, dtype=torch.float32, device="cuda")
             out = run_fused_mtp(
-                A_log,
-                dt_bias,
-                q,
-                k,
-                v,
-                a,
-                b,
+                *inputs,
                 state.clone(),
                 indices,
                 cu_seqlens,
@@ -343,13 +362,7 @@ def test_sm120_verify_launch_is_bit_exact(
             return out, (u_buf, k_buf, g_buf)
         buffer = torch.zeros(N, T, HV, V, K, dtype=state_dtype, device="cuda")
         out = run_fused_mtp(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
+            *inputs,
             state.clone(),
             indices,
             cu_seqlens,
@@ -361,25 +374,30 @@ def test_sm120_verify_launch_is_bit_exact(
         )
         return out, buffer
 
-    out_tuned, states_tuned = run(_select_recurrent_launch_config)
+    seen_calls = []
+
+    def spy_select(*args, **kwargs):
+        cfg = _select_recurrent_launch_config(*args, **kwargs)
+        seen_calls.append((kwargs.get("dense_verify"), cfg))
+        return cfg
+
+    out_tuned, states_tuned = run(spy_select)
     out_default, states_default = run(lambda *args, **kwargs: (32, 1))
 
-    expected_bv = 8 if N <= 16 else 16
-    assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (
-        expected_bv,
-        1,
-    )
+    expected_dense_bv = 8 if N * HV <= 64 else 32
+    assert seen_calls[-1] == (True, (expected_dense_bv, 1))
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
 
     if not tree:
-        out_u_tuned, tuples_tuned = run(
-            _select_recurrent_launch_config, tuple_cache=True
-        )
+        expected_tuple_bv = 8 if N <= 16 else 16
+        out_u_tuned, tuples_tuned = run(spy_select, tuple_cache=True)
+        assert seen_calls[-1] == (False, (expected_tuple_bv, 1))
         out_u_default, tuples_default = run(
             lambda *args, **kwargs: (32, 1), tuple_cache=True
         )
         assert torch.equal(out_u_tuned, out_u_default)
+        assert torch.equal(out_u_tuned, out_tuned)
         for a_buf, b_buf in zip(tuples_tuned, tuples_default):
             assert torch.equal(a_buf, b_buf)
 
