@@ -473,21 +473,23 @@ def _publish_tile_blocks(
     block_size: int,
     topk_op: TopKOp,
 ) -> None:
+    max_lc = max((lc for _, lc in _requests_in_tile(data, tile)), default=0)
+    if max_lc <= 0 or blocks.shape[1] == 0:
+        return
     lens = data.compress_lens[tile]
-    for rows, lc in _requests_in_tile(data, tile):
-        scores = logits[rows, :lc]
-        scores.masked_fill_(
-            torch.arange(lc, device=logits.device)[None, :] >= lens[rows, None],
-            -torch.inf,
-        )
-        ids = select_candidate_block_ids(
-            logits=scores,
-            compress_lens=lens[rows, None],
-            topk_blocks=topk_blocks,
-            block_size=block_size,
-            topk_op=topk_op,
-        )
-        blocks[rows, : ids.shape[1]] = ids
+    scores = logits[:, :max_lc]
+    scores.masked_fill_(
+        torch.arange(max_lc, device=logits.device)[None, :] >= lens[:, None],
+        -torch.inf,
+    )
+    ids = select_candidate_block_ids(
+        logits=scores,
+        compress_lens=lens[:, None],
+        topk_blocks=min(topk_blocks, blocks.shape[1]),
+        block_size=block_size,
+        topk_op=topk_op,
+    )
+    blocks[:, : ids.shape[1]] = ids
 
 
 def _consume_prefill_blocks(
@@ -527,22 +529,22 @@ def _consume_tile_blocks(
     out: torch.Tensor,
     topk_op: TopKOp,
 ) -> None:
+    max_lc = max((lc for _, lc in _requests_in_tile(data, tile)), default=0)
+    if max_lc <= 0 or blocks.shape[1] == 0:
+        return
     lens = data.compress_lens[tile]
     starts = data.request_starts[tile]
-    for rows, lc in _requests_in_tile(data, tile):
-        # Columns past a row's length hold garbage; topk_among_blocks drops them.
-        # The slice is block-aligned (the tile is), so the op gathers in place.
-        positions = topk_among_blocks(
-            logits[rows, : -(-lc // block_size) * block_size],
-            lens[rows],
-            blocks[rows],
-            out.shape[1],
-            block_size=block_size,
-            topk_op=topk_op,
-        )
-        out[rows] = torch.where(positions >= 0, positions + starts[rows, None], -1).to(
-            torch.int32
-        )
+    # Columns past a row's length hold garbage; topk_among_blocks drops them.
+    # The slice is block-aligned (the tile is), so the op gathers in place.
+    positions = topk_among_blocks(
+        logits[:, : -(-max_lc // block_size) * block_size],
+        lens,
+        blocks,
+        out.shape[1],
+        block_size=block_size,
+        topk_op=topk_op,
+    )
+    out.copy_(torch.where(positions >= 0, positions + starts[:, None], -1))
 
 
 def _requests_in_tile(data: DeepGEMMPrefillData, tile: slice):
