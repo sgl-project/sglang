@@ -150,18 +150,19 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         self.assertIsNone(target.loaded)
         self.assertEqual(loader.discard_pending_weight_halves(), [_KV_A_SCALE])
 
-    def test_rollback_after_a_failed_disk_load_drops_its_halves(self):
-        """A failed load's half must not pair with the rollback reload's other half."""
+    def test_disk_retry_and_rollback_cannot_pair_halves_from_different_loads(self):
+        """Neither the retry nor the rollback can complete a previous load's pair."""
         target = _FakeParam()
         loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
         disk_loads = [
             [(_Q_A_SCALE, torch.ones((2, 3)))],
             [(_KV_A_SCALE, torch.ones((1, 3)))],
+            [(_Q_A_SCALE, torch.ones((2, 3)))],
         ]
 
         def load_weights_and_postprocess(model, weights, target_device):
             model.do_load_weights(disk_loads.pop(0))
-            if disk_loads:
+            if len(disk_loads) == 2:
                 raise RuntimeError("truncated checkpoint")
 
         model_loader = MagicMock(spec=DefaultModelLoader)
@@ -185,8 +186,11 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
             )
 
         self.assertFalse(success)
-        self.assertIn("Rolled back", message)
+        self.assertIn(_KV_A_SCALE, message)
+        self.assertIn("Rollback failed", message)
+        self.assertIn(_Q_A_SCALE, loader._weights_invalid_error)
         self.assertIsNone(target.loaded)
+        self.assertEqual(loader.discard_pending_weight_halves(), [])
 
     def test_ipc_update_drops_held_halves_before_and_after_it(self):
         """An IPC update loads in several calls with no session around it."""

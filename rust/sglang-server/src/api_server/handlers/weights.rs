@@ -184,10 +184,11 @@ impl CoreHandle {
             update.load_format = self.inner.metadata.load_format.clone();
         }
         let abort_all = update.abort_all_requests;
+        let rid = Rid::new();
         let outcomes: Vec<DiskUpdateOutput> = self
             .weight_update("update-weights-from-disk", abort_all, &|| {
                 ControlRequest::UpdateWeightFromDiskReqInput(UpdateWeightFromDiskReqInput::new(
-                    Rid::new().to_string(),
+                    rid.to_string(),
                     update.clone(),
                 ))
             })
@@ -301,10 +302,11 @@ impl CoreHandle {
 
     /// Close the session opened by [`CoreHandle::begin_weight_update`].
     pub(crate) async fn end_weight_update(&self) -> Result<WeightUpdateOutcome, CoreError> {
+        let rid = Rid::new();
         let outcomes: Vec<WeightUpdateOutcome> = self
             .weight_update("end-weight-update", false, &|| {
                 ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
-                    Rid::new().to_string(),
+                    rid.to_string(),
                 ))
             })
             .await?;

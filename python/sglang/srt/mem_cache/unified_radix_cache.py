@@ -131,6 +131,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.mem_cache.utils import storage_uses_event_hashes
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
@@ -138,6 +139,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_flags,
     get_memory,
     get_model,
     get_observability,
@@ -609,10 +611,21 @@ class UnifiedRadixCache(BasePrefixCache):
             self, cache_linker, pp_offload_store=pp_offload_store
         )
 
+    def sync_storage_weight_epoch(self) -> None:
+        """Hand the served weights' epoch to the tree's storage chains."""
+        self.tree_core.set_storage_weight_epoch(get_flags().storage.weight_epoch)
+        if self.storage_kv_events_enabled:
+            # Old D2H copies can still enqueue writes with the same router hashes.
+            self.cache_controller.storage_backend.set_kv_event_publication(False)
+
     def reset(self) -> None:
         if self.linker is not None:
             self.linker.reset()
         self._reset_full()
+        if self.storage_kv_events_enabled:
+            self.cache_controller.storage_backend.set_kv_event_publication(
+                not get_flags().storage.needs_weight_retry
+            )
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
@@ -2713,6 +2726,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[int]:
         """Full-KV tokens queued (0 is success); None if no host copy was queued."""
         if self.buffer_pipeline is not None:
+            if get_flags().storage.needs_flush:
+                return None
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
             # FIFO ordering instead (BackupKV chains are parent-before-child
@@ -3162,7 +3177,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus
     def write_backup_storage(self, node_id: NodeId) -> None:
-        if not self.enable_storage or self.cache_controller is None:
+        if (
+            not self.enable_storage
+            or self.cache_controller is None
+            or get_flags().storage.needs_flush
+        ):
             return
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
@@ -3230,7 +3249,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.forwards_kv_hint_actions(kv_hints):
             return None
         metadata: dict[str, Any] = {"kv_hints": kv_hints}
-        if key.extra_key is not None or key.cache_salt is not None:
+        if not storage_uses_event_hashes(key):
             metadata["storage_key_to_event_hash"] = storage_key_to_event_hashes(
                 key,
                 self.page_size,
@@ -3285,6 +3304,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             not self.enable_storage
             or self.cache_controller is None
+            or get_flags().storage.needs_flush
             or self.cache_controller.prefetch_rate_limited()
         ):
             return 0
@@ -3337,7 +3357,11 @@ class UnifiedRadixCache(BasePrefixCache):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> Optional[bool]:
-        if not self.enable_storage or self.cache_controller is None:
+        if (
+            not self.enable_storage
+            or self.cache_controller is None
+            or get_flags().storage.needs_flush
+        ):
             return
 
         req_id = request.rid

@@ -97,7 +97,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaPrefixIdentity,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.runtime_context import get_context, get_flags, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.tree_slots import (
@@ -2296,6 +2296,55 @@ def test_storage_backup_spec_round_trips_the_backuped_node():
     assert spec.prefix_keys == hashes[:1]
     assert spec.hash_value == hashes[1:]
     assert spec.comp_xfers == {}
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    "namespace", [{}, {"extra_key": "adapter-a", "cache_salt": "tenant-a"}]
+)
+def test_weight_epoch_seeds_storage_chains(backend, namespace):
+    """Storage hash chains must differ across weight epochs, with and without a namespace."""
+    key = RadixKey(array("q", [1, 2, 7, 8]), **namespace)
+    plain = get_storage_hash_str(key, page_size=2)
+    with get_flags().storage.override(weight_epoch="1:v2"):
+        expected = get_storage_hash_str(key, page_size=2)
+        core = _tree_core(backend, page_size=2)
+        core.set_hicache_enabled()
+        core.enable_storage = True
+        core.set_storage_weight_epoch("1:v2")
+        _pump_insert(core, InsertParams(key=key, value=torch.arange(10, 14)))
+        node = core.match_prefix(MatchPrefixParams(key=key)).best_match_node
+        assert core.get_hash_values(node) == expected
+    assert not set(expected) & set(plain)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_weight_epoch_preserves_router_block_ids(backend):
+    """A refit changes the physical keys for new KV, but routers hash only tokens."""
+    key = _key([1, 2, 3, 4, 5, 6, 7, 8])
+    with get_flags().storage.override(weight_epoch="update:test"):
+        core = _tree_core(backend, page_size=4, enable_kv_cache_events=True)
+        core.set_storage_weight_epoch("update:test")
+        parent = _pump_insert(core, InsertParams(key=key[:4], value=torch.arange(4)))
+        (first,) = core.take_events()
+        assert first.block_hashes == [-3488128144981237669]
+        leaf = _pump_insert(core, InsertParams(key=key, value=torch.arange(8)))
+        (second,) = core.take_events()
+        assert second.parent_block_hash == first.block_hashes[0]
+        tail_id = hash_str_to_int64(mem_cache.get_hash_str(key.token_ids, None, 4)[1])
+        assert second.block_hashes == [tail_id]
+
+        storage_keys = get_storage_hash_str(key, page_size=4)
+        assert core.get_last_hash_value(parent.last_device_node) == storage_keys[0]
+        backup = core.storage_event_metadata(leaf.last_device_node)
+        prefetch = core.kv_events.prefetch_storage_metadata(
+            key[4:], [1, 2, 3, 4], storage_keys[0], storage_keys=storage_keys[1:]
+        )
+        assert prefetch == backup
+        assert backup[storage_keys[1]].block_hashes == [tail_id]
+        core.evict_device_leaf(leaf.last_device_node, is_write_back=False)
+        (removed,) = core.take_events()
+        assert removed == BlockRemoved(block_hashes=[tail_id], medium=StorageMedium.GPU)
 
 
 def _canary_rows(core, *, unlocked_only=False, swa_resident_only=False):

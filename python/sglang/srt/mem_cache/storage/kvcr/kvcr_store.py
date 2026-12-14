@@ -954,6 +954,11 @@ class KVCRStore(HiCacheStorage):
         # and this runs on the scheduler thread before a collective gather.
         return self._inventory.take() if self._inventory is not None else []
 
+    def set_kv_event_publication(self, enabled: bool) -> None:
+        if self._inventory is not None:
+            with self._lock:
+                self._inventory.set_publication_enabled(enabled)
+
     @contextmanager
     def _inventory_operation(self, extra_info, blocks):
         """Hold the IO's page identities while it may change residency."""

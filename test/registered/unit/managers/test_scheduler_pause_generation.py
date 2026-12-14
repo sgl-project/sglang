@@ -25,8 +25,10 @@ from sglang.srt.managers.cache_controller import HiCacheAck
 from sglang.srt.managers.hisparse_coordinator import HiSparseAct, HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    AttachHiCacheStorageReqInput,
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
+    UpdateWeightFromDiskReqInput,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
@@ -52,12 +54,21 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    SchedulerWeightUpdaterManager,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import (
@@ -379,10 +390,108 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_last_batch.filter_batch.assert_not_called()
         scheduler.running_batch.merge_batch.assert_not_called()
 
+    def _new_flush_scheduler(self) -> Scheduler:
+        scheduler = self._new_scheduler()
+        scheduler.grammar_manager = MagicMock(grammar_queue=[])
+        scheduler.dllm_manager = MagicMock()
+        scheduler.enable_hisparse = False
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.draft_worker = None
+        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+        scheduler.deferred_responses = DeferredResponses(
+            output_streamer=None,
+            request_retirer=None,
+            send_abort=None,
+        )
+        return scheduler
+
+    def test_paused_flush_can_retry_after_a_storage_write_finishes(self):
+        """A completed backup must stop blocking a weight update without resuming generation."""
+        scheduler = self._new_flush_scheduler()
+        scheduler.enable_hierarchical_cache = scheduler.enable_hicache_storage = True
+        cache = scheduler.tree_cache
+        cache.enable_storage = True
+        cache.ongoing_backup = {1: object()}
+        cache.transfers_in_flight.side_effect = lambda: bool(cache.ongoing_backup)
+        cache.check_hicache_events.side_effect = cache.ongoing_backup.clear
+        scheduler._process_storage_prefetch_retries = MagicMock()
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        with get_flags().storage.override(needs_flush=True):
+            self.assertFalse(scheduler.flush_cache(empty_cache=False))
+            self.assertTrue(get_flags().storage.needs_flush)
+            scheduler._record_scheduler_state_for_paused_engine()
+            self.assertTrue(scheduler.flush_cache(empty_cache=False))
+            self.assertFalse(get_flags().storage.needs_flush)
+        scheduler._process_storage_prefetch_retries.assert_not_called()
+
+    def test_weight_flush_drops_frozen_pp_storage_boundary(self):
+        scheduler = self._new_flush_scheduler()
+        scheduler.enable_unified_cache_external_linker = True
+        req = self._make_req("frozen")
+        req.pp_external_boundary_frozen = True
+        req.external_cache_hit_length = 128
+        req.external_cache_store_start = 0
+        req.pp_linker_verdict_end = req.pp_linker_owed_verdict_end()
+        move([req], scheduler.waiting_queue)
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        with (
+            get_parallel().override(pp_size=2),
+            get_flags().storage.override(needs_flush=True),
+        ):
+            self.assertTrue(scheduler.flush_cache(empty_cache=False, pp_all_idle=True))
+            self.assertFalse(get_flags().storage.needs_flush)
+        self.assertTrue(req.pp_external_boundary_frozen)
+        self.assertEqual(req.external_cache_hit_length, 0)
+        self.assertIsNone(req.external_cache_store_start)
+        self.assertEqual(req.pp_linker_verdict_end, 0)
+
+    def test_pp_partial_update_stays_isolated_until_retry_and_flush(self):
+        scheduler = self._new_flush_scheduler()
+        scheduler._pp_deferred_controls = ()
+        scheduler._pp_flush_idle = lambda: True
+        scheduler._pp_flush_vote = lambda values, **kwargs: (
+            [True, values[1], False] if len(values) == 3 else values
+        )
+        with (
+            get_parallel().override(
+                pp_size=2, tp_group=SimpleNamespace(cpu_group=None)
+            ),
+            get_flags().storage.override(
+                weight_epoch=None, needs_flush=False, needs_weight_retry=False
+            ),
+        ):
+            manager = SchedulerWeightUpdaterManager(
+                tp_worker=None,
+                draft_worker=None,
+                memory_saver_adapter=None,
+                flush_cache=scheduler.flush_cache,
+                is_fully_idle=scheduler.is_fully_idle,
+                scheduler=scheduler,
+            )
+            for loaded in (False, True):
+                manager._confirm_weight_update(
+                    object(),
+                    SimpleNamespace(success=loaded),
+                    changed=loaded,
+                    empty_cache=False,
+                )
+                _, confirm = scheduler._pp_deferred_controls[-1]
+                self.assertEqual(confirm().success, loaded)
+                self.assertEqual(get_flags().storage.needs_flush, not loaded)
+                self.assertTrue(
+                    scheduler.flush_cache(empty_cache=False, pp_all_idle=True)
+                )
+                self.assertEqual(get_flags().storage.needs_flush, not loaded)
+
     def test_cache_flush_while_paused_is_published_before_resume(self):
         """A cache flush during a retract pause (the weight-update window) must be
         published by the paused loop, not held until continue_generation."""
-        scheduler = self._new_scheduler()
+        scheduler = self._new_flush_scheduler()
         scheduler.tree_cache = RadixCache.create_simulated(enable_kv_cache_events=True)
         scheduler.tree_cache.take_events()  # Drop the construction-time clear.
         published = []
@@ -397,20 +506,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.kv_events_publisher.enable_kv_cache_events = True
         scheduler.kv_events_publisher.kv_event_publisher = SimpleNamespace(
             publish=published.append
-        )
-        scheduler.grammar_manager = MagicMock(grammar_queue=[])
-        scheduler.dllm_manager = MagicMock()
-        scheduler.enable_hisparse = False
-        scheduler.enable_hierarchical_cache = False
-        scheduler.enable_lmcache = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.draft_worker = None
-        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
         )
 
         scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
@@ -815,6 +910,19 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         self.assertEqual(frees, [("run", True)])
         self.assertEqual(scheduler.decode_offload_manager.ongoing_offload, {})
+        self.assertNotIn(req, scheduler.decode_offload_manager.offloaded_state)
+
+    def test_weight_update_drains_a_pending_decode_copy_without_publishing_it(self):
+        scheduler = self._new_scheduler()
+        req, _ = self._decode_req_with_pending_offload(scheduler)
+        manager = scheduler.decode_offload_manager
+        with get_flags().storage.override(needs_flush=True):
+            manager.drain_before_retraction()
+            self.assertFalse(manager.offload_kv_cache(req))
+            manager.cache_controller.write_storage.assert_not_called()
+            manager.decode_host_mem_pool.free.assert_called_once()
+            self.assertEqual(manager.ongoing_offload, {})
+            self.assertEqual(manager.ongoing_backup, {})
 
     def test_kv_full_retract_completes_offload_before_free(self):
         """A KV-full retract that aborts the last decode request must not free KV an
@@ -993,6 +1101,42 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertIsNone(req.kv.retraction_backup)
         scheduler.send_abort_output.assert_called_once()
 
+    def test_pp_control_waits_for_inflight_replies(self):
+        """A vote must allow the next PP output or PD queue reply to go through."""
+        for control, pending_pd in (
+            (UpdateWeightFromDiskReqInput(model_path="new", flush_cache=False), False),
+            (AttachHiCacheStorageReqInput(hicache_storage_backend="file"), True),
+        ):
+            with (
+                self.subTest(control=type(control)),
+                patch(
+                    "sglang.srt.managers.scheduler.get_parallel",
+                    return_value=SimpleNamespace(pp_rank=1),
+                ),
+            ):
+                scheduler = self._new_scheduler()
+                scheduler.pp_group = SimpleNamespace(is_first_rank=False)
+                scheduler.mbs = [None if pending_pd else object(), None]
+                abort = AbortReq(rid="previous")
+                later = ContinueGenerationReqInput()
+                inputs = [abort, control, later]
+                requests = iter([inputs, []])
+                scheduler.request_receiver = SimpleNamespace(
+                    recv_requests=lambda local_reqs: next(requests)
+                )
+                dispatched = []
+                scheduler.process_input_requests = dispatched.extend
+
+                self.assertEqual(
+                    scheduler._pp_ingest_requests(pending_pd=pending_pd), inputs
+                )
+                self.assertEqual(dispatched, [abort])
+                self.assertFalse(scheduler.pause_state.may_launch())
+                scheduler.mbs = [None, None]
+                self.assertEqual(scheduler._pp_ingest_requests(), [])
+                self.assertEqual(dispatched, inputs)
+                self.assertTrue(scheduler.pause_state.may_launch())
+
     def test_pp_retract_waits_for_in_flight_then_retracts_every_micro_batch(self):
         class StopLoop(Exception):
             pass
@@ -1052,6 +1196,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             side_effect=lambda batch, result: events.append(("result", batch))
         )
         scheduler.on_idle = MagicMock()
+        scheduler._process_hicache_events = MagicMock()
         # Three passes over the two slots, then leave the endless loop.
         scheduler.increment_scheduler_iterations = MagicMock(
             side_effect=[None, None, None, StopLoop]
@@ -1088,6 +1233,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             ],
         )
         scheduler.get_next_batch_to_run.assert_not_called()
+        scheduler._process_hicache_events.assert_called_with(
+            should_retry_storage_prefetch=False
+        )
         self.assertTrue(scheduler.pause_state.paused)
         self.assertEqual(scheduler.last_mbs, [None, None])
         self.assertEqual([mb.reqs for mb in scheduler.running_mbs], [[], []])

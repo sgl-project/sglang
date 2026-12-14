@@ -92,6 +92,13 @@ impl ServerInfo {
     /// over them.
     pub(crate) fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         let mut body = (*self.launch_fields).clone();
+        if let Some(layout) = self
+            .internal_states
+            .iter()
+            .find_map(|s| s.hicache_object_layout.as_ref())
+        {
+            body.insert("hicache_object_layout".into(), layout.clone());
+        }
         if let serde_json::Value::Object(fields) = serde_json::to_value(self)? {
             body.extend(fields);
         }
@@ -110,6 +117,8 @@ impl ServerInfo {
 pub(crate) struct InternalState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_gen_throughput: Option<f64>,
+    #[serde(skip_serializing)]
+    pub(crate) hicache_object_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_usage: Option<MemoryUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]

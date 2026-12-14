@@ -197,15 +197,16 @@ def _canonical_shapes():
 class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
     def test_parallel_disk_reload_restores_before_expert_copies(self) -> None:
         """Parallel disk loads and fallback loads must preserve every expert's bytes."""
-        for fail_post_load in (False, True):
-            with self.subTest(fail_post_load=fail_post_load):
+        for failures in (0, 1, 2):
+            with self.subTest(failures=failures):
                 method, layer = self._cold_load(seed=0)
                 model = _ParallelExpertModel(layer)
                 updater = _make_updater(model)
                 loader = DefaultModelLoader(LoadConfig(load_format="auto"))
                 source = _FakeMoELayer(method, seed=1)
                 fallback = _FakeMoELayer(method, seed=0)
-                _, reference = self._cold_load(seed=0 if fail_post_load else 1)
+                _, reference = self._cold_load(seed=0 if failures == 2 else 1)
+                paths = []
                 pointers = {name: param.data_ptr() for name, param in _weights(layer)}
                 barrier = threading.Barrier(2)
                 main_thread = threading.current_thread()
@@ -230,12 +231,16 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                     nonlocal post_load_count
                     original_post_load(layer)
                     post_load_count += 1
-                    if fail_post_load and post_load_count == 1:
+                    if post_load_count <= failures:
+                        for _, weight in _weights(layer):
+                            weight.zero_()
                         raise RuntimeError("Injected post-load failure")
 
                 def checkpoint(
-                    layer: _FakeMoELayer,
+                    config: DefaultModelLoader.Source,
                 ) -> Iterable[tuple[str, torch.Tensor]]:
+                    paths.append(config.model_or_path)
+                    layer = fallback if config.model_or_path == "original" else source
                     return iter(
                         [
                             ("w13_weight.0", layer.w13_weight.data[0]),
@@ -258,11 +263,7 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                         "sglang.srt.model_loader.loader.is_cuda_alike",
                         return_value=False,
                     ),
-                    patch.object(
-                        loader,
-                        "_get_weights_iterator",
-                        side_effect=[checkpoint(source), checkpoint(fallback)],
-                    ),
+                    patch.object(loader, "_get_weights_iterator", checkpoint),
                     patch.object(
                         method,
                         "_restore_trtllm_bf16_canonical_layout",
@@ -275,7 +276,8 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                     success, message = updater.update_weights_from_disk(
                         "updated", "auto"
                     )
-                if fail_post_load:
+                if failures == 2:
+                    self.assertEqual(paths, ["updated", "updated", "original"])
                     self.assertFalse(success)
                     self.assertIn("Injected post-load failure", message)
                     self.assertIn("Rolled back", message)
@@ -283,6 +285,7 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                     self.assertIsNone(model._weights_invalid_error)
                 else:
                     self.assertTrue(success, message)
+                    self.assertEqual(paths, ["updated"] * (failures + 1))
                 for (name, param), (_, expected) in zip(
                     _weights(layer), _weights(reference)
                 ):

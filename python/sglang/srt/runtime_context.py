@@ -655,6 +655,17 @@ class SpFlags(_FlagGroupBase):
     enabled: bool = False
 
 
+class StorageFlags(_FlagGroupBase):
+    """Storage-key state, written by the scheduler's weight updater."""
+
+    # None keeps the original page keys until the first weight update.
+    weight_epoch: Optional[str] = None
+    # Resident prefixes may still carry a previous epoch's rolling hash.
+    needs_flush: bool = False
+    # A reset cannot make partially updated weights agree across ranks.
+    needs_weight_retry: bool = False
+
+
 class Flags(_FlagGroupBase):
     """Mutable runtime state; resolved configuration lives in the config bags."""
 
@@ -662,6 +673,7 @@ class Flags(_FlagGroupBase):
     moe: MoeFlags = msgspec.field(default_factory=MoeFlags)
     dp: DpFlags = msgspec.field(default_factory=DpFlags)
     sp: SpFlags = msgspec.field(default_factory=SpFlags)
+    storage: StorageFlags = msgspec.field(default_factory=StorageFlags)
 
 
 class Resources(_FlagGroupBase):

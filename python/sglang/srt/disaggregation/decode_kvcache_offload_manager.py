@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.utils import storage_namespace_seed
 from sglang.srt.runtime_context import (
+    get_flags,
     get_memory,
     get_schedule,
     get_serving,
@@ -204,7 +205,11 @@ class DecodeKVCacheOffloadManager:
     def offload_kv_cache(self, req) -> bool:
         """Offload incremental KV cache for decode side."""
 
-        if self.cache_controller is None or self.decode_host_mem_pool is None:
+        if (
+            self.cache_controller is None
+            or self.decode_host_mem_pool is None
+            or get_flags().storage.needs_flush
+        ):
             return False
 
         if req.kv.req_pool_idx == -1 or len(req.output_ids) == 0:
@@ -366,16 +371,18 @@ class DecodeKVCacheOffloadManager:
                 ack_id
             )
 
-            # Release host memory
-            for transfer in pool_transfers:
-                self.decode_host_mem_pool.get_pool(transfer.name).free(
-                    transfer.host_indices
-                )
-            self.decode_host_mem_pool.free(host_indices)
+            self._free_host_copy(host_indices, pool_transfers)
 
             logger.debug(
                 f"Finished backup request {req_id}, free host memory, len:{len(host_indices)}, cost time:{time.time() - start_time:.2f} seconds."
             )
+
+    def _free_host_copy(self, host_indices, pool_transfers):
+        for transfer in pool_transfers:
+            self.decode_host_mem_pool.get_pool(transfer.name).free(
+                transfer.host_indices
+            )
+        self.decode_host_mem_pool.free(host_indices)
 
     def _trigger_backup(
         self,
@@ -387,6 +394,10 @@ class DecodeKVCacheOffloadManager:
         pool_transfers=(),
     ):
         """Trigger async backup from host to storage."""
+        if get_flags().storage.needs_flush:
+            # This D2H copy was queued before the weight update.
+            self._free_host_copy(host_indices, pool_transfers)
+            return prior_hash
         page_hashes = self._compute_prefix_hash(req, incremental_tokens, prior_hash)
         for transfer in pool_transfers:
             page_count = transfer.device_indices.numel() // self.page_size

@@ -295,6 +295,28 @@ mod tests {
         info
     }
 
+    #[tokio::test]
+    async fn updated_scheduler_layout_overrides_the_startup_layout() {
+        let live = disabled_l3_layout("weight-versioned storage keys");
+        let launch = serde_json::json!({"hicache_object_layout": {"enabled": true}});
+        let (handle, intake_rx) = handle_with_metadata(CoreMetadata {
+            launch_server_info: std::sync::Arc::new(launch.as_object().unwrap().clone()),
+            ..Default::default()
+        });
+        let reply = rmp_serde::to_vec_named(&serde_json::json!({
+            "internal_state": {"hicache_object_layout": live}
+        }))
+        .unwrap();
+        let (info, ()) = tokio::join!(
+            handle.server_info(),
+            answer_local_control(&intake_rx, reply.into()),
+        );
+        assert_eq!(
+            info.unwrap().to_json().unwrap()["hicache_object_layout"],
+            live
+        );
+    }
+
     fn empty_internal_state_reply() -> bytes::Bytes {
         bytes::Bytes::from(
             rmp_serde::to_vec_named(&serde_json::json!({ "internal_state": {} })).unwrap(),

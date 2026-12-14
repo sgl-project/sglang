@@ -16,6 +16,9 @@ import torch
 
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    SchedulerWeightUpdaterManager,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -56,7 +59,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import RadixCacheMetricsCollector
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_context, get_disagg, get_flags
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -961,6 +964,34 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         (kv_offload,) = offloaded[0]
         assert len(kv_offload.keys) == 1
         self._assert_balanced(cache, allocator)
+
+    def test_weight_update_does_not_extend_an_old_storage_chain_before_flush(self):
+        """A new suffix must not be stored under its old-weight parent's hash."""
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        match = self._match(cache, req)
+        prefix = cache.path_device_indices(match.last_device_node)
+        assert len(prefix) == 6
+        updater = SimpleNamespace(
+            scheduler=SimpleNamespace(tree_cache=cache),
+            _runner_epochs={},
+            _update_attempts=1,
+        )
+        with get_flags().storage.override(weight_epoch=None, needs_flush=False):
+            SchedulerWeightUpdaterManager.move_storage_keys(updater, "v2", None, "all")
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", range(1, 9))),
+                    value=torch.cat([prefix, allocator.alloc(2)]),
+                    prev_prefix_len=6,
+                    inserted_len=6,
+                )
+            )
+            self._enqueue(cache, self._request("other", start=11))
+            assert backend.queued_offloads == []
+            assert backend.lookup.call_count == 1
 
     def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
         cache, backend, req, allocator = self._fixture(async_lookup=True)

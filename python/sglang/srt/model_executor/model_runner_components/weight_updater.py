@@ -271,20 +271,34 @@ class WeightUpdater:
             else:
                 active_loader.load_weights_and_postprocess(model, iter, target_device)
             if weight_name_filter is None:
+                if error := _unpaired_weight_halves_error(model):
+                    raise RuntimeError(error)
                 model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
             try:
-                iter = get_weight_iter(loader)
+                weights = get_weight_iter(loader)
             except Exception as e:
                 self.model_config.model_path = original_model_path
                 message = f"Failed to get weights iterator: {e}."
                 return False, message
             try:
-                model = model_load_weights(self.get_model(), iter, loader)
+                try:
+                    model = model_load_weights(self.get_model(), weights, loader)
+                except Exception:
+                    if weight_name_filter is not None:
+                        raise
+                    # Retry the requested checkpoint before restoring the old one.
+                    logger.warning(
+                        "Retrying weight load from %s", model_path, exc_info=True
+                    )
+                    weights = None
+                    gc.collect()
+                    weights = get_weight_iter(loader)
+                    model = model_load_weights(self.get_model(), weights, loader)
             except Exception as e:
-                del iter
+                del weights
                 gc.collect()
                 self.model_config.model_path = original_model_path
                 model = self.get_model()

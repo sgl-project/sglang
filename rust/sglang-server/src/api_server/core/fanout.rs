@@ -22,9 +22,8 @@ pub(crate) struct RankReply {
     pub(crate) outcome: Result<Bytes, CoreError>,
 }
 
-/// Builds the request for one target. Called once per target, so every
-/// scheduler sees its own rid: a [`ControlRequest`] owns its rid and is not
-/// `Clone`, and a shared rid would make per-rank logs ambiguous.
+/// Builds one request per target. Most calls allocate a per-target rid for
+/// tracing. Weight updates share a rid so every rank selects the same storage keys.
 pub(crate) type RequestBuilder<'a> = dyn Fn() -> ControlRequest + Sync + 'a;
 
 /// A target may answer for several ranks when it collects them before replying.

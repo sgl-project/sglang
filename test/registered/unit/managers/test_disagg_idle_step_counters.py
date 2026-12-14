@@ -497,6 +497,17 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.on_idle = Mock()
         return scheduler
 
+    def test_pp_decode_drains_the_selected_queue_slot(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        send = scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
+        # An empty reply from an earlier slot still has a waiting receiver.
+        scheduler._pp_pd_send_consensus(slot=[], forwarded=None)
+        send.assert_called_once_with([], async_send=True)
+        send.reset_mock()
+        scheduler._pp_pd_send_consensus(slot=None, forwarded=["old"])
+        send.assert_not_called()
+
     def prepare_pp_scheduler(self, scheduler):
         enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
         scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
@@ -514,8 +525,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._pp_pd_get_retract_ids = Mock(return_value=None)
         scheduler._pp_pd_get_prealloc_ids = Mock(return_value=None)
         scheduler._pp_pd_get_decode_transferred_ids = Mock(return_value=None)
-        scheduler._pp_pd_send_consensus_bootstrapped_ids = Mock(return_value=([], None))
-        scheduler._pp_pd_send_consensus_release_ids = Mock(return_value=([], None))
         scheduler.process_prefill_chunk = Mock()
         scheduler._process_hicache_events = Mock()
         scheduler.dp_attn_adapter = SimpleNamespace(

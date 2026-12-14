@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     SidecarPoolSpec,
+    scheduler_info_with_live_layout,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
     MooncakeBaseStore,
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import (
     get_context,
+    get_flags,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -316,6 +318,23 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
                     [s for pool in inner["pools"] for s in pool["suffixes"]],
                     ["_0_indexer", "_1_indexer"],
                 )
+
+    def test_weight_rotation_invalidates_the_merged_startup_layout(self):
+        """A cached PP startup layout would keep advertising old Mooncake page keys."""
+        startup = {
+            "hicache_object_layout": self._merged(
+                self._stage_store(0), self._stage_store(1)
+            )
+        }
+        self.assertTrue(startup["hicache_object_layout"]["enabled"])
+        scheduler = self._scheduler(self._stage_store(0))
+        with get_flags().storage.override(weight_epoch="update:test"):
+            live = scheduler.get_hicache_l3_cache_layout(GetHiCacheL3LayoutReq()).layout
+        self.assertFalse(live["enabled"])
+        readback = scheduler_info_with_live_layout(
+            startup, [{}, {"hicache_object_layout": live}]
+        )
+        self.assertEqual(readback["hicache_object_layout"], live)
 
     def test_missing_or_conflicting_pp_stages_are_unavailable(self):
         layout = self._merged(self._stage_store(0))

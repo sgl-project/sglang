@@ -3647,6 +3647,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _wait_for_model_update_from_disk(
         self, obj: UpdateWeightFromDiskReqInput
     ) -> Tuple[bool, str]:
+        obj.rid = uuid.uuid4().hex
         expected_workers = self.elastic_worker_count
         self.model_update_expected_workers = expected_workers
         self.model_update_tmp = []
