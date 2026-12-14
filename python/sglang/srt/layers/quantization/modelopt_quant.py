@@ -581,6 +581,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
         self.should_use_torch_scaled_mm: Callable[[], bool] | None = None
+        self.batch_invariant_fp8 = False
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -691,7 +692,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
-        if (
+        if (self.batch_invariant_fp8 and layer.use_flashinfer_bmm) or (
             self.use_sm120_fp8
             and get_exec().deterministic.enable_deterministic_inference
         ):
@@ -1995,6 +1996,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
 
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
+        self.batch_invariant_marlin = False
         self.quant_mode = (
             "w4a16"
             if (
@@ -2300,6 +2302,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                 size_n=layer.output_size_per_partition,
                 size_k=layer.input_size_per_partition,
                 bias=bias,
+                batch_invariant=self.batch_invariant_marlin,
             )
 
         if self.quant_mode == "w4a4":
