@@ -201,7 +201,7 @@ impl ChatFormatter {
             .filter(|formatter| {
                 matches!(
                     formatter,
-                    ProcessorFormatter::Glm53(_)
+                    ProcessorFormatter::Glm53(..)
                         | ProcessorFormatter::MiniMaxM3 { .. }
                         | ProcessorFormatter::Qwen38 { .. }
                         | ProcessorFormatter::Step3p5 { .. }
