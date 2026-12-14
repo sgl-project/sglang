@@ -3,7 +3,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -11,7 +11,11 @@ from torch.nn import functional as F
 
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear
-from sglang.srt.layers.offloader import OffloaderV1, OffloaderV2
+from sglang.srt.layers.offloader import (
+    OffloaderV1,
+    OffloaderV2,
+    _hook_module_forward_for_offloader,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
@@ -77,6 +81,28 @@ class CachedConvolution(nn.Module):
             inputs, getattr(self.attn, self.cache_name).unsqueeze(1), groups=3
         ).squeeze(-1)
         return self.projection(convolution)
+
+
+class TestOffloaderForward(CustomTestCase):
+    def test_zero_prefetch_retries_after_copy_oom(self) -> None:
+        layer = nn.Linear(1, 1, bias=False)
+        nn.init.zeros_(layer.weight)
+        inputs = torch.ones(1, 1)
+        load = Mock(
+            side_effect=[
+                torch.cuda.OutOfMemoryError(),
+                {"weight": torch.ones_like(layer.weight)},
+            ]
+        )
+        offloader = SimpleNamespace(_create_device_tensors=load)
+        _hook_module_forward_for_offloader(0, layer, [offloader], prefetch_step=0)
+
+        with self.assertRaises(torch.cuda.OutOfMemoryError):
+            layer(inputs)
+
+        # A retry must reload the weights instead of using the host parameter.
+        torch.testing.assert_close(layer(inputs), inputs)
+        self.assertEqual(load.call_count, 2)
 
 
 class TestCpuOffloader(CustomTestCase):

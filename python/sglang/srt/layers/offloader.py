@@ -434,13 +434,15 @@ def _hook_module_forward_raw(module, on_forward_end, get_parameter_and_buffer_di
 
     def forward(*args, **kwargs):
         module.forward = original_forward
-        output = functional_call(
-            module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
-        )
-        if on_forward_end is not None:
-            on_forward_end()
-        module.forward = forward
-        return output
+        try:
+            output = functional_call(
+                module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
+            )
+            if on_forward_end is not None:
+                on_forward_end()
+            return output
+        finally:
+            module.forward = forward
 
     module.forward = forward
 
