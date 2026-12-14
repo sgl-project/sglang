@@ -260,7 +260,7 @@ class TestDraftFcRows(CustomTestCase):
             def __init__(self, index):
                 self.index, self.attention_norm = index, identity
 
-            def __call__(self, res, hidden_states, next_norm, pos, fb, sp_):
+            def __call__(self, res, hidden_states, next_norm, pos, fb, sp_, **ar):
                 res = res + self.index
                 return res, res.to(torch.bfloat16)
 
@@ -273,6 +273,9 @@ class TestDraftFcRows(CustomTestCase):
             draft_projector=projector,
             _seq_shard=lambda fb, n: shard,
             _embed=lambda ids, embeds, fb, sp_: torch.zeros(rows, hidden),
+            # SGLANG_OPT_ERGO_AR_NORM_FUSION / _SHARED_AR_SPLIT_PHASE: off here.
+            _ar_norm_comm=lambda fb, n: None,
+            _shared_split_comm=lambda fb, n: None,
         )
         batch = SimpleNamespace(
             forward_mode=mode, capture_hidden_mode=CaptureHiddenMode.FULL
